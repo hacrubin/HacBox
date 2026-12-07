@@ -62,6 +62,18 @@ func (t *TrafficTracker) buildEntry(
 	up, down *atomic.Int64,
 	closer io.Closer,
 ) *trackedConnection {
+	entry := t.newEntry(metadata, matchedRule, matchOutbound, up, down, closer)
+	t.addEntry(entry)
+	return entry
+}
+
+func (t *TrafficTracker) newEntry(
+	metadata adapter.InboundContext,
+	matchedRule adapter.Rule,
+	matchOutbound adapter.Outbound,
+	up, down *atomic.Int64,
+	closer io.Closer,
+) *trackedConnection {
 	id, _ := uuid.NewV4()
 	outboundTag := ""
 	if matchOutbound != nil {
@@ -98,10 +110,13 @@ func (t *TrafficTracker) buildEntry(
 		download:    down,
 		closer:      closer,
 	}
+	return entry
+}
+
+func (t *TrafficTracker) addEntry(entry *trackedConnection) {
 	t.mu.Lock()
 	t.active[entry.id] = entry
 	t.mu.Unlock()
-	return entry
 }
 
 func isDirectOutbound(tag string) bool {
@@ -156,7 +171,7 @@ func (t *TrafficTracker) RoutedFlow(ctx context.Context, metadata adapter.Inboun
 	up := new(atomic.Int64)
 	down := new(atomic.Int64)
 	flow := &trackedFlow{tracker: t}
-	flow.entry = t.buildEntry(metadata, matchedRule, matchOutbound, up, down, flow)
+	flow.entry = t.newEntry(metadata, matchedRule, matchOutbound, up, down, flow)
 	return flow
 }
 
@@ -275,23 +290,53 @@ func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
 func (c *trackedPacketConn) WriterReplaceable() bool { return true }
 
 type trackedFlow struct {
-	tracker *TrafficTracker
-	entry   *trackedConnection
-	handle  tun.FlowHandle
-	once    sync.Once
+	tracker  *TrafficTracker
+	entry    *trackedConnection
+	mu       sync.Mutex
+	handle   tun.FlowHandle
+	attached bool
+	closed   bool
 }
 
-func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) { f.handle = handle }
-func (f *trackedFlow) CountForward(n int)               { f.entry.upload.Add(int64(n)) }
-func (f *trackedFlow) CountReverse(n int)               { f.entry.download.Add(int64(n)) }
-func (f *trackedFlow) FlowEstablished()                 {}
+func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) {
+	f.mu.Lock()
+	if f.closed || f.attached {
+		f.mu.Unlock()
+		return
+	}
+	f.handle = handle
+	f.attached = true
+	f.mu.Unlock()
+	f.tracker.addEntry(f.entry)
+}
+func (f *trackedFlow) CountForward(n int) { f.entry.upload.Add(int64(n)) }
+func (f *trackedFlow) CountReverse(n int) { f.entry.download.Add(int64(n)) }
+func (f *trackedFlow) FlowEstablished()   {}
 func (f *trackedFlow) CloseFlow(tun.FlowCloseReason) {
-	f.once.Do(func() { f.tracker.removeEntry(f.entry) })
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	wasAttached := f.attached
+	f.closed = true
+	f.mu.Unlock()
+	if wasAttached {
+		f.tracker.removeEntry(f.entry)
+	}
 }
 func (f *trackedFlow) Close() error {
-	if f.handle != nil {
-		f.handle.CloseFlow()
+	f.mu.Lock()
+	handle := f.handle
+	alreadyClosed := f.closed
+	wasAttached := f.attached
+	f.closed = true
+	f.mu.Unlock()
+	if handle != nil {
+		handle.CloseFlow()
 	}
-	f.once.Do(func() { f.tracker.removeEntry(f.entry) })
+	if !alreadyClosed && wasAttached {
+		f.tracker.removeEntry(f.entry)
+	}
 	return nil
 }

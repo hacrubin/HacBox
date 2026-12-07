@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -20,11 +21,14 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.system.Os
 import java.net.DatagramSocket
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.HacBoxApp
 import com.hacrubin.hacbox.MainActivity
 import com.hacrubin.hacbox.R
@@ -52,6 +56,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.FileDescriptor
+import java.io.PrintWriter
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 
@@ -67,6 +73,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         private const val FG_POLL_INTERVAL_MS = 1000L
         private const val BG_SCREEN_ON_POLL_INTERVAL_MS = 2000L
         private const val SCREEN_OFF_HEARTBEAT_MS = 60_000L
+        private const val SCREEN_OFF_TRIM_DELAY_MS = 30_000L
         private const val TRAFFIC_DB_FLUSH_INTERVAL_MS = 60_000L
         private const val TRAFFIC_DB_FLUSH_BYTES = 1_048_576L
         private const val IPV6_ADAPT_DEBOUNCE_MS = 700L
@@ -164,6 +171,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private var tunPfd: ParcelFileDescriptor? = null
     private var monitorJob: Job? = null
     private var ipv6ReloadJob: Job? = null
+    private var screenOffTrimJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var powerReceiver: BroadcastReceiver? = null
     private var cachedConnectivityManager: ConnectivityManager? = null
@@ -224,10 +232,16 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     stopCoreAndSelf()
                 }
             }
-            ACTION_RELOAD, ACTION_START, null -> {
+            ACTION_RELOAD -> {
                 promoteToForeground("Starting sing-box…")
                 serviceScope.launch {
-                    startOrReloadCore()
+                    startOrReloadCore(isReloadOnly = true)
+                }
+            }
+            ACTION_START, null -> {
+                promoteToForeground("Starting sing-box…")
+                serviceScope.launch {
+                    startOrReloadCore(isReloadOnly = false)
                 }
             }
         }
@@ -247,6 +261,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         unregisterNetworkCallback()
         ipv6ReloadJob?.cancel()
         ipv6ReloadJob = null
+        screenOffTrimJob?.cancel()
+        screenOffTrimJob = null
         monitorJob?.cancel()
         runCatching { CoreBridge.stop() }
         runCatching { tunPfd?.close() }
@@ -265,9 +281,18 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     Intent.ACTION_SCREEN_OFF -> {
                         isScreenInteractive = false
                         monitorWakeSignal.trySend(Unit)
+                        screenOffTrimJob?.cancel()
+                        screenOffTrimJob = serviceScope.launch {
+                            delay(SCREEN_OFF_TRIM_DELAY_MS)
+                            if (!isScreenInteractive && CoreBridge.isRunning()) {
+                                CoreBridge.trimMemory()
+                            }
+                        }
                     }
                     Intent.ACTION_SCREEN_ON -> {
                         isScreenInteractive = true
+                        screenOffTrimJob?.cancel()
+                        screenOffTrimJob = null
                         monitorWakeSignal.trySend(Unit)
                     }
                     PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
@@ -296,19 +321,61 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     private fun unregisterPowerReceiver() {
+        screenOffTrimJob?.cancel()
+        screenOffTrimJob = null
         val receiver = powerReceiver ?: return
         runCatching { unregisterReceiver(receiver) }
         powerReceiver = null
     }
 
-    private suspend fun startOrReloadCore() = coreOpMutex.withLock {
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            serviceScope.launch {
+                if (CoreBridge.isRunning()) {
+                    CoreBridge.trimMemory()
+                }
+            }
+        }
+    }
+
+    private fun syncDefaultInterfaceToCore(
+        cm: ConnectivityManager?,
+        network: Network?,
+        knownLinkProperties: LinkProperties? = null,
+    ) {
+        if (network == null) {
+            CoreBridge.setDefaultInterface("", 0)
+            return
+        }
+        val lp = knownLinkProperties ?: runCatching { cm?.getLinkProperties(network) }.getOrNull()
+        val ifName = lp?.interfaceName?.trim().orEmpty()
+        if (ifName.isEmpty()) {
+            return
+        }
+        val idx = runCatching { Os.if_nametoindex(ifName) }.getOrDefault(0).takeIf { it > 0 }
+            ?: runCatching { NetworkInterface.getByName(ifName)?.index ?: 0 }.getOrDefault(0).takeIf { it > 0 }
+            ?: 1
+        CoreBridge.setDefaultInterface(ifName, idx)
+    }
+
+    private suspend fun startOrReloadCore(isReloadOnly: Boolean = false) = coreOpMutex.withLock {
         val controller = app.coreController
         val repo = app.repository
+        if (isReloadOnly) {
+            val st = controller.coreState.value
+            if (st == CoreState.STOPPING || (st == CoreState.STOPPED && !CoreBridge.isRunning())) {
+                stopCoreAndSelfLocked()
+                return@withLock
+            }
+        }
         controller.onServiceStarting()
 
         // Clean up any previous run
         ipv6ReloadJob?.cancel()
         ipv6ReloadJob = null
+        screenOffTrimJob?.cancel()
+        screenOffTrimJob = null
         monitorJob?.cancel()
         CoreBridge.stop()
         runCatching { tunPfd?.close() }
@@ -485,6 +552,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 runCatching { setUnderlyingNetworks(arrayOf(initialUnderlyingNet)) }
             }
         }
+        syncDefaultInterfaceToCore(cm, initialUnderlyingNet)
         CoreBridge.appendLog(
             4,
             "network: underlying IPv6=$underlyingIpv6Available (mode=${effectiveSettings.ipv6Mode}, tunV6=$tunIpv6Enabled)",
@@ -497,9 +565,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             stopCoreAndSelfLocked()
             return
         }
-        if (desiredSelections.isNotEmpty()) {
-            CoreBridge.applyOutboundSelections(desiredSelections)
-        }
+        controller.applyStartupSelections(desiredSelections)
 
         registerNetworkCallback()
         controller.onServiceStarted(activeProfileId, sessionTitle)
@@ -535,20 +601,27 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         // NekoBox bypassLan: exclude common private LAN subnets directly at Android TUN layer on Android 13+
         // (keeping 172.19.0.0/30, 198.18.0.0/15, fc00::/18 FakeIP & fdfe:dcba:9876::/126 intact for TUN!).
         if (settings.bypassLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Split 172.16.0.0/12 around 172.19.0.0/16 so 172.19.0.0/30 (TUN + DNS 172.19.0.2) is never excluded.
             val lanPrefixesV4 = listOf(
                 "10.0.0.0" to 8,
                 "100.64.0.0" to 10,
                 "169.254.0.0" to 16,
+                "172.16.0.0" to 15,
+                "172.18.0.0" to 16,
+                "172.20.0.0" to 14,
+                "172.24.0.0" to 13,
                 "192.168.0.0" to 16,
                 "224.0.0.0" to 4,
+                "240.0.0.0" to 4,
             )
             lanPrefixesV4.forEach { (addr, prefixLen) ->
                 runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefixLen)) }
             }
             if (tunIpv6Enabled) {
-                // Only exclude link-local fe80::/10 at OS TUN layer; NEVER exclude fc00::/7 because
-                // fc00::/7 overlaps both sing-box IPv6 FakeIP (fc00::/18) and our TUN address (fdfe::/126).
+                // Exclude link-local fe80::/10 and multicast ff00::/8 at OS TUN layer; NEVER exclude fc00::/7
+                // because fc00::/7 overlaps both sing-box IPv6 FakeIP (fc00::/18) and our TUN address (fdfe::/126).
                 runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10)) }
+                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("ff00::"), 8)) }
             }
         }
 
@@ -780,6 +853,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         unregisterNetworkCallback()
         ipv6ReloadJob?.cancel()
         ipv6ReloadJob = null
+        screenOffTrimJob?.cancel()
+        screenOffTrimJob = null
         monitorJob?.cancel()
         monitorJob = null
         CoreBridge.stop()
@@ -889,6 +964,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 val prev = activeUnderlyingNetwork
                 activeUnderlyingNetwork = network
                 runCatching { setUnderlyingNetworks(arrayOf(network)) }
+                syncDefaultInterfaceToCore(cm, network)
                 val hadInitial = hasSeenInitialUnderlyingNetwork
                 hasSeenInitialUnderlyingNetwork = true
                 CoreBridge.networkWake()
@@ -908,6 +984,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     runCatching { setUnderlyingNetworks(arrayOf(network)) }
                 }
                 if (activeUnderlyingNetwork == network) {
+                    syncDefaultInterfaceToCore(cm, network, linkProperties)
                     scheduleIpv6AdaptationIfNeeded(cm, network, linkProperties)
                 }
             }
@@ -916,6 +993,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 if (activeUnderlyingNetwork == network) {
                     activeUnderlyingNetwork = null
                     runCatching { setUnderlyingNetworks(null) }
+                    CoreBridge.setDefaultInterface("", 0)
                     CoreBridge.networkPause()
                     CoreBridge.resetNetwork()
                     app.coreController.onHostNetworkChanged("vpn-underlying-lost")
@@ -1085,5 +1163,50 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 subText = totalSub,
             ),
         )
+    }
+
+    override fun dump(fd: FileDescriptor?, writer: PrintWriter?, args: Array<out String>?) {
+        super.dump(fd, writer, args)
+        if (!BuildConfig.DEBUG || writer == null) return
+        val stats = CoreBridge.getStats()
+        val conns = CoreBridge.getConnections()
+        val logs = CoreBridge.getRecentLogs()
+        val groups = app.coreController.runtimeGroups.value
+        writer.println("=== HacBoxVpnService Debug Dump ===")
+        writer.println(
+            "stats: running=${stats.running} activeConns=${stats.activeConnections} " +
+                "snapshotConns=${conns.size} memMB=${"%.2f".format(stats.memoryBytes / (1024.0 * 1024.0))} " +
+                "goroutines=${stats.goroutines} logCount=${stats.logCount} " +
+                "proxyUp=${stats.proxyUplinkTotal} proxyDown=${stats.proxyDownlinkTotal} " +
+                "directUp=${stats.directUplinkTotal} directDown=${stats.directDownlinkTotal}",
+        )
+        writer.println("runtimeGroups(${groups.size}): " + groups.joinToString { "${it.tag}[${it.type}:${it.all.size}->${it.resolved}]" })
+        writer.println("--- Connections by network/outbound/rule (top 20) ---")
+        conns.groupingBy { "${it.network}|${it.outbound}|${it.rule}" }.eachCount()
+            .entries.sortedByDescending { it.value }.take(20)
+            .forEach { (k, v) -> writer.println("  $v\t$k") }
+        writer.println("--- Connections by process (top 20) ---")
+        conns.groupingBy { it.process.ifBlank { "<unknown>" } }.eachCount()
+            .entries.sortedByDescending { it.value }.take(20)
+            .forEach { (k, v) -> writer.println("  $v\t$k") }
+        writer.println("--- Connections by displayHost (top 25) ---")
+        conns.groupingBy { "${it.network}|${it.protocol.ifBlank { "-" }}|${it.outbound}|${it.displayHost}" }.eachCount()
+            .entries.sortedByDescending { it.value }.take(25)
+            .forEach { (k, v) -> writer.println("  $v\t$k") }
+        writer.println("--- Sample active connections (first 30) ---")
+        conns.take(30).forEach { c ->
+            writer.println("  [${c.id}] ${c.network} ${c.protocol} ${c.source} -> ${c.destination} (${c.domain}) out=${c.outbound} rule=${c.rule} proc=${c.process} up=${c.upload} down=${c.download}")
+        }
+        val byLevel = logs.groupingBy { it.levelTag }.eachCount()
+        writer.println("--- Logs (${logs.size}): $byLevel ---")
+        writer.println("--- ERROR/WARN logs (last 80) ---")
+        logs.filter { it.level <= 3 }.takeLast(80).forEach { e ->
+            writer.println("  [${e.levelTag}] ${e.message}")
+        }
+        writer.println("--- Recent logs (last 40) ---")
+        logs.takeLast(40).forEach { e ->
+            writer.println("  [${e.levelTag}] ${e.message}")
+        }
+        writer.flush()
     }
 }

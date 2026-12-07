@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
 	"github.com/hacrubin/hacbox/core-shared/override"
@@ -45,7 +46,9 @@ var (
 	mainCancel           context.CancelFunc
 	mainTracker          *trafficTracker
 	mainPause            pause.Manager
+	mainTrimTimer        *time.Timer
 	mainPlatform         AndroidPlatform
+	coreRunning          atomic.Bool
 	eagerConnOwnerLookup atomic.Bool
 	baseDir              string
 	workingDir           string
@@ -79,10 +82,10 @@ func Setup(basePath, workingPath, tempPath string) error {
 		}
 	}
 
-	// Keep Android VPN service well below OEM memory limits via soft GOMEMLIMIT while letting
-	// GOGC=100 avoid aggressive GC CPU churn during active streaming / downloads.
-	debug.SetMemoryLimit(96 * 1024 * 1024)
-	debug.SetGCPercent(100)
+	// Align soft memory ceiling with upstream sing-box mobile profiles (40 MiB, GOGC=40)
+	// so startup/browsing bursts return heap promptly instead of camping at 50-90 MiB.
+	debug.SetMemoryLimit(40 * 1024 * 1024)
+	debug.SetGCPercent(40)
 	return nil
 }
 
@@ -95,7 +98,7 @@ func SetPlatform(platform AndroidPlatform) {
 }
 
 func newBaseContext() context.Context {
-	ctx := context.Background()
+	ctx := service.ContextWithDefaultRegistry(context.Background())
 	wd := workingDir
 	td := tempDir
 	if wd == "" {
@@ -113,7 +116,7 @@ func newBaseContext() context.Context {
 		outboundgroup.NewOutboundRegistry(),
 		include.EndpointRegistry(),
 		include.DNSTransportRegistry(),
-		include.ServiceRegistry(),
+		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),
 	)
 }
@@ -172,18 +175,38 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 		opts.Log = &option.LogOptions{}
 	}
 	opts.Log.DisableColor = true
+	maxLogLevel := log.LevelInfo
+	if opts.Log.Level != "" {
+		if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {
+			maxLogLevel = parsed
+		}
+	}
+	globalLogHub.SetMaxLevel(maxLogLevel)
 
 	bridge := newPlatformBridge(mainPlatform, tunFd)
 	ctx = service.ContextWith[adapter.PlatformInterface](ctx, bridge)
 
+	coreruntime.EnsureImplicitCacheFile(&opts)
+
+	// Omit PlatformLogWriter from box.Options so sing-box does NOT spawn an unused duplicate
+	// trafficcontrol.Manager (1000 closed connection metadata cache).
+	// Attach globalLogHub directly to the registered log.Factory before Start() instead.
 	instance, err := box.New(box.Options{
-		Context:           ctx,
-		Options:           opts,
-		PlatformLogWriter: globalLogHub,
+		Context: ctx,
+		Options: opts,
 	})
 	if err != nil {
 		cancel()
 		return E.Cause(err, "create sing-box instance")
+	}
+	lf := service.FromContext[log.Factory](ctx)
+	if lf != nil {
+		lf.AttachPlatformWriter(globalLogHub)
+	}
+	if err := coreruntime.AttachClashModeIfNeeded(ctx, opts, lf); err != nil {
+		_ = instance.Close()
+		cancel()
+		return E.Cause(err, "attach clash mode manager")
 	}
 
 	tracker := newTrafficTracker(mainPlatform)
@@ -196,10 +219,16 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 	}
 
 	mainBox = instance
+	coreRunning.Store(true)
 	mainCtx = ctx
 	mainCancel = cancel
 	mainTracker = tracker
 	mainPause = service.FromContext[pause.Manager](ctx)
+	mainTrimTimer = time.AfterFunc(10*time.Second, func() {
+		if ctx.Err() == nil {
+			debug.FreeOSMemory()
+		}
+	})
 	return nil
 }
 
@@ -212,6 +241,7 @@ func Stop() error {
 
 func stopLocked() error {
 	var firstErr error
+	coreRunning.Store(false)
 	if mainTracker != nil {
 		mainTracker.CloseAll()
 	}
@@ -225,18 +255,22 @@ func stopLocked() error {
 		mainCancel()
 		mainCancel = nil
 	}
+	if mainTrimTimer != nil {
+		mainTrimTimer.Stop()
+		mainTrimTimer = nil
+	}
 	mainCtx = nil
 	mainTracker = nil
 	mainPause = nil
 	runtime.GC()
+	debug.FreeOSMemory()
 	return firstErr
 }
 
-// IsRunning returns whether a sing-box instance is currently active.
+// IsRunning returns whether a sing-box instance is currently active without blocking on coreMu
+// during slow Start()/Stop() operations (e.g. remote rule-set downloads).
 func IsRunning() bool {
-	coreMu.Lock()
-	defer coreMu.Unlock()
-	return mainBox != nil
+	return coreRunning.Load()
 }
 
 // ResetNetwork notifies sing-box that the underlying Android network changed.
@@ -296,8 +330,26 @@ func NetworkWake() {
 	}
 }
 
+// SetDefaultInterface records Android's active underlying physical network interface so
+// sing-box NetworkManager does not log "missing default interface" or pause network timers.
+// Socket routing continues to rely exclusively on VpnService.protect() via AutoDetectInterfaceControl.
+func SetDefaultInterface(name string, index int32) {
+	setAndroidDefaultInterface(name, index)
+}
+
+// TrimMemory closes idle pooled connections and asks the Go runtime to release unused heap pages to Android.
+func TrimMemory() {
+	coreMu.Lock()
+	instance := mainBox
+	coreMu.Unlock()
+	if instance != nil {
+		instance.CloseIdleConnections()
+	}
+	debug.FreeOSMemory()
+}
+
 // SetLogStreamEnabled controls whether sing-box log lines are pushed immediately over JNI to Kotlin.
-// Go's ring buffer always retains the latest 3000 logs regardless of this flag.
+// Go's ring buffer always retains the latest 1000 logs regardless of this flag.
 func SetLogStreamEnabled(enabled bool) {
 	globalLogHub.SetStreamEnabled(enabled)
 }

@@ -11,7 +11,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 )
 
-const maxBufferedLogs = 3000
+const maxBufferedLogs = 1000
 
 var (
 	ansiEscapeRe    = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
@@ -31,6 +31,8 @@ type logHub struct {
 	count         int
 	platform      AndroidPlatform
 	streamEnabled atomic.Bool
+	// maxLevelPlusOne stores log.Level + 1 so zero-initialized logHub defaults to log.LevelInfo.
+	maxLevelPlusOne atomic.Int32
 }
 
 var globalLogHub = &logHub{}
@@ -86,6 +88,17 @@ func (h *logHub) SetStreamEnabled(enabled bool) {
 	h.streamEnabled.Store(enabled)
 }
 
+func (h *logHub) SetMaxLevel(level log.Level) {
+	h.maxLevelPlusOne.Store(int32(level) + 1)
+}
+
+func (h *logHub) maxLevel() log.Level {
+	if v := h.maxLevelPlusOne.Load(); v > 0 {
+		return log.Level(v - 1)
+	}
+	return log.LevelInfo
+}
+
 func (h *logHub) Count() int {
 	h.mu.RLock()
 	n := h.count
@@ -94,6 +107,11 @@ func (h *logHub) Count() int {
 }
 
 func (h *logHub) WriteMessage(level log.Level, message string) {
+	// sing-box dispatches all levels (including DEBUG/TRACE) to PlatformWriter regardless of
+	// log.level; drop verbose levels early before string sanitization or ring-buffer storage.
+	if level > h.maxLevel() {
+		return
+	}
 	clean := sanitizeLogMessage(message)
 	if clean == "" {
 		return

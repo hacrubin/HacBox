@@ -137,7 +137,7 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	}
 	client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
 	if strings.TrimSpace(userAgent) == "" {
-		userAgent = "clash.meta/1.19 HacBox/0.2.3"
+		userAgent = "clash.meta/1.19 HacBox/0.2.4"
 	}
 
 	for _, spec := range bundle.ProxyProviders {

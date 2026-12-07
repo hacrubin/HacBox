@@ -1,8 +1,14 @@
 package rpc
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
+	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/sagernet/sing-box/log"
 )
 
 func TestPowerResumeGateDebouncesAndAllowsFreshSuspend(t *testing.T) {
@@ -48,5 +54,57 @@ func TestShouldTreatAsSleepGap(t *testing.T) {
 	}
 	if !shouldTreatAsSleepGap(4 * time.Hour) {
 		t.Fatal("multi-hour hibernation should trigger sleep recovery")
+	}
+}
+
+func TestLogStreamGateConcurrentHandoff(t *testing.T) {
+	eng := engine.New(t.TempDir(), t.TempDir())
+	var delivered atomic.Int32
+	eng.LogHub().SetListener(func(model.CoreLogEntry) {
+		delivered.Add(1)
+	})
+
+	s := &Server{
+		engine:  eng,
+		clients: make(map[*clientConn]struct{}),
+	}
+	a := &clientConn{authed: true}
+	b := &clientConn{authed: true}
+	s.addClient(a)
+	s.addClient(b)
+
+	for i := 0; i < 200; i++ {
+		s.setClientLogStream(a, true)
+		s.setClientLogStream(b, false)
+
+		var start sync.WaitGroup
+		var done sync.WaitGroup
+		start.Add(1)
+		done.Add(2)
+		go func() {
+			defer done.Done()
+			start.Wait()
+			s.setClientLogStream(a, false)
+		}()
+		go func() {
+			defer done.Done()
+			start.Wait()
+			s.setClientLogStream(b, true)
+		}()
+		start.Done()
+		done.Wait()
+
+		before := delivered.Load()
+		eng.LogHub().WriteMessage(log.LevelInfo, "handoff-check")
+		if delivered.Load() != before+1 {
+			t.Fatalf("iter %d: client B is subscribed, but global log stream gate was disabled", i)
+		}
+	}
+
+	s.setClientLogStream(b, false)
+	before := delivered.Load()
+	eng.LogHub().WriteMessage(log.LevelInfo, "idle-check")
+	if delivered.Load() != before {
+		t.Fatal("expected global log stream gate disabled after all clients unsubscribed")
 	}
 }

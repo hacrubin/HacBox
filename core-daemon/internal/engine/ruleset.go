@@ -107,7 +107,7 @@ func (m *RuleSetManager) UpdateAll(ctx context.Context, source string, proxyPort
 			if err != nil {
 				continue
 			}
-			req.Header.Set("User-Agent", "HacBox/0.2.3 sing-box/1.14")
+			req.Header.Set("User-Agent", "HacBox/0.2.4 sing-box/1.14")
 			resp, err := client.Do(req)
 			if err != nil {
 				continue

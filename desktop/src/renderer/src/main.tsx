@@ -1,8 +1,11 @@
-import React from 'react'
+import React, { Suspense } from 'react'
 import ReactDOM from 'react-dom/client'
 import './theme/tokens.css'
-import App from './App'
-import { TrayMenuView } from './components/TrayMenuView'
+
+const App = React.lazy(() => import('./App'))
+const TrayMenuView = React.lazy(() =>
+  import('./components/TrayMenuView').then((m) => ({ default: m.TrayMenuView }))
+)
 
 const isTrayPopover = window.location.hash === '#tray'
 if (isTrayPopover) {
@@ -10,5 +13,7 @@ if (isTrayPopover) {
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>{isTrayPopover ? <TrayMenuView /> : <App />}</React.StrictMode>
+  <React.StrictMode>
+    <Suspense fallback={null}>{isTrayPopover ? <TrayMenuView /> : <App />}</Suspense>
+  </React.StrictMode>
 )

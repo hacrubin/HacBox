@@ -19,6 +19,7 @@ export const ConnectionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = f
   const settings = useAppStore((s) => s.settings)
   const connections = useAppStore((s) => s.connections)
   const refreshConnections = useAppStore((s) => s.refreshConnections)
+  const clearConnections = useAppStore((s) => s.clearConnections)
   const closeConnection = useAppStore((s) => s.closeConnection)
   const closeAllConnections = useAppStore((s) => s.closeAllConnections)
   const updateSettings = useAppStore((s) => s.updateSettings)
@@ -30,10 +31,21 @@ export const ConnectionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = f
   const [outboundFilter, setOutboundFilter] = useState<'all' | 'proxy' | 'direct'>('all')
 
   useEffect(() => {
-    void refreshConnections()
-    const timer = setInterval(() => void refreshConnections(), 1200)
-    return () => clearInterval(timer)
-  }, [])
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const poll = async () => {
+      await refreshConnections()
+      if (!disposed) {
+        timer = setTimeout(() => void poll(), 1200)
+      }
+    }
+    void poll()
+    return () => {
+      disposed = true
+      if (timer !== null) clearTimeout(timer)
+      clearConnections()
+    }
+  }, [refreshConnections, clearConnections])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()

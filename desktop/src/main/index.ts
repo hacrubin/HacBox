@@ -14,6 +14,7 @@ if (process.platform === 'win32') {
 }
 
 let mainWindow: BrowserWindow | null = null
+let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null
 let isQuitting = false
 let quitCleanupStarted = false
 let closeToTray = true
@@ -92,12 +93,33 @@ function createWindow(): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      backgroundThrottling: false
+      backgroundThrottling: true
     }
   })
 
   win.on('maximize', () => win.webContents.send('hacbox:windowState', true))
   win.on('unmaximize', () => win.webContents.send('hacbox:windowState', false))
+  win.on('hide', () => {
+    if (hiddenTrimTimer) clearTimeout(hiddenTrimTimer)
+    hiddenTrimTimer = setTimeout(() => {
+      hiddenTrimTimer = null
+      if (!win.isDestroyed() && !win.isVisible()) {
+        void win.webContents.session.clearCache().catch(() => undefined)
+      }
+    }, 30_000)
+  })
+  win.on('show', () => {
+    if (hiddenTrimTimer) {
+      clearTimeout(hiddenTrimTimer)
+      hiddenTrimTimer = null
+    }
+  })
+  win.on('closed', () => {
+    if (hiddenTrimTimer) {
+      clearTimeout(hiddenTrimTimer)
+      hiddenTrimTimer = null
+    }
+  })
 
   win.on('close', (e) => {
     if (!isQuitting && closeToTray) {
@@ -157,7 +179,12 @@ app.whenReady().then(async () => {
         .catch(() => undefined)
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('hacbox:coreEvent', ev)
+      // Keep the renderer asleep while hidden to tray by skipping high-frequency telemetry ticks;
+      // stateSync/coreState/urlTestResult still pass through and LogsPage re-hydrates on show.
+      const isTelemetry = ev.method === 'event/stats' || ev.method === 'event/log'
+      if (!isTelemetry || mainWindow.isVisible()) {
+        mainWindow.webContents.send('hacbox:coreEvent', ev)
+      }
     }
   })
 

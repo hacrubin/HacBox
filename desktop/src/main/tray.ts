@@ -16,9 +16,13 @@ export type TrayActionPayload =
 export class TrayController {
   private tray: Tray | null = null
   private popup: BrowserWindow | null = null
+  private popupLoaded = false
+  private pendingShow = false
+  private idleDestroyTimer: ReturnType<typeof setTimeout> | null = null
   private lastSnapshot: StateSnapshot | null = null
   private lastAnchor: { x: number; y: number } | null = null
   private popupSize = { width: 184, height: 296 }
+  private static readonly POPUP_IDLE_DESTROY_MS = 20_000
 
   constructor(
     private readonly core: CoreClient,
@@ -84,8 +88,8 @@ export class TrayController {
     })
 
     if (process.platform === 'win32') {
-      // Custom adaptive-width Prism tray popover on Windows (eliminates wide Win32 menu whitespace)
-      this.ensurePopupWindow()
+      // Custom adaptive-width Prism tray popover on Windows (lazily created on right-click and
+      // auto-destroyed after idle hide so no second Chromium renderer sits resident in memory).
       this.tray.on('right-click', (_event, bounds) => {
         this.togglePopup(bounds)
       })
@@ -143,11 +147,23 @@ export class TrayController {
 
     win.setAlwaysOnTop(true, 'pop-up-menu')
     win.on('blur', () => {
+      this.pendingShow = false
       if (!win.isDestroyed() && win.isVisible()) {
         win.hide()
       }
     })
+    win.on('hide', () => {
+      this.scheduleIdleDestroy()
+    })
+    win.on('closed', () => {
+      if (this.popup === win) {
+        this.popup = null
+        this.popupLoaded = false
+        this.pendingShow = false
+      }
+    })
 
+    this.popupLoaded = false
     if (!app.isPackaged && process.env['ELECTRON_RENDERER_URL']) {
       const base = process.env['ELECTRON_RENDERER_URL'].replace(/#.*$/, '')
       void win.loadURL(`${base}#tray`)
@@ -156,13 +172,42 @@ export class TrayController {
     }
 
     win.webContents.on('did-finish-load', () => {
-      if (this.lastSnapshot && !win.isDestroyed()) {
+      if (win.isDestroyed() || this.popup !== win) return
+      this.popupLoaded = true
+      if (this.lastSnapshot) {
         win.webContents.send('hacbox:trayState', this.lastSnapshot)
+      }
+      if (this.pendingShow) {
+        this.pendingShow = false
+        this.positionPopup(this.popupSize.width, this.popupSize.height)
+        win.show()
+        win.focus()
+      } else if (!win.isVisible()) {
+        this.scheduleIdleDestroy()
       }
     })
 
     this.popup = win
     return win
+  }
+
+  private clearIdleDestroyTimer(): void {
+    if (this.idleDestroyTimer) {
+      clearTimeout(this.idleDestroyTimer)
+      this.idleDestroyTimer = null
+    }
+  }
+
+  private scheduleIdleDestroy(): void {
+    this.clearIdleDestroyTimer()
+    this.idleDestroyTimer = setTimeout(() => {
+      this.idleDestroyTimer = null
+      if (this.popup && !this.popup.isDestroyed() && !this.popup.isVisible() && !this.pendingShow) {
+        this.popup.destroy()
+        this.popup = null
+        this.popupLoaded = false
+      }
+    }, TrayController.POPUP_IDLE_DESTROY_MS)
   }
 
   private positionPopup(width: number, height: number): void {
@@ -186,8 +231,10 @@ export class TrayController {
   }
 
   private togglePopup(bounds?: Rectangle): void {
+    this.clearIdleDestroyTimer()
     const win = this.ensurePopupWindow()
     if (win.isVisible()) {
+      this.pendingShow = false
       win.hide()
       return
     }
@@ -201,6 +248,10 @@ export class TrayController {
       this.lastAnchor = cursor
     }
 
+    if (!this.popupLoaded) {
+      this.pendingShow = true
+      return
+    }
     if (this.lastSnapshot) {
       win.webContents.send('hacbox:trayState', this.lastSnapshot)
     }
@@ -220,6 +271,7 @@ export class TrayController {
   }
 
   public hidePopup(): void {
+    this.pendingShow = false
     if (this.popup && !this.popup.isDestroyed() && this.popup.isVisible()) {
       this.popup.hide()
     }
@@ -390,6 +442,9 @@ export class TrayController {
   }
 
   public destroy(): void {
+    this.clearIdleDestroyTimer()
+    this.pendingShow = false
+    this.popupLoaded = false
     if (this.popup && !this.popup.isDestroyed()) {
       this.popup.destroy()
     }

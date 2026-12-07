@@ -160,8 +160,6 @@ export const PrismViewportProvider: React.FC<{
 const PrismProgressiveHeaderBackdrop: React.FC = () => (
   <div className="hb-progressive-header" aria-hidden="true">
     <div className="hb-progressive-header-layer hb-progressive-blur-1" />
-    <div className="hb-progressive-header-layer hb-progressive-blur-2" />
-    <div className="hb-progressive-header-layer hb-progressive-blur-3" />
     <div className="hb-progressive-header-layer hb-progressive-scrim" />
   </div>
 )

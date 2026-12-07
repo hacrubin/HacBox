@@ -152,6 +152,7 @@ object SingBoxConfigBuilder {
                         put("auto_route", true)
                         put("strict_route", settings.strictRoute)
                         put("stack", settings.tunStack.ifBlank { "gvisor" })
+                        put("udp_timeout", "1m")
                     }
                 }
                 addJsonObject {
@@ -1185,6 +1186,7 @@ object SingBoxConfigBuilder {
                         put("auto_route", true)
                         put("strict_route", settings.strictRoute)
                         put("stack", settings.tunStack.ifBlank { "gvisor" })
+                        put("udp_timeout", "1m")
                     }
                 }
                 addJsonObject {

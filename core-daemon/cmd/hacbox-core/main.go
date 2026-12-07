@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 
@@ -117,6 +118,15 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+
+	// Apply bounded Go runtime memory defaults when not explicitly overridden by env vars,
+	// keeping desktop core-daemon resident memory lean after connection or URLTest bursts.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(64 * 1024 * 1024)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
 	}
 
 	srv, err := rpc.NewServer(resolvedDataDir, resolvedRulesetDir, *userSID)

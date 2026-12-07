@@ -356,6 +356,7 @@ type CoreStatsSnapshot struct {
 	ActiveConnections  int   `json:"activeConnections"`
 	MemoryBytes        int64 `json:"memoryBytes"`
 	Goroutines         int   `json:"goroutines"`
+	LogCount           int   `json:"logCount"`
 }
 
 type ActiveConnection struct {

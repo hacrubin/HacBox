@@ -21,7 +21,7 @@ export const ToolsPage: React.FC = () => {
   const settings = useAppStore((s) => s.settings)
   const rules = useAppStore((s) => s.rules)
   const stats = useAppStore((s) => s.stats)
-  const logs = useAppStore((s) => s.logs)
+  const logCount = useAppStore((s) => s.logCount)
   const status = useAppStore((s) => s.status)
   const meta = useAppStore((s) => s.meta)
   const updateState = useAppStore((s) => s.updateState)
@@ -110,7 +110,7 @@ export const ToolsPage: React.FC = () => {
               id: 'logs',
               glyph: 'Logs',
               title: strings.navLogs,
-              valueText: `${logs.length}`,
+              valueText: `${logCount}`,
               selected: isSplit && toolsDetail === 'logs',
               onClick: () => handleSelect('logs', isSplit)
             }
@@ -171,7 +171,7 @@ export const ToolsPage: React.FC = () => {
               valueText:
                 updateState?.hasUpdate && updateState.release
                   ? `NEW ${updateState.release.latestTag}`
-                  : `v${meta?.appVersion || '0.2.3'}`,
+                  : `v${meta?.appVersion || '0.2.4'}`,
               selected: isSplit && toolsDetail === 'updates' && updateTab === 'app',
               onClick: () => openUpdateCenter('app', isSplit)
             },

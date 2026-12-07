@@ -39,7 +39,7 @@ func (p *platformBridge) Initialize(networkManager adapter.NetworkManager) error
 
 func (p *platformBridge) UsePlatformAutoDetectInterfaceControl() bool {
 	// Always handle AutoDetectInterfaceControl on Android so sing-box never falls back to
-	// BindToInterface(noopInterfaceMonitor.DefaultInterface() == nil) -> tun.ErrNoRoute when VPN is off.
+	// BindToInterface(defaultInterface == nil) -> tun.ErrNoRoute when VPN is off.
 	return true
 }
 
@@ -99,7 +99,7 @@ func (p *platformBridge) UsePlatformDefaultInterfaceMonitor() bool {
 }
 
 func (p *platformBridge) CreateDefaultInterfaceMonitor(l logger.Logger) tun.DefaultInterfaceMonitor {
-	return &noopInterfaceMonitor{}
+	return newAndroidInterfaceMonitor()
 }
 
 func (p *platformBridge) UsePlatformNetworkInterfaces() bool {
@@ -231,26 +231,59 @@ func (p *platformBridge) CreateBridge(options adapter.BridgeOptions) (adapter.Br
 	return nil, os.ErrInvalid
 }
 
-type noopInterfaceMonitor struct {
+var (
+	defaultIfaceMu   sync.RWMutex
+	defaultIfaceInfo *control.Interface
+)
+
+func setAndroidDefaultInterface(name string, index int32) {
+	defaultIfaceMu.Lock()
+	if name != "" && index > 0 {
+		defaultIfaceInfo = &control.Interface{
+			Name:  name,
+			Index: int(index),
+		}
+	} else {
+		defaultIfaceInfo = nil
+	}
+	defaultIfaceMu.Unlock()
+}
+
+func getAndroidDefaultInterface() *control.Interface {
+	defaultIfaceMu.RLock()
+	cur := defaultIfaceInfo
+	defaultIfaceMu.RUnlock()
+	if cur == nil {
+		return nil
+	}
+	cp := *cur
+	return &cp
+}
+
+type androidInterfaceMonitor struct {
 	mu           sync.Mutex
 	myInterfaces []string
 }
 
-func (m *noopInterfaceMonitor) Start() error                               { return nil }
-func (m *noopInterfaceMonitor) Close() error                               { return nil }
-func (m *noopInterfaceMonitor) DefaultInterface() *control.Interface       { return nil }
-func (m *noopInterfaceMonitor) OverrideAndroidVPN() bool                   { return false }
-func (m *noopInterfaceMonitor) AndroidVPNEnabled() bool                    { return true }
-func (m *noopInterfaceMonitor) RegisterCallback(cb tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
+func newAndroidInterfaceMonitor() *androidInterfaceMonitor {
+	return &androidInterfaceMonitor{}
+}
+
+func (m *androidInterfaceMonitor) Start() error                         { return nil }
+func (m *androidInterfaceMonitor) Close() error                         { return nil }
+func (m *androidInterfaceMonitor) DefaultInterface() *control.Interface { return getAndroidDefaultInterface() }
+func (m *androidInterfaceMonitor) OverrideAndroidVPN() bool             { return false }
+func (m *androidInterfaceMonitor) AndroidVPNEnabled() bool              { return true }
+func (m *androidInterfaceMonitor) RegisterCallback(cb tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
 	return nil
 }
-func (m *noopInterfaceMonitor) UnregisterCallback(el *list.Element[tun.DefaultInterfaceUpdateCallback]) {}
-func (m *noopInterfaceMonitor) RegisterMyInterface(name string) {
+func (m *androidInterfaceMonitor) UnregisterCallback(el *list.Element[tun.DefaultInterfaceUpdateCallback]) {}
+func (m *androidInterfaceMonitor) RegisterMyInterface(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.myInterfaces = append(m.myInterfaces, name)
 }
-func (m *noopInterfaceMonitor) MyInterfaces() []string {
+func (m *androidInterfaceMonitor) MyInterfaces() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cp := make([]string, len(m.myInterfaces))

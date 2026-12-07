@@ -693,12 +693,161 @@ class ParserAndBuilderTest {
         assertEquals("ipv4_only", preferDirectOb["domain_resolver"]!!.jsonObject["strategy"]!!.jsonPrimitive.content)
 
         // 3. Global unicast IPv6 classifier rejects ULA (IMS fc00:: / TUN fdfe::), link-local, Teredo, IPv4
-        assertTrue(com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("2408:8642:893:a56c::1")))
-        assertTrue(com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("2409:8c00:2461::f")))
-        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("fc00:93d1:ab9b:6e01::12")))
+        assertTrue(com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("2001:db8:85a3::1")))
+        assertTrue(com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("2606:4700:4700::1111")))
+        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("fc00:1234:5678::12")))
         assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("fdfe:dcba:9876::1")))
         assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("fe80::1")))
         assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("2001:0:4136:e378::1")))
-        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("10.162.48.253")))
+        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("192.0.2.1")))
+    }
+
+    @Test
+    fun crossSubscriptionSwitchReloadsWhileStartingWithoutResurrectingStopped() {
+        assertTrue(
+            com.hacrubin.hacbox.service.CoreController.shouldReloadAfterCrossSubscriptionSwitch(
+                coreState = com.hacrubin.hacbox.data.model.CoreState.STARTING,
+                isRunningNow = false,
+            ),
+        )
+        assertTrue(
+            com.hacrubin.hacbox.service.CoreController.shouldReloadAfterCrossSubscriptionSwitch(
+                coreState = com.hacrubin.hacbox.data.model.CoreState.RUNNING,
+                isRunningNow = true,
+            ),
+        )
+        // User stopped VPN while saving subscription -> state is STOPPED and core is not running -> MUST NOT reload.
+        assertTrue(
+            !com.hacrubin.hacbox.service.CoreController.shouldReloadAfterCrossSubscriptionSwitch(
+                coreState = com.hacrubin.hacbox.data.model.CoreState.STOPPED,
+                isRunningNow = false,
+            ),
+        )
+        assertTrue(
+            !com.hacrubin.hacbox.service.CoreController.shouldReloadAfterCrossSubscriptionSwitch(
+                coreState = com.hacrubin.hacbox.data.model.CoreState.STOPPING,
+                isRunningNow = true,
+            ),
+        )
+        assertTrue(
+            !com.hacrubin.hacbox.service.CoreController.shouldReloadAfterCrossSubscriptionSwitch(
+                coreState = com.hacrubin.hacbox.data.model.CoreState.STOPPING,
+                isRunningNow = false,
+            ),
+        )
+        // If CoreBridge is actively running right now without STOPPING, allow reload.
+        assertTrue(
+            com.hacrubin.hacbox.service.CoreController.shouldReloadAfterCrossSubscriptionSwitch(
+                coreState = com.hacrubin.hacbox.data.model.CoreState.STOPPED,
+                isRunningNow = true,
+            ),
+        )
+    }
+
+    @Test
+    fun startupSelectionCoordinatorSerializesFinalizationAndLiveSwitch() {
+        val coord = com.hacrubin.hacbox.service.StartupSelectionCoordinator()
+        coord.onStarting()
+
+        // 1. Live switch racing WHILE applyStartupSelections is executing stale node_1 -> must end on node_2.
+        val liveOutbound = java.util.concurrent.atomic.AtomicReference("node_1")
+        val enteredApply = java.util.concurrent.CountDownLatch(1)
+        val releaseApply = java.util.concurrent.CountDownLatch(1)
+        val switchFinished = java.util.concurrent.CountDownLatch(1)
+        val switchResult = java.util.concurrent.atomic.AtomicReference<Result<Boolean>>()
+
+        val startupThread = Thread {
+            coord.applyStartupSelections(mapOf("Proxy" to "node_1")) { map ->
+                enteredApply.countDown()
+                releaseApply.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                map["Proxy"]?.let { liveOutbound.set(it) }
+            }
+        }
+        startupThread.start()
+        assertTrue(enteredApply.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        val switchThread = Thread {
+            val res = coord.trySelectLiveBeforePersist(
+                groupTag = "Proxy",
+                targetTag = "node_2",
+                coreState = { com.hacrubin.hacbox.data.model.CoreState.STARTING },
+                isRunning = { true },
+                selectLive = { _, target ->
+                    liveOutbound.set(target)
+                    Result.success(Unit)
+                },
+            )
+            switchResult.set(res)
+            switchFinished.countDown()
+        }
+        switchThread.start()
+        // Switch MUST wait until startup apply releases the coordinator lock.
+        assertTrue(!switchFinished.await(80, java.util.concurrent.TimeUnit.MILLISECONDS))
+
+        releaseApply.countDown()
+        startupThread.join(5000)
+        switchThread.join(5000)
+
+        assertEquals(Result.success(true), switchResult.get())
+        assertEquals("node_2", liveOutbound.get())
+        assertTrue(coord.pendingSnapshot().isEmpty())
+
+        // 2. Live switch completing AFTER isRunning=true but BEFORE applyStartupSelections -> stale node_1 must NOT overwrite node_2.
+        coord.onStarting()
+        liveOutbound.set("node_1")
+        val pre = coord.trySelectLiveBeforePersist(
+            groupTag = "Proxy",
+            targetTag = "node_2",
+            coreState = { com.hacrubin.hacbox.data.model.CoreState.STARTING },
+            isRunning = { true },
+            selectLive = { _, target ->
+                liveOutbound.set(target)
+                Result.success(Unit)
+            },
+        )
+        assertEquals(Result.success(true), pre)
+        coord.applyStartupSelections(mapOf("Proxy" to "node_1")) { map ->
+            map["Proxy"]?.let { liveOutbound.set(it) }
+        }
+        assertEquals("node_2", liveOutbound.get())
+        assertTrue(coord.pendingSnapshot().isEmpty())
+
+        // 3. Switch while core is STARTING and isRunning=false -> queued in pending and merged at startup finalization.
+        coord.onStarting()
+        liveOutbound.set("node_1")
+        val preNotRunning = coord.trySelectLiveBeforePersist(
+            groupTag = "Proxy",
+            targetTag = "node_3",
+            coreState = { com.hacrubin.hacbox.data.model.CoreState.STARTING },
+            isRunning = { false },
+            selectLive = { _, _ -> Result.failure(AssertionError("must not call selectLive when stopped")) },
+        )
+        assertEquals(Result.success(false), preNotRunning)
+        val postQueued = coord.recordPendingOrSelectLiveAfterPersist(
+            groupTag = "Proxy",
+            targetTag = "node_3",
+            coreState = { com.hacrubin.hacbox.data.model.CoreState.STARTING },
+            isRunning = { false },
+            selectLive = { _, _ -> Result.failure(AssertionError("must not call selectLive when stopped")) },
+        )
+        assertEquals(Result.success(false), postQueued)
+        coord.applyStartupSelections(mapOf("Proxy" to "node_1")) { map ->
+            map["Proxy"]?.let { liveOutbound.set(it) }
+        }
+        assertEquals("node_3", liveOutbound.get())
+        assertTrue(coord.pendingSnapshot().isEmpty())
+
+        // 4. onStopped() clears pending selections.
+        coord.onStarting()
+        coord.recordPendingOrSelectLiveAfterPersist(
+            groupTag = "Proxy",
+            targetTag = "node_4",
+            coreState = { com.hacrubin.hacbox.data.model.CoreState.STARTING },
+            isRunning = { false },
+            selectLive = { _, _ -> Result.success(Unit) },
+        )
+        assertEquals(mapOf("Proxy" to "node_4"), coord.pendingSnapshot())
+        coord.onStopped()
+        assertTrue(coord.pendingSnapshot().isEmpty())
     }
 }

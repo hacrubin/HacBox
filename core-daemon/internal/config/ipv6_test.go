@@ -17,10 +17,10 @@ func TestIsGlobalUnicastIPv6(t *testing.T) {
 		addr string
 		want bool
 	}{
-		{"2408:8642:893:a56c::1", true},
-		{"2409:8c00:2461::f", true},
+		{"2001:db8:85a3::1", true},
+		{"2001:db8:1:2::f", true},
 		{"2606:4700:4700::1111", true},
-		{"fc00:93d1:ab9b:6e01::12", false},
+		{"fc00:1234:5678::12", false},
 		{"fdfe:dcba:9877::1", false},
 		{"fe80::1", false},
 		{"::1", false},
@@ -28,7 +28,7 @@ func TestIsGlobalUnicastIPv6(t *testing.T) {
 		{"2001:0:4136:e378::1", false},
 		{"2002:c000:204::1", false},
 		{"::ffff:192.0.2.1", false},
-		{"10.162.48.253", false},
+		{"192.0.2.1", false},
 	}
 	for _, tc := range cases {
 		parsed := netip.MustParseAddr(tc.addr)

@@ -5,6 +5,10 @@ import net from 'node:net'
 import { join, resolve } from 'node:path'
 import readline from 'node:readline'
 import { app } from 'electron'
+import { compareLogEntries, type CoreLogEntry } from '../shared/types'
+
+const MAX_STDERR_LOGS = 200
+const MAX_RECENT_LOGS = 1000
 
 interface PendingCall {
   resolve: (value: unknown) => void
@@ -28,6 +32,13 @@ export class CoreClient extends EventEmitter {
   private mode: 'service' | 'stdio' = 'stdio'
   private shuttingDown = false
   private startPromise: Promise<void> | null = null
+  private desiredLogStream = false
+  private logStreamSeq = 0
+  private hasConnectedOnce = false
+  private stderrLogSeq = 0
+  private stderrRing: Array<CoreLogEntry | undefined> = []
+  private stderrHead = 0
+  private stderrCount = 0
 
   public readonly dataDir: string
   public readonly rulesetDir: string
@@ -101,12 +112,25 @@ export class CoreClient extends EventEmitter {
     const connectedSvc = await this.tryConnectService()
     if (connectedSvc) {
       this.mode = 'service'
-      return
+    } else {
+      // 2. Fallback to JSON-RPC stdio child process
+      await this.spawnStdioCore()
+      this.mode = 'stdio'
     }
 
-    // 2. Fallback to JSON-RPC stdio child process
-    await this.spawnStdioCore()
-    this.mode = 'stdio'
+    const isReconnect = this.hasConnectedOnce
+    this.hasConnectedOnce = true
+    let syncedLogStream = false
+    if (this.desiredLogStream) {
+      syncedLogStream = true
+      await this.sendRawCall('logs/setStream', { enabled: true }, 2500).catch(() => undefined)
+    }
+    if (syncedLogStream && !this.desiredLogStream) {
+      await this.sendRawCall('logs/setStream', { enabled: false }, 2500).catch(() => undefined)
+    }
+    if (isReconnect) {
+      this.emit('event', { method: 'event/coreReconnected', params: { mode: this.mode } })
+    }
   }
 
   private async tryConnectService(): Promise<boolean> {
@@ -199,9 +223,10 @@ export class CoreClient extends EventEmitter {
     child.stderr.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf-8').trim()
       if (text) {
+        const entry = this.recordStderrLog(`[core] ${text}`)
         this.emit('event', {
           method: 'event/log',
-          params: { id: Date.now(), timestampMs: Date.now(), level: 3, message: `[core] ${text}` }
+          params: entry
         })
       }
     })
@@ -251,16 +276,118 @@ export class CoreClient extends EventEmitter {
           pending.resolve(msg.result)
         }
       } else if (msg.method) {
+        if (msg.method === 'event/stats' && this.stderrCount > 0 && msg.params && typeof msg.params === 'object') {
+          const st = msg.params as { logCount?: number }
+          if (typeof st.logCount === 'number') {
+            msg.params = { ...st, logCount: Math.min(MAX_RECENT_LOGS, st.logCount + this.stderrCount) }
+          }
+        }
         this.emit('event', { method: msg.method, params: msg.params })
       }
     })
   }
 
   public async call<T = unknown>(method: string, params?: unknown, timeoutMs = 35000): Promise<T> {
-    if (!this.socket && !this.child) {
+    if (method === 'logs/setStream') {
+      const enabled = Boolean((params as { enabled?: unknown } | undefined)?.enabled)
+      const seq = ++this.logStreamSeq
+      this.desiredLogStream = enabled
+      if (this.startPromise || (!this.socket && !this.child)) {
+        await this.connect()
+      }
+      if (seq !== this.logStreamSeq) {
+        return { enabled: this.desiredLogStream } as T
+      }
+      return this.sendRawCall<T>(method, { enabled: this.desiredLogStream }, timeoutMs)
+    }
+    if (method === 'logs/recent') {
+      try {
+        if (this.startPromise || (!this.socket && !this.child)) {
+          await this.connect()
+        }
+        const recent = await this.sendRawCall<CoreLogEntry[]>(method, params, timeoutMs)
+        return this.mergeStderrLogs(recent) as T
+      } catch (err) {
+        if (this.stderrCount > 0) {
+          this.emit('event', {
+            method: 'event/coreDisconnected',
+            params: { message: err instanceof Error ? err.message : String(err) }
+          })
+          return this.snapshotStderrLogs() as T
+        }
+        throw err
+      }
+    }
+    if (method === 'logs/clear') {
+      const clearWatermark = this.stderrLogSeq
+      if (this.startPromise || (!this.socket && !this.child)) {
+        await this.connect()
+      }
+      const result = await this.sendRawCall<T>(method, params, timeoutMs)
+      this.clearStderrLogsUpTo(clearWatermark)
+      return result
+    }
+    if (this.startPromise || (!this.socket && !this.child)) {
       await this.connect()
     }
     return this.sendRawCall<T>(method, params, timeoutMs)
+  }
+
+  private recordStderrLog(message: string): CoreLogEntry {
+    // Negative monotonic IDs never collide with Go LogHub's positive IDs or same-ms stderr chunks.
+    const entry: CoreLogEntry = {
+      id: --this.stderrLogSeq,
+      timestampMs: Date.now(),
+      level: 3,
+      message
+    }
+    if (this.stderrCount < MAX_STDERR_LOGS) {
+      const idx = (this.stderrHead + this.stderrCount) % MAX_STDERR_LOGS
+      this.stderrRing[idx] = entry
+      this.stderrCount += 1
+    } else {
+      this.stderrRing[this.stderrHead] = entry
+      this.stderrHead = (this.stderrHead + 1) % MAX_STDERR_LOGS
+    }
+    return entry
+  }
+
+  private snapshotStderrLogs(): CoreLogEntry[] {
+    if (this.stderrCount === 0) return []
+    const out = new Array<CoreLogEntry>(this.stderrCount)
+    for (let i = 0; i < this.stderrCount; i++) {
+      out[i] = this.stderrRing[(this.stderrHead + i) % MAX_STDERR_LOGS] as CoreLogEntry
+    }
+    return out
+  }
+
+  private clearStderrLogsUpTo(watermark: number): void {
+    if (this.stderrCount === 0) return
+    const kept: CoreLogEntry[] = []
+    for (let i = 0; i < this.stderrCount; i++) {
+      const entry = this.stderrRing[(this.stderrHead + i) % MAX_STDERR_LOGS]
+      // IDs decrement (-1, -2, ...); entries strictly below watermark arrived AFTER clear began.
+      if (entry && entry.id < watermark) {
+        kept.push(entry)
+      }
+    }
+    this.stderrRing.length = 0
+    this.stderrHead = 0
+    this.stderrCount = 0
+    for (const entry of kept) {
+      this.stderrRing[this.stderrCount] = entry
+      this.stderrCount += 1
+    }
+  }
+
+  private mergeStderrLogs(recent: CoreLogEntry[] | null | undefined): CoreLogEntry[] {
+    const coreLogs = Array.isArray(recent) ? recent : []
+    if (this.stderrCount === 0) {
+      return coreLogs
+    }
+    const merged = [...coreLogs, ...this.snapshotStderrLogs()]
+    merged.sort(compareLogEntries)
+    return merged.length > MAX_RECENT_LOGS ? merged.slice(-MAX_RECENT_LOGS) : merged
   }
 
   private sendRawCall<T = unknown>(method: string, params?: unknown, timeoutMs = 35000): Promise<T> {

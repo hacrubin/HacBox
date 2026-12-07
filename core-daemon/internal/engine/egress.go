@@ -84,7 +84,7 @@ func raceEgressEndpoints(ctx context.Context, client *http.Client, endpoints []e
 				ch <- nil
 				return
 			}
-			req.Header.Set("User-Agent", "HacBox/0.2.3")
+			req.Header.Set("User-Agent", "HacBox/0.2.4")
 			req.Header.Set("Accept", "application/json")
 			resp, err := client.Do(req)
 			if err != nil {

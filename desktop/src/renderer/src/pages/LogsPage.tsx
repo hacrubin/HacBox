@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { PrismPageShell, PrismToolbar } from '@/prism/PrismLayout'
@@ -23,9 +23,12 @@ const LEVEL_NAMES: Record<number, { tag: string; color: string }> = {
 export const LogsPage: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const settings = useAppStore((s) => s.settings)
   const logs = useAppStore((s) => s.logs)
+  const subscribeLogs = useAppStore((s) => s.subscribeLogs)
   const clearLogs = useAppStore((s) => s.clearLogs)
   const goBack = useAppStore((s) => s.goBack)
   const toast = useAppStore((s) => s.toast)
+
+  useEffect(() => subscribeLogs(), [subscribeLogs])
 
   const strings = resolveStrings(settings?.language || 'ZH_CN')
   const [levelFilter, setLevelFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO'>('ALL')

@@ -77,6 +77,12 @@ func newTrafficTracker(android AndroidPlatform) *trafficTracker {
 }
 
 func (t *trafficTracker) buildEntry(metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound, up, down *atomic.Int64, closer io.Closer) *trackedConnection {
+	entry := t.newEntry(metadata, matchedRule, matchOutbound, up, down, closer)
+	t.addEntry(entry)
+	return entry
+}
+
+func (t *trafficTracker) newEntry(metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound, up, down *atomic.Int64, closer io.Closer) *trackedConnection {
 	id := strconv.FormatUint(t.nextID.Add(1), 36)
 	outboundTag := ""
 	if matchOutbound != nil {
@@ -127,10 +133,13 @@ func (t *trafficTracker) buildEntry(metadata adapter.InboundContext, matchedRule
 		download:     down,
 		closer:       closer,
 	}
+	return entry
+}
+
+func (t *trafficTracker) addEntry(entry *trackedConnection) {
 	t.mu.Lock()
 	t.active[entry.id] = entry
 	t.mu.Unlock()
-	return entry
 }
 
 func isDirectOutbound(tag string) bool {
@@ -187,7 +196,7 @@ func (t *trafficTracker) RoutedFlow(ctx context.Context, metadata adapter.Inboun
 	flow := &trackedFlow{
 		tracker: t,
 	}
-	flow.entry = t.buildEntry(metadata, matchedRule, matchOutbound, up, down, flow)
+	flow.entry = t.newEntry(metadata, matchedRule, matchOutbound, up, down, flow)
 	return flow
 }
 
@@ -384,14 +393,24 @@ func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
 func (c *trackedPacketConn) WriterReplaceable() bool { return true }
 
 type trackedFlow struct {
-	tracker *trafficTracker
-	entry   *trackedConnection
-	handle  tun.FlowHandle
-	once    sync.Once
+	tracker  *trafficTracker
+	entry    *trackedConnection
+	mu       sync.Mutex
+	handle   tun.FlowHandle
+	attached bool
+	closed   bool
 }
 
 func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) {
+	f.mu.Lock()
+	if f.closed || f.attached {
+		f.mu.Unlock()
+		return
+	}
 	f.handle = handle
+	f.attached = true
+	f.mu.Unlock()
+	f.tracker.addEntry(f.entry)
 }
 
 func (f *trackedFlow) CountForward(n int) {
@@ -405,17 +424,31 @@ func (f *trackedFlow) CountReverse(n int) {
 func (f *trackedFlow) FlowEstablished() {}
 
 func (f *trackedFlow) CloseFlow(reason tun.FlowCloseReason) {
-	f.once.Do(func() {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	wasAttached := f.attached
+	f.closed = true
+	f.mu.Unlock()
+	if wasAttached {
 		f.tracker.removeEntry(f.entry)
-	})
+	}
 }
 
 func (f *trackedFlow) Close() error {
-	if f.handle != nil {
-		f.handle.CloseFlow()
+	f.mu.Lock()
+	handle := f.handle
+	alreadyClosed := f.closed
+	wasAttached := f.attached
+	f.closed = true
+	f.mu.Unlock()
+	if handle != nil {
+		handle.CloseFlow()
 	}
-	f.once.Do(func() {
+	if !alreadyClosed && wasAttached {
 		f.tracker.removeEntry(f.entry)
-	})
+	}
 	return nil
 }

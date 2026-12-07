@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -64,7 +65,10 @@ func (e *Engine) UrlTestBatch(
 		case <-batchCtx.Done():
 		}
 	}()
-	defer cancel()
+	defer func() {
+		cancel()
+		debug.FreeOSMemory()
+	}()
 
 	opts, err := parseSingBoxOptions(batchCtx, configJson)
 	if err != nil {

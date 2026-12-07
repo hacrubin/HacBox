@@ -67,10 +67,11 @@ type ServiceEndpointFile struct {
 }
 
 type clientConn struct {
-	mu     sync.Mutex
-	writer io.Writer
-	closer io.Closer
-	authed bool
+	mu        sync.Mutex
+	writer    io.Writer
+	closer    io.Closer
+	authed    bool
+	logStream atomic.Bool
 }
 
 func (c *clientConn) send(v any) error {
@@ -152,7 +153,7 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 	}
 
 	eng.LogHub().SetListener(func(entry model.CoreLogEntry) {
-		srv.broadcast("event/log", entry)
+		srv.broadcastLog(entry)
 	})
 
 	go srv.monitorLoop()
@@ -238,7 +239,41 @@ func (s *Server) addClient(c *clientConn) {
 func (s *Server) removeClient(c *clientConn) {
 	s.clientsMu.Lock()
 	delete(s.clients, c)
+	s.syncLogStreamGateLocked()
 	s.clientsMu.Unlock()
+}
+
+func (s *Server) setClientLogStream(c *clientConn, enabled bool) {
+	s.clientsMu.Lock()
+	c.logStream.Store(enabled)
+	s.syncLogStreamGateLocked()
+	s.clientsMu.Unlock()
+}
+
+func (s *Server) syncLogStreamGateLocked() {
+	anySubscribed := false
+	for c := range s.clients {
+		if (!s.requireAuth || c.authed) && c.logStream.Load() {
+			anySubscribed = true
+			break
+		}
+	}
+	s.engine.LogHub().SetStreamEnabled(anySubscribed)
+}
+
+func (s *Server) broadcastLog(entry model.CoreLogEntry) {
+	notif := Notification{JSONRPC: "2.0", Method: "event/log", Params: entry}
+	s.clientsMu.RLock()
+	var targets []*clientConn
+	for c := range s.clients {
+		if (!s.requireAuth || c.authed) && c.logStream.Load() {
+			targets = append(targets, c)
+		}
+	}
+	s.clientsMu.RUnlock()
+	for _, c := range targets {
+		_ = c.send(notif)
+	}
 }
 
 func (s *Server) broadcast(method string, params any) {
@@ -280,10 +315,12 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 				}
 				_ = json.Unmarshal(req.Params, &p)
 				if p.Token == s.authToken || req.Token == s.authToken {
+					s.clientsMu.Lock()
 					cc.authed = true
 					if p.UserSID != "" && s.userSID == "" {
 						s.userSID = p.UserSID
 					}
+					s.clientsMu.Unlock()
 					_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"ok": true}})
 					continue
 				}
@@ -293,6 +330,18 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 				_ = cc.closer.Close()
 			}
 			return fmt.Errorf("unauthorized client")
+		}
+
+		if req.Method == "logs/setStream" {
+			// Handle synchronously inside the stream reader loop to preserve strict FIFO ordering
+			// across rapid toggle sequences (e.g. React StrictMode mount/unmount/remount).
+			var p struct {
+				Enabled bool `json:"enabled"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			s.setClientLogStream(cc, p.Enabled)
+			_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"enabled": p.Enabled}})
+			continue
 		}
 
 		wg.Add(1)

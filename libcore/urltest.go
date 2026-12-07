@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -174,6 +175,7 @@ func UrlTestBatch(
 			batchCancel = nil
 		}
 		batchMu.Unlock()
+		debug.FreeOSMemory()
 	}()
 
 	opts, err := parseSingBoxOptions(batchCtx, configJson)

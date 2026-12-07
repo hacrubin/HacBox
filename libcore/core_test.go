@@ -2,6 +2,7 @@ package libcore
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,13 +11,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 )
 
 func TestSingBox1146GeneratedConfigs(t *testing.T) {
@@ -598,6 +604,8 @@ func TestPowerOptimizations_MetricsRingLogAndLazyOwner(t *testing.T) {
 	hub.SetStreamEnabled(false)
 	hub.WriteMessage(log.LevelInfo, "\x1b[32mINFO[0012] hello world\x1b[0m")
 	hub.WriteMessage(log.LevelWarn, "WARN[0003] plain warn")
+	hub.WriteMessage(log.LevelDebug, "DEBUG[0004] filtered debug")
+	hub.WriteMessage(log.LevelTrace, "TRACE[0005] filtered trace")
 	if got := mock.logCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 JNI log callbacks when stream disabled, got %d", got)
 	}
@@ -664,9 +672,270 @@ func TestPowerOptimizations_MetricsRingLogAndLazyOwner(t *testing.T) {
 		t.Fatalf("expected cached owner lookup (still 1 call), got %d", mock.ownerCalls.Load())
 	}
 
-	// Verify pause/wake hooks are safe when core is idle
+	// Verify RoutedFlow defers map registration until AttachFlow (matching upstream sing-box).
+	unattached := tracker.RoutedFlow(nil, meta, nil, nil)
+	if tracker.Count() != 1 {
+		t.Fatalf("unattached RoutedFlow must not enter active map, got count=%d", tracker.Count())
+	}
+	unattached.AttachFlow(nil)
+	if tracker.Count() != 2 {
+		t.Fatalf("attached RoutedFlow should enter active map, got count=%d", tracker.Count())
+	}
+	unattached.CloseFlow(0)
+	if tracker.Count() != 1 {
+		t.Fatalf("closed RoutedFlow should be removed from active map, got count=%d", tracker.Count())
+	}
+
+	// Verify SetDefaultInterface populates androidInterfaceMonitor without nil error state.
+	SetDefaultInterface("wlan0", 12)
+	mon := bridge.CreateDefaultInterfaceMonitor(nil)
+	if iface := mon.DefaultInterface(); iface == nil || iface.Name != "wlan0" || iface.Index != 12 {
+		t.Fatalf("unexpected default interface: %+v", iface)
+	}
+	SetDefaultInterface("", 0)
+	if iface := mon.DefaultInterface(); iface != nil {
+		t.Fatalf("expected cleared default interface, got %+v", iface)
+	}
+
+	// Verify pause/wake/trim hooks are safe when core is idle
 	DevicePause()
 	DeviceWake()
 	NetworkPause()
 	NetworkWake()
+	TrimMemory()
+
+	// Verify Start does NOT instantiate duplicate upstream trafficcontrol.Manager
+	tmpDir := t.TempDir()
+	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	SetDefaultInterface("wlan0", 7)
+	defer SetDefaultInterface("", 0)
+	minimalCfg := `{"log":{"level":"info"},"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
+	if err := Start(minimalCfg, -1, nil); err != nil {
+		t.Fatalf("Start minimal config: %v", err)
+	}
+	coreMu.Lock()
+	dupMgr := service.PtrFromContext[trafficcontrol.Manager](mainCtx)
+	noClashMode := service.PtrFromContext[clashmode.Manager](mainCtx)
+	coreMu.Unlock()
+	_ = Stop()
+	if dupMgr != nil {
+		t.Fatalf("expected no duplicate upstream trafficcontrol.Manager in box context")
+	}
+	if noClashMode != nil {
+		t.Fatalf("expected no clashmode.Manager when config has no clash_mode rules")
+	}
+
+	// Verify clash_mode rules keep working without experimental.clash_api and still omit trafficcontrol.Manager
+	clashModeCfg := `{"log":{"level":"info"},"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"clash_mode":"Rule","action":"reject"}],"final":"direct"}}`
+	if err := Start(clashModeCfg, -1, nil); err != nil {
+		t.Fatalf("Start clash_mode config: %v", err)
+	}
+	coreMu.Lock()
+	cmMgr := service.PtrFromContext[clashmode.Manager](mainCtx)
+	dupMgr2 := service.PtrFromContext[trafficcontrol.Manager](mainCtx)
+	preMatch := mainBox.Router().PreMatch(adapter.InboundContext{
+		Network:     "tcp",
+		Destination: M.ParseSocksaddrHostPort("1.1.1.1", 443),
+	}, nil)
+	coreMu.Unlock()
+	_ = Stop()
+	if dupMgr2 != nil {
+		t.Fatalf("expected no duplicate trafficcontrol.Manager even with clash_mode rule")
+	}
+	if cmMgr == nil || cmMgr.Mode() != "Rule" {
+		t.Fatalf("expected clashmode.Manager with default Mode=Rule, got %+v", cmMgr)
+	}
+	if preMatch.Action != adapter.PreMatchReject {
+		t.Fatalf("expected clash_mode=Rule reject rule to match (PreMatchReject), got %v", preMatch.Action)
+	}
+}
+
+func TestLibcoreImplicitCacheAndPersistedClashMode(t *testing.T) {
+	var failUpstream atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failUpstream.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":3,"rules":[{"domain":["cached.example"]}]}`))
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	SetDefaultInterface("wlan0", 7)
+	defer SetDefaultInterface("", 0)
+
+	// 1. Omitting experimental.cache_file preserves remote rule-set caching (HTTP 503 fallback)
+	//    and selector persistence across restart.
+	cfg := fmt.Sprintf(`{
+		"log":{"level":"info"},
+		"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],
+		"outbounds":[
+			{"type":"selector","tag":"sel","outbounds":["out-a","out-b"],"default":"out-a"},
+			{"type":"direct","tag":"out-a"},
+			{"type":"direct","tag":"out-b"}
+		],
+		"route":{
+			"rule_set":[{"type":"remote","tag":"rs-test","format":"source","url":"%s/rs.json","download_detour":"out-a"}],
+			"rules":[{"rule_set":["rs-test"],"action":"route","outbound":"sel"}],
+			"final":"sel"
+		}
+	}`, srv.URL)
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	if err := SelectOutbound("sel", "out-b"); err != nil {
+		_ = Stop()
+		t.Fatalf("SelectOutbound(sel, out-b): %v", err)
+	}
+	_ = Stop()
+
+	failUpstream.Store(true)
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("second Start should fall back to cached rule-set on HTTP 503, got: %v", err)
+	}
+	coreMu.Lock()
+	groups := coreruntime.SnapshotGroups(mainBox, mainCtx)
+	coreMu.Unlock()
+	_ = Stop()
+	if len(groups) != 1 || groups[0].Tag != "sel" || groups[0].Selected != "out-b" {
+		t.Fatalf("expected persisted selector sel=out-b across restart, got %+v", groups)
+	}
+
+	// 2. Persisted "Global" clash_mode in cache.db is restored when clash_api is absent.
+	modeDir := t.TempDir()
+	if err := Setup(modeDir, modeDir, modeDir); err != nil {
+		t.Fatalf("Setup(modeDir): %v", err)
+	}
+	modeCfg := `{
+		"log":{"level":"info"},
+		"experimental":{"cache_file":{"enabled":true}},
+		"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],
+		"outbounds":[{"type":"direct","tag":"direct"}],
+		"route":{"rules":[{"clash_mode":"Global","action":"reject"}],"final":"direct"}
+	}`
+	if err := Start(modeCfg, -1, nil); err != nil {
+		t.Fatalf("seed mode Start: %v", err)
+	}
+	coreMu.Lock()
+	cf := service.FromContext[adapter.CacheFile](mainCtx)
+	coreMu.Unlock()
+	if cf == nil {
+		_ = Stop()
+		t.Fatal("expected adapter.CacheFile")
+	}
+	if err := cf.StoreMode("Global"); err != nil {
+		_ = Stop()
+		t.Fatalf("StoreMode(Global): %v", err)
+	}
+	_ = Stop()
+
+	if err := Start(modeCfg, -1, nil); err != nil {
+		t.Fatalf("restart mode Start: %v", err)
+	}
+	coreMu.Lock()
+	dup := service.PtrFromContext[trafficcontrol.Manager](mainCtx)
+	cm := service.PtrFromContext[clashmode.Manager](mainCtx)
+	preMatch := mainBox.Router().PreMatch(adapter.InboundContext{
+		Network:     "tcp",
+		Destination: M.ParseSocksaddrHostPort("1.1.1.1", 443),
+	}, nil)
+	coreMu.Unlock()
+	_ = Stop()
+	if dup != nil {
+		t.Fatal("expected no duplicate trafficcontrol.Manager")
+	}
+	if cm == nil || cm.Mode() != "Global" {
+		t.Fatalf("expected restored clashmode.Manager Mode=Global, got %+v", cm)
+	}
+	if preMatch.Action != adapter.PreMatchReject {
+		t.Fatalf("expected clash_mode=Global reject rule to match (PreMatchReject), got %v", preMatch.Action)
+	}
+
+	// 3. Synthetic internal initializer service type must not be constructible from user JSON.
+	badCfg := `{"services":[{"type":"__hacbox_clash_mode_init","tag":"forbidden"}],"outbounds":[{"type":"direct","tag":"direct"}]}`
+	if err := CheckConfig(badCfg); err == nil {
+		t.Fatal("expected CheckConfig to reject internal __hacbox_clash_mode_init service type")
+	}
+}
+
+func TestLibcoreIsRunningNonBlockingDuringSlowStart(t *testing.T) {
+	reqArrived := make(chan struct{})
+	releaseResp := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(reqArrived) })
+		<-releaseResp
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":3,"rules":[{"domain":["slow.example"]}]}`))
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	SetDefaultInterface("wlan0", 7)
+	defer SetDefaultInterface("", 0)
+
+	cfg := fmt.Sprintf(`{
+		"log":{"level":"info"},
+		"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],
+		"outbounds":[{"type":"direct","tag":"direct"}],
+		"route":{
+			"rule_set":[{"type":"remote","tag":"rs-slow","format":"source","url":"%s/rs.json","download_detour":"direct"}],
+			"rules":[{"rule_set":["rs-slow"],"action":"route","outbound":"direct"}],
+			"final":"direct"
+		}
+	}`, srv.URL)
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- Start(cfg, -1, nil)
+	}()
+
+	select {
+	case <-reqArrived:
+	case <-time.After(5 * time.Second):
+		close(releaseResp)
+		t.Fatal("timed out waiting for Start to fetch slow remote rule-set")
+	}
+
+	isRunningCh := make(chan bool, 1)
+	go func() {
+		isRunningCh <- IsRunning()
+	}()
+	select {
+	case running := <-isRunningCh:
+		if running {
+			close(releaseResp)
+			<-startDone
+			_ = Stop()
+			t.Fatal("expected IsRunning()=false while Start() is still blocked on initial rule-set fetch")
+		}
+	case <-time.After(250 * time.Millisecond):
+		close(releaseResp)
+		<-startDone
+		_ = Stop()
+		t.Fatal("IsRunning() blocked on coreMu while Start() waited for slow remote rule-set")
+	}
+
+	close(releaseResp)
+	if err := <-startDone; err != nil {
+		t.Fatalf("Start failed after unblocking rule-set: %v", err)
+	}
+	if !IsRunning() {
+		_ = Stop()
+		t.Fatal("expected IsRunning()=true after Start() succeeded")
+	}
+	_ = Stop()
+	if IsRunning() {
+		t.Fatal("expected IsRunning()=false after Stop()")
+	}
 }

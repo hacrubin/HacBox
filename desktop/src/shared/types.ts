@@ -340,6 +340,7 @@ export interface CoreStatsSnapshot {
   activeConnections: number
   memoryBytes: number
   goroutines: number
+  logCount?: number
 }
 
 export interface ActiveConnection {
@@ -363,6 +364,17 @@ export interface CoreLogEntry {
   timestampMs: number
   level: number
   message: string
+}
+
+/**
+ * Deterministic total ordering for merged Go LogHub entries (positive monotonic IDs)
+ * and Electron main-process `[core]` stderr entries (negative decrementing IDs: -1 older than -2).
+ */
+export function compareLogEntries(a: CoreLogEntry, b: CoreLogEntry): number {
+  if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs
+  if (a.id < 0 && b.id < 0) return b.id - a.id
+  if (a.id >= 0 && b.id >= 0) return a.id - b.id
+  return a.id >= 0 ? -1 : 1
 }
 
 export interface EgressIpInfo {

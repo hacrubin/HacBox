@@ -280,6 +280,7 @@ func BuildRuntimeConfigWithTopology(
 			"auto_route":   true,
 			"strict_route": settings.StrictRoute,
 			"stack":        stack,
+			"udp_timeout":  "1m",
 		}
 		if runtime.GOOS == "windows" {
 			tunObj["interface_name"] = "HacBoxTUN"
@@ -289,11 +290,15 @@ func BuildRuntimeConfigWithTopology(
 				"10.0.0.0/8",
 				"100.64.0.0/10",
 				"169.254.0.0/16",
+				"172.16.0.0/15",
+				"172.18.0.0/16",
+				"172.20.0.0/14",
+				"172.24.0.0/13",
 				"192.168.0.0/16",
 				"224.0.0.0/4",
 			}
 			if tunIPv6 {
-				excludes = append(excludes, "fe80::/10")
+				excludes = append(excludes, "fe80::/10", "ff00::/8")
 			}
 			tunObj["route_exclude_address"] = excludes
 		}

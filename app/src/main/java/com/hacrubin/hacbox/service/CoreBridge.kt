@@ -65,6 +65,14 @@ object CoreBridge {
         runCatching { Libcore.networkWake() }
     }
 
+    fun setDefaultInterface(name: String, index: Int) {
+        runCatching { Libcore.setDefaultInterface(name, index) }
+    }
+
+    fun trimMemory() {
+        runCatching { Libcore.trimMemory() }
+    }
+
     fun setLogStreamEnabled(enabled: Boolean) {
         runCatching { Libcore.setLogStreamEnabled(enabled) }
     }

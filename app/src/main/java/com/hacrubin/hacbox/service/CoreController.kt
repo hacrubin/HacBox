@@ -39,6 +39,94 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+internal class StartupSelectionCoordinator {
+    private val lock = Any()
+    private val pending = LinkedHashMap<String, String>()
+    private var startupSelectionsApplied = false
+
+    fun onStarting() {
+        synchronized(lock) {
+            pending.clear()
+            startupSelectionsApplied = false
+        }
+    }
+
+    fun onStopped() {
+        synchronized(lock) {
+            pending.clear()
+            startupSelectionsApplied = false
+        }
+    }
+
+    fun applyStartupSelections(
+        desiredSelections: Map<String, String>,
+        apply: (Map<String, String>) -> Unit,
+    ) {
+        synchronized(lock) {
+            val effective = if (pending.isEmpty()) {
+                desiredSelections
+            } else {
+                desiredSelections + pending
+            }
+            pending.clear()
+            try {
+                if (effective.isNotEmpty()) {
+                    apply(effective)
+                }
+            } finally {
+                startupSelectionsApplied = true
+            }
+        }
+    }
+
+    fun trySelectLiveBeforePersist(
+        groupTag: String,
+        targetTag: String,
+        coreState: () -> CoreState,
+        isRunning: () -> Boolean,
+        selectLive: (String, String) -> Result<Unit>,
+    ): Result<Boolean> = synchronized(lock) {
+        if (!isRunning()) {
+            return Result.success(false)
+        }
+        val res = selectLive(groupTag, targetTag)
+        if (res.isFailure) {
+            return Result.failure(res.exceptionOrNull() ?: IllegalStateException("selectOutbound failed"))
+        }
+        if (coreState() == CoreState.STARTING && !startupSelectionsApplied) {
+            pending[groupTag] = targetTag
+        }
+        Result.success(true)
+    }
+
+    fun recordPendingOrSelectLiveAfterPersist(
+        groupTag: String,
+        targetTag: String,
+        coreState: () -> CoreState,
+        isRunning: () -> Boolean,
+        selectLive: (String, String) -> Result<Unit>,
+    ): Result<Boolean> = synchronized(lock) {
+        if (isRunning()) {
+            val res = selectLive(groupTag, targetTag)
+            if (res.isFailure) {
+                return Result.failure(res.exceptionOrNull() ?: IllegalStateException("selectOutbound failed"))
+            }
+            if (coreState() == CoreState.STARTING && !startupSelectionsApplied) {
+                pending[groupTag] = targetTag
+            }
+            return Result.success(true)
+        }
+        if (coreState() == CoreState.STARTING && !startupSelectionsApplied) {
+            pending[groupTag] = targetTag
+        }
+        Result.success(false)
+    }
+
+    internal fun pendingSnapshot(): Map<String, String> = synchronized(lock) {
+        LinkedHashMap(pending)
+    }
+}
+
 class CoreController(
     private val repository: HacBoxRepository,
 ) {
@@ -149,6 +237,7 @@ class CoreController(
     private val pendingEgressResync = AtomicBoolean(false)
     private val networkMonitorBound = AtomicBoolean(false)
     private val networkBaselineSeen = AtomicBoolean(false)
+    private val selectionCoordinator = StartupSelectionCoordinator()
 
     val coreVersion: String by lazy { CoreBridge.version() }
     val singBoxVersion: String by lazy { CoreBridge.singBoxVersion() }
@@ -425,12 +514,15 @@ class CoreController(
                 )
             }
             routeEpoch.incrementAndGet()
-            if (_coreState.value == CoreState.RUNNING) {
+            val curState = _coreState.value
+            if (curState == CoreState.RUNNING) {
                 val target = repository.getProfile(profileId)
                 val hotSwitched = target != null && tryHotSwitchPrimaryNode(target)
                 if (!hotSwitched) {
                     HacBoxVpnService.startService(context, HacBoxVpnService.ACTION_RELOAD)
                 }
+            } else if (curState == CoreState.STARTING) {
+                HacBoxVpnService.startService(context, HacBoxVpnService.ACTION_RELOAD)
             }
         }
     }
@@ -466,7 +558,7 @@ class CoreController(
             if (outboundChanged) {
                 routeEpoch.incrementAndGet()
             }
-            if (outboundChanged && _coreState.value == CoreState.RUNNING) {
+            if (outboundChanged && (_coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING)) {
                 HacBoxVpnService.startService(context, HacBoxVpnService.ACTION_RELOAD)
             }
             onResult(chosen)
@@ -480,7 +572,7 @@ class CoreController(
             if (prev != mode) {
                 routeEpoch.incrementAndGet()
             }
-            if (_coreState.value == CoreState.RUNNING) {
+            if (_coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING) {
                 HacBoxVpnService.startService(context, HacBoxVpnService.ACTION_RELOAD)
             } else if (prev != mode) {
                 refreshEgressIp(force = false, delayMs = 0L)
@@ -1023,7 +1115,6 @@ class CoreController(
         }
         val targetSubId = if (subGroupId > 0L) subGroupId else activeSubId
         val originId = repository.effectiveOriginGroupIdForSub(targetSubId)
-        val running = CoreBridge.isRunning()
 
         // Browsing a different subscription -> activate that subscription and reload core with new selection.
         if (subGroupId > 0L && subGroupId != activeSubId) {
@@ -1046,18 +1137,42 @@ class CoreController(
                 repository.settings.update { it.copy(selectedGroupId = subGroupId) }
             }
             routeEpoch.incrementAndGet()
-            if (running && context != null) {
-                HacBoxVpnService.startService(context.applicationContext, HacBoxVpnService.ACTION_RELOAD)
+            val shouldReload = shouldReloadAfterCrossSubscriptionSwitch(
+                coreState = _coreState.value,
+                isRunningNow = CoreBridge.isRunning(),
+            )
+            if (shouldReload && context != null) {
+                HacBoxVpnService.startService(context.applicationContext ?: context, HacBoxVpnService.ACTION_RELOAD)
             }
             return@withContext Result.success(Unit)
         }
 
-        if (running) {
-            val res = CoreBridge.selectOutbound(groupTag, targetTag)
-            if (res.isFailure) return@withContext res
+        val preRes = selectionCoordinator.trySelectLiveBeforePersist(
+            groupTag = groupTag,
+            targetTag = targetTag,
+            coreState = { _coreState.value },
+            isRunning = CoreBridge::isRunning,
+            selectLive = CoreBridge::selectOutbound,
+        )
+        if (preRes.isFailure) {
+            return@withContext Result.failure(preRes.exceptionOrNull() ?: IllegalStateException("selectOutbound failed"))
         }
+        var appliedLive = preRes.getOrDefault(false)
         repository.updatePolicyGroupSelection(groupTag, persistedRef, originId)
-        if (running) {
+        if (!appliedLive) {
+            val postRes = selectionCoordinator.recordPendingOrSelectLiveAfterPersist(
+                groupTag = groupTag,
+                targetTag = targetTag,
+                coreState = { _coreState.value },
+                isRunning = CoreBridge::isRunning,
+                selectLive = CoreBridge::selectOutbound,
+            )
+            if (postRes.isFailure) {
+                return@withContext Result.failure(postRes.exceptionOrNull() ?: IllegalStateException("selectOutbound failed"))
+            }
+            appliedLive = postRes.getOrDefault(false)
+        }
+        if (appliedLive) {
             val snaps = CoreBridge.getOutboundGroups()
             _runtimeGroups.value = snaps
             val targetTagToWatch = _egressTargetGroupTag.value
@@ -1087,7 +1202,13 @@ class CoreController(
         val (effectiveGroups, _) = repository.effectivePolicyGroupsForSub(profile.groupId)
         val primary = effectiveGroups.firstOrNull { !it.hidden } ?: effectiveGroups.firstOrNull() ?: return@withContext false
         if (!primary.type.equals("selector", ignoreCase = true)) return@withContext false
-        val ok = CoreBridge.selectOutbound(primary.tag, "node_${profile.id}").isSuccess
+        val ok = selectionCoordinator.trySelectLiveBeforePersist(
+            groupTag = primary.tag,
+            targetTag = "node_${profile.id}",
+            coreState = { _coreState.value },
+            isRunning = CoreBridge::isRunning,
+            selectLive = CoreBridge::selectOutbound,
+        ).getOrDefault(false)
         if (ok) {
             repository.updatePolicyGroupSelection(primary.tag, "node:${profile.id}", primary.originGroupId)
             _activeProfileId.value = profile.id
@@ -1196,7 +1317,12 @@ class CoreController(
 
     // ---- Callbacks from HacBoxVpnService ----
 
+    internal fun applyStartupSelections(desiredSelections: Map<String, String>) {
+        selectionCoordinator.applyStartupSelections(desiredSelections, CoreBridge::applyOutboundSelections)
+    }
+
     internal fun onServiceStarting() {
+        selectionCoordinator.onStarting()
         _coreState.value = CoreState.STARTING
     }
 
@@ -1224,6 +1350,7 @@ class CoreController(
     }
 
     internal fun onServiceStopped() {
+        selectionCoordinator.onStopped()
         val wasAlreadyStopped = _coreState.value == CoreState.STOPPED
         _coreState.value = CoreState.STOPPED
         _activeProfileName.value = ""
@@ -1281,11 +1408,18 @@ class CoreController(
     }
 
     companion object {
-        private const val MAX_LOG_ENTRIES = 3000
+        private const val MAX_LOG_ENTRIES = 1000
         private const val EGRESS_CONFIRM_RETRY_MS = 1200L
         private const val EGRESS_RESUME_STALE_MS = 60_000L
         private const val LINK_CHANGE_DEBOUNCE_MS = 1_200L
         private val EGRESS_RECHECK_DELAYS_MS = longArrayOf(15_000L, 45_000L)
+
+        internal fun shouldReloadAfterCrossSubscriptionSwitch(
+            coreState: CoreState,
+            isRunningNow: Boolean,
+        ): Boolean = coreState == CoreState.RUNNING ||
+            coreState == CoreState.STARTING ||
+            (coreState != CoreState.STOPPING && isRunningNow)
     }
 
     internal fun appendLog(level: Int, message: String) {

@@ -766,7 +766,7 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
   const phase = updateState?.phase || 'IDLE'
   const checking = phase === 'CHECKING'
   const release = updateState?.release || null
-  const currentVersion = updateState?.currentVersion || meta?.appVersion || '0.2.3'
+  const currentVersion = updateState?.currentVersion || meta?.appVersion || '0.2.4'
   const currentCoreVersion = status?.singBoxVersion || '1.14.6'
 
   const majorMinor = (() => {

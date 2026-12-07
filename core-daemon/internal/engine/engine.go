@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
@@ -15,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	singjson "github.com/sagernet/sing/common/json"
@@ -32,6 +35,7 @@ type Engine struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	pauseMgr   pause.Manager
+	trimTimer  *time.Timer
 	tracker    *TrafficTracker
 	logHub     *LogHub
 	primaryTag string
@@ -59,8 +63,15 @@ func (e *Engine) LogHub() *LogHub {
 	return e.logHub
 }
 
+func nullLogOutput() string {
+	if runtime.GOOS == "windows" {
+		return `\\.\NUL`
+	}
+	return "/dev/null"
+}
+
 func (e *Engine) newBaseContext() context.Context {
-	ctx := context.Background()
+	ctx := service.ContextWithDefaultRegistry(context.Background())
 	wd := e.workingDir
 	td := e.tempDir
 	if wd == "" {
@@ -78,7 +89,7 @@ func (e *Engine) newBaseContext() context.Context {
 		outboundgroup.NewOutboundRegistry(),
 		include.EndpointRegistry(),
 		include.DNSTransportRegistry(),
-		include.ServiceRegistry(),
+		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),
 	)
 }
@@ -128,17 +139,39 @@ func (e *Engine) Start(configJson string) error {
 		opts.Log = &option.LogOptions{}
 	}
 	opts.Log.DisableColor = true
+	if opts.Log.Output == "" {
+		opts.Log.Output = nullLogOutput()
+	}
+	maxLogLevel := log.LevelInfo
+	if opts.Log.Level != "" {
+		if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {
+			maxLogLevel = parsed
+		}
+	}
+	e.logHub.SetMaxLevel(maxLogLevel)
+
+	coreruntime.EnsureImplicitCacheFile(&opts)
 
 	// Desktop runs without an Android PlatformInterface override so sing-box uses
 	// native Windows/macOS TUN, DefaultInterfaceMonitor, and OS process searcher!
+	// Omit PlatformLogWriter from box.Options so sing-box skips spawning an unused duplicate
+	// trafficcontrol.Manager (1000 closed connection metadata cache).
 	instance, err := box.New(box.Options{
-		Context:           ctx,
-		Options:           opts,
-		PlatformLogWriter: e.logHub,
+		Context: ctx,
+		Options: opts,
 	})
 	if err != nil {
 		cancel()
 		return E.Cause(err, "create sing-box instance")
+	}
+	lf := service.FromContext[log.Factory](ctx)
+	if lf != nil {
+		lf.AttachPlatformWriter(e.logHub)
+	}
+	if err := coreruntime.AttachClashModeIfNeeded(ctx, opts, lf); err != nil {
+		_ = instance.Close()
+		cancel()
+		return E.Cause(err, "attach clash mode manager")
 	}
 
 	tracker := NewTrafficTracker()
@@ -155,6 +188,11 @@ func (e *Engine) Start(configJson string) error {
 	e.cancel = cancel
 	e.pauseMgr = service.FromContext[pause.Manager](ctx)
 	e.tracker = tracker
+	e.trimTimer = time.AfterFunc(10*time.Second, func() {
+		if ctx.Err() == nil {
+			debug.FreeOSMemory()
+		}
+	})
 	return nil
 }
 
@@ -179,11 +217,16 @@ func (e *Engine) stopLocked() error {
 		e.cancel()
 		e.cancel = nil
 	}
+	if e.trimTimer != nil {
+		e.trimTimer.Stop()
+		e.trimTimer = nil
+	}
 	e.ctx = nil
 	e.pauseMgr = nil
 	e.tracker = nil
 	e.primaryTag = ""
 	runtime.GC()
+	debug.FreeOSMemory()
 	return firstErr
 }
 
@@ -307,11 +350,16 @@ func (e *Engine) IsOutboundDirect(preferredTag string) bool {
 
 func (e *Engine) DevicePause() {
 	e.mu.Lock()
+	inst := e.box
 	pm := e.pauseMgr
 	e.mu.Unlock()
+	if inst != nil {
+		inst.CloseIdleConnections()
+	}
 	if pm != nil {
 		pm.DevicePause()
 	}
+	debug.FreeOSMemory()
 }
 
 func (e *Engine) DeviceWake() {
@@ -343,6 +391,7 @@ func (e *Engine) Stats() model.CoreStatsSnapshot {
 		Running:     running,
 		MemoryBytes: coreruntime.ReadMemoryUsageBytes(),
 		Goroutines:  runtime.NumGoroutine(),
+		LogCount:    e.logHub.Count(),
 	}
 	if tracker != nil {
 		pu, pd, du, dd := tracker.TotalsSplit()

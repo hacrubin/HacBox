@@ -302,7 +302,7 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             valueText={
               updateState?.hasUpdate && updateState.release
                 ? updateState.release.latestTag
-                : `v${meta?.appVersion || '0.2.3'}`
+                : `v${meta?.appVersion || '0.2.4'}`
             }
             onClick={() => openSubPage('updates')}
           />

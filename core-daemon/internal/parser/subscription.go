@@ -47,7 +47,7 @@ func FetchSubscription(ctx context.Context, rawURL string, proxyPort int) (*Subs
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "clash-verge/v2.2.3 mihomo/1.19 sing-box/1.14.6 HacBox/0.2.3")
+	req.Header.Set("User-Agent", "clash-verge/v2.2.3 mihomo/1.19 sing-box/1.14.6 HacBox/0.2.4")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
