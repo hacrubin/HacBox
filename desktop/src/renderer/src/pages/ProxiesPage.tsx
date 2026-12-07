@@ -1,0 +1,1367 @@
+import React, { useCallback, useMemo, useState } from 'react'
+import { resolveStrings } from '@/i18n/strings'
+import { HacIcon, type HacGlyph } from '@/prism/HacIcon'
+import { PrismFluidGrid, PrismPageShell, PrismToolbar } from '@/prism/PrismLayout'
+import {
+  PrismCard,
+  PrismDialog,
+  PrismPillButton,
+  PrismPopoverMenu,
+  PrismSearchBar,
+  PrismSelect,
+  PrismSwitch,
+  PrismTextField,
+  PrismTopIconButton
+} from '@/prism/PrismKit'
+import { ChainEditorDialog } from '@/components/ChainEditorDialog'
+import {
+  buildDesktopPolicyModels,
+  PolicyGroupEditorDialog,
+  PolicyGroupsPanel,
+  QuietLatencySpan,
+  stripLeadingGroupEmoji
+} from '@/components/PolicyGroupsPanel'
+import { resolveActiveGroupId, useAppStore } from '@/store/useAppStore'
+import { protocolShortTag } from '@/utils/format'
+import type { PolicyGroup, ProxyConfig, ProxyProfile, ProxyProtocol } from '@shared/types'
+
+const PROTOCOLS: ProxyProtocol[] = [
+  'VLESS',
+  'VMESS',
+  'SHADOWSOCKS',
+  'TROJAN',
+  'HYSTERIA2',
+  'HYSTERIA',
+  'TUIC',
+  'ANYTLS',
+  'SHADOWTLS',
+  'SSH',
+  'SNELL',
+  'WIREGUARD',
+  'SOCKS5',
+  'HTTP',
+  'CUSTOM'
+]
+
+function emptyProfile(groupId: number): ProxyProfile {
+  return {
+    id: 0,
+    groupId,
+    name: '',
+    protocol: 'VLESS',
+    config: {
+      protocol: 'VLESS',
+      server: '',
+      serverPort: 443,
+      uuid: '',
+      password: '',
+      method: 'aes-256-gcm',
+      security: 'auto',
+      transport: 'tcp',
+      tlsEnabled: true,
+      sni: '',
+      packetEncoding: 'xudp',
+      congestionControl: 'bbr',
+      udpRelayMode: 'native',
+      wgLocalAddresses: ['10.0.0.2/32'],
+      wgMtu: 1280
+    },
+    latencyMs: -1,
+    orderIndex: 0,
+    createdAt: 0,
+    txBytes: 0,
+    rxBytes: 0
+  }
+}
+
+export const ProxiesPage: React.FC = () => {
+  const settings = useAppStore((s) => s.settings)
+  const status = useAppStore((s) => s.status)
+  const groups = useAppStore((s) => s.groups)
+  const profiles = useAppStore((s) => s.profiles)
+  const policyGroups = useAppStore((s) => s.policyGroups)
+  const runtimeGroups = useAppStore((s) => s.runtimeGroups)
+  const testingIds = useAppStore((s) => s.testingProfileIds)
+  const testingGroupTags = useAppStore((s) => s.testingGroupTags)
+  const focusedPolicyGroupTag = useAppStore((s) => s.focusedPolicyGroupTag)
+  const setFocusedPolicyGroupTag = useAppStore((s) => s.setFocusedPolicyGroupTag)
+  const selectProfile = useAppStore((s) => s.selectProfile)
+  const saveProfile = useAppStore((s) => s.saveProfile)
+  const deleteProfile = useAppStore((s) => s.deleteProfile)
+  const importText = useAppStore((s) => s.importText)
+  const testProfiles = useAppStore((s) => s.testProfiles)
+  const clearLatencies = useAppStore((s) => s.clearLatencies)
+  const deleteTimedOut = useAppStore((s) => s.deleteTimedOut)
+  const savePolicyGroup = useAppStore((s) => s.savePolicyGroup)
+  const deletePolicyGroup = useAppStore((s) => s.deletePolicyGroup)
+  const applyPolicyTemplate = useAppStore((s) => s.applyPolicyTemplate)
+  const selectPolicyOutbound = useAppStore((s) => s.selectPolicyOutbound)
+  const rules = useAppStore((s) => s.rules)
+  const saveRule = useAppStore((s) => s.saveRule)
+  const testPolicyGroup = useAppStore((s) => s.testPolicyGroup)
+  const viewingGroupId = useAppStore((s) => s.viewingGroupId)
+  const setViewingGroupId = useAppStore((s) => s.setViewingGroupId)
+  const updateSettings = useAppStore((s) => s.updateSettings)
+  const toast = useAppStore((s) => s.toast)
+
+  const strings = resolveStrings(settings?.language || 'ZH_CN')
+  const isEnglish = (settings?.language || '').toUpperCase().startsWith('EN')
+  const policyGroupsEnabled = Boolean(settings?.policyGroupsEnabled)
+  const viewMode: 'NODES' | 'POLICY' = policyGroupsEnabled ? 'POLICY' : 'NODES'
+  const stripEmojis = settings?.stripGroupEmojis !== false
+  const isCoreRunning = status?.state === 'RUNNING'
+  const [query, setQuery] = useState('')
+  const [editing, setEditing] = useState<ProxyProfile | null>(null)
+  const [chainDialogOpen, setChainDialogOpen] = useState(false)
+  const [editingChain, setEditingChain] = useState<ProxyProfile | null>(null)
+  const [editingPolicy, setEditingPolicy] = useState<PolicyGroup | null>(null)
+
+  const newEmptyPolicyGroup = (originGroupId = 0): PolicyGroup => ({
+    id: 0,
+    tag: '',
+    type: 'selector',
+    selected: '',
+    memberRefs: [],
+    sourceGroupIds: [originGroupId > 0 ? originGroupId : -1],
+    includeAllNodes: true,
+    includeRegex: '',
+    excludeRegex: '',
+    url: '',
+    intervalSec: 600,
+    toleranceMs: 50,
+    idleTimeoutSec: 1800,
+    interruptExistConnections: false,
+    hidden: false,
+    orderIndex: policyGroups.filter((g) => (g.originGroupId || 0) === originGroupId).length,
+    originGroupId
+  })
+
+  // Strictly mirrors Android MainActivity.kt:
+  // activeGroupId is tied to selectedProfile.groupId, while viewingGroupId is purely local browsing state
+  // so switching group tabs here NEVER hijacks Profiles' "✓ 当前" badge or active outbound.
+  const activeOutboundGroupId = resolveActiveGroupId(groups, profiles, settings)
+  const activeGroupId =
+    viewingGroupId !== null && groups.some((g) => g.id === viewingGroupId)
+      ? viewingGroupId
+      : activeOutboundGroupId > 0
+        ? activeOutboundGroupId
+        : groups[0]?.id || 1
+
+  const isDirectMode = settings?.outboundMode === 'DIRECT'
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    let list = profiles.filter((p) => p.groupId === activeGroupId)
+    if (q) {
+      list = list.filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          p.config.server.toLowerCase().includes(q) ||
+          p.protocol.toLowerCase().includes(q)
+      )
+    }
+    const sortMode = settings?.proxySortMode || 'DEFAULT'
+    if (sortMode === 'LATENCY_ASC') {
+      list = [...list].sort((a, b) => {
+        const la = a.latencyMs > 0 ? a.latencyMs : 999999
+        const lb = b.latencyMs > 0 ? b.latencyMs : 999999
+        return la - lb
+      })
+    } else if (sortMode === 'NAME_ASC') {
+      list = [...list].sort((a, b) => a.name.localeCompare(b.name))
+    }
+    return list
+  }, [profiles, activeGroupId, query, settings?.proxySortMode])
+
+  const anyTesting = filtered.some((p) => testingIds[p.id])
+  const anyPolicyTesting = Object.keys(testingGroupTags).length > 0
+  const profileById = useMemo(() => new Map(profiles.map((p) => [p.id, p])), [profiles])
+  const isViewingActiveGroup = activeGroupId === activeOutboundGroupId
+  const viewingSubEntity = useMemo(
+    () => groups.find((g) => g.id === activeGroupId),
+    [groups, activeGroupId]
+  )
+  const viewingPolicyOriginId = useMemo(() => {
+    if (
+      viewingSubEntity?.importMode === 'FULL_CONFIG' &&
+      policyGroups.some((g) => (g.originGroupId || 0) === activeGroupId)
+    ) {
+      return activeGroupId
+    }
+    return 0
+  }, [policyGroups, viewingSubEntity?.importMode, activeGroupId])
+  const scopedPolicyGroups = useMemo(() => {
+    return policyGroups.filter((g) => (g.originGroupId || 0) === viewingPolicyOriginId)
+  }, [policyGroups, viewingPolicyOriginId])
+  const scopedRules = useMemo(() => {
+    if (viewingSubEntity?.importMode === 'FULL_CONFIG') {
+      const owned = rules.filter((r) => (r.originGroupId || 0) === activeGroupId)
+      if (owned.length > 0) return owned
+    }
+    return rules.filter((r) => (r.originGroupId || 0) === 0)
+  }, [rules, viewingSubEntity?.importMode, activeGroupId])
+  const primaryScopedTag = scopedPolicyGroups.find((g) => !g.hidden)?.tag || ''
+  const ruleCountByGroupTag = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const r of scopedRules) {
+      if (!r.enabled) continue
+      const ob = (r.outbound || '').trim()
+      const tag = ob.startsWith('pg:')
+        ? ob.slice(3).trim()
+        : ob.toLowerCase() === 'proxy'
+          ? primaryScopedTag
+          : ob.toLowerCase() === 'direct' || ob.toLowerCase() === 'block' || ob.startsWith('node:')
+            ? ''
+            : ob
+      if (tag) counts[tag] = (counts[tag] || 0) + 1
+    }
+    return counts
+  }, [scopedRules, primaryScopedTag])
+  const policyModels = useMemo(
+    () =>
+      buildDesktopPolicyModels(
+        scopedPolicyGroups,
+        isViewingActiveGroup ? runtimeGroups : [],
+        profiles,
+        stripEmojis,
+        isEnglish,
+        activeGroupId,
+        ruleCountByGroupTag
+      ),
+    [scopedPolicyGroups, isViewingActiveGroup, runtimeGroups, profiles, stripEmojis, isEnglish, activeGroupId, ruleCountByGroupTag]
+  )
+
+  const handleImportClipboard = async () => {
+    try {
+      const txt = await window.hacbox.readClipboard()
+      if (!txt.trim()) {
+        toast(strings.clipboardEmpty, 'info')
+        return
+      }
+      const n = await importText(txt, activeGroupId)
+      toast(strings.importedNodes(n), 'success')
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    }
+  }
+
+  const handleCopyLink = async (profileId: number) => {
+    try {
+      const res = await window.hacbox.rpc<{ link: string }>('profile/exportLink', { profileId })
+      await window.hacbox.writeClipboard(res.link)
+      toast(strings.copied, 'success')
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    }
+  }
+
+  const preferredCols = settings?.proxyGridColumns || 3
+  const [gridInfo, setGridInfo] = useState<{ effectiveCols: number; maxAvailableCols: number }>({
+    effectiveCols: Math.min(preferredCols, 4),
+    maxAvailableCols: 4
+  })
+  const handleGridLayoutChange = useCallback(
+    (info: { effectiveCols: number; maxAvailableCols: number }) => {
+      setGridInfo((prev) =>
+        prev.effectiveCols === info.effectiveCols && prev.maxAvailableCols === info.maxAvailableCols
+          ? prev
+          : info
+      )
+    },
+    []
+  )
+
+  const effectiveCols = Math.min(preferredCols, gridInfo.maxAvailableCols)
+  const nextCols = gridInfo.maxAvailableCols <= 1 ? 1 : effectiveCols >= gridInfo.maxAvailableCols ? 1 : effectiveCols + 1
+  const colGlyph: HacGlyph =
+    effectiveCols <= 1 ? 'List' : effectiveCols === 2 ? 'Cols2' : effectiveCols === 3 ? 'Cols3' : 'Grid'
+
+  const cycleColumns = () => {
+    if (gridInfo.maxAvailableCols <= 1) return
+    void updateSettings({ proxyGridColumns: nextCols }, false)
+  }
+
+  return (
+    <PrismPageShell
+      title={strings.navProxies}
+      actions={
+        <div className="flex items-center gap-2">
+          <PrismTopIconButton
+            glyph="Clipboard"
+            title={strings.importClipboard}
+            onClick={() => void handleImportClipboard()}
+          />
+          <PrismTopIconButton
+            glyph="Add"
+            title={viewMode === 'POLICY' ? (isEnglish ? 'New Policy Group' : '新建策略组') : strings.addNode}
+            onClick={() => {
+              if (viewMode === 'POLICY') setEditingPolicy(newEmptyPolicyGroup(viewingPolicyOriginId))
+              else setEditing(emptyProfile(activeGroupId))
+            }}
+          />
+          <PrismTopIconButton
+            glyph="Link"
+            title={isEnglish ? 'New Chain Proxy' : '新建链式代理'}
+            onClick={() => {
+              setEditingChain(null)
+              setChainDialogOpen(true)
+            }}
+          />
+          {viewMode === 'NODES' && (
+            <PrismTopIconButton
+              glyph={colGlyph}
+              disabled={gridInfo.maxAvailableCols <= 1}
+              title={
+                gridInfo.maxAvailableCols <= 1
+                  ? strings.columnsSingleOnlyTip
+                  : strings.columnsCycleTip(effectiveCols, nextCols, gridInfo.maxAvailableCols)
+              }
+              onClick={cycleColumns}
+            />
+          )}
+          <PrismPopoverMenu
+            trigger={<PrismTopIconButton glyph="More" onClick={() => undefined} />}
+            actions={
+              viewMode === 'POLICY'
+                ? [
+                    {
+                      label: strings.addNode,
+                      glyph: 'Edit',
+                      onClick: () => setEditing(emptyProfile(activeGroupId))
+                    },
+                    {
+                      label: isEnglish ? 'Hide Leading Emoji' : '净化组名 Emoji',
+                      glyph: stripEmojis ? 'Check' : undefined,
+                      onClick: () => void updateSettings({ stripGroupEmojis: !stripEmojis }, false)
+                    },
+                    {
+                      label: isEnglish ? 'Reset Preset' : '恢复默认模板',
+                      glyph: 'Sync',
+                      onClick: () => void applyPolicyTemplate()
+                    }
+                  ]
+                : [
+                    {
+                      label: strings.clearTestResults,
+                      glyph: 'Sync',
+                      onClick: () => void clearLatencies(activeGroupId)
+                    },
+                    {
+                      label: strings.deleteTimedOutNodes,
+                      glyph: 'Delete',
+                      danger: true,
+                      onClick: async () => {
+                        const n = await deleteTimedOut(activeGroupId)
+                        toast(strings.deletedTimedOut(n), 'info')
+                      }
+                    }
+                  ]
+            }
+          />
+          <PrismPillButton
+            size="sm"
+            variant="primary"
+            glyph="Bolt"
+            disabled={
+              viewMode === 'POLICY'
+                ? isViewingActiveGroup && isCoreRunning
+                  ? anyPolicyTesting || policyModels.length === 0
+                  : anyTesting || filtered.length === 0
+                : anyTesting || filtered.length === 0
+            }
+            onClick={() => {
+              if (viewMode === 'POLICY' && isViewingActiveGroup && isCoreRunning) {
+                if (policyModels[0]) void testPolicyGroup(policyModels[0].tag)
+              } else {
+                void testProfiles(filtered.map((p) => p.id))
+              }
+            }}
+          >
+            {(viewMode === 'POLICY' && isViewingActiveGroup && isCoreRunning ? anyPolicyTesting : anyTesting)
+              ? strings.testing
+              : strings.testAll}
+          </PrismPillButton>
+        </div>
+      }
+      toolbar={
+        <PrismToolbar
+          left={
+            <div className="flex items-center gap-2 overflow-x-auto py-1 max-w-full">
+              {(viewMode === 'NODES' || groups.length > 1) &&
+                groups.map((g) => {
+                  const active = g.id === activeGroupId
+                  const isLiveSub = g.id === activeOutboundGroupId && groups.length > 1
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => setViewingGroupId(g.id)}
+                      className="px-3.5 py-1.5 rounded-full text-[12.5px] transition-colors cursor-pointer shrink-0 active:scale-96 outline-none inline-flex items-center gap-1.5"
+                      style={{
+                        backgroundColor: active ? 'var(--hb-primary)' : 'var(--hb-card)',
+                        color: active ? 'var(--hb-on-primary)' : 'var(--hb-text-muted)',
+                        border: active ? '1px solid transparent' : '1px solid var(--hb-divider)',
+                        fontWeight: active ? 600 : 500
+                      }}
+                    >
+                      {isLiveSub && !active && isCoreRunning && (
+                        <span
+                          className="h-1.5 w-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: 'var(--hb-primary)' }}
+                        />
+                      )}
+                      <span>{g.name}</span>
+                    </button>
+                  )
+                })}
+            </div>
+          }
+          right={
+            <>
+              <PrismSearchBar
+                value={query}
+                onChange={setQuery}
+                placeholder={strings.searchPlaceholder}
+                className="w-52 sm:w-56"
+              />
+              <PrismSelect
+                surface="card"
+                align="right"
+                value={settings?.proxySortMode || 'DEFAULT'}
+                options={[
+                  { value: 'DEFAULT', label: strings.sortDefault },
+                  { value: 'LATENCY_ASC', label: strings.sortLatency },
+                  { value: 'NAME_ASC', label: strings.sortName }
+                ]}
+                onChange={(v) =>
+                  void updateSettings({ proxySortMode: v as 'DEFAULT' | 'LATENCY_ASC' | 'NAME_ASC' }, false)
+                }
+              />
+            </>
+          }
+        />
+      }
+    >
+      {viewMode === 'POLICY' ? (
+        <PolicyGroupsPanel
+          models={policyModels}
+          isCoreRunning={isCoreRunning}
+          isDirectMode={isDirectMode}
+          preferredCols={preferredCols}
+          query={query}
+          testingGroupTags={testingGroupTags}
+          testingProfileIds={testingIds}
+          focusedTag={focusedPolicyGroupTag}
+          onConsumeFocusedTag={() => setFocusedPolicyGroupTag(null)}
+          isEnglish={isEnglish}
+          timeoutLabel={strings.timeout}
+          onSelectOutbound={(gTag, targetTag) => void selectPolicyOutbound(gTag, targetTag, activeGroupId)}
+          onTestGroup={(gTag) => {
+            if (isViewingActiveGroup && isCoreRunning) {
+              void testPolicyGroup(gTag)
+            } else {
+              void testProfiles(filtered.map((p) => p.id))
+            }
+          }}
+          onApplyTemplate={() => void applyPolicyTemplate()}
+          onCreateGroup={() => setEditingPolicy(newEmptyPolicyGroup(viewingPolicyOriginId))}
+          onEditGroup={(g) => setEditingPolicy(g)}
+          onDeleteGroup={(g) => void deletePolicyGroup(g.id)}
+          onTestProfile={(p) => void testProfiles([p.id])}
+          onEditProfile={(p) => {
+            if (p.protocol === 'CHAIN') {
+              setEditingChain(structuredClone(p))
+              setChainDialogOpen(true)
+            } else {
+              setEditing(structuredClone(p))
+            }
+          }}
+          onDeleteProfile={(p) => void deleteProfile(p.id)}
+          onDirectModeHint={() => toast(strings.directModeActiveHint, 'info')}
+        />
+      ) : filtered.length === 0 ? (
+        <PrismCard className="text-center py-14">
+          <div className="text-[15.5px] font-semibold">{strings.noNodesYet}</div>
+          <div className="text-[13px] mt-1.5 mb-5 max-w-md mx-auto" style={{ color: 'var(--hb-text-muted)' }}>
+            {strings.noNodesHint}
+          </div>
+          <div className="flex justify-center gap-2.5">
+            <PrismPillButton variant="primary" glyph="Clipboard" onClick={() => void handleImportClipboard()}>
+              {strings.importClipboard}
+            </PrismPillButton>
+            <PrismPillButton glyph="Add" onClick={() => setEditing(emptyProfile(activeGroupId))}>
+              {strings.addNode}
+            </PrismPillButton>
+          </div>
+        </PrismCard>
+      ) : (
+        <PrismFluidGrid
+          minItemWidth={205}
+          fixedCols={preferredCols}
+          maxCols={4}
+          gap={12}
+          onLayoutChange={handleGridLayoutChange}
+        >
+            {filtered.map((p) => {
+              const selected = !isDirectMode && p.id === settings?.selectedProfileId
+              return (
+                <div
+                  key={p.id}
+                  onClick={() => {
+                    if (isDirectMode) {
+                      toast(strings.directModeActiveHint, 'info')
+                      return
+                    }
+                    void selectProfile(p.id)
+                  }}
+                  className="hb-card px-4 py-3 cursor-pointer active:scale-[0.985]"
+                  style={{
+                    borderRadius: 18,
+                    opacity: isDirectMode ? 0.66 : 1,
+                    backgroundColor: selected
+                      ? 'color-mix(in srgb, var(--hb-primary) 11%, var(--hb-card))'
+                      : 'var(--hb-card)',
+                    borderColor: selected ? 'rgba(var(--hb-primary-rgb), 0.24)' : undefined
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      {selected && (
+                        <span
+                          className="h-[6px] w-[6px] rounded-full shrink-0"
+                          style={{ backgroundColor: 'var(--hb-primary)' }}
+                        />
+                      )}
+                      <span
+                        className="text-[14px] truncate transition-colors"
+                        style={{
+                          color: selected ? 'var(--hb-primary)' : 'var(--hb-text)',
+                          fontWeight: selected ? 600 : 500
+                        }}
+                      >
+                        {p.name}
+                      </span>
+                    </div>
+
+                    <PrismPopoverMenu
+                      trigger={
+                        <button
+                          type="button"
+                          className="h-6 w-6 rounded-full flex items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] cursor-pointer"
+                        >
+                          <HacIcon glyph="More" size={14} color="var(--hb-text-muted)" />
+                        </button>
+                      }
+                      actions={[
+                        {
+                          label: strings.testLatency,
+                          glyph: 'Bolt',
+                          onClick: () => void testProfiles([p.id])
+                        },
+                        {
+                          label: strings.edit,
+                          glyph: 'Edit',
+                          onClick: () => {
+                            if (p.protocol === 'CHAIN') {
+                              setEditingChain(structuredClone(p))
+                              setChainDialogOpen(true)
+                            } else {
+                              setEditing(structuredClone(p))
+                            }
+                          }
+                        },
+                        {
+                          label: strings.copyShareLink,
+                          glyph: 'Copy',
+                          onClick: () => void handleCopyLink(p.id)
+                        },
+                        {
+                          label: strings.delete,
+                          glyph: 'Delete',
+                          danger: true,
+                          onClick: () => void deleteProfile(p.id)
+                        }
+                      ]}
+                    />
+                  </div>
+
+                  {(effectiveCols === 1 || p.protocol === 'CHAIN') && (() => {
+                    const missingLabel = isEnglish ? 'Missing node' : '已失效节点'
+                    const hasMissingHop =
+                      p.protocol === 'CHAIN' &&
+                      (p.config.chainHops || []).some((h) => h.startsWith('node:') && !profileById.has(Number(h.slice(5))))
+                    return (
+                      <div
+                        className={`text-[11.5px] truncate mt-1 ${p.protocol === 'CHAIN' ? '' : 'hb-mono'}`}
+                        style={{ color: hasMissingHop ? 'var(--hb-red)' : 'var(--hb-text-muted)' }}
+                      >
+                        {p.config.protocol === 'CUSTOM'
+                          ? 'Custom sing-box JSON'
+                          : p.protocol === 'CHAIN'
+                            ? (p.config.chainHops || [])
+                                .map((h) => {
+                                  if (h.startsWith('node:')) {
+                                    const hp = profileById.get(Number(h.slice(5)))
+                                    return hp ? stripLeadingGroupEmoji(hp.name, stripEmojis) : missingLabel
+                                  }
+                                  return h.startsWith('pg:') ? stripLeadingGroupEmoji(h.slice(3), stripEmojis) : h
+                                })
+                                .join(' → ') || (isEnglish ? 'No hops' : '未配置跳板')
+                            : `${p.config.server}:${p.config.serverPort}`}
+                      </div>
+                    )
+                  })()}
+
+                  <div className="flex items-center justify-between gap-2 mt-3">
+                    <span
+                      className="text-[12px] font-medium truncate"
+                      style={{ color: 'var(--hb-text-muted)' }}
+                    >
+                      {protocolShortTag(p.protocol)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void testProfiles([p.id])
+                      }}
+                      className="px-1 py-0.5 rounded-[6px] cursor-pointer hover:opacity-80 shrink-0"
+                    >
+                      <QuietLatencySpan
+                        latencyMs={p.latencyMs}
+                        testing={Boolean(testingIds[p.id])}
+                        timeoutLabel={strings.timeout}
+                        fallback="--"
+                      />
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+        </PrismFluidGrid>
+      )}
+
+      {/* Complete Protocol Node Editor Modal */}
+      <PrismDialog
+        open={Boolean(editing)}
+        title={editing?.id ? strings.editNode : strings.addNode}
+        onClose={() => setEditing(null)}
+        widthClass="max-w-xl"
+      >
+        {editing && (
+          <NodeEditorForm
+            profile={editing}
+            allProfiles={profiles}
+            policyGroups={policyGroupsEnabled ? policyGroups : []}
+            stripEmojis={stripEmojis}
+            isEnglish={isEnglish}
+            strings={strings}
+            onCancel={() => setEditing(null)}
+            onSave={async (next) => {
+              await saveProfile(next)
+              setEditing(null)
+            }}
+          />
+        )}
+      </PrismDialog>
+
+      <ChainEditorDialog
+        open={chainDialogOpen}
+        initial={editingChain}
+        groupId={viewMode === 'POLICY' ? activeOutboundGroupId : activeGroupId}
+        policyGroupsEnabled={policyGroupsEnabled}
+        subscriptionGroups={groups}
+        allProfiles={profiles}
+        policyGroups={policyGroups}
+        stripEmojis={stripEmojis}
+        isEnglish={isEnglish}
+        onClose={() => {
+          setChainDialogOpen(false)
+          setEditingChain(null)
+        }}
+        onSave={async (next) => {
+          await saveProfile(next)
+        }}
+      />
+
+      <PolicyGroupEditorDialog
+        initial={editingPolicy}
+        allPolicyGroups={scopedPolicyGroups}
+        subscriptionGroups={groups}
+        profiles={profiles}
+        rules={scopedRules}
+        stripEmojis={stripEmojis}
+        isEnglish={isEnglish}
+        onClose={() => setEditingPolicy(null)}
+        onSave={async (g, boundRuleIds) => {
+          const prevTag = editingPolicy?.tag?.trim() || ''
+          const nextTag = g.tag.trim()
+          const firstVisible = scopedPolicyGroups.find((x) => !x.hidden)
+          const isPrimary = Boolean(firstVisible) && (firstVisible!.id === g.id || firstVisible!.tag === prevTag || firstVisible!.tag === nextTag)
+          await savePolicyGroup(g)
+          const targetRef = `pg:${nextTag}`
+          const boundSet = new Set(boundRuleIds)
+          for (const r of scopedRules) {
+            const curOb = (r.outbound || '').trim()
+            const isDefaultProxy = isPrimary && curOb.toLowerCase() === 'proxy'
+            const wasBound =
+              curOb === targetRef ||
+              curOb === nextTag ||
+              isDefaultProxy ||
+              (Boolean(prevTag) && (curOb === `pg:${prevTag}` || curOb === prevTag))
+            const shouldBind = boundSet.has(r.id)
+            if (shouldBind && curOb !== targetRef && !isDefaultProxy) {
+              await saveRule({ ...r, outbound: targetRef })
+            } else if (!shouldBind && wasBound) {
+              await saveRule({ ...r, outbound: isPrimary ? 'direct' : 'proxy' })
+            }
+          }
+        }}
+      />
+    </PrismPageShell>
+  )
+}
+
+const NodeEditorForm: React.FC<{
+  profile: ProxyProfile
+  allProfiles: ProxyProfile[]
+  policyGroups: PolicyGroup[]
+  stripEmojis: boolean
+  isEnglish: boolean
+  strings: ReturnType<typeof resolveStrings>
+  onCancel: () => void
+  onSave: (p: ProxyProfile) => Promise<void>
+}> = ({ profile, allProfiles, policyGroups, stripEmojis, isEnglish, strings, onCancel, onSave }) => {
+  const [name, setName] = useState(profile.name)
+  const [cfg, setCfg] = useState<ProxyConfig>(profile.config)
+  const patch = (p: Partial<ProxyConfig>) => setCfg((c) => ({ ...c, ...p }))
+  const otherNodes = useMemo(
+    () => allProfiles.filter((p) => p.id !== profile.id && p.protocol !== 'CUSTOM'),
+    [allProfiles, profile.id]
+  )
+
+  const supportsTls =
+    cfg.protocol === 'VLESS' ||
+    cfg.protocol === 'VMESS' ||
+    cfg.protocol === 'TROJAN' ||
+    cfg.protocol === 'HYSTERIA2' ||
+    cfg.protocol === 'HYSTERIA' ||
+    cfg.protocol === 'TUIC' ||
+    cfg.protocol === 'ANYTLS' ||
+    cfg.protocol === 'SHADOWTLS' ||
+    cfg.protocol === 'HTTP'
+
+  const supportsTransport = cfg.protocol === 'VLESS' || cfg.protocol === 'VMESS' || cfg.protocol === 'TROJAN'
+
+  return (
+    <form
+      className="space-y-3.5"
+      onSubmit={(e) => {
+        e.preventDefault()
+        void onSave({
+          ...profile,
+          name: name.trim() || `${cfg.protocol} ${cfg.server}`,
+          protocol: cfg.protocol,
+          config: cfg
+        })
+      }}
+    >
+      <div className="grid grid-cols-2 gap-3">
+        <PrismTextField
+          label={strings.nodeRemarkLabel}
+          value={name}
+          onChange={setName}
+          placeholder="HK 01"
+        />
+        <div>
+          <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+            {strings.nodeProtocolLabel}
+          </label>
+          <PrismSelect
+            className="w-full"
+            value={cfg.protocol}
+            options={PROTOCOLS.map((pr) => ({ value: pr, label: pr }))}
+            onChange={(v) => {
+              const next = v as ProxyProtocol
+              const extra: Partial<ProxyConfig> = { protocol: next }
+              if (next === 'SHADOWTLS') {
+                extra.protocolVersion = cfg.protocolVersion && cfg.protocolVersion >= 1 && cfg.protocolVersion <= 3 ? cfg.protocolVersion : 3
+                extra.tlsEnabled = true
+              } else if (next === 'SNELL') {
+                extra.protocolVersion = cfg.protocolVersion === 6 ? 6 : 4
+              } else if (next === 'SSH') {
+                if (!cfg.serverPort || cfg.serverPort === 443) extra.serverPort = 22
+                if (!cfg.username) extra.username = 'root'
+              } else if (next === 'ANYTLS' || next === 'HYSTERIA' || next === 'HYSTERIA2' || next === 'TUIC' || next === 'TROJAN') {
+                extra.tlsEnabled = true
+              }
+              patch(extra)
+            }}
+          />
+        </div>
+      </div>
+
+      {cfg.protocol === 'CUSTOM' ? (
+        <PrismTextField
+          label={strings.nodeRawJsonLabel}
+          value={cfg.rawSingBoxJson || ''}
+          onChange={(v) => patch({ rawSingBoxJson: v })}
+          multiline
+          rows={11}
+          mono
+        />
+      ) : (
+        <>
+          <div className="grid grid-cols-3 gap-3">
+            <PrismTextField
+              className="col-span-2"
+              required
+              mono
+              label={strings.nodeServerLabel}
+              value={cfg.server}
+              onChange={(v) => patch({ server: v })}
+              placeholder="example.com"
+            />
+            <PrismTextField
+              required
+              mono
+              type="number"
+              label={strings.nodePortLabel}
+              value={String(cfg.serverPort || 443)}
+              onChange={(v) => patch({ serverPort: Number(v) || 443 })}
+            />
+          </div>
+
+          {(cfg.protocol === 'VLESS' || cfg.protocol === 'VMESS' || cfg.protocol === 'TUIC') && (
+            <div className="grid grid-cols-2 gap-3">
+              <PrismTextField
+                className={cfg.protocol === 'VLESS' ? '' : 'col-span-2'}
+                mono
+                label={strings.nodeUuidLabel}
+                value={cfg.uuid || ''}
+                onChange={(v) => patch({ uuid: v })}
+              />
+              {cfg.protocol === 'VLESS' && (
+                <PrismTextField
+                  mono
+                  label={strings.nodeFlowLabel}
+                  value={cfg.flow || ''}
+                  onChange={(v) => patch({ flow: v })}
+                  placeholder="xtls-rprx-vision"
+                />
+              )}
+            </div>
+          )}
+
+          {(cfg.protocol === 'SHADOWSOCKS' ||
+            cfg.protocol === 'TROJAN' ||
+            cfg.protocol === 'HYSTERIA2' ||
+            cfg.protocol === 'HYSTERIA' ||
+            cfg.protocol === 'ANYTLS' ||
+            cfg.protocol === 'TUIC' ||
+            cfg.protocol === 'SOCKS5' ||
+            cfg.protocol === 'HTTP') && (
+            <div className="grid grid-cols-2 gap-3">
+              {cfg.protocol === 'SHADOWSOCKS' && (
+                <PrismTextField
+                  mono
+                  label={strings.nodeCipherLabel}
+                  value={cfg.method || 'aes-256-gcm'}
+                  onChange={(v) => patch({ method: v })}
+                />
+              )}
+              {(cfg.protocol === 'SOCKS5' || cfg.protocol === 'HTTP') && (
+                <PrismTextField
+                  label={strings.nodeUsernameLabel}
+                  value={cfg.username || ''}
+                  onChange={(v) => patch({ username: v })}
+                />
+              )}
+              <PrismTextField
+                className={
+                  cfg.protocol === 'TROJAN' ||
+                  cfg.protocol === 'HYSTERIA2' ||
+                  cfg.protocol === 'HYSTERIA' ||
+                  cfg.protocol === 'ANYTLS' ||
+                  cfg.protocol === 'TUIC'
+                    ? 'col-span-2'
+                    : ''
+                }
+                mono
+                label={cfg.protocol === 'HYSTERIA' ? 'Auth' : strings.nodePasswordLabel}
+                value={cfg.password || ''}
+                onChange={(v) => patch({ password: v })}
+              />
+            </div>
+          )}
+
+          {cfg.protocol === 'HYSTERIA2' && (
+            <div className="grid grid-cols-2 gap-3">
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Port Hopping' : '端口跳跃'}
+                value={(cfg.serverPorts || []).join(', ')}
+                onChange={(v) =>
+                  patch({
+                    serverPorts: v
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                  })
+                }
+                placeholder="20000:50000"
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Hop Interval' : '跳跃间隔'}
+                value={cfg.hopInterval || ''}
+                onChange={(v) => patch({ hopInterval: v })}
+                placeholder="30s"
+              />
+              <PrismTextField
+                mono
+                label={strings.nodeObfsType}
+                value={cfg.obfsType || ''}
+                onChange={(v) => patch({ obfsType: v })}
+                placeholder="salamander / gecko"
+              />
+              <PrismTextField
+                mono
+                label={strings.nodeObfsPassword}
+                value={cfg.obfsPassword || ''}
+                onChange={(v) => patch({ obfsPassword: v })}
+              />
+              <PrismTextField
+                type="number"
+                mono
+                label={strings.nodeUpMbps}
+                value={String(cfg.upMbps || 0)}
+                onChange={(v) => patch({ upMbps: Number(v) || 0 })}
+              />
+              <PrismTextField
+                type="number"
+                mono
+                label={strings.nodeDownMbps}
+                value={String(cfg.downMbps || 0)}
+                onChange={(v) => patch({ downMbps: Number(v) || 0 })}
+              />
+            </div>
+          )}
+
+          {cfg.protocol === 'HYSTERIA' && (
+            <div className="grid grid-cols-2 gap-3">
+              <PrismTextField
+                type="number"
+                mono
+                label={strings.nodeUpMbps}
+                value={String(cfg.upMbps || 50)}
+                onChange={(v) => patch({ upMbps: Number(v) || 50 })}
+              />
+              <PrismTextField
+                type="number"
+                mono
+                label={strings.nodeDownMbps}
+                value={String(cfg.downMbps || 100)}
+                onChange={(v) => patch({ downMbps: Number(v) || 100 })}
+              />
+              <PrismTextField
+                className="col-span-2"
+                mono
+                label="Obfs (XPlus)"
+                value={cfg.obfsPassword || ''}
+                onChange={(v) => patch({ obfsPassword: v })}
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Port Hopping' : '端口跳跃'}
+                value={(cfg.serverPorts || []).join(', ')}
+                onChange={(v) =>
+                  patch({
+                    serverPorts: v
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                  })
+                }
+                placeholder="20000:50000"
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Hop Interval' : '跳跃间隔'}
+                value={cfg.hopInterval || ''}
+                onChange={(v) => patch({ hopInterval: v })}
+                placeholder="30s"
+              />
+            </div>
+          )}
+
+          {cfg.protocol === 'ANYTLS' && (
+            <div className="grid grid-cols-3 gap-3">
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Idle Check' : '空闲检测'}
+                value={cfg.idleSessionCheckInterval || ''}
+                onChange={(v) => patch({ idleSessionCheckInterval: v })}
+                placeholder="30s"
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Idle Timeout' : '空闲超时'}
+                value={cfg.idleSessionTimeout || ''}
+                onChange={(v) => patch({ idleSessionTimeout: v })}
+                placeholder="30s"
+              />
+              <PrismTextField
+                type="number"
+                mono
+                label={isEnglish ? 'Min Idle' : '最小空闲'}
+                value={String(cfg.minIdleSession || 0)}
+                onChange={(v) => patch({ minIdleSession: Number(v) || 0 })}
+              />
+            </div>
+          )}
+
+          {cfg.protocol === 'SHADOWTLS' && (
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                  {isEnglish ? 'Version' : '协议版本'}
+                </label>
+                <PrismSelect
+                  className="w-full"
+                  value={String(cfg.protocolVersion && cfg.protocolVersion >= 1 && cfg.protocolVersion <= 3 ? cfg.protocolVersion : 3)}
+                  options={[
+                    { value: '3', label: 'v3' },
+                    { value: '2', label: 'v2' },
+                    { value: '1', label: 'v1' }
+                  ]}
+                  onChange={(v) => patch({ protocolVersion: Number(v) || 3 })}
+                />
+              </div>
+              {(cfg.protocolVersion ?? 3) >= 2 && (
+                <PrismTextField
+                  className="col-span-2"
+                  mono
+                  label={strings.nodePasswordLabel}
+                  value={cfg.password || ''}
+                  onChange={(v) => patch({ password: v })}
+                />
+              )}
+            </div>
+          )}
+
+          {cfg.protocol === 'SSH' && (
+            <div className="grid grid-cols-2 gap-3">
+              <PrismTextField
+                mono
+                label={strings.nodeUsernameLabel}
+                value={cfg.username || 'root'}
+                onChange={(v) => patch({ username: v })}
+              />
+              <PrismTextField
+                mono
+                label={strings.nodePasswordLabel}
+                value={cfg.password || ''}
+                onChange={(v) => patch({ password: v })}
+              />
+              <PrismTextField
+                className="col-span-2"
+                mono
+                multiline
+                rows={4}
+                label={isEnglish ? 'Private Key PEM (optional)' : '私钥 PEM（可选）'}
+                value={cfg.sshPrivateKey || ''}
+                onChange={(v) => patch({ sshPrivateKey: v })}
+                placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+              />
+              {cfg.sshPrivateKey && (
+                <PrismTextField
+                  className="col-span-2"
+                  mono
+                  label={isEnglish ? 'Key Passphrase' : '私钥口令'}
+                  value={cfg.sshPrivateKeyPassphrase || ''}
+                  onChange={(v) => patch({ sshPrivateKeyPassphrase: v })}
+                />
+              )}
+            </div>
+          )}
+
+          {cfg.protocol === 'SNELL' && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                  {isEnglish ? 'Version (v4 / v6)' : '协议版本 (v4 / v6)'}
+                </label>
+                <PrismSelect
+                  className="w-full"
+                  value={String(cfg.protocolVersion === 6 ? 6 : 4)}
+                  options={[
+                    { value: '4', label: 'v4' },
+                    { value: '6', label: 'v6' }
+                  ]}
+                  onChange={(v) => patch({ protocolVersion: Number(v) === 6 ? 6 : 4 })}
+                />
+              </div>
+              <PrismTextField
+                mono
+                label="PSK"
+                value={cfg.password || ''}
+                onChange={(v) => patch({ password: v })}
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'User Key (optional)' : 'UserKey（可选）'}
+                value={cfg.snellUserKey || ''}
+                onChange={(v) => patch({ snellUserKey: v })}
+              />
+              {cfg.protocolVersion === 6 ? (
+                <div>
+                  <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                    {isEnglish ? 'Mode' : '模式'}
+                  </label>
+                  <PrismSelect
+                    className="w-full"
+                    value={cfg.snellMode || 'default'}
+                    options={[
+                      { value: 'default', label: 'default' },
+                      { value: 'unshaped', label: 'unshaped' },
+                      { value: 'unsafe-raw', label: 'unsafe-raw' }
+                    ]}
+                    onChange={(v) => patch({ snellMode: v })}
+                  />
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                      Obfs
+                    </label>
+                    <PrismSelect
+                      className="w-full"
+                      value={cfg.obfsType || 'none'}
+                      options={[
+                        { value: 'none', label: 'none' },
+                        { value: 'http', label: 'http' },
+                        { value: 'tls', label: 'tls' }
+                      ]}
+                      onChange={(v) => patch({ obfsType: v === 'none' ? '' : v })}
+                    />
+                  </div>
+                  {cfg.obfsType && cfg.obfsType !== 'none' && (
+                    <PrismTextField
+                      className="col-span-2"
+                      mono
+                      label="Obfs Host"
+                      value={cfg.transportHost || ''}
+                      onChange={(v) => patch({ transportHost: v })}
+                      placeholder="bing.com"
+                    />
+                  )}
+                </>
+              )}
+              <div className="col-span-2 flex items-center justify-between pt-1">
+                <span className="text-[12.5px]" style={{ color: 'var(--hb-text-muted)' }}>
+                  {isEnglish ? 'Reuse Connections' : '连接复用'}
+                </span>
+                <PrismSwitch checked={Boolean(cfg.snellReuse)} onChange={(v) => patch({ snellReuse: v })} />
+              </div>
+            </div>
+          )}
+
+          {cfg.protocol === 'WIREGUARD' && (
+            <div className="grid grid-cols-2 gap-3">
+              <PrismTextField
+                mono
+                label={strings.nodeWgPrivateKey}
+                value={cfg.wgPrivateKey || ''}
+                onChange={(v) => patch({ wgPrivateKey: v })}
+              />
+              <PrismTextField
+                mono
+                label={strings.nodeWgPeerPublicKey}
+                value={cfg.wgPeerPublicKey || ''}
+                onChange={(v) => patch({ wgPeerPublicKey: v })}
+              />
+              <PrismTextField
+                className="col-span-2"
+                mono
+                label={strings.nodeWgLocalAddr}
+                value={(cfg.wgLocalAddresses || ['10.0.0.2/32']).join(', ')}
+                onChange={(v) =>
+                  patch({
+                    wgLocalAddresses: v
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                  })
+                }
+              />
+            </div>
+          )}
+
+          {supportsTransport && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                  {strings.nodeTransportLabel}
+                </label>
+                <PrismSelect
+                  className="w-full"
+                  value={cfg.transport || 'tcp'}
+                  options={[
+                    { value: 'tcp', label: 'TCP' },
+                    { value: 'ws', label: 'WebSocket' },
+                    { value: 'grpc', label: 'gRPC' },
+                    { value: 'httpupgrade', label: 'HTTPUpgrade' },
+                    { value: 'http', label: 'HTTP/2' }
+                  ]}
+                  onChange={(v) => patch({ transport: v })}
+                />
+              </div>
+              {cfg.transport === 'grpc' ? (
+                <PrismTextField
+                  mono
+                  label={strings.nodeGrpcServiceLabel}
+                  value={cfg.grpcServiceName || ''}
+                  onChange={(v) => patch({ grpcServiceName: v })}
+                />
+              ) : (
+                <PrismTextField
+                  mono
+                  label={strings.nodeTransportPathLabel}
+                  value={cfg.transportPath || ''}
+                  onChange={(v) => patch({ transportPath: v })}
+                  placeholder="/"
+                />
+              )}
+              {(cfg.transport === 'ws' || cfg.transport === 'http' || cfg.transport === 'httpupgrade') && (
+                <PrismTextField
+                  className="col-span-2"
+                  mono
+                  label={strings.nodeTransportHostLabel}
+                  value={cfg.transportHost || ''}
+                  onChange={(v) => patch({ transportHost: v })}
+                />
+              )}
+            </div>
+          )}
+
+          {supportsTls && (
+            <div className="rounded-[18px] p-4 space-y-3.5" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                {strings.nodeTlsSection}
+              </div>
+              <div className="flex flex-wrap items-center gap-5">
+                <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+                  <PrismSwitch
+                    checked={Boolean(cfg.tlsEnabled)}
+                    onChange={(v) => patch({ tlsEnabled: v, realityEnabled: v ? cfg.realityEnabled : false })}
+                  />
+                  <span>{strings.nodeEnableTls}</span>
+                </label>
+                <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+                  <PrismSwitch checked={Boolean(cfg.allowInsecure)} onChange={(v) => patch({ allowInsecure: v })} />
+                  <span>{strings.nodeAllowInsecure}</span>
+                </label>
+                {cfg.protocol === 'VLESS' && (
+                  <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+                    <PrismSwitch
+                      checked={Boolean(cfg.realityEnabled)}
+                      onChange={(v) => patch({ realityEnabled: v, tlsEnabled: v ? true : cfg.tlsEnabled })}
+                    />
+                    <span>{strings.nodeEnableReality}</span>
+                  </label>
+                )}
+              </div>
+
+              {(cfg.tlsEnabled || cfg.realityEnabled) && (
+                <div className="grid grid-cols-2 gap-3">
+                  <PrismTextField
+                    surface="card"
+                    mono
+                    label={strings.nodeSniLabel}
+                    value={cfg.sni || ''}
+                    onChange={(v) => patch({ sni: v })}
+                    placeholder={cfg.server || 'example.com'}
+                  />
+                  <div>
+                    <label
+                      className="block text-[12px] font-medium mb-1.5 pl-1"
+                      style={{ color: 'var(--hb-text-muted)' }}
+                    >
+                      {strings.nodeFingerprint}
+                    </label>
+                    <PrismSelect
+                      surface="card"
+                      className="w-full"
+                      value={cfg.utlsFingerprint || ''}
+                      options={[
+                        { value: '', label: strings.offLabel },
+                        { value: 'chrome', label: 'chrome' },
+                        { value: 'firefox', label: 'firefox' },
+                        { value: 'safari', label: 'safari' },
+                        { value: 'ios', label: 'ios' },
+                        { value: 'android', label: 'android' },
+                        { value: 'edge', label: 'edge' },
+                        { value: 'random', label: 'random' },
+                        { value: 'randomized', label: 'randomized' }
+                      ]}
+                      onChange={(v) => patch({ utlsFingerprint: v })}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {cfg.realityEnabled && (
+                <div className="grid grid-cols-2 gap-3">
+                  <PrismTextField
+                    surface="card"
+                    mono
+                    label={strings.nodeRealityPbk}
+                    value={cfg.realityPublicKey || ''}
+                    onChange={(v) => patch({ realityPublicKey: v })}
+                  />
+                  <PrismTextField
+                    surface="card"
+                    mono
+                    label={strings.nodeRealitySid}
+                    value={cfg.realityShortId || ''}
+                    onChange={(v) => patch({ realityShortId: v })}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+          <div>
+            <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+              {isEnglish ? 'Upstream' : '前置出站'}
+            </label>
+            <PrismSelect
+              className="w-full"
+              value={cfg.detourRef || ''}
+              options={[
+                { value: '', label: isEnglish ? 'Direct' : '直连' },
+                ...policyGroups.map((g) => ({
+                  value: `pg:${g.tag}`,
+                  label: `${isEnglish ? '[Group] ' : '[策略组] '}${stripLeadingGroupEmoji(g.tag, stripEmojis)}`
+                })),
+                ...otherNodes.map((n) => ({
+                  value: `node:${n.id}`,
+                  label: `[${n.protocol}] ${stripLeadingGroupEmoji(n.name, stripEmojis)}`
+                }))
+              ]}
+              onChange={(v) => patch({ detourRef: v || undefined })}
+            />
+          </div>
+        </>
+      )}
+
+      <div className="flex justify-end gap-2 pt-2">
+        <PrismPillButton onClick={onCancel}>{strings.cancel}</PrismPillButton>
+        <PrismPillButton type="submit" variant="primary">
+          {strings.save}
+        </PrismPillButton>
+      </div>
+    </form>
+  )
+}

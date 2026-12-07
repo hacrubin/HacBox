@@ -1,0 +1,167 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"syscall"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/elevate"
+	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
+	"github.com/hacrubin/hacbox/core-daemon/internal/rpc"
+	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
+)
+
+func defaultDataDir() string {
+	cfgDir, err := os.UserConfigDir()
+	if err != nil || cfgDir == "" {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, ".hacbox")
+	}
+	return filepath.Join(cfgDir, "HacBox")
+}
+
+func defaultRulesetDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	dir := filepath.Dir(exe)
+	candidates := []string{
+		filepath.Join(dir, "rulesets"),
+		filepath.Join(dir, "..", "rulesets"),
+		filepath.Join(dir, "..", "Resources", "rulesets"),
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func main() {
+	var (
+		stdioMode        = flag.Bool("stdio", false, "Run JSON-RPC 2.0 server over stdin/stdout")
+		serviceMode      = flag.Bool("service", false, "Run as Windows Service (or standalone local TCP daemon)")
+		installService   = flag.Bool("install-service", false, "Install and start HacBoxCoreService (requires elevation)")
+		uninstallService = flag.Bool("uninstall-service", false, "Stop and uninstall HacBoxCoreService")
+		setSysProxy      = flag.String("set-sysproxy", "", "Enable OS system proxy (host:port) in current user session and exit")
+		sysProxyBypass   = flag.String("sysproxy-bypass", "", "Extra semicolon-separated bypass domains for --set-sysproxy")
+		clearSysProxy    = flag.Bool("clear-sysproxy", false, "Disable OS system proxy in current user session and exit")
+		showVersion      = flag.Bool("version", false, "Print embedded sing-box and runtime version")
+		dataDir          = flag.String("data-dir", "", "Directory for persisted state, rulesets, and icon cache")
+		rulesetDir       = flag.String("ruleset-dir", "", "Directory containing bundled .srs rule-set assets")
+		userSID          = flag.String("user-sid", "", "Windows user SID for system proxy updates when running as service")
+	)
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(engine.Version())
+		return
+	}
+
+	if *setSysProxy != "" {
+		host, portStr, err := net.SplitHostPort(*setSysProxy)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "invalid --set-sysproxy address:", err)
+			os.Exit(1)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port <= 0 || port > 65535 {
+			fmt.Fprintln(os.Stderr, "invalid --set-sysproxy port:", portStr)
+			os.Exit(1)
+		}
+		bypass := sysproxy.MergeBypassDomains(sysproxy.SplitBypassArg(*sysProxyBypass))
+		if err := sysproxy.Enable(host, port, bypass, *userSID); err != nil {
+			fmt.Fprintln(os.Stderr, "set-sysproxy failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *clearSysProxy {
+		if err := sysproxy.Disable(*userSID); err != nil {
+			fmt.Fprintln(os.Stderr, "clear-sysproxy failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	resolvedDataDir := *dataDir
+	if resolvedDataDir == "" {
+		resolvedDataDir = defaultDataDir()
+	}
+	resolvedRulesetDir := *rulesetDir
+	if resolvedRulesetDir == "" {
+		resolvedRulesetDir = defaultRulesetDir()
+	}
+
+	if *installService {
+		exe, _ := os.Executable()
+		if err := elevate.InstallAndStartServiceDirect(exe, resolvedDataDir, resolvedRulesetDir, *userSID); err != nil {
+			fmt.Fprintln(os.Stderr, "install-service failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *uninstallService {
+		if err := elevate.UninstallServiceDirect(); err != nil {
+			fmt.Fprintln(os.Stderr, "uninstall-service failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	srv, err := rpc.NewServer(resolvedDataDir, resolvedRulesetDir, *userSID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "init hacbox-core server failed:", err)
+		os.Exit(1)
+	}
+	defer srv.Shutdown()
+
+	if *serviceMode {
+		if runtime.GOOS == "windows" && elevate.IsRunningAsService() {
+			if err := elevate.RunWindowsService(srv.ServeTCPService, srv.Shutdown, func(ev string) {
+				srv.HandlePowerEvent(ev, "windows-service")
+			}); err != nil {
+				fmt.Fprintln(os.Stderr, "windows service error:", err)
+				os.Exit(1)
+			}
+			return
+		}
+		stopCh := make(chan struct{})
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			<-sigCh
+			close(stopCh)
+			srv.Shutdown()
+		}()
+		if err := srv.ServeTCPService(stopCh); err != nil {
+			fmt.Fprintln(os.Stderr, "service error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// Default mode: --stdio (JSON-RPC 2.0 over stdin/stdout)
+	_ = *stdioMode
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		srv.Shutdown()
+		os.Exit(0)
+	}()
+
+	if err := srv.ServeStdio(os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "stdio rpc closed:", err)
+	}
+}

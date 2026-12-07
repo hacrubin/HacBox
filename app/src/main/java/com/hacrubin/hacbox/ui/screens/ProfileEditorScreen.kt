@@ -1,0 +1,807 @@
+package com.hacrubin.hacbox.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
+import com.hacrubin.hacbox.ui.components.FlCard
+import com.hacrubin.hacbox.ui.components.HacGlyph
+import com.hacrubin.hacbox.ui.components.PrismDialog
+import com.hacrubin.hacbox.ui.components.PrismDropdownRow
+import com.hacrubin.hacbox.ui.components.PrismGroupLabel
+import com.hacrubin.hacbox.ui.components.PrismGroupedCard
+import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
+import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
+import com.hacrubin.hacbox.ui.components.PrismMenuAction
+import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.PrismSwitchRow
+import com.hacrubin.hacbox.ui.components.PrismTextField
+import com.hacrubin.hacbox.ui.components.PrismTopIconButton
+import com.hacrubin.hacbox.ui.components.prismPressable
+import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
+import com.hacrubin.hacbox.ui.i18n.LocalStrings
+import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
+
+private val TRANSPORT_OPTIONS = listOf(
+    "tcp" to "TCP",
+    "ws" to "WebSocket (WS)",
+    "grpc" to "gRPC",
+    "http" to "HTTP/2 (H2)",
+    "httpupgrade" to "HTTPUpgrade",
+)
+
+private fun transportDisplayLabel(raw: String): String =
+    TRANSPORT_OPTIONS.firstOrNull { it.first.equals(raw, ignoreCase = true) }?.second
+        ?: raw.uppercase()
+
+@Composable
+fun ProfileEditorScreen(
+    initialId: Long,
+    initialName: String,
+    initialConfig: ProxyConfig,
+    settings: AppSettings,
+    allProfiles: List<com.hacrubin.hacbox.data.db.ProxyProfileEntity> = emptyList(),
+    policyGroups: List<com.hacrubin.hacbox.data.model.PolicyGroupDto> = emptyList(),
+    onValidateConfig: ((id: Long, name: String, config: ProxyConfig) -> Pair<String, Result<Unit>>)? = null,
+    onValidateJson: (String) -> Result<Unit>,
+    onSave: (id: Long, name: String, config: ProxyConfig) -> Unit,
+    onBack: () -> Unit,
+) {
+    val strings = LocalStrings.current
+    val surfaces = LocalPrismSurfaces.current
+    val isEnglish = isEnglishLanguage(settings.language)
+
+    var name by remember { mutableStateOf(initialName) }
+    var protocol by remember {
+        mutableStateOf(if (initialConfig.protocol == ProxyProtocol.CHAIN) ProxyProtocol.VLESS else initialConfig.protocol)
+    }
+    var server by remember { mutableStateOf(initialConfig.server) }
+    var serverPort by remember { mutableStateOf(initialConfig.serverPort.toString()) }
+    var uuid by remember { mutableStateOf(initialConfig.uuid) }
+    var password by remember { mutableStateOf(initialConfig.password) }
+    var username by remember { mutableStateOf(initialConfig.username) }
+    var method by remember { mutableStateOf(initialConfig.method) }
+    var flow by remember { mutableStateOf(initialConfig.flow) }
+    var transport by remember { mutableStateOf(initialConfig.transport) }
+    var transportPath by remember { mutableStateOf(initialConfig.transportPath) }
+    var transportHost by remember { mutableStateOf(initialConfig.transportHost) }
+    var grpcServiceName by remember { mutableStateOf(initialConfig.grpcServiceName) }
+    var tlsEnabled by remember { mutableStateOf(initialConfig.tlsEnabled) }
+    var sni by remember { mutableStateOf(initialConfig.sni) }
+    var allowInsecure by remember { mutableStateOf(initialConfig.allowInsecure) }
+    var utlsFingerprint by remember { mutableStateOf(initialConfig.utlsFingerprint) }
+    var realityEnabled by remember { mutableStateOf(initialConfig.realityEnabled) }
+    var realityPublicKey by remember { mutableStateOf(initialConfig.realityPublicKey) }
+    var realityShortId by remember { mutableStateOf(initialConfig.realityShortId) }
+    var obfsType by remember { mutableStateOf(initialConfig.obfsType) }
+    var obfsPassword by remember { mutableStateOf(initialConfig.obfsPassword) }
+    var upMbps by remember { mutableStateOf(if (initialConfig.upMbps > 0) initialConfig.upMbps.toString() else "") }
+    var downMbps by remember { mutableStateOf(if (initialConfig.downMbps > 0) initialConfig.downMbps.toString() else "") }
+    var serverPorts by remember { mutableStateOf(initialConfig.serverPorts.joinToString(", ")) }
+    var hopInterval by remember { mutableStateOf(initialConfig.hopInterval) }
+    var protocolVersion by remember {
+        mutableStateOf(
+            when (initialConfig.protocol) {
+                ProxyProtocol.SHADOWTLS -> initialConfig.protocolVersion.takeIf { it in 1..3 } ?: 3
+                ProxyProtocol.SNELL -> if (initialConfig.protocolVersion == 6) 6 else 4
+                else -> initialConfig.protocolVersion
+            },
+        )
+    }
+    var idleCheckInterval by remember { mutableStateOf(initialConfig.idleSessionCheckInterval) }
+    var idleTimeout by remember { mutableStateOf(initialConfig.idleSessionTimeout) }
+    var minIdleSession by remember { mutableStateOf(if (initialConfig.minIdleSession > 0) initialConfig.minIdleSession.toString() else "") }
+    var sshPrivateKey by remember { mutableStateOf(initialConfig.sshPrivateKey) }
+    var sshPassphrase by remember { mutableStateOf(initialConfig.sshPrivateKeyPassphrase) }
+    var snellUserKey by remember { mutableStateOf(initialConfig.snellUserKey) }
+    var snellReuse by remember { mutableStateOf(initialConfig.snellReuse) }
+    var snellMode by remember { mutableStateOf(initialConfig.snellMode.ifBlank { "default" }) }
+    var wgPrivateKey by remember { mutableStateOf(initialConfig.wgPrivateKey) }
+    var wgPeerPublicKey by remember { mutableStateOf(initialConfig.wgPeerPublicKey) }
+    var wgLocalAddresses by remember { mutableStateOf(initialConfig.wgLocalAddresses.joinToString(", ")) }
+    var rawJson by remember { mutableStateOf(initialConfig.rawSingBoxJson) }
+    var detourRef by remember { mutableStateOf(initialConfig.detourRef) }
+
+    var protocolMenuOpen by remember { mutableStateOf(false) }
+    var versionMenuOpen by remember { mutableStateOf(false) }
+    var snellObfsMenuOpen by remember { mutableStateOf(false) }
+    var snellModeMenuOpen by remember { mutableStateOf(false) }
+    var transportMenuOpen by remember { mutableStateOf(false) }
+    var detourPickerOpen by remember { mutableStateOf(false) }
+    var pickerSearch by remember { mutableStateOf("") }
+    var previewJson by remember { mutableStateOf<String?>(null) }
+    var validationResult by remember { mutableStateOf<String?>(null) }
+
+    val profileById = remember(allProfiles) { allProfiles.associateBy { it.id } }
+    val selectableNodes = remember(allProfiles, initialId) {
+        allProfiles.filter { it.id != initialId && it.protocolEnum != ProxyProtocol.CUSTOM }
+    }
+    fun resolveRefLabel(ref: String): String {
+        val r = ref.trim()
+        if (r.isEmpty()) return if (isEnglish) "Direct" else "直连"
+        if (r.startsWith("node:")) {
+            val pid = r.removePrefix("node:").toLongOrNull()
+            val p = pid?.let { profileById[it] }
+            if (p != null) {
+                return com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(p.name, settings.stripGroupEmojis)
+            }
+        }
+        if (r.startsWith("pg:")) {
+            val tag = r.removePrefix("pg:")
+            return (if (isEnglish) "[Group] " else "[策略组] ") +
+                com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(tag, settings.stripGroupEmojis)
+        }
+        return com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(r, settings.stripGroupEmojis)
+    }
+
+    fun assembleConfig(): ProxyConfig = initialConfig.copy(
+        protocol = protocol,
+        server = server.trim(),
+        serverPort = serverPort.toIntOrNull() ?: 443,
+        uuid = uuid.trim(),
+        password = password,
+        username = username.trim(),
+        method = method.trim(),
+        flow = flow.trim(),
+        transport = transport,
+        transportPath = transportPath.trim(),
+        transportHost = transportHost.trim(),
+        grpcServiceName = grpcServiceName.trim(),
+        tlsEnabled = tlsEnabled || realityEnabled,
+        sni = sni.trim(),
+        allowInsecure = allowInsecure,
+        utlsFingerprint = utlsFingerprint.trim(),
+        realityEnabled = realityEnabled,
+        realityPublicKey = realityPublicKey.trim(),
+        realityShortId = realityShortId.trim(),
+        obfsType = obfsType.trim(),
+        obfsPassword = obfsPassword,
+        upMbps = upMbps.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+        downMbps = downMbps.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+        serverPorts = serverPorts.split(",").map { it.trim() }.filter { it.isNotEmpty() },
+        hopInterval = hopInterval.trim(),
+        protocolVersion = when (protocol) {
+            ProxyProtocol.SHADOWTLS -> protocolVersion.takeIf { it in 1..3 } ?: 3
+            ProxyProtocol.SNELL -> if (protocolVersion == 6) 6 else 4
+            else -> 0
+        },
+        idleSessionCheckInterval = idleCheckInterval.trim(),
+        idleSessionTimeout = idleTimeout.trim(),
+        minIdleSession = minIdleSession.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+        sshPrivateKey = sshPrivateKey.trim(),
+        sshPrivateKeyPassphrase = sshPassphrase,
+        snellUserKey = snellUserKey.trim(),
+        snellReuse = snellReuse,
+        snellMode = snellMode.trim(),
+        wgPrivateKey = wgPrivateKey.trim(),
+        wgPeerPublicKey = wgPeerPublicKey.trim(),
+        wgLocalAddresses = wgLocalAddresses.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            .ifEmpty { listOf("10.0.0.2/32") },
+        rawSingBoxJson = rawJson,
+        detourRef = if (protocol == ProxyProtocol.CUSTOM) "" else detourRef.trim(),
+        chainHops = emptyList(),
+    )
+
+    val headerHazeState = remember { HazeState() }
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(surfaces.page),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(surfaces.page)
+                .hazeSource(state = headerHazeState),
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .prismVerticalOverscroll(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
+                    bottom = navBarBottom + 36.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+            item(key = "protocol") {
+                PrismGroupedCard {
+                    PrismDropdownRow(
+                        title = strings.protocolLabel,
+                        valueText = protocol.displayName,
+                        expanded = protocolMenuOpen,
+                        onExpandedChange = { protocolMenuOpen = it },
+                        actions = {
+                            ProxyProtocol.entries.filter { it != ProxyProtocol.CHAIN }.map { p ->
+                                PrismMenuAction(
+                                    title = p.displayName,
+                                    selected = protocol == p,
+                                    onClick = {
+                                        protocol = p
+                                        when (p) {
+                                            ProxyProtocol.SHADOWTLS -> {
+                                                if (protocolVersion !in 1..3) protocolVersion = 3
+                                                tlsEnabled = true
+                                            }
+                                            ProxyProtocol.SNELL -> {
+                                                if (protocolVersion != 4 && protocolVersion != 6) protocolVersion = 4
+                                            }
+                                            ProxyProtocol.SSH -> {
+                                                if (serverPort == "443" || serverPort.isBlank()) serverPort = "22"
+                                                if (username.isBlank()) username = "root"
+                                            }
+                                            ProxyProtocol.ANYTLS, ProxyProtocol.HYSTERIA, ProxyProtocol.HYSTERIA2, ProxyProtocol.TUIC, ProxyProtocol.TROJAN -> {
+                                                tlsEnabled = true
+                                            }
+                                            else -> Unit
+                                        }
+                                    },
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+
+            item(key = "basic") {
+                FlCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+                    PrismTextField(name, { name = it }, strings.remarkLabel, label = strings.remarkLabel)
+                    if (protocol == ProxyProtocol.CUSTOM) {
+                        Spacer(Modifier.height(12.dp))
+                        PrismTextField(
+                            value = rawJson,
+                            onValueChange = { rawJson = it },
+                            placeholder = "{ ... }",
+                            label = strings.fullSingBoxJsonLabel,
+                            singleLine = false,
+                            minLines = 10,
+                            maxLines = 20,
+                        )
+                    } else {
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            PrismTextField(
+                                value = server,
+                                onValueChange = { server = it },
+                                placeholder = "example.com",
+                                label = strings.serverAddressLabel,
+                                modifier = Modifier.weight(2f),
+                            )
+                            PrismTextField(
+                                value = serverPort,
+                                onValueChange = { serverPort = it },
+                                placeholder = "443",
+                                label = strings.portLabel,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (protocol != ProxyProtocol.CUSTOM && protocol != ProxyProtocol.CHAIN) {
+                item(key = "credentials") {
+                    Column {
+                        PrismGroupLabel(strings.protocolCredentialsTitle)
+                        FlCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+                            when (protocol) {
+                                ProxyProtocol.VLESS -> {
+                                    PrismTextField(uuid, { uuid = it }, "UUID", label = "UUID")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(flow, { flow = it }, "xtls-rprx-vision", label = "Flow")
+                                }
+                                ProxyProtocol.VMESS -> {
+                                    PrismTextField(uuid, { uuid = it }, "UUID", label = "UUID")
+                                }
+                                ProxyProtocol.SHADOWSOCKS -> {
+                                    PrismTextField(method, { method = it }, "2022-blake3-aes-128-gcm", label = "Method")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                }
+                                ProxyProtocol.TROJAN -> {
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                }
+                                ProxyProtocol.HYSTERIA2 -> {
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        PrismTextField(serverPorts, { serverPorts = it }, "20000:50000", label = if (isEnglish) "Port Hopping" else "端口跳跃", modifier = Modifier.weight(2f))
+                                        PrismTextField(hopInterval, { hopInterval = it }, "30s", label = if (isEnglish) "Interval" else "间隔", modifier = Modifier.weight(1f))
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        PrismTextField(upMbps, { upMbps = it }, "0", label = "Up Mbps", modifier = Modifier.weight(1f))
+                                        PrismTextField(downMbps, { downMbps = it }, "0", label = "Down Mbps", modifier = Modifier.weight(1f))
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(obfsType, { obfsType = it }, "salamander / gecko", label = "Obfs")
+                                    if (obfsType.isNotBlank()) {
+                                        Spacer(Modifier.height(10.dp))
+                                        PrismTextField(obfsPassword, { obfsPassword = it }, "Obfs Password", label = "Obfs Password")
+                                    }
+                                }
+                                ProxyProtocol.HYSTERIA -> {
+                                    PrismTextField(password, { password = it }, "Auth String", label = "Auth")
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        PrismTextField(upMbps, { upMbps = it }, "50", label = "Up Mbps", modifier = Modifier.weight(1f))
+                                        PrismTextField(downMbps, { downMbps = it }, "100", label = "Down Mbps", modifier = Modifier.weight(1f))
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(obfsPassword, { obfsPassword = it }, "XPlus Obfs", label = "Obfs")
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        PrismTextField(serverPorts, { serverPorts = it }, "20000:50000", label = if (isEnglish) "Port Hopping" else "端口跳跃", modifier = Modifier.weight(2f))
+                                        PrismTextField(hopInterval, { hopInterval = it }, "30s", label = if (isEnglish) "Interval" else "间隔", modifier = Modifier.weight(1f))
+                                    }
+                                }
+                                ProxyProtocol.ANYTLS -> {
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        PrismTextField(idleCheckInterval, { idleCheckInterval = it }, "30s", label = if (isEnglish) "Idle Check" else "空闲检测", modifier = Modifier.weight(1f))
+                                        PrismTextField(idleTimeout, { idleTimeout = it }, "30s", label = if (isEnglish) "Idle Timeout" else "空闲超时", modifier = Modifier.weight(1f))
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(minIdleSession, { minIdleSession = it }, "0", label = if (isEnglish) "Min Idle Sessions" else "最小空闲会话")
+                                }
+                                ProxyProtocol.SHADOWTLS -> {
+                                    val activeVer = protocolVersion.takeIf { it in 1..3 } ?: 3
+                                    PrismDropdownRow(
+                                        title = if (isEnglish) "Version" else "协议版本",
+                                        valueText = "v$activeVer",
+                                        expanded = versionMenuOpen,
+                                        onExpandedChange = { versionMenuOpen = it },
+                                        actions = {
+                                            listOf(3, 2, 1).map { v ->
+                                                PrismMenuAction(
+                                                    title = "v$v",
+                                                    selected = activeVer == v,
+                                                    onClick = { protocolVersion = v },
+                                                )
+                                            }
+                                        },
+                                    )
+                                    if (activeVer >= 2) {
+                                        Spacer(Modifier.height(10.dp))
+                                        PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    }
+                                }
+                                ProxyProtocol.SSH -> {
+                                    PrismTextField(username, { username = it }, "root", label = "User")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(
+                                        value = sshPrivateKey,
+                                        onValueChange = { sshPrivateKey = it },
+                                        placeholder = "-----BEGIN OPENSSH PRIVATE KEY-----",
+                                        label = if (isEnglish) "Private Key (optional)" else "私钥 PEM（可选）",
+                                        singleLine = false,
+                                        minLines = 3,
+                                        maxLines = 8,
+                                    )
+                                    if (sshPrivateKey.isNotBlank()) {
+                                        Spacer(Modifier.height(10.dp))
+                                        PrismTextField(sshPassphrase, { sshPassphrase = it }, "Passphrase", label = if (isEnglish) "Key Passphrase" else "私钥口令")
+                                    }
+                                }
+                                ProxyProtocol.SNELL -> {
+                                    val activeVer = if (protocolVersion == 6) 6 else 4
+                                    PrismDropdownRow(
+                                        title = if (isEnglish) "Version" else "协议版本",
+                                        valueText = "v$activeVer",
+                                        expanded = versionMenuOpen,
+                                        onExpandedChange = { versionMenuOpen = it },
+                                        actions = {
+                                            listOf(4, 6).map { v ->
+                                                PrismMenuAction(
+                                                    title = "v$v",
+                                                    selected = activeVer == v,
+                                                    onClick = { protocolVersion = v },
+                                                )
+                                            }
+                                        },
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "PSK", label = "PSK")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(snellUserKey, { snellUserKey = it }, "User Key", label = if (isEnglish) "User Key (optional)" else "UserKey（可选）")
+                                    if (activeVer == 4) {
+                                        Spacer(Modifier.height(10.dp))
+                                        val obfsCur = obfsType.lowercase().takeIf { it in listOf("none", "http", "tls") } ?: "none"
+                                        PrismDropdownRow(
+                                            title = "Obfs",
+                                            valueText = obfsCur,
+                                            expanded = snellObfsMenuOpen,
+                                            onExpandedChange = { snellObfsMenuOpen = it },
+                                            actions = {
+                                                listOf("none", "http", "tls").map { mode ->
+                                                    PrismMenuAction(
+                                                        title = mode,
+                                                        selected = obfsCur == mode,
+                                                        onClick = { obfsType = if (mode == "none") "" else mode },
+                                                    )
+                                                }
+                                            },
+                                        )
+                                        if (obfsCur != "none") {
+                                            Spacer(Modifier.height(10.dp))
+                                            PrismTextField(transportHost, { transportHost = it }, "bing.com", label = "Obfs Host")
+                                        }
+                                    } else {
+                                        Spacer(Modifier.height(10.dp))
+                                        val modeCur = snellMode.lowercase().takeIf { it in listOf("default", "unshaped", "unsafe-raw") } ?: "default"
+                                        PrismDropdownRow(
+                                            title = if (isEnglish) "Mode" else "模式",
+                                            valueText = modeCur,
+                                            expanded = snellModeMenuOpen,
+                                            onExpandedChange = { snellModeMenuOpen = it },
+                                            actions = {
+                                                listOf("default", "unshaped", "unsafe-raw").map { mode ->
+                                                    PrismMenuAction(
+                                                        title = mode,
+                                                        selected = modeCur == mode,
+                                                        onClick = { snellMode = mode },
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    PrismSwitchRow(if (isEnglish) "Reuse Connections" else "连接复用", snellReuse, { snellReuse = it })
+                                }
+                                ProxyProtocol.TUIC -> {
+                                    PrismTextField(uuid, { uuid = it }, "UUID", label = "UUID")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                }
+                                ProxyProtocol.WIREGUARD -> {
+                                    PrismTextField(wgLocalAddresses, { wgLocalAddresses = it }, "10.0.0.2/32", label = "Local Address")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(wgPrivateKey, { wgPrivateKey = it }, "Private Key", label = "Private Key")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(wgPeerPublicKey, { wgPeerPublicKey = it }, "Peer Public Key", label = "Peer Public Key")
+                                }
+                                ProxyProtocol.SOCKS5, ProxyProtocol.HTTP -> {
+                                    PrismTextField(username, { username = it }, "Username", label = "Username")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                }
+                                ProxyProtocol.CHAIN, ProxyProtocol.CUSTOM -> Unit
+                            }
+                        }
+                    }
+                }
+
+                if (protocol in listOf(ProxyProtocol.VLESS, ProxyProtocol.VMESS, ProxyProtocol.TROJAN)) {
+                    item(key = "transport") {
+                        Column {
+                            PrismGroupLabel(strings.transportTitle)
+                            PrismGroupedCard {
+                                PrismDropdownRow(
+                                    title = strings.transportTypeLabel,
+                                    valueText = transportDisplayLabel(transport),
+                                    expanded = transportMenuOpen,
+                                    onExpandedChange = { transportMenuOpen = it },
+                                    actions = {
+                                        TRANSPORT_OPTIONS.map { (key, label) ->
+                                            PrismMenuAction(
+                                                title = label,
+                                                selected = transport.equals(key, ignoreCase = true),
+                                                onClick = { transport = key },
+                                            )
+                                        }
+                                    },
+                                )
+                                if (transport in listOf("ws", "http", "httpupgrade")) {
+                                    PrismHairlineDivider()
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        PrismTextField(transportPath, { transportPath = it }, "/ws", label = "Path")
+                                        PrismTextField(transportHost, { transportHost = it }, "Host", label = "Host")
+                                    }
+                                } else if (transport == "grpc") {
+                                    PrismHairlineDivider()
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        PrismTextField(grpcServiceName, { grpcServiceName = it }, "Service Name", label = "Service Name")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (protocol !in listOf(ProxyProtocol.SHADOWSOCKS, ProxyProtocol.WIREGUARD, ProxyProtocol.SOCKS5, ProxyProtocol.SSH, ProxyProtocol.SNELL)) {
+                    item(key = "tls_reality") {
+                        Column {
+                            PrismGroupLabel(strings.tlsRealityTitle)
+                            PrismGroupedCard {
+                                PrismSwitchRow(strings.enableTls, tlsEnabled, { tlsEnabled = it })
+                                if (tlsEnabled || realityEnabled) {
+                                    PrismHairlineDivider()
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        PrismTextField(sni, { sni = it }, "SNI", label = "SNI")
+                                        PrismTextField(utlsFingerprint, { utlsFingerprint = it }, "chrome / firefox / safari", label = "uTLS Fingerprint")
+                                    }
+                                    PrismHairlineDivider()
+                                    PrismSwitchRow(strings.allowInsecureCert, allowInsecure, { allowInsecure = it })
+                                    if (protocol == ProxyProtocol.VLESS || protocol == ProxyProtocol.TROJAN || protocol == ProxyProtocol.ANYTLS) {
+                                        PrismHairlineDivider()
+                                        PrismSwitchRow(strings.enableReality, realityEnabled, {
+                                            realityEnabled = it
+                                            if (it) tlsEnabled = true
+                                        })
+                                        if (realityEnabled) {
+                                            PrismHairlineDivider()
+                                            Column(
+                                                modifier = Modifier.padding(16.dp),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                PrismTextField(realityPublicKey, { realityPublicKey = it }, "pbk", label = "REALITY Public Key")
+                                                PrismTextField(realityShortId, { realityShortId = it }, "sid", label = "REALITY Short ID")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "detour_proxy") {
+                    Column {
+                        PrismGroupLabel(if (isEnglish) "Dialer Proxy" else "前置代理")
+                        PrismGroupedCard {
+                            com.hacrubin.hacbox.ui.components.PrismSettingRow(
+                                title = if (isEnglish) "Upstream" else "前置出站",
+                                valueText = resolveRefLabel(detourRef),
+                                onClick = {
+                                    pickerSearch = ""
+                                    detourPickerOpen = true
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        }
+
+        PrismSecondaryHeader(
+            title = if (initialId == 0L) strings.newNodeTitle else strings.editNodeTitle,
+            hazeState = headerHazeState,
+            onBack = onBack,
+            modifier = Modifier.align(Alignment.TopCenter),
+            actions = {
+                PrismTopIconButton(
+                    glyph = HacGlyph.Code,
+                    contentDescription = null,
+                    onClick = {
+                        val cfg = assembleConfig()
+                        val (generated, res) = if (onValidateConfig != null && (cfg.protocol == ProxyProtocol.CHAIN || cfg.detourRef.isNotBlank())) {
+                            onValidateConfig(initialId, name.trim(), cfg)
+                        } else {
+                            val g = SingBoxConfigBuilder.buildRuntimeConfig(cfg, settings, emptyList())
+                            g to onValidateJson(g)
+                        }
+                        validationResult = if (res.isSuccess) {
+                            strings.validSingBoxConfig
+                        } else {
+                            "${strings.configErrorPrefix}${res.exceptionOrNull()?.message}"
+                        }
+                        previewJson = generated
+                    },
+                )
+                PrismTopIconButton(
+                    glyph = HacGlyph.Check,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    onClick = {
+                        onSave(initialId, name.trim(), assembleConfig())
+                    },
+                )
+            },
+        )
+    }
+
+    if (detourPickerOpen) {
+        val q = pickerSearch.trim().lowercase()
+        val matchedGroups = if (settings.policyGroupsEnabled) {
+            policyGroups.filter { q.isEmpty() || it.tag.lowercase().contains(q) }
+        } else {
+            emptyList()
+        }
+        val matchedNodes = selectableNodes.filter {
+            q.isEmpty() || it.name.lowercase().contains(q) || it.server.lowercase().contains(q)
+        }
+        PrismDialog(
+            title = if (isEnglish) "Upstream" else "前置出站",
+            onDismiss = { detourPickerOpen = false },
+            actionMode = com.hacrubin.hacbox.ui.components.PrismDialogActionMode.HEADER_CLOSE,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PrismTextField(
+                    value = pickerSearch,
+                    onValueChange = { pickerSearch = it },
+                    placeholder = strings.search,
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (detourRef.isBlank()) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = if (surfaces.isDark) 0.18f else 0.11f)
+                        } else {
+                            surfaces.block
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .prismPressable(scaleDown = 0.98f) {
+                                detourRef = ""
+                                detourPickerOpen = false
+                            },
+                    ) {
+                        Text(
+                            text = if (isEnglish) "Direct" else "直连",
+                            style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                    matchedGroups.forEach { pg ->
+                        val ref = "pg:${pg.tag}"
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (detourRef == ref) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = if (surfaces.isDark) 0.18f else 0.11f)
+                            } else {
+                                surfaces.block
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .prismPressable(scaleDown = 0.98f) {
+                                    detourRef = ref
+                                    detourPickerOpen = false
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                TinyPolicyPill(text = if (isEnglish) "GROUP" else "策略组", tone = PillTone.PRIMARY)
+                                Text(
+                                    text = com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(pg.tag, settings.stripGroupEmojis),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    matchedNodes.forEach { node ->
+                        val ref = "node:${node.id}"
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (detourRef == ref) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = if (surfaces.isDark) 0.18f else 0.11f)
+                            } else {
+                                surfaces.block
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .prismPressable(scaleDown = 0.98f) {
+                                    detourRef = ref
+                                    detourPickerOpen = false
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                TinyPolicyPill(
+                                    text = node.protocolEnum.shortTag,
+                                    tone = if (node.protocolEnum == ProxyProtocol.CHAIN) PillTone.PRIMARY else PillTone.INSET,
+                                )
+                                Text(
+                                    text = com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(node.name, settings.stripGroupEmojis),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    previewJson?.let { jsonText ->
+        PrismDialog(
+            title = strings.configPreviewTitle,
+            onDismiss = { previewJson = null },
+            actionMode = com.hacrubin.hacbox.ui.components.PrismDialogActionMode.HEADER_CLOSE,
+        ) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                validationResult?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (it == strings.validSingBoxConfig) MaterialTheme.colorScheme.primary else Color(0xFFFF3B30),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                Text(
+                    text = jsonText,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+    }
+}

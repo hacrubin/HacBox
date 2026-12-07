@@ -1,0 +1,6 @@
+# Copy to release-signing.properties (gitignored). Paths are relative to the repository root.
+# Keep this keystore and use it for every release, both locally and in GitHub Actions.
+KEYSTORE_PATH=hacbox-release.jks
+KEYSTORE_PASSWORD=replace-with-your-keystore-password
+KEY_ALIAS=replace-with-your-key-alias
+KEY_PASSWORD=replace-with-your-key-password

@@ -1,0 +1,1865 @@
+package rpc
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/appbundle"
+	"github.com/hacrubin/hacbox/core-daemon/internal/appscan"
+	"github.com/hacrubin/hacbox/core-daemon/internal/cloudsync"
+	"github.com/hacrubin/hacbox/core-daemon/internal/config"
+	"github.com/hacrubin/hacbox/core-daemon/internal/elevate"
+	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
+	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/parser"
+	"github.com/hacrubin/hacbox/core-daemon/internal/store"
+	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
+	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
+	"github.com/hacrubin/hacbox/core-shared/topology"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type Request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Token   string          `json:"token,omitempty"`
+}
+
+type Response struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id,omitempty"`
+	Result  any       `json:"result,omitempty"`
+	Error   *RPCError `json:"error,omitempty"`
+}
+
+type Notification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type ServiceEndpointFile struct {
+	Addr      string `json:"addr"`
+	Token     string `json:"token"`
+	PID       int    `json:"pid"`
+	StartedAt int64  `json:"startedAt"`
+}
+
+type clientConn struct {
+	mu     sync.Mutex
+	writer io.Writer
+	closer io.Closer
+	authed bool
+}
+
+func (c *clientConn) send(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err = c.writer.Write(raw)
+	return err
+}
+
+type Server struct {
+	dataDir    string
+	rulesetDir string
+	userSID    string
+	execPath   string
+	authToken  string
+	requireAuth bool
+
+	store     *store.Store
+	engine    *engine.Engine
+	rules     *engine.RuleSetManager
+	winBridge *winbridge.Bridge
+
+	opMu             sync.Mutex
+	state            model.CoreState
+	activeProfileID  int64
+	activeProfile    string
+	connectedSinceMs int64
+	tunActive        bool
+	lastError        string
+	stopGen          uint64
+
+	powerMu          sync.Mutex
+	powerGate        powerResumeGate
+	lastBridgeHealAt time.Time
+	bridgeHealCount  int
+
+	appsCacheMu      sync.Mutex
+	installedCache   []model.InstalledAppInfo
+	installedCacheAt time.Time
+
+	urlTestMu     sync.Mutex
+	urlTestCancel context.CancelFunc
+
+	clientsMu sync.RWMutex
+	clients   map[*clientConn]struct{}
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
+	st, err := store.Open(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	eng := engine.New(filepath.Join(dataDir, "runtime"), filepath.Join(dataDir, "tmp"))
+	rsm := engine.NewRuleSetManager(dataDir, rulesetDir)
+	_ = rsm.EnsureBundled()
+
+	exe, _ := os.Executable()
+	srv := &Server{
+		dataDir:         dataDir,
+		rulesetDir:      rulesetDir,
+		userSID:         userSID,
+		execPath:        exe,
+		store:           st,
+		engine:          eng,
+		rules:           rsm,
+		winBridge:       winbridge.New(),
+		state:           model.StateStopped,
+		activeProfileID: -1,
+		clients:         make(map[*clientConn]struct{}),
+		stopCh:          make(chan struct{}),
+	}
+
+	eng.LogHub().SetListener(func(entry model.CoreLogEntry) {
+		srv.broadcast("event/log", entry)
+	})
+
+	go srv.monitorLoop()
+	return srv, nil
+}
+
+func (s *Server) Shutdown() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+		_ = s.stopCore()
+		_ = os.Remove(filepath.Join(s.dataDir, "service-endpoint.json"))
+	})
+}
+
+func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
+	s.requireAuth = false
+	cc := &clientConn{writer: w, authed: true}
+	s.addClient(cc)
+	defer s.removeClient(cc)
+	return s.serveStream(cc, r)
+}
+
+func (s *Server) ServeTCPService(stopCh <-chan struct{}) error {
+	s.requireAuth = true
+	tokenBytes := make([]byte, 32)
+	_, _ = rand.Read(tokenBytes)
+	s.authToken = hex.EncodeToString(tokenBytes)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
+	ep := ServiceEndpointFile{
+		Addr:      ln.Addr().String(),
+		Token:     s.authToken,
+		PID:       os.Getpid(),
+		StartedAt: model.NowMs(),
+	}
+	epRaw, _ := json.MarshalIndent(ep, "", "  ")
+	epPath := filepath.Join(s.dataDir, "service-endpoint.json")
+	_ = os.WriteFile(epPath, epRaw, 0o600)
+	defer os.Remove(epPath)
+
+	go func() {
+		select {
+		case <-stopCh:
+			_ = ln.Close()
+		case <-s.stopCh:
+			_ = ln.Close()
+		}
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-stopCh:
+				return nil
+			case <-s.stopCh:
+				return nil
+			default:
+				return err
+			}
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			cc := &clientConn{writer: c, closer: c, authed: false}
+			s.addClient(cc)
+			defer s.removeClient(cc)
+			_ = s.serveStream(cc, c)
+		}(conn)
+	}
+}
+
+func (s *Server) addClient(c *clientConn) {
+	s.clientsMu.Lock()
+	s.clients[c] = struct{}{}
+	s.clientsMu.Unlock()
+}
+
+func (s *Server) removeClient(c *clientConn) {
+	s.clientsMu.Lock()
+	delete(s.clients, c)
+	s.clientsMu.Unlock()
+}
+
+func (s *Server) broadcast(method string, params any) {
+	notif := Notification{JSONRPC: "2.0", Method: method, Params: params}
+	s.clientsMu.RLock()
+	targets := make([]*clientConn, 0, len(s.clients))
+	for c := range s.clients {
+		if !s.requireAuth || c.authed {
+			targets = append(targets, c)
+		}
+	}
+	s.clientsMu.RUnlock()
+
+	for _, c := range targets {
+		_ = c.send(notif)
+	}
+}
+
+func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var req Request
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			_ = cc.send(Response{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: "parse error"}})
+			continue
+		}
+		if s.requireAuth && !cc.authed {
+			if req.Method == "auth" {
+				var p struct {
+					Token   string `json:"token"`
+					UserSID string `json:"userSid"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				if p.Token == s.authToken || req.Token == s.authToken {
+					cc.authed = true
+					if p.UserSID != "" && s.userSID == "" {
+						s.userSID = p.UserSID
+					}
+					_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"ok": true}})
+					continue
+				}
+			}
+			_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32001, Message: "unauthorized"}})
+			if cc.closer != nil {
+				_ = cc.closer.Close()
+			}
+			return fmt.Errorf("unauthorized client")
+		}
+
+		wg.Add(1)
+		go func(rq Request) {
+			defer wg.Done()
+			res, err := s.dispatch(rq.Method, rq.Params)
+			resp := Response{JSONRPC: "2.0", ID: rq.ID}
+			if err != nil {
+				resp.Error = &RPCError{Code: -32000, Message: err.Error()}
+			} else {
+				resp.Result = res
+			}
+			_ = cc.send(resp)
+		}(req)
+	}
+	return scanner.Err()
+}
+
+func (s *Server) monitorLoop() {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	var lastProxyUp, lastProxyDown, lastDirectUp, lastDirectDown int64
+	lastTick := time.Now()
+	lastWall := lastTick.Round(0)
+	var pendingProfileTx, pendingProfileRx int64
+	tickCount := 0
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case now := <-ticker.C:
+			wallNow := now.Round(0)
+			wallGap := wallNow.Sub(lastWall)
+			lastWall = wallNow
+			if shouldTreatAsSleepGap(wallGap) {
+				s.HandlePowerEvent("resume", fmt.Sprintf("clock-gap-%ds", int(wallGap.Seconds())))
+			}
+
+			stats := s.engine.Stats()
+			dtMs := now.Sub(lastTick).Milliseconds()
+			if dtMs < 100 {
+				dtMs = 1000
+			}
+			lastTick = now
+
+			if !stats.Running {
+				lastProxyUp, lastProxyDown, lastDirectUp, lastDirectDown = 0, 0, 0, 0
+				continue
+			}
+
+			puDelta := maxInt64(0, stats.ProxyUplinkTotal-lastProxyUp)
+			pdDelta := maxInt64(0, stats.ProxyDownlinkTotal-lastProxyDown)
+			duDelta := maxInt64(0, stats.DirectUplinkTotal-lastDirectUp)
+			ddDelta := maxInt64(0, stats.DirectDownlinkTotal-lastDirectDown)
+
+			lastProxyUp = stats.ProxyUplinkTotal
+			lastProxyDown = stats.ProxyDownlinkTotal
+			lastDirectUp = stats.DirectUplinkTotal
+			lastDirectDown = stats.DirectDownlinkTotal
+
+			stats.ProxyUpRate = (puDelta * 1000) / dtMs
+			stats.ProxyDownRate = (pdDelta * 1000) / dtMs
+			stats.DirectUpRate = (duDelta * 1000) / dtMs
+			stats.DirectDownRate = (ddDelta * 1000) / dtMs
+			stats.UplinkRate = stats.ProxyUpRate + stats.DirectUpRate
+			stats.DownlinkRate = stats.ProxyDownRate + stats.DirectDownRate
+
+			s.broadcast("event/stats", stats)
+
+			pendingProfileTx += puDelta
+			pendingProfileRx += pdDelta
+			tickCount++
+			if tickCount%10 == 0 && (pendingProfileTx > 0 || pendingProfileRx > 0) {
+				s.opMu.Lock()
+				pid := s.activeProfileID
+				s.opMu.Unlock()
+				if pid > 0 {
+					s.store.AddProfileTraffic(pid, pendingProfileTx, pendingProfileRx)
+				}
+				pendingProfileTx, pendingProfileRx = 0, 0
+			}
+		}
+	}
+}
+
+func (s *Server) manageSysProxyInCore() bool {
+	// On Windows, a LocalSystem Windows Service runs in Session 0 where WinINet
+	// cannot update the logged-in user's Connections\DefaultConnectionSettings blob
+	// or broadcast WM_SETTINGCHANGE to desktop browsers. Electron Main handles it in user session.
+	return !(runtime.GOOS == "windows" && elevate.IsRunningAsService())
+}
+
+func (s *Server) getInstalledAppsCached(forceRefresh bool) []model.InstalledAppInfo {
+	s.appsCacheMu.Lock()
+	if !forceRefresh && len(s.installedCache) > 0 && time.Since(s.installedCacheAt) < 60*time.Second {
+		cp := append([]model.InstalledAppInfo(nil), s.installedCache...)
+		s.appsCacheMu.Unlock()
+		return cp
+	}
+	s.appsCacheMu.Unlock()
+
+	apps, err := appscan.ScanInstalledApps(s.dataDir)
+	if err != nil {
+		s.appsCacheMu.Lock()
+		cp := append([]model.InstalledAppInfo(nil), s.installedCache...)
+		s.appsCacheMu.Unlock()
+		return cp
+	}
+
+	s.appsCacheMu.Lock()
+	s.installedCache = apps
+	s.installedCacheAt = time.Now()
+	s.appsCacheMu.Unlock()
+	return apps
+}
+
+func (s *Server) resolveTunPerApp(settings model.AppSettings) model.AppSettings {
+	out := settings
+	if !settings.PerAppEnabled {
+		return out
+	}
+	installed := s.getInstalledAppsCached(false)
+	out.PerAppEntries = appbundle.CombineScopeEntries(s.dataDir, settings.TunAppBundles, settings.PerAppEntries, installed)
+	return out
+}
+
+func (s *Server) resolveWinBridgeEntries(settings model.AppSettings) []model.PerAppEntry {
+	installed := s.getInstalledAppsCached(false)
+	return appbundle.CombineScopeEntries(s.dataDir, settings.WinBridgeBundles, settings.WinBridgeEntries, installed)
+}
+
+func (s *Server) enabledBundlesForScope(settings model.AppSettings, scope string) []string {
+	if scope == "" {
+		if runtime.GOOS == "windows" {
+			scope = "winbridge"
+		} else {
+			scope = "tun"
+		}
+	}
+	if scope == "tun" {
+		return settings.TunAppBundles
+	}
+	return settings.WinBridgeBundles
+}
+
+func (s *Server) currentStatus() model.CoreStatus {
+	settings := s.store.Settings()
+	priv := elevate.Status(s.execPath)
+	sysProxyActive := sysproxy.IsActive()
+	if !s.manageSysProxyInCore() {
+		sysProxyActive = s.state == model.StateRunning && settings.SystemProxyEnabled
+	}
+	return model.CoreStatus{
+		State:              s.state,
+		ActiveProfileId:    s.activeProfileID,
+		ActiveProfileName:  s.activeProfile,
+		ConnectedSinceMs:   s.connectedSinceMs,
+		SystemProxyActive:  sysProxyActive,
+		TunActive:          s.tunActive,
+		WinBridgeActive:    s.winBridge != nil && s.winBridge.IsActive(),
+		MixedPort:          settings.MixedPort,
+		LastError:          s.lastError,
+		CoreVersion:        engine.Version(),
+		SingBoxVersion:     engine.SingBoxVersion(),
+		RunningAsService:   elevate.IsRunningAsService(),
+		PrivilegeAvailable: priv.TunReady,
+	}
+}
+
+func (s *Server) stateSnapshot() model.StateSnapshot {
+	s.opMu.Lock()
+	status := s.currentStatus()
+	s.opMu.Unlock()
+	return model.StateSnapshot{
+		Settings:      s.store.Settings(),
+		Groups:        s.store.Groups(),
+		Profiles:      s.store.Profiles(),
+		Rules:         s.store.Rules(),
+		PolicyGroups:  s.store.PolicyGroups(),
+		RuntimeGroups: s.engine.OutboundGroups(),
+		Status:        status,
+		Privilege:     elevate.Status(s.execPath),
+		Timestamp:     model.NowMs(),
+	}
+}
+
+func (s *Server) startCore() error {
+	s.powerMu.Lock()
+	s.bridgeHealCount = 0
+	s.powerMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.startCoreLocked()
+}
+
+func (s *Server) startCoreLocked() error {
+	s.state = model.StateStarting
+	s.lastError = ""
+	s.broadcast("event/coreState", s.currentStatus())
+
+	if s.winBridge != nil {
+		s.winBridge.Stop()
+	}
+	_ = s.engine.Stop()
+	if s.manageSysProxyInCore() {
+		_ = sysproxy.Disable(s.userSID)
+	}
+	s.tunActive = false
+
+	settings := s.store.Settings()
+	isDirect := strings.EqualFold(settings.OutboundMode, "DIRECT")
+
+	var prof model.ProxyProfile
+	var hasProf bool
+	if !isDirect {
+		prof, hasProf = s.store.GetProfile(settings.SelectedProfileId)
+		if !hasProf {
+			all := s.store.Profiles()
+			if len(all) > 0 {
+				prof = all[0]
+				hasProf = true
+				_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+					st.SelectedProfileId = prof.ID
+					st.SelectedGroupId = prof.GroupID
+				})
+				settings = s.store.Settings()
+			}
+		}
+		if !hasProf {
+			s.state = model.StateStopped
+			s.lastError = "No proxy node selected. Please import a subscription or add a node first."
+			s.broadcast("event/coreState", s.currentStatus())
+			return fmt.Errorf("%s", s.lastError)
+		}
+	}
+
+	useWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
+
+	if (settings.TunEnabled || useWinBridge) && !elevate.IsElevated() {
+		s.state = model.StateStopped
+		if runtime.GOOS == "windows" {
+			s.lastError = "Requires HacBoxCoreService (Administrator). Click 'Enable Service Mode' first."
+		} else {
+			s.lastError = "TUN mode requires root authorization (setuid). Click 'Grant TUN Permission' first."
+		}
+		s.broadcast("event/coreState", s.currentStatus())
+		return fmt.Errorf("%s", s.lastError)
+	}
+
+	coreSettings := s.resolveTunPerApp(settings)
+	if useWinBridge {
+		// WinDivert bridge handles per-app filtering in strict allowlist mode before forwarding to mixed-in;
+		// keep sing-box per-app rules off so loopback connections from hacbox-core.exe aren't double-filtered.
+		coreSettings.PerAppEnabled = false
+	}
+
+	activeID := int64(-1)
+	if !isDirect {
+		activeID = prof.ID
+	}
+	built, err := s.buildActiveRuntimeWithOverrides(activeID, coreSettings, settings.OverrideJson)
+	if err != nil {
+		s.state = model.StateStopped
+		s.lastError = err.Error()
+		s.broadcast("event/coreState", s.currentStatus())
+		return err
+	}
+
+	if err := s.engine.Start(built.ConfigJSON); err != nil {
+		s.state = model.StateStopped
+		s.lastError = err.Error()
+		s.broadcast("event/coreState", s.currentStatus())
+		return err
+	}
+	s.engine.SetPrimaryTag(built.PrimaryTag)
+	if len(built.DesiredSelections) > 0 {
+		s.engine.ApplySelections(built.DesiredSelections)
+	}
+	for _, w := range built.Warnings {
+		s.engine.LogHub().AppendSystem(3, "topology warning: "+w)
+	}
+
+	if useWinBridge && s.winBridge != nil {
+		err := s.winBridge.Start(winbridge.Config{
+			CoreExecPath: s.execPath,
+			MixedPort:    settings.MixedPort,
+			ProxyDialer:  s.engine.ProxyDialer(),
+			BypassMode:   false, // Transparent Proxy is strictly Allowlist ("proxy selected apps only")
+			Entries:      s.resolveWinBridgeEntries(settings),
+			LogFunc:      s.engine.LogHub().AppendSystem,
+			OnFatalError: s.scheduleBridgeRecovery,
+		})
+		if err != nil {
+			_ = s.engine.Stop()
+			s.state = model.StateStopped
+			s.lastError = err.Error()
+			s.broadcast("event/coreState", s.currentStatus())
+			return err
+		}
+	}
+
+	if settings.SystemProxyEnabled && s.manageSysProxyInCore() {
+		if err := sysproxy.Enable("127.0.0.1", settings.MixedPort, sysproxy.BuildBypassDomains(s.store.Rules()), s.userSID); err != nil {
+			s.engine.LogHub().AppendSystem(3, "system proxy enable warning: "+err.Error())
+		}
+	}
+
+	s.state = model.StateRunning
+	s.tunActive = settings.TunEnabled
+	s.connectedSinceMs = model.NowMs()
+	if isDirect {
+		s.activeProfileID = -1
+		s.activeProfile = "Direct"
+	} else {
+		s.activeProfileID = prof.ID
+		s.activeProfile = prof.Name
+	}
+	s.broadcast("event/coreState", s.currentStatus())
+	return nil
+}
+
+func (s *Server) stopCore() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.stopGen++
+	if s.winBridge != nil {
+		s.winBridge.Stop()
+	}
+	if s.state == model.StateStopped {
+		if s.manageSysProxyInCore() {
+			_ = sysproxy.Disable(s.userSID)
+		}
+		return nil
+	}
+	s.state = model.StateStopping
+	s.broadcast("event/coreState", s.currentStatus())
+
+	if s.manageSysProxyInCore() {
+		_ = sysproxy.Disable(s.userSID)
+	}
+	err := s.engine.Stop()
+	s.state = model.StateStopped
+	s.tunActive = false
+	s.connectedSinceMs = 0
+	s.broadcast("event/coreState", s.currentStatus())
+	return err
+}
+
+func (s *Server) reloadCoreIfRunning() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.state != model.StateRunning {
+		return nil
+	}
+	return s.startCoreLocked()
+}
+
+func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error) {
+	switch method {
+	case "ping":
+		return map[string]any{"pong": true, "version": engine.Version()}, nil
+
+	case "state/get":
+		return s.stateSnapshot(), nil
+
+	case "core/start":
+		if err := s.startCore(); err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+
+	case "core/stop":
+		if err := s.stopCore(); err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+
+	case "core/reload":
+		if err := s.reloadCoreIfRunning(); err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+
+	case "core/resetNetwork":
+		s.engine.ResetNetwork()
+		return map[string]any{"ok": true}, nil
+
+	case "core/powerEvent":
+		var p struct {
+			Event  string `json:"event"`
+			Source string `json:"source"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		s.HandlePowerEvent(p.Event, p.Source)
+		return map[string]any{"ok": true}, nil
+
+	case "core/checkConfig":
+		var p struct {
+			ConfigJson string `json:"configJson"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := s.engine.CheckConfig(p.ConfigJson); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "core/previewConfig":
+		var p struct {
+			OverrideJson *string `json:"overrideJson"`
+		}
+		_ = json.Unmarshal(rawParams, &p)
+		settings := s.store.Settings()
+		ovJson := settings.OverrideJson
+		if p.OverrideJson != nil {
+			ovJson = *p.OverrideJson
+		}
+		eff := s.resolveTunPerApp(settings)
+		if runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled {
+			eff.PerAppEnabled = false
+		}
+		activeID := settings.SelectedProfileId
+		if strings.EqualFold(settings.OutboundMode, "DIRECT") {
+			activeID = -1
+		}
+		built, err := s.buildActiveRuntimeWithOverrides(activeID, eff, ovJson)
+		if err != nil {
+			return map[string]any{"configJson": "", "valid": false, "error": err.Error()}, nil
+		}
+		checkErr := s.engine.CheckConfig(built.ConfigJSON)
+		errMsg := ""
+		if checkErr != nil {
+			errMsg = checkErr.Error()
+		}
+		return map[string]any{
+			"configJson": built.ConfigJSON,
+			"valid":      checkErr == nil,
+			"error":      errMsg,
+			"warnings":   built.Warnings,
+		}, nil
+
+	case "settings/update":
+		var p struct {
+			Settings    model.AppSettings `json:"settings"`
+			ReloadIfRun bool              `json:"reloadIfRunning"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		prev := s.store.Settings()
+		// Keep TUN and WinDivert non-TUN bridge mutually exclusive
+		if !prev.WinBridgeEnabled && p.Settings.WinBridgeEnabled {
+			p.Settings.TunEnabled = false
+		} else if !prev.TunEnabled && p.Settings.TunEnabled {
+			p.Settings.WinBridgeEnabled = false
+		}
+		updated, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+			*st = p.Settings
+		})
+		if err != nil {
+			return nil, err
+		}
+		if prev.MixedPort != updated.MixedPort {
+			go appbundle.ResyncActiveLocalTools(s.dataDir, updated.MixedPort)
+		}
+		// Live-toggle system proxy immediately if only systemProxyEnabled changed while running
+		if !p.ReloadIfRun && s.engine.IsRunning() && prev.SystemProxyEnabled != updated.SystemProxyEnabled {
+			if s.manageSysProxyInCore() {
+				if updated.SystemProxyEnabled {
+					_ = sysproxy.Enable("127.0.0.1", updated.MixedPort, sysproxy.BuildBypassDomains(s.store.Rules()), s.userSID)
+				} else {
+					_ = sysproxy.Disable(s.userSID)
+				}
+			}
+			s.broadcast("event/coreState", s.currentStatus())
+		}
+		if p.ReloadIfRun && s.engine.IsRunning() {
+			if err := s.reloadCoreIfRunning(); err != nil {
+				return s.stateSnapshot(), err
+			}
+		}
+		return s.stateSnapshot(), nil
+
+	case "profile/select":
+		var p struct {
+			ProfileID int64 `json:"profileId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(s.store.Settings().OutboundMode, "DIRECT") {
+			return s.stateSnapshot(), nil
+		}
+		prof, ok := s.store.GetProfile(p.ProfileID)
+		if !ok {
+			return nil, fmt.Errorf("profile not found")
+		}
+		_, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+			st.SelectedProfileId = prof.ID
+			st.SelectedGroupId = prof.GroupID
+			if st.LastProfileByGroup == nil {
+				st.LastProfileByGroup = map[int64]int64{}
+			}
+			st.LastProfileByGroup[prof.GroupID] = prof.ID
+		})
+		if err != nil {
+			return nil, err
+		}
+		if s.engine.IsRunning() {
+			// Fast path: if policy groups are active and the node is already a member of the primary selector,
+			// hot-switch in 0ms without restarting sing-box or dropping existing connections.
+			st := s.store.Settings()
+			pgs := s.store.PolicyGroups()
+			hotSwitched := false
+			if st.PolicyGroupsEnabled && len(pgs) > 0 && pgs[0].Type == "selector" {
+				nodeTag := topology.NodeTag(prof.ID)
+				if err := s.engine.SelectOutbound(pgs[0].Tag, nodeTag); err == nil {
+					_ = s.store.UpdatePolicyGroupSelection(pgs[0].Tag, fmt.Sprintf("node:%d", prof.ID))
+					s.opMu.Lock()
+					s.activeProfileID = prof.ID
+					s.activeProfile = prof.Name
+					s.opMu.Unlock()
+					hotSwitched = true
+				}
+			}
+			if !hotSwitched {
+				if err := s.reloadCoreIfRunning(); err != nil {
+					snap := s.stateSnapshot()
+					s.broadcast("event/stateSync", snap)
+					return snap, err
+				}
+			}
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return snap, nil
+
+	case "group/activate":
+		var p struct {
+			GroupID int64 `json:"groupId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(s.store.Settings().OutboundMode, "DIRECT") {
+			return map[string]any{"ok": false, "directMode": true, "state": s.stateSnapshot()}, nil
+		}
+		chosen, outboundChanged, found, err := s.store.ActivateGroup(p.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return map[string]any{"ok": false, "empty": true, "state": s.stateSnapshot()}, nil
+		}
+		if outboundChanged && s.engine.IsRunning() {
+			if err := s.reloadCoreIfRunning(); err != nil {
+				snap := s.stateSnapshot()
+				s.broadcast("event/stateSync", snap)
+				return map[string]any{"ok": true, "profile": chosen, "outboundChanged": outboundChanged, "state": snap}, err
+			}
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return map[string]any{"ok": true, "profile": chosen, "outboundChanged": outboundChanged, "state": snap}, nil
+
+	case "profile/save":
+		var p model.ProxyProfile
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		saved, err := s.store.SaveProfile(p)
+		if err != nil {
+			return nil, err
+		}
+		if s.engine.IsRunning() && s.store.Settings().SelectedProfileId == saved.ID {
+			_ = s.reloadCoreIfRunning()
+		}
+		return map[string]any{"profile": saved, "state": s.stateSnapshot()}, nil
+
+	case "profile/delete":
+		var p struct {
+			ProfileID int64 `json:"profileId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := s.store.DeleteProfile(p.ProfileID); err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+
+	case "profiles/clearLatencies":
+		var p struct {
+			GroupID int64 `json:"groupId"`
+		}
+		_ = json.Unmarshal(rawParams, &p)
+		if err := s.store.ClearGroupLatencies(p.GroupID); err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+
+	case "profiles/deleteTimedOut":
+		var p struct {
+			GroupID int64 `json:"groupId"`
+		}
+		_ = json.Unmarshal(rawParams, &p)
+		removed, err := s.store.DeleteTimedOutProfiles(p.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"removed": removed, "state": s.stateSnapshot()}, nil
+
+	case "subscription/refreshAll":
+		groups := s.store.Groups()
+		updatedGroups := 0
+		totalNodes := 0
+		for _, g := range groups {
+			if g.Type == model.GroupSubscription && strings.TrimSpace(g.SubscriptionUrl) != "" {
+				if res, err := s.refreshSubscriptionGroup(g); err == nil {
+					updatedGroups++
+					if m, ok := res.(map[string]any); ok {
+						if c, ok := m["count"].(int); ok {
+							totalNodes += c
+						}
+					}
+				}
+			}
+		}
+		return map[string]any{"updatedGroups": updatedGroups, "totalNodes": totalNodes, "state": s.stateSnapshot()}, nil
+
+	case "profile/exportLink":
+		var p struct {
+			ProfileID int64 `json:"profileId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		prof, ok := s.store.GetProfile(p.ProfileID)
+		if !ok {
+			return nil, fmt.Errorf("profile not found")
+		}
+		return map[string]any{"link": parser.ExportShareLink(prof.Name, prof.Config)}, nil
+
+	case "import/text":
+		var p struct {
+			Text      string `json:"text"`
+			GroupID   int64  `json:"groupId"`
+			GroupName string `json:"groupName"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		raw := strings.TrimSpace(p.Text)
+		if raw == "" {
+			return nil, fmt.Errorf("empty import text")
+		}
+		// If it looks like a single HTTP(S) subscription URL, fetch it as a subscription group
+		if isLikelySubscriptionURL(raw) {
+			return s.importSubscriptionURL(raw, p.GroupName)
+		}
+		parsed := parser.ParseSubscriptionContent(raw)
+		if len(parsed) == 0 {
+			return nil, fmt.Errorf("no valid proxy nodes or subscription links recognized")
+		}
+		gid := p.GroupID
+		if strings.TrimSpace(p.GroupName) != "" && gid <= 0 {
+			grp, err := s.store.CreateGroup(model.ProxyGroup{
+				Name: strings.TrimSpace(p.GroupName),
+				Type: model.GroupManual,
+			})
+			if err != nil {
+				return nil, err
+			}
+			gid = grp.ID
+			_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.SelectedGroupId = gid
+			})
+			_ = s.store.PruneEmptyDefaultGroup()
+		} else if gid <= 0 {
+			gid = s.store.Settings().SelectedGroupId
+		}
+		toAdd := make([]model.ProxyProfile, 0, len(parsed))
+		for _, item := range parsed {
+			toAdd = append(toAdd, model.ProxyProfile{
+				GroupID:  gid,
+				Name:     item.Name,
+				Protocol: item.Config.Protocol,
+				Config:   item.Config,
+			})
+		}
+		added, err := s.store.AddProfiles(gid, toAdd)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"count": len(added), "state": s.stateSnapshot()}, nil
+
+	case "subscription/add":
+		var p struct {
+			URL        string `json:"url"`
+			Name       string `json:"name"`
+			ImportMode string `json:"importMode"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return s.importSubscriptionURLWithMode(p.URL, p.Name, p.ImportMode)
+
+	case "subscription/importRaw":
+		var p struct {
+			Name       string `json:"name"`
+			Content    string `json:"content"`
+			ImportMode string `json:"importMode"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			name = "Imported Config"
+		}
+		mode := strings.ToUpper(strings.TrimSpace(p.ImportMode))
+		if mode != "FULL_CONFIG" {
+			mode = "NODES_ONLY"
+		}
+		grp, err := s.store.CreateGroup(model.ProxyGroup{
+			Name:          name,
+			Type:          model.GroupManual,
+			ImportMode:    mode,
+			LastUpdatedMs: model.NowMs(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(context.Background(), grp, p.Content, 0)
+		if !handled || fErr != nil {
+			if fErr != nil {
+				_ = s.store.DeleteGroup(grp.ID)
+				return nil, fErr
+			}
+			_ = s.store.DeleteGroup(grp.ID)
+			return nil, fmt.Errorf("not a valid Clash/Mihomo YAML or sing-box JSON config")
+		}
+		if mode == "FULL_CONFIG" && pgCount > 0 {
+			_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.PolicyGroupsEnabled = true
+				st.SelectedGroupId = grp.ID
+			})
+		}
+		_ = s.store.PruneEmptyDefaultGroup()
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return map[string]any{
+			"group":     grp,
+			"count":     count,
+			"pgCount":   pgCount,
+			"ruleCount": ruleCount,
+			"warnings":  warnings,
+			"state":     snap,
+		}, nil
+
+	case "subscription/refresh":
+		var p struct {
+			GroupID int64 `json:"groupId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		grp, ok := s.store.GetGroup(p.GroupID)
+		if !ok || strings.TrimSpace(grp.SubscriptionUrl) == "" {
+			return nil, fmt.Errorf("subscription group not found")
+		}
+		return s.refreshSubscriptionGroup(grp)
+
+	case "group/save":
+		var p model.ProxyGroup
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		var err error
+		if p.ID <= 0 {
+			_, err = s.store.CreateGroup(p)
+		} else {
+			_, err = s.store.UpdateGroup(p)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+
+	case "group/delete":
+		var p struct {
+			GroupID int64 `json:"groupId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := s.store.DeleteGroup(p.GroupID); err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+
+	case "rule/save":
+		var p model.RoutingRule
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.store.SaveRule(p); err != nil {
+			return nil, err
+		}
+		_ = s.reloadCoreIfRunning()
+		return s.stateSnapshot(), nil
+
+	case "rule/delete":
+		var p struct {
+			RuleID int64 `json:"ruleId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := s.store.DeleteRule(p.RuleID); err != nil {
+			return nil, err
+		}
+		_ = s.reloadCoreIfRunning()
+		return s.stateSnapshot(), nil
+
+	case "rule/resetDefaults":
+		if _, err := s.store.ResetDefaultRules(); err != nil {
+			return nil, err
+		}
+		_ = s.reloadCoreIfRunning()
+		return s.stateSnapshot(), nil
+
+	case "ruleset/updateAll":
+		settings := s.store.Settings()
+		proxyPort := 0
+		if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
+			proxyPort = settings.MixedPort
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		count, err := s.rules.UpdateAll(ctx, settings.RuleSetSource, proxyPort)
+		if err != nil {
+			return nil, err
+		}
+		_ = s.reloadCoreIfRunning()
+		return map[string]any{"updated": count}, nil
+
+	case "urltest/batch":
+		var p struct {
+			ProfileIDs []int64 `json:"profileIds"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return s.runUrlTestBatch(p.ProfileIDs)
+
+	case "urltest/cancel":
+		s.urlTestMu.Lock()
+		if s.urlTestCancel != nil {
+			s.urlTestCancel()
+			s.urlTestCancel = nil
+		}
+		s.urlTestMu.Unlock()
+		return map[string]any{"ok": true}, nil
+
+	case "connections/list":
+		return s.engine.Connections(), nil
+
+	case "connections/close":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return map[string]any{"closed": s.engine.CloseConnection(p.ID)}, nil
+
+	case "connections/closeAll":
+		s.engine.CloseAllConnections()
+		return map[string]any{"ok": true}, nil
+
+	case "logs/recent":
+		return s.engine.LogHub().Recent(), nil
+
+	case "logs/clear":
+		s.engine.LogHub().Clear()
+		return map[string]any{"ok": true}, nil
+
+	case "egress/inspect":
+		var p struct {
+			OutboundTag string `json:"outboundTag"`
+		}
+		_ = json.Unmarshal(rawParams, &p)
+		settings := s.store.Settings()
+		proxyPort := 0
+		var proxyDialer N.Dialer
+		targetTag := strings.TrimSpace(p.OutboundTag)
+		isDirectTarget := false
+		if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
+			proxyPort = settings.MixedPort
+			proxyDialer = s.engine.DialerForTag(targetTag)
+			isDirectTarget = s.engine.IsOutboundDirect(targetTag)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		info, err := engine.InspectEgressIP(ctx, proxyPort, proxyDialer)
+		if err != nil {
+			return nil, err
+		}
+		if isDirectTarget {
+			info.IsDirect = true
+		}
+		if targetTag == "" {
+			s.broadcast("event/egressIp", info)
+		}
+		return info, nil
+
+	case "apps/installed":
+		return s.getInstalledAppsCached(true), nil
+
+	case "apps/running":
+		return appscan.ListRunningProcesses(s.dataDir)
+
+	case "apps/bundles":
+		var p struct {
+			Refresh bool   `json:"refresh"`
+			Scope   string `json:"scope"`
+		}
+		_ = json.Unmarshal(rawParams, &p)
+		settings := s.store.Settings()
+		return appbundle.ListBundles(s.dataDir, s.enabledBundlesForScope(settings, p.Scope), s.getInstalledAppsCached(p.Refresh)), nil
+
+	case "apps/syncLocalTool":
+		var p struct {
+			ID     string `json:"id"`
+			Enable bool   `json:"enable"`
+			Scope  string `json:"scope"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		settings := s.store.Settings()
+		if err := appbundle.ApplyLocalToolSync(p.ID, s.dataDir, p.Enable, settings.MixedPort); err != nil {
+			return nil, err
+		}
+		return appbundle.ListBundles(s.dataDir, s.enabledBundlesForScope(settings, p.Scope), s.getInstalledAppsCached(false)), nil
+
+	case "privilege/status":
+		return elevate.Status(s.execPath), nil
+
+	case "privilege/install":
+		if err := elevate.RequestInstallService(s.execPath, s.dataDir, s.rulesetDir); err != nil {
+			return nil, err
+		}
+		return elevate.Status(s.execPath), nil
+
+	case "privilege/uninstall":
+		if err := elevate.RequestUninstallService(s.execPath); err != nil {
+			return nil, err
+		}
+		return elevate.Status(s.execPath), nil
+
+	case "backup/export":
+		raw, err := s.store.ExportBackupJSON()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"json": raw}, nil
+
+	case "backup/import":
+		var p struct {
+			JSON string `json:"json"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := s.store.ImportBackupJSON(p.JSON); err != nil {
+			return nil, err
+		}
+		_ = s.reloadCoreIfRunning()
+		return s.stateSnapshot(), nil
+
+	case "policy/list":
+		return map[string]any{
+			"policyGroups":  s.store.PolicyGroups(),
+			"runtimeGroups": s.engine.OutboundGroups(),
+		}, nil
+
+	case "policy/runtimeGroups":
+		return s.engine.OutboundGroups(), nil
+
+	case "policy/save":
+		var p struct {
+			Group model.PolicyGroup `json:"group"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		saved, err := s.store.SavePolicyGroup(p.Group)
+		if err != nil {
+			return nil, err
+		}
+		if s.store.Settings().PolicyGroupsEnabled {
+			if err := s.reloadCoreIfRunning(); err != nil {
+				return map[string]any{"group": saved, "state": s.stateSnapshot()}, err
+			}
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return map[string]any{"group": saved, "state": snap}, nil
+
+	case "policy/delete":
+		var p struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := s.store.DeletePolicyGroup(p.ID); err != nil {
+			return nil, err
+		}
+		_ = s.reloadCoreIfRunning()
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return snap, nil
+
+	case "policy/reorder":
+		var p struct {
+			IDs []int64 `json:"ids"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := s.store.ReorderPolicyGroups(p.IDs); err != nil {
+			return nil, err
+		}
+		if s.store.Settings().PolicyGroupsEnabled {
+			_ = s.reloadCoreIfRunning()
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return snap, nil
+
+	case "policy/applyTemplate":
+		var p struct {
+			Language string `json:"language"`
+		}
+		_ = json.Unmarshal(rawParams, &p)
+		lang := strings.TrimSpace(p.Language)
+		if lang == "" {
+			lang = s.store.Settings().Language
+		}
+		if _, err := s.store.ApplyDefaultPolicyGroups(lang); err != nil {
+			return nil, err
+		}
+		if err := s.reloadCoreIfRunning(); err != nil {
+			snap := s.stateSnapshot()
+			s.broadcast("event/stateSync", snap)
+			return snap, err
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return snap, nil
+
+	case "policy/select":
+		var p struct {
+			GroupTag   string `json:"groupTag"`
+			TargetTag  string `json:"targetTag"`
+			SubGroupID int64  `json:"subGroupId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		p.GroupTag = strings.TrimSpace(p.GroupTag)
+		p.TargetTag = strings.TrimSpace(p.TargetTag)
+		if p.GroupTag == "" || p.TargetTag == "" {
+			return nil, fmt.Errorf("groupTag and targetTag are required")
+		}
+		persistedRef := p.TargetTag
+		if pid, ok := topology.ParseProfileIDFromTag(p.TargetTag); ok {
+			persistedRef = fmt.Sprintf("node:%d", pid)
+		} else if !strings.EqualFold(p.TargetTag, "direct") && !strings.EqualFold(p.TargetTag, "block") && !strings.HasPrefix(p.TargetTag, "pg:") && !strings.HasPrefix(p.TargetTag, "node:") {
+			persistedRef = "pg:" + p.TargetTag
+		}
+
+		// Determine if user clicked a candidate while browsing a DIFFERENT subscription tab
+		// (matching Nodes mode: browsing does not reconnect; selecting a node activates & persists).
+		st := s.store.Settings()
+		activeSubID := st.SelectedGroupId
+		if prof, ok := s.store.GetProfile(st.SelectedProfileId); ok && prof.GroupID > 0 {
+			activeSubID = prof.GroupID
+		}
+		switchingSub := p.SubGroupID > 0 && p.SubGroupID != activeSubID
+		targetOrigin := int64(0)
+		if p.SubGroupID > 0 {
+			if _, isFull := s.store.EffectivePolicyGroupsForSub(p.SubGroupID); isFull {
+				targetOrigin = p.SubGroupID
+			}
+		} else if _, isFull := s.store.EffectivePolicyGroupsForSub(activeSubID); isFull {
+			targetOrigin = activeSubID
+		}
+
+		if switchingSub {
+			if _, _, found, err := s.store.ActivateGroup(p.SubGroupID); err != nil {
+				return nil, err
+			} else if !found {
+				return nil, fmt.Errorf("selected subscription has no nodes")
+			}
+			_ = s.store.UpdatePolicyGroupSelectionForOrigin(p.GroupTag, persistedRef, targetOrigin)
+			if s.engine.IsRunning() {
+				if err := s.reloadCoreIfRunning(); err != nil {
+					snap := s.stateSnapshot()
+					s.broadcast("event/stateSync", snap)
+					return snap, err
+				}
+			}
+		} else {
+			if s.engine.IsRunning() {
+				if err := s.engine.SelectOutbound(p.GroupTag, p.TargetTag); err != nil {
+					return nil, err
+				}
+			}
+			_ = s.store.UpdatePolicyGroupSelectionForOrigin(p.GroupTag, persistedRef, targetOrigin)
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return snap, nil
+
+	case "policy/testGroup":
+		var p struct {
+			GroupTag  string `json:"groupTag"`
+			TimeoutMs int    `json:"timeoutMs"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		st := s.store.Settings()
+		timeoutMs := p.TimeoutMs
+		if timeoutMs <= 0 {
+			timeoutMs = 5000
+		}
+		conc := st.UrlTestConcurrency
+		if conc <= 0 {
+			conc = 24
+		}
+		if conc > 64 {
+			conc = 64
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+		defer cancel()
+		var dirty int32
+		delays, err := s.engine.TestOutboundGroupStream(ctx, strings.TrimSpace(p.GroupTag), st.UrlTestUrl, timeoutMs, conc, func(tag string, ms int) {
+			if pid, ok := topology.ParseProfileIDFromTag(tag); ok {
+				s.store.SetProfileLatencyMemory(pid, ms)
+				atomic.StoreInt32(&dirty, 1)
+				s.broadcast("event/urlTestResult", map[string]any{
+					"profileId": pid,
+					"latencyMs": ms,
+				})
+			}
+		})
+		if atomic.LoadInt32(&dirty) != 0 {
+			_ = s.store.Flush()
+		}
+		if err != nil {
+			return nil, err
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return map[string]any{
+			"delays":        delays,
+			"runtimeGroups": snap.RuntimeGroups,
+			"state":         snap,
+		}, nil
+
+	case "sync/test":
+		return s.handleSyncTest()
+
+	case "sync/inspect":
+		return s.handleSyncInspect()
+
+	case "sync/push":
+		return s.handleSyncPush()
+
+	case "sync/pull":
+		return s.handleSyncPull()
+
+	default:
+		return nil, fmt.Errorf("unknown RPC method: %s", method)
+	}
+}
+
+func (s *Server) activeProxyDialer() N.Dialer {
+	st := s.store.Settings()
+	if s.engine.IsRunning() && !strings.EqualFold(st.OutboundMode, "DIRECT") {
+		return s.engine.ProxyDialer()
+	}
+	return nil
+}
+
+func (s *Server) handleSyncTest() (any, error) {
+	st := s.store.Settings()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	detail, err := cloudsync.TestProvider(ctx, &st, s.activeProxyDialer())
+	if err != nil {
+		return nil, err
+	}
+	snap := s.stateSnapshot()
+	s.broadcast("event/stateSync", snap)
+	return map[string]any{
+		"ok":     true,
+		"detail": detail,
+		"state":  snap,
+	}, nil
+}
+
+func (s *Server) handleSyncInspect() (any, error) {
+	st := s.store.Settings()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	raw, err := cloudsync.DownloadRaw(ctx, &st, s.activeProxyDialer())
+	if err != nil {
+		if errors.Is(err, cloudsync.ErrRemoteNotFound) {
+			return &cloudsync.RemoteMeta{Exists: false}, nil
+		}
+		return nil, err
+	}
+	return cloudsync.ParseRemoteMeta(raw)
+}
+
+func (s *Server) handleSyncPush() (any, error) {
+	st := s.store.Settings()
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	// Preserve existing other-platform snapshots (e.g. Android per-app packages) if readable
+	var existingSnapshots map[string]json.RawMessage
+	if prevRaw, err := cloudsync.DownloadRaw(ctx, &st, s.activeProxyDialer()); err == nil {
+		if prevPayload, decErr := cloudsync.DecodeEnvelope(prevRaw, st.SyncEncryptionPassword); decErr == nil && prevPayload != nil {
+			existingSnapshots = prevPayload.PlatformSnapshots
+		}
+	}
+
+	payload := cloudsync.BuildPayload(
+		st,
+		s.store.Groups(),
+		s.store.Profiles(),
+		s.store.Rules(),
+		existingSnapshots,
+		s.store.PolicyGroups(),
+	)
+	encoded, err := cloudsync.EncodeEnvelope(payload, st.SyncEncryptionPassword)
+	if err != nil {
+		return nil, err
+	}
+	if err := cloudsync.UploadRaw(ctx, &st, s.activeProxyDialer(), encoded); err != nil {
+		return nil, err
+	}
+
+	if _, err := s.store.UpdateSettings(func(cur *model.AppSettings) {
+		cur.SyncProvider = cloudsync.ProviderWebDAV
+		cur.SyncLastAtMs = payload.UpdatedAtMs
+		cur.SyncLastDevice = payload.DeviceName
+	}); err != nil {
+		return nil, err
+	}
+	snap := s.stateSnapshot()
+	s.broadcast("event/stateSync", snap)
+	return map[string]any{
+		"ok":           true,
+		"updatedAtMs":  payload.UpdatedAtMs,
+		"groupCount":   len(payload.Groups),
+		"profileCount": len(payload.Profiles),
+		"ruleCount":    len(payload.Rules),
+		"encrypted":    strings.TrimSpace(st.SyncEncryptionPassword) != "",
+		"state":        snap,
+	}, nil
+}
+
+func (s *Server) handleSyncPull() (any, error) {
+	st := s.store.Settings()
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	raw, err := cloudsync.DownloadRaw(ctx, &st, s.activeProxyDialer())
+	if err != nil {
+		return nil, err
+	}
+	payload, err := cloudsync.DecodeEnvelope(raw, st.SyncEncryptionPassword)
+	if err != nil {
+		return nil, err
+	}
+	mergedSettings := cloudsync.MergePayloadIntoSettings(st, payload)
+	if err := s.store.ReplaceSyncedData(mergedSettings, payload.Groups, payload.Profiles, payload.Rules, payload.PolicyGroups); err != nil {
+		return nil, err
+	}
+	_ = s.reloadCoreIfRunning()
+	snap := s.stateSnapshot()
+	s.broadcast("event/stateSync", snap)
+	return map[string]any{
+		"ok":           true,
+		"updatedAtMs":  payload.UpdatedAtMs,
+		"deviceName":   payload.DeviceName,
+		"platform":     payload.Platform,
+		"groupCount":   len(payload.Groups),
+		"profileCount": len(payload.Profiles),
+		"ruleCount":    len(payload.Rules),
+		"state":        snap,
+	}, nil
+}
+
+func (s *Server) importSubscriptionURL(rawURL, customName string) (any, error) {
+	return s.importSubscriptionURLWithMode(rawURL, customName, "NODES_ONLY")
+}
+
+func (s *Server) importSubscriptionURLWithMode(rawURL, customName, importMode string) (any, error) {
+	settings := s.store.Settings()
+	proxyPort := 0
+	if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
+		proxyPort = settings.MixedPort
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	res, err := parser.FetchSubscription(ctx, rawURL, proxyPort)
+	if err != nil && proxyPort > 0 {
+		// Fallback to direct if current proxy cannot reach subscription host
+		res, err = parser.FetchSubscription(ctx, rawURL, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	mode := strings.ToUpper(strings.TrimSpace(importMode))
+	if mode != "FULL_CONFIG" {
+		mode = "NODES_ONLY"
+	}
+	name := strings.TrimSpace(customName)
+	if name == "" {
+		name = res.Title
+	}
+	grp, err := s.store.CreateGroup(model.ProxyGroup{
+		Name:                 name,
+		Type:                 model.GroupSubscription,
+		SubscriptionUrl:      strings.TrimSpace(rawURL),
+		AutoUpdate:           true,
+		AutoUpdateIntervalHr: 24,
+		LastUpdatedMs:        model.NowMs(),
+		UploadBytes:          res.UserInfo.Upload,
+		DownloadBytes:        res.UserInfo.Download,
+		TotalBytes:           res.UserInfo.Total,
+		ExpireMs:             res.UserInfo.ExpireMs,
+		ImportMode:           mode,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if mode == "FULL_CONFIG" {
+		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(ctx, grp, res.RawBody, proxyPort)
+		if fErr != nil {
+			return nil, fErr
+		}
+		if handled && count > 0 {
+			_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.SelectedGroupId = grp.ID
+				if pgCount > 0 {
+					st.PolicyGroupsEnabled = true
+				}
+			})
+			_ = s.store.PruneEmptyDefaultGroup()
+			return map[string]any{"group": grp, "count": count, "pgCount": pgCount, "ruleCount": ruleCount, "warnings": warnings, "state": s.stateSnapshot()}, nil
+		}
+	}
+
+	profiles := make([]model.ProxyProfile, 0, len(res.Proxies))
+	for _, p := range res.Proxies {
+		profiles = append(profiles, model.ProxyProfile{
+			GroupID:  grp.ID,
+			Name:     p.Name,
+			Protocol: p.Config.Protocol,
+			Config:   p.Config,
+		})
+	}
+	added, err := s.store.ReplaceGroupProfiles(grp.ID, profiles)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.SelectedGroupId = grp.ID
+	})
+	_ = s.store.PruneEmptyDefaultGroup()
+	return map[string]any{"group": grp, "count": len(added), "state": s.stateSnapshot()}, nil
+}
+
+func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
+	settings := s.store.Settings()
+	proxyPort := 0
+	if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
+		proxyPort = settings.MixedPort
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	res, err := parser.FetchSubscription(ctx, grp.SubscriptionUrl, proxyPort)
+	if err != nil && proxyPort > 0 {
+		res, err = parser.FetchSubscription(ctx, grp.SubscriptionUrl, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	grp.LastUpdatedMs = model.NowMs()
+	grp.UploadBytes = res.UserInfo.Upload
+	grp.DownloadBytes = res.UserInfo.Download
+	grp.TotalBytes = res.UserInfo.Total
+	grp.ExpireMs = res.UserInfo.ExpireMs
+	if _, err := s.store.UpdateGroup(grp); err != nil {
+		return nil, err
+	}
+
+	if strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
+		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(ctx, grp, res.RawBody, proxyPort)
+		if fErr != nil {
+			return nil, fErr
+		}
+		if handled && (count > 0 || pgCount > 0) {
+			if s.engine.IsRunning() && settings.SelectedGroupId == grp.ID {
+				_ = s.reloadCoreIfRunning()
+			}
+			return map[string]any{"count": count, "pgCount": pgCount, "ruleCount": ruleCount, "warnings": warnings, "state": s.stateSnapshot()}, nil
+		}
+	}
+
+	profiles := make([]model.ProxyProfile, 0, len(res.Proxies))
+	for _, p := range res.Proxies {
+		profiles = append(profiles, model.ProxyProfile{
+			GroupID:  grp.ID,
+			Name:     p.Name,
+			Protocol: p.Config.Protocol,
+			Config:   p.Config,
+		})
+	}
+	added, err := s.store.ReplaceGroupProfiles(grp.ID, profiles)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"count": len(added), "state": s.stateSnapshot()}, nil
+}
+
+func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
+	var targets []model.ProxyProfile
+	tagToID := make(map[string]int64)
+	var tags []string
+	for _, id := range profileIDs {
+		if prof, ok := s.store.GetProfile(id); ok && prof.Config.Protocol != model.ProtocolCustom {
+			targets = append(targets, prof)
+			tag := fmt.Sprintf("node-%d", prof.ID)
+			tagToID[tag] = prof.ID
+			tags = append(tags, tag)
+		}
+	}
+	if len(targets) == 0 {
+		return map[string]any{"tested": 0}, nil
+	}
+
+	settings := s.store.Settings()
+	// Fast path: when testing a single node that is already compiled inside the live running core,
+	// probe it directly so HistoryStorage & runtimeGroups refresh immediately with zero temporary box spin-up.
+	if len(targets) == 1 && s.engine.IsRunning() {
+		pid := targets[0].ID
+		liveTag := topology.NodeTag(pid)
+		pCtx, pCancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ms, found, testErr := s.engine.TestSingleOutbound(pCtx, liveTag, settings.UrlTestUrl, 5000)
+		if !found && !settings.PolicyGroupsEnabled && settings.OutboundMode != "DIRECT" && pid == settings.SelectedProfileId {
+			ms, found, testErr = s.engine.TestSingleOutbound(pCtx, "proxy", settings.UrlTestUrl, 5000)
+		}
+		pCancel()
+		if found {
+			if testErr != nil {
+				ms = 0
+			}
+			_ = s.store.UpdateProfileLatency(pid, ms)
+			errText := ""
+			if testErr != nil {
+				errText = testErr.Error()
+			}
+			s.broadcast("event/urlTestResult", map[string]any{
+				"profileId": pid,
+				"latencyMs": ms,
+				"error":     errText,
+			})
+			s.broadcast("event/stateSync", s.stateSnapshot())
+			return map[string]any{"tested": 1, "results": map[int64]int{pid: ms}}, nil
+		}
+	}
+
+	cfgJson, err := config.BuildBatchUrlTestConfigWithTopology(targets, s.store.Profiles(), s.store.PolicyGroups(), settings)
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	isMultiBatch := len(targets) > 1
+	if isMultiBatch {
+		// Only cancel previous multi-node batch runs; rapid single-node tests must never silently abort each other.
+		s.urlTestMu.Lock()
+		if s.urlTestCancel != nil {
+			s.urlTestCancel()
+		}
+		s.urlTestCancel = cancel
+		s.urlTestMu.Unlock()
+	}
+	defer cancel()
+
+	results := make(map[int64]int)
+	var resMu sync.Mutex
+
+	err = s.engine.UrlTestBatch(ctx, cfgJson, tags, settings.UrlTestUrl, settings.UrlTestConcurrency, 5000, func(r engine.UrlTestBatchResult) {
+		id := tagToID[r.Tag]
+		if id <= 0 {
+			return
+		}
+		s.store.SetProfileLatencyMemory(id, r.LatencyMs)
+		if s.engine.IsRunning() {
+			s.engine.SetOutboundDelay(topology.NodeTag(id), r.LatencyMs)
+		}
+		resMu.Lock()
+		results[id] = r.LatencyMs
+		resMu.Unlock()
+		s.broadcast("event/urlTestResult", map[string]any{
+			"profileId": id,
+			"latencyMs": r.LatencyMs,
+			"error":     r.Error,
+		})
+	})
+	resMu.Lock()
+	hasResults := len(results) > 0
+	resMu.Unlock()
+	if hasResults {
+		_ = s.store.Flush()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.engine.IsRunning() {
+		s.broadcast("event/stateSync", s.stateSnapshot())
+	}
+	return map[string]any{"tested": len(results), "results": results}, nil
+}
+
+func isLikelySubscriptionURL(s string) bool {
+	if strings.ContainsAny(s, "\r\n ") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}

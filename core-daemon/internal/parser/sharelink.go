@@ -1,0 +1,1147 @@
+package parser
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+)
+
+type ParsedProxy struct {
+	Name   string
+	Config model.ProxyConfig
+}
+
+func ParseShareLink(raw string) (*ParsedProxy, bool) {
+	line := strings.TrimSpace(raw)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return nil, false
+	}
+	lower := strings.ToLower(line)
+	switch {
+	case strings.HasPrefix(lower, "vless://"):
+		return parseVless(line)
+	case strings.HasPrefix(lower, "vmess://"):
+		return parseVmess(line)
+	case strings.HasPrefix(lower, "ss://"):
+		return parseShadowsocks(line)
+	case strings.HasPrefix(lower, "trojan://"):
+		return parseTrojan(line)
+	case strings.HasPrefix(lower, "hysteria2://"), strings.HasPrefix(lower, "hy2://"):
+		return parseHysteria2(line)
+	case strings.HasPrefix(lower, "hysteria://"), strings.HasPrefix(lower, "hy://"):
+		return parseHysteria(line)
+	case strings.HasPrefix(lower, "tuic://"):
+		return parseTuic(line)
+	case strings.HasPrefix(lower, "anytls://"):
+		return parseAnyTLS(line)
+	case strings.HasPrefix(lower, "shadowtls://"):
+		return parseShadowTLS(line)
+	case strings.HasPrefix(lower, "ssh://"):
+		return parseSSH(line)
+	case strings.HasPrefix(lower, "snell://"):
+		return parseSnell(line)
+	case strings.HasPrefix(lower, "wireguard://"), strings.HasPrefix(lower, "wg://"):
+		return parseWireGuard(line)
+	case strings.HasPrefix(lower, "socks5://"), strings.HasPrefix(lower, "socks://"):
+		return parseSocks(line)
+	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
+		// Only treat as proxy link if it has credentials or an explicit non-default port and no subscription path
+		return parseHttpProxy(line)
+	default:
+		return nil, false
+	}
+}
+
+func parseVless(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	uuid := ""
+	if u.User != nil {
+		uuid = u.User.Username()
+	}
+	if uuid == "" {
+		return nil, false
+	}
+	port := parsePortOrDefault(u.Port(), 443)
+	q := u.Query()
+	sec := strings.ToLower(q.Get("security"))
+	isReality := sec == "reality"
+	isTls := sec == "tls" || sec == "xtls" || isReality
+	transport := normalizeTransport(firstNonEmpty(q.Get("type"), q.Get("net"), "tcp"))
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("VLESS %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolVLESS
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.UUID = uuid
+	cfg.Flow = normalizeVlessFlow(q.Get("flow"))
+	cfg.PacketEncoding = firstNonEmpty(q.Get("packetEncoding"), "xudp")
+	cfg.Transport = transport
+	cfg.TransportPath = q.Get("path")
+	cfg.TransportHost = q.Get("host")
+	cfg.GrpcServiceName = firstNonEmpty(q.Get("serviceName"), q.Get("service_name"))
+	cfg.TlsEnabled = isTls
+	cfg.Sni = firstNonEmpty(q.Get("sni"), q.Get("peer"))
+	cfg.Alpn = splitCSV(q.Get("alpn"))
+	cfg.AllowInsecure = isTruthy(firstNonEmpty(q.Get("allowInsecure"), q.Get("insecure")))
+	cfg.UtlsFingerprint = firstNonEmpty(q.Get("fp"), q.Get("fingerprint"))
+	cfg.RealityEnabled = isReality
+	cfg.RealityPublicKey = firstNonEmpty(q.Get("pbk"), q.Get("publicKey"))
+	cfg.RealityShortId = firstNonEmpty(q.Get("sid"), q.Get("shortId"))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseVmess(line string) (*ParsedProxy, bool) {
+	body := strings.TrimSpace(line[len("vmess://"):])
+	if decoded, err := decodeBase64Flexible(body); err == nil && strings.HasPrefix(strings.TrimSpace(decoded), "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(decoded), &obj); err != nil {
+			return nil, false
+		}
+		server := strVal(obj["add"])
+		uuid := strVal(obj["id"])
+		port := intVal(obj["port"], 443)
+		if server == "" || uuid == "" {
+			return nil, false
+		}
+		tlsRaw := strings.ToLower(strVal(obj["tls"]))
+		isTls := tlsRaw == "tls" || tlsRaw == "1" || tlsRaw == "true"
+		name := strVal(obj["ps"])
+		if name == "" {
+			name = fmt.Sprintf("VMess %s:%d", server, port)
+		}
+		cfg := model.DefaultProxyConfig()
+		cfg.Protocol = model.ProtocolVMESS
+		cfg.Server = server
+		cfg.ServerPort = port
+		cfg.UUID = uuid
+		cfg.AlterID = intVal(obj["aid"], 0)
+		cfg.Security = firstNonEmpty(strVal(obj["scy"]), strVal(obj["security"]), "auto")
+		cfg.Transport = normalizeTransport(firstNonEmpty(strVal(obj["net"]), "tcp"))
+		cfg.TransportPath = strVal(obj["path"])
+		cfg.TransportHost = strVal(obj["host"])
+		if cfg.Transport == "grpc" {
+			cfg.GrpcServiceName = firstNonEmpty(strVal(obj["path"]), strVal(obj["serviceName"]))
+		}
+		cfg.TlsEnabled = isTls
+		cfg.Sni = firstNonEmpty(strVal(obj["sni"]), strVal(obj["host"]))
+		cfg.Alpn = splitCSV(strVal(obj["alpn"]))
+		cfg.UtlsFingerprint = strVal(obj["fp"])
+		cfg.AllowInsecure = isTruthy(strVal(obj["skip-cert-verify"])) || isTruthy(strVal(obj["allowInsecure"]))
+		return &ParsedProxy{Name: name, Config: cfg}, true
+	}
+	// Fallback URI-style vmess://uuid@host:port
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" || u.User == nil {
+		return nil, false
+	}
+	q := u.Query()
+	port := parsePortOrDefault(u.Port(), 443)
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("VMess %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolVMESS
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.UUID = u.User.Username()
+	cfg.Transport = normalizeTransport(firstNonEmpty(q.Get("type"), "tcp"))
+	cfg.TransportPath = q.Get("path")
+	cfg.TransportHost = q.Get("host")
+	cfg.TlsEnabled = strings.EqualFold(q.Get("tls"), "tls") || isTruthy(q.Get("tls"))
+	cfg.Sni = q.Get("sni")
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseShadowsocks(line string) (*ParsedProxy, bool) {
+	rest := strings.TrimSpace(line[len("ss://"):])
+	name := ""
+	if idx := strings.IndexByte(rest, '#'); idx >= 0 {
+		name = percentDecode(rest[idx+1:])
+		rest = rest[:idx]
+	}
+	rawQuery := ""
+	if idx := strings.IndexByte(rest, '?'); idx >= 0 {
+		rawQuery = rest[idx+1:]
+		rest = rest[:idx]
+	}
+	var method, password, host string
+	var port int
+
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		userPart := rest[:at]
+		hostPort := rest[at+1:]
+		if !strings.Contains(userPart, ":") {
+			if dec, err := decodeBase64Flexible(userPart); err == nil {
+				userPart = dec
+			}
+		} else {
+			userPart = percentDecode(userPart)
+		}
+		m, p, ok := strings.Cut(userPart, ":")
+		if !ok {
+			return nil, false
+		}
+		method, password = m, p
+		h, pStr, err := splitHostPort(hostPort)
+		if err != nil {
+			return nil, false
+		}
+		host = h
+		port = parsePortOrDefault(pStr, 8388)
+	} else {
+		dec, err := decodeBase64Flexible(rest)
+		if err != nil {
+			return nil, false
+		}
+		at := strings.LastIndexByte(dec, '@')
+		if at < 0 {
+			return nil, false
+		}
+		m, p, ok := strings.Cut(dec[:at], ":")
+		if !ok {
+			return nil, false
+		}
+		method, password = m, p
+		h, pStr, err := splitHostPort(dec[at+1:])
+		if err != nil {
+			return nil, false
+		}
+		host = h
+		port = parsePortOrDefault(pStr, 8388)
+	}
+	if host == "" || method == "" {
+		return nil, false
+	}
+	if name == "" {
+		name = fmt.Sprintf("SS %s:%d", host, port)
+	}
+	q, _ := url.ParseQuery(rawQuery)
+	pluginStr := q.Get("plugin")
+	plugin, pluginOpts := "", ""
+	if pluginStr != "" {
+		plugin, pluginOpts, _ = strings.Cut(pluginStr, ";")
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolShadowsocks
+	cfg.Server = host
+	cfg.ServerPort = port
+	cfg.Method = normalizeSsCipher(method)
+	cfg.Password = password
+	cfg.Plugin = plugin
+	cfg.PluginOpts = pluginOpts
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseTrojan(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" || u.User == nil {
+		return nil, false
+	}
+	pass := u.User.Username()
+	if p, ok := u.User.Password(); ok && p != "" {
+		pass = pass + ":" + p
+	}
+	port := parsePortOrDefault(u.Port(), 443)
+	q := u.Query()
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("Trojan %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolTrojan
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.Password = pass
+	cfg.TlsEnabled = true
+	cfg.Sni = firstNonEmpty(q.Get("sni"), q.Get("peer"))
+	cfg.Alpn = splitCSV(q.Get("alpn"))
+	cfg.AllowInsecure = isTruthy(firstNonEmpty(q.Get("allowInsecure"), q.Get("insecure")))
+	cfg.UtlsFingerprint = firstNonEmpty(q.Get("fp"), q.Get("fingerprint"))
+	cfg.Transport = normalizeTransport(firstNonEmpty(q.Get("type"), "tcp"))
+	cfg.TransportPath = q.Get("path")
+	cfg.TransportHost = q.Get("host")
+	cfg.GrpcServiceName = firstNonEmpty(q.Get("serviceName"), q.Get("service_name"))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseHysteria2(line string) (*ParsedProxy, bool) {
+	norm := line
+	if strings.HasPrefix(strings.ToLower(norm), "hy2://") {
+		norm = "hysteria2://" + norm[len("hy2://"):]
+	}
+	u, err := url.Parse(norm)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	pass := ""
+	if u.User != nil {
+		pass = u.User.Username()
+		if p, ok := u.User.Password(); ok && p != "" {
+			pass = pass + ":" + p
+		}
+	}
+	port := parsePortOrDefault(u.Port(), 443)
+	q := u.Query()
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("HY2 %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolHysteria2
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.Password = pass
+	cfg.TlsEnabled = true
+	cfg.Sni = firstNonEmpty(q.Get("sni"), q.Get("peer"))
+	cfg.AllowInsecure = isTruthy(firstNonEmpty(q.Get("insecure"), q.Get("allowInsecure")))
+	cfg.ObfsType = q.Get("obfs")
+	cfg.ObfsPassword = q.Get("obfs-password")
+	cfg.UpMbps = parseMbps(firstNonEmpty(q.Get("upmbps"), q.Get("up")))
+	cfg.DownMbps = parseMbps(firstNonEmpty(q.Get("downmbps"), q.Get("down")))
+	if mp := firstNonEmpty(q.Get("mport"), q.Get("ports")); mp != "" {
+		cfg.ServerPorts = splitCSV(mp)
+	}
+	cfg.HopInterval = firstNonEmpty(q.Get("hop-interval"), q.Get("hop_interval"))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseHysteria(line string) (*ParsedProxy, bool) {
+	norm := line
+	if strings.HasPrefix(strings.ToLower(norm), "hy://") {
+		norm = "hysteria://" + norm[len("hy://"):]
+	}
+	u, err := url.Parse(norm)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	port := parsePortOrDefault(u.Port(), 443)
+	q := u.Query()
+	auth := firstNonEmpty(q.Get("auth"), q.Get("auth_str"), q.Get("password"))
+	if auth == "" && u.User != nil {
+		auth = u.User.Username()
+	}
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("HY1 %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolHysteria
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.Password = auth
+	cfg.TlsEnabled = true
+	cfg.Sni = firstNonEmpty(q.Get("peer"), q.Get("sni"))
+	cfg.Alpn = splitCSV(q.Get("alpn"))
+	cfg.AllowInsecure = isTruthy(firstNonEmpty(q.Get("insecure"), q.Get("allowInsecure")))
+	cfg.ObfsType = q.Get("obfs")
+	cfg.ObfsPassword = firstNonEmpty(q.Get("obfsParam"), q.Get("obfs-password"))
+	cfg.UpMbps = parseMbps(firstNonEmpty(q.Get("upmbps"), q.Get("up")))
+	cfg.DownMbps = parseMbps(firstNonEmpty(q.Get("downmbps"), q.Get("down")))
+	if cfg.UpMbps <= 0 {
+		cfg.UpMbps = 50
+	}
+	if cfg.DownMbps <= 0 {
+		cfg.DownMbps = 100
+	}
+	if mp := firstNonEmpty(q.Get("mport"), q.Get("ports")); mp != "" {
+		cfg.ServerPorts = splitCSV(mp)
+	}
+	cfg.HopInterval = firstNonEmpty(q.Get("hop-interval"), q.Get("hop_interval"))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseAnyTLS(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	pass := ""
+	if u.User != nil {
+		pass = u.User.Username()
+		if p, ok := u.User.Password(); ok && p != "" {
+			pass = pass + ":" + p
+		}
+	}
+	port := parsePortOrDefault(u.Port(), 443)
+	q := u.Query()
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("AnyTLS %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolAnyTLS
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.Password = pass
+	cfg.TlsEnabled = true
+	cfg.Sni = firstNonEmpty(q.Get("sni"), q.Get("peer"))
+	cfg.Alpn = splitCSV(q.Get("alpn"))
+	cfg.AllowInsecure = isTruthy(firstNonEmpty(q.Get("insecure"), q.Get("allowInsecure")))
+	cfg.UtlsFingerprint = firstNonEmpty(q.Get("fp"), q.Get("fingerprint"))
+	cfg.IdleSessionCheckInterval = firstNonEmpty(q.Get("idle_session_check_interval"), q.Get("idle-session-check-interval"))
+	cfg.IdleSessionTimeout = firstNonEmpty(q.Get("idle_session_timeout"), q.Get("idle-session-timeout"))
+	cfg.MinIdleSession = intVal(firstNonEmpty(q.Get("min_idle_session"), q.Get("min-idle-session")), 0)
+	if pbk := q.Get("pbk"); pbk != "" {
+		cfg.RealityEnabled = true
+		cfg.RealityPublicKey = pbk
+		cfg.RealityShortId = q.Get("sid")
+	}
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseShadowTLS(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	port := parsePortOrDefault(u.Port(), 443)
+	q := u.Query()
+	ver := intVal(firstNonEmpty(q.Get("version"), q.Get("v")), 3)
+	pass := firstNonEmpty(q.Get("password"), q.Get("pass"))
+	sni := firstNonEmpty(q.Get("sni"), q.Get("host"), q.Get("peer"))
+	if u.User != nil {
+		rawUser := u.User.Username()
+		if p, ok := u.User.Password(); ok && p != "" {
+			rawUser = rawUser + ":" + p
+		}
+		if decoded, decErr := decodeBase64Flexible(rawUser); decErr == nil && strings.HasPrefix(strings.TrimSpace(decoded), "{") {
+			var obj map[string]any
+			if json.Unmarshal([]byte(decoded), &obj) == nil {
+				if v := intVal(obj["version"], 0); v >= 1 && v <= 3 {
+					ver = v
+				}
+				if p := strVal(obj["password"]); p != "" {
+					pass = p
+				}
+				if h := firstNonEmpty(strVal(obj["host"]), strVal(obj["sni"])); h != "" && sni == "" {
+					sni = h
+				}
+			}
+		} else if pass == "" {
+			pass = rawUser
+		}
+	}
+	if ver < 1 || ver > 3 {
+		ver = 3
+	}
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("ShadowTLS %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolShadowTLS
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.ProtocolVersion = ver
+	cfg.Password = pass
+	cfg.TlsEnabled = true
+	cfg.Sni = sni
+	cfg.Alpn = splitCSV(q.Get("alpn"))
+	cfg.AllowInsecure = isTruthy(firstNonEmpty(q.Get("insecure"), q.Get("allowInsecure")))
+	cfg.UtlsFingerprint = firstNonEmpty(q.Get("fp"), q.Get("fingerprint"))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseSSH(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	port := parsePortOrDefault(u.Port(), 22)
+	q := u.Query()
+	user := "root"
+	pass := ""
+	if u.User != nil {
+		if un := u.User.Username(); un != "" {
+			user = un
+		}
+		pass, _ = u.User.Password()
+	}
+	if p := q.Get("password"); p != "" && pass == "" {
+		pass = p
+	}
+	pk := firstNonEmpty(q.Get("pk"), q.Get("private_key"), q.Get("private-key"))
+	if pk != "" && !strings.Contains(pk, "PRIVATE KEY") {
+		if decoded, decErr := decodeBase64Flexible(pk); decErr == nil && strings.Contains(decoded, "PRIVATE KEY") {
+			pk = decoded
+		}
+	}
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("SSH %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolSSH
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.Username = user
+	cfg.Password = pass
+	cfg.SshPrivateKey = pk
+	cfg.SshPrivateKeyPassphrase = firstNonEmpty(q.Get("passphrase"), q.Get("private_key_passphrase"))
+	cfg.SshHostKey = splitCSV(firstNonEmpty(q.Get("hk"), q.Get("host_key")))
+	cfg.SshClientVersion = firstNonEmpty(q.Get("client_version"), q.Get("client-version"))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseSnell(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	port := parsePortOrDefault(u.Port(), 443)
+	q := u.Query()
+	psk := firstNonEmpty(q.Get("psk"), q.Get("password"))
+	if psk == "" && u.User != nil {
+		psk = u.User.Username()
+		if p, ok := u.User.Password(); ok && p != "" {
+			psk = psk + ":" + p
+		}
+	}
+	ver := 4
+	if intVal(firstNonEmpty(q.Get("version"), q.Get("v")), 4) == 6 {
+		ver = 6
+	}
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("Snell %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolSnell
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.ProtocolVersion = ver
+	cfg.Password = psk
+	cfg.SnellUserKey = firstNonEmpty(q.Get("userkey"), q.Get("user_key"))
+	cfg.SnellReuse = isTruthy(q.Get("reuse"))
+	cfg.ObfsType = firstNonEmpty(q.Get("obfs"), q.Get("obfs_mode"), q.Get("obfs-mode"))
+	cfg.TransportHost = firstNonEmpty(q.Get("obfs-host"), q.Get("obfs_host"), q.Get("host"))
+	cfg.SnellMode = q.Get("mode")
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseTuic(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" || u.User == nil {
+		return nil, false
+	}
+	uuid := u.User.Username()
+	pass, _ := u.User.Password()
+	port := parsePortOrDefault(u.Port(), 443)
+	q := u.Query()
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("TUIC %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolTUIC
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.UUID = uuid
+	cfg.Password = pass
+	cfg.TlsEnabled = true
+	cfg.Sni = q.Get("sni")
+	cfg.Alpn = splitCSV(q.Get("alpn"))
+	cfg.AllowInsecure = isTruthy(firstNonEmpty(q.Get("allow_insecure"), q.Get("insecure")))
+	cfg.CongestionControl = firstNonEmpty(q.Get("congestion_control"), "bbr")
+	cfg.UdpRelayMode = firstNonEmpty(q.Get("udp_relay_mode"), "native")
+	cfg.ZeroRttHandshake = isTruthy(q.Get("reduce_rtt"))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseWireGuard(line string) (*ParsedProxy, bool) {
+	norm := line
+	if strings.HasPrefix(strings.ToLower(norm), "wg://") {
+		norm = "wireguard://" + norm[len("wg://"):]
+	}
+	u, err := url.Parse(norm)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	priv := ""
+	if u.User != nil {
+		priv = u.User.Username()
+	}
+	port := parsePortOrDefault(u.Port(), 51820)
+	q := u.Query()
+	if priv == "" {
+		priv = q.Get("privatekey")
+	}
+	pub := firstNonEmpty(q.Get("publickey"), q.Get("peer_public_key"))
+	if priv == "" || pub == "" {
+		return nil, false
+	}
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("WG %s:%d", u.Hostname(), port)
+	}
+	addrs := splitCSV(firstNonEmpty(q.Get("address"), q.Get("ip")))
+	if len(addrs) == 0 {
+		addrs = []string{"10.0.0.2/32"}
+	}
+	var reserved []int
+	for _, tok := range splitCSV(q.Get("reserved")) {
+		if n, err := strconv.Atoi(tok); err == nil {
+			reserved = append(reserved, n)
+		}
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolWireGuard
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.WgPrivateKey = priv
+	cfg.WgPeerPublicKey = pub
+	cfg.WgPreSharedKey = firstNonEmpty(q.Get("presharedkey"), q.Get("psk"))
+	cfg.WgLocalAddresses = addrs
+	cfg.WgReserved = reserved
+	if mtu, err := strconv.Atoi(q.Get("mtu")); err == nil && mtu >= 1280 {
+		cfg.WgMtu = mtu
+	}
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseSocks(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	port := parsePortOrDefault(u.Port(), 1080)
+	user, pass := "", ""
+	if u.User != nil {
+		user = u.User.Username()
+		pass, _ = u.User.Password()
+		if pass == "" && !strings.Contains(user, ":") {
+			if dec, err := decodeBase64Flexible(user); err == nil && strings.Contains(dec, ":") {
+				user, pass, _ = strings.Cut(dec, ":")
+			}
+		}
+	}
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("SOCKS5 %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolSOCKS5
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.Username = user
+	cfg.Password = pass
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseHttpProxy(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	// Do not accidentally misclassify subscription URLs as HTTP proxies
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return nil, false
+	}
+	if u.User == nil && u.Port() == "" {
+		return nil, false
+	}
+	isHttps := strings.EqualFold(u.Scheme, "https")
+	port := parsePortOrDefault(u.Port(), map[bool]int{true: 443, false: 8080}[isHttps])
+	user, pass := "", ""
+	if u.User != nil {
+		user = u.User.Username()
+		pass, _ = u.User.Password()
+	}
+	name := percentDecode(u.Fragment)
+	if name == "" {
+		name = fmt.Sprintf("HTTP %s:%d", u.Hostname(), port)
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolHTTP
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = port
+	cfg.Username = user
+	cfg.Password = pass
+	cfg.TlsEnabled = isHttps
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func ExportShareLink(name string, c model.ProxyConfig) string {
+	frag := "#" + url.QueryEscape(name)
+	hostPort := net.JoinHostPort(c.Server, strconv.Itoa(c.ServerPort))
+	switch c.Protocol {
+	case model.ProtocolVLESS:
+		q := url.Values{}
+		if c.Transport != "" && c.Transport != "tcp" {
+			q.Set("type", c.Transport)
+		}
+		if c.RealityEnabled {
+			q.Set("security", "reality")
+			if c.RealityPublicKey != "" {
+				q.Set("pbk", c.RealityPublicKey)
+			}
+			if c.RealityShortId != "" {
+				q.Set("sid", c.RealityShortId)
+			}
+		} else if c.TlsEnabled {
+			q.Set("security", "tls")
+		}
+		if c.Sni != "" {
+			q.Set("sni", c.Sni)
+		}
+		if c.Flow != "" {
+			q.Set("flow", c.Flow)
+		}
+		if c.UtlsFingerprint != "" {
+			q.Set("fp", c.UtlsFingerprint)
+		}
+		if c.TransportPath != "" {
+			q.Set("path", c.TransportPath)
+		}
+		if c.TransportHost != "" {
+			q.Set("host", c.TransportHost)
+		}
+		if c.GrpcServiceName != "" {
+			q.Set("serviceName", c.GrpcServiceName)
+		}
+		if c.AllowInsecure {
+			q.Set("allowInsecure", "1")
+		}
+		qs := ""
+		if len(q) > 0 {
+			qs = "?" + q.Encode()
+		}
+		return fmt.Sprintf("vless://%s@%s%s%s", url.PathEscape(c.UUID), hostPort, qs, frag)
+	case model.ProtocolVMESS:
+		obj := map[string]any{
+			"v":    "2",
+			"ps":   name,
+			"add":  c.Server,
+			"port": strconv.Itoa(c.ServerPort),
+			"id":   c.UUID,
+			"aid":  strconv.Itoa(c.AlterID),
+			"scy":  firstNonEmpty(c.Security, "auto"),
+			"net":  firstNonEmpty(c.Transport, "tcp"),
+			"type": "none",
+			"host": c.TransportHost,
+			"path": c.TransportPath,
+			"tls":  map[bool]string{true: "tls", false: ""}[c.TlsEnabled],
+			"sni":  c.Sni,
+			"fp":   c.UtlsFingerprint,
+		}
+		raw, _ := json.Marshal(obj)
+		return "vmess://" + base64.StdEncoding.EncodeToString(raw)
+	case model.ProtocolShadowsocks:
+		creds := base64.RawURLEncoding.EncodeToString([]byte(c.Method + ":" + c.Password))
+		return fmt.Sprintf("ss://%s@%s%s", creds, hostPort, frag)
+	case model.ProtocolTrojan:
+		q := url.Values{}
+		if c.Sni != "" {
+			q.Set("sni", c.Sni)
+		}
+		if c.Transport != "" && c.Transport != "tcp" {
+			q.Set("type", c.Transport)
+		}
+		if c.TransportPath != "" {
+			q.Set("path", c.TransportPath)
+		}
+		if c.TransportHost != "" {
+			q.Set("host", c.TransportHost)
+		}
+		if c.AllowInsecure {
+			q.Set("allowInsecure", "1")
+		}
+		qs := ""
+		if len(q) > 0 {
+			qs = "?" + q.Encode()
+		}
+		return fmt.Sprintf("trojan://%s@%s%s%s", url.PathEscape(c.Password), hostPort, qs, frag)
+	case model.ProtocolHysteria2:
+		q := url.Values{}
+		if c.Sni != "" {
+			q.Set("sni", c.Sni)
+		}
+		if c.AllowInsecure {
+			q.Set("insecure", "1")
+		}
+		if c.ObfsType != "" {
+			q.Set("obfs", c.ObfsType)
+			if c.ObfsPassword != "" {
+				q.Set("obfs-password", c.ObfsPassword)
+			}
+		}
+		if len(c.ServerPorts) > 0 {
+			q.Set("mport", strings.Join(c.ServerPorts, ","))
+		}
+		if c.HopInterval != "" {
+			q.Set("hop-interval", c.HopInterval)
+		}
+		qs := ""
+		if len(q) > 0 {
+			qs = "?" + q.Encode()
+		}
+		return fmt.Sprintf("hysteria2://%s@%s%s%s", url.PathEscape(c.Password), hostPort, qs, frag)
+	case model.ProtocolHysteria:
+		q := url.Values{}
+		q.Set("protocol", "udp")
+		if c.Password != "" {
+			q.Set("auth", c.Password)
+		}
+		if c.Sni != "" {
+			q.Set("peer", c.Sni)
+		}
+		if c.AllowInsecure {
+			q.Set("insecure", "1")
+		}
+		up := c.UpMbps
+		if up <= 0 {
+			up = 50
+		}
+		down := c.DownMbps
+		if down <= 0 {
+			down = 100
+		}
+		q.Set("upmbps", strconv.Itoa(up))
+		q.Set("downmbps", strconv.Itoa(down))
+		if len(c.Alpn) > 0 {
+			q.Set("alpn", strings.Join(c.Alpn, ","))
+		}
+		if c.ObfsPassword != "" {
+			q.Set("obfs", "xplus")
+			q.Set("obfsParam", c.ObfsPassword)
+		}
+		if len(c.ServerPorts) > 0 {
+			q.Set("mport", strings.Join(c.ServerPorts, ","))
+		}
+		if c.HopInterval != "" {
+			q.Set("hop-interval", c.HopInterval)
+		}
+		return fmt.Sprintf("hysteria://%s?%s%s", hostPort, q.Encode(), frag)
+	case model.ProtocolAnyTLS:
+		q := url.Values{}
+		if c.Sni != "" {
+			q.Set("sni", c.Sni)
+		}
+		if len(c.Alpn) > 0 {
+			q.Set("alpn", strings.Join(c.Alpn, ","))
+		}
+		if c.AllowInsecure {
+			q.Set("insecure", "1")
+		}
+		if c.UtlsFingerprint != "" {
+			q.Set("fp", c.UtlsFingerprint)
+		}
+		if c.IdleSessionCheckInterval != "" {
+			q.Set("idle_session_check_interval", c.IdleSessionCheckInterval)
+		}
+		if c.IdleSessionTimeout != "" {
+			q.Set("idle_session_timeout", c.IdleSessionTimeout)
+		}
+		if c.MinIdleSession > 0 {
+			q.Set("min_idle_session", strconv.Itoa(c.MinIdleSession))
+		}
+		qs := ""
+		if len(q) > 0 {
+			qs = "?" + q.Encode()
+		}
+		return fmt.Sprintf("anytls://%s@%s%s%s", url.PathEscape(c.Password), hostPort, qs, frag)
+	case model.ProtocolShadowTLS:
+		ver := c.ProtocolVersion
+		if ver < 1 || ver > 3 {
+			ver = 3
+		}
+		q := url.Values{}
+		q.Set("version", strconv.Itoa(ver))
+		if c.Sni != "" {
+			q.Set("sni", c.Sni)
+		}
+		if c.UtlsFingerprint != "" {
+			q.Set("fp", c.UtlsFingerprint)
+		}
+		if len(c.Alpn) > 0 {
+			q.Set("alpn", strings.Join(c.Alpn, ","))
+		}
+		if c.AllowInsecure {
+			q.Set("insecure", "1")
+		}
+		auth := ""
+		if c.Password != "" {
+			auth = url.PathEscape(c.Password) + "@"
+		}
+		return fmt.Sprintf("shadowtls://%s%s?%s%s", auth, hostPort, q.Encode(), frag)
+	case model.ProtocolSSH:
+		q := url.Values{}
+		if c.SshPrivateKey != "" {
+			q.Set("pk", base64.StdEncoding.EncodeToString([]byte(c.SshPrivateKey)))
+		}
+		if c.SshPrivateKeyPassphrase != "" {
+			q.Set("passphrase", c.SshPrivateKeyPassphrase)
+		}
+		if len(c.SshHostKey) > 0 {
+			q.Set("hk", strings.Join(c.SshHostKey, ","))
+		}
+		if c.SshClientVersion != "" {
+			q.Set("client_version", c.SshClientVersion)
+		}
+		user := c.Username
+		if user == "" {
+			user = "root"
+		}
+		auth := url.PathEscape(user)
+		if c.Password != "" {
+			auth += ":" + url.PathEscape(c.Password)
+		}
+		qs := ""
+		if len(q) > 0 {
+			qs = "?" + q.Encode()
+		}
+		return fmt.Sprintf("ssh://%s@%s%s%s", auth, hostPort, qs, frag)
+	case model.ProtocolSnell:
+		ver := 4
+		if c.ProtocolVersion == 6 {
+			ver = 6
+		}
+		q := url.Values{}
+		q.Set("version", strconv.Itoa(ver))
+		if c.SnellUserKey != "" {
+			q.Set("userkey", c.SnellUserKey)
+		}
+		if c.SnellReuse {
+			q.Set("reuse", "1")
+		}
+		if ver == 4 {
+			if c.ObfsType != "" {
+				q.Set("obfs", c.ObfsType)
+			}
+			if c.TransportHost != "" {
+				q.Set("obfs-host", c.TransportHost)
+			}
+		} else if c.SnellMode != "" {
+			q.Set("mode", c.SnellMode)
+		}
+		return fmt.Sprintf("snell://%s@%s?%s%s", url.PathEscape(c.Password), hostPort, q.Encode(), frag)
+	case model.ProtocolTUIC:
+		q := url.Values{}
+		if c.Sni != "" {
+			q.Set("sni", c.Sni)
+		}
+		if c.CongestionControl != "" {
+			q.Set("congestion_control", c.CongestionControl)
+		}
+		if c.UdpRelayMode != "" {
+			q.Set("udp_relay_mode", c.UdpRelayMode)
+		}
+		if c.AllowInsecure {
+			q.Set("allow_insecure", "1")
+		}
+		return fmt.Sprintf("tuic://%s:%s@%s?%s%s", url.PathEscape(c.UUID), url.PathEscape(c.Password), hostPort, q.Encode(), frag)
+	case model.ProtocolWireGuard:
+		q := url.Values{}
+		q.Set("publickey", c.WgPeerPublicKey)
+		if len(c.WgLocalAddresses) > 0 {
+			q.Set("address", strings.Join(c.WgLocalAddresses, ","))
+		}
+		if c.WgPreSharedKey != "" {
+			q.Set("presharedkey", c.WgPreSharedKey)
+		}
+		if c.WgMtu > 0 {
+			q.Set("mtu", strconv.Itoa(c.WgMtu))
+		}
+		return fmt.Sprintf("wireguard://%s@%s?%s%s", url.PathEscape(c.WgPrivateKey), hostPort, q.Encode(), frag)
+	case model.ProtocolSOCKS5:
+		if c.Username != "" {
+			return fmt.Sprintf("socks5://%s:%s@%s%s", url.PathEscape(c.Username), url.PathEscape(c.Password), hostPort, frag)
+		}
+		return fmt.Sprintf("socks5://%s%s", hostPort, frag)
+	case model.ProtocolHTTP:
+		scheme := "http"
+		if c.TlsEnabled {
+			scheme = "https"
+		}
+		if c.Username != "" {
+			return fmt.Sprintf("%s://%s:%s@%s%s", scheme, url.PathEscape(c.Username), url.PathEscape(c.Password), hostPort, frag)
+		}
+		return fmt.Sprintf("%s://%s%s", scheme, hostPort, frag)
+	default:
+		return c.RawSingBoxJson
+	}
+}
+
+func decodeBase64Flexible(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.NewReplacer("\r", "", "\n", "", " ", "").Replace(s)
+	if m := len(s) % 4; m != 0 {
+		s += strings.Repeat("=", 4-m)
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return string(b), nil
+	}
+	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
+		return string(b), nil
+	}
+	sNoPad := strings.TrimRight(s, "=")
+	if b, err := base64.RawStdEncoding.DecodeString(sNoPad); err == nil {
+		return string(b), nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(sNoPad)
+	return string(b), err
+}
+
+func percentDecode(s string) string {
+	if s == "" {
+		return ""
+	}
+	if dec, err := url.QueryUnescape(s); err == nil {
+		return strings.TrimSpace(dec)
+	}
+	if dec, err := url.PathUnescape(s); err == nil {
+		return strings.TrimSpace(dec)
+	}
+	return strings.TrimSpace(s)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func isTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func parsePortOrDefault(raw string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 && n <= 65535 {
+		return n
+	}
+	return def
+}
+
+func parseMbps(raw string) int {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimSuffix(s, "mbps")
+	s = strings.TrimSpace(s)
+	n, _ := strconv.Atoi(s)
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+func splitHostPort(hp string) (string, string, error) {
+	if strings.HasPrefix(hp, "[") {
+		return net.SplitHostPort(hp)
+	}
+	if idx := strings.LastIndexByte(hp, ':'); idx > 0 {
+		return hp[:idx], hp[idx+1:], nil
+	}
+	return hp, "", nil
+}
+
+func normalizeTransport(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "ws", "websocket":
+		return "ws"
+	case "grpc", "gun":
+		return "grpc"
+	case "h2", "http":
+		return "http"
+	case "httpupgrade":
+		return "httpupgrade"
+	default:
+		return "tcp"
+	}
+}
+
+func normalizeSsCipher(c string) string {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "chacha20-poly1305":
+		return "chacha20-ietf-poly1305"
+	case "aes-256-cfb", "aes-128-cfb":
+		return strings.ToLower(strings.TrimSpace(c))
+	default:
+		return strings.TrimSpace(c)
+	}
+}
+
+func normalizeVlessFlow(f string) string {
+	f = strings.TrimSpace(f)
+	if strings.HasPrefix(f, "xtls-rprx-vision") {
+		return "xtls-rprx-vision"
+	}
+	return f
+}
+
+func strVal(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	default:
+		return strings.TrimSpace(fmt.Sprint(x))
+	}
+}
+
+func intVal(v any, def int) int {
+	if v == nil {
+		return def
+	}
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
+			return n
+		}
+	}
+	return def
+}

@@ -1,0 +1,68 @@
+appId: com.hacrubin.hacbox
+productName: HacBox
+copyright: Copyright © 2026 hacrubin
+afterPack: scripts/after-pack.cjs
+msiProjectCreated: scripts/msi-project-hook.cjs
+directories:
+  buildResources: build
+  output: dist
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - '**/*'
+  - from: resources/rulesets
+    to: rulesets
+    filter:
+      - '*.srs'
+  - from: build
+    to: icons
+    filter:
+      - 'tray*.png'
+      - 'tray*.ico'
+      - 'icon.png'
+      - 'icon.ico'
+asar: true
+compression: normal
+win:
+  icon: build/icon.ico
+  target:
+    - target: msi
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+  artifactName: HacBox-v${version}-win-${arch}.${ext}
+  # Unsigned by default; PE VersionInfo & embedded icon.ico are stamped offline via
+  # scripts/after-pack.cjs (pure-JS resedit) without triggering winCodeSign/7za extraction errors.
+  signAndEditExecutable: false
+msi:
+  oneClick: false
+  perMachine: false
+  runAfterFinish: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: HacBox
+  warningsAsErrors: false
+mac:
+  icon: build/icon.png
+  category: public.app-category.utilities
+  # Aligned with FlClash: unsigned distribution by default (Gatekeeper bypass via xattr -rd com.apple.quarantine).
+  # Populate CSC_LINK & APPLE_API_* env vars to switch to formal Developer ID + Notarization automatically.
+  identity: null
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  artifactName: HacBox-v${version}-macos-${arch}.${ext}
+dmg:
+  title: HacBox ${version}

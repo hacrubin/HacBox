@@ -1,0 +1,704 @@
+package com.hacrubin.hacbox.data.parser
+
+import com.hacrubin.hacbox.data.db.ProxyProfileEntity
+import com.hacrubin.hacbox.data.db.RoutingRuleEntity
+import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.DomainStrategyOption
+import com.hacrubin.hacbox.data.model.Ipv6Mode
+import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.repo.HacBoxRepository
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ParserAndBuilderTest {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun parseVlessRealityAndBuildSingBox114Config() {
+        val link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=TEST_PBK&sid=abcd&type=tcp#Tokyo-Reality"
+        val parsed = ShareLinkParser.parseLine(link)
+        assertNotNull(parsed)
+        assertEquals("Tokyo-Reality", parsed!!.name)
+        assertEquals(ProxyProtocol.VLESS, parsed.config.protocol)
+        assertTrue(parsed.config.realityEnabled)
+        assertEquals("TEST_PBK", parsed.config.realityPublicKey)
+
+        val configStr = SingBoxConfigBuilder.buildRuntimeConfig(
+            config = parsed.config,
+            settings = AppSettings(outboundMode = OutboundMode.RULE),
+            rules = listOf(RoutingRuleEntity(name = "CN", domainSuffixes = "cn, baidu.com", outbound = "direct")),
+        )
+        val root = json.parseToJsonElement(configStr).jsonObject
+        val logObj = root["log"]!!.jsonObject
+        assertEquals("info", logObj["level"]!!.jsonPrimitive.content)
+        // sing-box v1.14.6 LogOptions.DisableColor is json:"-" and must NEVER appear in JSON
+        assertTrue(!logObj.containsKey("disable_color"))
+        assertEquals("https://www.google.com/generate_204", AppSettings().urlTestUrl)
+        assertEquals(20, AppSettings().urlTestConcurrency)
+        assertNotNull(root["dns"])
+        assertNotNull(root["inbounds"])
+        assertNotNull(root["outbounds"])
+        assertNotNull(root["route"])
+        val tun = root["inbounds"]!!.jsonArray.first().jsonObject
+        assertEquals("tun", tun["type"]!!.jsonPrimitive.content)
+        assertNotNull(tun["address"])
+    }
+
+    @Test
+    fun wireGuardUsesEndpointsInSingBox114() {
+        val link = "wireguard://PRIVATE_KEY_BASE64@1.2.3.4:51820?publickey=PEER_PUB_KEY&address=10.0.0.2/32&mtu=1280#WG-Node"
+        val parsed = ShareLinkParser.parseLine(link)
+        assertNotNull(parsed)
+        assertEquals(ProxyProtocol.WIREGUARD, parsed!!.config.protocol)
+
+        val configStr = SingBoxConfigBuilder.buildRuntimeConfig(
+            config = parsed.config,
+            settings = AppSettings(),
+            rules = emptyList(),
+        )
+        val root = json.parseToJsonElement(configStr).jsonObject
+        val endpoints = root["endpoints"]!!.jsonArray
+        assertEquals(1, endpoints.size)
+        assertEquals("wireguard", endpoints.first().jsonObject["type"]!!.jsonPrimitive.content)
+        // Outbounds must only have direct (no deprecated wireguard outbound)
+        val outbounds = root["outbounds"]!!.jsonArray
+        assertEquals(1, outbounds.size)
+        assertEquals("direct", outbounds.first().jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun parseHysteria2AndShadowsocksAndClashYaml() {
+        val hy2 = ShareLinkParser.parseLine("hy2://secret@hy.example.com:8443?sni=hy.example.com&obfs=salamander&obfs-password=obfspw#HY2-JP")
+        assertNotNull(hy2)
+        assertEquals(ProxyProtocol.HYSTERIA2, hy2!!.config.protocol)
+        assertEquals("salamander", hy2.config.obfsType)
+
+        val clashYaml = """
+            proxies:
+              - name: HK-Trojan
+                type: trojan
+                server: hk.example.com
+                port: 443
+                password: mypassword
+                sni: hk.example.com
+              - name: SG-SS
+                type: ss
+                server: sg.example.com
+                port: 8388
+                cipher: aes-256-gcm
+                password: sspw
+        """.trimIndent()
+        val parsed = SubscriptionParser.parseContent(clashYaml)
+        assertEquals(2, parsed.size)
+        assertEquals(ProxyProtocol.TROJAN, parsed[0].config.protocol)
+        assertEquals(ProxyProtocol.SHADOWSOCKS, parsed[1].config.protocol)
+    }
+
+    @Test
+    fun detectSubscriptionUrlsVsHttpProxyLinksAndExtractTitle() {
+        val subUrl = "https://sub.airport.example/api/v1/client/subscribe?token=abc123"
+        assertEquals(listOf(subUrl), SubscriptionParser.extractSubscriptionUrls(subUrl))
+
+        val subB64 = "sub://" + java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(subUrl.toByteArray(Charsets.UTF_8))
+        assertEquals(listOf(subUrl), SubscriptionParser.extractSubscriptionUrls(subB64))
+
+        // Explicit HTTP proxy with credentials & no path/query must NOT be mistaken for a subscription
+        val httpProxy = "http://user:pass@1.2.3.4:8080#MyHttpProxy"
+        assertTrue(SubscriptionParser.extractSubscriptionUrls(httpProxy).isEmpty())
+
+        // Regular proxy share link must NOT be treated as a subscription URL
+        val vless = "vless://11111111-2222-3333-4444-555555555555@example.com:443#Node"
+        assertTrue(SubscriptionParser.extractSubscriptionUrls(vless).isEmpty())
+
+        // Title extraction priority: profile-title (base64) > Content-Disposition > URL fragment > host
+        val b64Title = "base64:" + java.util.Base64.getEncoder().encodeToString("极速机场".toByteArray(Charsets.UTF_8))
+        assertEquals("极速机场", SubscriptionParser.extractSubscriptionTitle(subUrl, b64Title, null))
+        assertEquals(
+            "MySub",
+            SubscriptionParser.extractSubscriptionTitle(subUrl, null, "attachment; filename*=UTF-8''MySub.yaml"),
+        )
+        assertEquals(
+            "TagName",
+            SubscriptionParser.extractSubscriptionTitle("$subUrl#TagName", null, null),
+        )
+        assertEquals(
+            "sub.airport.example",
+            SubscriptionParser.extractSubscriptionTitle(subUrl, null, null),
+        )
+    }
+
+    @Test
+    fun buildRuntimeConfigWithRuleSetsAndBatchUrlTestConfig() {
+        val vless = ShareLinkParser.parseLine(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com#Node1",
+        )!!
+        val wg = ShareLinkParser.parseLine(
+            "wireguard://PRIVATE_KEY_BASE64@1.2.3.4:51820?publickey=PEER_PUB_KEY&address=10.0.0.2/32#WG",
+        )!!
+
+        val rules = listOf(
+            RoutingRuleEntity(name = "CN", ruleSets = "geosite-cn", domainSuffixes = "douyin.com, xiaohongshu.com", outbound = "direct"),
+            RoutingRuleEntity(name = "CN-IP", ruleSets = "geoip-cn", outbound = "direct"),
+            RoutingRuleEntity(name = "Global", ruleSets = "geosite-geolocation-!cn", outbound = "proxy"),
+        )
+        val ruleSetPaths = mapOf(
+            "geosite-cn" to "/data/rulesets/geosite-cn.srs",
+            "geoip-cn" to "/data/rulesets/geoip-cn.srs",
+            "geosite-geolocation-!cn" to "/data/rulesets/geosite-geolocation-!cn.srs",
+        )
+
+        val runtimeJson = SingBoxConfigBuilder.buildRuntimeConfig(
+            config = vless.config,
+            settings = AppSettings(
+                outboundMode = OutboundMode.RULE,
+                remoteDns = "https://dns.google/dns-query",
+            ),
+            rules = rules,
+            ruleSetPaths = ruleSetPaths,
+        )
+        val root = json.parseToJsonElement(runtimeJson).jsonObject
+        val routeObj = root["route"]!!.jsonObject
+        val ruleSetArr = routeObj["rule_set"]!!.jsonArray
+        assertEquals(3, ruleSetArr.size)
+
+        // In sing-box v1.14.6, geoip-cn is ONLY emitted in dns.rules with `match_response: true` (after `evaluate`
+        // on dns-direct) so unlisted CN domains resolve to real CN IPs instead of FakeIP, while pre-query DNS
+        // rules never reference geoip-cn directly.
+        val dnsObj = root["dns"]!!.jsonObject
+        assertEquals("true", dnsObj["reverse_mapping"]!!.jsonPrimitive.content)
+        assertEquals("true", dnsObj["optimistic"]!!.jsonPrimitive.content)
+        val dnsRulesArr = dnsObj["rules"]!!.jsonArray
+        val dnsRulesStr = dnsRulesArr.toString()
+        assertTrue(dnsRulesStr.contains("geosite-cn"))
+        assertTrue(dnsRulesStr.contains("geosite-geolocation-!cn"))
+        assertTrue(dnsRulesStr.contains("\"action\":\"evaluate\""))
+        val geoIpDnsRules = dnsRulesArr.map { it.jsonObject }.filter { it.toString().contains("geoip-cn") }
+        assertEquals(1, geoIpDnsRules.size)
+        assertEquals("true", geoIpDnsRules.first()["match_response"]!!.jsonPrimitive.content)
+        assertEquals("respond", geoIpDnsRules.first()["action"]!!.jsonPrimitive.content)
+        // Domestic geosite-cn rule must come BEFORE any catch-all HTTPS/SVCB suppression so CN HTTP/3 stays intact
+        val cnRuleIdx = dnsRulesArr.indexOfFirst { it.toString().contains("geosite-cn") }
+        val globalHttpsIdx = dnsRulesArr.indexOfFirst {
+            val obj = it.jsonObject
+            obj["action"]?.jsonPrimitive?.content == "predefined" &&
+                !obj.containsKey("rule_set") &&
+                !obj.containsKey("domain") &&
+                !obj.containsKey("domain_suffix") &&
+                !obj.containsKey("domain_keyword")
+        }
+        assertTrue(cnRuleIdx >= 0 && (globalHttpsIdx == -1 || cnRuleIdx < globalHttpsIdx))
+        // Hostname-based DoH server should get domain_resolver
+        val remoteDnsObj = dnsObj["servers"]!!.jsonArray.first().jsonObject
+        assertEquals("dns-local", remoteDnsObj["domain_resolver"]!!.jsonPrimitive.content)
+
+        // Default navBarHapticsEnabled must be false
+        assertTrue(!AppSettings().navBarHapticsEnabled)
+
+        // Batch URLTest config holds both standard outbound and WireGuard endpoint in one config
+        val batchJson = SingBoxConfigBuilder.buildBatchUrlTestConfig(
+            entries = listOf("p_1" to vless.config, "p_2" to wg.config),
+            settings = AppSettings(),
+        )
+        val batchRoot = json.parseToJsonElement(batchJson).jsonObject
+        assertEquals(1, batchRoot["endpoints"]!!.jsonArray.size)
+        // p_1 + direct
+        assertEquals(2, batchRoot["outbounds"]!!.jsonArray.size)
+    }
+
+    @Test
+    fun buildNekoBoxFakeIpResolveAndDomainStrategies() {
+        val vless = ShareLinkParser.parseLine(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com#Node1",
+        )!!
+        val cfg = SingBoxConfigBuilder.buildRuntimeConfig(
+            config = vless.config,
+            settings = AppSettings(
+                ipv6Mode = Ipv6Mode.PREFER,
+                strictRoute = false,
+                resolveDestination = true,
+                enableFakeDns = true,
+                enableDnsRouting = true,
+                directDnsStrategy = DomainStrategyOption.IPV4_ONLY,
+                remoteDnsStrategy = DomainStrategyOption.PREFER_IPV6,
+                serverDomainStrategy = DomainStrategyOption.PREFER_IPV4,
+            ),
+            rules = listOf(RoutingRuleEntity(name = "CN", domainSuffixes = "cn", outbound = "direct")),
+        )
+        val root = json.parseToJsonElement(cfg).jsonObject
+        val dns = root["dns"]!!.jsonObject
+        assertTrue(dns["servers"]!!.toString().contains("\"type\":\"fakeip\""))
+        assertTrue(dns["rules"]!!.toString().contains("dns-fakeip"))
+        assertEquals("prefer_ipv6", dns["strategy"]!!.jsonPrimitive.content)
+
+        val route = root["route"]!!.jsonObject
+        val resolver = route["default_domain_resolver"]!!.jsonObject
+        assertEquals("dns-direct", resolver["server"]!!.jsonPrimitive.content)
+        assertEquals("prefer_ipv4", resolver["strategy"]!!.jsonPrimitive.content)
+        assertEquals("false", root["inbounds"]!!.jsonArray.first().jsonObject["strict_route"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun parseClashYamlWithFlagEmojisAt1024BoundaryAndPluginOpts() {
+        // Place flag emojis across the exact 1024-char StreamReader boundary that crashes SnakeYAML 2.3
+        for (padLen in 1018..1028) {
+            val commentPad = "# " + "a".repeat(padLen - 2)
+            val yaml = buildString {
+                appendLine(commentPad)
+                appendLine("proxies:")
+                appendLine("  - {name: 🇭🇰 香港A01 | IEPL, server: hk.example.com, port: 443, type: ss, cipher: aes-256-gcm, password: secret, plugin: obfs, plugin-opts: {mode: tls, host: cdn.example.com}, udp: true}")
+                appendLine("  - {name: 🇯🇵 日本A01 | x0.8, server: jp.example.com, port: 8443, type: vmess, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: auto, tls: false, network: ws, ws-opts: {path: /ws, headers: {Host: ws.example.com}}, udp: true}")
+                appendLine("rules:")
+                appendLine("  - MATCH,DIRECT")
+            }
+            val parsed = SubscriptionParser.parseContent(yaml)
+            assertEquals("Failed at padLen=$padLen", 2, parsed.size)
+            assertEquals("obfs-local", parsed[0].config.plugin)
+            assertEquals("obfs=tls;obfs-host=cdn.example.com", parsed[0].config.pluginOpts)
+            assertEquals("/ws", parsed[1].config.transportPath)
+            assertEquals("ws.example.com", parsed[1].config.transportHost)
+        }
+    }
+
+    @Test
+    fun pickDefaultProfilePrefersRememberedThenFastestHealthyThenRealNode() {
+        val infoNode = ProxyProfileEntity(id = 1L, groupId = 2L, name = "剩余流量：163 GB", protocol = "SHADOWSOCKS", server = "1.2.3.4", serverPort = 443, configJson = "{}", latencyMs = -1)
+        val timedOutNode = ProxyProfileEntity(id = 2L, groupId = 2L, name = "香港 01", protocol = "SHADOWSOCKS", server = "hk1.example.com", serverPort = 443, configJson = "{}", latencyMs = 0)
+        val slowNode = ProxyProfileEntity(id = 3L, groupId = 2L, name = "日本 01", protocol = "SHADOWSOCKS", server = "jp1.example.com", serverPort = 443, configJson = "{}", latencyMs = 180)
+        val fastNode = ProxyProfileEntity(id = 4L, groupId = 2L, name = "新加坡 01", protocol = "SHADOWSOCKS", server = "sg1.example.com", serverPort = 443, configJson = "{}", latencyMs = 52)
+        val list = listOf(infoNode, timedOutNode, slowNode, fastNode)
+
+        // 1. Remembered node wins
+        assertEquals(3L, HacBoxRepository.pickDefaultProfile(list, preferredProfileId = 3L)?.id)
+        // 2. Otherwise lowest-latency healthy non-info node wins
+        assertEquals(4L, HacBoxRepository.pickDefaultProfile(list, preferredProfileId = null)?.id)
+        // 3. When no node has been tested yet, skip info banner & timed-out node
+        val untested = listOf(
+            infoNode,
+            timedOutNode,
+            slowNode.copy(latencyMs = -1),
+            fastNode.copy(latencyMs = -1),
+        )
+        assertEquals(3L, HacBoxRepository.pickDefaultProfile(untested, preferredProfileId = null)?.id)
+    }
+
+    @Test
+    fun parseClashEdgeCasesAlignedWithNekoBoxAndFlClash() {
+        val yaml = buildString {
+            appendLine("global-client-fingerprint: firefox")
+            appendLine("proxies:")
+            // Control char 0x07 inside name + httpupgrade + SNI fallback from ws host + vision-udp443
+            appendLine("  - {name: \"HK\u0007 Upgrade\", type: vless, server: 104.18.1.1, port: 443, uuid: 11111111-2222-3333-4444-555555555555, flow: xtls-rprx-vision-udp443, tls: true, network: ws, ws-opts: {path: /up, v2ray-http-upgrade: true, headers: {Host: cdn.example.com}}}")
+            // h2 transport normalization + http-opts headers Host list
+            appendLine("  - {name: \"JP H2\", type: vmess, server: jp.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, network: h2, h2-opts: {path: /h2, host: [h2.example.com]}}")
+            // Hysteria2 ports range without single port + Mbps bandwidth strings
+            appendLine("  - {name: \"SG Hy2\", type: hysteria2, server: sg.example.com, ports: 20000-50000, password: pw, up: \"100 Mbps\", down: \"500 Mbps\"}")
+            // TUIC ip override preserving domain as SNI + reduce-rtt
+            appendLine("  - {name: \"US TUIC\", type: tuic, server: us.example.com, ip: 1.2.3.4, port: 8443, uuid: 11111111-2222-3333-4444-555555555555, password: pw, reduce-rtt: true}")
+            // SS cipher dummy -> none + duplicate name test
+            appendLine("  - {name: \"US TUIC\", type: ss, server: ss.example.com, port: 8388, cipher: dummy, password: pw}")
+            appendLine("---")
+            appendLine("rules:")
+            appendLine("  - MATCH,DIRECT")
+        }
+        val parsed = SubscriptionParser.parseContent(yaml)
+        assertEquals(5, parsed.size)
+        // VLESS httpupgrade + SNI fallback + global fingerprint + vision flow normalized
+        assertEquals("httpupgrade", parsed[0].config.transport)
+        assertEquals("cdn.example.com", parsed[0].config.sni)
+        assertEquals("firefox", parsed[0].config.utlsFingerprint)
+        assertEquals("xtls-rprx-vision", parsed[0].config.flow)
+        // VMess h2 -> http
+        assertEquals("http", parsed[1].config.transport)
+        assertEquals("h2.example.com", parsed[1].config.transportHost)
+        // Hysteria2 port range fallback + Mbps parse
+        assertEquals(20000, parsed[2].config.serverPort)
+        assertEquals(100, parsed[2].config.upMbps)
+        assertEquals(500, parsed[2].config.downMbps)
+        // TUIC ip override + domain SNI + 0-RTT
+        assertEquals("1.2.3.4", parsed[3].config.server)
+        assertEquals("us.example.com", parsed[3].config.sni)
+        assertTrue(parsed[3].config.zeroRttHandshake)
+        // SS cipher dummy -> none + duplicate name deduplicated cleanly
+        assertEquals("none", parsed[4].config.method)
+        assertEquals("US TUIC (2)", parsed[4].name)
+    }
+
+    @Test
+    fun parseShareLinkUriBoundaryCasesAndWireGuardConfAndSingBoxJson() {
+        // 1. Bare %, brackets, pipe, braces in fragment + plus sign preserved in WireGuard Base64 key
+        val wg = ShareLinkParser.parseLine("wireguard://abc+def/ghi=@1.2.3.4:51820?publickey=xyz+123=&address=10.0.0.2/32#[HK|50%折扣]{WG+1}")
+        assertNotNull(wg)
+        assertEquals("abc+def/ghi=", wg!!.config.wgPrivateKey)
+        assertEquals("xyz+123=", wg.config.wgPeerPublicKey)
+        assertEquals("[HK|50%折扣]{WG+1}", wg.name)
+
+        // 2. Hysteria2 port-hopping URI + slash/plus in password + underscore hostname
+        val hy2 = ShareLinkParser.parseLine("hy2://pass/word+1@hy_node.example.com:20000-50000/?up=100%20Mbps&down=300%20Mbps&sni=hy.example.com#Hy2+Hop")
+        assertNotNull(hy2)
+        assertEquals("hy_node.example.com", hy2!!.config.server)
+        assertEquals(20000, hy2.config.serverPort)
+        assertEquals("pass/word+1", hy2.config.password)
+        assertEquals(100, hy2.config.upMbps)
+        assertEquals(300, hy2.config.downMbps)
+
+        // 2b. Trojan password containing `@`, `/`, `+`, and bare `%` + underscore hostname + IPv6 VLESS
+        val trojan = ShareLinkParser.parseLine("trojan://p@ss/50%off+1@hk_01.example.com:443/ws?sni=hk_01.example.com#Trojan")
+        assertNotNull(trojan)
+        assertEquals("hk_01.example.com", trojan!!.config.server)
+        assertEquals("p@ss/50%off+1", trojan.config.password)
+
+        val vlessV6 = ShareLinkParser.parseLine("vless://11111111-2222-3333-4444-555555555555@[2001:db8::1]:443?security=tls&sni=v6.example.com#IPv6")
+        assertNotNull(vlessV6)
+        assertEquals("2001:db8::1", vlessV6!!.config.server)
+        assertEquals(443, vlessV6.config.serverPort)
+
+        // 3. Sing-box JSON multi-outbound subscription extracts individual nodes
+        val singBoxSub = """
+            {
+              "outbounds": [
+                {"type": "selector", "tag": "proxy", "outbounds": ["HK-1", "JP-1"]},
+                {"type": "shadowsocks", "tag": "HK-1", "server": "hk.example.com", "server_port": 8388, "method": "aes-256-gcm", "password": "pw1"},
+                {"type": "vless", "tag": "JP-1", "server": "jp.example.com", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555", "tls": {"enabled": true, "server_name": "jp.example.com"}},
+                {"type": "direct", "tag": "direct"}
+              ]
+            }
+        """.trimIndent()
+        val sbNodes = SubscriptionParser.parseContent(singBoxSub)
+        assertEquals(2, sbNodes.size)
+        assertEquals("HK-1", sbNodes[0].name)
+        assertEquals("JP-1", sbNodes[1].name)
+
+        // 4. WireGuard .conf import
+        val wgConf = """
+            [Interface]
+            PrivateKey = PRIV+KEY=
+            Address = 10.7.0.2/32, fd00::2/128
+            MTU = 1360
+
+            [Peer]
+            PublicKey = PUB+KEY=
+            Endpoint = wg.example.com:51820
+        """.trimIndent()
+        val wgConfNodes = SubscriptionParser.parseContent(wgConf, "MyWG")
+        assertEquals(1, wgConfNodes.size)
+        assertEquals("PRIV+KEY=", wgConfNodes[0].config.wgPrivateKey)
+        assertEquals("PUB+KEY=", wgConfNodes[0].config.wgPeerPublicKey)
+        assertEquals(1360, wgConfNodes[0].config.wgMtu)
+    }
+
+    @Test
+    fun clashNameserverPolicyHysteria2BbrAndDefaultFakeDnsIpv6QuicBlock() {
+        // 1. Clash `dns.nameserver-policy` attaches per-node entry DNS to matching nodes
+        val clashYaml = """
+            dns:
+              enable: true
+              nameserver-policy:
+                +.v51124-5.qpon: tcp://347466510bdd227e51c35c67095a29d295b37f19.9fe06a.fyi:8080
+            proxies:
+              - {name: "HK IEPL", type: ss, server: hk01.entry.v51124-5.qpon, port: 19275, cipher: aes-256-gcm, password: pw}
+              - {name: "JP HY2", type: hysteria2, server: jp.example.com, port: 443, password: pw}
+        """.trimIndent()
+        val parsed = SubscriptionParser.parseContent(clashYaml)
+        assertEquals(2, parsed.size)
+        assertEquals(
+            "tcp://347466510bdd227e51c35c67095a29d295b37f19.9fe06a.fyi:8080",
+            parsed[0].config.serverDns,
+        )
+        assertEquals("", parsed[1].config.serverDns)
+        // Hysteria2 without explicit up/down stays 0/0 (BBR) instead of forcing Brutal 50/200
+        assertEquals(0, parsed[1].config.upMbps)
+        assertEquals(0, parsed[1].config.downMbps)
+
+        // Share link Hysteria2 without up/down also defaults to BBR (0/0)
+        val hy2Link = ShareLinkParser.parseLine("hy2://secret@jp.example.com:443?sni=jp.example.com#JP-HY2")!!
+        assertEquals(0, hy2Link.config.upMbps)
+        assertEquals(0, hy2Link.config.downMbps)
+
+        // 2. Defaults: IPv6 enabled (prefer_ipv4), FakeDNS enabled, Block QUIC on 443 enabled
+        val defaultSettings = AppSettings()
+        assertEquals(Ipv6Mode.ENABLE, defaultSettings.ipv6Mode)
+        assertTrue(defaultSettings.ipv6Enabled)
+        assertTrue(defaultSettings.enableFakeDns)
+        val defaultRules = com.hacrubin.hacbox.data.repo.RuleSetManager.defaultRoutingRules()
+        val quicRule = defaultRules.first { it.name == com.hacrubin.hacbox.data.repo.RuleSetManager.PRESET_BLOCK_QUIC }
+        val cnDomainRule = defaultRules.first { it.name == com.hacrubin.hacbox.data.repo.RuleSetManager.PRESET_CN_DOMAINS }
+        val cnIpRule = defaultRules.first { it.name == com.hacrubin.hacbox.data.repo.RuleSetManager.PRESET_CN_IPS }
+        val tgRule = defaultRules.first { it.name == com.hacrubin.hacbox.data.repo.RuleSetManager.PRESET_TELEGRAM }
+        val aiRule = defaultRules.first { it.name == com.hacrubin.hacbox.data.repo.RuleSetManager.PRESET_AI }
+        val nonCnRule = defaultRules.first { it.name == com.hacrubin.hacbox.data.repo.RuleSetManager.PRESET_NON_CN_DOMAINS }
+        assertTrue(quicRule.enabled)
+        // Plan B ordering: China Domains & China IPs BEFORE Block QUIC (native domestic HTTP/3 intact),
+        // and Block QUIC BEFORE Telegram / AI / Global Non-CN (overseas QUIC cleanly controlled by toggle).
+        assertTrue(quicRule.orderIndex > cnDomainRule.orderIndex)
+        assertTrue(quicRule.orderIndex > cnIpRule.orderIndex)
+        assertTrue(quicRule.orderIndex < tgRule.orderIndex)
+        assertTrue(quicRule.orderIndex < aiRule.orderIndex)
+        assertTrue(quicRule.orderIndex < nonCnRule.orderIndex)
+
+        // 3. Runtime config includes cache_file (store_fakeip + store_rdrc, store_dns disabled to avoid per-query bbolt fdatasync),
+        //    optimistic DNS, scoped HTTPS/SVCB NOERROR, dns-node, and omits Hysteria2 up_mbps/down_mbps
+        val ssRuntime = SingBoxConfigBuilder.buildRuntimeConfig(
+            config = parsed[0].config,
+            settings = defaultSettings,
+            rules = defaultRules,
+        )
+        val ssRoot = json.parseToJsonElement(ssRuntime).jsonObject
+        val cacheFile = ssRoot["experimental"]!!.jsonObject["cache_file"]!!.jsonObject
+        assertEquals("true", cacheFile["store_fakeip"]!!.jsonPrimitive.content)
+        assertEquals("false", cacheFile["store_dns"]!!.jsonPrimitive.content)
+        assertEquals("true", ssRoot["dns"]!!.jsonObject["optimistic"]!!.jsonPrimitive.content)
+        val dnsServers = ssRoot["dns"]!!.jsonObject["servers"]!!.toString()
+        assertTrue(dnsServers.contains("\"tag\":\"dns-node\""))
+        assertTrue(dnsServers.contains("\"type\":\"tcp\""))
+        assertTrue(dnsServers.contains("\"server_port\":8080"))
+        val dnsRules = ssRoot["dns"]!!.jsonObject["rules"]!!.toString()
+        assertTrue(dnsRules.contains("HTTPS"))
+        assertTrue(dnsRules.contains("predefined"))
+        val proxyOutbound = ssRoot["outbounds"]!!.jsonArray.first().jsonObject
+        assertEquals("dns-node", proxyOutbound["domain_resolver"]!!.jsonPrimitive.content)
+
+        val hy2Runtime = SingBoxConfigBuilder.buildRuntimeConfig(
+            config = hy2Link.config,
+            settings = defaultSettings.copy(outboundMode = OutboundMode.GLOBAL),
+            rules = defaultRules,
+        )
+        val hy2Root = json.parseToJsonElement(hy2Runtime).jsonObject
+        val hy2Out = hy2Root["outbounds"]!!.jsonArray.first().jsonObject
+        assertTrue(!hy2Out.containsKey("up_mbps"))
+        assertTrue(!hy2Out.containsKey("down_mbps"))
+        // Even in GLOBAL mode, enabled Block QUIC rule rejects UDP 443 cleanly
+        val globalRulesStr = hy2Root["route"]!!.jsonObject["rules"]!!.toString()
+        assertTrue(globalRulesStr.contains("\"network\":\"udp\"") && globalRulesStr.contains("\"action\":\"reject\""))
+    }
+
+    @Test
+    fun subscriptionAutoUpdateDueEvaluationAndUserAgentNormalization() {
+        val now = 1_800_000_000_000L
+        val hourMs = 3_600_000L
+        val baseSub = com.hacrubin.hacbox.data.db.ProxyGroupEntity(
+            id = 10L,
+            name = "MySub",
+            type = com.hacrubin.hacbox.data.model.GroupType.SUBSCRIPTION.name,
+            subscriptionUrl = "https://sub.example.com/link",
+            lastUpdatedMs = now - 25L * hourMs,
+            autoUpdate = true,
+            autoUpdateIntervalHours = 24,
+        )
+        // Due when elapsed >= interval
+        assertTrue(HacBoxRepository.isGroupDueForAutoUpdate(baseSub, nowMs = now))
+        // Not due when autoUpdate is disabled
+        assertTrue(!HacBoxRepository.isGroupDueForAutoUpdate(baseSub.copy(autoUpdate = false), nowMs = now))
+        // Not due when updated recently
+        assertTrue(!HacBoxRepository.isGroupDueForAutoUpdate(baseSub.copy(lastUpdatedMs = now - 2L * hourMs), nowMs = now))
+        // Respects failure backoff within 15 minutes
+        assertTrue(!HacBoxRepository.isGroupDueForAutoUpdate(baseSub, nowMs = now, lastAttemptMs = now - 5L * 60_000L))
+        // Eligible again after backoff expires
+        assertTrue(HacBoxRepository.isGroupDueForAutoUpdate(baseSub, nowMs = now, lastAttemptMs = now - 20L * 60_000L))
+        // Manual groups never auto-update
+        assertTrue(
+            !HacBoxRepository.isGroupDueForAutoUpdate(
+                baseSub.copy(type = com.hacrubin.hacbox.data.model.GroupType.MANUAL.name),
+                nowMs = now,
+            ),
+        )
+        // Legacy default UA normalizes cleanly to empty (default) while custom UA is preserved
+        assertEquals("", HacBoxRepository.normalizeStoredUserAgent("HacBox/1.0 sing-box/1.14"))
+        assertEquals("", HacBoxRepository.normalizeStoredUserAgent("   "))
+        assertEquals("clash-verge/v2.0.0", HacBoxRepository.normalizeStoredUserAgent(" clash-verge/v2.0.0 "))
+    }
+
+    @Test
+    fun singBoxConfigBuilderMatrixCoversProxyOnlyDirectFakeDnsOffIpv6OffAndNoGeoIp() {
+        val vless = ShareLinkParser.parseLine(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com#Node1",
+        )!!.config
+        val rules = com.hacrubin.hacbox.data.repo.RuleSetManager.defaultRoutingRules()
+        val fullPaths = mapOf(
+            "geosite-private" to "/p/private.srs",
+            "geosite-cn" to "/p/cn.srs",
+            "geoip-cn" to "/p/geoip-cn.srs",
+            "geosite-telegram" to "/p/tg.srs",
+            "geosite-category-ai-!cn" to "/p/ai.srs",
+            "geosite-geolocation-!cn" to "/p/non-cn.srs",
+        )
+
+        // 1. ServiceMode.PROXY_ONLY: no tun inbound, no cache_file, no optimistic, no fakeip
+        val proxyOnlyRoot = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config = vless,
+                settings = AppSettings(serviceMode = com.hacrubin.hacbox.data.model.ServiceMode.PROXY_ONLY),
+                rules = rules,
+                ruleSetPaths = fullPaths,
+            ),
+        ).jsonObject
+        assertTrue(!proxyOnlyRoot.containsKey("experimental"))
+        assertTrue(!proxyOnlyRoot["dns"]!!.jsonObject.containsKey("optimistic"))
+        assertTrue(!proxyOnlyRoot["dns"]!!.jsonObject["servers"]!!.toString().contains("fakeip"))
+        assertEquals(1, proxyOnlyRoot["inbounds"]!!.jsonArray.size)
+        assertEquals("mixed", proxyOnlyRoot["inbounds"]!!.jsonArray.first().jsonObject["type"]!!.jsonPrimitive.content)
+
+        // 2. OutboundMode.DIRECT in VPN mode: optimistic DNS enabled, cache_file omitted (no FakeIP / no bbolt flash churn)
+        val directVpnRoot = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config = vless,
+                settings = AppSettings(outboundMode = OutboundMode.DIRECT),
+                rules = rules,
+                ruleSetPaths = fullPaths,
+            ),
+        ).jsonObject
+        assertTrue(!directVpnRoot.containsKey("experimental"))
+        assertEquals("true", directVpnRoot["dns"]!!.jsonObject["optimistic"]!!.jsonPrimitive.content)
+        assertEquals("dns-direct", directVpnRoot["dns"]!!.jsonObject["final"]!!.jsonPrimitive.content)
+
+        // 3. FakeDNS OFF + IPv6 DISABLE: evaluate/match_response still active, no fakeip server, no AAAA logical guard
+        val noFakeNoV6Root = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config = vless,
+                settings = AppSettings(enableFakeDns = false, ipv6Mode = Ipv6Mode.DISABLE),
+                rules = rules,
+                ruleSetPaths = fullPaths,
+            ),
+        ).jsonObject
+        val dnsNoFake = noFakeNoV6Root["dns"]!!.jsonObject
+        assertTrue(!dnsNoFake["servers"]!!.toString().contains("fakeip"))
+        assertTrue(dnsNoFake["rules"]!!.toString().contains("\"action\":\"evaluate\""))
+        assertTrue(!dnsNoFake["rules"]!!.toString().contains("\"type\":\"logical\""))
+
+        // 4. geoip-cn disabled (and bypassLanInCore = false): no evaluate or geoip-cn match_response emitted
+        val rulesNoGeoIp = rules.filterNot { it.name == com.hacrubin.hacbox.data.repo.RuleSetManager.PRESET_CN_IPS }
+        val noGeoIpRoot = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config = vless,
+                settings = AppSettings(bypassLanInCore = false),
+                rules = rulesNoGeoIp,
+                ruleSetPaths = fullPaths - "geoip-cn",
+            ),
+        ).jsonObject
+        val dnsRulesNoGeoIp = noGeoIpRoot["dns"]!!.jsonObject["rules"]!!.toString()
+        assertTrue(!dnsRulesNoGeoIp.contains("geoip-cn"))
+        assertTrue(!dnsRulesNoGeoIp.contains("\"action\":\"evaluate\""))
+    }
+
+    @Test
+    fun ruleModeHardeningAndProfileIdRemapAcrossRefresh() {
+        // Default directDns upgraded to AliDNS DoH over IP literal (aligned with NekoBox)
+        assertEquals("https://223.5.5.5/dns-query", AppSettings().directDns)
+
+        val vless = ShareLinkParser.parseLine(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com#Node1",
+        )!!.config
+        val rules = com.hacrubin.hacbox.data.repo.RuleSetManager.defaultRoutingRules().map { r ->
+            if (r.name == com.hacrubin.hacbox.data.repo.RuleSetManager.PRESET_BLOCK_ADS) r.copy(enabled = true) else r
+        }
+        val paths = com.hacrubin.hacbox.data.repo.RuleSetManager.ALL_BUNDLED_TAGS.associateWith { "/p/$it.srs" }
+        val cfg = SingBoxConfigBuilder.buildRuntimeConfig(
+            config = vless,
+            settings = AppSettings(outboundMode = OutboundMode.RULE, ipv6Mode = Ipv6Mode.ENABLE),
+            rules = rules,
+            ruleSetPaths = paths,
+        )
+        val root = json.parseToJsonElement(cfg).jsonObject
+        val routeRules = root["route"]!!.jsonObject["rules"]!!.jsonArray
+        // port 53 hijack precedes sniff
+        val firstRoute = routeRules.first().jsonObject
+        assertEquals("hijack-dns", firstRoute["action"]!!.jsonPrimitive.content)
+        assertTrue(firstRoute["port"]!!.toString().contains("53"))
+        // reject rules emit no_drop=true so sing-box does not silently drop after 50 pkts/30s
+        val rejectRules = routeRules.map { it.jsonObject }.filter { it["action"]?.jsonPrimitive?.content == "reject" }
+        assertTrue(rejectRules.isNotEmpty() && rejectRules.all { it["no_drop"]?.jsonPrimitive?.content == "true" })
+        // FakeIP omits inet6_range under default ENABLE (prefer_ipv4)
+        val fakeServer = root["dns"]!!.jsonObject["servers"]!!.jsonArray
+            .map { it.jsonObject }.first { it["type"]?.jsonPrimitive?.content == "fakeip" }
+        assertTrue(!fakeServer.containsKey("inet6_range"))
+        // Enabled Block Ads rule emits DNS predefined NOERROR fast-reject
+        val dnsRulesStr = root["dns"]!!.jsonObject["rules"]!!.toString()
+        assertTrue(dnsRulesStr.contains("geosite-category-ads-all"))
+        assertTrue(dnsRulesStr.contains("\"timeout\":\"2s\""))
+
+        // Profile ID remap across subscription refresh: exact -> same name -> same endpoint
+        val oldList = listOf(
+            ProxyProfileEntity(id = 239L, groupId = 2L, name = "[美国] SS", protocol = "SHADOWSOCKS", server = "us.example.com", serverPort = 8388, configJson = "{}"),
+            ProxyProfileEntity(id = 241L, groupId = 2L, name = "[大阪] VMess", protocol = "VMESS", server = "osaka.example.com", serverPort = 443, configJson = "{}"),
+            ProxyProfileEntity(id = 242L, groupId = 2L, name = "HK Old Name", protocol = "VLESS", server = "hk.example.com", serverPort = 443, configJson = "{}"),
+        )
+        val newList = listOf(
+            ProxyProfileEntity(id = 501L, groupId = 2L, name = "[美国] SS", protocol = "SHADOWSOCKS", server = "us.example.com", serverPort = 8388, configJson = "{}"),
+            ProxyProfileEntity(id = 502L, groupId = 2L, name = "[大阪] VMess", protocol = "VMESS", server = "osaka-v2.example.com", serverPort = 443, configJson = "{}"),
+            ProxyProfileEntity(id = 503L, groupId = 2L, name = "HK Renamed", protocol = "VLESS", server = "hk.example.com", serverPort = 443, configJson = "{}"),
+        )
+        val remap = HacBoxRepository.buildProfileIdRemap(oldList, newList)
+        assertEquals(501L, remap[239L])
+        assertEquals(502L, remap[241L])
+        assertEquals(503L, remap[242L])
+    }
+
+    @Test
+    fun ipv6AdaptsToIpv4OnlyUnderlyingNetwork() {
+        val vless = ShareLinkParser.parseLine(
+            "vless://11111111-2222-3333-4444-555555555555@v6node.example.com:443?security=tls&sni=v6node.example.com#V6Node",
+        )!!.config
+        val rules = com.hacrubin.hacbox.data.repo.RuleSetManager.defaultRoutingRules()
+        val paths = com.hacrubin.hacbox.data.repo.RuleSetManager.ALL_BUNDLED_TAGS.associateWith { "/p/$it.srs" }
+
+        // 1. ENABLE on IPv4-only physical network: TUN omits IPv6, client AAAA short-circuited via inbound rule,
+        // direct outbound resolver uses ipv4_only, HTTPS/SVCB suppressed for direct domains, no AAAA evaluate guard.
+        val enableNoV6 = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config = vless,
+                settings = AppSettings(outboundMode = OutboundMode.RULE, ipv6Mode = Ipv6Mode.ENABLE),
+                rules = rules,
+                ruleSetPaths = paths,
+                underlyingIpv6Available = false,
+            ),
+        ).jsonObject
+        val tunAddrs = enableNoV6["inbounds"]!!.jsonArray
+            .map { it.jsonObject }.first { it["type"]?.jsonPrimitive?.content == "tun" }["address"]!!.toString()
+        assertTrue(tunAddrs.contains("172.19.0.1/30"))
+        assertTrue(!tunAddrs.contains("fdfe:"))
+        val dnsRules = enableNoV6["dns"]!!.jsonObject["rules"]!!.jsonArray
+        val firstDnsRule = dnsRules.first().jsonObject
+        assertEquals("predefined", firstDnsRule["action"]!!.jsonPrimitive.content)
+        assertEquals("NOERROR", firstDnsRule["rcode"]!!.jsonPrimitive.content)
+        assertTrue(firstDnsRule["inbound"]!!.toString().contains("tun-in"))
+        assertTrue(firstDnsRule["query_type"]!!.toString().contains("AAAA"))
+        val directOb = enableNoV6["outbounds"]!!.jsonArray
+            .map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "direct" }
+        assertEquals("ipv4_only", directOb["domain_resolver"]!!.jsonObject["strategy"]!!.jsonPrimitive.content)
+        assertTrue(!dnsRules.toString().contains("\"type\":\"logical\""))
+        assertEquals("dns-direct", enableNoV6["route"]!!.jsonObject["default_domain_resolver"]!!.jsonPrimitive.content)
+
+        // 2. PREFER on IPv4-only physical network: TUN keeps IPv6 for proxied FakeIPv6, direct resolver uses ipv4_only
+        val preferNoV6 = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config = vless,
+                settings = AppSettings(outboundMode = OutboundMode.RULE, ipv6Mode = Ipv6Mode.PREFER),
+                rules = rules,
+                ruleSetPaths = paths,
+                underlyingIpv6Available = false,
+            ),
+        ).jsonObject
+        val preferTunAddrs = preferNoV6["inbounds"]!!.jsonArray
+            .map { it.jsonObject }.first { it["type"]?.jsonPrimitive?.content == "tun" }["address"]!!.toString()
+        assertTrue(preferTunAddrs.contains("fdfe:dcba:9876::1/126"))
+        val preferDirectOb = preferNoV6["outbounds"]!!.jsonArray
+            .map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "direct" }
+        assertEquals("ipv4_only", preferDirectOb["domain_resolver"]!!.jsonObject["strategy"]!!.jsonPrimitive.content)
+
+        // 3. Global unicast IPv6 classifier rejects ULA (IMS fc00:: / TUN fdfe::), link-local, Teredo, IPv4
+        assertTrue(com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("2408:8642:893:a56c::1")))
+        assertTrue(com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("2409:8c00:2461::f")))
+        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("fc00:93d1:ab9b:6e01::12")))
+        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("fdfe:dcba:9876::1")))
+        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("fe80::1")))
+        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("2001:0:4136:e378::1")))
+        assertTrue(!com.hacrubin.hacbox.service.HacBoxVpnService.isGlobalUnicastIpv6(java.net.InetAddress.getByName("10.162.48.253")))
+    }
+}

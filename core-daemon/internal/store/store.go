@@ -1,0 +1,1511 @@
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/topology"
+)
+
+type persistedData struct {
+	Version           int                  `json:"version"`
+	NextGroupID       int64                `json:"nextGroupId"`
+	NextProfileID     int64                `json:"nextProfileId"`
+	NextRuleID        int64                `json:"nextRuleId"`
+	NextPolicyGroupID int64                `json:"nextPolicyGroupId"`
+	Settings          model.AppSettings    `json:"settings"`
+	Groups            []model.ProxyGroup   `json:"groups"`
+	Profiles          []model.ProxyProfile `json:"profiles"`
+	Rules             []model.RoutingRule  `json:"rules"`
+	PolicyGroups      []model.PolicyGroup  `json:"policyGroups,omitempty"`
+}
+
+type Store struct {
+	mu       sync.RWMutex
+	filePath string
+	data     persistedData
+}
+
+func Open(dataDir string) (*Store, error) {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, err
+	}
+	fp := filepath.Join(dataDir, "hacbox-state.json")
+	s := &Store{filePath: fp}
+	if raw, err := os.ReadFile(fp); err == nil && len(raw) > 0 {
+		var d persistedData
+		if err := json.Unmarshal(raw, &d); err == nil && d.Version > 0 {
+			s.data = d
+			s.normalizeLocked()
+			return s, nil
+		}
+	}
+	s.data = defaultPersistedData()
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func defaultPersistedData() persistedData {
+	rules := DefaultRoutingRules()
+	var maxRuleID int64
+	for i := range rules {
+		rules[i].ID = int64(i + 1)
+		maxRuleID = rules[i].ID
+	}
+	return persistedData{
+		Version:           1,
+		NextGroupID:       2,
+		NextProfileID:     1,
+		NextRuleID:        maxRuleID + 1,
+		NextPolicyGroupID: 1,
+		Settings:          model.DefaultAppSettings(),
+		Groups: []model.ProxyGroup{
+			{
+				ID:         1,
+				Name:       "Default",
+				Type:       model.GroupManual,
+				OrderIndex: 0,
+			},
+		},
+		Profiles:     []model.ProxyProfile{},
+		Rules:        rules,
+		PolicyGroups: []model.PolicyGroup{},
+	}
+}
+
+func (s *Store) normalizeLocked() {
+	if s.data.NextGroupID < 2 {
+		s.data.NextGroupID = 2
+	}
+	if s.data.NextProfileID < 1 {
+		s.data.NextProfileID = 1
+	}
+	if s.data.NextRuleID < 1 {
+		s.data.NextRuleID = 1
+	}
+	if s.data.NextPolicyGroupID < 1 {
+		s.data.NextPolicyGroupID = 1
+	}
+	if s.data.Groups == nil {
+		s.data.Groups = []model.ProxyGroup{}
+	}
+	if s.data.Profiles == nil {
+		s.data.Profiles = []model.ProxyProfile{}
+	}
+	if s.data.PolicyGroups == nil {
+		s.data.PolicyGroups = []model.PolicyGroup{}
+	}
+	for i := range s.data.PolicyGroups {
+		if s.data.PolicyGroups[i].ID >= s.data.NextPolicyGroupID {
+			s.data.NextPolicyGroupID = s.data.PolicyGroups[i].ID + 1
+		}
+		if s.data.PolicyGroups[i].MemberRefs == nil {
+			s.data.PolicyGroups[i].MemberRefs = []string{}
+		}
+		if s.data.PolicyGroups[i].SourceGroupIds == nil {
+			s.data.PolicyGroups[i].SourceGroupIds = []int64{}
+		}
+	}
+	for _, g := range s.data.Groups {
+		if g.ID >= s.data.NextGroupID {
+			s.data.NextGroupID = g.ID + 1
+		}
+	}
+	if len(s.data.Groups) > 0 {
+		foundSel := false
+		for _, g := range s.data.Groups {
+			if g.ID == s.data.Settings.SelectedGroupId {
+				foundSel = true
+				break
+			}
+		}
+		if !foundSel {
+			s.data.Settings.SelectedGroupId = s.data.Groups[0].ID
+		}
+	} else {
+		s.data.Settings.SelectedGroupId = 0
+	}
+	for _, p := range s.data.Profiles {
+		if p.ID >= s.data.NextProfileID {
+			s.data.NextProfileID = p.ID + 1
+		}
+	}
+	for _, r := range s.data.Rules {
+		if r.ID >= s.data.NextRuleID {
+			s.data.NextRuleID = r.ID + 1
+		}
+	}
+	if len(s.data.Rules) == 0 {
+		rules := DefaultRoutingRules()
+		for i := range rules {
+			rules[i].ID = s.data.NextRuleID
+			s.data.NextRuleID++
+		}
+		s.data.Rules = rules
+	}
+	if s.data.Settings.MixedPort < 1024 || s.data.Settings.MixedPort > 65535 {
+		s.data.Settings.MixedPort = 2080
+	}
+	if s.data.Settings.TunMtu < 1280 || s.data.Settings.TunMtu > 9000 {
+		s.data.Settings.TunMtu = 9000
+	}
+	if s.data.Settings.TunStack == "" {
+		s.data.Settings.TunStack = "gvisor"
+	}
+	if s.data.Settings.RemoteDns == "" {
+		s.data.Settings.RemoteDns = "https://1.1.1.1/dns-query"
+	}
+	if s.data.Settings.DirectDns == "" {
+		s.data.Settings.DirectDns = "https://223.5.5.5/dns-query"
+	}
+	if s.data.Settings.UrlTestUrl == "" {
+		s.data.Settings.UrlTestUrl = "https://www.google.com/generate_204"
+	}
+	if s.data.Settings.UrlTestConcurrency <= 0 {
+		s.data.Settings.UrlTestConcurrency = 20
+	}
+	if s.data.Settings.PerAppEntries == nil {
+		s.data.Settings.PerAppEntries = []model.PerAppEntry{}
+	}
+	if s.data.Settings.TunAppBundles == nil {
+		s.data.Settings.TunAppBundles = []string{}
+	}
+	if s.data.Settings.WinBridgeBundles == nil {
+		s.data.Settings.WinBridgeBundles = []string{}
+	}
+	if s.data.Settings.WinBridgeEntries == nil {
+		s.data.Settings.WinBridgeEntries = []model.PerAppEntry{}
+	}
+	if s.data.Settings.OutboundMode == "" {
+		s.data.Settings.OutboundMode = "RULE"
+	}
+	if s.data.Settings.Ipv6Mode == "" {
+		s.data.Settings.Ipv6Mode = "ENABLE"
+	}
+	if s.data.Settings.RuleSetSource == "" {
+		s.data.Settings.RuleSetSource = "JSDELIVR_FIRST"
+	}
+	if s.data.Settings.ProxyGridColumns < 1 || s.data.Settings.ProxyGridColumns > 4 {
+		s.data.Settings.ProxyGridColumns = 3
+	}
+	if s.data.Settings.SyncProvider == "" {
+		s.data.Settings.SyncProvider = "NONE"
+	}
+	if strings.TrimSpace(s.data.Settings.SyncFileName) == "" {
+		s.data.Settings.SyncFileName = "hacbox-sync-v1.json"
+	}
+	if s.data.Settings.ProxyViewMode != "POLICY" && s.data.Settings.ProxyViewMode != "NODES" {
+		s.data.Settings.ProxyViewMode = "NODES"
+	}
+	if s.data.Version < 1 {
+		s.data.Version = 1
+	}
+}
+
+func (s *Store) saveLocked() error {
+	raw, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.filePath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, s.filePath)
+}
+
+func (s *Store) Settings() model.AppSettings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneSettings(s.data.Settings)
+}
+
+func (s *Store) UpdateSettings(fn func(*model.AppSettings)) (model.AppSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(&s.data.Settings)
+	s.normalizeLocked()
+	if err := s.saveLocked(); err != nil {
+		return cloneSettings(s.data.Settings), err
+	}
+	return cloneSettings(s.data.Settings), nil
+}
+
+func cloneSettings(in model.AppSettings) model.AppSettings {
+	cp := in
+	cp.PerAppEntries = append([]model.PerAppEntry(nil), in.PerAppEntries...)
+	cp.TunAppBundles = append([]string(nil), in.TunAppBundles...)
+	cp.WinBridgeBundles = append([]string(nil), in.WinBridgeBundles...)
+	cp.WinBridgeEntries = append([]model.PerAppEntry(nil), in.WinBridgeEntries...)
+	return cp
+}
+
+func (s *Store) Groups() []model.ProxyGroup {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := append([]model.ProxyGroup(nil), s.data.Groups...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].OrderIndex != out[j].OrderIndex {
+			return out[i].OrderIndex < out[j].OrderIndex
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *Store) GetGroup(id int64) (model.ProxyGroup, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, g := range s.data.Groups {
+		if g.ID == id {
+			return g, true
+		}
+	}
+	return model.ProxyGroup{}, false
+}
+
+func (s *Store) CreateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g.ID = s.data.NextGroupID
+	s.data.NextGroupID++
+	g.OrderIndex = len(s.data.Groups)
+	s.data.Groups = append(s.data.Groups, g)
+	if err := s.saveLocked(); err != nil {
+		return g, err
+	}
+	return g, nil
+}
+
+func (s *Store) UpdateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Groups {
+		if s.data.Groups[i].ID == g.ID {
+			prev := s.data.Groups[i]
+			downgradedFromFull := strings.EqualFold(prev.ImportMode, "FULL_CONFIG") &&
+				!strings.EqualFold(g.ImportMode, "FULL_CONFIG")
+			if downgradedFromFull {
+				g.ImportMode = "NODES_ONLY"
+				g.HostsJson = ""
+				nextPGs := make([]model.PolicyGroup, 0, len(s.data.PolicyGroups))
+				for _, pg := range s.data.PolicyGroups {
+					if pg.OriginGroupId != g.ID {
+						nextPGs = append(nextPGs, pg)
+					}
+				}
+				s.data.PolicyGroups = nextPGs
+				nextRules := make([]model.RoutingRule, 0, len(s.data.Rules))
+				for _, r := range s.data.Rules {
+					if r.OriginGroupId != g.ID {
+						nextRules = append(nextRules, r)
+					}
+				}
+				s.data.Rules = nextRules
+			}
+			s.data.Groups[i] = g
+			if err := s.saveLocked(); err != nil {
+				return g, err
+			}
+			return g, nil
+		}
+	}
+	return model.ProxyGroup{}, errors.New("group not found")
+}
+
+func (s *Store) DeleteGroup(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nextGroups := make([]model.ProxyGroup, 0, len(s.data.Groups))
+	for _, g := range s.data.Groups {
+		if g.ID != id {
+			nextGroups = append(nextGroups, g)
+		}
+	}
+	s.data.Groups = nextGroups
+
+	nextProfiles := make([]model.ProxyProfile, 0, len(s.data.Profiles))
+	for _, p := range s.data.Profiles {
+		if p.GroupID != id {
+			nextProfiles = append(nextProfiles, p)
+		}
+	}
+	s.data.Profiles = nextProfiles
+
+	// Remove any FULL_CONFIG policy groups & routing rules owned by this deleted subscription.
+	nextPGs := make([]model.PolicyGroup, 0, len(s.data.PolicyGroups))
+	for _, pg := range s.data.PolicyGroups {
+		if pg.OriginGroupId != id {
+			nextPGs = append(nextPGs, pg)
+		}
+	}
+	s.data.PolicyGroups = nextPGs
+
+	nextRules := make([]model.RoutingRule, 0, len(s.data.Rules))
+	for _, r := range s.data.Rules {
+		if r.OriginGroupId != id {
+			nextRules = append(nextRules, r)
+		}
+	}
+	s.data.Rules = nextRules
+
+	if s.data.Settings.LastProfileByGroup != nil {
+		delete(s.data.Settings.LastProfileByGroup, id)
+	}
+	if !s.profileExistsLocked(s.data.Settings.SelectedProfileId) {
+		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
+	}
+	s.syncSelectedGroupToProfileLocked()
+	return s.saveLocked()
+}
+
+func (s *Store) ensureTargetGroupLocked(groupID int64) int64 {
+	if groupID > 0 {
+		for _, g := range s.data.Groups {
+			if g.ID == groupID {
+				return groupID
+			}
+		}
+	}
+	if len(s.data.Groups) > 0 {
+		return s.data.Groups[0].ID
+	}
+	g := model.ProxyGroup{
+		ID:         s.data.NextGroupID,
+		Name:       "Default",
+		Type:       model.GroupManual,
+		OrderIndex: 0,
+	}
+	s.data.NextGroupID++
+	s.data.Groups = append(s.data.Groups, g)
+	return g.ID
+}
+
+// PruneEmptyDefaultGroup removes the initial empty manual "Default" placeholder once real groups exist.
+func (s *Store) PruneEmptyDefaultGroup() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.data.Groups) <= 1 {
+		return nil
+	}
+	changed := false
+	nextGroups := make([]model.ProxyGroup, 0, len(s.data.Groups))
+	for _, g := range s.data.Groups {
+		if g.ID == 1 && g.Type == model.GroupManual && strings.EqualFold(g.Name, "Default") && s.countProfilesInGroupLocked(g.ID) == 0 {
+			changed = true
+			continue
+		}
+		nextGroups = append(nextGroups, g)
+	}
+	if !changed {
+		return nil
+	}
+	s.data.Groups = nextGroups
+	if s.data.Settings.SelectedGroupId == 1 && len(s.data.Groups) > 0 {
+		s.data.Settings.SelectedGroupId = s.data.Groups[0].ID
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) Profiles() []model.ProxyProfile {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := append([]model.ProxyProfile(nil), s.data.Profiles...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].GroupID != out[j].GroupID {
+			return out[i].GroupID < out[j].GroupID
+		}
+		if out[i].OrderIndex != out[j].OrderIndex {
+			return out[i].OrderIndex < out[j].OrderIndex
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *Store) GetProfile(id int64) (model.ProxyProfile, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.data.Profiles {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return model.ProxyProfile{}, false
+}
+
+func (s *Store) SaveProfile(p model.ProxyProfile) (model.ProxyProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p.GroupID = s.ensureTargetGroupLocked(p.GroupID)
+	if p.ID <= 0 {
+		p.ID = s.data.NextProfileID
+		s.data.NextProfileID++
+		p.CreatedAt = model.NowMs()
+		p.LatencyMs = -1
+		p.OrderIndex = s.countProfilesInGroupLocked(p.GroupID)
+		s.data.Profiles = append(s.data.Profiles, p)
+		if s.data.Settings.SelectedProfileId <= 0 {
+			s.data.Settings.SelectedProfileId = p.ID
+			s.data.Settings.SelectedGroupId = p.GroupID
+		}
+	} else {
+		updated := false
+		for i := range s.data.Profiles {
+			if s.data.Profiles[i].ID == p.ID {
+				p.CreatedAt = s.data.Profiles[i].CreatedAt
+				s.data.Profiles[i] = p
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			return model.ProxyProfile{}, errors.New("profile not found")
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		return p, err
+	}
+	return p, nil
+}
+
+func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	oldSelectedName := ""
+	oldSelectedWasInGroup := false
+	for _, p := range s.data.Profiles {
+		if p.ID == s.data.Settings.SelectedProfileId && p.GroupID == groupID {
+			oldSelectedName = p.Name
+			oldSelectedWasInGroup = true
+			break
+		}
+	}
+
+	kept := make([]model.ProxyProfile, 0, len(s.data.Profiles)+len(profiles))
+	oldGroup := make([]model.ProxyProfile, 0)
+	for _, p := range s.data.Profiles {
+		if p.GroupID != groupID {
+			kept = append(kept, p)
+		} else {
+			oldGroup = append(oldGroup, p)
+		}
+	}
+	added := make([]model.ProxyProfile, 0, len(profiles))
+	now := model.NowMs()
+	var matchedNewID int64
+	for i, p := range profiles {
+		p.ID = s.data.NextProfileID
+		s.data.NextProfileID++
+		p.GroupID = groupID
+		p.OrderIndex = i
+		p.CreatedAt = now
+		p.LatencyMs = -1
+		if oldSelectedWasInGroup && p.Name == oldSelectedName && matchedNewID == 0 {
+			matchedNewID = p.ID
+		}
+		added = append(added, p)
+		kept = append(kept, p)
+	}
+	s.data.Profiles = kept
+	if remap := buildProfileIDRemap(oldGroup, added); len(remap) > 0 {
+		s.remapNodeRefsLocked(remap)
+	}
+	if oldSelectedWasInGroup {
+		if matchedNewID > 0 {
+			s.data.Settings.SelectedProfileId = matchedNewID
+		} else if len(added) > 0 {
+			chosen, _ := PickDefaultProfile(added, 0)
+			s.data.Settings.SelectedProfileId = chosen.ID
+		} else {
+			s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
+		}
+	} else if s.data.Settings.SelectedProfileId <= 0 && len(added) > 0 {
+		chosen, _ := PickDefaultProfile(added, 0)
+		s.data.Settings.SelectedProfileId = chosen.ID
+		s.data.Settings.SelectedGroupId = groupID
+	}
+	s.syncSelectedGroupToProfileLocked()
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return added, nil
+}
+
+func buildProfileIDRemap(oldList, newList []model.ProxyProfile) map[int64]int64 {
+	if len(oldList) == 0 || len(newList) == 0 {
+		return nil
+	}
+	remap := make(map[int64]int64, len(oldList))
+	used := make(map[int64]bool, len(newList))
+	fullKey := func(p model.ProxyProfile) string {
+		return fmt.Sprintf("%s\x00%s\x00%s\x00%d", strings.TrimSpace(p.Name), strings.ToUpper(string(p.Protocol)), strings.ToLower(strings.TrimSpace(p.Config.Server)), p.Config.ServerPort)
+	}
+	epKey := func(p model.ProxyProfile) string {
+		return fmt.Sprintf("%s\x00%s\x00%d", strings.ToUpper(string(p.Protocol)), strings.ToLower(strings.TrimSpace(p.Config.Server)), p.Config.ServerPort)
+	}
+	byFull := make(map[string][]model.ProxyProfile, len(newList))
+	byName := make(map[string][]model.ProxyProfile, len(newList))
+	byEp := make(map[string][]model.ProxyProfile, len(newList))
+	for _, np := range newList {
+		byFull[fullKey(np)] = append(byFull[fullKey(np)], np)
+		byName[strings.TrimSpace(np.Name)] = append(byName[strings.TrimSpace(np.Name)], np)
+		byEp[epKey(np)] = append(byEp[epKey(np)], np)
+	}
+	pick := func(cands []model.ProxyProfile) (int64, bool) {
+		for _, c := range cands {
+			if !used[c.ID] {
+				used[c.ID] = true
+				return c.ID, true
+			}
+		}
+		return 0, false
+	}
+	for _, op := range oldList {
+		if id, ok := pick(byFull[fullKey(op)]); ok {
+			remap[op.ID] = id
+		}
+	}
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; done {
+			continue
+		}
+		if id, ok := pick(byName[strings.TrimSpace(op.Name)]); ok {
+			remap[op.ID] = id
+		}
+	}
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; done || strings.TrimSpace(op.Config.Server) == "" || op.Config.ServerPort <= 0 {
+			continue
+		}
+		if id, ok := pick(byEp[epKey(op)]); ok {
+			remap[op.ID] = id
+		}
+	}
+	return remap
+}
+
+func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
+	rewrite := func(raw string) string {
+		t := strings.TrimSpace(raw)
+		if !strings.HasPrefix(t, "node:") {
+			return raw
+		}
+		oldID, err := strconv.ParseInt(strings.TrimPrefix(t, "node:"), 10, 64)
+		if err != nil {
+			return raw
+		}
+		if newID, ok := remap[oldID]; ok && newID != oldID {
+			return fmt.Sprintf("node:%d", newID)
+		}
+		return raw
+	}
+	for i := range s.data.Profiles {
+		p := &s.data.Profiles[i]
+		if p.Config.DetourRef != "" {
+			p.Config.DetourRef = rewrite(p.Config.DetourRef)
+		}
+		for j := range p.Config.ChainHops {
+			p.Config.ChainHops[j] = rewrite(p.Config.ChainHops[j])
+		}
+	}
+	for i := range s.data.PolicyGroups {
+		pg := &s.data.PolicyGroups[i]
+		if pg.Selected != "" {
+			pg.Selected = rewrite(pg.Selected)
+		}
+		for j := range pg.MemberRefs {
+			pg.MemberRefs[j] = rewrite(pg.MemberRefs[j])
+		}
+	}
+	for i := range s.data.Rules {
+		s.data.Rules[i].Outbound = rewrite(s.data.Rules[i].Outbound)
+	}
+	if strings.TrimSpace(s.data.Settings.OverrideJson) != "" {
+		var ov map[string]any
+		if err := json.Unmarshal([]byte(s.data.Settings.OverrideJson), &ov); err == nil {
+			if arr, ok := ov["appendNodeGroups"].([]any); ok {
+				changed := false
+				for _, item := range arr {
+					entry, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					refs, ok := entry["memberRefs"].([]any)
+					if !ok {
+						continue
+					}
+					for k, rv := range refs {
+						if rs, ok := rv.(string); ok {
+							nr := rewrite(rs)
+							if nr != rs {
+								refs[k] = nr
+								changed = true
+							}
+						}
+					}
+				}
+				if changed {
+					if raw, mErr := json.Marshal(ov); mErr == nil {
+						s.data.Settings.OverrideJson = string(raw)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	groupID = s.ensureTargetGroupLocked(groupID)
+	baseOrder := s.countProfilesInGroupLocked(groupID)
+	now := model.NowMs()
+	added := make([]model.ProxyProfile, 0, len(profiles))
+	for i, p := range profiles {
+		p.ID = s.data.NextProfileID
+		s.data.NextProfileID++
+		p.GroupID = groupID
+		p.OrderIndex = baseOrder + i
+		p.CreatedAt = now
+		p.LatencyMs = -1
+		s.data.Profiles = append(s.data.Profiles, p)
+		added = append(added, p)
+	}
+	if s.data.Settings.SelectedProfileId <= 0 && len(added) > 0 {
+		chosen, _ := PickDefaultProfile(added, 0)
+		s.data.Settings.SelectedProfileId = chosen.ID
+		s.data.Settings.SelectedGroupId = groupID
+	}
+	s.syncSelectedGroupToProfileLocked()
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return added, nil
+}
+
+func (s *Store) DeleteProfile(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.data.Profiles[:0]
+	for _, p := range s.data.Profiles {
+		if p.ID != id {
+			next = append(next, p)
+		}
+	}
+	s.data.Profiles = next
+	if s.data.Settings.SelectedProfileId == id {
+		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
+	}
+	s.syncSelectedGroupToProfileLocked()
+	return s.saveLocked()
+}
+
+func (s *Store) UpdateProfileLatency(id int64, latencyMs int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Profiles {
+		if s.data.Profiles[i].ID == id {
+			s.data.Profiles[i].LatencyMs = latencyMs
+			return s.saveLocked()
+		}
+	}
+	return nil
+}
+
+// SetProfileLatencyMemory updates a profile's latency in memory without triggering
+// an immediate synchronous disk fsync; callers running batch/group tests call Flush() once at the end.
+func (s *Store) SetProfileLatencyMemory(id int64, latencyMs int) {
+	s.mu.Lock()
+	for i := range s.data.Profiles {
+		if s.data.Profiles[i].ID == id {
+			s.data.Profiles[i].LatencyMs = latencyMs
+			break
+		}
+	}
+	s.mu.Unlock()
+}
+
+// Flush persists the current in-memory store state to disk atomically once.
+func (s *Store) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked()
+}
+
+func (s *Store) ClearGroupLatencies(groupID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Profiles {
+		if groupID <= 0 || s.data.Profiles[i].GroupID == groupID {
+			s.data.Profiles[i].LatencyMs = -1
+		}
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := 0
+	kept := s.data.Profiles[:0]
+	for _, p := range s.data.Profiles {
+		if (groupID <= 0 || p.GroupID == groupID) && p.LatencyMs == 0 {
+			removed++
+			continue
+		}
+		kept = append(kept, p)
+	}
+	s.data.Profiles = kept
+	if !s.profileExistsLocked(s.data.Settings.SelectedProfileId) {
+		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
+	}
+	s.syncSelectedGroupToProfileLocked()
+	if err := s.saveLocked(); err != nil {
+		return removed, err
+	}
+	return removed, nil
+}
+
+func isLikelyInfoNode(p model.ProxyProfile) bool {
+	lower := strings.ToLower(strings.TrimSpace(p.Name))
+	for _, kw := range []string{
+		"剩余流量", "过期时间", "套餐到期", "到期时间", "距离下次重置",
+		"官网", "最新地址", "备用地址", "防失联", "客服", "续费", "公告",
+		"traffic", "expire", "remaining", "reset day", "official",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// PickDefaultProfile mirrors Android HacBoxRepository.pickDefaultProfile 1:1:
+// 1. Remembered last-selected node in this group (if still present)
+// 2. Fastest tested healthy (non-info) node (latencyMs > 0)
+// 3. First non-info, non-timed-out (latencyMs != 0) node
+// 4. First non-info node, falling back to profiles[0]
+func PickDefaultProfile(profiles []model.ProxyProfile, preferredID int64) (model.ProxyProfile, bool) {
+	if len(profiles) == 0 {
+		return model.ProxyProfile{}, false
+	}
+	if preferredID > 0 {
+		for _, p := range profiles {
+			if p.ID == preferredID {
+				return p, true
+			}
+		}
+	}
+	realNodes := make([]model.ProxyProfile, 0, len(profiles))
+	for _, p := range profiles {
+		if !isLikelyInfoNode(p) {
+			realNodes = append(realNodes, p)
+		}
+	}
+	if len(realNodes) == 0 {
+		realNodes = profiles
+	}
+
+	var fastest *model.ProxyProfile
+	for i := range realNodes {
+		p := &realNodes[i]
+		if p.LatencyMs > 0 && (fastest == nil || p.LatencyMs < fastest.LatencyMs) {
+			fastest = p
+		}
+	}
+	if fastest != nil {
+		return *fastest, true
+	}
+	for _, p := range realNodes {
+		if p.LatencyMs != 0 {
+			return p, true
+		}
+	}
+	return realNodes[0], true
+}
+
+func (s *Store) syncSelectedGroupToProfileLocked() {
+	if s.data.Settings.SelectedProfileId > 0 {
+		for _, p := range s.data.Profiles {
+			if p.ID == s.data.Settings.SelectedProfileId {
+				s.data.Settings.SelectedGroupId = p.GroupID
+				if s.data.Settings.LastProfileByGroup == nil {
+					s.data.Settings.LastProfileByGroup = map[int64]int64{}
+				}
+				s.data.Settings.LastProfileByGroup[p.GroupID] = p.ID
+				return
+			}
+		}
+	}
+	if len(s.data.Groups) > 0 {
+		found := false
+		for _, g := range s.data.Groups {
+			if g.ID == s.data.Settings.SelectedGroupId {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.data.Settings.SelectedGroupId = s.data.Groups[0].ID
+		}
+	} else {
+		s.data.Settings.SelectedGroupId = 0
+	}
+}
+
+// ActivateGroup mirrors Android CoreController.activateGroup 1:1.
+func (s *Store) ActivateGroup(groupID int64) (chosen model.ProxyProfile, outboundChanged bool, found bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inGroup := make([]model.ProxyProfile, 0)
+	for _, p := range s.data.Profiles {
+		if p.GroupID == groupID {
+			inGroup = append(inGroup, p)
+		}
+	}
+	if len(inGroup) == 0 {
+		return model.ProxyProfile{}, false, false, nil
+	}
+	var preferred int64
+	if s.data.Settings.LastProfileByGroup != nil {
+		preferred = s.data.Settings.LastProfileByGroup[groupID]
+	}
+	chosen, ok := PickDefaultProfile(inGroup, preferred)
+	if !ok {
+		return model.ProxyProfile{}, false, false, nil
+	}
+	outboundChanged = s.data.Settings.SelectedProfileId != chosen.ID
+	s.data.Settings.SelectedProfileId = chosen.ID
+	s.data.Settings.SelectedGroupId = groupID
+	if s.data.Settings.LastProfileByGroup == nil {
+		s.data.Settings.LastProfileByGroup = map[int64]int64{}
+	}
+	s.data.Settings.LastProfileByGroup[groupID] = chosen.ID
+	if err = s.saveLocked(); err != nil {
+		return chosen, outboundChanged, true, err
+	}
+	return chosen, outboundChanged, true, nil
+}
+
+func (s *Store) AddProfileTraffic(id int64, txDelta, rxDelta int64) {
+	if id <= 0 || (txDelta <= 0 && rxDelta <= 0) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Profiles {
+		if s.data.Profiles[i].ID == id {
+			s.data.Profiles[i].TxBytes += txDelta
+			s.data.Profiles[i].RxBytes += rxDelta
+			_ = s.saveLocked()
+			return
+		}
+	}
+}
+
+func (s *Store) Rules() []model.RoutingRule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := append([]model.RoutingRule(nil), s.data.Rules...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].OrderIndex != out[j].OrderIndex {
+			return out[i].OrderIndex < out[j].OrderIndex
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.ID <= 0 {
+		r.ID = s.data.NextRuleID
+		s.data.NextRuleID++
+		if r.OrderIndex <= 0 && len(s.data.Rules) > 0 {
+			// Insert new custom rules at the top so user overrides take precedence over built-in presets.
+			r.OrderIndex = 0
+			for i := range s.data.Rules {
+				if s.data.Rules[i].OriginGroupId == r.OriginGroupId {
+					s.data.Rules[i].OrderIndex++
+				}
+			}
+		}
+		s.data.Rules = append(s.data.Rules, r)
+	} else {
+		found := false
+		for i := range s.data.Rules {
+			if s.data.Rules[i].ID == r.ID {
+				s.data.Rules[i] = r
+				found = true
+				break
+			}
+		}
+		if !found {
+			return model.RoutingRule{}, errors.New("rule not found")
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+func (s *Store) DeleteRule(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.data.Rules[:0]
+	for _, r := range s.data.Rules {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	s.data.Rules = next
+	return s.saveLocked()
+}
+
+func (s *Store) ResetDefaultRules() ([]model.RoutingRule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rules := DefaultRoutingRules()
+	for i := range rules {
+		rules[i].ID = s.data.NextRuleID
+		s.data.NextRuleID++
+	}
+	// Preserve FULL_CONFIG subscription-owned rules (OriginGroupId > 0).
+	kept := make([]model.RoutingRule, 0, len(rules)+len(s.data.Rules))
+	kept = append(kept, rules...)
+	for _, r := range s.data.Rules {
+		if r.OriginGroupId > 0 {
+			kept = append(kept, r)
+		}
+	}
+	s.data.Rules = kept
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return append([]model.RoutingRule(nil), kept...), nil
+}
+
+func (s *Store) ExportBackupJSON() (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	raw, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func (s *Store) ImportBackupJSON(raw string) error {
+	var d persistedData
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		return err
+	}
+	if d.Version <= 0 {
+		d.Version = 1
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data = d
+	s.normalizeLocked()
+	return s.saveLocked()
+}
+
+// ReplaceSyncedData atomically replaces groups, profiles, rules, policy groups, and merged settings from Cloud Sync.
+func (s *Store) ReplaceSyncedData(
+	settings model.AppSettings,
+	groups []model.ProxyGroup,
+	profiles []model.ProxyProfile,
+	rules []model.RoutingRule,
+	policyGroups ...[]model.PolicyGroup,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Settings = settings
+	s.data.Groups = append([]model.ProxyGroup(nil), groups...)
+	s.data.Profiles = append([]model.ProxyProfile(nil), profiles...)
+	s.data.Rules = append([]model.RoutingRule(nil), rules...)
+	if len(policyGroups) > 0 {
+		s.data.PolicyGroups = append([]model.PolicyGroup(nil), policyGroups[0]...)
+	}
+	s.normalizeLocked()
+	return s.saveLocked()
+}
+
+func (s *Store) PolicyGroups() []model.PolicyGroup {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]model.PolicyGroup, len(s.data.PolicyGroups))
+	for i, g := range s.data.PolicyGroups {
+		cp := g
+		cp.MemberRefs = append([]string(nil), g.MemberRefs...)
+		cp.SourceGroupIds = append([]int64(nil), g.SourceGroupIds...)
+		out[i] = cp
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].OrderIndex != out[j].OrderIndex {
+			return out[i].OrderIndex < out[j].OrderIndex
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g.Tag = strings.TrimSpace(g.Tag)
+	if g.Tag == "" {
+		return model.PolicyGroup{}, errors.New("policy group name cannot be empty")
+	}
+	if strings.EqualFold(g.Tag, "direct") || strings.EqualFold(g.Tag, "block") {
+		return model.PolicyGroup{}, errors.New("reserved policy group name")
+	}
+	switch strings.ToLower(strings.TrimSpace(g.Type)) {
+	case "urltest", "fallback":
+		g.Type = strings.ToLower(strings.TrimSpace(g.Type))
+	default:
+		g.Type = "selector"
+	}
+	if g.IntervalSec <= 0 {
+		g.IntervalSec = 600
+	}
+	if g.ToleranceMs <= 0 {
+		g.ToleranceMs = 50
+	}
+	if g.IdleTimeoutSec <= 0 {
+		g.IdleTimeoutSec = 1800
+	}
+	if g.MemberRefs == nil {
+		g.MemberRefs = []string{}
+	}
+	if g.SourceGroupIds == nil {
+		g.SourceGroupIds = []int64{}
+	}
+	for _, existing := range s.data.PolicyGroups {
+		if existing.Tag == g.Tag && existing.OriginGroupId == g.OriginGroupId && existing.ID != g.ID {
+			return model.PolicyGroup{}, errors.New("policy group with this name already exists")
+		}
+	}
+	if g.ID <= 0 {
+		g.ID = s.data.NextPolicyGroupID
+		s.data.NextPolicyGroupID++
+		if g.OrderIndex == 0 && len(s.data.PolicyGroups) > 0 {
+			g.OrderIndex = len(s.data.PolicyGroups)
+		}
+		s.data.PolicyGroups = append(s.data.PolicyGroups, g)
+	} else {
+		found := false
+		for i := range s.data.PolicyGroups {
+			if s.data.PolicyGroups[i].ID == g.ID {
+				oldTag := s.data.PolicyGroups[i].Tag
+				s.data.PolicyGroups[i] = g
+				// Keep references aligned if renamed
+				if oldTag != g.Tag {
+					s.renamePolicyGroupRefsLocked(oldTag, g.Tag)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return model.PolicyGroup{}, errors.New("policy group not found")
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		return g, err
+	}
+	return g, nil
+}
+
+func (s *Store) renamePolicyGroupRefsLocked(oldTag, newTag string) {
+	oldRef, newRef := "pg:"+oldTag, "pg:"+newTag
+	for i := range s.data.PolicyGroups {
+		if s.data.PolicyGroups[i].Selected == oldRef || s.data.PolicyGroups[i].Selected == oldTag {
+			s.data.PolicyGroups[i].Selected = newRef
+		}
+		for j, ref := range s.data.PolicyGroups[i].MemberRefs {
+			if ref == oldRef || ref == oldTag {
+				s.data.PolicyGroups[i].MemberRefs[j] = newRef
+			}
+		}
+	}
+	for i := range s.data.Rules {
+		if s.data.Rules[i].Outbound == oldRef || s.data.Rules[i].Outbound == oldTag {
+			s.data.Rules[i].Outbound = newRef
+		}
+	}
+}
+
+func (s *Store) DeletePolicyGroup(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.data.PolicyGroups[:0]
+	for _, g := range s.data.PolicyGroups {
+		if g.ID != id {
+			next = append(next, g)
+		}
+	}
+	s.data.PolicyGroups = next
+	if len(s.data.PolicyGroups) == 0 {
+		s.data.Settings.PolicyGroupsEnabled = false
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) ReorderPolicyGroups(ids []int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pos := make(map[int64]int, len(ids))
+	for i, id := range ids {
+		pos[id] = i
+	}
+	for i := range s.data.PolicyGroups {
+		if idx, ok := pos[s.data.PolicyGroups[i].ID]; ok {
+			s.data.PolicyGroups[i].OrderIndex = idx
+		}
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) UpdatePolicyGroupSelection(groupTag, targetRef string) error {
+	return s.UpdatePolicyGroupSelectionForOrigin(groupTag, targetRef, -1)
+}
+
+func (s *Store) UpdatePolicyGroupSelectionForOrigin(groupTag, targetRef string, originGroupId int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.PolicyGroups {
+		if s.data.PolicyGroups[i].Tag == groupTag && (originGroupId < 0 || s.data.PolicyGroups[i].OriginGroupId == originGroupId) {
+			s.data.PolicyGroups[i].Selected = targetRef
+			return s.saveLocked()
+		}
+	}
+	return nil
+}
+
+// ReplaceSubscriptionFullConfig atomically replaces ONLY the FULL_CONFIG policy groups & rules owned
+// by groupID, preserving user's prior per-group selections across refreshes while leaving user groups/rules untouched.
+func (s *Store) ReplaceSubscriptionFullConfig(
+	groupID int64,
+	policyGroups []model.PolicyGroup,
+	rules []model.RoutingRule,
+	hostsJson string,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prevSelected := make(map[string]string)
+	keptPGs := make([]model.PolicyGroup, 0, len(s.data.PolicyGroups))
+	for _, pg := range s.data.PolicyGroups {
+		if pg.OriginGroupId == groupID {
+			if pg.Selected != "" {
+				prevSelected[pg.Tag] = pg.Selected
+			}
+			continue
+		}
+		keptPGs = append(keptPGs, pg)
+	}
+	for i, pg := range policyGroups {
+		pg.ID = s.data.NextPolicyGroupID
+		s.data.NextPolicyGroupID++
+		pg.OriginGroupId = groupID
+		pg.OrderIndex = i
+		if pg.Selected == "" {
+			if prev, ok := prevSelected[pg.Tag]; ok {
+				pg.Selected = prev
+			}
+		}
+		if pg.MemberRefs == nil {
+			pg.MemberRefs = []string{}
+		}
+		if pg.SourceGroupIds == nil {
+			pg.SourceGroupIds = []int64{}
+		}
+		keptPGs = append(keptPGs, pg)
+	}
+	s.data.PolicyGroups = keptPGs
+
+	keptRules := make([]model.RoutingRule, 0, len(s.data.Rules))
+	for _, r := range s.data.Rules {
+		if r.OriginGroupId != groupID {
+			keptRules = append(keptRules, r)
+		}
+	}
+	for i, r := range rules {
+		r.ID = s.data.NextRuleID
+		s.data.NextRuleID++
+		r.OriginGroupId = groupID
+		r.OrderIndex = i
+		keptRules = append(keptRules, r)
+	}
+	s.data.Rules = keptRules
+
+	for i := range s.data.Groups {
+		if s.data.Groups[i].ID == groupID {
+			s.data.Groups[i].HostsJson = hostsJson
+			break
+		}
+	}
+	return s.saveLocked()
+}
+
+// EffectivePolicyGroupsForSub returns imported groups when groupID is FULL_CONFIG and owns groups,
+// otherwise returns user/default groups (OriginGroupId == 0).
+func (s *Store) EffectivePolicyGroupsForSub(groupID int64) ([]model.PolicyGroup, bool) {
+	grp, ok := s.GetGroup(groupID)
+	all := s.PolicyGroups()
+	if ok && strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
+		var owned []model.PolicyGroup
+		for _, pg := range all {
+			if pg.OriginGroupId == groupID {
+				owned = append(owned, pg)
+			}
+		}
+		if len(owned) > 0 {
+			return owned, true
+		}
+	}
+	var global []model.PolicyGroup
+	for _, pg := range all {
+		if pg.OriginGroupId == 0 {
+			global = append(global, pg)
+		}
+	}
+	return global, false
+}
+
+// EffectiveRulesForSub returns imported rules when groupID is FULL_CONFIG and owns rules,
+// otherwise returns user/built-in rules (OriginGroupId == 0).
+func (s *Store) EffectiveRulesForSub(groupID int64) []model.RoutingRule {
+	grp, ok := s.GetGroup(groupID)
+	all := s.Rules()
+	if ok && strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
+		var owned []model.RoutingRule
+		for _, r := range all {
+			if r.OriginGroupId == groupID {
+				owned = append(owned, r)
+			}
+		}
+		if len(owned) > 0 {
+			return owned
+		}
+	}
+	var global []model.RoutingRule
+	for _, r := range all {
+		if r.OriginGroupId == 0 {
+			global = append(global, r)
+		}
+	}
+	return global
+}
+
+func (s *Store) ApplyDefaultPolicyGroups(language string) ([]model.PolicyGroup, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tpl := topology.DefaultPolicyGroups(language)
+	next := make([]model.PolicyGroup, 0, len(tpl))
+	for _, t := range tpl {
+		id := s.data.NextPolicyGroupID
+		s.data.NextPolicyGroupID++
+		refs := append([]string(nil), t.MemberRefs...)
+		if refs == nil {
+			refs = []string{}
+		}
+		srcIDs := append([]int64(nil), t.SourceGroupIds...)
+		if srcIDs == nil {
+			srcIDs = []int64{}
+		}
+		next = append(next, model.PolicyGroup{
+			ID:                        id,
+			Tag:                       t.Tag,
+			Type:                      t.Type,
+			Selected:                  t.Selected,
+			MemberRefs:                refs,
+			SourceGroupIds:            srcIDs,
+			IncludeAllNodes:           t.IncludeAllNodes,
+			IncludeRegex:              t.IncludeRegex,
+			ExcludeRegex:              t.ExcludeRegex,
+			URL:                       t.URL,
+			IntervalSec:               t.IntervalSec,
+			ToleranceMs:               t.ToleranceMs,
+			IdleTimeoutSec:            t.IdleTimeoutSec,
+			InterruptExistConnections: t.InterruptExistConnections,
+			OrderIndex:                t.OrderIndex,
+		})
+	}
+	// Preserve FULL_CONFIG subscription-owned policy groups (OriginGroupId > 0).
+	combined := make([]model.PolicyGroup, 0, len(next)+len(s.data.PolicyGroups))
+	combined = append(combined, next...)
+	for _, pg := range s.data.PolicyGroups {
+		if pg.OriginGroupId > 0 {
+			combined = append(combined, pg)
+		}
+	}
+	s.data.PolicyGroups = combined
+	s.data.Settings.PolicyGroupsEnabled = true
+	// Bind the built-in AI routing rule (global OriginGroupId == 0 only) directly to the AI policy group.
+	aiTag := ""
+	for _, g := range next {
+		if g.Tag == "AI 服务" || g.Tag == "AI 服務" || strings.EqualFold(g.Tag, "AI") {
+			aiTag = g.Tag
+			break
+		}
+	}
+	if aiTag != "" {
+		for i := range s.data.Rules {
+			r := &s.data.Rules[i]
+			if r.OriginGroupId == 0 && strings.Contains(r.RuleSets, "geosite-category-ai-!cn") &&
+				(strings.EqualFold(r.Outbound, "proxy") || r.Outbound == "pg:AI 服务" || r.Outbound == "pg:AI 服務" || strings.EqualFold(r.Outbound, "pg:AI")) {
+				r.Outbound = "pg:" + aiTag
+			}
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return append([]model.PolicyGroup(nil), combined...), nil
+}
+
+func (s *Store) profileExistsLocked(id int64) bool {
+	for _, p := range s.data.Profiles {
+		if p.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) firstProfileIDLocked() int64 {
+	if len(s.data.Profiles) == 0 {
+		return -1
+	}
+	return s.data.Profiles[0].ID
+}
+
+func (s *Store) countProfilesInGroupLocked(groupID int64) int {
+	n := 0
+	for _, p := range s.data.Profiles {
+		if p.GroupID == groupID {
+			n++
+		}
+	}
+	return n
+}
+
+var DefaultCNDomainSuffixes = []string{
+	"cn",
+	"douyin.com", "douyinvod.com", "douyinpic.com", "douyinliving.com", "douyincdn.com", "iesdouyin.com",
+	"snssdk.com", "amemv.com", "byteimg.com", "bytedance.com", "bytetos.com", "byteeffecttos.com",
+	"ibyteimg.com", "bytegoofy.com", "zijieapi.com", "toutiaoapi.com", "pstatp.com",
+	"volcengine.com", "volces.com", "volccdn.com",
+	"meituan.com", "meituan.net", "sankuai.com", "dpfile.com", "dianping.com",
+	"servicewechat.com", "weixin.qq.com", "tenpay.com",
+	"xiaohongshu.com", "xhscdn.com", "xhscdn.net",
+	// JD (incl. in-app WebView static/HK/CDN domains)
+	"jd.com", "jd.hk", "360buy.com", "360buyimg.com", "3.cn", "jstatic.com",
+	"jdcloud.com", "jcloudstatic.com", "jdcloudstatic.com", "jdpay.com", "jdl.com", "jdwl.com", "jdcdn.com", "jdgslb.com",
+	// NetEase / 163 Mail safety net
+	"163.com", "126.com", "126.net", "127.net", "yeah.net", "netease.com", "netease.im", "ydstatic.com",
+	// Captive portal & NTP FakeIP-bypass safety net
+	"msftconnecttest.com", "msftncsi.com", "captive.apple.com", "time.apple.com", "time.windows.com", "pool.ntp.org",
+	"connect.rom.miui.com", "conn1.oppomobile.com", "conn2.oppomobile.com",
+	"connectivitycheck.platform.hicloud.com", "wifi.vivo.com.cn",
+}
+
+var DefaultNonCNDomainSuffixes = []string{
+	"okx.com", "okex.com", "okx-dns.com", "okx-dns1.com", "okx-dns2.com",
+	"okcoin.com", "okg.com", "coinall.ltd", "myouyi.com", "ouyicn.blue", "ouyi.art",
+}
+
+func DefaultRoutingRules() []model.RoutingRule {
+	return []model.RoutingRule{
+		{
+			Name:       "Private & LAN Direct",
+			Enabled:    true,
+			OrderIndex: 0,
+			RuleSets:   "geosite-private",
+			Outbound:   "direct",
+		},
+		{
+			Name:       "Block Ads & Trackers",
+			Enabled:    false,
+			OrderIndex: 1,
+			RuleSets:   "geosite-category-ads-all",
+			Outbound:   "block",
+		},
+		{
+			Name:           "China Direct Domains",
+			Enabled:        true,
+			OrderIndex:     2,
+			RuleSets:       "geosite-cn",
+			DomainSuffixes: strings.Join(DefaultCNDomainSuffixes, ", "),
+			Outbound:       "direct",
+		},
+		{
+			Name:       "China Direct IPs",
+			Enabled:    true,
+			OrderIndex: 3,
+			RuleSets:   "geoip-cn",
+			Outbound:   "direct",
+		},
+		{
+			Name:       "Block QUIC on 443",
+			Enabled:    true,
+			OrderIndex: 4,
+			Ports:      "443",
+			Network:    "udp",
+			Outbound:   "block",
+		},
+		{
+			Name:       "Telegram",
+			Enabled:    true,
+			OrderIndex: 5,
+			RuleSets:   "geosite-telegram",
+			IpCidrs:    "91.108.4.0/22, 91.108.8.0/22, 91.108.12.0/22, 91.108.16.0/22, 91.108.20.0/22, 91.108.56.0/22, 149.154.160.0/20, 91.105.192.0/23, 95.161.64.0/20, 185.76.151.0/24, 2001:b28:f23d::/48, 2001:b28:f23f::/48, 2001:67c:4e8::/48, 2001:b28:f23c::/48, 2a0a:f280::/32",
+			Outbound:   "proxy",
+		},
+		{
+			Name:       "AI Services (OpenAI / Claude / Gemini)",
+			Enabled:    true,
+			OrderIndex: 6,
+			RuleSets:   "geosite-category-ai-!cn",
+			Outbound:   "proxy",
+		},
+		{
+			Name:           "Global Non-CN Domains",
+			Enabled:        true,
+			OrderIndex:     7,
+			RuleSets:       "geosite-geolocation-!cn",
+			DomainSuffixes: strings.Join(DefaultNonCNDomainSuffixes, ", "),
+			Outbound:       "proxy",
+		},
+	}
+}

@@ -1,0 +1,106 @@
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, chmodSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { resolve, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const require = createRequire(import.meta.url)
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const desktopDir = resolve(__dirname, '..')
+const repoRoot = resolve(desktopDir, '..')
+const coreDir = resolve(repoRoot, 'core-daemon')
+const binOutDir = resolve(desktopDir, 'resources', 'bin')
+const rulesetSrcDir = resolve(repoRoot, 'app', 'src', 'main', 'assets', 'rulesets')
+const rulesetOutDir = resolve(desktopDir, 'resources', 'rulesets')
+
+mkdirSync(binOutDir, { recursive: true })
+mkdirSync(rulesetOutDir, { recursive: true })
+
+const targetOS = process.env.HACBOX_TARGET_OS || (process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux')
+const targetArch = process.env.HACBOX_TARGET_ARCH || (process.arch === 'arm64' ? 'arm64' : 'amd64')
+const ext = targetOS === 'windows' ? '.exe' : ''
+const outFile = resolve(binOutDir, `hacbox-core${ext}`)
+
+const goModText = readFileSync(resolve(coreDir, 'go.mod'), 'utf-8')
+const sbMatch = goModText.match(/github\.com\/sagernet\/sing-box\s+v([^\s]+)/)
+const singBoxVersion = sbMatch ? sbMatch[1] : '1.14.6'
+
+console.log(`[build-core] Building hacbox-core (sing-box v${singBoxVersion}) for ${targetOS}/${targetArch} -> ${outFile}`)
+
+const env = {
+  ...process.env,
+  GOOS: targetOS,
+  GOARCH: targetArch,
+  CGO_ENABLED: '0'
+}
+
+const ldflagsParts = [
+  '-s',
+  '-w',
+  `-X github.com/sagernet/sing-box/constant.Version=${singBoxVersion}`
+]
+
+execFileSync(
+  'go',
+  [
+    'build',
+    '-trimpath',
+    '-ldflags',
+    ldflagsParts.join(' '),
+    '-tags',
+    'with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api',
+    '-o',
+    outFile,
+    './cmd/hacbox-core'
+  ],
+  { cwd: coreDir, env, stdio: 'inherit' }
+)
+
+if (targetOS !== 'windows' && existsSync(outFile)) {
+  chmodSync(outFile, 0o755)
+}
+
+if (targetOS === 'windows') {
+  const { readDesktopMeta, stampWindowsExecutable } = require('./stamp-win-pe.cjs')
+  const meta = readDesktopMeta(desktopDir)
+  const iconPath = resolve(desktopDir, 'build', 'icon.ico')
+  if (!existsSync(iconPath)) {
+    console.warn(`[build-core] Warning: ${iconPath} missing; run npm run build:icons to embed icon in hacbox-core.exe`)
+  }
+  stampWindowsExecutable({
+    exePath: outFile,
+    iconPath: existsSync(iconPath) ? iconPath : undefined,
+    version: meta.version,
+    fileDescription: `${meta.productName} Core`,
+    productName: meta.productName,
+    companyName: meta.companyName,
+    legalCopyright: meta.copyright,
+    originalFilename: 'hacbox-core.exe',
+    internalName: 'hacbox-core'
+  })
+  console.log(`[build-core] Stamped Windows PE metadata${existsSync(iconPath) ? ' & icon' : ''} -> ${outFile} (v${meta.version})`)
+
+  const wdDir = resolve(desktopDir, 'resources', 'windivert')
+  for (const f of ['WinDivert.dll', 'WinDivert64.sys', 'WinDivert-LICENSE.txt']) {
+    const src = resolve(wdDir, f)
+    if (!existsSync(src)) {
+      throw new Error(`[build-core] Missing required WinDivert asset: ${src}`)
+    }
+    copyFileSync(src, resolve(binOutDir, f))
+  }
+  console.log(`[build-core] Synced WinDivert signed driver & DLL -> ${binOutDir}`)
+}
+
+if (existsSync(rulesetSrcDir)) {
+  let count = 0
+  for (const name of readdirSync(rulesetSrcDir)) {
+    if (name.endsWith('.srs')) {
+      copyFileSync(resolve(rulesetSrcDir, name), resolve(rulesetOutDir, name))
+      count++
+    }
+  }
+  console.log(`[build-core] Synced ${count} offline .srs rule-sets -> ${rulesetOutDir}`)
+} else {
+  console.warn(`[build-core] Warning: rulesets directory not found at ${rulesetSrcDir}`)
+}

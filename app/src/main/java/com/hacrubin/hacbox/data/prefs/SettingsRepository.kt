@@ -1,0 +1,244 @@
+package com.hacrubin.hacbox.data.prefs
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.hacrubin.hacbox.data.model.AppLanguage
+import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.CloudSyncProvider
+import com.hacrubin.hacbox.data.model.DomainStrategyOption
+import com.hacrubin.hacbox.data.model.Ipv6Mode
+import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.ProxySortMode
+import com.hacrubin.hacbox.data.model.RuleSetSource
+import com.hacrubin.hacbox.data.model.ServiceMode
+import com.hacrubin.hacbox.data.model.ThemeMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+private val Context.hacBoxDataStore: DataStore<Preferences> by preferencesDataStore(name = "hacbox_settings")
+
+class SettingsRepository(private val context: Context) {
+
+    private object Keys {
+        val OUTBOUND_MODE = stringPreferencesKey("outbound_mode")
+        val SERVICE_MODE = stringPreferencesKey("service_mode")
+        val MIXED_PORT = intPreferencesKey("mixed_port")
+        val APPEND_HTTP_PROXY = booleanPreferencesKey("append_http_proxy")
+        val ALLOW_LAN = booleanPreferencesKey("allow_lan")
+        val STRICT_ROUTE = booleanPreferencesKey("strict_route")
+        val IPV6_MODE = stringPreferencesKey("ipv6_mode")
+        val TUN_MTU = intPreferencesKey("tun_mtu")
+        val TUN_STACK = stringPreferencesKey("tun_stack")
+        val SNIFF_ENABLED = booleanPreferencesKey("sniff_enabled")
+        val RESOLVE_DESTINATION = booleanPreferencesKey("resolve_destination")
+        val REMOTE_DNS = stringPreferencesKey("remote_dns")
+        val REMOTE_DNS_STRATEGY = stringPreferencesKey("remote_dns_strategy")
+        val DIRECT_DNS = stringPreferencesKey("direct_dns")
+        val DIRECT_DNS_STRATEGY = stringPreferencesKey("direct_dns_strategy")
+        val SERVER_DOMAIN_STRATEGY = stringPreferencesKey("server_domain_strategy")
+        val ENABLE_DNS_ROUTING = booleanPreferencesKey("enable_dns_routing")
+        val ENABLE_FAKE_DNS = booleanPreferencesKey("enable_fake_dns")
+        val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
+        val BYPASS_LAN_IN_CORE = booleanPreferencesKey("bypass_lan_in_core")
+        val RULE_SET_SOURCE = stringPreferencesKey("rule_set_source")
+        val PER_APP_ENABLED = booleanPreferencesKey("per_app_enabled")
+        val PER_APP_BYPASS = booleanPreferencesKey("per_app_bypass")
+        val PER_APP_PACKAGES = stringSetPreferencesKey("per_app_packages")
+        val URL_TEST_URL = stringPreferencesKey("url_test_url")
+        val URL_TEST_CONCURRENCY = intPreferencesKey("url_test_concurrency")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
+        val PURE_BLACK_DARK = booleanPreferencesKey("pure_black_dark")
+        val SEED_COLOR_INDEX = intPreferencesKey("seed_color_index")
+        val LANGUAGE = stringPreferencesKey("language")
+        val SELECTED_PROFILE_ID = longPreferencesKey("selected_profile_id")
+        val SELECTED_GROUP_ID = longPreferencesKey("selected_group_id")
+        val LAST_PROFILE_BY_GROUP = stringSetPreferencesKey("last_profile_by_group")
+        val EXPANDED_PROFILE_GROUP_IDS = stringSetPreferencesKey("expanded_profile_group_ids")
+        val PROXY_GRID_COLUMNS = intPreferencesKey("proxy_grid_columns")
+        val PROXY_SORT_MODE = stringPreferencesKey("proxy_sort_mode")
+        val POLICY_GROUPS_ENABLED = booleanPreferencesKey("policy_groups_enabled")
+        val STRIP_GROUP_EMOJIS = booleanPreferencesKey("strip_group_emojis")
+        val OVERRIDE_JSON = stringPreferencesKey("override_json")
+        val PROXY_FLOATING_TEST_FAB = booleanPreferencesKey("proxy_floating_test_fab")
+        val DEFAULTS_INITIALIZED = booleanPreferencesKey("defaults_initialized")
+        val NAV_BAR_HAPTICS_ENABLED = booleanPreferencesKey("nav_bar_haptics_enabled")
+        val SYNC_PROVIDER = stringPreferencesKey("sync_provider")
+        val SYNC_FILE_NAME = stringPreferencesKey("sync_file_name")
+        val SYNC_ENCRYPTION_PASSWORD = stringPreferencesKey("sync_encryption_password")
+        val SYNC_LAST_AT_MS = longPreferencesKey("sync_last_at_ms")
+        val SYNC_LAST_DEVICE = stringPreferencesKey("sync_last_device")
+        val WEBDAV_URL = stringPreferencesKey("webdav_url")
+        val WEBDAV_USERNAME = stringPreferencesKey("webdav_username")
+        val WEBDAV_PASSWORD = stringPreferencesKey("webdav_password")
+    }
+
+    suspend fun isDefaultsInitialized(): Boolean =
+        context.hacBoxDataStore.data.first()[Keys.DEFAULTS_INITIALIZED] == true
+
+    suspend fun markDefaultsInitialized() {
+        context.hacBoxDataStore.edit { prefs ->
+            prefs[Keys.DEFAULTS_INITIALIZED] = true
+        }
+    }
+
+    val settingsFlow: Flow<AppSettings> = context.hacBoxDataStore.data.map { prefs ->
+        AppSettings(
+            outboundMode = prefs[Keys.OUTBOUND_MODE]
+                ?.let { runCatching { OutboundMode.valueOf(it) }.getOrNull() }
+                ?: OutboundMode.RULE,
+            serviceMode = prefs[Keys.SERVICE_MODE]
+                ?.let { runCatching { ServiceMode.valueOf(it) }.getOrNull() }
+                ?: ServiceMode.VPN,
+            mixedPort = prefs[Keys.MIXED_PORT] ?: 2080,
+            appendHttpProxy = prefs[Keys.APPEND_HTTP_PROXY] ?: false,
+            allowLan = prefs[Keys.ALLOW_LAN] ?: false,
+            strictRoute = prefs[Keys.STRICT_ROUTE] ?: true,
+            ipv6Mode = prefs[Keys.IPV6_MODE]
+                ?.let { runCatching { Ipv6Mode.valueOf(it) }.getOrNull() }
+                ?: Ipv6Mode.ENABLE,
+            tunMtu = prefs[Keys.TUN_MTU] ?: 9000,
+            tunStack = prefs[Keys.TUN_STACK] ?: "gvisor",
+            sniffEnabled = prefs[Keys.SNIFF_ENABLED] ?: true,
+            resolveDestination = prefs[Keys.RESOLVE_DESTINATION] ?: false,
+            bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
+            bypassLanInCore = prefs[Keys.BYPASS_LAN_IN_CORE] ?: true,
+            ruleSetSource = prefs[Keys.RULE_SET_SOURCE]
+                ?.let { runCatching { RuleSetSource.valueOf(it) }.getOrNull() }
+                ?: RuleSetSource.JSDELIVR_FIRST,
+            remoteDns = prefs[Keys.REMOTE_DNS] ?: "https://1.1.1.1/dns-query",
+            remoteDnsStrategy = prefs[Keys.REMOTE_DNS_STRATEGY]
+                ?.let { runCatching { DomainStrategyOption.valueOf(it) }.getOrNull() }
+                ?: DomainStrategyOption.AUTO,
+            directDns = prefs[Keys.DIRECT_DNS] ?: "https://223.5.5.5/dns-query",
+            directDnsStrategy = prefs[Keys.DIRECT_DNS_STRATEGY]
+                ?.let { runCatching { DomainStrategyOption.valueOf(it) }.getOrNull() }
+                ?: DomainStrategyOption.AUTO,
+            serverDomainStrategy = prefs[Keys.SERVER_DOMAIN_STRATEGY]
+                ?.let { runCatching { DomainStrategyOption.valueOf(it) }.getOrNull() }
+                ?: DomainStrategyOption.AUTO,
+            enableDnsRouting = prefs[Keys.ENABLE_DNS_ROUTING] ?: true,
+            enableFakeDns = prefs[Keys.ENABLE_FAKE_DNS] ?: true,
+            perAppEnabled = prefs[Keys.PER_APP_ENABLED] ?: false,
+            perAppBypassMode = prefs[Keys.PER_APP_BYPASS] ?: true,
+            perAppPackages = prefs[Keys.PER_APP_PACKAGES] ?: emptySet(),
+            urlTestUrl = prefs[Keys.URL_TEST_URL] ?: "https://www.google.com/generate_204",
+            urlTestConcurrency = prefs[Keys.URL_TEST_CONCURRENCY] ?: 20,
+            themeMode = prefs[Keys.THEME_MODE]
+                ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+                ?: ThemeMode.LIGHT,
+            dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: false,
+            pureBlackDark = prefs[Keys.PURE_BLACK_DARK] ?: false,
+            seedColorIndex = prefs[Keys.SEED_COLOR_INDEX] ?: 0,
+            language = prefs[Keys.LANGUAGE]
+                ?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
+                ?: AppLanguage.SYSTEM,
+            selectedProfileId = prefs[Keys.SELECTED_PROFILE_ID] ?: -1L,
+            selectedGroupId = prefs[Keys.SELECTED_GROUP_ID] ?: 1L,
+            lastProfileByGroup = (prefs[Keys.LAST_PROFILE_BY_GROUP] ?: emptySet())
+                .mapNotNull { entry ->
+                    val parts = entry.split(":", limit = 2)
+                    val g = parts.getOrNull(0)?.toLongOrNull()
+                    val p = parts.getOrNull(1)?.toLongOrNull()
+                    if (g != null && p != null && g > 0L && p > 0L) g to p else null
+                }
+                .toMap(),
+            expandedProfileGroupIds = (prefs[Keys.EXPANDED_PROFILE_GROUP_IDS] ?: emptySet())
+                .mapNotNull { it.toLongOrNull() }
+                .filter { it > 0L }
+                .toSet(),
+            proxyGridColumns = prefs[Keys.PROXY_GRID_COLUMNS] ?: 2,
+            proxySortMode = prefs[Keys.PROXY_SORT_MODE]
+                ?.let { runCatching { ProxySortMode.valueOf(it) }.getOrNull() }
+                ?: ProxySortMode.DEFAULT,
+            policyGroupsEnabled = prefs[Keys.POLICY_GROUPS_ENABLED] ?: false,
+            stripGroupEmojis = prefs[Keys.STRIP_GROUP_EMOJIS] ?: true,
+            overrideJson = prefs[Keys.OVERRIDE_JSON] ?: "",
+            proxyFloatingTestFab = prefs[Keys.PROXY_FLOATING_TEST_FAB] ?: false,
+            navBarHapticsEnabled = prefs[Keys.NAV_BAR_HAPTICS_ENABLED] ?: false,
+            syncProvider = prefs[Keys.SYNC_PROVIDER]
+                ?.let { runCatching { CloudSyncProvider.valueOf(it) }.getOrNull() }
+                ?: CloudSyncProvider.NONE,
+            syncFileName = prefs[Keys.SYNC_FILE_NAME]?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: AppSettings.DEFAULT_SYNC_FILE_NAME,
+            syncEncryptionPassword = prefs[Keys.SYNC_ENCRYPTION_PASSWORD] ?: "",
+            syncLastAtMs = prefs[Keys.SYNC_LAST_AT_MS] ?: 0L,
+            syncLastDevice = prefs[Keys.SYNC_LAST_DEVICE] ?: "",
+            webdavUrl = prefs[Keys.WEBDAV_URL]?.trim().orEmpty(),
+            webdavUsername = prefs[Keys.WEBDAV_USERNAME] ?: "",
+            webdavPassword = prefs[Keys.WEBDAV_PASSWORD] ?: "",
+        )
+    }
+
+    suspend fun current(): AppSettings = settingsFlow.first()
+
+    suspend fun update(transform: (AppSettings) -> AppSettings) {
+        val updated = transform(current())
+        context.hacBoxDataStore.edit { prefs ->
+            prefs[Keys.OUTBOUND_MODE] = updated.outboundMode.name
+            prefs[Keys.SERVICE_MODE] = updated.serviceMode.name
+            prefs[Keys.MIXED_PORT] = updated.mixedPort
+            prefs[Keys.APPEND_HTTP_PROXY] = updated.appendHttpProxy
+            prefs[Keys.ALLOW_LAN] = updated.allowLan
+            prefs[Keys.STRICT_ROUTE] = updated.strictRoute
+            prefs[Keys.IPV6_MODE] = updated.ipv6Mode.name
+            prefs[Keys.TUN_MTU] = updated.tunMtu
+            prefs[Keys.TUN_STACK] = updated.tunStack
+            prefs[Keys.SNIFF_ENABLED] = updated.sniffEnabled
+            prefs[Keys.RESOLVE_DESTINATION] = updated.resolveDestination
+            prefs[Keys.BYPASS_LAN] = updated.bypassLan
+            prefs[Keys.BYPASS_LAN_IN_CORE] = updated.bypassLanInCore
+            prefs[Keys.RULE_SET_SOURCE] = updated.ruleSetSource.name
+            prefs[Keys.REMOTE_DNS] = updated.remoteDns
+            prefs[Keys.REMOTE_DNS_STRATEGY] = updated.remoteDnsStrategy.name
+            prefs[Keys.DIRECT_DNS] = updated.directDns
+            prefs[Keys.DIRECT_DNS_STRATEGY] = updated.directDnsStrategy.name
+            prefs[Keys.SERVER_DOMAIN_STRATEGY] = updated.serverDomainStrategy.name
+            prefs[Keys.ENABLE_DNS_ROUTING] = updated.enableDnsRouting
+            prefs[Keys.ENABLE_FAKE_DNS] = updated.enableFakeDns
+            prefs[Keys.PER_APP_ENABLED] = updated.perAppEnabled
+            prefs[Keys.PER_APP_BYPASS] = updated.perAppBypassMode
+            prefs[Keys.PER_APP_PACKAGES] = updated.perAppPackages
+            prefs[Keys.URL_TEST_URL] = updated.urlTestUrl
+            prefs[Keys.URL_TEST_CONCURRENCY] = updated.urlTestConcurrency
+            prefs[Keys.THEME_MODE] = updated.themeMode.name
+            prefs[Keys.DYNAMIC_COLOR] = updated.dynamicColor
+            prefs[Keys.PURE_BLACK_DARK] = updated.pureBlackDark
+            prefs[Keys.SEED_COLOR_INDEX] = updated.seedColorIndex
+            prefs[Keys.LANGUAGE] = updated.language.name
+            prefs[Keys.SELECTED_PROFILE_ID] = updated.selectedProfileId
+            prefs[Keys.SELECTED_GROUP_ID] = updated.selectedGroupId
+            prefs[Keys.LAST_PROFILE_BY_GROUP] = updated.lastProfileByGroup.entries
+                .filter { it.key > 0L && it.value > 0L }
+                .mapTo(HashSet()) { "${it.key}:${it.value}" }
+            prefs[Keys.EXPANDED_PROFILE_GROUP_IDS] = updated.expandedProfileGroupIds
+                .filter { it > 0L }
+                .mapTo(HashSet()) { it.toString() }
+            prefs[Keys.PROXY_GRID_COLUMNS] = updated.proxyGridColumns
+            prefs[Keys.PROXY_SORT_MODE] = updated.proxySortMode.name
+            prefs[Keys.POLICY_GROUPS_ENABLED] = updated.policyGroupsEnabled
+            prefs[Keys.STRIP_GROUP_EMOJIS] = updated.stripGroupEmojis
+            prefs[Keys.OVERRIDE_JSON] = updated.overrideJson
+            prefs[Keys.PROXY_FLOATING_TEST_FAB] = updated.proxyFloatingTestFab
+            prefs[Keys.NAV_BAR_HAPTICS_ENABLED] = updated.navBarHapticsEnabled
+            prefs[Keys.SYNC_PROVIDER] = updated.syncProvider.name
+            prefs[Keys.SYNC_FILE_NAME] = updated.syncFileName.trim().ifEmpty { AppSettings.DEFAULT_SYNC_FILE_NAME }
+            prefs[Keys.SYNC_ENCRYPTION_PASSWORD] = updated.syncEncryptionPassword
+            prefs[Keys.SYNC_LAST_AT_MS] = updated.syncLastAtMs
+            prefs[Keys.SYNC_LAST_DEVICE] = updated.syncLastDevice
+            prefs[Keys.WEBDAV_URL] = updated.webdavUrl.trim()
+            prefs[Keys.WEBDAV_USERNAME] = updated.webdavUsername
+            prefs[Keys.WEBDAV_PASSWORD] = updated.webdavPassword
+        }
+    }
+}

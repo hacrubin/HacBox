@@ -1,0 +1,1444 @@
+package com.hacrubin.hacbox.ui.i18n
+
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
+import com.hacrubin.hacbox.data.model.AppLanguage
+import com.hacrubin.hacbox.data.model.DomainStrategyOption
+import com.hacrubin.hacbox.data.model.Ipv6Mode
+import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.RuleSetSource
+import com.hacrubin.hacbox.data.model.ServiceMode
+import com.hacrubin.hacbox.data.model.ThemeMode
+import com.hacrubin.hacbox.data.repo.RuleSetManager
+import java.util.Locale
+
+@Immutable
+interface HacBoxStrings {
+    // Navigation tabs
+    val tabDashboard: String
+    val tabProxies: String
+    val tabProfiles: String
+    val tabTools: String
+    // Common
+    val save: String
+    val cancel: String
+    val close: String
+    val delete: String
+    val edit: String
+    val copy: String
+    val clear: String
+    val search: String
+    val back: String
+    val timeout: String
+    val never: String
+    val copiedToClipboard: String
+    val clipboardEmpty: String
+    val vpnPermissionDenied: String
+    // Modes & enums
+    val modeRule: String
+    val modeGlobal: String
+    val modeDirect: String
+    val serviceVpn: String
+    val serviceProxyOnly: String
+    val themeSystem: String
+    val themeLight: String
+    val themeDark: String
+    val langSystem: String
+    // Dashboard
+    val statusConnected: String
+    val statusConnecting: String
+    val statusStopping: String
+    val statusStandby: String
+    val tapToStartTunnel: String
+    val networkSpeed: String
+    val outboundMode: String
+    val currentOutbound: String
+    val noNodeSelectedHint: String
+    val sessionTraffic: String
+    val connections: String
+    val tapToInspect: String
+    val coreMemory: String
+    val goroutinesSuffix: String
+    val localProxy: String
+    val lanExposed: String
+    val localOnly: String
+    // Proxies
+    val proxiesTitle: String
+    val nodesCount: (Int) -> String
+    val filterNodesPlaceholder: String
+    val noNodesYet: String
+    val noNodesHint: String
+    val importFromClipboard: String
+    val sortByLatency: String
+    val sortByName: String
+    val defaultOrder: String
+    val clearTestResults: String
+    val deleteTimedOutNodes: String
+    val testLatency: String
+    val editProfile: String
+    val copyShareLink: String
+    val importedNodes: (Int) -> String
+    val noValidNodesInClipboard: String
+    // Profiles
+    val profilesTitle: String
+    val profilesSubtitle: String
+    val clipboardBtn: String
+    val subscriptionTag: String
+    val localGroupTag: String
+    val updatedPrefix: String
+    val expirePrefix: String
+    val addSubscriptionTitle: String
+    val newLocalGroupTitle: String
+    val subscriptionTab: String
+    val localGroupTab: String
+    val nameLabel: String
+    val subUrlLabel: String
+    val fetchAndAdd: String
+    val createBtn: String
+    val groupCreated: String
+    val manageProfiles: String
+    val manageAndSortTitle: String
+    val selectAll: String
+    val selectedCountLabel: (Int) -> String
+    val done: String
+    val rename: String
+    val editSubscriptionTitle: String
+    val editGroupTitle: String
+    val autoUpdateTitle: String
+    val autoUpdateIntervalLabel: String
+    val autoUpdateIntervalHint: String
+    val autoUpdateBadge: (Int) -> String
+    val customUserAgentLabel: String
+    val defaultUaPlaceholder: String
+    val defaultOption: String
+    val groupSavedMsg: String
+    val updateSubscription: String
+    val copySubLink: String
+    val usedLabel: String
+    val remainingLabel: String
+    val unlimitedTraffic: String
+    val activeProfileBadge: String
+    val neverExpire: String
+    val deleteSelected: (Int) -> String
+    val noProfilesYet: String
+    val noProfilesHint: String
+    val accentColorNames: List<String>
+    val followSystemColor: String
+    val standardDark: String
+    val pureBlackOption: String
+    val subscriptionAdded: (Int) -> String
+    val subscriptionAddedNamed: (String, Int) -> String
+    val importingSubscription: String
+    val subscriptionUpdated: (String, Int) -> String
+    val subscriptionFailed: (String) -> String
+    // Tools
+    val toolsTitle: String
+    val toolsSubtitle: String
+    val activeConnectionsTitle: String
+    val activeConnectionsSub: (Int) -> String
+    val coreLogsTitle: String
+    val coreLogsSub: (Int) -> String
+    val routingRulesTitle: String
+    val routingRulesSub: (Int, String) -> String
+    val perAppProxyTitle: String
+    val perAppDisabledSub: String
+    val perAppBypassSub: (Int) -> String
+    val perAppAllowSub: (Int) -> String
+    val settingsAppearanceTitle: String
+    val settingsAppearanceSub: String
+    val appVersionTitle: String
+    val coreRuntimeTitle: String
+    // Connections
+    val connectionsWithCount: (Int) -> String
+    val filterConnectionsPlaceholder: String
+    val noActiveConnections: String
+    val rulePrefix: String
+    // Logs
+    val coreLogsPageTitle: String
+    val levelAll: String
+    val noLogOutput: String
+    // Routing
+    val routingRulesPageTitle: String
+    val unnamedRule: String
+    val noMatchCriteria: String
+    val newRoutingRule: String
+    val editRoutingRule: String
+    val ruleNameLabel: String
+    val domainSuffixesLabel: String
+    val exactDomainsLabel: String
+    val domainKeywordsLabel: String
+    val ipCidrsLabel: String
+    val ruleSetsLabel: String
+    val portsLabel: String
+    val networkAny: String
+    val outboundDirectLabel: String
+    val outboundProxyLabel: String
+    val outboundBlockLabel: String
+    val updateRuleSets: String
+    val updatingRuleSets: String
+    val ruleSetsUpdated: (Int) -> String
+    val ruleSetsUpdateFailed: (String) -> String
+    val resetDefaultRules: String
+    val defaultRulesRestored: String
+    val presetPrivateTitle: String
+    val presetBlockAdsTitle: String
+    val presetBlockQuicTitle: String
+    val presetTelegramTitle: String
+    val presetAiTitle: String
+    val presetCnDomainsTitle: String
+    val presetNonCnDomainsTitle: String
+    val presetCnIpsTitle: String
+    // Per-App
+    val perAppPageTitle: String
+    val enablePerAppRouting: String
+    val appsSelectedCount: (Int) -> String
+    val bypassSelected: String
+    val proxySelectedOnly: String
+    val systemApps: String
+    val searchAppsPlaceholder: String
+    val appListPermTitle: String
+    val appListPermDesc: String
+    val appListPermRequestBtn: String
+    val appListPermSettingsBtn: String
+    val appListPermLaterBtn: String
+    // Editor
+    val newNodeTitle: String
+    val editNodeTitle: String
+    val remarkLabel: String
+    val protocolLabel: String
+    val serverAddressLabel: String
+    val portLabel: String
+    val protocolCredentialsTitle: String
+    val transportTitle: String
+    val transportTypeLabel: String
+    val tlsRealityTitle: String
+    val enableTls: String
+    val allowInsecureCert: String
+    val enableReality: String
+    val fullSingBoxJsonLabel: String
+    val configPreviewTitle: String
+    val validSingBoxConfig: String
+    val configErrorPrefix: String
+    // Settings
+    val settingsTitle: String
+    val appearanceSection: String
+    val languageLabel: String
+    val navBarHapticsTitle: String
+    val proxyFloatingTestFabTitle: String
+    val dynamicColorTitle: String
+    val dynamicColorSub: String
+    val pureBlackTitle: String
+    val pureBlackSub: String
+    val themeAccentLabel: String
+    val coreTunnelSection: String
+    val inboundSection: String
+    val routeSection: String
+    val dnsSection: String
+    val urlTestSection: String
+    val serviceModeLabelTitle: String
+    val mixedProxyPort: String
+    val appendHttpProxyTitle: String
+    val strictRouteTitle: String
+    val tunMtuLabel: String
+    val tunStackLabel: String
+    val allowLanTitle: String
+    val allowLanSub: String
+    val enableIpv6Title: String
+    val enableIpv6Sub: String
+    val ipv6ModeLabel: String
+    val ipv6Disable: String
+    val ipv6Enable: String
+    val ipv6Prefer: String
+    val ipv6Only: String
+    val trafficSniffTitle: String
+    val trafficSniffSub: String
+    val resolveDestinationTitle: String
+    val bypassLanTitle: String
+    val bypassLanSub: String
+    val bypassLanInCoreTitle: String
+    val ruleSetSourceLabel: String
+    val ruleSetSourceJsDelivr: String
+    val ruleSetSourceGithub: String
+    val dnsUrlTestSection: String
+    val remoteDnsLabel: String
+    val remoteDnsStrategyLabel: String
+    val directDnsLabel: String
+    val directDnsStrategyLabel: String
+    val serverDomainStrategyLabel: String
+    val enableDnsRoutingTitle: String
+    val enableFakeDnsTitle: String
+    val strategyAuto: String
+    val strategyPreferIpv4: String
+    val strategyPreferIpv6: String
+    val strategyIpv4Only: String
+    val strategyIpv6Only: String
+    val urlTestEndpointLabel: String
+    val testConcurrencyLabel: String
+    val workersSuffix: (Int) -> String
+    val aboutSection: String
+    val aboutSubtitle: String
+    // Updates & Core
+    val updateCenterTitle: String
+    val checkUpdatesShort: String
+    val updateTabApp: String
+    val updateTabCore: String
+    val checkNowBtn: String
+    val checkingUpdates: String
+    val upToDateTitle: String
+    val newVersionAvailable: (String) -> String
+    val currentVersionLabel: String
+    val latestVersionLabel: String
+    val packageSizeLabel: String
+    val releaseNotesLabel: String
+    val downloadAndInstallBtn: String
+    val installDownloadedBtn: String
+    val downloadingUpdate: String
+    val downloadCancelled: String
+    val updatePause: String
+    val updateResume: String
+    val updatePaused: String
+    val updateReady: String
+    val updateVerifying: String
+    val updateRetry: String
+    val updateViaProxy: String
+    val updateViaDirect: String
+    val updateNeverChecked: String
+    val updateLastChecked: String
+    val updateTestDownload: String
+    val updateTestReady: String
+    val installPermissionHint: String
+    val sha256Verified: String
+    val openGithubReleases: String
+    val coreUpdateCardTitle: String
+    val ruleSetHotUpdateTitle: String
+    val updateRuleSetsNowBtn: String
+    val directModeLockedHint: String
+    val egressDetecting: String
+    val egressTapToRetry: String
+    val ipTypeResidential: String
+    val ipTypeBusiness: String
+    val ipTypeEducation: String
+    val ipTypeDatacenter: String
+    val ipQualityPrefix: String
+    val ipQualityExcellent: String
+    val ipQualityGood: String
+    val ipQualityFair: String
+    val ipQualityRisk: String
+    val orgLabel: String
+    val egressLocationLabel: String
+    val egressSourceLabel: String
+    val egressFullIpLabel: String
+    // Cross-Platform Cloud Sync
+    val cloudSyncTitle: String
+    val cloudSyncSubtitle: String
+    val cloudSyncProviderSection: String
+    val cloudSyncProviderNone: String
+    val cloudSyncProviderWebDav: String
+    val cloudSyncStatusSection: String
+    val cloudSyncLastSyncLabel: String
+    val cloudSyncNeverSynced: String
+    val cloudSyncRemoteSnapshotLabel: String
+    val cloudSyncRemoteEmpty: String
+    val cloudSyncEncryptedBadge: String
+    val cloudSyncPlainBadge: String
+    val cloudSyncTestBtn: String
+    val cloudSyncInspectBtn: String
+    val cloudSyncPushBtn: String
+    val cloudSyncPullBtn: String
+    val cloudSyncPushSuccess: (Int, Int, Int) -> String
+    val cloudSyncPullSuccess: (Int, Int, Int) -> String
+    val cloudSyncTestOk: String
+    val cloudSyncPullConfirmTitle: String
+    val cloudSyncPullConfirmBody: String
+    val cloudSyncWebDavSection: String
+    val cloudSyncWebDavUrlLabel: String
+    val cloudSyncWebDavUserLabel: String
+    val cloudSyncWebDavPassLabel: String
+    val cloudSyncSecuritySection: String
+    val cloudSyncPassphraseLabel: String
+    val cloudSyncPassphraseSet: String
+    val cloudSyncPassphraseNotSet: String
+    val cloudSyncFileNameLabel: String
+    val cloudSyncScopeHint: String
+    fun outboundModeLabel(mode: OutboundMode): String = when (mode) {
+        OutboundMode.RULE -> modeRule
+        OutboundMode.GLOBAL -> modeGlobal
+        OutboundMode.DIRECT -> modeDirect
+}
+
+    fun serviceModeLabel(mode: ServiceMode): String = when (mode) {
+        ServiceMode.VPN -> serviceVpn
+        ServiceMode.PROXY_ONLY -> serviceProxyOnly
+    }
+
+    fun themeModeLabel(mode: ThemeMode): String = when (mode) {
+        ThemeMode.SYSTEM -> themeSystem
+        ThemeMode.LIGHT -> themeLight
+        ThemeMode.DARK -> themeDark
+    }
+
+    fun languageOptionLabel(lang: AppLanguage): String = when (lang) {
+        AppLanguage.SYSTEM -> langSystem
+        AppLanguage.ZH_CN -> "简体中文"
+        AppLanguage.ZH_TW -> "繁體中文"
+        AppLanguage.EN -> "English"
+    }
+
+    fun ipv6ModeOptionLabel(mode: Ipv6Mode): String = when (mode) {
+        Ipv6Mode.DISABLE -> ipv6Disable
+        Ipv6Mode.ENABLE -> ipv6Enable
+        Ipv6Mode.PREFER -> ipv6Prefer
+        Ipv6Mode.ONLY -> ipv6Only
+    }
+
+    fun domainStrategyLabel(opt: DomainStrategyOption): String = when (opt) {
+        DomainStrategyOption.AUTO -> strategyAuto
+        DomainStrategyOption.PREFER_IPV4 -> strategyPreferIpv4
+        DomainStrategyOption.PREFER_IPV6 -> strategyPreferIpv6
+        DomainStrategyOption.IPV4_ONLY -> strategyIpv4Only
+        DomainStrategyOption.IPV6_ONLY -> strategyIpv6Only
+    }
+
+    fun ruleSetSourceOptionLabel(src: RuleSetSource): String = when (src) {
+        RuleSetSource.JSDELIVR_FIRST -> ruleSetSourceJsDelivr
+        RuleSetSource.GITHUB_FIRST -> ruleSetSourceGithub
+    }
+
+    fun presetRuleDisplayName(rawName: String): String = when (rawName) {
+        RuleSetManager.PRESET_PRIVATE -> presetPrivateTitle
+        RuleSetManager.PRESET_BLOCK_ADS -> presetBlockAdsTitle
+        RuleSetManager.PRESET_BLOCK_QUIC -> presetBlockQuicTitle
+        RuleSetManager.PRESET_TELEGRAM -> presetTelegramTitle
+        RuleSetManager.PRESET_AI -> presetAiTitle
+        RuleSetManager.PRESET_CN_DOMAINS -> presetCnDomainsTitle
+        RuleSetManager.PRESET_NON_CN_DOMAINS -> presetNonCnDomainsTitle
+        RuleSetManager.PRESET_CN_IPS -> presetCnIpsTitle
+        else -> rawName.ifBlank { unnamedRule }
+    }
+}
+
+object StringsZhCn : HacBoxStrings {
+    override val tabDashboard = "仪表盘"
+    override val tabProxies = "代理"
+    override val tabProfiles = "配置"
+    override val tabTools = "工具"
+    override val save = "保存"
+    override val cancel = "取消"
+    override val close = "关闭"
+    override val delete = "删除"
+    override val edit = "编辑"
+    override val copy = "复制"
+    override val clear = "清空"
+    override val search = "搜索"
+    override val back = "返回"
+    override val timeout = "超时"
+    override val never = "从未"
+    override val copiedToClipboard = "已复制到剪贴板"
+    override val clipboardEmpty = "剪贴板为空"
+    override val vpnPermissionDenied = "未授予 VPN 权限"
+    override val modeRule = "规则"
+    override val modeGlobal = "全局"
+    override val modeDirect = "直连"
+    override val serviceVpn = "VPN (TUN)"
+    override val serviceProxyOnly = "仅本地代理"
+    override val themeSystem = "跟随系统"
+    override val themeLight = "浅色"
+    override val themeDark = "深色"
+    override val langSystem = "跟随系统"
+    override val statusConnected = "已连接"
+    override val statusConnecting = "正在连接…"
+    override val statusStopping = "正在断开…"
+    override val statusStandby = "未连接"
+    override val tapToStartTunnel = "点击右侧按钮启动隧道"
+    override val networkSpeed = "实时速率"
+    override val outboundMode = "出站模式"
+    override val currentOutbound = "当前出站"
+    override val noNodeSelectedHint = "尚未选择节点，点击前往导入或添加"
+    override val sessionTraffic = "本次流量"
+    override val connections = "活跃连接"
+    override val tapToInspect = "点击查看详情"
+    override val coreMemory = "核心内存"
+    override val goroutinesSuffix = "协程"
+    override val localProxy = "本地代理"
+    override val lanExposed = "允许局域网"
+    override val localOnly = "仅本机 127.0.0.1"
+    override val proxiesTitle = "代理"
+    override val nodesCount: (Int) -> String = { "$it 个节点" }
+    override val filterNodesPlaceholder = "搜索节点…"
+    override val noNodesYet = "暂无节点"
+    override val noNodesHint = "在配置页导入订阅或添加节点"
+    override val importFromClipboard = "从剪贴板导入"
+    override val sortByLatency = "按延迟排序"
+    override val sortByName = "按名称排序"
+    override val defaultOrder = "默认排序"
+    override val clearTestResults = "清除测速结果"
+    override val deleteTimedOutNodes = "删除超时节点"
+    override val testLatency = "延迟测试"
+    override val editProfile = "编辑"
+    override val copyShareLink = "复制链接"
+    override val importedNodes: (Int) -> String = { "已导入 $it 个节点" }
+    override val noValidNodesInClipboard = "剪贴板中未找到有效节点"
+    override val profilesTitle = "配置"
+    override val profilesSubtitle = ""
+    override val clipboardBtn = "剪贴板"
+    override val subscriptionTag = "订阅"
+    override val localGroupTag = "本地"
+    override val updatedPrefix = "更新于 "
+    override val expirePrefix = "到期 "
+    override val addSubscriptionTitle = "从 URL 添加"
+    override val newLocalGroupTitle = "新建分组"
+    override val subscriptionTab = "订阅链接"
+    override val localGroupTab = "本地分组"
+    override val nameLabel = "名称"
+    override val subUrlLabel = "订阅链接"
+    override val fetchAndAdd = "添加"
+    override val createBtn = "创建"
+    override val groupCreated = "分组已创建"
+    override val manageProfiles = "管理配置"
+    override val manageAndSortTitle = "管理与排序"
+    override val selectAll = "全选"
+    override val selectedCountLabel: (Int) -> String = { "已选 $it 项" }
+    override val done = "完成"
+    override val rename = "重命名"
+    override val editSubscriptionTitle = "编辑订阅"
+    override val editGroupTitle = "编辑分组"
+    override val autoUpdateTitle = "自动更新"
+    override val autoUpdateIntervalLabel = "更新间隔（小时）"
+    override val autoUpdateIntervalHint = "输入 1 ~ 720 小时"
+    override val autoUpdateBadge: (Int) -> String = { h ->
+        if (h % 24 == 0 && h >= 24) "每${h / 24}天自动更新" else "每${h}h自动更新"
+    }
+    override val customUserAgentLabel = "自定义 User-Agent"
+    override val defaultUaPlaceholder = "留空使用默认 UA（兼容 Clash / NekoBox）"
+    override val defaultOption = "默认"
+    override val groupSavedMsg = "已保存配置信息"
+    override val updateSubscription = "更新订阅"
+    override val copySubLink = "复制订阅链接"
+    override val usedLabel = "已用 "
+    override val remainingLabel = "剩余 "
+    override val unlimitedTraffic = "不限流量"
+    override val activeProfileBadge = "当前"
+    override val neverExpire = "长期有效"
+    override val deleteSelected: (Int) -> String = { "删除 ($it)" }
+    override val noProfilesYet = "暂无配置"
+    override val noProfilesHint = "点击右上角 + 添加订阅链接或导入节点"
+    override val accentColorNames = listOf("经典蓝", "幻紫", "玫红", "珊瑚红", "暖橙", "琥珀黄", "翡翠绿", "石墨灰")
+    override val followSystemColor = "跟随系统"
+    override val standardDark = "标准深色"
+    override val pureBlackOption = "纯黑深色"
+    override val subscriptionAdded: (Int) -> String = { "已添加（$it 个节点）" }
+    override val subscriptionAddedNamed: (String, Int) -> String = { name, n -> "已导入订阅「$name」（$n 个节点）" }
+    override val importingSubscription = "正在从剪贴板导入订阅…"
+    override val subscriptionUpdated: (String, Int) -> String = { name, n -> "已更新 $name（$n 个节点）" }
+    override val subscriptionFailed: (String) -> String = { "更新失败：$it" }
+    override val toolsTitle = "工具"
+    override val toolsSubtitle = ""
+    override val activeConnectionsTitle = "连接"
+    override val activeConnectionsSub: (Int) -> String = { "$it" }
+    override val coreLogsTitle = "日志"
+    override val coreLogsSub: (Int) -> String = { "$it" }
+    override val routingRulesTitle = "路由规则"
+    override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
+    override val perAppProxyTitle = "分应用代理"
+    override val perAppDisabledSub = "关闭"
+    override val perAppBypassSub: (Int) -> String = { "绕过 $it" }
+    override val perAppAllowSub: (Int) -> String = { "仅代理 $it" }
+    override val settingsAppearanceTitle = "设置"
+    override val settingsAppearanceSub = ""
+    override val appVersionTitle = "软件版本"
+    override val coreRuntimeTitle = "代理核心"
+    override val connectionsWithCount: (Int) -> String = { "活跃连接 ($it)" }
+    override val filterConnectionsPlaceholder = "按域名、应用包名或出站筛选…"
+    override val noActiveConnections = "当前无活跃连接"
+    override val rulePrefix = "规则："
+    override val coreLogsPageTitle = "内核日志"
+    override val levelAll = "全部"
+    override val noLogOutput = "暂无内核日志输出"
+    override val routingRulesPageTitle = "路由规则"
+    override val unnamedRule = "未命名规则"
+    override val noMatchCriteria = "暂无匹配条件"
+    override val newRoutingRule = "新建路由规则"
+    override val editRoutingRule = "编辑路由规则"
+    override val ruleNameLabel = "规则名称"
+    override val domainSuffixesLabel = "域名后缀（逗号分隔）"
+    override val exactDomainsLabel = "完整域名"
+    override val domainKeywordsLabel = "域名关键词"
+    override val ipCidrsLabel = "IP CIDR（如 10.0.0.0/8）"
+    override val ruleSetsLabel = "规则集标签（如 geosite-cn, geoip-cn）"
+    override val portsLabel = "目标端口（如 443, 80）"
+    override val networkAny = "全部"
+    override val outboundDirectLabel = "直连"
+    override val outboundProxyLabel = "代理"
+    override val outboundBlockLabel = "拦截"
+    override val updateRuleSets = "更新规则集"
+    override val updatingRuleSets = "正在更新规则集…"
+    override val ruleSetsUpdated: (Int) -> String = { "已更新 $it 个规则集" }
+    override val ruleSetsUpdateFailed: (String) -> String = { "规则集更新失败：$it" }
+    override val resetDefaultRules = "恢复默认规则"
+    override val defaultRulesRestored = "已恢复默认路由规则"
+    override val presetPrivateTitle = "局域网与私有网络直连"
+    override val presetBlockAdsTitle = "拦截常见广告与追踪"
+    override val presetBlockQuicTitle = "拦截 QUIC (UDP 443)"
+    override val presetTelegramTitle = "Telegram 代理"
+    override val presetAiTitle = "AI 服务（ChatGPT / Claude / Gemini）"
+    override val presetCnDomainsTitle = "中国大陆域名直连（含抖音/小红书等）"
+    override val presetNonCnDomainsTitle = "海外域名走代理"
+    override val presetCnIpsTitle = "中国大陆 IP 直连"
+    override val perAppPageTitle = "分应用代理"
+    override val enablePerAppRouting = "启用分应用代理"
+    override val appsSelectedCount: (Int) -> String = { "已选择 $it 个应用" }
+    override val bypassSelected = "绕过已选应用"
+    override val proxySelectedOnly = "仅代理已选应用"
+    override val systemApps = "系统应用"
+    override val searchAppsPlaceholder = "搜索已安装应用名称或包名…"
+    override val appListPermTitle = "需要「读取应用列表」权限"
+    override val appListPermDesc = "系统当前限制了读取已安装应用列表，导致无法展示第三方应用。请授予「读取应用列表」权限，或在系统应用权限设置中开启后返回。"
+    override val appListPermRequestBtn = "重新请求权限"
+    override val appListPermSettingsBtn = "前往系统设置"
+    override val appListPermLaterBtn = "稍后"
+    override val newNodeTitle = "新建节点"
+    override val editNodeTitle = "编辑节点"
+    override val remarkLabel = "节点备注 / 名称"
+    override val protocolLabel = "代理协议"
+    override val serverAddressLabel = "服务器地址"
+    override val portLabel = "端口"
+    override val protocolCredentialsTitle = "协议认证参数"
+    override val transportTitle = "传输层设置"
+    override val transportTypeLabel = "传输协议"
+    override val tlsRealityTitle = "TLS 与 REALITY"
+    override val enableTls = "启用 TLS"
+    override val allowInsecureCert = "允许不安全证书"
+    override val enableReality = "启用 REALITY"
+    override val fullSingBoxJsonLabel = "完整 sing-box v1.14+ JSON 配置"
+    override val configPreviewTitle = "sing-box v1.14.6 配置校验"
+    override val validSingBoxConfig = "配置合法，已通过 sing-box v1.14.6 内核校验！"
+    override val configErrorPrefix = "校验错误："
+    override val settingsTitle = "设置"
+    override val appearanceSection = "外观与语言"
+    override val languageLabel = "应用语言"
+    override val navBarHapticsTitle = "底栏震动反馈"
+    override val proxyFloatingTestFabTitle = "代理页悬浮测速按钮"
+    override val dynamicColorTitle = "Material You 动态取色"
+    override val dynamicColorSub = "跟随系统壁纸生成色板（关闭则使用 FlClash 纯白风格）"
+    override val pureBlackTitle = "纯黑深色模式"
+    override val pureBlackSub = "深色主题下使用 OLED 纯黑背景"
+    override val themeAccentLabel = "主题强调色"
+    override val coreTunnelSection = "核心与隧道"
+    override val inboundSection = "入站设置"
+    override val routeSection = "路由设置"
+    override val dnsSection = "DNS 设置"
+    override val urlTestSection = "延迟测速"
+    override val serviceModeLabelTitle = "服务模式"
+    override val mixedProxyPort = "Mixed 混合端口"
+    override val appendHttpProxyTitle = "追加 HTTP 代理到 VPN"
+    override val strictRouteTitle = "严格路由 (Strict Route)"
+    override val tunMtuLabel = "TUN 网卡 MTU"
+    override val tunStackLabel = "TUN 协议栈"
+    override val allowLanTitle = "允许来自局域网的连接"
+    override val allowLanSub = "将 Mixed 代理监听在 0.0.0.0"
+    override val enableIpv6Title = "启用 IPv6 路由"
+    override val enableIpv6Sub = "通过 TUN 转发 IPv6 并启用双栈解析"
+    override val ipv6ModeLabel = "IPv6 路由模式"
+    override val ipv6Disable = "禁用"
+    override val ipv6Enable = "启用"
+    override val ipv6Prefer = "优先 IPv6"
+    override val ipv6Only = "仅 IPv6"
+    override val trafficSniffTitle = "流量探测 (Sniff)"
+    override val trafficSniffSub = "嗅探 TLS/HTTP 域名以提升分流准确度"
+    override val resolveDestinationTitle = "解析目标地址"
+    override val bypassLanTitle = "绕过局域网"
+    override val bypassLanSub = "内网网段与本地地址默认直连"
+    override val bypassLanInCoreTitle = "在核心中绕过局域网"
+    override val ruleSetSourceLabel = "规则集下载源"
+    override val ruleSetSourceJsDelivr = "jsDelivr CDN 优先"
+    override val ruleSetSourceGithub = "GitHub 直连优先"
+    override val dnsUrlTestSection = "DNS 与延迟测速"
+    override val remoteDnsLabel = "远程 DNS"
+    override val remoteDnsStrategyLabel = "远程域名策略"
+    override val directDnsLabel = "直连 DNS"
+    override val directDnsStrategyLabel = "直连域名策略"
+    override val serverDomainStrategyLabel = "服务器域名策略"
+    override val enableDnsRoutingTitle = "启用 DNS 路由"
+    override val enableFakeDnsTitle = "启用 FakeDNS (FakeIP)"
+    override val strategyAuto = "自动"
+    override val strategyPreferIpv4 = "优先 IPv4"
+    override val strategyPreferIpv6 = "优先 IPv6"
+    override val strategyIpv4Only = "仅 IPv4"
+    override val strategyIpv6Only = "仅 IPv6"
+    override val urlTestEndpointLabel = "测速目标 URL"
+    override val testConcurrencyLabel = "批量测速并发数"
+    override val workersSuffix: (Int) -> String = { "$it 并发" }
+    override val aboutSection = "关于 HacBox"
+    override val aboutSubtitle = "纯原生 Android 客户端（Kotlin + Jetpack Compose + sing-box）"
+    override val updateCenterTitle = "软件与内核更新"
+    override val checkUpdatesShort = "检查更新"
+    override val updateTabApp = "软件更新"
+    override val updateTabCore = "内核与规则"
+    override val checkNowBtn = "检查更新"
+    override val checkingUpdates = "正在检查更新…"
+    override val upToDateTitle = "已是最新版本"
+    override val newVersionAvailable: (String) -> String = { "发现新版本 v$it" }
+    override val currentVersionLabel = "当前版本"
+    override val latestVersionLabel = "最新版本"
+    override val packageSizeLabel = "安装包大小"
+    override val releaseNotesLabel = "更新说明"
+    override val downloadAndInstallBtn = "下载更新"
+    override val installDownloadedBtn = "重启并安装"
+    override val downloadingUpdate = "正在下载更新…"
+    override val downloadCancelled = "已取消下载"
+    override val updatePause = "暂停下载"
+    override val updateResume = "继续下载"
+    override val updatePaused = "下载已暂停"
+    override val updateReady = "更新已就绪"
+    override val updateVerifying = "正在校验安装包"
+    override val updateRetry = "下载中断，点击继续"
+    override val updateViaProxy = "代理"
+    override val updateViaDirect = "直连"
+    override val updateNeverChecked = "尚未检查更新"
+    override val updateLastChecked = "上次检查"
+    override val updateTestDownload = "测试下载流程（Debug）"
+    override val updateTestReady = "下载验证完成"
+    override val installPermissionHint = "请在系统设置中允许 HacBox 安装未知来源应用后返回点击「重启并安装」"
+    override val sha256Verified = "SHA-256 校验通过"
+    override val openGithubReleases = "查看 GitHub Releases"
+    override val coreUpdateCardTitle = "sing-box 内核"
+    override val ruleSetHotUpdateTitle = "规则集热更新"
+    override val updateRuleSetsNowBtn = "立即更新规则集"
+    override val directModeLockedHint = "当前为直连模式，请先切回规则或全局模式后再切换出站"
+    override val egressDetecting = "正在检测出口 IP…"
+    override val egressTapToRetry = "出口检测失败 · 点此重试"
+    override val ipTypeResidential = "住宅"
+    override val ipTypeBusiness = "商宽"
+    override val ipTypeEducation = "教育"
+    override val ipTypeDatacenter = "机房"
+    override val ipQualityPrefix = "质量 "
+    override val ipQualityExcellent = "极佳"
+    override val ipQualityGood = "优"
+    override val ipQualityFair = "良"
+    override val ipQualityRisk = "风险"
+    override val orgLabel = "组织"
+    override val egressLocationLabel = "地区"
+    override val egressSourceLabel = "来源"
+    override val egressFullIpLabel = "完整 IP"
+    override val cloudSyncTitle = "跨平台云同步"
+    override val cloudSyncSubtitle = "通过 WebDAV 在 Android、Windows 与 macOS 之间同步配置"
+    override val cloudSyncProviderSection = "同步通道"
+    override val cloudSyncProviderNone = "未启用"
+    override val cloudSyncProviderWebDav = "WebDAV"
+    override val cloudSyncStatusSection = "云端快照与操作"
+    override val cloudSyncLastSyncLabel = "上次同步"
+    override val cloudSyncNeverSynced = "尚未同步"
+    override val cloudSyncRemoteSnapshotLabel = "云端备份"
+    override val cloudSyncRemoteEmpty = "云端尚无备份文件"
+    override val cloudSyncEncryptedBadge = "AES-256 已加密"
+    override val cloudSyncPlainBadge = "明文 JSON"
+    override val cloudSyncTestBtn = "测试连接"
+    override val cloudSyncInspectBtn = "检查云端"
+    override val cloudSyncPushBtn = "上传到云端"
+    override val cloudSyncPullBtn = "从云端拉取"
+    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "已上传到云端（$g 订阅组 · $p 节点 · $r 规则）" }
+    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "已同步到本地（$g 订阅组 · $p 节点 · $r 规则）" }
+    override val cloudSyncTestOk = "连接测试通过"
+    override val cloudSyncPullConfirmTitle = "从云端覆盖本地配置？"
+    override val cloudSyncPullConfirmBody = "将使用云端快照替换当前设备上的订阅组、节点、分流规则及通用设置；本机端口、同步凭证与桌面端分应用列表不会互相覆盖。"
+    override val cloudSyncWebDavSection = "WebDAV 服务器配置"
+    override val cloudSyncWebDavUrlLabel = "WebDAV 目录地址"
+    override val cloudSyncWebDavUserLabel = "用户名"
+    override val cloudSyncWebDavPassLabel = "应用密码"
+    override val cloudSyncSecuritySection = "安全与文件"
+    override val cloudSyncPassphraseLabel = "端到端加密口令（可选）"
+    override val cloudSyncPassphraseSet = "已启用 AES-256-GCM"
+    override val cloudSyncPassphraseNotSet = "未设置（明文）"
+    override val cloudSyncFileNameLabel = "云端备份文件名"
+    override val cloudSyncScopeHint = "同步内容：订阅组、节点、分流规则、DNS 与外观设置。Android 分应用包名与桌面端分应用列表按平台隔离保存，本机端口与同步凭证仅保存在本地。"
+}
+
+object StringsZhTw : HacBoxStrings {
+    override val tabDashboard = "儀表板"
+    override val tabProxies = "代理"
+    override val tabProfiles = "設定檔"
+    override val tabTools = "工具"
+    override val save = "儲存"
+    override val cancel = "取消"
+    override val close = "關閉"
+    override val delete = "刪除"
+    override val edit = "編輯"
+    override val copy = "複製"
+    override val clear = "清除"
+    override val search = "搜尋"
+    override val back = "返回"
+    override val timeout = "逾時"
+    override val never = "從未"
+    override val copiedToClipboard = "已複製到剪貼簿"
+    override val clipboardEmpty = "剪貼簿為空"
+    override val vpnPermissionDenied = "未授予 VPN 權限"
+    override val modeRule = "規則"
+    override val modeGlobal = "全域"
+    override val modeDirect = "直連"
+    override val serviceVpn = "VPN (TUN)"
+    override val serviceProxyOnly = "僅本機代理"
+    override val themeSystem = "跟隨系統"
+    override val themeLight = "淺色"
+    override val themeDark = "深色"
+    override val langSystem = "跟隨系統"
+    override val statusConnected = "已連線"
+    override val statusConnecting = "正在連線…"
+    override val statusStopping = "正在中斷…"
+    override val statusStandby = "未連線"
+    override val tapToStartTunnel = "點擊右側按鈕啟動通道"
+    override val networkSpeed = "即時速率"
+    override val outboundMode = "出站模式"
+    override val currentOutbound = "目前出站"
+    override val noNodeSelectedHint = "尚未選擇節點，點擊前往匯入或新增"
+    override val sessionTraffic = "本次流量"
+    override val connections = "活躍連線"
+    override val tapToInspect = "點擊檢視詳情"
+    override val coreMemory = "核心記憶體"
+    override val goroutinesSuffix = "協程"
+    override val localProxy = "本機代理"
+    override val lanExposed = "允許區域網路"
+    override val localOnly = "僅本機 127.0.0.1"
+    override val proxiesTitle = "代理"
+    override val nodesCount: (Int) -> String = { "$it 個節點" }
+    override val filterNodesPlaceholder = "搜尋節點…"
+    override val noNodesYet = "尚無節點"
+    override val noNodesHint = "在設定檔頁匯入訂閱或新增節點"
+    override val importFromClipboard = "從剪貼簿匯入"
+    override val sortByLatency = "依延遲排序"
+    override val sortByName = "依名稱排序"
+    override val defaultOrder = "預設排序"
+    override val clearTestResults = "清除測速結果"
+    override val deleteTimedOutNodes = "刪除逾時節點"
+    override val testLatency = "延遲測試"
+    override val editProfile = "編輯"
+    override val copyShareLink = "複製連結"
+    override val importedNodes: (Int) -> String = { "已匯入 $it 個節點" }
+    override val noValidNodesInClipboard = "剪貼簿中未找到有效節點"
+    override val profilesTitle = "設定檔"
+    override val profilesSubtitle = ""
+    override val clipboardBtn = "剪貼簿"
+    override val subscriptionTag = "訂閱"
+    override val localGroupTag = "本機"
+    override val updatedPrefix = "更新於 "
+    override val expirePrefix = "到期 "
+    override val addSubscriptionTitle = "從 URL 新增"
+    override val newLocalGroupTitle = "新增群組"
+    override val subscriptionTab = "訂閱連結"
+    override val localGroupTab = "本機群組"
+    override val nameLabel = "名稱"
+    override val subUrlLabel = "訂閱連結"
+    override val fetchAndAdd = "新增"
+    override val createBtn = "建立"
+    override val groupCreated = "群組已建立"
+    override val manageProfiles = "管理設定檔"
+    override val manageAndSortTitle = "管理與排序"
+    override val selectAll = "全選"
+    override val selectedCountLabel: (Int) -> String = { "已選 $it 項" }
+    override val done = "完成"
+    override val rename = "重新命名"
+    override val editSubscriptionTitle = "編輯訂閱"
+    override val editGroupTitle = "編輯群組"
+    override val autoUpdateTitle = "自動更新"
+    override val autoUpdateIntervalLabel = "更新間隔（小時）"
+    override val autoUpdateIntervalHint = "輸入 1 ~ 720 小時"
+    override val autoUpdateBadge: (Int) -> String = { h ->
+        if (h % 24 == 0 && h >= 24) "每${h / 24}天自動更新" else "每${h}h自動更新"
+    }
+    override val customUserAgentLabel = "自訂 User-Agent"
+    override val defaultUaPlaceholder = "留空使用預設 UA（相容 Clash / NekoBox）"
+    override val defaultOption = "預設"
+    override val groupSavedMsg = "已儲存設定檔資訊"
+    override val updateSubscription = "更新訂閱"
+    override val copySubLink = "複製訂閱連結"
+    override val usedLabel = "已用 "
+    override val remainingLabel = "剩餘 "
+    override val unlimitedTraffic = "不限流量"
+    override val activeProfileBadge = "目前"
+    override val neverExpire = "長期有效"
+    override val deleteSelected: (Int) -> String = { "刪除 ($it)" }
+    override val noProfilesYet = "尚無設定檔"
+    override val noProfilesHint = "點擊右上角 + 新增訂閱連結或匯入節點"
+    override val accentColorNames = listOf("經典藍", "幻紫", "玫紅", "珊瑚紅", "暖橙", "琥珀黃", "翡翠綠", "石墨灰")
+    override val followSystemColor = "跟隨系統"
+    override val standardDark = "標準深色"
+    override val pureBlackOption = "純黑深色"
+    override val subscriptionAdded: (Int) -> String = { "已新增（$it 個節點）" }
+    override val subscriptionAddedNamed: (String, Int) -> String = { name, n -> "已匯入訂閱「$name」（$n 個節點）" }
+    override val importingSubscription = "正在從剪貼簿匯入訂閱…"
+    override val subscriptionUpdated: (String, Int) -> String = { name, n -> "已更新 $name（$n 個節點）" }
+    override val subscriptionFailed: (String) -> String = { "更新失敗：$it" }
+    override val toolsTitle = "工具"
+    override val toolsSubtitle = ""
+    override val activeConnectionsTitle = "連線"
+    override val activeConnectionsSub: (Int) -> String = { "$it" }
+    override val coreLogsTitle = "日誌"
+    override val coreLogsSub: (Int) -> String = { "$it" }
+    override val routingRulesTitle = "路由規則"
+    override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
+    override val perAppProxyTitle = "分應用程式代理"
+    override val perAppDisabledSub = "關閉"
+    override val perAppBypassSub: (Int) -> String = { "略過 $it" }
+    override val perAppAllowSub: (Int) -> String = { "僅代理 $it" }
+    override val settingsAppearanceTitle = "設定"
+    override val settingsAppearanceSub = ""
+    override val appVersionTitle = "軟體版本"
+    override val coreRuntimeTitle = "代理核心"
+    override val connectionsWithCount: (Int) -> String = { "活躍連線 ($it)" }
+    override val filterConnectionsPlaceholder = "依網域、套件名稱或出站篩選…"
+    override val noActiveConnections = "目前無活躍連線"
+    override val rulePrefix = "規則："
+    override val coreLogsPageTitle = "核心日誌"
+    override val levelAll = "全部"
+    override val noLogOutput = "尚無核心日誌輸出"
+    override val routingRulesPageTitle = "路由規則"
+    override val unnamedRule = "未命名規則"
+    override val noMatchCriteria = "尚無符合條件"
+    override val newRoutingRule = "新增路由規則"
+    override val editRoutingRule = "編輯路由規則"
+    override val ruleNameLabel = "規則名稱"
+    override val domainSuffixesLabel = "網域後綴（逗號分隔）"
+    override val exactDomainsLabel = "完整網域"
+    override val domainKeywordsLabel = "網域關鍵字"
+    override val ipCidrsLabel = "IP CIDR（如 10.0.0.0/8）"
+    override val ruleSetsLabel = "規則集標籤（如 geosite-cn, geoip-cn）"
+    override val portsLabel = "目標連接埠（如 443, 80）"
+    override val networkAny = "全部"
+    override val outboundDirectLabel = "直連"
+    override val outboundProxyLabel = "代理"
+    override val outboundBlockLabel = "封鎖"
+    override val updateRuleSets = "更新規則集"
+    override val updatingRuleSets = "正在更新規則集…"
+    override val ruleSetsUpdated: (Int) -> String = { "已更新 $it 個規則集" }
+    override val ruleSetsUpdateFailed: (String) -> String = { "規則集更新失敗：$it" }
+    override val resetDefaultRules = "恢復預設規則"
+    override val defaultRulesRestored = "已恢復預設路由規則"
+    override val presetPrivateTitle = "區域網路與私有網路直連"
+    override val presetBlockAdsTitle = "封鎖常見廣告與追蹤"
+    override val presetBlockQuicTitle = "封鎖 QUIC (UDP 443)"
+    override val presetTelegramTitle = "Telegram 代理"
+    override val presetAiTitle = "AI 服務（ChatGPT / Claude / Gemini）"
+    override val presetCnDomainsTitle = "中國大陸網域直連（含抖音/小紅書等）"
+    override val presetNonCnDomainsTitle = "海外網域走代理"
+    override val presetCnIpsTitle = "中國大陸 IP 直連"
+    override val perAppPageTitle = "分應用程式代理"
+    override val enablePerAppRouting = "啟用分應用程式代理"
+    override val appsSelectedCount: (Int) -> String = { "已選擇 $it 個應用程式" }
+    override val bypassSelected = "略過已選應用"
+    override val proxySelectedOnly = "僅代理已選應用"
+    override val systemApps = "系統應用"
+    override val searchAppsPlaceholder = "搜尋已安裝應用名稱或套件名稱…"
+    override val appListPermTitle = "需要「讀取應用程式清單」權限"
+    override val appListPermDesc = "系統目前限制了讀取已安裝應用程式清單，導致無法顯示第三方應用。請授予「讀取應用程式清單」權限，或在系統應用權限設定中開啟後返回。"
+    override val appListPermRequestBtn = "重新請求權限"
+    override val appListPermSettingsBtn = "前往系統設定"
+    override val appListPermLaterBtn = "稍後"
+    override val newNodeTitle = "新增節點"
+    override val editNodeTitle = "編輯節點"
+    override val remarkLabel = "節點備註 / 名稱"
+    override val protocolLabel = "代理協定"
+    override val serverAddressLabel = "伺服器位址"
+    override val portLabel = "連接埠"
+    override val protocolCredentialsTitle = "協定驗證參數"
+    override val transportTitle = "傳輸層設定"
+    override val transportTypeLabel = "傳輸協定"
+    override val tlsRealityTitle = "TLS 與 REALITY"
+    override val enableTls = "啟用 TLS"
+    override val allowInsecureCert = "允許不安全憑證"
+    override val enableReality = "啟用 REALITY"
+    override val fullSingBoxJsonLabel = "完整 sing-box v1.14+ JSON 設定"
+    override val configPreviewTitle = "sing-box v1.14.6 設定驗證"
+    override val validSingBoxConfig = "設定有效，已通過 sing-box v1.14.6 核心驗證！"
+    override val configErrorPrefix = "驗證錯誤："
+    override val settingsTitle = "設定"
+    override val appearanceSection = "外觀與語言"
+    override val languageLabel = "應用程式語言"
+    override val navBarHapticsTitle = "底欄震動回饋"
+    override val proxyFloatingTestFabTitle = "代理頁懸浮測速按鈕"
+    override val dynamicColorTitle = "Material You 動態取色"
+    override val dynamicColorSub = "跟隨系統桌布產生色板（關閉則使用 FlClash 純白風格）"
+    override val pureBlackTitle = "純黑深色模式"
+    override val pureBlackSub = "深色主題下使用 OLED 純黑背景"
+    override val themeAccentLabel = "主題強調色"
+    override val coreTunnelSection = "核心與通道"
+    override val inboundSection = "入站設定"
+    override val routeSection = "路由設定"
+    override val dnsSection = "DNS 設定"
+    override val urlTestSection = "延遲測速"
+    override val serviceModeLabelTitle = "服務模式"
+    override val mixedProxyPort = "Mixed 混合連接埠"
+    override val appendHttpProxyTitle = "附加 HTTP 代理至 VPN"
+    override val strictRouteTitle = "嚴格路由 (Strict Route)"
+    override val tunMtuLabel = "TUN 介面 MTU"
+    override val tunStackLabel = "TUN 協定堆疊"
+    override val allowLanTitle = "允許來自區域網路的連線"
+    override val allowLanSub = "將 Mixed 代理監聽於 0.0.0.0"
+    override val enableIpv6Title = "啟用 IPv6 路由"
+    override val enableIpv6Sub = "透過 TUN 轉送 IPv6 並啟用雙堆疊解析"
+    override val ipv6ModeLabel = "IPv6 路由模式"
+    override val ipv6Disable = "停用"
+    override val ipv6Enable = "啟用"
+    override val ipv6Prefer = "優先 IPv6"
+    override val ipv6Only = "僅 IPv6"
+    override val trafficSniffTitle = "流量探測 (Sniff)"
+    override val trafficSniffSub = "嗅探 TLS/HTTP 網域以提升分流準確度"
+    override val resolveDestinationTitle = "解析目標位址"
+    override val bypassLanTitle = "略過區域網路"
+    override val bypassLanSub = "內部網段與本機位址預設直連"
+    override val bypassLanInCoreTitle = "在核心中略過區域網路"
+    override val ruleSetSourceLabel = "規則集下載來源"
+    override val ruleSetSourceJsDelivr = "jsDelivr CDN 優先"
+    override val ruleSetSourceGithub = "GitHub 直連優先"
+    override val dnsUrlTestSection = "DNS 與延遲測速"
+    override val remoteDnsLabel = "遠端 DNS"
+    override val remoteDnsStrategyLabel = "遠端網域策略"
+    override val directDnsLabel = "直連 DNS"
+    override val directDnsStrategyLabel = "直連網域策略"
+    override val serverDomainStrategyLabel = "伺服器網域策略"
+    override val enableDnsRoutingTitle = "啟用 DNS 路由"
+    override val enableFakeDnsTitle = "啟用 FakeDNS (FakeIP)"
+    override val strategyAuto = "自動"
+    override val strategyPreferIpv4 = "優先 IPv4"
+    override val strategyPreferIpv6 = "優先 IPv6"
+    override val strategyIpv4Only = "僅 IPv4"
+    override val strategyIpv6Only = "僅 IPv6"
+    override val urlTestEndpointLabel = "測速目標 URL"
+    override val testConcurrencyLabel = "批次測速併發數"
+    override val workersSuffix: (Int) -> String = { "$it 併發" }
+    override val aboutSection = "關於 HacBox"
+    override val aboutSubtitle = "純原生 Android 用戶端（Kotlin + Jetpack Compose + sing-box）"
+    override val updateCenterTitle = "軟體與核心更新"
+    override val checkUpdatesShort = "檢查更新"
+    override val updateTabApp = "軟體更新"
+    override val updateTabCore = "核心與規則"
+    override val checkNowBtn = "檢查更新"
+    override val checkingUpdates = "正在檢查更新…"
+    override val upToDateTitle = "已是最新版本"
+    override val newVersionAvailable: (String) -> String = { "發現新版本 v$it" }
+    override val currentVersionLabel = "目前版本"
+    override val latestVersionLabel = "最新版本"
+    override val packageSizeLabel = "安裝包大小"
+    override val releaseNotesLabel = "更新說明"
+    override val downloadAndInstallBtn = "下載更新"
+    override val installDownloadedBtn = "重新啟動並安裝"
+    override val downloadingUpdate = "正在下載更新…"
+    override val downloadCancelled = "已取消下載"
+    override val updatePause = "暫停下載"
+    override val updateResume = "繼續下載"
+    override val updatePaused = "下載已暫停"
+    override val updateReady = "更新已就緒"
+    override val updateVerifying = "正在驗證安裝包"
+    override val updateRetry = "下載中斷，點擊繼續"
+    override val updateViaProxy = "代理"
+    override val updateViaDirect = "直連"
+    override val updateNeverChecked = "尚未檢查更新"
+    override val updateLastChecked = "上次檢查"
+    override val updateTestDownload = "測試下載流程（Debug）"
+    override val updateTestReady = "下載驗證完成"
+    override val installPermissionHint = "請在系統設定中允許 HacBox 安裝未知來源應用程式後返回點擊「重新啟動並安裝」"
+    override val sha256Verified = "SHA-256 校驗通過"
+    override val openGithubReleases = "檢視 GitHub Releases"
+    override val coreUpdateCardTitle = "sing-box 核心"
+    override val ruleSetHotUpdateTitle = "規則集熱更新"
+    override val updateRuleSetsNowBtn = "立即更新規則集"
+    override val directModeLockedHint = "目前為直連模式，請先切回規則或全域模式後再切換出站"
+    override val egressDetecting = "正在偵測出口 IP…"
+    override val egressTapToRetry = "出口偵測失敗 · 點此重試"
+    override val ipTypeResidential = "住宅"
+    override val ipTypeBusiness = "商寬"
+    override val ipTypeEducation = "教育"
+    override val ipTypeDatacenter = "機房"
+    override val ipQualityPrefix = "品質 "
+    override val ipQualityExcellent = "極佳"
+    override val ipQualityGood = "優"
+    override val ipQualityFair = "良"
+    override val ipQualityRisk = "風險"
+    override val orgLabel = "組織"
+    override val egressLocationLabel = "地區"
+    override val egressSourceLabel = "來源"
+    override val egressFullIpLabel = "完整 IP"
+    override val cloudSyncTitle = "跨平台雲端同步"
+    override val cloudSyncSubtitle = "透過 WebDAV 在 Android、Windows 與 macOS 之間同步設定"
+    override val cloudSyncProviderSection = "同步通道"
+    override val cloudSyncProviderNone = "未啟用"
+    override val cloudSyncProviderWebDav = "WebDAV"
+    override val cloudSyncStatusSection = "雲端快照與操作"
+    override val cloudSyncLastSyncLabel = "上次同步"
+    override val cloudSyncNeverSynced = "尚未同步"
+    override val cloudSyncRemoteSnapshotLabel = "雲端備份"
+    override val cloudSyncRemoteEmpty = "雲端尚無備份檔案"
+    override val cloudSyncEncryptedBadge = "AES-256 已加密"
+    override val cloudSyncPlainBadge = "明文 JSON"
+    override val cloudSyncTestBtn = "測試連線"
+    override val cloudSyncInspectBtn = "檢查雲端"
+    override val cloudSyncPushBtn = "上傳到雲端"
+    override val cloudSyncPullBtn = "從雲端拉取"
+    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "已上傳至雲端（$g 訂閱群組 · $p 節點 · $r 規則）" }
+    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "已同步至本機（$g 訂閱群組 · $p 節點 · $r 規則）" }
+    override val cloudSyncTestOk = "連線測試通過"
+    override val cloudSyncPullConfirmTitle = "從雲端覆寫本機設定？"
+    override val cloudSyncPullConfirmBody = "將以雲端快照取代目前裝置的訂閱群組、節點、分流規則與通用設定；本機連接埠、同步憑證與桌面端分應用清單不會互相覆寫。"
+    override val cloudSyncWebDavSection = "WebDAV 伺服器設定"
+    override val cloudSyncWebDavUrlLabel = "WebDAV 目錄網址"
+    override val cloudSyncWebDavUserLabel = "使用者名稱"
+    override val cloudSyncWebDavPassLabel = "應用程式密碼"
+    override val cloudSyncSecuritySection = "安全與檔案"
+    override val cloudSyncPassphraseLabel = "端對端加密口令（選填）"
+    override val cloudSyncPassphraseSet = "已啟用 AES-256-GCM"
+    override val cloudSyncPassphraseNotSet = "未設定（明文）"
+    override val cloudSyncFileNameLabel = "雲端備份檔名"
+    override val cloudSyncScopeHint = "同步項目：訂閱群組、節點、分流規則、DNS 與外觀設定。Android 與桌面端分應用清單按平台隔離儲存，本機連接埠與同步憑證僅留在裝置端。"
+}
+
+object StringsEn : HacBoxStrings {
+    override val tabDashboard = "Dashboard"
+    override val tabProxies = "Proxies"
+    override val tabProfiles = "Profiles"
+    override val tabTools = "Tools"
+    override val save = "Save"
+    override val cancel = "Cancel"
+    override val close = "Close"
+    override val delete = "Delete"
+    override val edit = "Edit"
+    override val copy = "Copy"
+    override val clear = "Clear"
+    override val search = "Search"
+    override val back = "Back"
+    override val timeout = "Timeout"
+    override val never = "Never"
+    override val copiedToClipboard = "Copied to clipboard"
+    override val clipboardEmpty = "Clipboard is empty"
+    override val vpnPermissionDenied = "VPN permission denied"
+    override val modeRule = "Rule"
+    override val modeGlobal = "Global"
+    override val modeDirect = "Direct"
+    override val serviceVpn = "VPN (TUN)"
+    override val serviceProxyOnly = "Proxy Only"
+    override val themeSystem = "System"
+    override val themeLight = "Light"
+    override val themeDark = "Dark"
+    override val langSystem = "System"
+    override val statusConnected = "Connected"
+    override val statusConnecting = "Connecting…"
+    override val statusStopping = "Stopping…"
+    override val statusStandby = "Standby"
+    override val tapToStartTunnel = "Tap button to start tunnel"
+    override val networkSpeed = "Network Speed"
+    override val outboundMode = "Outbound Mode"
+    override val currentOutbound = "Current Outbound"
+    override val noNodeSelectedHint = "No node selected — tap to import or add nodes"
+    override val sessionTraffic = "Session Traffic"
+    override val connections = "Connections"
+    override val tapToInspect = "Tap to inspect"
+    override val coreMemory = "Core Memory"
+    override val goroutinesSuffix = "goroutines"
+    override val localProxy = "Local Proxy"
+    override val lanExposed = "LAN Exposed"
+    override val localOnly = "127.0.0.1 only"
+    override val proxiesTitle = "Proxies"
+    override val nodesCount: (Int) -> String = { "$it nodes" }
+    override val filterNodesPlaceholder = "Search nodes…"
+    override val noNodesYet = "No nodes"
+    override val noNodesHint = "Import a subscription or add nodes in Profiles"
+    override val importFromClipboard = "Import from Clipboard"
+    override val sortByLatency = "Sort by Latency"
+    override val sortByName = "Sort by Name"
+    override val defaultOrder = "Default Order"
+    override val clearTestResults = "Clear Test Results"
+    override val deleteTimedOutNodes = "Delete Timed-out"
+    override val testLatency = "Test Latency"
+    override val editProfile = "Edit"
+    override val copyShareLink = "Copy Link"
+    override val importedNodes: (Int) -> String = { "Imported $it node(s)" }
+    override val noValidNodesInClipboard = "No valid nodes in clipboard"
+    override val profilesTitle = "Profiles"
+    override val profilesSubtitle = ""
+    override val clipboardBtn = "Clipboard"
+    override val subscriptionTag = "Subscription"
+    override val localGroupTag = "Local"
+    override val updatedPrefix = "Updated "
+    override val expirePrefix = "Exp "
+    override val addSubscriptionTitle = "Add from URL"
+    override val newLocalGroupTitle = "New Group"
+    override val subscriptionTab = "Subscription"
+    override val localGroupTab = "Local"
+    override val nameLabel = "Name"
+    override val subUrlLabel = "Subscription URL"
+    override val fetchAndAdd = "Add"
+    override val createBtn = "Create"
+    override val groupCreated = "Group created"
+    override val manageProfiles = "Manage Profiles"
+    override val manageAndSortTitle = "Manage & Reorder"
+    override val selectAll = "Select All"
+    override val selectedCountLabel: (Int) -> String = { "$it selected" }
+    override val done = "Done"
+    override val rename = "Rename"
+    override val editSubscriptionTitle = "Edit Subscription"
+    override val editGroupTitle = "Edit Group"
+    override val autoUpdateTitle = "Auto-Update"
+    override val autoUpdateIntervalLabel = "Update Interval (hours)"
+    override val autoUpdateIntervalHint = "Enter 1 – 720 hours"
+    override val autoUpdateBadge: (Int) -> String = { h ->
+        if (h % 24 == 0 && h >= 24) "Auto ${h / 24}d" else "Auto ${h}h"
+    }
+    override val customUserAgentLabel = "Custom User-Agent"
+    override val defaultUaPlaceholder = "Leave blank for default UA (Clash / NekoBox)"
+    override val defaultOption = "Default"
+    override val groupSavedMsg = "Profile saved"
+    override val updateSubscription = "Update"
+    override val copySubLink = "Copy Link"
+    override val usedLabel = "Used "
+    override val remainingLabel = "Left "
+    override val unlimitedTraffic = "Unlimited"
+    override val activeProfileBadge = "Active"
+    override val neverExpire = "No expiry"
+    override val deleteSelected: (Int) -> String = { "Delete ($it)" }
+    override val noProfilesYet = "No profiles"
+    override val noProfilesHint = "Tap + in the top right to add a subscription or import nodes"
+    override val accentColorNames = listOf("Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite")
+    override val followSystemColor = "System"
+    override val standardDark = "Standard"
+    override val pureBlackOption = "Pure Black"
+    override val subscriptionAdded: (Int) -> String = { "Added ($it nodes)" }
+    override val subscriptionAddedNamed: (String, Int) -> String = { name, n -> "Imported \"$name\" ($n nodes)" }
+    override val importingSubscription = "Importing subscription from clipboard…"
+    override val subscriptionUpdated: (String, Int) -> String = { name, n -> "Updated $name ($n nodes)" }
+    override val subscriptionFailed: (String) -> String = { "Update failed: $it" }
+    override val toolsTitle = "Tools"
+    override val toolsSubtitle = ""
+    override val activeConnectionsTitle = "Connections"
+    override val activeConnectionsSub: (Int) -> String = { "$it" }
+    override val coreLogsTitle = "Logs"
+    override val coreLogsSub: (Int) -> String = { "$it" }
+    override val routingRulesTitle = "Routing Rules"
+    override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
+    override val perAppProxyTitle = "Per-App Proxy"
+    override val perAppDisabledSub = "Off"
+    override val perAppBypassSub: (Int) -> String = { "Bypass $it" }
+    override val perAppAllowSub: (Int) -> String = { "Allow $it" }
+    override val settingsAppearanceTitle = "Settings"
+    override val settingsAppearanceSub = ""
+    override val appVersionTitle = "App Version"
+    override val coreRuntimeTitle = "Proxy Core"
+    override val connectionsWithCount: (Int) -> String = { "Connections ($it)" }
+    override val filterConnectionsPlaceholder = "Filter host, app package, outbound…"
+    override val noActiveConnections = "No active connections"
+    override val rulePrefix = "Rule: "
+    override val coreLogsPageTitle = "Core Logs"
+    override val levelAll = "ALL"
+    override val noLogOutput = "No log output yet"
+    override val routingRulesPageTitle = "Routing Rules"
+    override val unnamedRule = "Unnamed Rule"
+    override val noMatchCriteria = "No match criteria"
+    override val newRoutingRule = "New Routing Rule"
+    override val editRoutingRule = "Edit Routing Rule"
+    override val ruleNameLabel = "Rule Name"
+    override val domainSuffixesLabel = "Domain Suffixes (comma separated)"
+    override val exactDomainsLabel = "Exact Domains"
+    override val domainKeywordsLabel = "Domain Keywords"
+    override val ipCidrsLabel = "IP CIDRs (e.g. 10.0.0.0/8)"
+    override val ruleSetsLabel = "Rule-Set Tags (e.g. geosite-cn, geoip-cn)"
+    override val portsLabel = "Ports (e.g. 443, 80)"
+    override val networkAny = "Any"
+    override val outboundDirectLabel = "DIRECT"
+    override val outboundProxyLabel = "PROXY"
+    override val outboundBlockLabel = "BLOCK"
+    override val updateRuleSets = "Update Rule-Sets"
+    override val updatingRuleSets = "Updating rule-sets…"
+    override val ruleSetsUpdated: (Int) -> String = { "Updated $it rule-sets" }
+    override val ruleSetsUpdateFailed: (String) -> String = { "Rule-set update failed: $it" }
+    override val resetDefaultRules = "Reset Default Rules"
+    override val defaultRulesRestored = "Restored default routing rules"
+    override val presetPrivateTitle = "Private & LAN Direct"
+    override val presetBlockAdsTitle = "Block Ads & Trackers"
+    override val presetBlockQuicTitle = "Block QUIC (UDP 443)"
+    override val presetTelegramTitle = "Telegram Proxy"
+    override val presetAiTitle = "AI Services (ChatGPT / Claude / Gemini)"
+    override val presetCnDomainsTitle = "China Direct Domains (Douyin / Xiaohongshu / etc.)"
+    override val presetNonCnDomainsTitle = "Global Non-CN Domains"
+    override val presetCnIpsTitle = "China Direct IPs"
+    override val perAppPageTitle = "Per-App Proxy"
+    override val enablePerAppRouting = "Enable Per-App Routing"
+    override val appsSelectedCount: (Int) -> String = { "$it apps selected" }
+    override val bypassSelected = "Bypass Selected"
+    override val proxySelectedOnly = "Proxy Selected Only"
+    override val systemApps = "System"
+    override val searchAppsPlaceholder = "Search installed apps…"
+    override val appListPermTitle = "App List Permission Required"
+    override val appListPermDesc = "Your system is blocking access to installed apps, so third-party apps cannot be listed here. Grant the \"Read installed apps\" permission or enable it in system app settings."
+    override val appListPermRequestBtn = "Request Permission"
+    override val appListPermSettingsBtn = "Open App Settings"
+    override val appListPermLaterBtn = "Later"
+    override val newNodeTitle = "New Node"
+    override val editNodeTitle = "Edit Node"
+    override val remarkLabel = "Remark / Name"
+    override val protocolLabel = "Protocol"
+    override val serverAddressLabel = "Server Address"
+    override val portLabel = "Port"
+    override val protocolCredentialsTitle = "Protocol Credentials"
+    override val transportTitle = "Transport"
+    override val transportTypeLabel = "Transport Type"
+    override val tlsRealityTitle = "TLS & REALITY"
+    override val enableTls = "Enable TLS"
+    override val allowInsecureCert = "Allow Insecure Certificate"
+    override val enableReality = "Enable REALITY"
+    override val fullSingBoxJsonLabel = "Full sing-box v1.14+ JSON"
+    override val configPreviewTitle = "sing-box v1.14.6 Config"
+    override val validSingBoxConfig = "Valid sing-box v1.14.6 config!"
+    override val configErrorPrefix = "Error: "
+    override val settingsTitle = "Settings"
+    override val appearanceSection = "Appearance & Language"
+    override val languageLabel = "Language"
+    override val navBarHapticsTitle = "Navigation Bar Haptics"
+    override val proxyFloatingTestFabTitle = "Floating Speed Test Button"
+    override val dynamicColorTitle = "Material You Dynamic Color"
+    override val dynamicColorSub = "Use wallpaper palette (off for FlClash pure white)"
+    override val pureBlackTitle = "Pure Black Dark Mode"
+    override val pureBlackSub = "OLED-friendly true black background"
+    override val themeAccentLabel = "Theme Accent"
+    override val coreTunnelSection = "Core & Tunnel"
+    override val inboundSection = "Inbound Settings"
+    override val routeSection = "Route Settings"
+    override val dnsSection = "DNS Settings"
+    override val urlTestSection = "URL Test"
+    override val serviceModeLabelTitle = "Service Mode"
+    override val mixedProxyPort = "Mixed Proxy Port"
+    override val appendHttpProxyTitle = "Append HTTP Proxy to VPN"
+    override val strictRouteTitle = "Strict Route"
+    override val tunMtuLabel = "TUN MTU"
+    override val tunStackLabel = "TUN Stack"
+    override val allowLanTitle = "Allow LAN Connections"
+    override val allowLanSub = "Bind mixed proxy to 0.0.0.0"
+    override val enableIpv6Title = "Enable IPv6"
+    override val enableIpv6Sub = "Route IPv6 through TUN & prefer dual-stack"
+    override val ipv6ModeLabel = "IPv6 Mode"
+    override val ipv6Disable = "Disable"
+    override val ipv6Enable = "Enable"
+    override val ipv6Prefer = "Prefer"
+    override val ipv6Only = "Only"
+    override val trafficSniffTitle = "Traffic Sniffing"
+    override val trafficSniffSub = "Sniff TLS/HTTP domain for accurate routing"
+    override val resolveDestinationTitle = "Resolve Destination"
+    override val bypassLanTitle = "Bypass LAN"
+    override val bypassLanSub = "Send local subnets direct"
+    override val bypassLanInCoreTitle = "Bypass LAN in Core"
+    override val ruleSetSourceLabel = "Rule-Set Source"
+    override val ruleSetSourceJsDelivr = "jsDelivr CDN First"
+    override val ruleSetSourceGithub = "GitHub Raw First"
+    override val dnsUrlTestSection = "DNS & URL Test"
+    override val remoteDnsLabel = "Remote DNS"
+    override val remoteDnsStrategyLabel = "Remote Domain Strategy"
+    override val directDnsLabel = "Direct DNS"
+    override val directDnsStrategyLabel = "Direct Domain Strategy"
+    override val serverDomainStrategyLabel = "Server Domain Strategy"
+    override val enableDnsRoutingTitle = "Enable DNS Routing"
+    override val enableFakeDnsTitle = "Enable FakeDNS (FakeIP)"
+    override val strategyAuto = "Auto"
+    override val strategyPreferIpv4 = "Prefer IPv4"
+    override val strategyPreferIpv6 = "Prefer IPv6"
+    override val strategyIpv4Only = "IPv4 Only"
+    override val strategyIpv6Only = "IPv6 Only"
+    override val urlTestEndpointLabel = "URL Test Endpoint"
+    override val testConcurrencyLabel = "Test Concurrency"
+    override val workersSuffix: (Int) -> String = { "$it workers" }
+    override val aboutSection = "About HacBox"
+    override val aboutSubtitle = "Native Android (Kotlin + Jetpack Compose + sing-box)"
+    override val updateCenterTitle = "Software & Core Updates"
+    override val checkUpdatesShort = "Check Updates"
+    override val updateTabApp = "App Update"
+    override val updateTabCore = "Core & Rules"
+    override val checkNowBtn = "Check for Updates"
+    override val checkingUpdates = "Checking for updates…"
+    override val upToDateTitle = "You're up to date"
+    override val newVersionAvailable: (String) -> String = { "New version v$it available" }
+    override val currentVersionLabel = "Installed"
+    override val latestVersionLabel = "Latest"
+    override val packageSizeLabel = "Package Size"
+    override val releaseNotesLabel = "Release Notes"
+    override val downloadAndInstallBtn = "Download Update"
+    override val installDownloadedBtn = "Restart & Install"
+    override val downloadingUpdate = "Downloading update…"
+    override val downloadCancelled = "Download cancelled"
+    override val updatePause = "Pause Download"
+    override val updateResume = "Resume Download"
+    override val updatePaused = "Download paused"
+    override val updateReady = "Update ready"
+    override val updateVerifying = "Verifying update"
+    override val updateRetry = "Download interrupted; tap to resume"
+    override val updateViaProxy = "Proxy"
+    override val updateViaDirect = "Direct"
+    override val updateNeverChecked = "Not checked yet"
+    override val updateLastChecked = "Last checked"
+    override val updateTestDownload = "Test download (Debug)"
+    override val updateTestReady = "Download test completed"
+    override val installPermissionHint = "Enable 'Install unknown apps' for HacBox in system settings, then tap Restart & Install."
+    override val sha256Verified = "SHA-256 verified"
+    override val openGithubReleases = "View GitHub Releases"
+    override val coreUpdateCardTitle = "sing-box Core"
+    override val ruleSetHotUpdateTitle = "Rule-Set Hot Update"
+    override val updateRuleSetsNowBtn = "Update Rule-Sets Now"
+    override val directModeLockedHint = "Direct mode is active — switch to Rule or Global to select an outbound"
+    override val egressDetecting = "Detecting egress IP…"
+    override val egressTapToRetry = "Check failed · tap to retry"
+    override val ipTypeResidential = "Residential"
+    override val ipTypeBusiness = "Business"
+    override val ipTypeEducation = "Education"
+    override val ipTypeDatacenter = "Datacenter"
+    override val ipQualityPrefix = "Quality "
+    override val ipQualityExcellent = "Clean"
+    override val ipQualityGood = "Good"
+    override val ipQualityFair = "Fair"
+    override val ipQualityRisk = "Risk"
+    override val orgLabel = "Org"
+    override val egressLocationLabel = "Region"
+    override val egressSourceLabel = "Source"
+    override val egressFullIpLabel = "Full IP"
+    override val cloudSyncTitle = "Cloud Sync"
+    override val cloudSyncSubtitle = "Sync configs across Android, Windows & macOS via WebDAV"
+    override val cloudSyncProviderSection = "Sync Provider"
+    override val cloudSyncProviderNone = "Off"
+    override val cloudSyncProviderWebDav = "WebDAV"
+    override val cloudSyncStatusSection = "Remote Snapshot & Actions"
+    override val cloudSyncLastSyncLabel = "Last Sync"
+    override val cloudSyncNeverSynced = "Never synced"
+    override val cloudSyncRemoteSnapshotLabel = "Cloud Backup"
+    override val cloudSyncRemoteEmpty = "No backup file found in cloud yet"
+    override val cloudSyncEncryptedBadge = "AES-256 Encrypted"
+    override val cloudSyncPlainBadge = "Plaintext JSON"
+    override val cloudSyncTestBtn = "Test"
+    override val cloudSyncInspectBtn = "Inspect"
+    override val cloudSyncPushBtn = "Push to Cloud"
+    override val cloudSyncPullBtn = "Pull to Device"
+    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "Pushed to cloud ($g groups · $p nodes · $r rules)" }
+    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "Synced from cloud ($g groups · $p nodes · $r rules)" }
+    override val cloudSyncTestOk = "Connection verified"
+    override val cloudSyncPullConfirmTitle = "Overwrite local config from cloud?"
+    override val cloudSyncPullConfirmBody = "Your local subscription groups, nodes, routing rules, and shared settings will be replaced by the cloud snapshot. Local ports, sync credentials, and per-OS app lists remain isolated."
+    override val cloudSyncWebDavSection = "WebDAV Server Setup"
+    override val cloudSyncWebDavUrlLabel = "WebDAV Directory URL"
+    override val cloudSyncWebDavUserLabel = "Username"
+    override val cloudSyncWebDavPassLabel = "App Password"
+    override val cloudSyncSecuritySection = "Encryption & File"
+    override val cloudSyncPassphraseLabel = "End-to-End Passphrase (Optional)"
+    override val cloudSyncPassphraseSet = "AES-256-GCM Enabled"
+    override val cloudSyncPassphraseNotSet = "Not set (plaintext)"
+    override val cloudSyncFileNameLabel = "Backup File Name"
+    override val cloudSyncScopeHint = "Syncs groups, nodes, routing rules, DNS, and theme settings. Per-app lists are stored per OS, while local ports and sync credentials never leave this device."
+}
+
+fun resolveStrings(language: AppLanguage): HacBoxStrings = when (language) {
+    AppLanguage.ZH_CN -> StringsZhCn
+    AppLanguage.ZH_TW -> StringsZhTw
+    AppLanguage.EN -> StringsEn
+    AppLanguage.SYSTEM -> {
+        val locale = Locale.getDefault()
+        if (locale.language.equals("zh", ignoreCase = true)) {
+            val country = locale.country.uppercase(Locale.US)
+            val script = locale.script.uppercase(Locale.US)
+            if (script == "HANT" || country in setOf("TW", "HK", "MO")) StringsZhTw else StringsZhCn
+        } else {
+            StringsEn
+        }
+    }
+}
+
+val LocalStrings = staticCompositionLocalOf<HacBoxStrings> { StringsZhCn }

@@ -1,0 +1,1148 @@
+package com.hacrubin.hacbox.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.hacrubin.hacbox.data.db.ProxyProfileEntity
+import com.hacrubin.hacbox.data.model.AppLanguage
+import com.hacrubin.hacbox.data.model.OutboundGroupSnapshot
+import com.hacrubin.hacbox.data.model.PolicyGroupDto
+import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
+import com.hacrubin.hacbox.ui.components.FlCard
+import com.hacrubin.hacbox.ui.components.HacGlyph
+import com.hacrubin.hacbox.ui.components.HacHaptics
+import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
+import com.hacrubin.hacbox.ui.components.PrismMenuAction
+import com.hacrubin.hacbox.ui.components.PrismMotion
+import com.hacrubin.hacbox.ui.components.PrismPopoverMenu
+import com.hacrubin.hacbox.ui.components.prismCombinedPressable
+import com.hacrubin.hacbox.ui.components.prismPressable
+import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
+import com.hacrubin.hacbox.ui.i18n.LocalStrings
+import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
+import com.hacrubin.hacbox.ui.theme.MonoMetricStyle
+
+data class PolicyCandidateUi(
+    val targetTag: String,
+    val displayName: String,
+    val badgeText: String,
+    val badgeTone: PillTone,
+    val subLine: String,
+    val latencyMs: Int,
+    val isBuiltIn: Boolean,
+    val isDirect: Boolean,
+    val isBlock: Boolean,
+    val profile: ProxyProfileEntity? = null,
+)
+
+enum class PillTone {
+    NEUTRAL,
+    INSET,
+    PRIMARY,
+    GREEN,
+    RED,
+}
+
+data class PolicyGroupDisplayModel(
+    val tag: String,
+    val displayName: String,
+    val type: String, // selector | urltest | fallback
+    val typePillText: String,
+    val selectable: Boolean,
+    val selectedTag: String,
+    val resolvedName: String,
+    val chainText: String,
+    val dotTone: PillTone,
+    val resolvedLatencyMs: Int,
+    val candidates: List<PolicyCandidateUi>,
+    val persisted: PolicyGroupDto?,
+    val isPrimary: Boolean = false,
+    val ruleCount: Int = 0,
+)
+
+@Composable
+internal fun TinyPolicyPill(
+    text: String,
+    tone: PillTone = PillTone.NEUTRAL,
+    modifier: Modifier = Modifier,
+) {
+    val surfaces = LocalPrismSurfaces.current
+    val primary = MaterialTheme.colorScheme.primary
+    val (bg, fg) = when (tone) {
+        PillTone.PRIMARY -> primary.copy(alpha = if (surfaces.isDark) 0.20f else 0.11f) to primary
+        PillTone.GREEN -> {
+            val c = if (surfaces.isDark) Color(0xFF4CD964) else Color(0xFF1F9D45)
+            c.copy(alpha = if (surfaces.isDark) 0.18f else 0.10f) to c
+        }
+        PillTone.RED -> {
+            val c = if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFD93025)
+            c.copy(alpha = if (surfaces.isDark) 0.18f else 0.10f) to c
+        }
+        PillTone.INSET -> surfaces.inset to MaterialTheme.colorScheme.onSurfaceVariant
+        PillTone.NEUTRAL -> surfaces.block to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(6.dp),
+        color = bg,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.15.sp,
+            ),
+            color = fg,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+internal fun isEnglishLanguage(language: AppLanguage): Boolean =
+    language == AppLanguage.EN
+
+internal fun buildPolicyGroupDisplayModels(
+    persistedGroups: List<PolicyGroupDto>,
+    runtimeGroups: List<OutboundGroupSnapshot>,
+    profiles: List<ProxyProfileEntity>,
+    decodeConfig: (ProxyProfileEntity) -> ProxyConfig,
+    stripEmojis: Boolean,
+    isEnglish: Boolean,
+    activeSubGroupId: Long,
+    ruleCountByGroupTag: Map<String, Int> = emptyMap(),
+): List<PolicyGroupDisplayModel> {
+    val profileById = profiles.associateBy { it.id }
+    val persistedByTag = persistedGroups.associateBy { it.tag }
+    val runtimeByTag = runtimeGroups.associateBy { it.tag }
+
+    val orderedTags = linkedSetOf<String>()
+    runtimeGroups.forEach { orderedTags += it.tag }
+    persistedGroups.filterNot { it.hidden }.forEach { orderedTags += it.tag }
+
+    fun displayTag(raw: String): String = when (raw.lowercase()) {
+        "direct" -> if (isEnglish) "Direct" else "直连"
+        "block", "reject" -> if (isEnglish) "Reject" else "拦截"
+        else -> stripLeadingGroupEmoji(raw, stripEmojis)
+    }
+
+    fun refToTag(ref: String): String {
+        val r = ref.trim()
+        return when {
+            r.equals("direct", true) -> "direct"
+            r.equals("block", true) || r.equals("reject", true) -> "block"
+            r.startsWith("pg:") -> r.removePrefix("pg:").trim()
+            r.startsWith("node:") -> r.removePrefix("node:").trim().toLongOrNull()?.let { "node_$it" } ?: r
+            else -> r
+        }
+    }
+
+    fun expandOfflineMembers(dto: PolicyGroupDto): List<String> {
+        val out = linkedSetOf<String>()
+        dto.memberRefs.forEach { ref ->
+            val tag = refToTag(ref)
+            if (tag.isNotBlank() && tag != dto.tag) {
+                if (tag.startsWith("node_")) {
+                    val pid = tag.removePrefix("node_").toLongOrNull()
+                    if (pid != null && profileById.containsKey(pid)) out += tag
+                } else {
+                    out += tag
+                }
+            }
+        }
+        if (dto.includeAllNodes || dto.sourceGroupIds.isNotEmpty()) {
+            val incRe = dto.includeRegex.trim().takeIf { it.isNotEmpty() }?.let { runCatching { Regex(it) }.getOrNull() }
+            val excRe = dto.excludeRegex.trim().takeIf { it.isNotEmpty() }?.let { runCatching { Regex(it) }.getOrNull() }
+            val allowedGroups = dto.sourceGroupIds.mapNotNull { gid ->
+                when {
+                    gid == -1L && activeSubGroupId > 0L -> activeSubGroupId
+                    gid > 0L -> gid
+                    else -> null
+                }
+            }.toSet()
+            profiles.forEach { p ->
+                if (p.protocolEnum == ProxyProtocol.CUSTOM) return@forEach
+                if (allowedGroups.isNotEmpty() && p.groupId !in allowedGroups) return@forEach
+                if (incRe != null && !incRe.containsMatchIn(p.name)) return@forEach
+                if (excRe != null && excRe.containsMatchIn(p.name)) return@forEach
+                out += "node_${p.id}"
+            }
+        }
+        return out.toList()
+    }
+
+    fun nameForCompiledTag(tag: String): String {
+        if (tag.equals("direct", true) || tag.equals("block", true)) return displayTag(tag)
+        val pid = tag.removePrefix("node_").toLongOrNull()
+        if (pid != null) {
+            val p = profileById[pid]
+            if (p != null) return stripLeadingGroupEmoji(p.name, stripEmojis)
+        }
+        return displayTag(tag)
+    }
+
+    fun formatChainSummary(cfg: ProxyConfig): String {
+        if (cfg.chainHops.isEmpty()) return ""
+        val missing = if (isEnglish) "Missing node" else "已失效节点"
+        return cfg.chainHops.joinToString(" → ") { hop ->
+            val t = hop.trim()
+            when {
+                t.startsWith("node:") -> t.removePrefix("node:").toLongOrNull()
+                    ?.let { profileById[it]?.name }
+                    ?.let { stripLeadingGroupEmoji(it, stripEmojis) }
+                    ?: missing
+                t.startsWith("pg:") -> displayTag(t.removePrefix("pg:"))
+                else -> displayTag(t)
+            }
+        }
+    }
+
+    fun cachedDelayForMember(memberTag: String): Int {
+        val pid = memberTag.removePrefix("node_").toLongOrNull() ?: return -1
+        return profileById[pid]?.latencyMs ?: -1
+    }
+
+    fun pickOfflineSelected(dto: PolicyGroupDto, members: List<String>): String {
+        if (members.isEmpty()) return ""
+        return when (dto.type.lowercase()) {
+            "urltest" -> members
+                .filter { cachedDelayForMember(it) > 0 }
+                .minByOrNull { cachedDelayForMember(it) }
+                ?: members.first()
+            "fallback" -> members.firstOrNull { cachedDelayForMember(it) > 0 }
+                ?: members.first()
+            else -> refToTag(dto.selected).takeIf { it.isNotBlank() && it in members }
+                ?: members.first()
+        }
+    }
+
+    fun resolveChain(startTag: String, depth: Int = 0): Pair<List<String>, Int> {
+        if (depth > 5) return listOf(startTag) to -1
+        val rt = runtimeByTag[startTag]
+        if (rt != null) {
+            val chain = rt.chain.ifEmpty { listOfNotNull(rt.selected.takeIf { it.isNotBlank() }) }
+            val leaf = chain.lastOrNull().orEmpty()
+            val delay = if (rt.delayMs >= 0) {
+                rt.delayMs
+            } else {
+                leaf.removePrefix("node_").toLongOrNull()?.let { profileById[it]?.latencyMs } ?: -1
+            }
+            return chain to delay
+        }
+        val dto = persistedByTag[startTag]
+        if (dto != null) {
+            val members = expandOfflineMembers(dto)
+            val chosen = pickOfflineSelected(dto, members)
+            if (chosen.isBlank()) return emptyList<String>() to -1
+            if (persistedByTag.containsKey(chosen) || runtimeByTag.containsKey(chosen)) {
+                val (sub, d) = resolveChain(chosen, depth + 1)
+                return (listOf(chosen) + sub) to d
+            }
+            val delay = chosen.removePrefix("node_").toLongOrNull()?.let { profileById[it]?.latencyMs } ?: -1
+            return listOf(chosen) to delay
+        }
+        val delay = startTag.removePrefix("node_").toLongOrNull()?.let { profileById[it]?.latencyMs } ?: -1
+        return listOf(startTag) to delay
+    }
+
+    fun formatTypeLabel(type: String, intervalSec: Int): String = when (type.lowercase()) {
+        "urltest" -> {
+            val mins = (intervalSec.takeIf { it > 0 } ?: 600) / 60
+            val base = if (isEnglish) "Auto" else "自动"
+            if (mins > 0) "$base ${mins}m" else base
+        }
+        "fallback" -> if (isEnglish) "Fallback" else "备选"
+        else -> if (isEnglish) "Manual" else "手动"
+    }
+
+    return orderedTags.mapIndexed { idx, tag ->
+        val rt = runtimeByTag[tag]
+        val dto = persistedByTag[tag]
+        val gType = (rt?.type ?: dto?.type ?: "selector").lowercase()
+        val selectable = rt?.selectable ?: (gType == "selector")
+        val memberTags = rt?.all ?: dto?.let(::expandOfflineMembers).orEmpty()
+        val selectedTag = rt?.selected?.takeIf { it.isNotBlank() }
+            ?: dto?.let { pickOfflineSelected(it, memberTags) }
+            ?: memberTags.firstOrNull().orEmpty()
+
+        val (resolvedChainTags, resolvedDelay) = resolveChain(tag)
+        val leafTag = resolvedChainTags.lastOrNull().orEmpty()
+        val resolvedName = if (leafTag.isNotBlank()) nameForCompiledTag(leafTag) else (if (isEnglish) "Unassigned" else "未选择")
+        // Accordion subtitle shows ONLY the group's direct selection (no redundant `→ leaf` chain).
+        val directSelectedName = if (selectedTag.isNotBlank()) nameForCompiledTag(selectedTag) else resolvedName
+        val chainText = directSelectedName
+        val dotTone = when {
+            leafTag.equals("direct", true) -> PillTone.GREEN
+            leafTag.equals("block", true) -> PillTone.RED
+            else -> PillTone.PRIMARY
+        }
+
+        val candidates = memberTags.map { mTag ->
+            val isDirect = mTag.equals("direct", true)
+            val isBlock = mTag.equals("block", true) || mTag.equals("reject", true)
+            val isSubGroup = runtimeByTag.containsKey(mTag) || persistedByTag.containsKey(mTag)
+            val pid = mTag.removePrefix("node_").toLongOrNull()
+            val profile = pid?.let { profileById[it] }
+            val rtDelay = rt?.delays?.get(mTag)
+            when {
+                isDirect -> PolicyCandidateUi(
+                    targetTag = "direct",
+                    displayName = displayTag("direct"),
+                    badgeText = "DIRECT",
+                    badgeTone = PillTone.GREEN,
+                    subLine = "",
+                    latencyMs = -1,
+                    isBuiltIn = true,
+                    isDirect = true,
+                    isBlock = false,
+                )
+                isBlock -> PolicyCandidateUi(
+                    targetTag = "block",
+                    displayName = displayTag("block"),
+                    badgeText = "REJECT",
+                    badgeTone = PillTone.RED,
+                    subLine = "",
+                    latencyMs = -1,
+                    isBuiltIn = true,
+                    isDirect = false,
+                    isBlock = true,
+                )
+                isSubGroup -> {
+                    val subRt = runtimeByTag[mTag]
+                    val subDto = persistedByTag[mTag]
+                    val subType = (subRt?.type ?: subDto?.type ?: "selector").lowercase()
+                    val (subChain, subDelay) = resolveChain(mTag)
+                    val subLeaf = subChain.lastOrNull()?.let(::nameForCompiledTag).orEmpty()
+                    PolicyCandidateUi(
+                        targetTag = mTag,
+                        displayName = displayTag(mTag),
+                        badgeText = when (subType) {
+                            "urltest" -> "AUTO"
+                            "fallback" -> "FALLBACK"
+                            else -> "GROUP"
+                        },
+                        badgeTone = PillTone.NEUTRAL,
+                        subLine = subLeaf,
+                        latencyMs = rtDelay ?: subDelay,
+                        isBuiltIn = false,
+                        isDirect = false,
+                        isBlock = false,
+                    )
+                }
+                profile != null -> {
+                    val isChain = profile.protocolEnum == ProxyProtocol.CHAIN
+                    val cfg = if (isChain) decodeConfig(profile) else null
+                    val subLine = if (isChain && cfg != null) {
+                        formatChainSummary(cfg)
+                    } else {
+                        "${profile.server}:${profile.serverPort}"
+                    }
+                    PolicyCandidateUi(
+                        targetTag = mTag,
+                        displayName = stripLeadingGroupEmoji(profile.name, stripEmojis),
+                        badgeText = if (isChain) "CHAIN" else profile.protocolEnum.shortTag,
+                        badgeTone = PillTone.NEUTRAL,
+                        subLine = subLine,
+                        latencyMs = rtDelay ?: profile.latencyMs,
+                        isBuiltIn = false,
+                        isDirect = false,
+                        isBlock = false,
+                        profile = profile,
+                    )
+                }
+                else -> PolicyCandidateUi(
+                    targetTag = mTag,
+                    displayName = displayTag(mTag),
+                    badgeText = "OUT",
+                    badgeTone = PillTone.NEUTRAL,
+                    subLine = "",
+                    latencyMs = rtDelay ?: -1,
+                    isBuiltIn = false,
+                    isDirect = false,
+                    isBlock = false,
+                )
+            }
+        }
+
+        PolicyGroupDisplayModel(
+            tag = tag,
+            displayName = displayTag(tag),
+            type = gType,
+            typePillText = formatTypeLabel(gType, dto?.intervalSec ?: 600),
+            selectable = selectable,
+            selectedTag = selectedTag,
+            resolvedName = resolvedName,
+            chainText = chainText,
+            dotTone = dotTone,
+            resolvedLatencyMs = resolvedDelay,
+            candidates = candidates,
+            persisted = dto,
+            isPrimary = idx == 0,
+            ruleCount = ruleCountByGroupTag[tag] ?: 0,
+        )
+    }
+}
+
+/**
+ * Monochrome-first Accordion Policy Groups view (zero Tabs layout, zero color soup, zero ripples).
+ */
+@Composable
+internal fun PolicyGroupsContent(
+    models: List<PolicyGroupDisplayModel>,
+    isCoreRunning: Boolean,
+    isDirectMode: Boolean,
+    gridColumns: Int,
+    searchQuery: String,
+    testingGroupTags: Set<String>,
+    testingProfileIds: Set<Long>,
+    expandedGroupTags: Set<String>,
+    focusedGroupTag: String?,
+    contentTopPadding: Dp,
+    contentBottomPadding: Dp,
+    isEnglish: Boolean,
+    onHeaderBlurNeededChanged: (Boolean) -> Unit,
+    onToggleExpanded: (String) -> Unit,
+    onSelectOutbound: (groupTag: String, targetTag: String) -> Unit,
+    onTestGroup: (groupTag: String) -> Unit,
+    onApplyTemplate: () -> Unit,
+    onCreateGroup: () -> Unit,
+    onEditGroup: (PolicyGroupDto) -> Unit,
+    onDeleteGroup: (PolicyGroupDto) -> Unit,
+    onTestSingleProfile: (ProxyProfileEntity) -> Unit,
+    onEditProfile: (ProxyProfileEntity) -> Unit,
+    onCopyShareLink: (ProxyProfileEntity) -> Unit,
+    onDeleteProfile: (ProxyProfileEntity) -> Unit,
+    onDirectModeTapHint: () -> Unit,
+) {
+    val surfaces = LocalPrismSurfaces.current
+    val view = LocalView.current
+
+    if (models.isEmpty()) {
+        LaunchedEffect(Unit) { onHeaderBlurNeededChanged(false) }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                    start = 24.dp,
+                    end = 24.dp,
+                    top = contentTopPadding + 32.dp,
+                    bottom = contentBottomPadding,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            FlCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 26.dp,
+                contentPadding = PaddingValues(24.dp),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = surfaces.block,
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            HacIcon(
+                                glyph = HacGlyph.Route,
+                                size = 21.dp,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = if (isEnglish) "No Policy Groups" else "暂无策略组",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .prismPressable(scaleDown = 0.94f) {
+                                    HacHaptics.actionConfirm(view)
+                                    onApplyTemplate()
+                                },
+                        ) {
+                            Text(
+                                text = if (isEnglish) "Use Preset" else "启用默认模板",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = surfaces.block,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .prismPressable(scaleDown = 0.94f) {
+                                    HacHaptics.selectTick(view)
+                                    onCreateGroup()
+                                },
+                        ) {
+                            Text(
+                                text = if (isEnglish) "New Group" else "新建策略组",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val filteredModels = remember(models, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            models
+        } else {
+            models.mapNotNull { m ->
+                if (m.displayName.lowercase().contains(q) || m.tag.lowercase().contains(q)) {
+                    m
+                } else {
+                    val matched = m.candidates.filter {
+                        it.displayName.lowercase().contains(q) || it.badgeText.lowercase().contains(q)
+                    }
+                    if (matched.isNotEmpty()) m.copy(candidates = matched) else null
+                }
+            }
+        }
+    }
+
+    val effectiveCols = gridColumns.coerceIn(1, 2)
+    val listState = rememberLazyListState()
+    val canScrollBack by remember(listState) { derivedStateOf { listState.canScrollBackward } }
+    LaunchedEffect(canScrollBack) { onHeaderBlurNeededChanged(canScrollBack) }
+    LaunchedEffect(focusedGroupTag, filteredModels.size) {
+        if (!focusedGroupTag.isNullOrBlank()) {
+            val idx = filteredModels.indexOfFirst { it.tag == focusedGroupTag }
+            if (idx >= 0) {
+                listState.animateScrollToItem(idx)
+            }
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = contentTopPadding,
+            bottom = contentBottomPadding,
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .prismVerticalOverscroll(),
+    ) {
+        items(filteredModels, key = { it.tag }) { group ->
+            val expanded = searchQuery.isNotBlank() || expandedGroupTags.contains(group.tag)
+            val isTesting = testingGroupTags.contains(group.tag)
+            PolicyAccordionCard(
+                group = group,
+                expanded = expanded,
+                isTesting = isTesting,
+                testingProfileIds = testingProfileIds,
+                isCoreRunning = isCoreRunning,
+                isDirectMode = isDirectMode,
+                columns = effectiveCols,
+                isEnglish = isEnglish,
+                modifier = Modifier.animateItem(
+                    fadeInSpec = tween(220),
+                    fadeOutSpec = tween(160),
+                    placementSpec = spring(dampingRatio = 0.88f, stiffness = 250f),
+                ),
+                onToggleExpanded = { onToggleExpanded(group.tag) },
+                onSelectCandidate = { targetTag ->
+                    if (isDirectMode) {
+                        HacHaptics.selectTick(view)
+                        onDirectModeTapHint()
+                    } else if (group.selectable) {
+                        HacHaptics.selectTick(view)
+                        onSelectOutbound(group.tag, targetTag)
+                    }
+                },
+                onTestGroup = {
+                    HacHaptics.actionConfirm(view)
+                    onTestGroup(group.tag)
+                },
+                onEditGroup = group.persisted?.let { dto -> { onEditGroup(dto) } },
+                onDeleteGroup = group.persisted?.let { dto -> { onDeleteGroup(dto) } },
+                onTestSingleProfile = onTestSingleProfile,
+                onEditProfile = onEditProfile,
+                onCopyShareLink = onCopyShareLink,
+                onDeleteProfile = onDeleteProfile,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PolicyAccordionCard(
+    group: PolicyGroupDisplayModel,
+    expanded: Boolean,
+    isTesting: Boolean,
+    testingProfileIds: Set<Long>,
+    isCoreRunning: Boolean,
+    isDirectMode: Boolean,
+    columns: Int,
+    isEnglish: Boolean,
+    onToggleExpanded: () -> Unit,
+    onSelectCandidate: (String) -> Unit,
+    onTestGroup: () -> Unit,
+    onEditGroup: (() -> Unit)?,
+    onDeleteGroup: (() -> Unit)?,
+    onTestSingleProfile: (ProxyProfileEntity) -> Unit,
+    onEditProfile: (ProxyProfileEntity) -> Unit,
+    onCopyShareLink: (ProxyProfileEntity) -> Unit,
+    onDeleteProfile: (ProxyProfileEntity) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val surfaces = LocalPrismSurfaces.current
+    val strings = LocalStrings.current
+    val view = LocalView.current
+    val primary = MaterialTheme.colorScheme.primary
+    val dotColor = when (group.dotTone) {
+        PillTone.GREEN -> if (surfaces.isDark) Color(0xFF4CD964) else Color(0xFF218838)
+        PillTone.RED -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFC53929)
+        else -> primary
+    }
+    val chevronRot by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = PrismMotion.PressSpring,
+        label = "pgChevron",
+    )
+    var menuOpen by remember { mutableStateOf(false) }
+    val hasGroupMenu = onEditGroup != null || onDeleteGroup != null
+
+    FlCard(
+        modifier = modifier
+            .fillMaxWidth()
+            .graphicsLayer { alpha = if (isDirectMode) 0.70f else 1f },
+        cornerRadius = 24.dp,
+        contentPadding = PaddingValues(0.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clipToBounds(),
+        ) {
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .prismCombinedPressable(
+                            scaleDown = 0.985f,
+                            onLongClick = {
+                                if (hasGroupMenu) {
+                                    HacHaptics.tabTick(view)
+                                    menuOpen = true
+                                }
+                            },
+                            onClick = {
+                                HacHaptics.selectTick(view)
+                                onToggleExpanded()
+                            },
+                        )
+                        .padding(start = 18.dp, end = 14.dp, top = 15.dp, bottom = 15.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = group.displayName,
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.5.sp),
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.5.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                            Text(
+                                text = group.chainText,
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.width(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (group.dotTone == PillTone.PRIMARY) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .prismPressable(enabled = isCoreRunning || !isTesting, scaleDown = 0.90f) {
+                                        onTestGroup()
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            ) {
+                                com.hacrubin.hacbox.ui.components.QuietLatencyText(
+                                    latencyMs = group.resolvedLatencyMs,
+                                    testing = isTesting,
+                                    timeoutLabel = strings.timeout,
+                                    fallbackText = if (isCoreRunning) "--" else "",
+                                    fontSizeSp = 12f,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .graphicsLayer { rotationZ = chevronRot },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            HacIcon(
+                                glyph = HacGlyph.ChevronDown,
+                                size = 14.dp,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            )
+                        }
+                    }
+                }
+                if (menuOpen && hasGroupMenu) {
+                    Box(modifier = Modifier.align(Alignment.TopEnd).padding(end = 14.dp)) {
+                        PrismPopoverMenu(
+                            expanded = true,
+                            onDismissRequest = { menuOpen = false },
+                            offset = IntOffset(0, 108),
+                            actions = buildList {
+                                add(
+                                    PrismMenuAction(
+                                        title = strings.testLatency,
+                                        glyph = HacGlyph.Bolt,
+                                        onClick = onTestGroup,
+                                    ),
+                                )
+                                if (onEditGroup != null) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = if (isEnglish) "Edit Group" else "编辑策略组",
+                                            glyph = HacGlyph.Edit,
+                                            onClick = onEditGroup,
+                                        ),
+                                    )
+                                }
+                                if (onDeleteGroup != null) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.delete,
+                                            glyph = HacGlyph.Delete,
+                                            destructive = true,
+                                            onClick = onDeleteGroup,
+                                        ),
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(
+                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 220f),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(
+                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                ),
+                exit = shrinkVertically(
+                    animationSpec = spring(dampingRatio = 0.92f, stiffness = 280f),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(
+                    animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                ) {
+                    PrismHairlineDivider(startIndent = 6.dp, endIndent = 6.dp)
+                    Spacer(Modifier.height(10.dp))
+                    val rows = remember(group.candidates, columns) { group.candidates.chunked(columns) }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rows.forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                rowItems.forEach { cand ->
+                                    val nodeTesting = if (cand.profile != null) {
+                                        testingProfileIds.contains(cand.profile.id)
+                                    } else {
+                                        isTesting && !cand.isBuiltIn
+                                    }
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        PolicyCandidateCard(
+                                            candidate = cand,
+                                            selected = !isDirectMode && group.selectedTag == cand.targetTag,
+                                            selectable = group.selectable,
+                                            isTesting = nodeTesting,
+                                            showDetailLine = columns == 1,
+                                            isEnglish = isEnglish,
+                                            onClick = { onSelectCandidate(cand.targetTag) },
+                                            onTestProfile = cand.profile?.let { p -> { onTestSingleProfile(p) } },
+                                            onEditProfile = cand.profile?.let { p -> { onEditProfile(p) } },
+                                            onCopyShareLink = cand.profile?.let { p -> { onCopyShareLink(p) } },
+                                            onDeleteProfile = cand.profile?.let { p -> { onDeleteProfile(p) } },
+                                        )
+                                    }
+                                }
+                                if (rowItems.size < columns) {
+                                    repeat(columns - rowItems.size) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PolicyCandidateCard(
+    candidate: PolicyCandidateUi,
+    selected: Boolean,
+    selectable: Boolean,
+    isTesting: Boolean,
+    showDetailLine: Boolean,
+    isEnglish: Boolean,
+    onClick: () -> Unit,
+    onTestProfile: (() -> Unit)?,
+    onEditProfile: (() -> Unit)?,
+    onCopyShareLink: (() -> Unit)?,
+    onDeleteProfile: (() -> Unit)?,
+) {
+    val surfaces = LocalPrismSurfaces.current
+    val strings = LocalStrings.current
+    val view = LocalView.current
+    val primary = MaterialTheme.colorScheme.primary
+    val shape = RoundedCornerShape(16.dp)
+    val hasProfileMenu = candidate.profile != null && onEditProfile != null
+    var menuOpen by remember { mutableStateOf(false) }
+
+    val bg by animateColorAsState(
+        targetValue = if (selected) {
+            primary.copy(alpha = if (surfaces.isDark) 0.17f else 0.09f).compositeOver(surfaces.block)
+        } else {
+            surfaces.block
+        },
+        animationSpec = tween(160),
+        label = "candBg",
+    )
+    val titleColor by animateColorAsState(
+        targetValue = if (selected) primary else MaterialTheme.colorScheme.onSurface,
+        animationSpec = tween(160),
+        label = "candTitle",
+    )
+
+    Box {
+        Surface(
+            shape = shape,
+            color = bg,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .prismCombinedPressable(
+                    enabled = selectable || hasProfileMenu,
+                    scaleDown = if (selectable) 0.968f else 0.985f,
+                    onLongClick = {
+                        if (hasProfileMenu) {
+                            HacHaptics.tabTick(view)
+                            menuOpen = true
+                        }
+                    },
+                    onClick = {
+                        if (selectable) onClick()
+                    },
+                ),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (selected) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(primary),
+                            )
+                        }
+                        Text(
+                            text = candidate.displayName,
+                            style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = titleColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (hasProfileMenu) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .prismPressable(scaleDown = 0.85f) {
+                                    HacHaptics.tabTick(view)
+                                    menuOpen = true
+                                },
+                        ) {
+                            HacIcon(
+                                glyph = HacGlyph.More,
+                                size = 13.dp,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.52f),
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(7.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    val leftMeta = if (showDetailLine && candidate.subLine.isNotBlank()) {
+                        "${candidate.badgeText} · ${candidate.subLine}"
+                    } else {
+                        candidate.badgeText
+                    }
+                    Text(
+                        text = leftMeta,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.2.sp,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    when {
+                        candidate.isDirect -> Text(
+                            text = if (isEnglish) "Local" else "本地",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.58f),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        candidate.isBlock -> Text(
+                            text = if (isEnglish) "Drop" else "丢弃",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.58f),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        onTestProfile != null -> Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .prismPressable(scaleDown = 0.90f) { onTestProfile() }
+                                .padding(horizontal = 2.dp, vertical = 1.dp),
+                        ) {
+                            com.hacrubin.hacbox.ui.components.QuietLatencyText(
+                                latencyMs = candidate.latencyMs,
+                                testing = isTesting,
+                                timeoutLabel = strings.timeout,
+                                fallbackText = "--",
+                                fontSizeSp = 11f,
+                            )
+                        }
+                        else -> com.hacrubin.hacbox.ui.components.QuietLatencyText(
+                            latencyMs = candidate.latencyMs,
+                            testing = isTesting,
+                            timeoutLabel = strings.timeout,
+                            fallbackText = "--",
+                            fontSizeSp = 11f,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (menuOpen && hasProfileMenu) {
+            PrismPopoverMenu(
+                expanded = true,
+                onDismissRequest = { menuOpen = false },
+                offset = IntOffset(0, 76),
+                actions = buildList {
+                    if (onTestProfile != null) {
+                        add(
+                            PrismMenuAction(
+                                title = strings.testLatency,
+                                glyph = HacGlyph.Bolt,
+                                onClick = onTestProfile,
+                            ),
+                        )
+                    }
+                    add(
+                        PrismMenuAction(
+                            title = strings.editProfile,
+                            glyph = HacGlyph.Edit,
+                            onClick = onEditProfile!!,
+                        ),
+                    )
+                    if (onCopyShareLink != null) {
+                        add(
+                            PrismMenuAction(
+                                title = strings.copyShareLink,
+                                glyph = HacGlyph.Copy,
+                                onClick = onCopyShareLink,
+                            ),
+                        )
+                    }
+                    if (onDeleteProfile != null) {
+                        add(
+                            PrismMenuAction(
+                                title = strings.delete,
+                                glyph = HacGlyph.Delete,
+                                destructive = true,
+                                onClick = onDeleteProfile,
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SelectChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val surfaces = LocalPrismSurfaces.current
+    val view = LocalView.current
+    val primary = MaterialTheme.colorScheme.primary
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) {
+            primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.13f)
+        } else {
+            surfaces.block
+        },
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .prismPressable(scaleDown = 0.94f) {
+                HacHaptics.tabTick(view)
+                onClick()
+            },
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+    }
+}

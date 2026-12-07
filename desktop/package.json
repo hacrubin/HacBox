@@ -1,0 +1,38 @@
+{
+  "name": "hacbox-desktop",
+  "productName": "HacBox",
+  "version": "0.2.3",
+  "description": "HacBox Desktop — Modern cross-platform sing-box proxy client for Windows & macOS",
+  "author": "hacrubin",
+  "license": "GPL-3.0-or-later",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "build:icons": "node scripts/generate-icons.mjs",
+    "build:core": "node scripts/build-core.mjs",
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "pack:win": "npm run build:icons && npm run build:core && npm run build && electron-builder --win --dir",
+    "dist:win": "npm run build:icons && npm run build:core && npm run build && electron-builder --win",
+    "dist:mac": "npm run build:icons && npm run build:core && npm run build && electron-builder --mac"
+  },
+  "dependencies": {
+    "zod": "^3.24.2",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/node": "^22.13.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.0.2",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^3.1.0",
+    "react": "^19.0.10",
+    "react-dom": "^19.0.10",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  }
+}

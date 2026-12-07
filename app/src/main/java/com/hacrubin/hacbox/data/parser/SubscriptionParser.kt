@@ -1,0 +1,1536 @@
+package com.hacrubin.hacbox.data.parser
+
+import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ProxyProtocol
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.yaml.snakeyaml.LoaderOptions
+import org.yaml.snakeyaml.Yaml
+import org.yaml.snakeyaml.constructor.SafeConstructor
+
+import java.io.Reader
+import java.net.URI
+import java.net.URLDecoder
+
+data class SubscriptionUserInfo(
+    val uploadBytes: Long = -1L,
+    val downloadBytes: Long = -1L,
+    val totalBytes: Long = -1L,
+    val expireTimestampMs: Long = -1L,
+)
+
+object SubscriptionParser {
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    /**
+     * Detects whether a clipboard payload is a subscription URL (NekoBox behavior):
+     *  - Single-line http:// or https:// URL (excluding explicit user:pass@host:port HTTP proxies with no path/query)
+     *  - sub://BASE64_URL wrapper
+     * Returns the normalized subscription URL, or null if this should be parsed as node share links / config.
+     */
+    fun extractSingleSubscriptionUrl(raw: String): String? {
+        val lines = raw.trim().lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.size != 1) return null
+        return parseSubscriptionUrlCandidate(lines.first())
+    }
+
+    /**
+     * Detects when clipboard contains one or more subscription URLs (one per line) and no proxy share links.
+     */
+    fun extractSubscriptionUrls(raw: String): List<String> {
+        val lines = raw.trim().lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return emptyList()
+        val urls = lines.mapNotNull { parseSubscriptionUrlCandidate(it) }
+        return if (urls.size == lines.size) urls else emptyList()
+    }
+
+    private fun parseSubscriptionUrlCandidate(line: String): String? {
+        val trimmed = line.trim()
+        val lower = trimmed.lowercase()
+        val candidate = when {
+            lower.startsWith("sub://") -> {
+                val decoded = ShareLinkParser.decodeBase64Flexible(trimmed.substring(6)) ?: return null
+                val inner = decoded.trim()
+                if (inner.startsWith("http://", true) || inner.startsWith("https://", true)) inner else return null
+            }
+            lower.startsWith("http://") || lower.startsWith("https://") -> trimmed
+            else -> return null
+        }
+
+        val uri = runCatching { URI(candidate.replace(" ", "%20")) }.getOrNull() ?: return null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+        val hasUserInfo = !uri.rawUserInfo.isNullOrBlank()
+        val path = uri.rawPath.orEmpty()
+        val hasNonRootPath = path.isNotBlank() && path != "/"
+        val hasQuery = !uri.rawQuery.isNullOrBlank()
+
+        // Explicit HTTP proxy link like http://user:pass@1.2.3.4:8080#MyProxy -> treat as proxy node, not subscription
+        if (hasUserInfo && !hasNonRootPath && !hasQuery) {
+            return null
+        }
+        // Bare IP:port with non-standard port and no path/query (e.g. http://1.2.3.4:8080) -> likely HTTP proxy
+        val isIpv4 = host.split('.').let { p -> p.size == 4 && p.all { it.toIntOrNull() in 0..255 } }
+        if (isIpv4 && uri.port > 0 && uri.port != 80 && uri.port != 443 && !hasNonRootPath && !hasQuery) {
+            return null
+        }
+        return candidate
+    }
+
+    /**
+     * Derives a clean human-readable subscription group title from HTTP response headers or the URL itself
+     * (matches NekoBox / Clash / v2rayN `profile-title` & `Content-Disposition` conventions).
+     */
+    fun extractSubscriptionTitle(
+        url: String,
+        profileTitleHeader: String?,
+        contentDispositionHeader: String?,
+    ): String? {
+        // 1. profile-title header (supports both "base64:..." and plain text)
+        profileTitleHeader?.trim()?.takeIf { it.isNotBlank() }?.let { raw ->
+            val decoded = if (raw.startsWith("base64:", ignoreCase = true)) {
+                ShareLinkParser.decodeBase64Flexible(raw.substring(7))?.trim()
+            } else {
+                raw
+            }
+            if (!decoded.isNullOrBlank()) return decoded
+        }
+
+        // 2. Content-Disposition header (filename*=UTF-8''... or filename="...")
+        contentDispositionHeader?.takeIf { it.isNotBlank() }?.let { cd ->
+            val utf8Match = Regex("filename\\*\\s*=\\s*UTF-8''([^;\\r\\n]+)", RegexOption.IGNORE_CASE).find(cd)
+            val plainMatch = Regex("filename\\s*=\\s*\"?([^\";\\r\\n]+)\"?", RegexOption.IGNORE_CASE).find(cd)
+            val rawName = utf8Match?.groupValues?.getOrNull(1) ?: plainMatch?.groupValues?.getOrNull(1)
+            val cleaned = rawName
+                ?.let { runCatching { URLDecoder.decode(it.trim(), "UTF-8") }.getOrDefault(it.trim()) }
+                ?.replace(Regex("\\.(yaml|yml|txt|json|conf)$", RegexOption.IGNORE_CASE), "")
+                ?.trim()
+            if (!cleaned.isNullOrBlank()) return cleaned
+        }
+
+        // 3. URL fragment (#MyAirport) or query param (name=... / remark=...) or host
+        val uri = runCatching { URI(url.replace(" ", "%20")) }.getOrNull()
+        val frag = uri?.rawFragment
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            ?.trim()
+        if (!frag.isNullOrBlank()) return frag
+
+        val queryName = uri?.rawQuery?.split('&')?.firstNotNullOfOrNull { pair ->
+            val idx = pair.indexOf('=')
+            if (idx <= 0) null
+            else {
+                val k = pair.substring(0, idx).lowercase()
+                if (k == "name" || k == "remark" || k == "remarks" || k == "flag") {
+                    runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrNull()?.trim()
+                } else null
+            }
+        }
+        if (!queryName.isNullOrBlank()) return queryName
+
+        return uri?.host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
+    }
+
+    private val proxiesKeyRegex = Regex("(?m)^\\s*proxies\\s*:")
+
+    fun parseContent(raw: String, fallbackName: String = "Imported Config"): List<ParsedProxy> {
+        val trimmed = raw.removePrefix("\uFEFF").trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val result = parseContentInternal(trimmed, fallbackName)
+        return deduplicateNames(result)
+    }
+
+    private fun parseContentInternal(trimmed: String, fallbackName: String): List<ParsedProxy> {
+        // 1. Check JSON (sing-box config outbounds/endpoints or SIP008 Shadowsocks array)
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            parseJsonPayload(trimmed, fallbackName)?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+
+        // 2. Check Clash / Mihomo YAML (contains top-level "proxies:")
+        if (proxiesKeyRegex.containsMatchIn(trimmed)) {
+            parseClashYaml(trimmed).takeIf { it.isNotEmpty() }?.let { return it }
+        }
+
+        // 3. Check WireGuard .conf ([Interface] + [Peer])
+        if (trimmed.contains("[Interface]", ignoreCase = true) && trimmed.contains("[Peer]", ignoreCase = true)) {
+            parseWireGuardConf(trimmed, fallbackName).takeIf { it.isNotEmpty() }?.let { return it }
+        }
+
+        // 4. Direct share links
+        val directLinks = trimmed.lines().mapNotNull { ShareLinkParser.parseLine(it) }
+        if (directLinks.isNotEmpty()) return directLinks
+
+        // 5. Base64-encoded payload (share links, Clash YAML, sing-box JSON, or WireGuard conf)
+        val decoded = ShareLinkParser.decodeBase64Flexible(trimmed)
+        if (!decoded.isNullOrBlank()) {
+            val cleanDecoded = decoded.removePrefix("\uFEFF").trim()
+            if (cleanDecoded.startsWith("{") || cleanDecoded.startsWith("[")) {
+                parseJsonPayload(cleanDecoded, fallbackName)?.takeIf { it.isNotEmpty() }?.let { return it }
+            }
+            if (proxiesKeyRegex.containsMatchIn(cleanDecoded)) {
+                parseClashYaml(cleanDecoded).takeIf { it.isNotEmpty() }?.let { return it }
+            }
+            if (cleanDecoded.contains("[Interface]", ignoreCase = true) && cleanDecoded.contains("[Peer]", ignoreCase = true)) {
+                parseWireGuardConf(cleanDecoded, fallbackName).takeIf { it.isNotEmpty() }?.let { return it }
+            }
+            val decodedLinks = cleanDecoded.lines().mapNotNull { ShareLinkParser.parseLine(it) }
+            if (decodedLinks.isNotEmpty()) return decodedLinks
+        }
+
+        return emptyList()
+    }
+
+    private fun deduplicateNames(proxies: List<ParsedProxy>): List<ParsedProxy> {
+        if (proxies.size <= 1) return proxies
+        val seen = HashSet<String>(proxies.size)
+        return proxies.map { p ->
+            val base = p.name.trim().ifBlank { "${p.config.server}:${p.config.serverPort}" }
+            var candidate = base
+            var idx = 2
+            while (!seen.add(candidate)) {
+                candidate = "$base ($idx)"
+                idx++
+            }
+            if (candidate == p.name) p else p.copy(name = candidate)
+        }
+    }
+
+    fun parseUserInfoHeader(header: String?): SubscriptionUserInfo {
+        if (header.isNullOrBlank()) return SubscriptionUserInfo()
+        val map = header.split(";").mapNotNull { part ->
+            val kv = part.trim().split("=", limit = 2)
+            if (kv.size == 2) {
+                val rawVal = kv[1].trim()
+                val num = rawVal.toLongOrNull() ?: rawVal.toDoubleOrNull()?.toLong()
+                kv[0].trim().lowercase() to num
+            } else null
+        }.toMap()
+        val expireSec = map["expire"]
+        return SubscriptionUserInfo(
+            uploadBytes = map["upload"] ?: -1L,
+            downloadBytes = map["download"] ?: -1L,
+            totalBytes = map["total"] ?: -1L,
+            expireTimestampMs = if (expireSec != null && expireSec > 0) expireSec * 1000L else -1L,
+        )
+    }
+
+    private fun parseJsonPayload(content: String, fallbackName: String): List<ParsedProxy>? {
+        val element = runCatching { json.parseToJsonElement(content) }.getOrNull() ?: return null
+
+        // SIP008 Shadowsocks JSON array or object with "servers"
+        if (element is JsonArray) {
+            return parseSip008Array(element)
+        }
+        val obj = element as? JsonObject ?: return null
+        if (obj["servers"] is JsonArray) {
+            return parseSip008Array(obj["servers"]!!.jsonArray)
+        }
+
+        // Full sing-box or V2Ray / Xray configuration JSON: extract individual proxy outbounds & WireGuard endpoints,
+        // falling back to a single CUSTOM node ONLY when the document actually uses sing-box schema (never V2Ray/Xray JSON).
+        if (obj.containsKey("outbounds") || obj.containsKey("inbounds") || obj.containsKey("endpoints")) {
+            val extracted = extractSingBoxJsonProxies(obj)
+            if (extracted.isNotEmpty()) {
+                return extracted
+            }
+            if (isIncompatibleV2RayJson(obj)) {
+                return emptyList()
+            }
+            return listOf(
+                ParsedProxy(
+                    name = fallbackName,
+                    config = ProxyConfig(
+                        protocol = ProxyProtocol.CUSTOM,
+                        server = "sing-box JSON",
+                        serverPort = 0,
+                        rawSingBoxJson = content,
+                    ),
+                ),
+            )
+        }
+        return null
+    }
+
+    private fun isIncompatibleV2RayJson(root: JsonObject): Boolean {
+        val logObj = root["log"] as? JsonObject
+        if (logObj != null && logObj.containsKey("loglevel")) return true
+        if (root.containsKey("routing") && !root.containsKey("route")) return true
+        for (key in listOf("outbounds", "inbounds")) {
+            val arr = root[key] as? JsonArray ?: continue
+            for (elem in arr) {
+                val m = elem as? JsonObject ?: continue
+                val hasProtocol = m["protocol"]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true
+                val hasType = m["type"]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true
+                if (hasProtocol && !hasType) return true
+            }
+        }
+        return false
+    }
+
+    private fun extractSingBoxJsonProxies(root: JsonObject): List<ParsedProxy> {
+        val out = mutableListOf<ParsedProxy>()
+        val endpoints = root["endpoints"] as? JsonArray
+        endpoints?.forEach { elem ->
+            val ep = elem as? JsonObject ?: return@forEach
+            if (ep["type"]?.jsonPrimitive?.contentOrNull?.equals("wireguard", true) == true) {
+                parseSingBoxWireGuardEndpoint(ep)?.let { out.add(it) }
+            }
+        }
+        val outbounds = root["outbounds"] as? JsonArray
+        outbounds?.forEach { elem ->
+            val ob = elem as? JsonObject ?: return@forEach
+            val sb = parseSingBoxOutbound(ob)
+            if (sb != null) {
+                out.add(sb)
+            } else {
+                out.addAll(parseV2RayOutbound(ob))
+            }
+        }
+        return out
+    }
+
+    private fun parseV2RayOutbound(ob: JsonObject): List<ParsedProxy> {
+        val proto = ob["protocol"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: return emptyList()
+        if (proto in setOf("", "freedom", "blackhole", "dns", "loopback", "direct", "block")) return emptyList()
+        val settings = ob["settings"] as? JsonObject ?: return emptyList()
+        val tag = ob["tag"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val stream = ob["streamSettings"] as? JsonObject
+
+        val sec = stream?.get("security")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val tlsObj = stream?.get("tlsSettings") as? JsonObject
+        val realObj = stream?.get("realitySettings") as? JsonObject
+        val tlsEnabled = sec == "tls" || sec == "reality"
+        val realityEnabled = sec == "reality"
+        val sni = when (sec) {
+            "reality" -> realObj?.get("serverName")?.jsonPrimitive?.contentOrNull.orEmpty()
+            "tls" -> tlsObj?.get("serverName")?.jsonPrimitive?.contentOrNull.orEmpty()
+            else -> ""
+        }
+        val insecure = tlsObj?.get("allowInsecure")?.jsonPrimitive?.booleanOrNull == true
+        val alpn = (tlsObj?.get("alpn") as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+        val fp = when (sec) {
+            "reality" -> realObj?.get("fingerprint")?.jsonPrimitive?.contentOrNull.orEmpty()
+            "tls" -> tlsObj?.get("fingerprint")?.jsonPrimitive?.contentOrNull.orEmpty()
+            else -> ""
+        }
+        val realityPbk = realObj?.get("publicKey")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val realitySid = realObj?.get("shortId")?.jsonPrimitive?.contentOrNull.orEmpty()
+
+        val trType = normalizeTransport(stream?.get("network")?.jsonPrimitive?.contentOrNull.orEmpty())
+        val wsObj = stream?.get("wsSettings") as? JsonObject
+        val grpcObj = stream?.get("grpcSettings") as? JsonObject
+        val upObj = stream?.get("httpupgradeSettings") as? JsonObject
+        val httpObj = stream?.get("httpSettings") as? JsonObject
+        val wsHeaders = wsObj?.get("headers") as? JsonObject
+
+        val trPath = when (trType) {
+            "ws" -> wsObj?.get("path")?.jsonPrimitive?.contentOrNull.orEmpty()
+            "httpupgrade" -> upObj?.get("path")?.jsonPrimitive?.contentOrNull.orEmpty()
+            "http" -> httpObj?.get("path")?.jsonPrimitive?.contentOrNull.orEmpty()
+            else -> ""
+        }
+        val trHost = when (trType) {
+            "ws" -> wsObj?.get("host")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: wsHeaders?.get("Host")?.jsonPrimitive?.contentOrNull
+                ?: wsHeaders?.get("host")?.jsonPrimitive?.contentOrNull
+                ?: ""
+            "httpupgrade" -> upObj?.get("host")?.jsonPrimitive?.contentOrNull.orEmpty()
+            "http" -> (httpObj?.get("host") as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
+                ?: httpObj?.get("host")?.jsonPrimitive?.contentOrNull
+                ?: ""
+            else -> ""
+        }
+        val grpcService = if (trType == "grpc") {
+            grpcObj?.get("serviceName")?.jsonPrimitive?.contentOrNull.orEmpty()
+        } else {
+            ""
+        }
+
+        val out = mutableListOf<ParsedProxy>()
+        when (proto) {
+            "vless", "vmess" -> {
+                val vnext = settings["vnext"] as? JsonArray ?: return emptyList()
+                vnext.forEach { vnElem ->
+                    val vn = vnElem as? JsonObject ?: return@forEach
+                    val server = vn["address"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                        ?: return@forEach
+                    val port = vn["port"]?.jsonPrimitive?.intOrNull
+                        ?: vn["port"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                        ?: 443
+                    val users = vn["users"] as? JsonArray ?: return@forEach
+                    users.forEach { uElem ->
+                        val u = uElem as? JsonObject ?: return@forEach
+                        val uuid = u["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                            ?: return@forEach
+                        val cfg = if (proto == "vless") {
+                            ProxyConfig(
+                                protocol = ProxyProtocol.VLESS,
+                                server = server,
+                                serverPort = port,
+                                uuid = uuid,
+                                flow = normalizeVlessFlow(u["flow"]?.jsonPrimitive?.contentOrNull.orEmpty()),
+                                packetEncoding = "xudp",
+                                transport = trType,
+                                transportPath = trPath,
+                                transportHost = trHost,
+                                grpcServiceName = grpcService,
+                                tlsEnabled = tlsEnabled,
+                                sni = sni.ifBlank { if (tlsEnabled) server else "" },
+                                alpn = alpn,
+                                allowInsecure = insecure,
+                                utlsFingerprint = fp,
+                                realityEnabled = realityEnabled,
+                                realityPublicKey = realityPbk,
+                                realityShortId = realitySid,
+                            )
+                        } else {
+                            ProxyConfig(
+                                protocol = ProxyProtocol.VMESS,
+                                server = server,
+                                serverPort = port,
+                                uuid = uuid,
+                                security = u["security"]?.jsonPrimitive?.contentOrNull?.ifBlank { "auto" } ?: "auto",
+                                alterId = u["alterId"]?.jsonPrimitive?.intOrNull ?: 0,
+                                transport = trType,
+                                transportPath = trPath,
+                                transportHost = trHost,
+                                grpcServiceName = grpcService,
+                                tlsEnabled = tlsEnabled,
+                                sni = sni.ifBlank { if (tlsEnabled) server else "" },
+                                alpn = alpn,
+                                allowInsecure = insecure,
+                                utlsFingerprint = fp,
+                            )
+                        }
+                        out.add(ParsedProxy(name = tag.ifBlank { "${proto.uppercase()} $server:$port" }, config = cfg))
+                    }
+                }
+            }
+            "trojan", "shadowsocks", "socks", "http" -> {
+                val servers = settings["servers"] as? JsonArray ?: return emptyList()
+                servers.forEach { srvElem ->
+                    val srv = srvElem as? JsonObject ?: return@forEach
+                    val server = srv["address"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                        ?: return@forEach
+                    val port = srv["port"]?.jsonPrimitive?.intOrNull
+                        ?: srv["port"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                        ?: 443
+                    val cfg = when (proto) {
+                        "trojan" -> {
+                            val pw = srv["password"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                                ?: return@forEach
+                            ProxyConfig(
+                                protocol = ProxyProtocol.TROJAN,
+                                server = server,
+                                serverPort = port,
+                                password = pw,
+                                transport = trType,
+                                transportPath = trPath,
+                                transportHost = trHost,
+                                grpcServiceName = grpcService,
+                                tlsEnabled = true,
+                                sni = sni.ifBlank { server },
+                                alpn = alpn,
+                                allowInsecure = insecure,
+                                utlsFingerprint = fp,
+                                realityEnabled = realityEnabled,
+                                realityPublicKey = realityPbk,
+                                realityShortId = realitySid,
+                            )
+                        }
+                        "shadowsocks" -> ProxyConfig(
+                            protocol = ProxyProtocol.SHADOWSOCKS,
+                            server = server,
+                            serverPort = port,
+                            method = normalizeSsCipher(srv["method"]?.jsonPrimitive?.contentOrNull ?: "aes-256-gcm"),
+                            password = srv["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        )
+                        "socks" -> {
+                            val u = (srv["users"] as? JsonArray)?.firstOrNull() as? JsonObject
+                            ProxyConfig(
+                                protocol = ProxyProtocol.SOCKS5,
+                                server = server,
+                                serverPort = port,
+                                username = u?.get("user")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                                password = u?.get("pass")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                            )
+                        }
+                        "http" -> {
+                            val u = (srv["users"] as? JsonArray)?.firstOrNull() as? JsonObject
+                            ProxyConfig(
+                                protocol = ProxyProtocol.HTTP,
+                                server = server,
+                                serverPort = port,
+                                username = u?.get("user")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                                password = u?.get("pass")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                                tlsEnabled = tlsEnabled,
+                                sni = sni,
+                                allowInsecure = insecure,
+                            )
+                        }
+                        else -> return@forEach
+                    }
+                    out.add(ParsedProxy(name = tag.ifBlank { "${proto.uppercase()} $server:$port" }, config = cfg))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseSingBoxWireGuardEndpoint(ep: JsonObject): ParsedProxy? {
+        val peers = ep["peers"] as? JsonArray ?: return null
+        val peer = peers.firstOrNull() as? JsonObject ?: return null
+        val server = peer["address"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val port = peer["port"]?.jsonPrimitive?.intOrNull ?: return null
+        val privKey = ep["private_key"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val pubKey = peer["public_key"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val addrs = (ep["address"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?.filter { it.isNotBlank() }
+            ?.ifEmpty { listOf("10.0.0.2/32") }
+            ?: listOf("10.0.0.2/32")
+        val reserved = (peer["reserved"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull } ?: emptyList()
+        val tag = ep["tag"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "WG $server:$port"
+        return ParsedProxy(
+            name = tag,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.WIREGUARD,
+                server = server,
+                serverPort = port,
+                wgPrivateKey = privKey,
+                wgPeerPublicKey = pubKey,
+                wgPreSharedKey = peer["pre_shared_key"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                wgLocalAddresses = addrs,
+                wgReserved = reserved,
+                wgMtu = ep["mtu"]?.jsonPrimitive?.intOrNull ?: 1280,
+            ),
+        )
+    }
+
+    private fun parseSingBoxOutbound(ob: JsonObject): ParsedProxy? {
+        val type = ob["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: return null
+        if (type in setOf("direct", "block", "dns", "selector", "urltest")) return null
+
+        val server = ob["server"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val port = ob["server_port"]?.jsonPrimitive?.intOrNull
+            ?: ob["server_port"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            ?: return null
+        val tag = ob["tag"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() } ?: "$server:$port"
+
+        val tlsObj = ob["tls"] as? JsonObject
+        val tlsEnabled = tlsObj?.get("enabled")?.jsonPrimitive?.booleanOrNull == true
+        val sni = tlsObj?.get("server_name")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val insecure = tlsObj?.get("insecure")?.jsonPrimitive?.booleanOrNull == true
+        val alpn = (tlsObj?.get("alpn") as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+        val utlsObj = tlsObj?.get("utls") as? JsonObject
+        val fp = if (utlsObj?.get("enabled")?.jsonPrimitive?.booleanOrNull == true) {
+            utlsObj["fingerprint"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        } else {
+            ""
+        }
+        val realityObj = tlsObj?.get("reality") as? JsonObject
+        val realityEnabled = realityObj?.get("enabled")?.jsonPrimitive?.booleanOrNull == true
+        val realityPbk = realityObj?.get("public_key")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val realitySid = realityObj?.get("short_id")?.jsonPrimitive?.contentOrNull.orEmpty()
+
+        val trObj = ob["transport"] as? JsonObject
+        val trType = normalizeTransport(trObj?.get("type")?.jsonPrimitive?.contentOrNull.orEmpty())
+        val trPath = trObj?.get("path")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val trHeaders = trObj?.get("headers") as? JsonObject
+        val trHost = trHeaders?.get("Host")?.jsonPrimitive?.contentOrNull
+            ?: trHeaders?.get("host")?.jsonPrimitive?.contentOrNull
+            ?: (trObj?.get("host") as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
+            ?: trObj?.get("host")?.jsonPrimitive?.contentOrNull
+            ?: ""
+        val grpcService = trObj?.get("service_name")?.jsonPrimitive?.contentOrNull.orEmpty()
+
+        val config = when (type) {
+            "vless" -> ProxyConfig(
+                protocol = ProxyProtocol.VLESS,
+                server = server,
+                serverPort = port,
+                uuid = ob["uuid"]?.jsonPrimitive?.contentOrNull ?: return null,
+                flow = normalizeVlessFlow(ob["flow"]?.jsonPrimitive?.contentOrNull.orEmpty()),
+                packetEncoding = ob["packet_encoding"]?.jsonPrimitive?.contentOrNull ?: "xudp",
+                transport = trType,
+                transportPath = trPath,
+                transportHost = trHost,
+                grpcServiceName = grpcService,
+                tlsEnabled = tlsEnabled || realityEnabled,
+                sni = sni,
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = fp,
+                realityEnabled = realityEnabled,
+                realityPublicKey = realityPbk,
+                realityShortId = realitySid,
+            )
+            "vmess" -> ProxyConfig(
+                protocol = ProxyProtocol.VMESS,
+                server = server,
+                serverPort = port,
+                uuid = ob["uuid"]?.jsonPrimitive?.contentOrNull ?: return null,
+                alterId = ob["alter_id"]?.jsonPrimitive?.intOrNull ?: 0,
+                security = ob["security"]?.jsonPrimitive?.contentOrNull ?: "auto",
+                transport = trType,
+                transportPath = trPath,
+                transportHost = trHost,
+                grpcServiceName = grpcService,
+                tlsEnabled = tlsEnabled,
+                sni = sni,
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = fp,
+            )
+            "shadowsocks" -> ProxyConfig(
+                protocol = ProxyProtocol.SHADOWSOCKS,
+                server = server,
+                serverPort = port,
+                method = normalizeSsCipher(ob["method"]?.jsonPrimitive?.contentOrNull ?: "aes-256-gcm"),
+                password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                plugin = ob["plugin"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                pluginOpts = ob["plugin_opts"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            )
+            "trojan" -> ProxyConfig(
+                protocol = ProxyProtocol.TROJAN,
+                server = server,
+                serverPort = port,
+                password = ob["password"]?.jsonPrimitive?.contentOrNull ?: return null,
+                transport = trType,
+                transportPath = trPath,
+                transportHost = trHost,
+                grpcServiceName = grpcService,
+                tlsEnabled = true,
+                sni = sni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = fp,
+                realityEnabled = realityEnabled,
+                realityPublicKey = realityPbk,
+                realityShortId = realitySid,
+            )
+            "hysteria2" -> {
+                val obfsObj = ob["obfs"] as? JsonObject
+                val sp = (ob["server_ports"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.filter { it.isNotBlank() }
+                    ?: listOfNotNull(ob["server_ports"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() })
+                ProxyConfig(
+                    protocol = ProxyProtocol.HYSTERIA2,
+                    server = server,
+                    serverPort = port,
+                    password = ob["password"]?.jsonPrimitive?.contentOrNull ?: return null,
+                    tlsEnabled = true,
+                    sni = sni.ifBlank { server },
+                    alpn = alpn,
+                    allowInsecure = insecure,
+                    obfsType = obfsObj?.get("type")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    obfsPassword = obfsObj?.get("password")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    upMbps = ob["up_mbps"]?.jsonPrimitive?.intOrNull ?: 0,
+                    downMbps = ob["down_mbps"]?.jsonPrimitive?.intOrNull ?: 0,
+                    serverPorts = sp,
+                    hopInterval = ob["hop_interval"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                )
+            }
+            "hysteria" -> {
+                val sp = (ob["server_ports"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.filter { it.isNotBlank() }
+                    ?: listOfNotNull(ob["server_ports"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() })
+                ProxyConfig(
+                    protocol = ProxyProtocol.HYSTERIA,
+                    server = server,
+                    serverPort = port,
+                    password = ob["auth_str"]?.jsonPrimitive?.contentOrNull
+                        ?: ob["auth"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    tlsEnabled = true,
+                    sni = sni.ifBlank { server },
+                    alpn = alpn,
+                    allowInsecure = insecure,
+                    obfsPassword = ob["obfs"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    upMbps = (ob["up_mbps"]?.jsonPrimitive?.intOrNull ?: parseMbps(ob["up"]?.jsonPrimitive?.contentOrNull, 50)).coerceAtLeast(1),
+                    downMbps = (ob["down_mbps"]?.jsonPrimitive?.intOrNull ?: parseMbps(ob["down"]?.jsonPrimitive?.contentOrNull, 100)).coerceAtLeast(1),
+                    serverPorts = sp,
+                    hopInterval = ob["hop_interval"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                )
+            }
+            "anytls" -> ProxyConfig(
+                protocol = ProxyProtocol.ANYTLS,
+                server = server,
+                serverPort = port,
+                password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                tlsEnabled = true,
+                sni = sni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = fp,
+                realityEnabled = realityEnabled,
+                realityPublicKey = realityPbk,
+                realityShortId = realitySid,
+                idleSessionCheckInterval = ob["idle_session_check_interval"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                idleSessionTimeout = ob["idle_session_timeout"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                minIdleSession = ob["min_idle_session"]?.jsonPrimitive?.intOrNull ?: 0,
+            )
+            "shadowtls" -> ProxyConfig(
+                protocol = ProxyProtocol.SHADOWTLS,
+                server = server,
+                serverPort = port,
+                protocolVersion = ob["version"]?.jsonPrimitive?.intOrNull?.takeIf { it in 1..3 } ?: 3,
+                password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                tlsEnabled = true,
+                sni = sni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = fp,
+            )
+            "ssh" -> {
+                val pk = when (val pkEl = ob["private_key"]) {
+                    is JsonArray -> pkEl.mapNotNull { it.jsonPrimitive.contentOrNull }.joinToString("\n")
+                    else -> pkEl?.jsonPrimitive?.contentOrNull.orEmpty()
+                }
+                val hks = when (val hkEl = ob["host_key"]) {
+                    is JsonArray -> hkEl.mapNotNull { it.jsonPrimitive.contentOrNull }.filter { it.isNotBlank() }
+                    else -> listOfNotNull(hkEl?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() })
+                }
+                ProxyConfig(
+                    protocol = ProxyProtocol.SSH,
+                    server = server,
+                    serverPort = port,
+                    username = ob["user"]?.jsonPrimitive?.contentOrNull?.ifBlank { "root" } ?: "root",
+                    password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    sshPrivateKey = pk,
+                    sshPrivateKeyPassphrase = ob["private_key_passphrase"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    sshHostKey = hks,
+                    sshClientVersion = ob["client_version"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                )
+            }
+            "snell" -> ProxyConfig(
+                protocol = ProxyProtocol.SNELL,
+                server = server,
+                serverPort = port,
+                protocolVersion = if (ob["version"]?.jsonPrimitive?.intOrNull == 6) 6 else 4,
+                password = ob["psk"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                snellUserKey = ob["userkey"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                snellReuse = ob["reuse"]?.jsonPrimitive?.booleanOrNull == true,
+                obfsType = ob["obfs_mode"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                transportHost = ob["obfs_host"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                snellMode = ob["mode"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            )
+            "tuic" -> ProxyConfig(
+                protocol = ProxyProtocol.TUIC,
+                server = server,
+                serverPort = port,
+                uuid = ob["uuid"]?.jsonPrimitive?.contentOrNull ?: return null,
+                password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                tlsEnabled = true,
+                sni = sni.ifBlank { server },
+                alpn = alpn.ifEmpty { listOf("h3") },
+                allowInsecure = insecure,
+                congestionControl = ob["congestion_control"]?.jsonPrimitive?.contentOrNull ?: "bbr",
+                udpRelayMode = ob["udp_relay_mode"]?.jsonPrimitive?.contentOrNull ?: "native",
+                zeroRttHandshake = ob["zero_rtt_handshake"]?.jsonPrimitive?.booleanOrNull == true,
+            )
+            "wireguard" -> {
+                val addrs = (ob["local_address"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.filter { it.isNotBlank() }
+                    ?.ifEmpty { listOf("10.0.0.2/32") }
+                    ?: listOf("10.0.0.2/32")
+                val reserved = (ob["reserved"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull } ?: emptyList()
+                ProxyConfig(
+                    protocol = ProxyProtocol.WIREGUARD,
+                    server = server,
+                    serverPort = port,
+                    wgPrivateKey = ob["private_key"]?.jsonPrimitive?.contentOrNull ?: return null,
+                    wgPeerPublicKey = ob["peer_public_key"]?.jsonPrimitive?.contentOrNull ?: return null,
+                    wgPreSharedKey = ob["pre_shared_key"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    wgLocalAddresses = addrs,
+                    wgReserved = reserved,
+                    wgMtu = ob["mtu"]?.jsonPrimitive?.intOrNull ?: 1280,
+                )
+            }
+            "socks" -> ProxyConfig(
+                protocol = ProxyProtocol.SOCKS5,
+                server = server,
+                serverPort = port,
+                username = ob["username"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            )
+            "http" -> ProxyConfig(
+                protocol = ProxyProtocol.HTTP,
+                server = server,
+                serverPort = port,
+                username = ob["username"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                tlsEnabled = tlsEnabled,
+                sni = sni,
+                allowInsecure = insecure,
+            )
+            else -> return null
+        }
+        return ParsedProxy(name = tag, config = config)
+    }
+
+    private fun parseWireGuardConf(conf: String, fallbackName: String): List<ParsedProxy> {
+        var section = ""
+        var privateKey = ""
+        val addresses = mutableListOf<String>()
+        var mtu = 1280
+
+        data class PeerAcc(
+            var endpoint: String = "",
+            var publicKey: String = "",
+            var presharedKey: String = "",
+            var reserved: List<Int> = emptyList(),
+        )
+        val peers = mutableListOf<PeerAcc>()
+        var currentPeer: PeerAcc? = null
+
+        for (rawLine in conf.lines()) {
+            val line = rawLine.substringBefore('#').substringBefore(';').trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.substring(1, line.length - 1).trim().lowercase()
+                if (section == "peer") {
+                    currentPeer = PeerAcc().also { peers.add(it) }
+                }
+                continue
+            }
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val k = line.substring(0, eq).trim().lowercase()
+            val v = line.substring(eq + 1).trim()
+            if (section == "interface") {
+                when (k) {
+                    "privatekey" -> privateKey = v
+                    "address" -> v.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { addresses.add(it) }
+                    "mtu" -> v.toIntOrNull()?.let { mtu = it }
+                }
+            } else if (section == "peer" && currentPeer != null) {
+                when (k) {
+                    "endpoint" -> currentPeer.endpoint = v
+                    "publickey" -> currentPeer.publicKey = v
+                    "presharedkey" -> currentPeer.presharedKey = v
+                    "reserved" -> currentPeer.reserved = v.split(",").mapNotNull { it.trim().toIntOrNull() }
+                }
+            }
+        }
+        if (privateKey.isBlank() || peers.isEmpty()) return emptyList()
+        val resolvedAddrs = addresses.ifEmpty { listOf("10.0.0.2/32") }
+        return peers.mapIndexedNotNull { idx, peer ->
+            if (peer.publicKey.isBlank() || peer.endpoint.isBlank()) return@mapIndexedNotNull null
+            val ep = peer.endpoint
+            val (host, port) = if (ep.startsWith("[")) {
+                val end = ep.indexOf(']')
+                if (end <= 0) return@mapIndexedNotNull null
+                val h = ep.substring(1, end)
+                val p = ep.substring(end + 1).removePrefix(":").toIntOrNull() ?: return@mapIndexedNotNull null
+                h to p
+            } else {
+                val colon = ep.lastIndexOf(':')
+                if (colon <= 0) return@mapIndexedNotNull null
+                val h = ep.substring(0, colon)
+                val p = ep.substring(colon + 1).toIntOrNull() ?: return@mapIndexedNotNull null
+                h to p
+            }
+            val label = if (peers.size == 1) fallbackName.ifBlank { "WG $host:$port" } else "${fallbackName.ifBlank { "WG" }} ${idx + 1}"
+            ParsedProxy(
+                name = label,
+                config = ProxyConfig(
+                    protocol = ProxyProtocol.WIREGUARD,
+                    server = host,
+                    serverPort = port,
+                    wgPrivateKey = privateKey,
+                    wgPeerPublicKey = peer.publicKey,
+                    wgPreSharedKey = peer.presharedKey,
+                    wgLocalAddresses = resolvedAddrs,
+                    wgReserved = peer.reserved,
+                    wgMtu = mtu,
+                ),
+            )
+        }
+    }
+
+    private fun parseSip008Array(arr: JsonArray): List<ParsedProxy> = arr.mapNotNull { item ->
+        val obj = runCatching { item.jsonObject }.getOrNull() ?: return@mapNotNull null
+        val server = obj["server"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val port = obj["server_port"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+        val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: "aes-256-gcm"
+        val password = obj["password"]?.jsonPrimitive?.contentOrNull ?: ""
+        val remarks = obj["remarks"]?.jsonPrimitive?.contentOrNull ?: "$server:$port"
+        ParsedProxy(
+            name = remarks,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.SHADOWSOCKS,
+                server = server,
+                serverPort = port,
+                method = method,
+                password = password,
+                plugin = obj["plugin"]?.jsonPrimitive?.contentOrNull ?: "",
+                pluginOpts = obj["plugin_opts"]?.jsonPrimitive?.contentOrNull ?: "",
+            ),
+        )
+    }
+
+    /**
+     * Two critical SnakeYAML 2.3 reader protections in one zero-copy Reader:
+     * 1. Works around SnakeYAML 2.3's StreamReader.update() bug where a UTF-16 high surrogate
+     *    (e.g. country flag emojis 🇭🇰 / 🇯🇵) landing on the 1024-char buffer boundary throws
+     *    `IndexOutOfBoundsException: Range [1024, 1024 + 1) out of bounds for length 1024`.
+     *    Never ending a read chunk on a high surrogate guarantees SnakeYAML never hits that branch.
+     * 2. Strips illegal YAML control chars (0x00..0x08, 0x0B, 0x0C, 0x0E..0x1F, 0x7F) that
+     *    broken airport converters occasionally inject and which otherwise make SnakeYAML abort
+     *    the entire document with `ReaderException: special characters are not allowed`.
+     */
+    private class SafeSurrogateReader(raw: String) : Reader() {
+        private val src: String = sanitizeYamlControlChars(raw)
+        private var pos = 0
+
+        override fun read(cbuf: CharArray, off: Int, len: Int): Int {
+            if (pos >= src.length) return -1
+            if (len <= 0) return 0
+            var count = minOf(len, src.length - pos)
+            if (count > 1 && Character.isHighSurrogate(src[pos + count - 1])) {
+                count--
+            }
+            src.toCharArray(cbuf, off, pos, pos + count)
+            pos += count
+            return count
+        }
+
+        override fun close() = Unit
+
+        companion object {
+            private fun sanitizeYamlControlChars(input: String): String {
+                var needsClean = false
+                for (ch in input) {
+                    if (isIllegalYamlChar(ch)) {
+                        needsClean = true
+                        break
+                    }
+                }
+                if (!needsClean) return input
+                val sb = StringBuilder(input.length)
+                for (ch in input) {
+                    if (!isIllegalYamlChar(ch)) sb.append(ch)
+                }
+                return sb.toString()
+            }
+
+            private fun isIllegalYamlChar(ch: Char): Boolean {
+                val code = ch.code
+                return (code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') || code == 0x7F
+            }
+        }
+    }
+
+    private fun createSafeYaml(): Yaml {
+        val opts = LoaderOptions().apply {
+            codePointLimit = 50 * 1024 * 1024
+            maxAliasesForCollections = 1000
+        }
+        return Yaml(SafeConstructor(opts))
+    }
+
+    private val globalFingerprintRegex = Regex("(?m)^\\s*global-client-fingerprint\\s*:\\s*['\"]?([a-zA-Z0-9_-]+)['\"]?")
+
+    /**
+     * Extracts ONLY the top-level `proxies:` YAML block so giant 10,000-line `rules:` sections
+     * or syntax quirks in `dns:`/`proxy-groups:` never slow down or break proxy import.
+     */
+    private fun extractProxiesSection(yamlContent: String): String? {
+        val lines = yamlContent.split('\n')
+        val out = StringBuilder()
+        var inProxies = false
+        var baseIndent = 0
+        for (rawLine in lines) {
+            val line = rawLine.trimEnd('\r')
+            if (!inProxies) {
+                val trimmedStart = line.trimStart()
+                if (trimmedStart.startsWith("proxies:") && !trimmedStart.startsWith("#")) {
+                    inProxies = true
+                    baseIndent = line.length - trimmedStart.length
+                    out.append(trimmedStart).append('\n')
+                }
+            } else {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    out.append(line).append('\n')
+                    continue
+                }
+                // Explicit YAML document markers end the current document/section
+                if (trimmed == "---" || trimmed == "...") {
+                    break
+                }
+                val indent = line.length - line.trimStart().length
+                // Top-level sibling key (e.g. `proxy-groups:` or `rules:`) ends the `proxies:` section
+                if (indent <= baseIndent && !trimmed.startsWith("-")) {
+                    break
+                }
+                out.append(line).append('\n')
+            }
+        }
+        return out.toString().takeIf { inProxies && it.isNotBlank() }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun loadProxiesList(yamlSnippet: String): List<Map<String, Any?>>? {
+        val loaded = runCatching {
+            createSafeYaml().load<Any>(SafeSurrogateReader(yamlSnippet))
+        }.getOrNull() ?: return null
+        val root = loaded as? Map<String, Any?> ?: return null
+        val list = root["proxies"] as? List<*> ?: return null
+        return list.mapNotNull { it as? Map<String, Any?> }
+    }
+
+    /**
+     * Per-item salvage fallback: if one malformed proxy entry breaks bulk YAML parsing,
+     * split each `- ...` item inside the `proxies:` block and parse every valid item independently.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun parseProxiesSectionItemByItem(section: String): List<Map<String, Any?>> {
+        val lines = section.split('\n').drop(1) // drop "proxies:" header
+        val itemIndent = lines
+            .firstOrNull { it.trimStart().startsWith("-") }
+            ?.let { it.length - it.trimStart().length }
+            ?: return emptyList()
+
+        val items = mutableListOf<String>()
+        val current = StringBuilder()
+        for (rawLine in lines) {
+            val line = rawLine.trimEnd('\r')
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val indent = line.length - line.trimStart().length
+            if (indent == itemIndent && trimmed.startsWith("-")) {
+                if (current.isNotEmpty()) {
+                    items.add(current.toString())
+                    current.clear()
+                }
+                current.append(line).append('\n')
+            } else if (current.isNotEmpty()) {
+                current.append(line).append('\n')
+            }
+        }
+        if (current.isNotEmpty()) {
+            items.add(current.toString())
+        }
+
+        val result = mutableListOf<Map<String, Any?>>()
+        for (item in items) {
+            val parsed = runCatching {
+                createSafeYaml().load<Any>(SafeSurrogateReader(item))
+            }.getOrNull()
+            when (parsed) {
+                is List<*> -> parsed.forEach { entry ->
+                    (entry as? Map<String, Any?>)?.let { result.add(it) }
+                }
+                is Map<*, *> -> result.add(parsed as Map<String, Any?>)
+            }
+        }
+        return result
+    }
+
+    private fun extractTopLevelSection(yamlContent: String, keyPrefix: String): String? {
+        val lines = yamlContent.split('\n')
+        val out = StringBuilder()
+        var inSection = false
+        var baseIndent = 0
+        for (rawLine in lines) {
+            val line = rawLine.trimEnd('\r')
+            if (!inSection) {
+                val trimmedStart = line.trimStart()
+                if (trimmedStart.startsWith(keyPrefix) && !trimmedStart.startsWith("#")) {
+                    inSection = true
+                    baseIndent = line.length - trimmedStart.length
+                    out.append(trimmedStart).append('\n')
+                }
+            } else {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    out.append(line).append('\n')
+                    continue
+                }
+                if (trimmed == "---" || trimmed == "...") break
+                val indent = line.length - line.trimStart().length
+                if (indent <= baseIndent && !trimmed.startsWith("-")) break
+                out.append(line).append('\n')
+            }
+        }
+        return out.toString().takeIf { inSection && it.isNotBlank() }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun extractClashNameserverPolicy(yamlContent: String): Map<String, String> {
+        val dnsSection = extractTopLevelSection(yamlContent, "dns:") ?: return emptyMap()
+        val parsed = runCatching {
+            createSafeYaml().load<Any?>(SafeSurrogateReader(dnsSection))
+        }.getOrNull() as? Map<*, *> ?: return emptyMap()
+        val dnsMap = parsed["dns"] as? Map<*, *> ?: return emptyMap()
+        val policyMap = dnsMap["nameserver-policy"] as? Map<*, *> ?: return emptyMap()
+
+        fun cleanDnsCandidate(raw: String): String? {
+            val noFrag = raw.trim().substringBefore('#').trim()
+            if (noFrag.isEmpty()) return null
+            val lower = noFrag.lowercase()
+            if (lower == "system" || lower.startsWith("dhcp://") || lower.startsWith("rcode://") || lower.startsWith("quic://")) {
+                return null
+            }
+            if (lower.startsWith("tcp://") || lower.startsWith("udp://") ||
+                lower.startsWith("tls://") || lower.startsWith("https://")
+            ) {
+                return noFrag
+            }
+            val hostOnly = noFrag.substringBefore(':')
+            return if (isIpLiteral(hostOnly)) noFrag else null
+        }
+
+        val out = linkedMapOf<String, String>()
+        policyMap.forEach { (k, v) ->
+            val keyStr = k?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEach
+            val candidates = when (v) {
+                is List<*> -> v.mapNotNull { it?.toString() }
+                else -> listOfNotNull(v?.toString())
+            }
+            val server = candidates.firstNotNullOfOrNull { cleanDnsCandidate(it) } ?: return@forEach
+            out[keyStr] = server
+        }
+        return out
+    }
+
+    private fun matchNameserverPolicy(server: String, policies: Map<String, String>): String {
+        if (policies.isEmpty() || server.isBlank() || isIpLiteral(server)) return ""
+        val host = server.trim().lowercase().trimEnd('.')
+        var bestServer = ""
+        var bestScore = -1
+        for ((rawKey, dnsServer) in policies) {
+            for (rawPat in rawKey.split(',')) {
+                val pat = rawPat.trim().trim('\'', '"').lowercase().trimEnd('.')
+                if (pat.isEmpty() || pat.startsWith("geosite:") || pat.startsWith("rule-set:")) continue
+                val score = when {
+                    pat.startsWith("+.") -> {
+                        val suffix = pat.removePrefix("+.")
+                        if (host == suffix || host.endsWith(".$suffix")) suffix.length else -1
+                    }
+                    pat.startsWith("*.") -> {
+                        val suffix = pat.removePrefix("*.")
+                        if (host.endsWith(".$suffix")) suffix.length else -1
+                    }
+                    pat.startsWith(".") -> {
+                        val suffix = pat.removePrefix(".")
+                        if (host.endsWith(".$suffix")) suffix.length else -1
+                    }
+                    else -> if (host == pat) pat.length + 1000 else -1
+                }
+                if (score > bestScore) {
+                    bestScore = score
+                    bestServer = dnsServer
+                }
+            }
+        }
+        return bestServer
+    }
+
+    private fun parseClashYaml(yamlContent: String): List<ParsedProxy> {
+        val globalFingerprint = globalFingerprintRegex.find(yamlContent)?.groupValues?.getOrNull(1).orEmpty()
+        val nameserverPolicies = extractClashNameserverPolicy(yamlContent)
+        val section = extractProxiesSection(yamlContent)
+        val hasYamlAlias = section != null && Regex("(?<![a-zA-Z0-9_])\\*[a-zA-Z0-9_-]+").containsMatchIn(section)
+
+        // 1. Fast path: parse ONLY the `proxies:` section (40x faster & immune to malformed rules/dns)
+        var proxyMaps: List<Map<String, Any?>>? = if (section != null && !hasYamlAlias) {
+            loadProxiesList(section)?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+        // 2. Full-document fallback (handles YAML anchors/aliases defined above `proxies:`)
+        if (proxyMaps.isNullOrEmpty()) {
+            proxyMaps = loadProxiesList(yamlContent)?.takeIf { it.isNotEmpty() }
+        }
+
+        // 3. Per-item salvage fallback (resists isolated malformed proxy entries)
+        if (proxyMaps.isNullOrEmpty() && section != null) {
+            proxyMaps = parseProxiesSectionItemByItem(section)
+        }
+
+        if (proxyMaps.isNullOrEmpty()) return emptyList()
+        return proxyMaps.mapNotNull { map ->
+            runCatching { parseClashProxyMap(map, globalFingerprint, nameserverPolicies) }.getOrNull()
+        }
+    }
+
+    private fun asBool(value: Any?, default: Boolean = false): Boolean = when (value) {
+        is Boolean -> value
+        is Number -> value.toInt() != 0
+        is String -> when (value.trim().lowercase()) {
+            "true", "1", "yes", "on" -> true
+            "false", "0", "no", "off" -> false
+            else -> default
+        }
+        else -> default
+    }
+
+    private fun asInt(value: Any?): Int? = when (value) {
+        is Number -> value.toInt()
+        is String -> value.trim().toIntOrNull()
+        else -> null
+    }
+
+    private fun parseFirstPortFromPortsSpec(raw: Any?): Int? {
+        val s = raw?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val firstToken = s.split(',', '/').firstOrNull()?.trim().orEmpty()
+        return firstToken.substringBefore('-').trim().toIntOrNull()?.takeIf { it in 1..65535 }
+    }
+
+    private fun parseMbps(raw: Any?, default: Int): Int {
+        val s = raw?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return default
+        val digits = s.takeWhile { it.isDigit() }
+        return digits.toIntOrNull()?.takeIf { it > 0 } ?: default
+    }
+
+    private fun asStringList(value: Any?): List<String> = when (value) {
+        is List<*> -> value.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        is String -> value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        else -> emptyList()
+    }
+
+    private fun normalizeTransport(raw: String): String = when (raw.trim().lowercase()) {
+        "ws", "websocket" -> "ws"
+        "grpc" -> "grpc"
+        "http", "h2" -> "http"
+        "httpupgrade" -> "httpupgrade"
+        else -> "tcp"
+    }
+
+    private fun normalizeSsCipher(raw: String): String = when (raw.trim().lowercase()) {
+        "dummy" -> "none"
+        else -> raw.trim().ifBlank { "aes-256-gcm" }
+    }
+
+    private fun normalizeVlessFlow(raw: String): String {
+        val clean = raw.trim()
+        return if (clean.contains("xtls-rprx-vision", ignoreCase = true)) {
+            "xtls-rprx-vision"
+        } else {
+            clean
+        }
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        val h = host.trim('[', ']')
+        if (h.contains(':')) return h.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+        val parts = h.split('.')
+        return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseClashProxyMap(
+        m: Map<String, Any?>,
+        globalClientFingerprint: String = "",
+        nameserverPolicies: Map<String, String> = emptyMap(),
+    ): ParsedProxy? {
+        val rawType = (m["type"]?.toString())?.trim()?.lowercase() ?: return null
+        val type = when (rawType) {
+            "shadowsocks" -> "ss"
+            "hy2" -> "hysteria2"
+            "wg" -> "wireguard"
+            "socks", "socks5h" -> "socks5"
+            else -> rawType
+        }
+        val name = (m["name"]?.toString())?.trim()?.ifBlank { null } ?: "Unnamed"
+        val server = (m["server"]?.toString())?.trim()?.ifBlank { null } ?: return null
+        val port = asInt(m["port"]) ?: parseFirstPortFromPortsSpec(m["ports"]) ?: return null
+
+        val rawNetwork = (m["network"]?.toString())?.trim()?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
+        val wsOpts = m["ws-opts"] as? Map<String, Any?>
+        val grpcOpts = m["grpc-opts"] as? Map<String, Any?>
+        val h2Opts = m["h2-opts"] as? Map<String, Any?>
+        val httpOpts = m["http-opts"] as? Map<String, Any?>
+        val realityOpts = m["reality-opts"] as? Map<String, Any?>
+        val wsHeaders = (wsOpts?.get("headers") ?: m["ws-headers"]) as? Map<String, Any?>
+        val httpHeaders = httpOpts?.get("headers") as? Map<String, Any?>
+
+        val isHttpUpgrade = asBool(wsOpts?.get("v2ray-http-upgrade"), false)
+        val network = if (isHttpUpgrade) "httpupgrade" else normalizeTransport(rawNetwork)
+
+        fun firstString(v: Any?): String? = when (v) {
+            is List<*> -> v.firstOrNull()?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            else -> v?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        fun headerHost(headers: Map<String, Any?>?): String? {
+            if (headers == null) return null
+            val entry = headers.entries.firstOrNull { it.key.equals("host", ignoreCase = true) }
+            return firstString(entry?.value)
+        }
+
+        val path = firstString(wsOpts?.get("path"))
+            ?: firstString(m["ws-path"])
+            ?: firstString(h2Opts?.get("path"))
+            ?: firstString(httpOpts?.get("path"))
+            ?: ""
+        val wsHost = headerHost(wsHeaders)
+            ?: firstString(h2Opts?.get("host"))
+            ?: headerHost(httpHeaders)
+            ?: firstString(httpOpts?.get("host"))
+            ?: ""
+        val grpcService = firstString(grpcOpts?.get("grpc-service-name")) ?: ""
+        val tls = asBool(m["tls"], false)
+        val explicitSni = firstString(m["servername"]) ?: firstString(m["sni"]) ?: ""
+        val resolvedSni = when {
+            explicitSni.isNotBlank() -> explicitSni
+            (tls || realityOpts != null) && wsHost.isNotBlank() && !isIpLiteral(wsHost) -> wsHost
+            else -> ""
+        }
+        val insecure = asBool(m["skip-cert-verify"], false)
+        val rawFp = firstString(m["client-fingerprint"]) ?: ""
+        val resolvedFp = when {
+            rawFp.isNotBlank() -> rawFp
+            globalClientFingerprint.isNotBlank() && (tls || realityOpts != null || type == "trojan") -> globalClientFingerprint
+            realityOpts != null -> "chrome"
+            else -> ""
+        }
+        val alpn = asStringList(m["alpn"])
+
+        val config = when (type) {
+            "vless" -> ProxyConfig(
+                protocol = ProxyProtocol.VLESS,
+                server = server,
+                serverPort = port,
+                uuid = m["uuid"]?.toString()?.trim() ?: return null,
+                flow = normalizeVlessFlow(m["flow"]?.toString().orEmpty()),
+                packetEncoding = firstString(m["packet-encoding"]) ?: "xudp",
+                transport = network,
+                transportPath = path,
+                transportHost = wsHost,
+                grpcServiceName = grpcService,
+                tlsEnabled = tls || realityOpts != null,
+                sni = resolvedSni,
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = resolvedFp,
+                realityEnabled = realityOpts != null,
+                realityPublicKey = realityOpts?.get("public-key")?.toString()?.trim() ?: "",
+                realityShortId = realityOpts?.get("short-id")?.toString()?.trim() ?: "",
+            )
+            "vmess" -> ProxyConfig(
+                protocol = ProxyProtocol.VMESS,
+                server = server,
+                serverPort = port,
+                uuid = m["uuid"]?.toString()?.trim() ?: return null,
+                alterId = asInt(m["alterId"]) ?: 0,
+                security = m["cipher"]?.toString()?.trim()?.ifBlank { "auto" } ?: "auto",
+                transport = network,
+                transportPath = path,
+                transportHost = wsHost,
+                grpcServiceName = grpcService,
+                tlsEnabled = tls,
+                sni = resolvedSni,
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = resolvedFp,
+            )
+            "ss" -> {
+                val rawPlugin = m["plugin"]?.toString()?.trim().orEmpty()
+                val pluginOptsMap = m["plugin-opts"] as? Map<String, Any?>
+                val resolvedPlugin = when (rawPlugin.lowercase()) {
+                    "obfs", "obfs-local" -> "obfs-local"
+                    "v2ray-plugin" -> "v2ray-plugin"
+                    else -> "" // Only SIP003 plugins supported natively by sing-box shadowsocks outbound
+                }
+                val resolvedPluginOpts = when {
+                    resolvedPlugin.isEmpty() -> ""
+                    pluginOptsMap != null && resolvedPlugin == "obfs-local" -> buildList {
+                        pluginOptsMap["mode"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("obfs=$it") }
+                        pluginOptsMap["host"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("obfs-host=$it") }
+                    }.joinToString(";")
+                    pluginOptsMap != null && resolvedPlugin == "v2ray-plugin" -> buildList {
+                        pluginOptsMap["mode"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("mode=$it") }
+                        if (asBool(pluginOptsMap["tls"], false)) add("tls")
+                        pluginOptsMap["host"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("host=$it") }
+                        pluginOptsMap["path"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("path=$it") }
+                        if (asBool(pluginOptsMap["mux"], false)) add("mux=8")
+                    }.joinToString(";")
+                    else -> m["plugin-opts"]?.toString()?.trim().orEmpty()
+                }
+                ProxyConfig(
+                    protocol = ProxyProtocol.SHADOWSOCKS,
+                    server = server,
+                    serverPort = port,
+                    method = normalizeSsCipher(m["cipher"]?.toString() ?: "aes-256-gcm"),
+                    password = m["password"]?.toString() ?: "",
+                    plugin = resolvedPlugin,
+                    pluginOpts = resolvedPluginOpts,
+                )
+            }
+            "trojan" -> ProxyConfig(
+                protocol = ProxyProtocol.TROJAN,
+                server = server,
+                serverPort = port,
+                password = m["password"]?.toString() ?: return null,
+                transport = network,
+                transportPath = path,
+                transportHost = wsHost,
+                grpcServiceName = grpcService,
+                tlsEnabled = true,
+                sni = resolvedSni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = resolvedFp,
+                realityEnabled = realityOpts != null,
+                realityPublicKey = realityOpts?.get("public-key")?.toString()?.trim() ?: "",
+                realityShortId = realityOpts?.get("short-id")?.toString()?.trim() ?: "",
+            )
+            "hysteria2" -> ProxyConfig(
+                protocol = ProxyProtocol.HYSTERIA2,
+                server = server,
+                serverPort = port,
+                password = m["password"]?.toString() ?: return null,
+                tlsEnabled = true,
+                sni = resolvedSni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                obfsType = m["obfs"]?.toString()?.trim() ?: "",
+                obfsPassword = m["obfs-password"]?.toString() ?: "",
+                upMbps = parseMbps(m["up"], 0),
+                downMbps = parseMbps(m["down"], 0),
+                serverPorts = firstString(m["ports"])?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList(),
+                hopInterval = firstString(m["hop-interval"]) ?: "",
+            )
+            "hysteria" -> ProxyConfig(
+                protocol = ProxyProtocol.HYSTERIA,
+                server = server,
+                serverPort = port,
+                password = m["auth-str"]?.toString() ?: m["auth_str"]?.toString() ?: m["auth"]?.toString() ?: "",
+                tlsEnabled = true,
+                sni = resolvedSni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                obfsPassword = m["obfs"]?.toString()?.trim() ?: "",
+                upMbps = parseMbps(m["up"] ?: m["up-speed"], 50).coerceAtLeast(1),
+                downMbps = parseMbps(m["down"] ?: m["down-speed"], 100).coerceAtLeast(1),
+                serverPorts = firstString(m["ports"])?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList(),
+                hopInterval = firstString(m["hop-interval"]) ?: "",
+            )
+            "anytls" -> ProxyConfig(
+                protocol = ProxyProtocol.ANYTLS,
+                server = server,
+                serverPort = port,
+                password = m["password"]?.toString() ?: "",
+                tlsEnabled = true,
+                sni = resolvedSni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = resolvedFp,
+                idleSessionCheckInterval = firstString(m["idle-session-check-interval"]) ?: "",
+                idleSessionTimeout = firstString(m["idle-session-timeout"]) ?: "",
+                minIdleSession = asInt(m["min-idle-session"]) ?: 0,
+            )
+            "shadowtls", "shadow-tls" -> ProxyConfig(
+                protocol = ProxyProtocol.SHADOWTLS,
+                server = server,
+                serverPort = port,
+                protocolVersion = asInt(m["version"])?.takeIf { it in 1..3 } ?: 3,
+                password = m["password"]?.toString() ?: "",
+                tlsEnabled = true,
+                sni = resolvedSni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = resolvedFp,
+            )
+            "ssh" -> ProxyConfig(
+                protocol = ProxyProtocol.SSH,
+                server = server,
+                serverPort = port,
+                username = firstString(m["username"]) ?: firstString(m["user"]) ?: "root",
+                password = m["password"]?.toString() ?: "",
+                sshPrivateKey = m["private-key"]?.toString() ?: m["private_key"]?.toString() ?: "",
+                sshPrivateKeyPassphrase = m["private-key-passphrase"]?.toString() ?: m["private_key_passphrase"]?.toString() ?: "",
+                sshHostKey = asStringList(m["host-key"]),
+                sshClientVersion = firstString(m["client-version"]) ?: "",
+            )
+            "snell" -> {
+                @Suppress("UNCHECKED_CAST")
+                val obfsOpts = m["obfs-opts"] as? Map<String, Any?>
+                ProxyConfig(
+                    protocol = ProxyProtocol.SNELL,
+                    server = server,
+                    serverPort = port,
+                    protocolVersion = if (asInt(m["version"]) == 6) 6 else 4,
+                    password = m["psk"]?.toString() ?: "",
+                    snellUserKey = firstString(m["userkey"]) ?: "",
+                    snellReuse = asBool(m["reuse"], false),
+                    obfsType = firstString(obfsOpts?.get("mode")) ?: "",
+                    transportHost = firstString(obfsOpts?.get("host")) ?: "",
+                    snellMode = firstString(m["mode"]) ?: "",
+                )
+            }
+            "tuic" -> {
+                val explicitIp = firstString(m["ip"])
+                val connectHost = explicitIp ?: server
+                val tuicSni = explicitSni.ifBlank {
+                    if (!isIpLiteral(server)) server else ""
+                }
+                ProxyConfig(
+                    protocol = ProxyProtocol.TUIC,
+                    server = connectHost,
+                    serverPort = port,
+                    uuid = m["uuid"]?.toString()?.trim() ?: return null,
+                    password = m["password"]?.toString() ?: "",
+                    tlsEnabled = true,
+                    sni = tuicSni,
+                    alpn = alpn.ifEmpty { listOf("h3") },
+                    allowInsecure = insecure,
+                    congestionControl = firstString(m["congestion-controller"]) ?: firstString(m["congestion-control"]) ?: "bbr",
+                    udpRelayMode = firstString(m["udp-relay-mode"]) ?: "native",
+                    zeroRttHandshake = asBool(m["reduce-rtt"], false),
+                )
+            }
+            "wireguard" -> {
+                val ip = firstString(m["ip"])
+                val ipv6 = firstString(m["ipv6"])
+                val addrs = buildList {
+                    if (!ip.isNullOrBlank()) add(if (ip.contains("/")) ip else "$ip/32")
+                    if (!ipv6.isNullOrBlank()) add(if (ipv6.contains("/")) ipv6 else "$ipv6/128")
+                }.ifEmpty { listOf("10.0.0.2/32") }
+                val reserved = (m["reserved"] as? List<*>)?.mapNotNull { asInt(it) } ?: emptyList()
+                ProxyConfig(
+                    protocol = ProxyProtocol.WIREGUARD,
+                    server = server,
+                    serverPort = port,
+                    wgPrivateKey = m["private-key"]?.toString()?.trim() ?: return null,
+                    wgPeerPublicKey = m["public-key"]?.toString()?.trim() ?: return null,
+                    wgPreSharedKey = m["pre-shared-key"]?.toString()?.trim() ?: "",
+                    wgLocalAddresses = addrs,
+                    wgReserved = reserved,
+                    wgMtu = asInt(m["mtu"]) ?: 1280,
+                )
+            }
+            "socks5" -> ProxyConfig(
+                protocol = ProxyProtocol.SOCKS5,
+                server = server,
+                serverPort = port,
+                username = m["username"]?.toString() ?: "",
+                password = m["password"]?.toString() ?: "",
+            )
+            "http" -> ProxyConfig(
+                protocol = ProxyProtocol.HTTP,
+                server = server,
+                serverPort = port,
+                username = m["username"]?.toString() ?: "",
+                password = m["password"]?.toString() ?: "",
+                tlsEnabled = tls,
+                sni = resolvedSni,
+                allowInsecure = insecure,
+            )
+            else -> return null
+        }
+        val matchedServerDns = matchNameserverPolicy(config.server, nameserverPolicies)
+        return ParsedProxy(
+            name = name,
+            config = if (matchedServerDns.isNotBlank()) config.copy(serverDns = matchedServerDns) else config,
+        )
+    }
+}

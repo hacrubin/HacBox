@@ -1,0 +1,1350 @@
+package com.hacrubin.hacbox.data.parser
+
+import com.hacrubin.hacbox.data.db.RoutingRuleEntity
+import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.DomainStrategyOption
+import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.model.ServiceMode
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import java.net.URI
+
+/**
+ * Generates sing-box v1.14.6-compliant JSON configuration.
+ * Key v1.14 schema rules respected:
+ *  - WireGuard uses top-level `endpoints` (WireGuard outbound was removed in sing-box 1.13).
+ *  - DNS servers use typed format (`type: "https" | "udp" | "tls" | "local"`).
+ *  - Route uses rule actions (`sniff`, `hijack-dns`, `route`, `reject`) instead of legacy special outbounds.
+ *  - TUN inbound uses unified `address` array instead of deprecated `inet4_address`/`inet6_address`.
+ */
+object SingBoxConfigBuilder {
+    private val prettyJson = Json { prettyPrint = true }
+
+    fun effectiveTunIpv6Enabled(
+        mode: com.hacrubin.hacbox.data.model.Ipv6Mode,
+        underlyingIpv6Available: Boolean,
+    ): Boolean = when (mode) {
+        com.hacrubin.hacbox.data.model.Ipv6Mode.DISABLE -> false
+        com.hacrubin.hacbox.data.model.Ipv6Mode.ENABLE -> underlyingIpv6Available
+        com.hacrubin.hacbox.data.model.Ipv6Mode.PREFER,
+        com.hacrubin.hacbox.data.model.Ipv6Mode.ONLY,
+        -> true
+    }
+
+    fun effectiveDirectIpv6Enabled(
+        mode: com.hacrubin.hacbox.data.model.Ipv6Mode,
+        underlyingIpv6Available: Boolean,
+    ): Boolean = when (mode) {
+        com.hacrubin.hacbox.data.model.Ipv6Mode.DISABLE -> false
+        com.hacrubin.hacbox.data.model.Ipv6Mode.ONLY -> true
+        com.hacrubin.hacbox.data.model.Ipv6Mode.ENABLE,
+        com.hacrubin.hacbox.data.model.Ipv6Mode.PREFER,
+        -> underlyingIpv6Available
+    }
+
+    fun buildRuntimeConfig(
+        config: ProxyConfig,
+        settings: AppSettings,
+        rules: List<RoutingRuleEntity>,
+        ruleSetPaths: Map<String, String> = emptyMap(),
+        underlyingIpv6Available: Boolean = true,
+    ): String {
+        val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
+        if (!isDirectOnly && config.protocol == ProxyProtocol.CUSTOM && config.rawSingBoxJson.isNotBlank()) {
+            return config.rawSingBoxJson
+        }
+
+        val enabledRules = if (settings.outboundMode == OutboundMode.RULE) {
+            rules.filter { it.enabled }
+        } else {
+            emptyList()
+        }
+        val blockQuicEnabled = rules.any { r ->
+            r.enabled &&
+                r.outbound.equals("block", ignoreCase = true) &&
+                r.network.equals("udp", ignoreCase = true) &&
+                splitTokens(r.ports).contains("443")
+        }
+        val activeRuleSetTags = linkedSetOf<String>()
+        enabledRules.forEach { r ->
+            splitTokens(r.ruleSets).forEach { tag ->
+                if (ruleSetPaths.containsKey(tag)) {
+                    activeRuleSetTags += tag
+                }
+            }
+        }
+
+        val isWireGuard = !isDirectOnly && config.protocol == ProxyProtocol.WIREGUARD
+        val useFakeIp = settings.enableFakeDns &&
+            settings.serviceMode == ServiceMode.VPN &&
+            !isDirectOnly
+        val tunIpv6 = effectiveTunIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available)
+        val directIpv6 = effectiveDirectIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available)
+        val clientInbounds = buildList {
+            if (settings.serviceMode == ServiceMode.VPN) add("tun-in")
+            add("mixed-in")
+        }
+        val nodeDnsMap = if (!isDirectOnly && config.serverDns.isNotBlank() && !isIpLiteral(config.server)) {
+            mapOf("dns-node" to config.serverDns)
+        } else {
+            emptyMap()
+        }
+        val serverStrat = settings.serverDomainStrategy.singBoxValue
+
+        val root = buildJsonObject {
+            putJsonObject("log") {
+                put("level", "info")
+                put("timestamp", false)
+            }
+
+            // Persist FakeIP & RDRC mappings in cache.db so reconnects keep active FakeIP domains,
+            // but leave store_dns disabled to avoid per-query bbolt fdatasync flash writes on mobile
+            // (sing-box already caches DNS entries in RAM with optimistic caching enabled).
+            if (useFakeIp) {
+                putJsonObject("experimental") {
+                    putJsonObject("cache_file") {
+                        put("enabled", true)
+                        put("store_fakeip", true)
+                        put("store_rdrc", true)
+                        put("store_dns", false)
+                    }
+                }
+            }
+
+            put(
+                "dns",
+                buildDnsObject(
+                    settings = settings,
+                    rules = enabledRules,
+                    includeRemote = !isDirectOnly,
+                    availableRuleSets = activeRuleSetTags,
+                    extraNodeDnsServers = nodeDnsMap,
+                    suppressHttpsSvcb = useFakeIp || blockQuicEnabled,
+                    enableOptimistic = settings.serviceMode == ServiceMode.VPN,
+                    tunIpv6Enabled = tunIpv6,
+                    directIpv6Enabled = directIpv6,
+                    clientInbounds = clientInbounds,
+                ),
+            )
+
+            putJsonArray("inbounds") {
+                if (settings.serviceMode == ServiceMode.VPN) {
+                    addJsonObject {
+                        put("type", "tun")
+                        put("tag", "tun-in")
+                        putJsonArray("address") {
+                            add("172.19.0.1/30")
+                            if (tunIpv6) add("fdfe:dcba:9876::1/126")
+                        }
+                        put("mtu", settings.tunMtu.coerceIn(1280, 9000))
+                        put("auto_route", true)
+                        put("strict_route", settings.strictRoute)
+                        put("stack", settings.tunStack.ifBlank { "gvisor" })
+                    }
+                }
+                addJsonObject {
+                    put("type", "mixed")
+                    put("tag", "mixed-in")
+                    put("listen", if (settings.allowLan) "0.0.0.0" else "127.0.0.1")
+                    put("listen_port", settings.mixedPort.coerceIn(1024, 65535))
+                }
+            }
+
+            if (isWireGuard) {
+                putJsonArray("endpoints") {
+                    add(buildWireGuardEndpoint(config, "proxy"))
+                }
+            }
+
+            putJsonArray("outbounds") {
+                if (!isDirectOnly && !isWireGuard) {
+                    add(
+                        buildProxyOutbound(
+                            c = config,
+                            tag = "proxy",
+                            domainResolverTag = nodeDnsMap.keys.firstOrNull(),
+                            domainResolverStrategy = serverStrat,
+                        ),
+                    )
+                }
+                addJsonObject {
+                    put("type", "direct")
+                    put("tag", "direct")
+                    val directStrat = settings.directDnsStrategy.singBoxValue
+                        .ifBlank { if (!directIpv6) "ipv4_only" else "" }
+                    if (directStrat.isNotBlank()) {
+                        putJsonObject("domain_resolver") {
+                            put("server", "dns-direct")
+                            put("strategy", directStrat)
+                        }
+                    } else {
+                        put("domain_resolver", "dns-direct")
+                    }
+                }
+            }
+
+            putJsonObject("route") {
+                put("auto_detect_interface", true)
+                val defaultResolverServer = if (isWireGuard && nodeDnsMap.isNotEmpty()) "dns-node" else "dns-direct"
+                if (serverStrat.isNotBlank()) {
+                    putJsonObject("default_domain_resolver") {
+                        put("server", defaultResolverServer)
+                        put("strategy", serverStrat)
+                    }
+                } else {
+                    put("default_domain_resolver", defaultResolverServer)
+                }
+                put("final", if (settings.outboundMode == OutboundMode.DIRECT) "direct" else "proxy")
+                if (activeRuleSetTags.isNotEmpty()) {
+                    putJsonArray("rule_set") {
+                        activeRuleSetTags.forEach { tag ->
+                            val path = ruleSetPaths[tag] ?: return@forEach
+                            addJsonObject {
+                                put("type", "local")
+                                put("tag", tag)
+                                put("format", "binary")
+                                put("path", path)
+                            }
+                        }
+                    }
+                }
+                putJsonArray("rules") {
+                    // Hijack port 53 directly before sniffing (aligned with NekoBox & FlClash `any:53`).
+                    addJsonObject {
+                        put("port", JsonArray(listOf(JsonPrimitive(53))))
+                        put("action", "hijack-dns")
+                    }
+                    if (settings.sniffEnabled || settings.enableFakeDns) {
+                        addJsonObject {
+                            put("action", "sniff")
+                        }
+                    }
+                    addJsonObject {
+                        put("protocol", "dns")
+                        put("action", "hijack-dns")
+                    }
+                    if (settings.resolveDestination && !settings.enableFakeDns) {
+                        addJsonObject {
+                            put("action", "resolve")
+                            val resolveStrat = settings.remoteDnsStrategy.singBoxValue
+                                .ifBlank { settings.ipv6Mode.dnsStrategy }
+                            if (resolveStrat.isNotBlank()) {
+                                put("strategy", resolveStrat)
+                            }
+                        }
+                    }
+                    if (settings.outboundMode == OutboundMode.GLOBAL && blockQuicEnabled) {
+                        addJsonObject {
+                            put("port", JsonArray(listOf(JsonPrimitive(443))))
+                            put("network", "udp")
+                            put("action", "reject")
+                            put("no_drop", true)
+                        }
+                    }
+                    if (settings.outboundMode != OutboundMode.GLOBAL) {
+                        if (settings.bypassLanInCore) {
+                            addJsonObject {
+                                put("ip_is_private", true)
+                                put("action", "route")
+                                put("outbound", "direct")
+                            }
+                        }
+                        if (settings.outboundMode == OutboundMode.RULE) {
+                            enabledRules.forEach { rule ->
+                                buildRouteRules(rule, activeRuleSetTags).forEach { add(it) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return prettyJson.encodeToString(JsonObject.serializer(), root)
+    }
+
+    /**
+     * Minimal standalone sing-box JSON for concurrent single-node URLTest (no TUN, no local listen).
+     */
+    fun buildUrlTestConfig(config: ProxyConfig, settings: AppSettings): String {
+        if (config.protocol == ProxyProtocol.CUSTOM && config.rawSingBoxJson.isNotBlank()) {
+            return config.rawSingBoxJson
+        }
+        val isWireGuard = config.protocol == ProxyProtocol.WIREGUARD
+        val nodeDnsMap = if (config.serverDns.isNotBlank() && !isIpLiteral(config.server)) {
+            mapOf("dns-node" to config.serverDns)
+        } else {
+            emptyMap()
+        }
+        val root = buildJsonObject {
+            putJsonObject("log") {
+                put("disabled", true)
+            }
+            put(
+                "dns",
+                buildDnsObject(
+                    settings = settings,
+                    rules = emptyList(),
+                    includeRemote = false,
+                    preferDualStack = true,
+                    extraNodeDnsServers = nodeDnsMap,
+                ),
+            )
+            if (isWireGuard) {
+                putJsonArray("endpoints") {
+                    add(buildWireGuardEndpoint(config, "proxy"))
+                }
+            }
+            putJsonArray("outbounds") {
+                if (!isWireGuard) {
+                    add(buildProxyOutbound(config, "proxy", domainResolverTag = nodeDnsMap.keys.firstOrNull()))
+                }
+                addJsonObject {
+                    put("type", "direct")
+                    put("tag", "direct")
+                }
+            }
+            putJsonObject("route") {
+                put("auto_detect_interface", true)
+                put("default_domain_resolver", if (isWireGuard && nodeDnsMap.isNotEmpty()) "dns-node" else "dns-direct")
+                put("final", "proxy")
+            }
+        }
+        return root.toString()
+    }
+
+    /**
+     * Shared multi-outbound sing-box JSON for high-reliability batch URLTest (one shared DNS router/cache).
+     */
+    fun buildBatchUrlTestConfig(
+        entries: List<Pair<String, ProxyConfig>>,
+        settings: AppSettings,
+    ): String {
+        val wgEntries = entries.filter { it.second.protocol == ProxyProtocol.WIREGUARD }
+        val outboundEntries = entries.filter { it.second.protocol != ProxyProtocol.WIREGUARD }
+
+        val dnsUrlToTag = linkedMapOf<String, String>()
+        entries.forEach { (_, cfg) ->
+            if (cfg.serverDns.isNotBlank() && !isIpLiteral(cfg.server)) {
+                dnsUrlToTag.getOrPut(cfg.serverDns) { "dns-node-${dnsUrlToTag.size}" }
+            }
+        }
+        val extraNodeDns = dnsUrlToTag.entries.associate { (url, tag) -> tag to url }
+
+        val root = buildJsonObject {
+            putJsonObject("log") {
+                put("disabled", true)
+            }
+            put(
+                "dns",
+                buildDnsObject(
+                    settings = settings,
+                    rules = emptyList(),
+                    includeRemote = false,
+                    preferDualStack = true,
+                    extraNodeDnsServers = extraNodeDns,
+                ),
+            )
+            if (wgEntries.isNotEmpty()) {
+                putJsonArray("endpoints") {
+                    wgEntries.forEach { (tag, cfg) ->
+                        add(buildWireGuardEndpoint(cfg, tag))
+                    }
+                }
+            }
+            putJsonArray("outbounds") {
+                outboundEntries.forEach { (tag, cfg) ->
+                    val nodeTag = if (cfg.serverDns.isNotBlank() && !isIpLiteral(cfg.server)) {
+                        dnsUrlToTag[cfg.serverDns]
+                    } else {
+                        null
+                    }
+                    add(buildProxyOutbound(cfg, tag, domainResolverTag = nodeTag))
+                }
+                addJsonObject {
+                    put("type", "direct")
+                    put("tag", "direct")
+                }
+            }
+            putJsonObject("route") {
+                put("auto_detect_interface", true)
+                put("default_domain_resolver", "dns-direct")
+                put("final", "direct")
+            }
+        }
+        return root.toString()
+    }
+
+    private fun buildDnsObject(
+        settings: AppSettings,
+        rules: List<RoutingRuleEntity>,
+        includeRemote: Boolean,
+        preferDualStack: Boolean = false,
+        availableRuleSets: Set<String> = emptySet(),
+        extraNodeDnsServers: Map<String, String> = emptyMap(),
+        suppressHttpsSvcb: Boolean = false,
+        enableOptimistic: Boolean = false,
+        remoteDetourTag: String = "proxy",
+        tunIpv6Enabled: Boolean = settings.ipv6Enabled,
+        directIpv6Enabled: Boolean = settings.ipv6Enabled,
+        clientInbounds: List<String> = emptyList(),
+    ): JsonObject = buildJsonObject {
+        val useFakeIp = includeRemote &&
+            settings.enableFakeDns &&
+            settings.serviceMode == ServiceMode.VPN &&
+            settings.outboundMode != OutboundMode.DIRECT
+
+        putJsonArray("servers") {
+            if (includeRemote) {
+                add(parseDnsServer(settings.remoteDns, "dns-remote", detour = remoteDetourTag.ifBlank { "proxy" }))
+            }
+            add(parseDnsServer(settings.directDns, "dns-direct", detour = null))
+            extraNodeDnsServers.forEach { (tag, serverUrl) ->
+                add(parseDnsServer(serverUrl, tag, detour = null, bootstrapResolver = "dns-direct"))
+            }
+            addJsonObject {
+                put("type", "local")
+                put("tag", "dns-local")
+            }
+            if (useFakeIp) {
+                // Keep FakeIP IPv4-only under default ENABLE (prefer_ipv4) mode so sing-box returns
+                // 0ms empty NOERROR for AAAA on proxied domains (matching NekoBox/FlClash) without
+                // stalling dual-stack WebViews on IPv4-only exit servers; enable fc00::/18 for PREFER/ONLY.
+                val fakeIpV6 = settings.ipv6Mode == com.hacrubin.hacbox.data.model.Ipv6Mode.PREFER ||
+                    settings.ipv6Mode == com.hacrubin.hacbox.data.model.Ipv6Mode.ONLY
+                addJsonObject {
+                    put("type", "fakeip")
+                    put("tag", "dns-fakeip")
+                    put("inet4_range", "198.18.0.0/15")
+                    if (fakeIpV6) {
+                        put("inet6_range", "fc00::/18")
+                    }
+                }
+            }
+        }
+        if (includeRemote) {
+            val dnsRuleObjects = mutableListOf<JsonObject>()
+            val isRuleModeRouting = settings.enableDnsRouting && settings.outboundMode == OutboundMode.RULE
+
+            fun buildQueryTypeArray(includeV6: Boolean = tunIpv6Enabled): JsonArray = buildJsonArray {
+                add("A")
+                if (includeV6) add("AAAA")
+            }
+
+            fun addClientQuerySuppression(
+                queryTypes: List<String>,
+                ruleSets: List<String> = emptyList(),
+                domains: List<String> = emptyList(),
+                suffixes: List<String> = emptyList(),
+                keywords: List<String> = emptyList(),
+                packages: List<String> = emptyList(),
+            ) {
+                if (clientInbounds.isEmpty() || queryTypes.isEmpty()) return
+                dnsRuleObjects += buildJsonObject {
+                    putJsonArray("inbound") { clientInbounds.forEach { add(it) } }
+                    if (ruleSets.isNotEmpty()) putJsonArray("rule_set") { ruleSets.forEach { add(it) } }
+                    if (domains.isNotEmpty()) putJsonArray("domain") { domains.forEach { add(it) } }
+                    if (suffixes.isNotEmpty()) putJsonArray("domain_suffix") { suffixes.forEach { add(it) } }
+                    if (keywords.isNotEmpty()) putJsonArray("domain_keyword") { keywords.forEach { add(it) } }
+                    if (packages.isNotEmpty()) putJsonArray("package_name") { packages.forEach { add(it) } }
+                    putJsonArray("query_type") { queryTypes.forEach { add(it) } }
+                    put("action", "predefined")
+                    put("rcode", "NOERROR")
+                }
+            }
+
+            // When TUN/client IPv6 is disabled (DISABLE mode or ENABLE on an IPv4-only physical network),
+            // answer client AAAA queries with 0ms empty NOERROR so WebViews (e.g. JD H5) never receive
+            // unreachable 2409::/global IPv6 addresses from IPv4 DoH, while leaving outbound proxy server
+            // DNS lookups unaffected.
+            if (!tunIpv6Enabled && clientInbounds.isNotEmpty()) {
+                addClientQuerySuppression(queryTypes = listOf("AAAA"))
+            }
+
+            fun addHttpsSvcbSuppression(
+                ruleSets: List<String> = emptyList(),
+                domains: List<String> = emptyList(),
+                suffixes: List<String> = emptyList(),
+                keywords: List<String> = emptyList(),
+            ) {
+                // Fast-answer HTTPS/SVCB (type 65/64) locally with empty NOERROR ONLY for proxied/non-CN targets
+                // so overseas FakeIP/QUIC-blocked sites never stall on DoH type-65, while domestic direct domains
+                // keep native HTTPS/SVCB records and HTTP/3 acceleration.
+                dnsRuleObjects += buildJsonObject {
+                    if (ruleSets.isNotEmpty()) putJsonArray("rule_set") { ruleSets.forEach { add(it) } }
+                    if (domains.isNotEmpty()) putJsonArray("domain") { domains.forEach { add(it) } }
+                    if (suffixes.isNotEmpty()) putJsonArray("domain_suffix") { suffixes.forEach { add(it) } }
+                    if (keywords.isNotEmpty()) putJsonArray("domain_keyword") { keywords.forEach { add(it) } }
+                    putJsonArray("query_type") {
+                        add("HTTPS")
+                        add("SVCB")
+                    }
+                    put("action", "predefined")
+                    put("rcode", "NOERROR")
+                }
+            }
+
+            if (isRuleModeRouting) {
+                rules.filter { it.enabled }.forEach { r ->
+                    val isBlock = r.outbound.equals("block", ignoreCase = true)
+                    val isDirect = r.outbound.equals("direct", ignoreCase = true)
+                    val pkgs = splitTokens(r.packages)
+                    val hasPortOrNetFilter = splitTokens(r.ports).isNotEmpty() ||
+                        r.network.equals("tcp", ignoreCase = true) ||
+                        r.network.equals("udp", ignoreCase = true)
+                    val domainRuleSets = splitTokens(r.ruleSets).filter { tag ->
+                        tag in availableRuleSets && !tag.startsWith("geoip-", ignoreCase = true)
+                    }
+                    val d = splitTokens(r.domains)
+                    val s = splitTokens(r.domainSuffixes)
+                    val k = splitTokens(r.domainKeywords)
+
+                    if (isBlock) {
+                        // Fast-answer domain block rules (e.g. geosite-category-ads-all) at DNS layer
+                        // with empty NOERROR (aligned with NekoBox dns-block) so WebViews never stall
+                        // opening TCP/TLS connections to rejected ad/tracker hosts.
+                        if (!hasPortOrNetFilter) {
+                            if (domainRuleSets.isNotEmpty()) {
+                                dnsRuleObjects += buildJsonObject {
+                                    putJsonArray("rule_set") { domainRuleSets.forEach { add(it) } }
+                                    if (pkgs.isNotEmpty()) putJsonArray("package_name") { pkgs.forEach { add(it) } }
+                                    put("action", "predefined")
+                                    put("rcode", "NOERROR")
+                                }
+                            }
+                            if (d.isNotEmpty() || s.isNotEmpty() || k.isNotEmpty()) {
+                                dnsRuleObjects += buildJsonObject {
+                                    if (d.isNotEmpty()) putJsonArray("domain") { d.forEach { add(it) } }
+                                    if (s.isNotEmpty()) putJsonArray("domain_suffix") { s.forEach { add(it) } }
+                                    if (k.isNotEmpty()) putJsonArray("domain_keyword") { k.forEach { add(it) } }
+                                    if (pkgs.isNotEmpty()) putJsonArray("package_name") { pkgs.forEach { add(it) } }
+                                    put("action", "predefined")
+                                    put("rcode", "NOERROR")
+                                }
+                            }
+                        }
+                        return@forEach
+                    }
+
+                    val targetServer = if (isDirect) "dns-direct" else if (useFakeIp) "dns-fakeip" else "dns-remote"
+
+                    if (domainRuleSets.isNotEmpty()) {
+                        if (!isDirect && suppressHttpsSvcb) {
+                            addHttpsSvcbSuppression(ruleSets = domainRuleSets)
+                        } else if (isDirect && !directIpv6Enabled) {
+                            val suppressed = if (tunIpv6Enabled) listOf("AAAA", "HTTPS", "SVCB") else listOf("HTTPS", "SVCB")
+                            addClientQuerySuppression(queryTypes = suppressed, ruleSets = domainRuleSets, packages = pkgs)
+                        }
+                        dnsRuleObjects += buildJsonObject {
+                            putJsonArray("rule_set") { domainRuleSets.forEach { add(it) } }
+                            if (pkgs.isNotEmpty()) putJsonArray("package_name") { pkgs.forEach { add(it) } }
+                            if (targetServer == "dns-fakeip") {
+                                put("query_type", buildQueryTypeArray(tunIpv6Enabled))
+                            }
+                            put("server", targetServer)
+                        }
+                    }
+                    if (d.isNotEmpty() || s.isNotEmpty() || k.isNotEmpty()) {
+                        if (!isDirect && suppressHttpsSvcb) {
+                            addHttpsSvcbSuppression(domains = d, suffixes = s, keywords = k)
+                        } else if (isDirect && !directIpv6Enabled) {
+                            val suppressed = if (tunIpv6Enabled) listOf("AAAA", "HTTPS", "SVCB") else listOf("HTTPS", "SVCB")
+                            addClientQuerySuppression(queryTypes = suppressed, domains = d, suffixes = s, keywords = k, packages = pkgs)
+                        }
+                        dnsRuleObjects += buildJsonObject {
+                            if (d.isNotEmpty()) putJsonArray("domain") { d.forEach { add(it) } }
+                            if (s.isNotEmpty()) putJsonArray("domain_suffix") { s.forEach { add(it) } }
+                            if (k.isNotEmpty()) putJsonArray("domain_keyword") { k.forEach { add(it) } }
+                            if (pkgs.isNotEmpty()) putJsonArray("package_name") { pkgs.forEach { add(it) } }
+                            if (targetServer == "dns-fakeip") {
+                                put("query_type", buildQueryTypeArray(tunIpv6Enabled))
+                            }
+                            put("server", targetServer)
+                        }
+                    }
+                    // Package-only direct rule (e.g. user routes an entire app to direct): resolve via dns-direct directly.
+                    if (isDirect && pkgs.isNotEmpty() && domainRuleSets.isEmpty() && d.isEmpty() && s.isEmpty() && k.isEmpty() && !hasPortOrNetFilter && splitTokens(r.ipCidrs).isEmpty()) {
+                        if (!directIpv6Enabled) {
+                            val suppressed = if (tunIpv6Enabled) listOf("AAAA", "HTTPS", "SVCB") else listOf("HTTPS", "SVCB")
+                            addClientQuerySuppression(queryTypes = suppressed, packages = pkgs)
+                        }
+                        dnsRuleObjects += buildJsonObject {
+                            putJsonArray("package_name") { pkgs.forEach { add(it) } }
+                            put("server", "dns-direct")
+                        }
+                    }
+                }
+
+                // Unlisted / gray domains: evaluate via fast domestic dns-direct (capped at 2s timeout so
+                // slow queries never stall before FakeIP fallback) and respond with the real IP whenever
+                // the answer is a private/campus/LAN address or in geoip-cn.
+                val hasGeoIpCn = "geoip-cn" in availableRuleSets
+                val matchPrivate = settings.bypassLanInCore
+                if (hasGeoIpCn || matchPrivate) {
+                    dnsRuleObjects += buildJsonObject {
+                        put("query_type", buildQueryTypeArray(directIpv6Enabled))
+                        put("action", "evaluate")
+                        put("server", "dns-direct")
+                        put("timeout", "2s")
+                    }
+                    if (matchPrivate) {
+                        dnsRuleObjects += buildJsonObject {
+                            put("match_response", true)
+                            put("ip_is_private", true)
+                            put("action", "respond")
+                        }
+                    }
+                    if (hasGeoIpCn) {
+                        dnsRuleObjects += buildJsonObject {
+                            put("match_response", true)
+                            putJsonArray("rule_set") { add("geoip-cn") }
+                            put("action", "respond")
+                        }
+                    }
+                    if (directIpv6Enabled) {
+                        // Prevent IPv4-only unlisted CN domains from falling through to FakeIPv6 on empty AAAA replies.
+                        dnsRuleObjects += buildJsonObject {
+                            put("type", "logical")
+                            put("mode", "and")
+                            putJsonArray("rules") {
+                                addJsonObject {
+                                    putJsonArray("query_type") { add("AAAA") }
+                                }
+                                addJsonObject {
+                                    put("match_response", true)
+                                    put("response_rcode", "NOERROR")
+                                }
+                                addJsonObject {
+                                    put("match_response", true)
+                                    put("ip_accept_any", true)
+                                    put("invert", true)
+                                }
+                            }
+                            put("action", "respond")
+                        }
+                    }
+                }
+            }
+
+            if (suppressHttpsSvcb) {
+                addHttpsSvcbSuppression()
+            }
+
+            if (useFakeIp) {
+                dnsRuleObjects += buildJsonObject {
+                    put("query_type", buildQueryTypeArray())
+                    put("server", "dns-fakeip")
+                }
+            }
+
+            if (dnsRuleObjects.isNotEmpty()) {
+                putJsonArray("rules") {
+                    dnsRuleObjects.forEach { add(it) }
+                }
+            }
+        } else if (!directIpv6Enabled && clientInbounds.isNotEmpty()) {
+            putJsonArray("rules") {
+                addJsonObject {
+                    putJsonArray("inbound") { clientInbounds.forEach { add(it) } }
+                    putJsonArray("query_type") {
+                        add("AAAA")
+                        add("HTTPS")
+                        add("SVCB")
+                    }
+                    put("action", "predefined")
+                    put("rcode", "NOERROR")
+                }
+            }
+        }
+        put(
+            "final",
+            if (!includeRemote || settings.outboundMode == OutboundMode.DIRECT) "dns-direct" else "dns-remote",
+        )
+        if (includeRemote) {
+            put("reverse_mapping", true)
+        }
+        if (enableOptimistic) {
+            put("optimistic", true)
+        }
+        val globalStrategy = when {
+            !includeRemote && preferDualStack -> "prefer_ipv4"
+            settings.outboundMode == OutboundMode.DIRECT && settings.directDnsStrategy != DomainStrategyOption.AUTO ->
+                settings.directDnsStrategy.singBoxValue
+            includeRemote && settings.remoteDnsStrategy != DomainStrategyOption.AUTO ->
+                settings.remoteDnsStrategy.singBoxValue
+            else -> settings.ipv6Mode.dnsStrategy
+        }
+        put("strategy", globalStrategy)
+    }
+
+    private fun parseDnsServer(
+        raw: String,
+        tag: String,
+        detour: String?,
+        bootstrapResolver: String = "dns-local",
+    ): JsonObject {
+        val value = raw.trim().ifBlank { "https://223.5.5.5/dns-query" }
+        return buildJsonObject {
+            put("tag", tag)
+            var serverHost = ""
+            when {
+                value.equals("local", ignoreCase = true) -> {
+                    put("type", "local")
+                }
+                value.startsWith("https://", ignoreCase = true) -> {
+                    val uri = runCatching { URI(value) }.getOrNull()
+                    serverHost = uri?.host ?: "1.1.1.1"
+                    put("type", "https")
+                    put("server", serverHost)
+                    put("server_port", if ((uri?.port ?: -1) > 0) uri!!.port else 443)
+                    val path = uri?.rawPath?.takeIf { it.isNotBlank() } ?: "/dns-query"
+                    put("path", path)
+                }
+                value.startsWith("tls://", ignoreCase = true) -> {
+                    val uri = runCatching { URI(value) }.getOrNull()
+                    serverHost = uri?.host ?: "1.1.1.1"
+                    put("type", "tls")
+                    put("server", serverHost)
+                    put("server_port", if ((uri?.port ?: -1) > 0) uri!!.port else 853)
+                }
+                value.startsWith("tcp://", ignoreCase = true) -> {
+                    val uri = runCatching { URI(value) }.getOrNull()
+                    serverHost = uri?.host ?: "8.8.8.8"
+                    put("type", "tcp")
+                    put("server", serverHost)
+                    if ((uri?.port ?: -1) > 0) put("server_port", uri!!.port)
+                }
+                else -> {
+                    val clean = value.removePrefix("udp://").substringBefore("/")
+                    val host = clean.substringBefore(":").ifBlank { "223.5.5.5" }
+                    val port = clean.substringAfter(":", "").toIntOrNull()
+                    serverHost = host
+                    put("type", "udp")
+                    put("server", host)
+                    if (port != null && port > 0) put("server_port", port)
+                }
+            }
+            if (serverHost.isNotBlank() && !isIpLiteral(serverHost) && tag != "dns-local") {
+                put("domain_resolver", bootstrapResolver)
+            }
+            if (!detour.isNullOrBlank()) {
+                put("detour", detour)
+            }
+        }
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        val h = host.trim('[', ']')
+        if (h.contains(':')) return h.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+        val parts = h.split('.')
+        return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
+    }
+
+    private fun buildWireGuardEndpoint(c: ProxyConfig, tag: String): JsonObject = buildJsonObject {
+        put("type", "wireguard")
+        put("tag", tag)
+        put("mtu", c.wgMtu.coerceIn(1280, 1500))
+        putJsonArray("address") {
+            c.wgLocalAddresses.ifEmpty { listOf("10.0.0.2/32") }.forEach { add(it) }
+        }
+        put("private_key", c.wgPrivateKey)
+        putJsonArray("peers") {
+            addJsonObject {
+                put("address", c.server)
+                put("port", c.serverPort)
+                put("public_key", c.wgPeerPublicKey)
+                if (c.wgPreSharedKey.isNotBlank()) {
+                    put("pre_shared_key", c.wgPreSharedKey)
+                }
+                putJsonArray("allowed_ips") {
+                    add("0.0.0.0/0")
+                    add("::/0")
+                }
+                if (c.wgReserved.size == 3) {
+                    putJsonArray("reserved") {
+                        c.wgReserved.forEach { add(it) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildProxyOutbound(
+        c: ProxyConfig,
+        tag: String,
+        domainResolverTag: String? = null,
+        domainResolverStrategy: String = "",
+    ): JsonObject = buildJsonObject {
+        put("tag", tag)
+        if (!domainResolverTag.isNullOrBlank()) {
+            if (domainResolverStrategy.isNotBlank()) {
+                putJsonObject("domain_resolver") {
+                    put("server", domainResolverTag)
+                    put("strategy", domainResolverStrategy)
+                }
+            } else {
+                put("domain_resolver", domainResolverTag)
+            }
+        }
+        when (c.protocol) {
+            ProxyProtocol.VLESS -> {
+                put("type", "vless")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("uuid", c.uuid)
+                if (c.flow.isNotBlank()) put("flow", c.flow)
+                if (c.packetEncoding.isNotBlank()) put("packet_encoding", c.packetEncoding)
+                putTlsIfEnabled(c)
+                putTransportIfNeeded(c)
+            }
+            ProxyProtocol.VMESS -> {
+                put("type", "vmess")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("uuid", c.uuid)
+                put("security", c.security.ifBlank { "auto" })
+                put("alter_id", c.alterId)
+                putTlsIfEnabled(c)
+                putTransportIfNeeded(c)
+            }
+            ProxyProtocol.SHADOWSOCKS -> {
+                put("type", "shadowsocks")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("method", c.method.ifBlank { "aes-256-gcm" })
+                put("password", c.password)
+                if (c.plugin.isNotBlank()) {
+                    put("plugin", c.plugin)
+                    if (c.pluginOpts.isNotBlank()) put("plugin_opts", c.pluginOpts)
+                }
+            }
+            ProxyProtocol.TROJAN -> {
+                put("type", "trojan")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("password", c.password)
+                putTlsIfEnabled(c, forceTls = true)
+                putTransportIfNeeded(c)
+            }
+            ProxyProtocol.HYSTERIA2 -> {
+                put("type", "hysteria2")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("password", c.password)
+                val ports = normalizeHysteriaPorts(c.serverPorts)
+                if (ports.isNotEmpty()) putJsonArray("server_ports") { ports.forEach { add(it) } }
+                normalizeDurationString(c.hopInterval)?.let { put("hop_interval", it) }
+                if (c.upMbps > 0) put("up_mbps", c.upMbps)
+                if (c.downMbps > 0) put("down_mbps", c.downMbps)
+                if (c.obfsType.isNotBlank()) {
+                    putJsonObject("obfs") {
+                        put("type", c.obfsType)
+                        put("password", c.obfsPassword)
+                    }
+                }
+                putTlsIfEnabled(c, forceTls = true)
+            }
+            ProxyProtocol.HYSTERIA -> {
+                put("type", "hysteria")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                val ports = normalizeHysteriaPorts(c.serverPorts)
+                if (ports.isNotEmpty()) putJsonArray("server_ports") { ports.forEach { add(it) } }
+                normalizeDurationString(c.hopInterval)?.let { put("hop_interval", it) }
+                put("up_mbps", if (c.upMbps > 0) c.upMbps else 50)
+                put("down_mbps", if (c.downMbps > 0) c.downMbps else 100)
+                if (c.password.isNotEmpty()) put("auth_str", c.password)
+                val obfsPw = c.obfsPassword.trim().ifEmpty {
+                    val ot = c.obfsType.trim()
+                    if (ot.isNotEmpty() && !ot.equals("xplus", true) && !ot.equals("none", true)) ot else ""
+                }
+                if (obfsPw.isNotEmpty()) put("obfs", obfsPw)
+                putTlsIfEnabled(c, forceTls = true)
+            }
+            ProxyProtocol.ANYTLS -> {
+                put("type", "anytls")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("password", c.password)
+                normalizeDurationString(c.idleSessionCheckInterval)?.let { put("idle_session_check_interval", it) }
+                normalizeDurationString(c.idleSessionTimeout)?.let { put("idle_session_timeout", it) }
+                if (c.minIdleSession > 0) put("min_idle_session", c.minIdleSession)
+                putTlsIfEnabled(c, forceTls = true)
+            }
+            ProxyProtocol.SHADOWTLS -> {
+                put("type", "shadowtls")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                val ver = c.protocolVersion.takeIf { it in 1..3 } ?: 3
+                put("version", ver)
+                if (ver >= 2 && c.password.isNotEmpty()) put("password", c.password)
+                putTlsIfEnabled(c, forceTls = true)
+            }
+            ProxyProtocol.SSH -> {
+                put("type", "ssh")
+                put("server", c.server)
+                put("server_port", if (c.serverPort > 0) c.serverPort else 22)
+                put("user", c.username.trim().ifEmpty { "root" })
+                if (c.password.isNotEmpty()) put("password", c.password)
+                val pk = c.sshPrivateKey.trim()
+                if (pk.isNotEmpty()) putJsonArray("private_key") { add(pk) }
+                if (c.sshPrivateKeyPassphrase.isNotEmpty()) put("private_key_passphrase", c.sshPrivateKeyPassphrase)
+                val hks = c.sshHostKey.map { it.trim() }.filter { it.isNotEmpty() }
+                if (hks.isNotEmpty()) putJsonArray("host_key") { hks.forEach { add(it) } }
+                val cv = c.sshClientVersion.trim()
+                if (cv.isNotEmpty()) put("client_version", cv)
+            }
+            ProxyProtocol.SNELL -> {
+                put("type", "snell")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                val ver = if (c.protocolVersion == 6) 6 else 4
+                put("version", ver)
+                put("psk", c.password)
+                val uk = c.snellUserKey.trim()
+                if (uk.isNotEmpty()) put("userkey", uk)
+                if (c.snellReuse) put("reuse", true)
+                if (ver == 4) {
+                    val om = c.obfsType.trim().lowercase()
+                    if (om in listOf("none", "http", "tls")) put("obfs_mode", om)
+                    val oh = c.transportHost.trim()
+                    if (oh.isNotEmpty()) put("obfs_host", oh)
+                } else {
+                    val sm = c.snellMode.trim().lowercase()
+                    if (sm in listOf("default", "unshaped", "unsafe-raw")) put("mode", sm)
+                }
+            }
+            ProxyProtocol.TUIC -> {
+                put("type", "tuic")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("uuid", c.uuid)
+                put("password", c.password)
+                put("congestion_control", c.congestionControl.ifBlank { "bbr" })
+                put("udp_relay_mode", c.udpRelayMode.ifBlank { "native" })
+                if (c.zeroRttHandshake) put("zero_rtt_handshake", true)
+                putTlsIfEnabled(c, forceTls = true)
+            }
+            ProxyProtocol.SOCKS5 -> {
+                put("type", "socks")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("version", "5")
+                if (c.username.isNotBlank()) put("username", c.username)
+                if (c.password.isNotBlank()) put("password", c.password)
+            }
+            ProxyProtocol.HTTP -> {
+                put("type", "http")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                if (c.username.isNotBlank()) put("username", c.username)
+                if (c.password.isNotBlank()) put("password", c.password)
+                putTlsIfEnabled(c)
+            }
+            else -> {
+                put("type", "direct")
+            }
+        }
+    }
+
+    private fun normalizeHysteriaPorts(raw: List<String>): List<String> = buildList {
+        for (entry in raw) {
+            entry.split(',', ';', ' ', '\t').forEach { part ->
+                val tok = part.trim().replace('-', ':')
+                if (tok.isEmpty()) return@forEach
+                if (tok.contains(':')) {
+                    add(tok)
+                } else {
+                    val p = tok.toIntOrNull()
+                    if (p != null && p in 1..65535) add("$p:$p")
+                }
+            }
+        }
+    }
+
+    private fun normalizeDurationString(raw: String): String? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        val n = s.toIntOrNull()
+        return if (n != null && n > 0) "${n}s" else s
+    }
+
+    private fun JsonObjectBuilder.putTlsIfEnabled(c: ProxyConfig, forceTls: Boolean = false) {
+        if (!forceTls && !c.tlsEnabled && !c.realityEnabled) return
+        putJsonObject("tls") {
+            put("enabled", true)
+            val sni = c.sni.ifBlank { c.server }
+            if (sni.isNotBlank()) put("server_name", sni)
+            if (c.allowInsecure) put("insecure", true)
+            if (c.alpn.isNotEmpty()) {
+                putJsonArray("alpn") { c.alpn.forEach { add(it) } }
+            }
+            val fp = c.utlsFingerprint.ifBlank { if (c.realityEnabled) "chrome" else "" }
+            if (fp.isNotBlank()) {
+                putJsonObject("utls") {
+                    put("enabled", true)
+                    put("fingerprint", fp)
+                }
+            }
+            if (c.realityEnabled && c.realityPublicKey.isNotBlank()) {
+                putJsonObject("reality") {
+                    put("enabled", true)
+                    put("public_key", c.realityPublicKey)
+                    if (c.realityShortId.isNotBlank()) put("short_id", c.realityShortId)
+                }
+            }
+        }
+    }
+
+    private fun JsonObjectBuilder.putTransportIfNeeded(c: ProxyConfig) {
+        when (c.transport.lowercase()) {
+            "ws" -> putJsonObject("transport") {
+                put("type", "ws")
+                if (c.transportPath.isNotBlank()) put("path", c.transportPath)
+                if (c.transportHost.isNotBlank()) {
+                    putJsonObject("headers") {
+                        put("Host", c.transportHost)
+                    }
+                }
+            }
+            "grpc" -> putJsonObject("transport") {
+                put("type", "grpc")
+                if (c.grpcServiceName.isNotBlank()) put("service_name", c.grpcServiceName)
+            }
+            "http", "h2" -> putJsonObject("transport") {
+                put("type", "http")
+                if (c.transportPath.isNotBlank()) put("path", c.transportPath)
+                if (c.transportHost.isNotBlank()) {
+                    putJsonArray("host") { add(c.transportHost) }
+                }
+            }
+            "httpupgrade" -> putJsonObject("transport") {
+                put("type", "httpupgrade")
+                if (c.transportPath.isNotBlank()) put("path", c.transportPath)
+                if (c.transportHost.isNotBlank()) put("host", c.transportHost)
+            }
+        }
+    }
+
+    private fun buildRouteRules(
+        rule: RoutingRuleEntity,
+        availableRuleSets: Set<String>,
+    ): List<JsonObject> {
+        val domains = splitTokens(rule.domains)
+        val suffixes = splitTokens(rule.domainSuffixes)
+        val keywords = splitTokens(rule.domainKeywords)
+        val cidrs = splitTokens(rule.ipCidrs)
+        val ruleSets = splitTokens(rule.ruleSets).filter { it in availableRuleSets }
+        val ports = splitTokens(rule.ports).mapNotNull { it.toIntOrNull() }
+        val pkgs = splitTokens(rule.packages)
+        val net = rule.network.trim().lowercase()
+
+        val hasManualTargets = domains.isNotEmpty() || suffixes.isNotEmpty() || keywords.isNotEmpty() || cidrs.isNotEmpty()
+        val hasRuleSets = ruleSets.isNotEmpty()
+        val hasFilters = ports.isNotEmpty() || pkgs.isNotEmpty() || net == "tcp" || net == "udp"
+
+        if (!hasManualTargets && !hasRuleSets && !hasFilters) {
+            return emptyList()
+        }
+
+        fun JsonObjectBuilder.putCommonFiltersAndAction() {
+            if (ports.isNotEmpty()) put("port", JsonArray(ports.map { JsonPrimitive(it) }))
+            if (pkgs.isNotEmpty()) put("package_name", JsonArray(pkgs.map { JsonPrimitive(it) }))
+            if (net == "tcp" || net == "udp") put("network", net)
+            if (rule.outbound.equals("block", ignoreCase = true)) {
+                put("action", "reject")
+                // Prevent sing-box RuleActionReject from silently switching to blackhole ErrDrop
+                // after >50 hits / 30s so QUIC UDP:443 & ad requests fall back immediately.
+                put("no_drop", true)
+            } else {
+                put("action", "route")
+                put("outbound", rule.outbound.ifBlank { "direct" })
+            }
+        }
+
+        val out = mutableListOf<JsonObject>()
+        if (hasRuleSets) {
+            out += buildJsonObject {
+                put("rule_set", JsonArray(ruleSets.map { JsonPrimitive(it) }))
+                putCommonFiltersAndAction()
+            }
+        }
+        if (hasManualTargets) {
+            out += buildJsonObject {
+                if (domains.isNotEmpty()) put("domain", JsonArray(domains.map { JsonPrimitive(it) }))
+                if (suffixes.isNotEmpty()) put("domain_suffix", JsonArray(suffixes.map { JsonPrimitive(it) }))
+                if (keywords.isNotEmpty()) put("domain_keyword", JsonArray(keywords.map { JsonPrimitive(it) }))
+                if (cidrs.isNotEmpty()) put("ip_cidr", JsonArray(cidrs.map { JsonPrimitive(it) }))
+                putCommonFiltersAndAction()
+            }
+        }
+        if (!hasRuleSets && !hasManualTargets && hasFilters) {
+            out += buildJsonObject {
+                putCommonFiltersAndAction()
+            }
+        }
+        return out
+    }
+
+    fun buildRuntimeConfigFromTopology(
+        compiled: com.hacrubin.hacbox.data.model.TopologyCompileResultDto,
+        settings: AppSettings,
+        rules: List<RoutingRuleEntity>,
+        ruleSetPaths: Map<String, String> = emptyMap(),
+        underlyingIpv6Available: Boolean = true,
+    ): String {
+        val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
+        val enabledRules = if (settings.outboundMode == OutboundMode.RULE) {
+            rules.filter { it.enabled }
+        } else {
+            emptyList()
+        }
+        val blockQuicEnabled = rules.any { r ->
+            r.enabled &&
+                r.outbound.equals("block", ignoreCase = true) &&
+                r.network.equals("udp", ignoreCase = true) &&
+                splitTokens(r.ports).contains("443")
+        }
+        val activeRuleSetTags = linkedSetOf<String>()
+        enabledRules.forEach { r ->
+            splitTokens(r.ruleSets).forEach { tag ->
+                if (ruleSetPaths.containsKey(tag)) {
+                    activeRuleSetTags += tag
+                }
+            }
+        }
+        val useFakeIp = settings.enableFakeDns &&
+            settings.serviceMode == ServiceMode.VPN &&
+            !isDirectOnly
+        val tunIpv6 = effectiveTunIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available)
+        val directIpv6 = effectiveDirectIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available)
+        val clientInbounds = buildList {
+            if (settings.serviceMode == ServiceMode.VPN) add("tun-in")
+            add("mixed-in")
+        }
+        val serverStrat = settings.serverDomainStrategy.singBoxValue
+        val primaryTag = compiled.primaryTag.ifBlank { "proxy" }
+
+        val root = buildJsonObject {
+            putJsonObject("log") {
+                put("level", "info")
+                put("timestamp", false)
+            }
+
+            // Always keep store_dns=false on Android to avoid per-query bbolt fdatasync flash writes.
+            if (useFakeIp || compiled.multiGroupMode) {
+                putJsonObject("experimental") {
+                    putJsonObject("cache_file") {
+                        put("enabled", true)
+                        if (useFakeIp) {
+                            put("store_fakeip", true)
+                            put("store_rdrc", true)
+                        }
+                        put("store_dns", false)
+                    }
+                }
+            }
+
+            put(
+                "dns",
+                buildDnsObject(
+                    settings = settings,
+                    rules = enabledRules,
+                    includeRemote = !isDirectOnly,
+                    availableRuleSets = activeRuleSetTags,
+                    extraNodeDnsServers = compiled.nodeDnsServers,
+                    suppressHttpsSvcb = useFakeIp || blockQuicEnabled,
+                    enableOptimistic = settings.serviceMode == ServiceMode.VPN,
+                    remoteDetourTag = primaryTag,
+                    tunIpv6Enabled = tunIpv6,
+                    directIpv6Enabled = directIpv6,
+                    clientInbounds = clientInbounds,
+                ),
+            )
+
+            putJsonArray("inbounds") {
+                if (settings.serviceMode == ServiceMode.VPN) {
+                    addJsonObject {
+                        put("type", "tun")
+                        put("tag", "tun-in")
+                        putJsonArray("address") {
+                            add("172.19.0.1/30")
+                            if (tunIpv6) add("fdfe:dcba:9876::1/126")
+                        }
+                        put("mtu", settings.tunMtu.coerceIn(1280, 9000))
+                        put("auto_route", true)
+                        put("strict_route", settings.strictRoute)
+                        put("stack", settings.tunStack.ifBlank { "gvisor" })
+                    }
+                }
+                addJsonObject {
+                    put("type", "mixed")
+                    put("tag", "mixed-in")
+                    put("listen", if (settings.allowLan) "0.0.0.0" else "127.0.0.1")
+                    put("listen_port", settings.mixedPort.coerceIn(1024, 65535))
+                }
+            }
+
+            if (compiled.endpoints.isNotEmpty()) {
+                putJsonArray("endpoints") {
+                    compiled.endpoints.forEach { add(it) }
+                }
+            }
+
+            putJsonArray("outbounds") {
+                compiled.outbounds.forEach { add(it) }
+                addJsonObject {
+                    put("type", "direct")
+                    put("tag", "direct")
+                    val directStrat = settings.directDnsStrategy.singBoxValue
+                        .ifBlank { if (!directIpv6) "ipv4_only" else "" }
+                    if (directStrat.isNotBlank()) {
+                        putJsonObject("domain_resolver") {
+                            put("server", "dns-direct")
+                            put("strategy", directStrat)
+                        }
+                    } else {
+                        put("domain_resolver", "dns-direct")
+                    }
+                }
+            }
+
+            putJsonObject("route") {
+                put("auto_detect_interface", true)
+                val defaultResolverServer = compiled.defaultResolverServer.ifBlank { "dns-direct" }
+                if (serverStrat.isNotBlank()) {
+                    putJsonObject("default_domain_resolver") {
+                        put("server", defaultResolverServer)
+                        put("strategy", serverStrat)
+                    }
+                } else {
+                    put("default_domain_resolver", defaultResolverServer)
+                }
+                put("final", if (isDirectOnly) "direct" else compiled.finalOutbound.ifBlank { primaryTag })
+                if (activeRuleSetTags.isNotEmpty()) {
+                    putJsonArray("rule_set") {
+                        activeRuleSetTags.forEach { tag ->
+                            val path = ruleSetPaths[tag] ?: return@forEach
+                            addJsonObject {
+                                put("type", "local")
+                                put("tag", tag)
+                                put("format", "binary")
+                                put("path", path)
+                            }
+                        }
+                    }
+                }
+                putJsonArray("rules") {
+                    addJsonObject {
+                        put("port", JsonArray(listOf(JsonPrimitive(53))))
+                        put("action", "hijack-dns")
+                    }
+                    if (settings.sniffEnabled || settings.enableFakeDns) {
+                        addJsonObject { put("action", "sniff") }
+                    }
+                    addJsonObject {
+                        put("protocol", "dns")
+                        put("action", "hijack-dns")
+                    }
+                    if (settings.resolveDestination && !settings.enableFakeDns) {
+                        addJsonObject {
+                            put("action", "resolve")
+                            val resolveStrat = settings.remoteDnsStrategy.singBoxValue
+                                .ifBlank { settings.ipv6Mode.dnsStrategy }
+                            if (resolveStrat.isNotBlank()) {
+                                put("strategy", resolveStrat)
+                            }
+                        }
+                    }
+                    if (settings.outboundMode == OutboundMode.GLOBAL && blockQuicEnabled) {
+                        addJsonObject {
+                            put("port", JsonArray(listOf(JsonPrimitive(443))))
+                            put("network", "udp")
+                            put("action", "reject")
+                            put("no_drop", true)
+                        }
+                    }
+                    if (settings.outboundMode != OutboundMode.GLOBAL) {
+                        if (settings.bypassLanInCore) {
+                            addJsonObject {
+                                put("ip_is_private", true)
+                                put("action", "route")
+                                put("outbound", "direct")
+                            }
+                        }
+                        if (settings.outboundMode == OutboundMode.RULE) {
+                            enabledRules.forEach { rule ->
+                                val resolvedOb = compiled.ruleOutboundMap[rule.outbound]
+                                    ?: if (rule.outbound.equals("proxy", ignoreCase = true)) primaryTag else rule.outbound
+                                buildRouteRules(rule.copy(outbound = resolvedOb), activeRuleSetTags).forEach { add(it) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return prettyJson.encodeToString(JsonObject.serializer(), root)
+    }
+
+    fun buildUrlTestConfigFromTopology(
+        compiled: com.hacrubin.hacbox.data.model.TopologyCompileResultDto,
+        settings: AppSettings,
+    ): String {
+        val serverStrat = settings.serverDomainStrategy.singBoxValue
+        val root = buildJsonObject {
+            putJsonObject("log") {
+                put("level", "error")
+                put("timestamp", false)
+            }
+            put(
+                "dns",
+                buildDnsObject(
+                    settings = settings,
+                    rules = emptyList(),
+                    includeRemote = false,
+                    preferDualStack = true,
+                    extraNodeDnsServers = compiled.nodeDnsServers,
+                ),
+            )
+            if (compiled.endpoints.isNotEmpty()) {
+                putJsonArray("endpoints") {
+                    compiled.endpoints.forEach { add(it) }
+                }
+            }
+            putJsonArray("outbounds") {
+                compiled.outbounds.forEach { add(it) }
+                addJsonObject {
+                    put("type", "direct")
+                    put("tag", "direct")
+                }
+            }
+            putJsonObject("route") {
+                put("auto_detect_interface", false)
+                val defaultResolver = compiled.defaultResolverServer.ifBlank { "dns-direct" }
+                if (serverStrat.isNotBlank()) {
+                    putJsonObject("default_domain_resolver") {
+                        put("server", defaultResolver)
+                        put("strategy", serverStrat)
+                    }
+                } else {
+                    put("default_domain_resolver", defaultResolver)
+                }
+                put("final", "direct")
+            }
+        }
+        return prettyJson.encodeToString(JsonObject.serializer(), root)
+    }
+
+    fun splitTokens(raw: String): List<String> =
+        raw.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }
+}

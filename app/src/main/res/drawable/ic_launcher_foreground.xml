@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist soft plush dual-squircle refraction mark with generous white space -->
+    <!-- Primary plush rounded jelly cube -->
+    <path android:pathData="M44,30 L67,30 C73.5,30 78,34.5 78,41 L78,64 C78,70.5 73.5,75 67,75 L44,75 C37.5,75 33,70.5 33,64 L33,41 C33,34.5 37.5,30 44,30 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="34"
+                android:startY="30"
+                android:endX="78"
+                android:endY="75"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#49B3FF" />
+                <item android:offset="0.55" android:color="#007AFF" />
+                <item android:offset="1.0" android:color="#005CE6" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Overlapping frosted glass squircle (soft liquid refraction) -->
+    <path
+        android:fillColor="#CCFFFFFF"
+        android:pathData="M37,42 L56,42 C61.5,42 66,46.5 66,52 L66,71 C66,76.5 61.5,81 56,81 L37,81 C31.5,81 27,76.5 27,71 L27,52 C27,46.5 31.5,42 37,42 Z" />
+
+    <!-- Subtle inner ice specular highlight -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F5FFFFFF"
+        android:strokeWidth="1.6"
+        android:pathData="M37.5,42.8 L55.5,42.8 C60.7,42.8 65.2,47.3 65.2,52.5 L65.2,70.5 C65.2,75.7 60.7,80.2 55.5,80.2 L37.5,80.2 C32.3,80.2 27.8,75.7 27.8,70.5 L27.8,52.5 C27.8,47.3 32.3,42.8 37.5,42.8 Z" />
+
+    <!-- Soft translucent accent core dot inside glass overlap -->
+    <path
+        android:fillColor="#38007AFF"
+        android:pathData="M43,49 L56,49 C59.3,49 62,51.7 62,55 L62,68 C62,71.3 59.3,74 56,74 L43,74 C39.7,74 37,71.3 37,68 L37,55 C37,51.7 39.7,49 43,49 Z" />
+</vector>

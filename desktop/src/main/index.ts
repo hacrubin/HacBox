@@ -1,0 +1,245 @@
+import { existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { app, BrowserWindow, nativeTheme, powerMonitor } from 'electron'
+import { CoreClient } from './core-client'
+import { registerIpcHandlers } from './ipc'
+import { UserSessionSysProxy } from './sysproxy'
+import { TrayController } from './tray'
+import { DesktopUpdater } from './updater'
+import type { StateSnapshot } from '../shared/types'
+
+app.setName('HacBox')
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.hacrubin.hacbox')
+}
+
+let mainWindow: BrowserWindow | null = null
+let isQuitting = false
+let quitCleanupStarted = false
+let closeToTray = true
+
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+}
+
+const core = new CoreClient()
+const sysProxy = new UserSessionSysProxy(() => core.coreBinaryPath)
+const tray = new TrayController(
+  core,
+  () => mainWindow,
+  () => {
+    isQuitting = true
+    app.quit()
+  },
+  sysProxy
+)
+
+function resolveWindowIcon(): string | undefined {
+  const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png'
+  const candidates = app.isPackaged
+    ? [
+        join(process.resourcesPath, 'icons', iconFile),
+        join(process.resourcesPath, 'icons', 'icon.png')
+      ]
+    : [
+        resolve(app.getAppPath(), 'build', iconFile),
+        resolve(process.cwd(), 'build', iconFile),
+        resolve(app.getAppPath(), 'build', 'icon.png')
+      ]
+  for (const c of candidates) {
+    if (existsSync(c)) return c
+  }
+  return undefined
+}
+
+function resolveThemeBg(themeMode?: string, pureBlackDark?: boolean): string {
+  const isDark =
+    themeMode === 'DARK' || (themeMode !== 'LIGHT' && nativeTheme.shouldUseDarkColors)
+  return isDark ? (pureBlackDark ? '#000000' : '#0A0A0B') : '#F3F4F8'
+}
+
+let lastThemeMode: string | undefined
+let lastPureBlackDark: boolean | undefined
+
+function syncWindowThemeBg(win: BrowserWindow | null, themeMode?: string, pureBlackDark?: boolean): void {
+  if (themeMode !== undefined) lastThemeMode = themeMode
+  if (pureBlackDark !== undefined) lastPureBlackDark = pureBlackDark
+  if (!win || win.isDestroyed()) return
+  win.setBackgroundColor(resolveThemeBg(lastThemeMode, lastPureBlackDark))
+}
+
+function createWindow(): BrowserWindow {
+  const isMac = process.platform === 'darwin'
+
+  const win = new BrowserWindow({
+    width: 1120,
+    height: 740,
+    minWidth: 540,
+    minHeight: 560,
+    show: false,
+    paintWhenInitiallyHidden: true,
+    title: 'HacBox',
+    icon: resolveWindowIcon(),
+    backgroundColor: resolveThemeBg(lastThemeMode, lastPureBlackDark),
+    frame: isMac,
+    titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
+    trafficLightPosition: isMac ? { x: 18, y: 18 } : undefined,
+    vibrancy: isMac ? 'sidebar' : undefined,
+    visualEffectState: isMac ? 'active' : undefined,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false
+    }
+  })
+
+  win.on('maximize', () => win.webContents.send('hacbox:windowState', true))
+  win.on('unmaximize', () => win.webContents.send('hacbox:windowState', false))
+
+  win.on('close', (e) => {
+    if (!isQuitting && closeToTray) {
+      e.preventDefault()
+      win.hide()
+    }
+  })
+
+  if (!app.isPackaged && process.env['ELECTRON_RENDERER_URL']) {
+    void win.loadURL(process.env['ELECTRON_RENDERER_URL'])
+  } else {
+    void win.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+
+  return win
+}
+
+app.on('second-instance', () => {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  }
+})
+
+app.whenReady().then(async () => {
+  app.setAboutPanelOptions({
+    applicationName: 'HacBox',
+    applicationVersion: app.getVersion(),
+    copyright: 'Copyright © 2026 hacrubin'
+  })
+
+  const updater = new DesktopUpdater(
+    core,
+    () => mainWindow,
+    () => {
+      isQuitting = true
+      app.quit()
+    }
+  )
+
+  registerIpcHandlers(core, () => mainWindow, tray, updater)
+  tray.init()
+
+  core.on('event', (ev: { method: string; params: unknown }) => {
+    if (ev.method === 'event/coreState' || ev.method === 'event/networkResumed') {
+      const forceProxyResync = ev.method === 'event/networkResumed'
+      void core
+        .call<StateSnapshot>('state/get')
+        .then((snap) => {
+          closeToTray = snap.settings.closeToTray
+          tray.updateState(snap)
+          if (forceProxyResync) {
+            sysProxy.forceResync(snap)
+          }
+        })
+        .catch(() => undefined)
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('hacbox:coreEvent', ev)
+    }
+  })
+
+  powerMonitor.on('suspend', () => {
+    void core.call('core/powerEvent', { event: 'suspend', source: 'electron' }, 3000).catch(() => undefined)
+  })
+
+  powerMonitor.on('resume', () => {
+    void (async () => {
+      try {
+        await core.call('ping', {}, 2500)
+      } catch {
+        try {
+          await core.reconnect()
+        } catch {
+          return
+        }
+      }
+      await core.call('core/powerEvent', { event: 'resume', source: 'electron' }, 5000).catch(() => undefined)
+      try {
+        const snap = await core.call<StateSnapshot>('state/get', {}, 4000)
+        closeToTray = snap.settings.closeToTray
+        tray.updateState(snap)
+        sysProxy.forceResync(snap)
+      } catch {
+        // ignore transient errors while daemon reloads
+      }
+    })()
+  })
+
+  mainWindow = createWindow()
+
+  nativeTheme.on('updated', () => {
+    syncWindowThemeBg(mainWindow)
+  })
+
+  let startMinimized = false
+  try {
+    await core.connect()
+    const snap = await core.call<StateSnapshot>('state/get')
+    closeToTray = snap.settings.closeToTray
+    startMinimized = snap.settings.startMinimized
+    syncWindowThemeBg(mainWindow, snap.settings.themeMode, snap.settings.pureBlackDark)
+    tray.updateState(snap)
+    if (snap.settings.autoConnect && snap.status.state === 'STOPPED' && snap.profiles.length > 0) {
+      void core.call('core/start').catch(() => undefined)
+    }
+  } catch (err) {
+    console.error('[main] failed to connect hacbox-core:', err)
+  }
+
+  mainWindow.once('ready-to-show', () => {
+    if (!startMinimized) {
+      mainWindow?.show()
+    }
+  })
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      mainWindow = createWindow()
+      mainWindow.show()
+    } else {
+      mainWindow?.show()
+      mainWindow?.focus()
+    }
+  })
+})
+
+app.on('before-quit', async (e) => {
+  isQuitting = true
+  if (!quitCleanupStarted) {
+    quitCleanupStarted = true
+    e.preventDefault()
+    sysProxy.clearSync()
+    tray.destroy()
+    await core.shutdown()
+    app.exit(0)
+  }
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin' && !closeToTray) {
+    app.quit()
+  }
+})

@@ -1,0 +1,258 @@
+package com.hacrubin.hacbox.data.model
+
+import androidx.compose.runtime.Immutable
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class ProxyProtocol(val displayName: String, val shortTag: String) {
+    VLESS("VLESS", "VLESS"),
+    VMESS("VMess", "VMess"),
+    SHADOWSOCKS("Shadowsocks", "SS"),
+    TROJAN("Trojan", "Trojan"),
+    HYSTERIA2("Hysteria2", "HY2"),
+    HYSTERIA("Hysteria", "HY1"),
+    TUIC("TUIC", "TUIC"),
+    ANYTLS("AnyTLS", "AnyTLS"),
+    SHADOWTLS("ShadowTLS", "STLS"),
+    SSH("SSH", "SSH"),
+    SNELL("Snell", "Snell"),
+    WIREGUARD("WireGuard", "WG"),
+    SOCKS5("SOCKS5", "SOCKS"),
+    HTTP("HTTP", "HTTP"),
+    CHAIN("Chain", "CHAIN"),
+    CUSTOM("Custom sing-box", "JSON"),
+}
+
+@Immutable
+@Serializable
+data class ProxyConfig(
+    val protocol: ProxyProtocol = ProxyProtocol.VLESS,
+    val server: String = "",
+    val serverPort: Int = 443,
+    // Auth & Protocol-specific
+    val uuid: String = "",
+    val password: String = "",
+    val username: String = "",
+    val method: String = "aes-256-gcm",
+    val alterId: Int = 0,
+    val security: String = "auto",
+    val flow: String = "",
+    val packetEncoding: String = "xudp",
+    // Shadowsocks plugin
+    val plugin: String = "",
+    val pluginOpts: String = "",
+    // Transport (tcp / ws / grpc / http / httpupgrade)
+    val transport: String = "tcp",
+    val transportPath: String = "",
+    val transportHost: String = "",
+    val grpcServiceName: String = "",
+    // TLS / Reality / uTLS
+    val tlsEnabled: Boolean = false,
+    val sni: String = "",
+    val alpn: List<String> = emptyList(),
+    val allowInsecure: Boolean = false,
+    val utlsFingerprint: String = "",
+    val realityEnabled: Boolean = false,
+    val realityPublicKey: String = "",
+    val realityShortId: String = "",
+    // Hysteria2 / Hysteria v1 (for Hy2, 0 omits up_mbps/down_mbps for adaptive BBR; Hy1 defaults to 50/100)
+    val upMbps: Int = 0,
+    val downMbps: Int = 0,
+    val obfsType: String = "",
+    val obfsPassword: String = "",
+    val serverPorts: List<String> = emptyList(),
+    val hopInterval: String = "",
+    // AnyTLS
+    val idleSessionCheckInterval: String = "",
+    val idleSessionTimeout: String = "",
+    val minIdleSession: Int = 0,
+    // ShadowTLS (1/2/3) & Snell (4/6)
+    val protocolVersion: Int = 0,
+    // SSH
+    val sshPrivateKey: String = "",
+    val sshPrivateKeyPassphrase: String = "",
+    val sshHostKey: List<String> = emptyList(),
+    val sshClientVersion: String = "",
+    // Snell
+    val snellUserKey: String = "",
+    val snellReuse: Boolean = false,
+    val snellMode: String = "",
+    // TUIC
+    val congestionControl: String = "bbr",
+    val udpRelayMode: String = "native",
+    val zeroRttHandshake: Boolean = false,
+    // WireGuard
+    val wgPrivateKey: String = "",
+    val wgPeerPublicKey: String = "",
+    val wgPreSharedKey: String = "",
+    val wgLocalAddresses: List<String> = listOf("10.0.0.2/32"),
+    val wgReserved: List<Int> = emptyList(),
+    val wgMtu: Int = 1280,
+    // Optional per-node entry DNS server extracted from Clash `dns.nameserver-policy`
+    val serverDns: String = "",
+    // Custom sing-box full JSON config
+    val rawSingBoxJson: String = "",
+    // Phase 1: Per-node upstream proxy (Clash dialer-proxy compatible) and multi-hop CHAIN profiles
+    val detourRef: String = "",
+    val chainHops: List<String> = emptyList(),
+)
+
+@Serializable
+enum class GroupType {
+    MANUAL,
+    SUBSCRIPTION,
+}
+
+@Serializable
+enum class OutboundMode(val label: String) {
+    RULE("Rule"),
+    GLOBAL("Global"),
+    DIRECT("Direct"),
+}
+
+@Serializable
+enum class ServiceMode(val label: String) {
+    VPN("VPN (TUN)"),
+    PROXY_ONLY("Proxy Only"),
+}
+
+@Serializable
+enum class ThemeMode(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark"),
+}
+
+@Serializable
+enum class AppLanguage(val nativeLabel: String) {
+    SYSTEM("System"),
+    ZH_CN("简体中文"),
+    ZH_TW("繁體中文"),
+    EN("English"),
+}
+
+@Serializable
+enum class Ipv6Mode(val dnsStrategy: String) {
+    DISABLE("ipv4_only"),
+    ENABLE("prefer_ipv4"),
+    PREFER("prefer_ipv6"),
+    ONLY("ipv6_only"),
+}
+
+@Serializable
+enum class DomainStrategyOption(val singBoxValue: String) {
+    AUTO(""),
+    PREFER_IPV4("prefer_ipv4"),
+    PREFER_IPV6("prefer_ipv6"),
+    IPV4_ONLY("ipv4_only"),
+    IPV6_ONLY("ipv6_only"),
+}
+
+@Serializable
+enum class RuleSetSource {
+    JSDELIVR_FIRST,
+    GITHUB_FIRST,
+}
+
+@Serializable
+enum class ProxySortMode {
+    DEFAULT,
+    LATENCY_ASC,
+    NAME_ASC,
+}
+
+/**
+ * Strips leading emoji, regional indicator flags, and separator symbols for clean Prism display.
+ * Always keep the underlying raw tag untouched for sing-box routing, hot-switching, and CloudSync.
+ */
+fun stripLeadingGroupEmoji(raw: String, enabled: Boolean = true): String {
+    val s = raw.trim()
+    if (!enabled || s.isEmpty()) return s
+    var i = 0
+    while (i < s.length) {
+        val cp = s.codePointAt(i)
+        val isIgnorable = Character.isWhitespace(cp) ||
+            cp == 0xFE0F || cp == 0xFE0E || cp == 0x200D ||
+            cp == '|'.code || cp == '｜'.code || cp == '-'.code ||
+            cp == '–'.code || cp == '—'.code || cp == '•'.code || cp == '·'.code ||
+            cp in 0x1F1E6..0x1F1FF ||
+            cp in 0x1F300..0x1FAFF ||
+            cp in 0x2600..0x27BF ||
+            cp in 0x2300..0x23FF ||
+            cp in 0x2B00..0x2BFF
+        if (isIgnorable) {
+            i += Character.charCount(cp)
+        } else {
+            break
+        }
+    }
+    return s.substring(i).trim().ifEmpty { s }
+}
+
+@Serializable
+enum class CloudSyncProvider {
+    NONE,
+    WEBDAV,
+}
+
+@Immutable
+data class AppSettings(
+    val outboundMode: OutboundMode = OutboundMode.RULE,
+    val serviceMode: ServiceMode = ServiceMode.VPN,
+    val mixedPort: Int = 2080,
+    val appendHttpProxy: Boolean = false,
+    val allowLan: Boolean = false,
+    val strictRoute: Boolean = true,
+    val ipv6Mode: Ipv6Mode = Ipv6Mode.ENABLE,
+    val tunMtu: Int = 9000,
+    val tunStack: String = "gvisor",
+    val sniffEnabled: Boolean = true,
+    val resolveDestination: Boolean = false,
+    val bypassLan: Boolean = true,
+    val bypassLanInCore: Boolean = true,
+    val ruleSetSource: RuleSetSource = RuleSetSource.JSDELIVR_FIRST,
+    val remoteDns: String = "https://1.1.1.1/dns-query",
+    val remoteDnsStrategy: DomainStrategyOption = DomainStrategyOption.AUTO,
+    val directDns: String = "https://223.5.5.5/dns-query",
+    val directDnsStrategy: DomainStrategyOption = DomainStrategyOption.AUTO,
+    val serverDomainStrategy: DomainStrategyOption = DomainStrategyOption.AUTO,
+    val enableDnsRouting: Boolean = true,
+    val enableFakeDns: Boolean = true,
+    val perAppEnabled: Boolean = false,
+    val perAppBypassMode: Boolean = true,
+    val perAppPackages: Set<String> = emptySet(),
+    val urlTestUrl: String = "https://www.google.com/generate_204",
+    val urlTestConcurrency: Int = 20,
+    val themeMode: ThemeMode = ThemeMode.LIGHT,
+    val dynamicColor: Boolean = false,
+    val pureBlackDark: Boolean = false,
+    val seedColorIndex: Int = 0,
+    val language: AppLanguage = AppLanguage.SYSTEM,
+    val selectedProfileId: Long = -1L,
+    val selectedGroupId: Long = 1L,
+    val lastProfileByGroup: Map<Long, Long> = emptyMap(),
+    val expandedProfileGroupIds: Set<Long> = emptySet(),
+    val proxyGridColumns: Int = 2,
+    val proxySortMode: ProxySortMode = ProxySortMode.DEFAULT,
+    val policyGroupsEnabled: Boolean = false,
+    val stripGroupEmojis: Boolean = true,
+    val overrideJson: String = "",
+    val proxyFloatingTestFab: Boolean = false,
+    val navBarHapticsEnabled: Boolean = false,
+    // Cross-platform WebDAV cloud sync (local credentials excluded from synced payload)
+    val syncProvider: CloudSyncProvider = CloudSyncProvider.NONE,
+    val syncFileName: String = DEFAULT_SYNC_FILE_NAME,
+    val syncEncryptionPassword: String = "",
+    val syncLastAtMs: Long = 0L,
+    val syncLastDevice: String = "",
+    val webdavUrl: String = "",
+    val webdavUsername: String = "",
+    val webdavPassword: String = "",
+) {
+    val ipv6Enabled: Boolean
+        get() = ipv6Mode != Ipv6Mode.DISABLE
+
+    companion object {
+        const val DEFAULT_SYNC_FILE_NAME = "hacbox-sync-v1.json"
+    }
+}

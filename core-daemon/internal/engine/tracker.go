@@ -1,0 +1,297 @@
+package engine
+
+import (
+	"context"
+	"io"
+	"net"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gofrs/uuid/v5"
+	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
+	"github.com/sagernet/sing-box/adapter"
+	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
+)
+
+var _ adapter.ConnectionTracker = (*TrafficTracker)(nil)
+
+type trackedConnection struct {
+	id          string
+	network     string
+	source      string
+	destination string
+	domain      string
+	protocol    string
+	outbound    string
+	isDirect    bool
+	rule        string
+	process     string
+	processName string
+	startTimeMs int64
+	upload      *atomic.Int64
+	download    *atomic.Int64
+	closer      io.Closer
+}
+
+type TrafficTracker struct {
+	mu                 sync.RWMutex
+	active             map[string]*trackedConnection
+	closedProxyUpload  atomic.Int64
+	closedProxyDown    atomic.Int64
+	closedDirectUpload atomic.Int64
+	closedDirectDown   atomic.Int64
+}
+
+func NewTrafficTracker() *TrafficTracker {
+	return &TrafficTracker{
+		active: make(map[string]*trackedConnection),
+	}
+}
+
+func (t *TrafficTracker) buildEntry(
+	metadata adapter.InboundContext,
+	matchedRule adapter.Rule,
+	matchOutbound adapter.Outbound,
+	up, down *atomic.Int64,
+	closer io.Closer,
+) *trackedConnection {
+	id, _ := uuid.NewV4()
+	outboundTag := ""
+	if matchOutbound != nil {
+		outboundTag = matchOutbound.Tag()
+	}
+	ruleStr := "final"
+	if matchedRule != nil {
+		ruleStr = matchedRule.String()
+	}
+	domain := metadata.Domain
+	if domain == "" && metadata.Destination.IsFqdn() {
+		domain = metadata.Destination.Fqdn
+	}
+	processPath := ""
+	processName := ""
+	if metadata.ProcessInfo != nil && metadata.ProcessInfo.ProcessPath != "" {
+		processPath = metadata.ProcessInfo.ProcessPath
+		processName = filepath.Base(processPath)
+	}
+	entry := &trackedConnection{
+		id:          id.String(),
+		network:     metadata.Network,
+		source:      metadata.Source.String(),
+		destination: metadata.Destination.String(),
+		domain:      domain,
+		protocol:    metadata.Protocol,
+		outbound:    outboundTag,
+		isDirect:    coreruntime.IsDirectOutbound(matchOutbound, metadata.Network),
+		rule:        ruleStr,
+		process:     processPath,
+		processName: processName,
+		startTimeMs: time.Now().UnixMilli(),
+		upload:      up,
+		download:    down,
+		closer:      closer,
+	}
+	t.mu.Lock()
+	t.active[entry.id] = entry
+	t.mu.Unlock()
+	return entry
+}
+
+func isDirectOutbound(tag string) bool {
+	return strings.EqualFold(tag, "direct")
+}
+
+func (t *TrafficTracker) removeEntry(entry *trackedConnection) {
+	t.mu.Lock()
+	_, existed := t.active[entry.id]
+	if existed {
+		delete(t.active, entry.id)
+	}
+	t.mu.Unlock()
+	if existed {
+		up := entry.upload.Load()
+		down := entry.download.Load()
+		if entry.isDirect || isDirectOutbound(entry.outbound) {
+			t.closedDirectUpload.Add(up)
+			t.closedDirectDown.Add(down)
+		} else {
+			t.closedProxyUpload.Add(up)
+			t.closedProxyDown.Add(down)
+		}
+	}
+}
+
+func (t *TrafficTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
+	up := new(atomic.Int64)
+	down := new(atomic.Int64)
+	counter := bufio.NewInt64CounterConn(conn, []*atomic.Int64{up}, []*atomic.Int64{down})
+	wrapped := &trackedConn{
+		ExtendedConn: counter,
+		tracker:      t,
+	}
+	wrapped.entry = t.buildEntry(metadata, matchedRule, matchOutbound, up, down, counter)
+	return wrapped
+}
+
+func (t *TrafficTracker) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
+	up := new(atomic.Int64)
+	down := new(atomic.Int64)
+	counter := bufio.NewInt64CounterPacketConn(conn, []*atomic.Int64{up}, nil, []*atomic.Int64{down}, nil)
+	wrapped := &trackedPacketConn{
+		PacketConn: counter,
+		tracker:    t,
+	}
+	wrapped.entry = t.buildEntry(metadata, matchedRule, matchOutbound, up, down, counter)
+	return wrapped
+}
+
+func (t *TrafficTracker) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) tun.FlowTracker {
+	up := new(atomic.Int64)
+	down := new(atomic.Int64)
+	flow := &trackedFlow{tracker: t}
+	flow.entry = t.buildEntry(metadata, matchedRule, matchOutbound, up, down, flow)
+	return flow
+}
+
+func (t *TrafficTracker) TotalsSplit() (proxyUp, proxyDown, directUp, directDown int64) {
+	proxyUp = t.closedProxyUpload.Load()
+	proxyDown = t.closedProxyDown.Load()
+	directUp = t.closedDirectUpload.Load()
+	directDown = t.closedDirectDown.Load()
+	t.mu.RLock()
+	for _, entry := range t.active {
+		if entry.isDirect || isDirectOutbound(entry.outbound) {
+			directUp += entry.upload.Load()
+			directDown += entry.download.Load()
+		} else {
+			proxyUp += entry.upload.Load()
+			proxyDown += entry.download.Load()
+		}
+	}
+	t.mu.RUnlock()
+	return proxyUp, proxyDown, directUp, directDown
+}
+
+func (t *TrafficTracker) Count() int {
+	t.mu.RLock()
+	n := len(t.active)
+	t.mu.RUnlock()
+	return n
+}
+
+func (t *TrafficTracker) Connections() []model.ActiveConnection {
+	t.mu.RLock()
+	list := make([]model.ActiveConnection, 0, len(t.active))
+	for _, entry := range t.active {
+		list = append(list, model.ActiveConnection{
+			ID:          entry.id,
+			Network:     entry.network,
+			Source:      entry.source,
+			Destination: entry.destination,
+			Domain:      entry.domain,
+			Protocol:    entry.protocol,
+			Outbound:    entry.outbound,
+			Rule:        entry.rule,
+			Process:     entry.process,
+			ProcessName: entry.processName,
+			StartTimeMs: entry.startTimeMs,
+			Upload:      entry.upload.Load(),
+			Download:    entry.download.Load(),
+		})
+	}
+	t.mu.RUnlock()
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].StartTimeMs > list[j].StartTimeMs
+	})
+	return list
+}
+
+func (t *TrafficTracker) CloseByID(id string) bool {
+	t.mu.RLock()
+	entry, ok := t.active[id]
+	t.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	if entry.closer != nil {
+		_ = entry.closer.Close()
+	}
+	t.removeEntry(entry)
+	return true
+}
+
+func (t *TrafficTracker) CloseAll() {
+	t.mu.RLock()
+	entries := make([]*trackedConnection, 0, len(t.active))
+	for _, entry := range t.active {
+		entries = append(entries, entry)
+	}
+	t.mu.RUnlock()
+	for _, entry := range entries {
+		if entry.closer != nil {
+			_ = entry.closer.Close()
+		}
+		t.removeEntry(entry)
+	}
+}
+
+type trackedConn struct {
+	N.ExtendedConn
+	tracker *TrafficTracker
+	entry   *trackedConnection
+	once    sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() { c.tracker.removeEntry(c.entry) })
+	return c.ExtendedConn.Close()
+}
+
+func (c *trackedConn) Upstream() any           { return c.ExtendedConn }
+func (c *trackedConn) ReaderReplaceable() bool { return true }
+func (c *trackedConn) WriterReplaceable() bool { return true }
+
+type trackedPacketConn struct {
+	N.PacketConn
+	tracker *TrafficTracker
+	entry   *trackedConnection
+	once    sync.Once
+}
+
+func (c *trackedPacketConn) Close() error {
+	c.once.Do(func() { c.tracker.removeEntry(c.entry) })
+	return c.PacketConn.Close()
+}
+
+func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
+func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
+func (c *trackedPacketConn) WriterReplaceable() bool { return true }
+
+type trackedFlow struct {
+	tracker *TrafficTracker
+	entry   *trackedConnection
+	handle  tun.FlowHandle
+	once    sync.Once
+}
+
+func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) { f.handle = handle }
+func (f *trackedFlow) CountForward(n int)               { f.entry.upload.Add(int64(n)) }
+func (f *trackedFlow) CountReverse(n int)               { f.entry.download.Add(int64(n)) }
+func (f *trackedFlow) FlowEstablished()                 {}
+func (f *trackedFlow) CloseFlow(tun.FlowCloseReason) {
+	f.once.Do(func() { f.tracker.removeEntry(f.entry) })
+}
+func (f *trackedFlow) Close() error {
+	if f.handle != nil {
+		f.handle.CloseFlow()
+	}
+	f.once.Do(func() { f.tracker.removeEntry(f.entry) })
+	return nil
+}

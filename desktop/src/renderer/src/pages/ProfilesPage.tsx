@@ -1,0 +1,647 @@
+import React, { useState } from 'react'
+import { resolveStrings } from '@/i18n/strings'
+import { HacIcon } from '@/prism/HacIcon'
+import { PrismFluidGrid, PrismPageShell } from '@/prism/PrismLayout'
+import {
+  PrismCard,
+  PrismDialog,
+  PrismPillButton,
+  PrismPopoverMenu,
+  PrismSegmentedControl,
+  PrismSwitch,
+  PrismTextField,
+  PrismTooltip,
+  PrismTopIconButton,
+  ProfileTrafficBar
+} from '@/prism/PrismKit'
+import { OverridesDialog } from '@/components/OverridesDialog'
+import { resolveActiveGroupId, useAppStore } from '@/store/useAppStore'
+import { formatBytes, formatRelativeDate } from '@/utils/format'
+import type { ProxyGroup } from '@shared/types'
+
+export const ProfilesPage: React.FC = () => {
+  const settings = useAppStore((s) => s.settings)
+  const groups = useAppStore((s) => s.groups)
+  const profiles = useAppStore((s) => s.profiles)
+  const addSubscription = useAppStore((s) => s.addSubscription)
+  const importRawFullConfig = useAppStore((s) => s.importRawFullConfig)
+  const refreshSubscription = useAppStore((s) => s.refreshSubscription)
+  const refreshAllSubscriptions = useAppStore((s) => s.refreshAllSubscriptions)
+  const saveGroup = useAppStore((s) => s.saveGroup)
+  const deleteGroup = useAppStore((s) => s.deleteGroup)
+  const importText = useAppStore((s) => s.importText)
+  const activateGroup = useAppStore((s) => s.activateGroup)
+  const setViewingGroupId = useAppStore((s) => s.setViewingGroupId)
+  const setTab = useAppStore((s) => s.setTab)
+  const toast = useAppStore((s) => s.toast)
+
+  const strings = resolveStrings(settings?.language || 'ZH_CN')
+  const isDirectMode = settings?.outboundMode === 'DIRECT'
+  const activeGroupId = resolveActiveGroupId(groups, profiles, settings)
+  const [showAdd, setShowAdd] = useState(false)
+  const [addMode, setAddMode] = useState<'sub' | 'paste' | 'local'>('sub')
+  const [subUrl, setSubUrl] = useState('')
+  const [pasteRaw, setPasteRaw] = useState('')
+  const [groupName, setGroupName] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [refreshingIds, setRefreshingIds] = useState<Record<number, boolean>>({})
+  const [refreshingAll, setRefreshingAll] = useState(false)
+  const [editingGroup, setEditingGroup] = useState<ProxyGroup | null>(null)
+  const [importMode, setImportMode] = useState<'NODES_ONLY' | 'FULL_CONFIG'>('NODES_ONLY')
+  const [showOverrides, setShowOverrides] = useState(false)
+  const isEn = (settings?.language || '').toUpperCase().startsWith('EN')
+  const policyGroupsEnabled = Boolean(settings?.policyGroupsEnabled)
+
+  const openAddDialog = (mode: 'sub' | 'paste' | 'local' = 'sub') => {
+    setAddMode(mode)
+    setSubUrl('')
+    setPasteRaw('')
+    setGroupName('')
+    setImportMode('NODES_ONLY')
+    setShowAdd(true)
+  }
+
+  const handleAddSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSubmitting(true)
+    try {
+      if (addMode === 'sub') {
+        if (!subUrl.trim()) return
+        const effectiveMode = policyGroupsEnabled ? importMode : 'NODES_ONLY'
+        const n = await addSubscription(subUrl.trim(), groupName.trim(), effectiveMode)
+        toast(strings.subImportedMsg(n), 'success')
+      } else if (addMode === 'paste') {
+        if (!pasteRaw.trim()) return
+        if (policyGroupsEnabled && importMode === 'FULL_CONFIG') {
+          const r = await importRawFullConfig(groupName.trim() || 'Imported Config', pasteRaw.trim(), 'FULL_CONFIG')
+          toast(
+            isEn
+              ? `Imported ${r.count} nodes, ${r.pgCount} groups, ${r.ruleCount} rules`
+              : `已导入 ${r.count} 个节点、${r.pgCount} 个策略组、${r.ruleCount} 条规则`,
+            'success'
+          )
+        } else {
+          const n = await importText(pasteRaw.trim(), 0, groupName.trim() || undefined)
+          toast(strings.importedNodes(n), 'success')
+        }
+      } else {
+        if (!groupName.trim()) return
+        await saveGroup({
+          id: 0,
+          name: groupName.trim(),
+          type: 'MANUAL',
+          autoUpdate: false,
+          autoUpdateIntervalHr: 24,
+          lastUpdatedMs: 0,
+          uploadBytes: 0,
+          downloadBytes: 0,
+          totalBytes: 0,
+          expireMs: 0,
+          orderIndex: groups.length
+        })
+      }
+      setSubUrl('')
+      setPasteRaw('')
+      setGroupName('')
+      setShowAdd(false)
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handlePasteFromClipboard = async (target: 'sub' | 'paste') => {
+    const txt = (await window.hacbox.readClipboard()).trim()
+    if (!txt) {
+      toast(strings.clipboardEmpty, 'info')
+      return
+    }
+    if (target === 'sub') setSubUrl(txt)
+    else setPasteRaw(txt)
+  }
+
+  const handleRefresh = async (groupId: number) => {
+    setRefreshingIds((m) => ({ ...m, [groupId]: true }))
+    try {
+      const n = await refreshSubscription(groupId)
+      toast(strings.subUpdatedMsg(n), 'success')
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    } finally {
+      setRefreshingIds((m) => ({ ...m, [groupId]: false }))
+    }
+  }
+
+  const handleRefreshAll = async () => {
+    setRefreshingAll(true)
+    try {
+      const res = await refreshAllSubscriptions()
+      toast(strings.subRefreshedAllMsg(res.updatedGroups, res.totalNodes), 'success')
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    } finally {
+      setRefreshingAll(false)
+    }
+  }
+
+  const handleImportClipboard = async (targetGroupId?: number) => {
+    try {
+      const txt = await window.hacbox.readClipboard()
+      if (!txt.trim()) {
+        toast(strings.clipboardEmpty, 'info')
+        return
+      }
+      const n = await importText(txt, targetGroupId)
+      toast(strings.importedNodes(n), 'success')
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    }
+  }
+
+  const hasSubs = groups.some((g) => g.type === 'SUBSCRIPTION')
+
+  return (
+    <PrismPageShell
+      title={strings.navProfiles}
+      actions={
+        <div className="flex items-center gap-2">
+          {hasSubs && (
+            <PrismTopIconButton
+              glyph="Sync"
+              title={strings.refreshAllSubs}
+              spinning={refreshingAll}
+              disabled={refreshingAll}
+              onClick={() => void handleRefreshAll()}
+            />
+          )}
+          {policyGroupsEnabled && (
+            <PrismTopIconButton
+              glyph="Tune"
+              title={isEn ? 'Overrides' : '配置覆写'}
+              onClick={() => setShowOverrides(true)}
+            />
+          )}
+          <PrismTopIconButton
+            glyph="Clipboard"
+            title={strings.importClipboard}
+            onClick={() => void handleImportClipboard()}
+          />
+          <PrismPillButton size="sm" variant="primary" glyph="Add" onClick={() => openAddDialog('sub')}>
+            {strings.addSubscription}
+          </PrismPillButton>
+        </div>
+      }
+    >
+      {groups.length === 0 ? (
+        <PrismCard radius={26} padding="py-14 px-6" className="max-w-lg mx-auto mt-6 text-center">
+          <div
+            className="h-13 w-13 rounded-[16px] mx-auto flex items-center justify-center mb-4"
+            style={{ backgroundColor: 'var(--hb-block)', color: 'var(--hb-text-muted)' }}
+          >
+            <HacIcon glyph="Profiles" size={24} />
+          </div>
+          <div className="text-[16px] font-semibold">{strings.noProfilesYet}</div>
+          <div className="text-[13px] mt-1.5 mb-6" style={{ color: 'var(--hb-text-muted)' }}>
+            {strings.noProfilesHint}
+          </div>
+          <div className="flex items-center justify-center gap-2.5 flex-wrap">
+            <PrismPillButton variant="primary" glyph="Add" onClick={() => openAddDialog('sub')}>
+              {strings.addSubscription}
+            </PrismPillButton>
+            <PrismPillButton variant="ghost" glyph="Clipboard" onClick={() => void handleImportClipboard()}>
+              {strings.importClipboard}
+            </PrismPillButton>
+          </div>
+        </PrismCard>
+      ) : (
+        <PrismFluidGrid minItemWidth={350} maxCols={3} gap={16}>
+          {groups.map((g) => {
+            const count = profiles.filter((p) => p.groupId === g.id).length
+            const isSub = g.type === 'SUBSCRIPTION'
+            const isActive = !isDirectMode && g.id === activeGroupId
+            const used = Math.max(0, (g.uploadBytes || 0) + (g.downloadBytes || 0))
+            const total = g.totalBytes || 0
+            const hasQuota = total > 0
+            const ratio = hasQuota ? used / total : 0
+            const remaining = hasQuota ? Math.max(0, total - used) : 0
+            const isRefreshing = Boolean(refreshingIds[g.id])
+
+            const metaLine = [
+              strings.nodesCount(count),
+              isSub ? strings.subscriptionTag : strings.localGroupTag,
+              isSub && g.autoUpdate ? strings.autoUpdateEveryH(g.autoUpdateIntervalHr || 24) : null
+            ]
+              .filter(Boolean)
+              .join(' · ')
+
+            return (
+              <PrismCard
+                key={g.id}
+                radius={24}
+                padding="p-5"
+                onClick={async () => {
+                  if (isDirectMode) {
+                    toast(strings.directModeActiveHint, 'info')
+                    return
+                  }
+                  if (isActive) {
+                    setViewingGroupId(g.id)
+                    setTab('proxies')
+                  } else {
+                    void activateGroup(g.id)
+                  }
+                }}
+                style={{
+                  opacity: isDirectMode ? 0.72 : 1,
+                  backgroundColor: isActive
+                    ? 'color-mix(in srgb, var(--hb-primary) 7%, var(--hb-card))'
+                    : 'var(--hb-card)'
+                }}
+                className="flex flex-col justify-between gap-4"
+              >
+                {/* Header: 1:1 Android ProfilesScreen proportions */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div
+                      className="h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0"
+                      style={{
+                        backgroundColor: isActive ? 'rgba(var(--hb-primary-rgb), 0.14)' : 'var(--hb-block)'
+                      }}
+                    >
+                      <HacIcon
+                        glyph={isSub ? 'Cloud' : 'Folder'}
+                        size={20}
+                        filled={isActive}
+                        color={isActive ? 'var(--hb-primary)' : 'var(--hb-text-muted)'}
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[15px] font-semibold truncate leading-snug">{g.name}</div>
+                      <div className="text-[12px] truncate mt-0.5" style={{ color: 'var(--hb-text-muted)' }}>
+                        {metaLine}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                    {isActive && (
+                      <span
+                        className="inline-flex items-center gap-1 px-2.5 py-[3.5px] rounded-full text-[11px] font-semibold"
+                        style={{
+                          backgroundColor: 'var(--hb-primary)',
+                          color: 'var(--hb-on-primary)'
+                        }}
+                      >
+                        <HacIcon glyph="Check" size={10} color="var(--hb-on-primary)" />
+                        {strings.activeProfileBadge}
+                      </span>
+                    )}
+                    {isSub && (
+                      <PrismTooltip content={strings.refresh}>
+                        <button
+                          type="button"
+                          disabled={isRefreshing}
+                          aria-label={strings.refresh}
+                          onClick={() => void handleRefresh(g.id)}
+                          className="h-8 w-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors"
+                        >
+                          <HacIcon
+                            glyph="Sync"
+                            size={16}
+                            color={isRefreshing ? 'var(--hb-primary)' : 'var(--hb-text-muted)'}
+                            className={isRefreshing ? 'animate-spin' : ''}
+                          />
+                        </button>
+                      </PrismTooltip>
+                    )}
+                    <PrismPopoverMenu
+                      trigger={
+                        <button
+                          type="button"
+                          className="h-8 w-8 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors"
+                        >
+                          <HacIcon glyph="More" size={16} color="var(--hb-text-muted)" />
+                        </button>
+                      }
+                      actions={[
+                        {
+                          label: strings.viewNodes,
+                          glyph: 'Proxies',
+                          onClick: () => {
+                            setViewingGroupId(g.id)
+                            setTab('proxies')
+                          }
+                        },
+                        {
+                          label: strings.importIntoGroup,
+                          glyph: 'Clipboard',
+                          onClick: () => void handleImportClipboard(g.id)
+                        },
+                        {
+                          label: strings.edit,
+                          glyph: 'Edit',
+                          onClick: () => setEditingGroup(structuredClone(g))
+                        },
+                        ...(isSub
+                          ? [
+                              {
+                                label: strings.copySubLink,
+                                glyph: 'Copy' as const,
+                                onClick: async () => {
+                                  await window.hacbox.writeClipboard(g.subscriptionUrl || '')
+                                  toast(strings.copied, 'success')
+                                }
+                              }
+                            ]
+                          : []),
+                        {
+                          label: strings.delete,
+                          glyph: 'Delete',
+                          danger: true,
+                          onClick: () => void deleteGroup(g.id)
+                        }
+                      ]}
+                    />
+                  </div>
+                </div>
+
+                {/* Telemetry body: crisp Silk-Aurora / quota ribbon + clean 2-row telemetry */}
+                {isSub ? (
+                  <div className="space-y-2.5">
+                    <ProfileTrafficBar hasQuota={hasQuota} ratio={ratio} active={isActive} />
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[12.5px] hb-mono">
+                        <span className="font-semibold truncate">
+                          {hasQuota
+                            ? `${strings.usedLabel} ${formatBytes(used)} / ${formatBytes(total)}`
+                            : `${strings.usedLabel} ${formatBytes(used)}`}
+                        </span>
+                        <span
+                          className="shrink-0 font-medium"
+                          style={{
+                            color: !hasQuota && isActive ? 'var(--hb-primary)' : 'var(--hb-text-muted)'
+                          }}
+                        >
+                          {hasQuota ? `${strings.remainingLabel} ${formatBytes(remaining)}` : strings.unlimitedTraffic}
+                        </span>
+                      </div>
+                      <div
+                        className="flex items-center justify-between gap-2 text-[11.5px]"
+                        style={{ color: 'var(--hb-text-faint)' }}
+                      >
+                        <span className="truncate">
+                          {g.expireMs > 0 ? `${strings.expirePrefix}${formatRelativeDate(g.expireMs)}` : strings.neverExpire}
+                        </span>
+                        <span className="shrink-0">
+                          {g.lastUpdatedMs > 0 ? `${strings.updatedPrefix}${formatRelativeDate(g.lastUpdatedMs)}` : ''}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[12px]" style={{ color: 'var(--hb-text-faint)' }}>
+                      {strings.localGroupHint}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setViewingGroupId(g.id)
+                        setTab('proxies')
+                      }}
+                      className="inline-flex items-center gap-1 text-[12px] font-medium cursor-pointer hover:opacity-80"
+                      style={{ color: 'var(--hb-primary)' }}
+                    >
+                      {strings.viewNodes}
+                      <HacIcon glyph="ChevronRight" size={13} color="var(--hb-primary)" />
+                    </button>
+                  </div>
+                )}
+              </PrismCard>
+            )
+          })}
+        </PrismFluidGrid>
+      )}
+
+      {/* 3-in-1 Add / Import Dialog */}
+      <PrismDialog open={showAdd} title={strings.addSubscription} onClose={() => setShowAdd(false)} widthClass="max-w-lg">
+        <form onSubmit={handleAddSubmit} className="space-y-4">
+          <PrismSegmentedControl
+            fullWidth
+            value={addMode}
+            options={[
+              { value: 'sub', label: strings.subscriptionTag },
+              { value: 'paste', label: strings.pasteImportTab },
+              { value: 'local', label: strings.newLocalGroup }
+            ]}
+            onChange={(v) => setAddMode(v as 'sub' | 'paste' | 'local')}
+          />
+
+          {addMode === 'sub' && (
+            <>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[12px] font-medium" style={{ color: 'var(--hb-text-muted)' }}>
+                    {strings.subUrlLabel}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handlePasteFromClipboard('sub')}
+                    className="text-[12px] font-medium cursor-pointer hover:opacity-80"
+                    style={{ color: 'var(--hb-primary)' }}
+                  >
+                    {strings.pasteFromClipboard}
+                  </button>
+                </div>
+                <PrismTextField
+                  required
+                  mono
+                  value={subUrl}
+                  onChange={setSubUrl}
+                  placeholder="https://example.com/sub?token=..."
+                />
+              </div>
+              <PrismTextField
+                label={strings.groupNameLabel}
+                value={groupName}
+                onChange={setGroupName}
+                placeholder={strings.autoDetectNamePlaceholder}
+              />
+              {policyGroupsEnabled && (
+                <div className="space-y-1.5">
+                  <span className="text-[12px] font-medium pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                    {isEn ? 'Import Mode' : '导入模式'}
+                  </span>
+                  <PrismSegmentedControl
+                    fullWidth
+                    value={importMode}
+                    options={[
+                      { value: 'NODES_ONLY', label: isEn ? 'Nodes Only' : '仅节点' },
+                      { value: 'FULL_CONFIG', label: isEn ? 'Full Config' : '完整配置' }
+                    ]}
+                    onChange={(v) => setImportMode(v as 'NODES_ONLY' | 'FULL_CONFIG')}
+                  />
+                </div>
+              )}
+            </>
+          )}
+
+          {addMode === 'paste' && (
+            <>
+              <PrismTextField
+                label={strings.groupNameLabel}
+                value={groupName}
+                onChange={setGroupName}
+                placeholder={strings.autoDetectNamePlaceholder}
+              />
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[12px] font-medium" style={{ color: 'var(--hb-text-muted)' }}>
+                    {strings.pasteNodesLabel}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handlePasteFromClipboard('paste')}
+                    className="text-[12px] font-medium cursor-pointer hover:opacity-80"
+                    style={{ color: 'var(--hb-primary)' }}
+                  >
+                    {strings.pasteFromClipboard}
+                  </button>
+                </div>
+                <PrismTextField
+                  required
+                  multiline
+                  rows={6}
+                  mono
+                  value={pasteRaw}
+                  onChange={setPasteRaw}
+                  placeholder={strings.pasteNodesPlaceholder}
+                />
+              </div>
+              {policyGroupsEnabled && (
+                <div className="space-y-1.5">
+                  <span className="text-[12px] font-medium pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                    {isEn ? 'Import Mode' : '导入模式'}
+                  </span>
+                  <PrismSegmentedControl
+                    fullWidth
+                    value={importMode}
+                    options={[
+                      { value: 'NODES_ONLY', label: isEn ? 'Nodes Only' : '仅节点' },
+                      { value: 'FULL_CONFIG', label: isEn ? 'Full Config' : '完整配置' }
+                    ]}
+                    onChange={(v) => setImportMode(v as 'NODES_ONLY' | 'FULL_CONFIG')}
+                  />
+                </div>
+              )}
+            </>
+          )}
+
+          {addMode === 'local' && (
+            <PrismTextField
+              label={strings.groupNameLabel}
+              required
+              value={groupName}
+              onChange={setGroupName}
+              placeholder="My Nodes"
+            />
+          )}
+
+          <div className="flex justify-end gap-2 pt-1">
+            <PrismPillButton variant="ghost" onClick={() => setShowAdd(false)}>
+              {strings.cancel}
+            </PrismPillButton>
+            <PrismPillButton type="submit" variant="primary" disabled={submitting}>
+              {submitting ? strings.fetchingSub : addMode === 'local' ? strings.create : strings.save}
+            </PrismPillButton>
+          </div>
+        </form>
+      </PrismDialog>
+
+      {/* Edit Group Modal */}
+      <PrismDialog
+        open={Boolean(editingGroup)}
+        title={strings.editGroupTitle}
+        onClose={() => setEditingGroup(null)}
+      >
+        {editingGroup && (
+          <form
+            className="space-y-4"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              await saveGroup(editingGroup)
+              setEditingGroup(null)
+            }}
+          >
+            <PrismTextField
+              label={strings.groupNameLabel}
+              required
+              value={editingGroup.name}
+              onChange={(v) => setEditingGroup({ ...editingGroup, name: v })}
+            />
+            {editingGroup.type === 'SUBSCRIPTION' && (
+              <>
+                <PrismTextField
+                  label={strings.subUrlLabel}
+                  mono
+                  value={editingGroup.subscriptionUrl || ''}
+                  onChange={(v) => setEditingGroup({ ...editingGroup, subscriptionUrl: v })}
+                />
+                {policyGroupsEnabled && (
+                  <div className="space-y-1.5">
+                    <span className="text-[12px] font-medium pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                      {isEn ? 'Import Mode (refresh to apply)' : '导入模式（刷新订阅生效）'}
+                    </span>
+                    <PrismSegmentedControl
+                      fullWidth
+                      value={editingGroup.importMode === 'FULL_CONFIG' ? 'FULL_CONFIG' : 'NODES_ONLY'}
+                      options={[
+                        { value: 'NODES_ONLY', label: isEn ? 'Nodes Only' : '仅节点' },
+                        { value: 'FULL_CONFIG', label: isEn ? 'Full Config' : '完整配置' }
+                      ]}
+                      onChange={(v) =>
+                        setEditingGroup({ ...editingGroup, importMode: v as 'NODES_ONLY' | 'FULL_CONFIG' })
+                      }
+                    />
+                  </div>
+                )}
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-[13.5px] font-medium">{strings.autoUpdateLabel}</span>
+                  <PrismSwitch
+                    checked={editingGroup.autoUpdate}
+                    onChange={(v) => setEditingGroup({ ...editingGroup, autoUpdate: v })}
+                  />
+                </div>
+                {editingGroup.autoUpdate && (
+                  <PrismTextField
+                    type="number"
+                    mono
+                    label={strings.autoUpdateIntervalLabel}
+                    value={String(editingGroup.autoUpdateIntervalHr || 24)}
+                    onChange={(v) =>
+                      setEditingGroup({
+                        ...editingGroup,
+                        autoUpdateIntervalHr: Math.max(1, Math.min(720, Number(v) || 24))
+                      })
+                    }
+                  />
+                )}
+              </>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <PrismPillButton variant="ghost" onClick={() => setEditingGroup(null)}>
+                {strings.cancel}
+              </PrismPillButton>
+              <PrismPillButton type="submit" variant="primary">
+                {strings.save}
+              </PrismPillButton>
+            </div>
+          </form>
+        )}
+      </PrismDialog>
+      <OverridesDialog open={showOverrides} onClose={() => setShowOverrides(false)} />
+    </PrismPageShell>
+  )
+}

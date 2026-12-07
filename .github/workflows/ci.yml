@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Verify (sing-box v1.14.6 + Android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK 35 & Build Tools 35.0.0
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          MISSING=()
+          [[ -d "${ANDROID_HOME}/platforms/android-35" ]] || MISSING+=("platforms;android-35")
+          [[ -d "${ANDROID_HOME}/build-tools/35.0.0" ]] || MISSING+=("build-tools;35.0.0")
+          if [[ "${#MISSING[@]}" -gt 0 ]]; then
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" "${MISSING[@]}"
+          else
+            echo "Android SDK 35 and build-tools 35.0.0 already preinstalled."
+          fi
+
+      - name: Restore cached libcore.aar
+        id: libcore-cache
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libcore.aar
+          key: libcore-aar-arm64-v2-${{ hashFiles('libcore/go.mod', 'libcore/go.sum', 'libcore/*.go', 'core-shared/go.mod', 'core-shared/go.sum', 'core-shared/**/*.go', 'scripts/build_libcore.sh') }}
+
+      - name: Set up Go 1.26
+        if: steps.libcore-cache.outputs.cache-hit != 'true'
+        id: go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: libcore/go.sum
+
+      - name: Cache gomobile toolchain
+        if: steps.libcore-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin
+          key: gomobile-v0.1.12-${{ runner.os }}-${{ steps.go.outputs.go-version }}
+
+      - name: Check preinstalled Android NDK 27
+        if: steps.libcore-cache.outputs.cache-hit != 'true'
+        id: check-ndk
+        run: |
+          NDK_PATH="${ANDROID_HOME}/ndk/27.3.13750724"
+          echo "ndk_path=${NDK_PATH}" >> "${GITHUB_OUTPUT}"
+          if [[ -d "${NDK_PATH}" ]]; then
+            echo "present=true" >> "${GITHUB_OUTPUT}"
+            echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "${GITHUB_ENV}"
+          else
+            echo "present=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Restore cached Android NDK 27
+        if: steps.libcore-cache.outputs.cache-hit != 'true' && steps.check-ndk.outputs.present != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.check-ndk.outputs.ndk_path }}
+          key: android-ndk-27.3.13750724-${{ runner.os }}-v1
+
+      - name: Install Android NDK 27
+        if: steps.libcore-cache.outputs.cache-hit != 'true' && steps.check-ndk.outputs.present != 'true'
+        run: |
+          if [[ ! -d "${ANDROID_HOME}/ndk/27.3.13750724" ]]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" "ndk;27.3.13750724"
+          fi
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.3.13750724" >> "${GITHUB_ENV}"
+
+      - name: Run Go shared & core unit tests
+        if: steps.libcore-cache.outputs.cache-hit != 'true'
+        run: |
+          (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" ./...)
+          (cd libcore && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" ./...)
+
+      - name: Build 16KB-aligned libcore.aar (arm64-v8a)
+        if: steps.libcore-cache.outputs.cache-hit != 'true'
+        env:
+          SKIP_GO_MOD_TIDY: "1"
+        run: |
+          chmod +x scripts/build_libcore.sh gradlew
+          ./scripts/build_libcore.sh android/arm64
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Android unit tests & assemble Debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+            --build-cache --parallel --no-daemon --stacktrace
+
+      - name: Verify 16 KB APK zipalign
+        run: |
+          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk | grep -E "\.so|Verification"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HacBox-arm64-v8a-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14

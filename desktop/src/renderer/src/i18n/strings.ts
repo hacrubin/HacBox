@@ -1,0 +1,1197 @@
+import type { AppLanguage } from '@shared/types'
+
+export interface DesktopStrings {
+  // Navigation
+  navDashboard: string
+  navProxies: string
+  navProfiles: string
+  navTools: string
+  navWinBridge: string
+  navAppProxy: string
+  navRouting: string
+  navConnections: string
+  navLogs: string
+  navCloudSync: string
+  navUpdates: string
+  navSettings: string
+  offLabel: string
+
+  // Status & Modes
+  statusConnected: string
+  statusConnecting: string
+  statusDisconnecting: string
+  statusDisconnected: string
+  modeRule: string
+  modeGlobal: string
+  modeDirect: string
+  systemProxy: string
+  tunMode: string
+  winBridgeMode: string
+  winBridgeShort: string
+  winBridgeReadyTag: string
+  winBridgeMissingTag: string
+  enableWinBridgeNow: string
+  tunReadyTag: string
+  tunNeedAuthTag: string
+  outboundMode: string
+  activeNode: string
+  noNodeSelected: string
+  noNodeSelectedHint: string
+  directModeActiveHint: string
+
+  // Dashboard Telemetry & Egress
+  networkSpeed: string
+  sessionTraffic: string
+  proxyTraffic: string
+  directTraffic: string
+  activeConnections: string
+  tapToInspect: string
+  coreMemory: string
+  goroutinesSuffix: string
+  coreIdle: string
+  localProxy: string
+  lanExposed: string
+  localOnly: string
+  egressIp: string
+  egressDetecting: string
+  egressTapToRetry: string
+  egressDirect: string
+  egressProxy: string
+  orgLabel: string
+  egressLocationLabel: string
+  egressFullIpLabel: string
+  egressSourceLabel: string
+  ipTypeResidential: string
+  ipTypeMobile: string
+  ipTypeDatacenter: string
+  ipTypeBusiness: string
+  ipTypeEducation: string
+  ipQualityPrefix: string
+  ipQualityClean: string
+  ipQualityGood: string
+  ipQualityModerate: string
+  ipQualityRisky: string
+
+  // Common actions
+  copyIp: string
+  copied: string
+  refresh: string
+  save: string
+  cancel: string
+  delete: string
+  edit: string
+  create: string
+  done: string
+  close: string
+  searchPlaceholder: string
+
+  // Proxies
+  nodesCount: (n: number) => string
+  testAll: string
+  testing: string
+  testLatency: string
+  timeout: string
+  addNode: string
+  editNode: string
+  importClipboard: string
+  clipboardEmpty: string
+  importedNodes: (n: number) => string
+  copyShareLink: string
+  sortDefault: string
+  sortLatency: string
+  sortName: string
+  columnsLabel: (c: number) => string
+  columnsCycleTip: (cur: number, next: number, max: number) => string
+  columnsSingleOnlyTip: string
+  clearTestResults: string
+  deleteTimedOutNodes: string
+  deletedTimedOut: (n: number) => string
+  noNodesYet: string
+  noNodesHint: string
+  nodeRemarkLabel: string
+  nodeProtocolLabel: string
+  nodeServerLabel: string
+  nodePortLabel: string
+  nodeUuidLabel: string
+  nodePasswordLabel: string
+  nodeUsernameLabel: string
+  nodeCipherLabel: string
+  nodeTransportLabel: string
+  nodeTransportPathLabel: string
+  nodeTransportHostLabel: string
+  nodeGrpcServiceLabel: string
+  nodeTlsSection: string
+  nodeEnableTls: string
+  nodeAllowInsecure: string
+  nodeEnableReality: string
+  nodeRealityPbk: string
+  nodeRealitySid: string
+  nodeFingerprint: string
+  nodeFlowLabel: string
+  nodeSniLabel: string
+  nodeObfsType: string
+  nodeObfsPassword: string
+  nodeUpMbps: string
+  nodeDownMbps: string
+  nodeWgPrivateKey: string
+  nodeWgPeerPublicKey: string
+  nodeWgLocalAddr: string
+  nodeRawJsonLabel: string
+
+  // Profiles & Subscriptions
+  groupsSummary: (groups: number, nodes: number) => string
+  addSubscription: string
+  newLocalGroup: string
+  refreshAllSubs: string
+  subscriptionTag: string
+  localGroupTag: string
+  activeProfileBadge: string
+  usedLabel: string
+  remainingLabel: string
+  unlimitedTraffic: string
+  expirePrefix: string
+  neverExpire: string
+  updatedPrefix: string
+  localGroupHint: string
+  subUrlLabel: string
+  groupNameLabel: string
+  autoDetectNamePlaceholder: string
+  fetchingSub: string
+  subImportedMsg: (n: number) => string
+  subUpdatedMsg: (n: number) => string
+  subRefreshedAllMsg: (g: number, n: number) => string
+  editGroupTitle: string
+  autoUpdateLabel: string
+  autoUpdateIntervalLabel: string
+  autoUpdateEveryH: (h: number) => string
+  copySubLink: string
+  pasteImportTab: string
+  pasteNodesLabel: string
+  pasteNodesPlaceholder: string
+  pasteFromClipboard: string
+  viewNodes: string
+  importIntoGroup: string
+  noProfilesYet: string
+  noProfilesHint: string
+  savedNodeMsg: string
+  privUpdateWin: string
+  privNeedUpdateWin: string
+  privReadyToast: string
+  sidebarCollapseTip: string
+  sidebarHideTip: string
+  sidebarShowTip: string
+  tunPromptTitleWin: string
+  tunPromptUpdateTitleWin: string
+  tunPromptTitleMac: string
+  tunPromptDescWin: string
+  tunPromptUpdateDescWin: string
+  tunPromptDescMac: string
+  tunPromptLater: string
+  tunPromptInstallNow: string
+
+  // App Proxy (Desktop)
+  winBridgePageTitle: string
+  tunAppProxyTitle: string
+  tunPerAppEnabled: string
+  appProxyTitle: string
+  appProxySubtitle: string
+  appProxyEnabled: string
+  appProxySelectedCount: (n: number) => string
+  appProxyBypass: string
+  appProxyAllowlist: string
+  appProxyBypassDesc: string
+  appProxyAllowlistDesc: string
+  tabCommonApps: string
+  tabInstalledApps: string
+  tabRunningProcs: string
+  tabCustomRules: string
+  tabSelectedAll: string
+  bundleTag: string
+  bundleCatAiIde: string
+  bundleCatDevTools: string
+  bundleCatChatMedia: string
+  bundleCatBrowser: string
+  bundleCatGaming: string
+  syncConfigBtn: string
+  syncConfigActive: string
+  syncConfigToast: (name: string, port: number) => string
+  syncConfigClearedToast: (name: string) => string
+  installedBadge: string
+  processesCount: (n: number) => string
+  onlySelectedFilter: string
+  addByFile: string
+  addByDir: string
+  addManualRule: string
+  enableTunNow: string
+  authorizing: string
+  privReadyWin: string
+  privNeedWin: string
+  privInstallWin: string
+  privUninstallWin: string
+  privReadyMac: string
+  privNeedMac: string
+  privInstallMac: string
+  privUninstallMac: string
+  noPerAppRulesHint: string
+  matchModeDirPrefix: string
+  matchModeBundlePrefix: string
+  matchModeExactPath: string
+  matchModeProcessName: string
+  matchModeRegex: string
+  manualNameLabel: string
+  manualModeLabel: string
+  manualPatternLabel: string
+  alreadyInList: string
+  addedToAppProxy: (name: string) => string
+  addedToWinBridge: (name: string) => string
+  addedToTunPerApp: (name: string) => string
+  bundleProcessesLabel: string
+  bundleInstallDirLabel: string
+  bundleSyncedProxyLabel: string
+  usageGuideTitle: string
+  usageGuideTip: string
+
+  // Routing
+  rulesTitle: string
+  rulesActiveSummary: (active: number, total: number) => string
+  updateRulesets: string
+  updatingRulesets: string
+  resetDefaults: string
+  addRule: string
+  editRule: string
+  ruleNameLabel: string
+  ruleOutboundLabel: string
+  outboundDirect: string
+  outboundProxy: string
+  outboundBlock: string
+  ruleSetsLabel: string
+  ruleSuffixesLabel: string
+  ruleDomainsLabel: string
+  ruleKeywordsLabel: string
+  ruleCidrsLabel: string
+  rulePortsLabel: string
+  ruleNetworkLabel: string
+  ruleNetworkAny: string
+  ruleProcessNameLabel: string
+  ruleProcessRegexLabel: string
+  unnamedRule: string
+  noMatchersHint: string
+  presetRuleName: (raw: string) => string
+
+  // Connections
+  connectionsActive: (n: number) => string
+  filterAll: string
+  filterProxy: string
+  filterDirect: string
+  closeAll: string
+  noActiveConnections: string
+  unknownProcess: string
+  rulePrefix: string
+  quickAddToAppProxy: string
+  quickAddToWinBridge: string
+  quickAddToTunPerApp: string
+  quickAddToWinBridgeTip: string
+  quickAddToTunPerAppTip: string
+  closeConnectionTip: string
+
+  // Logs
+  logsBuffered: (n: number) => string
+  levelAll: string
+  pauseLogs: string
+  resumeLogs: string
+  clearLogs: string
+  copyLogs: string
+  noLogOutput: string
+
+  // Settings
+  settingsAppearance: string
+  settingsCore: string
+  settingsDns: string
+  settingsSystem: string
+  settingsAbout: string
+  themeLight: string
+  themeDark: string
+  themeSystem: string
+  pureBlack: string
+  pureBlackSub: string
+  accentColor: string
+  accentColorNames: string[]
+  language: string
+  langSystem: string
+  mixedPortLabel: string
+  mixedPortSub: string
+  allowLanLabel: string
+  allowLanSub: string
+  tunStackLabel: string
+  tunStackSub: string
+  tunMtuLabel: string
+  strictRouteLabel: string
+  strictRouteSub: string
+  sniffLabel: string
+  sniffSub: string
+  bypassLanLabel: string
+  bypassLanSub: string
+  ipv6ModeLabel: string
+  ipv6Disable: string
+  ipv6Enable: string
+  ipv6Prefer: string
+  ipv6Only: string
+  ruleSetSourceLabel: string
+  ruleSetJsdelivr: string
+  ruleSetGithub: string
+  enableDnsRoutingLabel: string
+  enableFakeDnsLabel: string
+  enableFakeDnsSub: string
+  remoteDnsLabel: string
+  directDnsLabel: string
+  urlTestUrlLabel: string
+  urlTestConcurrencyLabel: string
+  launchAtLoginLabel: string
+  autoConnectLabel: string
+  closeToTrayLabel: string
+  startMinimizedLabel: string
+  privServiceRowLabel: string
+  coreVersionLabel: string
+  dataDirLabel: string
+  platformLabel: string
+  openDataDir: string
+  previewConfigBtn: string
+  previewConfigTitle: string
+  exportBackupBtn: string
+  importBackupBtn: string
+  importBackupTitle: string
+  importBackupPlaceholder: string
+  restoreBtn: string
+  backupCopiedMsg: string
+  backupRestoredMsg: string
+}
+
+const PRESET_ZH_CN: Record<string, string> = {
+  'Private & LAN Direct': '局域网直连',
+  'Block Ads & Trackers': '广告与追踪拦截',
+  'China Direct Domains': '大陆域名直连',
+  'China Direct IPs': '大陆 IP 直连',
+  'Block QUIC on 443': '拦截 QUIC (UDP 443)',
+  Telegram: 'Telegram',
+  'AI Services (OpenAI / Claude / Gemini)': 'AI 服务',
+  'Global Non-CN Domains': '海外域名代理'
+}
+
+const PRESET_ZH_TW: Record<string, string> = {
+  'Private & LAN Direct': '區域網路直連',
+  'Block Ads & Trackers': '廣告與追蹤封鎖',
+  'China Direct Domains': '大陸網域直連',
+  'China Direct IPs': '大陸 IP 直連',
+  'Block QUIC on 443': '封鎖 QUIC (UDP 443)',
+  Telegram: 'Telegram',
+  'AI Services (OpenAI / Claude / Gemini)': 'AI 服務',
+  'Global Non-CN Domains': '海外網域代理'
+}
+
+const ZH_CN: DesktopStrings = {
+  navDashboard: '仪表盘',
+  navProxies: '代理节点',
+  navProfiles: '订阅配置',
+  navTools: '工具',
+  navWinBridge: '透明代理',
+  navAppProxy: '分应用代理',
+  navRouting: '分流规则',
+  navConnections: '活跃连接',
+  navLogs: '内核日志',
+  navCloudSync: '云端同步',
+  navUpdates: '检查更新',
+  navSettings: '设置',
+  offLabel: '已关闭',
+
+  statusConnected: '已连接',
+  statusConnecting: '正在连接…',
+  statusDisconnecting: '正在断开…',
+  statusDisconnected: '未连接',
+  modeRule: '规则',
+  modeGlobal: '全局',
+  modeDirect: '直连',
+  systemProxy: '系统代理',
+  tunMode: 'TUN 模式',
+  winBridgeMode: '透明代理',
+  winBridgeShort: '透明代理',
+  winBridgeReadyTag: 'WinDivert 就绪',
+  winBridgeMissingTag: '缺少驱动',
+  enableWinBridgeNow: '透明代理',
+  tunReadyTag: '已就绪',
+  tunNeedAuthTag: '未授权',
+  outboundMode: '出站模式',
+  activeNode: '当前节点',
+  noNodeSelected: '未选择节点',
+  noNodeSelectedHint: '点击选择或导入节点',
+  directModeActiveHint: '直连模式已开启',
+
+  networkSpeed: '实时速率',
+  sessionTraffic: '本次流量',
+  proxyTraffic: '代理流量',
+  directTraffic: '直连流量',
+  activeConnections: '活跃连接',
+  tapToInspect: '查看明细',
+  coreMemory: '内核内存',
+  goroutinesSuffix: '协程',
+  coreIdle: '内核待机',
+  localProxy: '本地代理',
+  lanExposed: '允许局域网',
+  localOnly: '仅本机 127.0.0.1',
+  egressIp: '出口节点',
+  egressDetecting: '正在探测出口 IP…',
+  egressTapToRetry: '探测失败，点击重试',
+  egressDirect: '本机直连',
+  egressProxy: '代理出口',
+  orgLabel: '组织',
+  egressLocationLabel: '地区',
+  egressFullIpLabel: '完整 IP',
+  egressSourceLabel: '探测源',
+  ipTypeResidential: '住宅 IP',
+  ipTypeMobile: '移动网络',
+  ipTypeDatacenter: '机房 IP',
+  ipTypeBusiness: '商宽 IP',
+  ipTypeEducation: '教育网',
+  ipQualityPrefix: '纯净度 ',
+  ipQualityClean: '极佳',
+  ipQualityGood: '良好',
+  ipQualityModerate: '一般',
+  ipQualityRisky: '风险',
+
+  copyIp: '复制 IP',
+  copied: '已复制到剪贴板',
+  refresh: '刷新',
+  save: '保存',
+  cancel: '取消',
+  delete: '删除',
+  edit: '编辑',
+  create: '创建',
+  done: '完成',
+  close: '关闭',
+  searchPlaceholder: '搜索名称、地址或路径…',
+
+  nodesCount: (n) => `${n} 个节点`,
+  testAll: '并发测速',
+  testing: '测速中…',
+  testLatency: '测试延迟',
+  timeout: '超时',
+  addNode: '新建节点',
+  editNode: '编辑节点',
+  importClipboard: '剪贴板导入',
+  clipboardEmpty: '剪贴板为空',
+  importedNodes: (n) => `已导入 ${n} 个节点`,
+  copyShareLink: '复制分享链接',
+  sortDefault: '默认排序',
+  sortLatency: '按延迟排序',
+  sortName: '按名称排序',
+  columnsLabel: (c) => `${c} 列`,
+  columnsCycleTip: (cur, next, max) => `当前 ${cur} 列 · 点击切换为 ${next} 列（当前宽度最多 ${max} 列）`,
+  columnsSingleOnlyTip: '当前窗口宽度仅支持单列显示，拉宽窗口可切换多列',
+  clearTestResults: '清除测速',
+  deleteTimedOutNodes: '清理超时',
+  deletedTimedOut: (n) => (n > 0 ? `已清理 ${n} 个超时节点` : '没有超时节点'),
+  noNodesYet: '暂无节点',
+  noNodesHint: '从剪贴板导入订阅，或手动新建节点',
+  nodeRemarkLabel: '节点名称',
+  nodeProtocolLabel: '代理协议',
+  nodeServerLabel: '服务器地址',
+  nodePortLabel: '端口',
+  nodeUuidLabel: 'UUID',
+  nodePasswordLabel: '密码',
+  nodeUsernameLabel: '用户名',
+  nodeCipherLabel: '加密方式',
+  nodeTransportLabel: '传输层',
+  nodeTransportPathLabel: '路径 (Path)',
+  nodeTransportHostLabel: '伪装域名 (Host)',
+  nodeGrpcServiceLabel: 'gRPC 服务名',
+  nodeTlsSection: 'TLS 与 REALITY',
+  nodeEnableTls: '启用 TLS',
+  nodeAllowInsecure: '跳过证书校验',
+  nodeEnableReality: '启用 REALITY',
+  nodeRealityPbk: 'Public Key',
+  nodeRealitySid: 'Short ID',
+  nodeFingerprint: 'uTLS 指纹',
+  nodeFlowLabel: 'Flow',
+  nodeSniLabel: 'SNI',
+  nodeObfsType: '混淆类型',
+  nodeObfsPassword: '混淆密码',
+  nodeUpMbps: '上行 (Mbps)',
+  nodeDownMbps: '下行 (Mbps)',
+  nodeWgPrivateKey: 'Private Key',
+  nodeWgPeerPublicKey: 'Peer Public Key',
+  nodeWgLocalAddr: 'Local CIDR',
+  nodeRawJsonLabel: 'sing-box JSON',
+
+  groupsSummary: (g, n) => `${g} 个分组 · ${n} 个节点`,
+  addSubscription: '添加配置',
+  newLocalGroup: '本地分组',
+  refreshAllSubs: '全部更新',
+  subscriptionTag: '订阅',
+  localGroupTag: '本地',
+  activeProfileBadge: '当前',
+  usedLabel: '已用',
+  remainingLabel: '剩余',
+  unlimitedTraffic: '不限流量',
+  expirePrefix: '到期 ',
+  neverExpire: '长期有效',
+  updatedPrefix: '更新于 ',
+  localGroupHint: '本地分组',
+  subUrlLabel: '订阅链接',
+  groupNameLabel: '分组名称',
+  autoDetectNamePlaceholder: '留空自动识别',
+  fetchingSub: '拉取中…',
+  subImportedMsg: (n) => `已导入 ${n} 个节点`,
+  subUpdatedMsg: (n) => `已更新 ${n} 个节点`,
+  subRefreshedAllMsg: (g, n) => `已更新 ${g} 个订阅（${n} 个节点）`,
+  editGroupTitle: '编辑分组',
+  autoUpdateLabel: '自动更新',
+  autoUpdateIntervalLabel: '更新间隔（小时）',
+  autoUpdateEveryH: (h) => `每 ${h}h`,
+  copySubLink: '复制链接',
+  pasteImportTab: '粘贴内容',
+  pasteNodesLabel: '节点链接 / Clash YAML / sing-box JSON',
+  pasteNodesPlaceholder: '粘贴 vless:// / vmess:// / trojan:// / ss:// / hy2:// / Base64 / YAML…',
+  pasteFromClipboard: '粘贴剪贴板',
+  viewNodes: '查看节点',
+  importIntoGroup: '剪贴板导入此分组',
+  noProfilesYet: '暂无订阅配置',
+  noProfilesHint: '添加订阅链接或从剪贴板导入节点开始使用',
+  savedNodeMsg: '已保存节点',
+  privUpdateWin: '更新并重启服务',
+  privNeedUpdateWin: 'HacBoxCoreService 需重启更新',
+  privReadyToast: 'TUN 系统服务已就绪',
+  sidebarCollapseTip: '折叠为图标栏 (Ctrl+B)',
+  sidebarHideTip: '隐藏侧边栏 (Ctrl+B)',
+  sidebarShowTip: '展开侧边栏 (Ctrl+B)',
+  tunPromptTitleWin: '安装 TUN 系统服务',
+  tunPromptUpdateTitleWin: '更新 TUN 系统服务',
+  tunPromptTitleMac: '授予 TUN 网卡权限',
+  tunPromptDescWin: '安装 HacBoxCoreService 后即可启用透明代理与 TUN 模式（仅需一次 UAC 授权）。',
+  tunPromptUpdateDescWin: '检测到核心已更新，重启 HacBoxCoreService 以启用最新内核与透明代理。',
+  tunPromptDescMac: '授予一次管理员权限后即可免密启用 TUN 虚拟网卡与分应用代理。',
+  tunPromptLater: '暂不安装',
+  tunPromptInstallNow: '立即安装',
+
+  winBridgePageTitle: '透明代理',
+  tunAppProxyTitle: 'TUN 分应用',
+  tunPerAppEnabled: '启用 TUN 分应用',
+  appProxyTitle: '分应用代理',
+  appProxySubtitle: '',
+  appProxyEnabled: '启用分应用代理',
+  appProxySelectedCount: (n) => `已选 ${n} 项`,
+  appProxyBypass: '绕过已选',
+  appProxyAllowlist: '仅代理已选',
+  appProxyBypassDesc: '',
+  appProxyAllowlistDesc: '',
+  tabCommonApps: '常用应用',
+  tabInstalledApps: '已安装',
+  tabRunningProcs: '运行中',
+  tabCustomRules: '已选规则',
+  tabSelectedAll: '已选',
+  bundleTag: '应用套件',
+  bundleCatAiIde: 'AI 与 IDE',
+  bundleCatDevTools: '开发工具',
+  bundleCatChatMedia: '通讯协作',
+  bundleCatBrowser: '浏览器',
+  bundleCatGaming: '游戏平台',
+  syncConfigBtn: '同步配置',
+  syncConfigActive: '已同步',
+  syncConfigToast: (name, port) => `已将 ${name} 本地代理同步至 127.0.0.1:${port}`,
+  syncConfigClearedToast: (name) => `已清除 ${name} 本地代理配置`,
+  installedBadge: '已安装',
+  processesCount: (n) => `${n} 进程`,
+  onlySelectedFilter: '仅看已选',
+  addByFile: '选择程序',
+  addByDir: '选择目录',
+  addManualRule: '手动规则',
+  enableTunNow: '开启 TUN',
+  authorizing: '授权中…',
+  privReadyWin: 'HacBoxCoreService 已就绪',
+  privNeedWin: 'TUN 系统服务未安装',
+  privInstallWin: '安装服务',
+  privUninstallWin: '卸载服务',
+  privReadyMac: 'TUN 权限已就绪',
+  privNeedMac: 'TUN 权限未授予',
+  privInstallMac: '授予权限',
+  privUninstallMac: '撤销权限',
+  noPerAppRulesHint: '暂未选择应用',
+  matchModeDirPrefix: '安装目录',
+  matchModeBundlePrefix: '.app 应用包',
+  matchModeExactPath: '精确路径',
+  matchModeProcessName: '进程名',
+  matchModeRegex: '正则表达式',
+  manualNameLabel: '显示名称',
+  manualModeLabel: '匹配粒度',
+  manualPatternLabel: '匹配内容 / 路径',
+  alreadyInList: '该应用已在列表中',
+  addedToAppProxy: (name) => `已将「${name}」加入列表`,
+  addedToWinBridge: (name) => `已将「${name}」加入透明代理`,
+  addedToTunPerApp: (name) => `已将「${name}」加入 TUN 分应用`,
+  bundleProcessesLabel: '匹配进程',
+  bundleInstallDirLabel: '安装路径',
+  bundleSyncedProxyLabel: '同步代理',
+  usageGuideTitle: '使用说明',
+  usageGuideTip: '模式说明与使用指南',
+
+  rulesTitle: '分流规则',
+  rulesActiveSummary: (a, t) => `已启用 ${a} / ${t} 条规则`,
+  updateRulesets: '更新规则集',
+  updatingRulesets: '更新中…',
+  resetDefaults: '恢复默认',
+  addRule: '新建规则',
+  editRule: '编辑规则',
+  ruleNameLabel: '规则名称',
+  ruleOutboundLabel: '动作 / 出站',
+  outboundDirect: '直连',
+  outboundProxy: '代理',
+  outboundBlock: '拦截',
+  ruleSetsLabel: '规则集标签 (.srs，逗号分隔)',
+  ruleSuffixesLabel: '域名后缀',
+  ruleDomainsLabel: '完整域名',
+  ruleKeywordsLabel: '域名关键词',
+  ruleCidrsLabel: 'IP CIDR 网段',
+  rulePortsLabel: '目标端口',
+  ruleNetworkLabel: '传输协议',
+  ruleNetworkAny: '全部',
+  ruleProcessNameLabel: '进程名',
+  ruleProcessRegexLabel: '进程路径正则',
+  unnamedRule: '未命名规则',
+  noMatchersHint: '尚未配置匹配条件',
+  presetRuleName: (raw) => PRESET_ZH_CN[raw] || raw,
+
+  connectionsActive: (n) => `${n} 条活跃连接`,
+  filterAll: '全部',
+  filterProxy: '代理',
+  filterDirect: '直连',
+  closeAll: '全部断开',
+  noActiveConnections: '当前无活跃连接',
+  unknownProcess: '未知进程',
+  rulePrefix: '命中规则：',
+  quickAddToAppProxy: '加入分应用',
+  quickAddToWinBridge: '加入透明代理',
+  quickAddToTunPerApp: '加入 TUN 分应用',
+  quickAddToWinBridgeTip: '将此进程一键加入「透明代理」名单',
+  quickAddToTunPerAppTip: '将此进程一键加入「TUN 分应用」名单',
+  closeConnectionTip: '断开此连接',
+
+  logsBuffered: (n) => `已缓存 ${n} 条`,
+  levelAll: '全部',
+  pauseLogs: '暂停滚动',
+  resumeLogs: '继续输出',
+  clearLogs: '清空日志',
+  copyLogs: '复制日志',
+  noLogOutput: '暂无匹配的内核日志',
+
+  settingsAppearance: '外观',
+  settingsCore: '网络',
+  settingsDns: 'DNS 与测速',
+  settingsSystem: '系统',
+  settingsAbout: '关于与备份',
+  themeLight: '浅色',
+  themeDark: '深色',
+  themeSystem: '跟随系统',
+  pureBlack: 'OLED 纯黑',
+  pureBlackSub: '',
+  accentColor: '主题色',
+  accentColorNames: ['经典蓝', '幻紫', '玫红', '珊瑚红', '暖橙', '琥珀黄', '翡翠绿', '石墨灰'],
+  language: '语言',
+  langSystem: '跟随系统',
+  mixedPortLabel: '混合端口',
+  mixedPortSub: '',
+  allowLanLabel: '允许局域网连接',
+  allowLanSub: '',
+  tunStackLabel: 'TUN 协议栈',
+  tunStackSub: '',
+  tunMtuLabel: 'TUN MTU',
+  strictRouteLabel: '严格路由',
+  strictRouteSub: '',
+  sniffLabel: '协议嗅探',
+  sniffSub: '',
+  bypassLanLabel: '绕过局域网',
+  bypassLanSub: '',
+  ipv6ModeLabel: 'IPv6 模式',
+  ipv6Disable: '禁用',
+  ipv6Enable: '启用',
+  ipv6Prefer: '优先',
+  ipv6Only: '仅 v6',
+  ruleSetSourceLabel: '规则集源',
+  ruleSetJsdelivr: 'jsDelivr',
+  ruleSetGithub: 'GitHub',
+  enableDnsRoutingLabel: 'DNS 分流',
+  enableFakeDnsLabel: 'FakeIP',
+  enableFakeDnsSub: '',
+  remoteDnsLabel: '远程 DNS',
+  directDnsLabel: '直连 DNS',
+  urlTestUrlLabel: '测速地址',
+  urlTestConcurrencyLabel: '测速并发',
+  launchAtLoginLabel: '开机自启',
+  autoConnectLabel: '启动时自动连接',
+  closeToTrayLabel: '关闭时最小化到托盘',
+  startMinimizedLabel: '静默启动',
+  privServiceRowLabel: '系统权限服务',
+  coreVersionLabel: '内置核心',
+  dataDirLabel: '数据目录',
+  platformLabel: '运行平台',
+  openDataDir: '打开数据目录',
+  previewConfigBtn: '查看运行配置',
+  previewConfigTitle: 'sing-box 运行配置',
+  exportBackupBtn: '复制配置备份',
+  importBackupBtn: '恢复配置备份',
+  importBackupTitle: '恢复配置备份',
+  importBackupPlaceholder: '粘贴备份 JSON…',
+  restoreBtn: '恢复',
+  backupCopiedMsg: '已复制备份到剪贴板',
+  backupRestoredMsg: '配置已恢复'
+}
+
+const ZH_TW: DesktopStrings = {
+  ...ZH_CN,
+  navDashboard: '儀表板',
+  navProxies: '代理節點',
+  navProfiles: '訂閱設定',
+  navTools: '工具',
+  navWinBridge: '透明代理',
+  navAppProxy: '分應用代理',
+  navRouting: '分流規則',
+  navConnections: '活躍連線',
+  navLogs: '核心日誌',
+  navCloudSync: '雲端同步',
+  navUpdates: '檢查更新',
+  navSettings: '設定',
+  offLabel: '已關閉',
+  statusConnected: '已連線',
+  statusConnecting: '正在連線…',
+  statusDisconnecting: '正在中斷…',
+  statusDisconnected: '未連線',
+  modeRule: '規則',
+  modeGlobal: '全域',
+  modeDirect: '直連',
+  systemProxy: '系統代理',
+  tunMode: 'TUN 模式',
+  winBridgeMode: '透明代理',
+  winBridgeShort: '透明代理',
+  winBridgeReadyTag: 'WinDivert 就緒',
+  winBridgeMissingTag: '缺少驅動',
+  enableWinBridgeNow: '透明代理',
+  tunPromptDescWin: '安裝 HacBoxCoreService 後即可啟用透明代理與 TUN 模式（僅需一次 UAC 授權）。',
+  tunPromptUpdateDescWin: '偵測到核心已更新，重新啟動 HacBoxCoreService 以啟用最新核心與透明代理。',
+  addedToWinBridge: (name) => `已將「${name}」加入透明代理`,
+  addedToTunPerApp: (name) => `已將「${name}」加入 TUN 分應用`,
+  quickAddToWinBridge: '加入透明代理',
+  quickAddToTunPerApp: '加入 TUN 分應用',
+  quickAddToWinBridgeTip: '將此處理程序一鍵加入「透明代理」名單',
+  quickAddToTunPerAppTip: '將此處理程序一鍵加入「TUN 分應用」名單',
+  bundleProcessesLabel: '匹配處理程序',
+  bundleInstallDirLabel: '安裝路徑',
+  bundleSyncedProxyLabel: '同步代理',
+  usageGuideTitle: '使用說明',
+  usageGuideTip: '模式說明與使用指南',
+  networkSpeed: '即時速率',
+  activeConnections: '活躍連線',
+  coreMemory: '核心記憶體',
+  goroutinesSuffix: '協程',
+  localProxy: '本機代理',
+  copied: '已複製到剪貼簿',
+  save: '儲存',
+  delete: '刪除',
+  edit: '編輯',
+  testAll: '並發測速',
+  timeout: '逾時',
+  importClipboard: '剪貼簿匯入',
+  addNode: '新增節點',
+  winBridgePageTitle: '透明代理',
+  tunAppProxyTitle: 'TUN 分應用',
+  tunPerAppEnabled: '啟用 TUN 分應用',
+  appProxyTitle: '分應用代理',
+  appProxyEnabled: '啟用桌面分應用代理',
+  appProxyBypass: '略過已選應用',
+  appProxyAllowlist: '僅代理已選應用',
+  tabCommonApps: '常用應用',
+  tabInstalledApps: '已安裝應用',
+  tabRunningProcs: '執行中處理程序',
+  tabCustomRules: '已選與自訂',
+  tabSelectedAll: '已選',
+  bundleTag: '應用套件',
+  bundleCatAiIde: 'AI 與 IDE',
+  bundleCatDevTools: '開發工具',
+  bundleCatChatMedia: '通訊協作',
+  bundleCatBrowser: '瀏覽器',
+  bundleCatGaming: '遊戲平台',
+  syncConfigBtn: '同步設定',
+  syncConfigActive: '已同步',
+  installedBadge: '已安裝',
+  processesCount: (n) => `${n} 處理程序`,
+  settingsAppearance: '外觀與主題',
+  settingsCore: '核心與網路',
+  settingsSystem: '桌面系統整合',
+  settingsAbout: '關於與備份',
+  privServiceRowLabel: '系統權限服務',
+  themeSystem: '跟隨系統',
+  pureBlack: 'OLED 純黑深色',
+  accentColorNames: ['經典藍', '幻紫', '玫紅', '珊瑚紅', '暖橙', '琥珀黃', '翡翠綠', '石墨灰'],
+  presetRuleName: (raw) => PRESET_ZH_TW[raw] || raw
+}
+
+const EN: DesktopStrings = {
+  navDashboard: 'Dashboard',
+  navProxies: 'Proxies',
+  navProfiles: 'Profiles',
+  navTools: 'Tools',
+  navWinBridge: 'App Bridge',
+  navAppProxy: 'App Proxy',
+  navRouting: 'Routing',
+  navConnections: 'Connections',
+  navLogs: 'Logs',
+  navCloudSync: 'Cloud Sync',
+  navUpdates: 'Updates',
+  navSettings: 'Settings',
+  offLabel: 'Off',
+
+  statusConnected: 'Connected',
+  statusConnecting: 'Connecting…',
+  statusDisconnecting: 'Stopping…',
+  statusDisconnected: 'Disconnected',
+  modeRule: 'Rule',
+  modeGlobal: 'Global',
+  modeDirect: 'Direct',
+  systemProxy: 'System Proxy',
+  tunMode: 'TUN Mode',
+  winBridgeMode: 'App Bridge',
+  winBridgeShort: 'App Bridge',
+  winBridgeReadyTag: 'WinDivert Ready',
+  winBridgeMissingTag: 'Driver Missing',
+  enableWinBridgeNow: 'App Bridge',
+  tunReadyTag: 'Ready',
+  tunNeedAuthTag: 'Needs Auth',
+  outboundMode: 'Outbound Mode',
+  activeNode: 'Active Node',
+  noNodeSelected: 'No Node Selected',
+  noNodeSelectedHint: 'No node selected — click to import or add',
+  directModeActiveHint: 'Direct mode is active; all traffic bypasses proxy',
+
+  networkSpeed: 'Network Speed',
+  sessionTraffic: 'Session Traffic',
+  proxyTraffic: 'Proxy Traffic',
+  directTraffic: 'Direct Traffic',
+  activeConnections: 'Connections',
+  tapToInspect: 'Click to inspect',
+  coreMemory: 'Core Memory',
+  goroutinesSuffix: 'goroutines',
+  coreIdle: 'Core idle',
+  localProxy: 'Local Proxy',
+  lanExposed: 'LAN Exposed',
+  localOnly: 'Local 127.0.0.1',
+  egressIp: 'Egress IP',
+  egressDetecting: 'Inspecting egress IP…',
+  egressTapToRetry: 'Detection failed, click to retry',
+  egressDirect: 'Direct',
+  egressProxy: 'Proxy',
+  orgLabel: 'Org',
+  egressLocationLabel: 'Region',
+  egressFullIpLabel: 'Full IP',
+  egressSourceLabel: 'Source',
+  ipTypeResidential: 'Residential',
+  ipTypeMobile: 'Mobile',
+  ipTypeDatacenter: 'Datacenter',
+  ipTypeBusiness: 'Business',
+  ipTypeEducation: 'Education',
+  ipQualityPrefix: 'Purity ',
+  ipQualityClean: 'Clean',
+  ipQualityGood: 'Good',
+  ipQualityModerate: 'Moderate',
+  ipQualityRisky: 'Risky',
+
+  copyIp: 'Copy IP',
+  copied: 'Copied to clipboard',
+  refresh: 'Refresh',
+  save: 'Save',
+  cancel: 'Cancel',
+  delete: 'Delete',
+  edit: 'Edit',
+  create: 'Create',
+  done: 'Done',
+  close: 'Close',
+  searchPlaceholder: 'Search name, host, or path…',
+
+  nodesCount: (n) => `${n} nodes`,
+  testAll: 'Test All',
+  testing: 'Testing…',
+  testLatency: 'Test Latency',
+  timeout: 'Timeout',
+  addNode: 'Add Node',
+  editNode: 'Edit Node',
+  importClipboard: 'Clipboard',
+  clipboardEmpty: 'Clipboard is empty',
+  importedNodes: (n) => `Imported ${n} node(s)`,
+  copyShareLink: 'Copy Share Link',
+  sortDefault: 'Default Order',
+  sortLatency: 'By Latency',
+  sortName: 'By Name',
+  columnsLabel: (c) => `${c} Cols`,
+  columnsCycleTip: (cur, next, max) => `${cur} Cols · Click to switch to ${next} (max ${max} at current width)`,
+  columnsSingleOnlyTip: 'Current window width fits 1 column; widen window for multi-column',
+  clearTestResults: 'Clear Tests',
+  deleteTimedOutNodes: 'Prune Timeouts',
+  deletedTimedOut: (n) => (n > 0 ? `Removed ${n} timed-out node(s)` : 'No timed-out nodes'),
+  noNodesYet: 'No Proxy Nodes Yet',
+  noNodesHint: 'Import a subscription or share links (VLESS / VMess / Trojan / SS / Hysteria2 / TUIC / WireGuard), or create a node manually.',
+  nodeRemarkLabel: 'Remark / Name',
+  nodeProtocolLabel: 'Protocol',
+  nodeServerLabel: 'Server',
+  nodePortLabel: 'Port',
+  nodeUuidLabel: 'UUID',
+  nodePasswordLabel: 'Password',
+  nodeUsernameLabel: 'Username',
+  nodeCipherLabel: 'Cipher',
+  nodeTransportLabel: 'Transport',
+  nodeTransportPathLabel: 'Path',
+  nodeTransportHostLabel: 'Host',
+  nodeGrpcServiceLabel: 'gRPC Service Name',
+  nodeTlsSection: 'TLS & REALITY',
+  nodeEnableTls: 'Enable TLS',
+  nodeAllowInsecure: 'Allow Insecure',
+  nodeEnableReality: 'Enable REALITY',
+  nodeRealityPbk: 'REALITY Public Key',
+  nodeRealitySid: 'Short ID',
+  nodeFingerprint: 'uTLS Fingerprint',
+  nodeFlowLabel: 'Flow',
+  nodeSniLabel: 'SNI / ServerName',
+  nodeObfsType: 'Obfs Type',
+  nodeObfsPassword: 'Obfs Password',
+  nodeUpMbps: 'Up (Mbps)',
+  nodeDownMbps: 'Down (Mbps)',
+  nodeWgPrivateKey: 'Private Key',
+  nodeWgPeerPublicKey: 'Peer Public Key',
+  nodeWgLocalAddr: 'Local CIDR',
+  nodeRawJsonLabel: 'Full sing-box v1.14+ JSON',
+
+  groupsSummary: (g, n) => `${g} groups · ${n} nodes`,
+  addSubscription: 'Add Profile',
+  newLocalGroup: 'New Local Group',
+  refreshAllSubs: 'Update All',
+  subscriptionTag: 'Subscription',
+  localGroupTag: 'Local',
+  activeProfileBadge: 'Active',
+  usedLabel: 'Used',
+  remainingLabel: 'Left',
+  unlimitedTraffic: 'Unlimited',
+  expirePrefix: 'Expires ',
+  neverExpire: 'No Expiry',
+  updatedPrefix: 'Updated ',
+  localGroupHint: 'Local manual group',
+  subUrlLabel: 'Subscription URL (Clash YAML / Base64 / sing-box JSON / SIP008)',
+  groupNameLabel: 'Group Name',
+  autoDetectNamePlaceholder: 'Leave blank to auto-detect',
+  fetchingSub: 'Fetching…',
+  subImportedMsg: (n) => `Subscription imported (${n} nodes)`,
+  subUpdatedMsg: (n) => `Updated (${n} nodes)`,
+  subRefreshedAllMsg: (g, n) => `Updated ${g} subscriptions (${n} nodes)`,
+  editGroupTitle: 'Edit Profile Group',
+  autoUpdateLabel: 'Auto Update',
+  autoUpdateIntervalLabel: 'Interval (hours)',
+  autoUpdateEveryH: (h) => `Every ${h}h`,
+  copySubLink: 'Copy URL',
+  pasteImportTab: 'Paste Text',
+  pasteNodesLabel: 'Share Links / Clash YAML / sing-box JSON',
+  pasteNodesPlaceholder: 'Paste vless:// / vmess:// / trojan:// / ss:// / hy2:// / Base64 / YAML…',
+  pasteFromClipboard: 'Paste',
+  viewNodes: 'View Nodes',
+  importIntoGroup: 'Import from Clipboard',
+  noProfilesYet: 'No Profiles Yet',
+  noProfilesHint: 'Add a subscription URL or import nodes from clipboard',
+  savedNodeMsg: 'Node saved',
+  privUpdateWin: 'Restart Service',
+  privNeedUpdateWin: 'HacBoxCoreService needs restart',
+  privReadyToast: 'Privileged TUN service ready',
+  sidebarCollapseTip: 'Collapse sidebar (Ctrl+B)',
+  sidebarHideTip: 'Hide sidebar (Ctrl+B)',
+  sidebarShowTip: 'Show sidebar (Ctrl+B)',
+  tunPromptTitleWin: 'Install TUN Service',
+  tunPromptUpdateTitleWin: 'Update TUN Service',
+  tunPromptTitleMac: 'Grant TUN Permission',
+  tunPromptDescWin: 'Install HacBoxCoreService (one-time UAC) to enable App Bridge and TUN mode.',
+  tunPromptUpdateDescWin: 'Core binary was updated. Restart HacBoxCoreService to run on the latest version.',
+  tunPromptDescMac: 'Grant one-time administrator authorization to enable TUN mode without repeated prompts.',
+  tunPromptLater: 'Not Now',
+  tunPromptInstallNow: 'Install Now',
+
+  winBridgePageTitle: 'App Bridge',
+  tunAppProxyTitle: 'TUN Per-App',
+  tunPerAppEnabled: 'Enable TUN Per-App',
+  appProxyTitle: 'Per-App Proxy',
+  appProxySubtitle: '',
+  appProxyEnabled: 'Enable Per-App Proxy',
+  appProxySelectedCount: (n) => `${n} selected`,
+  appProxyBypass: 'Bypass Selected',
+  appProxyAllowlist: 'Proxy Selected',
+  appProxyBypassDesc: '',
+  appProxyAllowlistDesc: '',
+  tabCommonApps: 'Common Apps',
+  tabInstalledApps: 'Installed',
+  tabRunningProcs: 'Running',
+  tabCustomRules: 'Selected',
+  tabSelectedAll: 'Selected',
+  bundleTag: 'Bundle',
+  bundleCatAiIde: 'AI & IDEs',
+  bundleCatDevTools: 'Dev Tools',
+  bundleCatChatMedia: 'Chat & Docs',
+  bundleCatBrowser: 'Browsers',
+  bundleCatGaming: 'Gaming',
+  syncConfigBtn: 'Sync Config',
+  syncConfigActive: 'Synced',
+  syncConfigToast: (name, port) => `Synced ${name} local proxy to 127.0.0.1:${port}`,
+  syncConfigClearedToast: (name) => `Cleared ${name} local proxy config`,
+  installedBadge: 'Installed',
+  processesCount: (n) => `${n} procs`,
+  onlySelectedFilter: 'Selected Only',
+  addByFile: 'Pick App',
+  addByDir: 'Pick Folder',
+  addManualRule: 'Manual Rule',
+  enableTunNow: 'Enable TUN',
+  authorizing: 'Authorizing…',
+  privReadyWin: 'HacBoxCoreService Ready',
+  privNeedWin: 'TUN Service Not Installed',
+  privInstallWin: 'Install Service',
+  privUninstallWin: 'Uninstall',
+  privReadyMac: 'TUN Permission Ready',
+  privNeedMac: 'TUN Permission Required',
+  privInstallMac: 'Authorize',
+  privUninstallMac: 'Revoke',
+  noPerAppRulesHint: 'No apps selected',
+  matchModeDirPrefix: 'Folder',
+  matchModeBundlePrefix: '.app Bundle',
+  matchModeExactPath: 'Exact Path',
+  matchModeProcessName: 'Process Name',
+  matchModeRegex: 'Regex',
+  manualNameLabel: 'Display Name',
+  manualModeLabel: 'Match Scope',
+  manualPatternLabel: 'Pattern / Path',
+  alreadyInList: 'Already in list',
+  addedToAppProxy: (name) => `Added "${name}"`,
+  addedToWinBridge: (name) => `Added "${name}" to App Bridge`,
+  addedToTunPerApp: (name) => `Added "${name}" to TUN Per-App`,
+  bundleProcessesLabel: 'Processes',
+  bundleInstallDirLabel: 'Install Path',
+  bundleSyncedProxyLabel: 'Synced Proxy',
+  usageGuideTitle: 'Usage Guide',
+  usageGuideTip: 'Proxy Modes & Usage Guide',
+
+  rulesTitle: 'Routing Rules',
+  rulesActiveSummary: (a, t) => `${a} / ${t} enabled`,
+  updateRulesets: 'Update Rules',
+  updatingRulesets: 'Updating…',
+  resetDefaults: 'Reset',
+  addRule: 'Add Rule',
+  editRule: 'Edit Rule',
+  ruleNameLabel: 'Rule Name',
+  ruleOutboundLabel: 'Outbound',
+  outboundDirect: 'Direct',
+  outboundProxy: 'Proxy',
+  outboundBlock: 'Block',
+  ruleSetsLabel: 'Rule-Sets (.srs)',
+  ruleSuffixesLabel: 'Domain Suffixes',
+  ruleDomainsLabel: 'Domains',
+  ruleKeywordsLabel: 'Keywords',
+  ruleCidrsLabel: 'IP CIDRs',
+  rulePortsLabel: 'Ports',
+  ruleNetworkLabel: 'Network',
+  ruleNetworkAny: 'Any',
+  ruleProcessNameLabel: 'Process Name',
+  ruleProcessRegexLabel: 'Process Regex',
+  unnamedRule: 'Unnamed Rule',
+  noMatchersHint: 'No matchers',
+  presetRuleName: (raw) => raw,
+
+  connectionsActive: (n) => `${n} active`,
+  filterAll: 'All',
+  filterProxy: 'Proxy',
+  filterDirect: 'Direct',
+  closeAll: 'Close All',
+  noActiveConnections: 'No active connections',
+  unknownProcess: 'Unknown process',
+  rulePrefix: 'Rule: ',
+  quickAddToAppProxy: 'App Proxy',
+  quickAddToWinBridge: 'Add to Bridge',
+  quickAddToTunPerApp: 'Add to TUN',
+  quickAddToWinBridgeTip: 'Add this process to App Bridge list',
+  quickAddToTunPerAppTip: 'Add this process to TUN Per-App list',
+  closeConnectionTip: 'Close',
+
+  logsBuffered: (n) => `${n} lines`,
+  levelAll: 'All',
+  pauseLogs: 'Pause',
+  resumeLogs: 'Resume',
+  clearLogs: 'Clear',
+  copyLogs: 'Copy',
+  noLogOutput: 'No logs',
+
+  settingsAppearance: 'Appearance',
+  settingsCore: 'Network',
+  settingsDns: 'DNS & Test',
+  settingsSystem: 'System',
+  settingsAbout: 'About & Backup',
+  themeLight: 'Light',
+  themeDark: 'Dark',
+  themeSystem: 'System',
+  pureBlack: 'OLED Pure Black',
+  pureBlackSub: '',
+  accentColor: 'Accent Color',
+  accentColorNames: ['Blue', 'Purple', 'Pink', 'Red', 'Orange', 'Yellow', 'Green', 'Graphite'],
+  language: 'Language',
+  langSystem: 'System',
+  mixedPortLabel: 'Mixed Port',
+  mixedPortSub: '',
+  allowLanLabel: 'Allow LAN',
+  allowLanSub: '',
+  tunStackLabel: 'TUN Stack',
+  tunStackSub: '',
+  tunMtuLabel: 'TUN MTU',
+  strictRouteLabel: 'Strict Route',
+  strictRouteSub: '',
+  sniffLabel: 'Traffic Sniffing',
+  sniffSub: '',
+  bypassLanLabel: 'Bypass LAN',
+  bypassLanSub: '',
+  ipv6ModeLabel: 'IPv6 Mode',
+  ipv6Disable: 'Disable',
+  ipv6Enable: 'Enable',
+  ipv6Prefer: 'Prefer',
+  ipv6Only: 'Only',
+  ruleSetSourceLabel: 'Rule-Set Source',
+  ruleSetJsdelivr: 'jsDelivr',
+  ruleSetGithub: 'GitHub',
+  enableDnsRoutingLabel: 'DNS Routing',
+  enableFakeDnsLabel: 'FakeIP',
+  enableFakeDnsSub: '',
+  remoteDnsLabel: 'Remote DNS',
+  directDnsLabel: 'Direct DNS',
+  urlTestUrlLabel: 'Test URL',
+  urlTestConcurrencyLabel: 'Concurrency',
+  launchAtLoginLabel: 'Launch at Login',
+  autoConnectLabel: 'Auto-Connect',
+  closeToTrayLabel: 'Minimize to Tray',
+  startMinimizedLabel: 'Start Minimized',
+  privServiceRowLabel: 'System Service',
+  coreVersionLabel: 'Core',
+  dataDirLabel: 'Data Directory',
+  platformLabel: 'Platform',
+  openDataDir: 'Data Directory',
+  previewConfigBtn: 'Runtime Config',
+  previewConfigTitle: 'sing-box Config',
+  exportBackupBtn: 'Copy Backup',
+  importBackupBtn: 'Restore Backup',
+  importBackupTitle: 'Restore Backup',
+  importBackupPlaceholder: 'Paste backup JSON…',
+  restoreBtn: 'Restore',
+  backupCopiedMsg: 'Backup copied',
+  backupRestoredMsg: 'Backup restored'
+}
+
+export function resolveStrings(lang: AppLanguage): DesktopStrings {
+  if (lang === 'EN') return EN
+  if (lang === 'ZH_TW') return ZH_TW
+  if (lang === 'ZH_CN') return ZH_CN
+  const nav = typeof navigator !== 'undefined' ? navigator.language.toLowerCase() : 'zh-cn'
+  if (nav.startsWith('zh-tw') || nav.startsWith('zh-hk')) return ZH_TW
+  if (nav.startsWith('zh')) return ZH_CN
+  return EN
+}

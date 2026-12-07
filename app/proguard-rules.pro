@@ -1,0 +1,2 @@
+-keep class com.hacrubin.hacbox.libcore.** { *; }
+-keep class go.** { *; }

@@ -1,0 +1,1118 @@
+import { create } from 'zustand'
+import { resolveStrings } from '@/i18n/strings'
+import type {
+  ActiveConnection,
+  AppBundleInfo,
+  AppSettings,
+  CoreLogEntry,
+  CoreStatsSnapshot,
+  CoreStatus,
+  DesktopMeta,
+  DesktopUpdateState,
+  EgressIpInfo,
+  InstalledAppInfo,
+  OutboundGroupSnapshot,
+  PolicyGroup,
+  ProxyGroup,
+  ProxyProfile,
+  PrivilegeStatus,
+  RoutingRule,
+  RunningProcessInfo,
+  StateSnapshot
+} from '@shared/types'
+
+export type TopTab = 'dashboard' | 'proxies' | 'profiles' | 'tools'
+export type ToolDetailKey =
+  | 'connections'
+  | 'logs'
+  | 'routing'
+  | 'win_bridge'
+  | 'app_proxy'
+  | 'cloud_sync'
+  | 'updates'
+  | 'settings'
+export type SubPage = null | ToolDetailKey
+export type SidebarMode = 'auto' | 'collapsed' | 'hidden'
+export type PrivilegeAutoTarget = null | 'tun' | 'winbridge'
+
+export interface TrafficPoint {
+  ts: number
+  proxyDown: number
+  proxyUp: number
+  directDown: number
+  directUp: number
+}
+
+export interface ToastItem {
+  id: number
+  message: string
+  tone: 'info' | 'success' | 'error'
+}
+
+interface AppStoreState {
+  ready: boolean
+  activeTab: TopTab
+  subPage: SubPage
+  toolsDetail: ToolDetailKey
+  updateTab: 'app' | 'core'
+  viewingGroupId: number | null
+  sidebarMode: SidebarMode
+  tunPromptOpen: boolean
+  tunPromptTarget: PrivilegeAutoTarget
+  guideOpen: boolean
+  onboardingOpen: boolean
+  meta: DesktopMeta | null
+  settings: AppSettings | null
+  groups: ProxyGroup[]
+  profiles: ProxyProfile[]
+  rules: RoutingRule[]
+  policyGroups: PolicyGroup[]
+  runtimeGroups: OutboundGroupSnapshot[]
+  testingGroupTags: Record<string, boolean>
+  focusedPolicyGroupTag: string | null
+  egressTargetGroupTag: string | null
+  status: CoreStatus | null
+  privilege: PrivilegeStatus | null
+  stats: CoreStatsSnapshot
+  trafficHistory: TrafficPoint[]
+  connections: ActiveConnection[]
+  logs: CoreLogEntry[]
+  egressIp: EgressIpInfo | null
+  egressLoading: boolean
+  egressError: string | null
+  testingProfileIds: Record<number, boolean>
+  appBundles: AppBundleInfo[]
+  bundlesLoading: boolean
+  syncingBundleIds: Record<string, boolean>
+  installedApps: InstalledAppInfo[]
+  runningProcesses: RunningProcessInfo[]
+  appsLoading: boolean
+  updateState: DesktopUpdateState | null
+  toasts: ToastItem[]
+
+  setTab: (tab: TopTab) => void
+  setToolsDetail: (detail: ToolDetailKey) => void
+  setUpdateTab: (tab: 'app' | 'core') => void
+  setViewingGroupId: (groupId: number) => void
+  openUpdateCenter: (tab?: 'app' | 'core', isSplit?: boolean) => void
+  setSidebarMode: (mode: SidebarMode) => void
+  cycleSidebarMode: (currentlyCollapsed: boolean) => void
+  openTunPrompt: (target?: PrivilegeAutoTarget) => void
+  closeTunPrompt: () => void
+  openGuide: () => void
+  closeGuide: () => void
+  openOnboarding: () => void
+  closeOnboarding: () => void
+  openSubPage: (page: SubPage) => void
+  goBack: () => void
+  toast: (message: string, tone?: 'info' | 'success' | 'error') => void
+  dismissToast: (id: number) => void
+  applySnapshot: (snap: StateSnapshot) => void
+  bootstrap: () => Promise<void>
+  toggleCore: () => Promise<void>
+  updateSettings: (patch: Partial<AppSettings>, reloadIfRunning?: boolean) => Promise<void>
+  selectProfile: (profileId: number) => Promise<void>
+  activateGroup: (groupId: number) => Promise<ProxyProfile | null>
+  saveProfile: (profile: ProxyProfile) => Promise<void>
+  deleteProfile: (profileId: number) => Promise<void>
+  importText: (text: string, groupId?: number, groupName?: string) => Promise<number>
+  addSubscription: (url: string, name?: string, importMode?: 'NODES_ONLY' | 'FULL_CONFIG') => Promise<number>
+  importRawFullConfig: (name: string, content: string, importMode: 'NODES_ONLY' | 'FULL_CONFIG') => Promise<{ count: number; pgCount: number; ruleCount: number }>
+  refreshSubscription: (groupId: number) => Promise<number>
+  saveGroup: (group: ProxyGroup) => Promise<void>
+  deleteGroup: (groupId: number) => Promise<void>
+  refreshAllSubscriptions: () => Promise<{ updatedGroups: number; totalNodes: number }>
+  clearLatencies: (groupId: number) => Promise<void>
+  deleteTimedOut: (groupId: number) => Promise<number>
+  testProfiles: (profileIds: number[]) => Promise<void>
+  saveRule: (rule: RoutingRule) => Promise<void>
+  deleteRule: (ruleId: number) => Promise<void>
+  resetDefaultRules: () => Promise<void>
+  updateRuleSets: () => Promise<void>
+  setFocusedPolicyGroupTag: (tag: string | null) => void
+  setEgressTargetGroupTag: (tag: string | null) => void
+  savePolicyGroup: (group: PolicyGroup) => Promise<void>
+  deletePolicyGroup: (id: number) => Promise<void>
+  applyPolicyTemplate: () => Promise<void>
+  selectPolicyOutbound: (groupTag: string, targetTag: string, subGroupId?: number) => Promise<void>
+  testPolicyGroup: (groupTag: string) => Promise<void>
+  refreshRuntimeGroups: () => Promise<void>
+  refreshConnections: () => Promise<void>
+  closeConnection: (id: string) => Promise<void>
+  closeAllConnections: () => Promise<void>
+  clearLogs: () => Promise<void>
+  inspectEgressIp: (opts?: { force?: boolean; delayMs?: number; retryStep?: number }) => Promise<void>
+  setAppForeground: (foreground: boolean) => void
+  setDashboardVisible: (visible: boolean) => void
+  onHostNetworkChanged: () => void
+  loadAppBundles: (refresh?: boolean) => Promise<void>
+  toggleAppBundle: (scope: 'winbridge' | 'tun', id: string) => Promise<void>
+  syncLocalTool: (id: string, name: string, enable: boolean) => Promise<void>
+  loadInstalledApps: () => Promise<void>
+  loadRunningProcesses: () => Promise<void>
+  installPrivilege: () => Promise<boolean>
+  uninstallPrivilege: () => Promise<void>
+  checkDesktopUpdate: () => Promise<void>
+  downloadDesktopUpdate: () => Promise<void>
+  pauseDesktopUpdate: () => Promise<void>
+  cancelDesktopUpdate: () => Promise<void>
+  installAndRestartDesktopUpdate: () => Promise<void>
+}
+
+const emptyStats: CoreStatsSnapshot = {
+  running: false,
+  uplinkTotal: 0,
+  downlinkTotal: 0,
+  proxyUplinkTotal: 0,
+  proxyDownlinkTotal: 0,
+  directUplinkTotal: 0,
+  directDownlinkTotal: 0,
+  uplinkRate: 0,
+  downlinkRate: 0,
+  proxyUpRate: 0,
+  proxyDownRate: 0,
+  directUpRate: 0,
+  directDownRate: 0,
+  activeConnections: 0,
+  memoryBytes: 0,
+  goroutines: 0
+}
+
+let toastSeq = 1
+let eventsBound = false
+
+// FlClash / Android CoreController.kt aligned Egress IP probe scheduler state
+const EGRESS_CONFIRM_RETRY_MS = 1200
+const EGRESS_RESUME_STALE_MS = 60_000
+const EGRESS_RECHECK_DELAYS_MS = [15_000, 45_000]
+
+let egressProbeSeq = 0
+let coreEpoch = 0
+let hostEpoch = 0
+let routeEpoch = 0
+let appForeground = typeof document !== 'undefined' ? !document.hidden : true
+let dashboardVisible = true
+let pendingEgressResync = false
+let lastEgressProbeKey: string | null = null
+let inFlightProbeKey: string | null = null
+let lastEgressSuccessMs = 0
+let egressDelayTimer: number | null = null
+let egressRetryTimer: number | null = null
+let lastCommittedCoreSig: string | null = null
+let lastCommittedRouteSig: string | null = null
+
+function clearEgressTimers(): void {
+  if (egressDelayTimer !== null) {
+    window.clearTimeout(egressDelayTimer)
+    egressDelayTimer = null
+  }
+  if (egressRetryTimer !== null) {
+    window.clearTimeout(egressRetryTimer)
+    egressRetryTimer = null
+  }
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms)
+  })
+}
+
+export function resolveActiveGroupId(
+  groups: ProxyGroup[],
+  profiles: ProxyProfile[],
+  settings: AppSettings | null
+): number {
+  const selectedProfile = profiles.find((p) => p.id === settings?.selectedProfileId) || null
+  if (selectedProfile && groups.some((g) => g.id === selectedProfile.groupId)) {
+    return selectedProfile.groupId
+  }
+  if (settings?.selectedGroupId && groups.some((g) => g.id === settings.selectedGroupId)) {
+    return settings.selectedGroupId
+  }
+  return groups[0]?.id ?? -1
+}
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  ready: false,
+  activeTab: 'dashboard',
+  subPage: null,
+  toolsDetail: 'connections',
+  updateTab: 'app',
+  viewingGroupId: null,
+  sidebarMode: 'auto',
+  tunPromptOpen: false,
+  tunPromptTarget: null,
+  guideOpen: false,
+  onboardingOpen: false,
+  meta: null,
+  settings: null,
+  groups: [],
+  profiles: [],
+  rules: [],
+  policyGroups: [],
+  runtimeGroups: [],
+  testingGroupTags: {},
+  focusedPolicyGroupTag: null,
+  egressTargetGroupTag: null,
+  status: null,
+  privilege: null,
+  stats: emptyStats,
+  trafficHistory: Array.from({ length: 40 }, (_, i) => ({
+    ts: Date.now() - (40 - i) * 1000,
+    proxyDown: 0,
+    proxyUp: 0,
+    directDown: 0,
+    directUp: 0
+  })),
+  connections: [],
+  logs: [],
+  egressIp: null,
+  egressLoading: false,
+  egressError: null,
+  testingProfileIds: {},
+  appBundles: [],
+  bundlesLoading: false,
+  syncingBundleIds: {},
+  installedApps: [],
+  runningProcesses: [],
+  appsLoading: false,
+  updateState: null,
+  toasts: [],
+
+  setTab: (tab) => set({ activeTab: tab, subPage: null }),
+  setToolsDetail: (toolsDetail) => set({ toolsDetail }),
+  setUpdateTab: (updateTab) => set({ updateTab }),
+  setViewingGroupId: (viewingGroupId) => set({ viewingGroupId }),
+  openUpdateCenter: (tab = 'app', isSplit = false) =>
+    set((s) => ({
+      updateTab: tab,
+      toolsDetail: 'updates',
+      subPage: isSplit ? s.subPage : 'updates'
+    })),
+  setSidebarMode: (sidebarMode) => set({ sidebarMode }),
+  openTunPrompt: (target = null) => set({ tunPromptOpen: true, tunPromptTarget: target }),
+  closeTunPrompt: () => set({ tunPromptOpen: false, tunPromptTarget: null }),
+  openGuide: () => set({ guideOpen: true }),
+  closeGuide: () => set({ guideOpen: false }),
+  openOnboarding: () => set({ onboardingOpen: true }),
+  closeOnboarding: () => set({ onboardingOpen: false }),
+  cycleSidebarMode: (currentlyCollapsed) =>
+    set((s) => {
+      if (s.sidebarMode === 'hidden') return { sidebarMode: 'auto' }
+      if (s.sidebarMode === 'collapsed' || currentlyCollapsed) return { sidebarMode: 'hidden' }
+      return { sidebarMode: 'collapsed' }
+    }),
+  openSubPage: (page) =>
+    set((s) => ({
+      subPage: page,
+      toolsDetail: page ? page : s.toolsDetail
+    })),
+  goBack: () => set({ subPage: null }),
+
+  toast: (message, tone = 'info') => {
+    const id = toastSeq++
+    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, message, tone }] }))
+    setTimeout(() => {
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }))
+    }, 3200)
+  },
+
+  dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+  applySnapshot: (snap) => {
+    const prevCoreSig = lastCommittedCoreSig
+    const prevRouteSig = lastCommittedRouteSig
+    const nextCoreSig = `${snap.status.state}:${snap.status.connectedSinceMs || 0}`
+    const nextRouteSig = `${snap.settings.outboundMode}:${snap.settings.selectedProfileId}:${snap.settings.mixedPort}`
+
+    lastCommittedCoreSig = nextCoreSig
+    lastCommittedRouteSig = nextRouteSig
+
+    set({
+      ready: true,
+      settings: snap.settings,
+      groups: snap.groups || [],
+      profiles: snap.profiles || [],
+      rules: snap.rules || [],
+      policyGroups: snap.policyGroups ?? get().policyGroups,
+      runtimeGroups: snap.runtimeGroups ?? (snap.status.state === 'RUNNING' ? get().runtimeGroups : []),
+      status: snap.status,
+      privilege: snap.privilege
+    })
+
+    if (prevCoreSig === null) {
+      // First snapshot at startup
+      void get().inspectEgressIp({ force: false, delayMs: 0 })
+      return
+    }
+
+    const coreMoved = prevCoreSig !== nextCoreSig
+    const routeMoved = prevRouteSig !== nextRouteSig
+
+    if (coreMoved && (snap.status.state === 'RUNNING' || snap.status.state === 'STOPPED')) {
+      coreEpoch += 1
+      if (routeMoved) routeEpoch += 1
+      void get().inspectEgressIp({
+        force: false,
+        delayMs: snap.status.state === 'RUNNING' ? 350 : 450
+      })
+    } else if (routeMoved && snap.status.state !== 'STARTING' && snap.status.state !== 'STOPPING') {
+      routeEpoch += 1
+      void get().inspectEgressIp({
+        force: false,
+        delayMs: snap.status.state === 'RUNNING' ? 350 : 0
+      })
+    }
+  },
+
+  bootstrap: async () => {
+    if (!eventsBound) {
+      eventsBound = true
+      window.hacbox.onCoreEvent((ev) => {
+        if (ev.method === 'event/stateSync') {
+          get().applySnapshot(ev.params as StateSnapshot)
+        } else if (ev.method === 'event/coreState') {
+          const st = ev.params as CoreStatus
+          const prevState = get().status?.state
+          const nextCoreSig = `${st.state}:${st.connectedSinceMs || 0}`
+          const coreMoved = lastCommittedCoreSig !== null && lastCommittedCoreSig !== nextCoreSig
+          lastCommittedCoreSig = nextCoreSig
+          set({ status: st })
+          if (st.state === 'STOPPED') {
+            set({ stats: emptyStats, connections: [] })
+          }
+          if (coreMoved && st.state === 'RUNNING') {
+            coreEpoch += 1
+            void get().inspectEgressIp({ force: false, delayMs: 350 })
+          } else if (coreMoved && st.state === 'STOPPED' && prevState && prevState !== 'STOPPED') {
+            coreEpoch += 1
+            void get().inspectEgressIp({ force: false, delayMs: 450 })
+          }
+        } else if (ev.method === 'event/stats') {
+          const st = ev.params as CoreStatsSnapshot
+          set((prev) => ({
+            stats: st,
+            trafficHistory: [
+              ...prev.trafficHistory.slice(-59),
+              {
+                ts: Date.now(),
+                proxyDown: st.proxyDownRate,
+                proxyUp: st.proxyUpRate,
+                directDown: st.directDownRate,
+                directUp: st.directUpRate
+              }
+            ]
+          }))
+        } else if (ev.method === 'event/log') {
+          const entry = ev.params as CoreLogEntry
+          set((prev) => ({
+            logs: [...prev.logs.slice(-2999), entry]
+          }))
+        } else if (ev.method === 'event/urlTestResult') {
+          const res = ev.params as { profileId: number; latencyMs: number }
+          const nodeTag = `node_${res.profileId}`
+          set((prev) => {
+            const nextTesting = { ...prev.testingProfileIds }
+            delete nextTesting[res.profileId]
+            let rgChanged = false
+            const nextRuntimeGroups = prev.runtimeGroups.map((rg) => {
+              const hasMember = rg.all?.includes(nodeTag)
+              const hasDelay = rg.delays ? Object.prototype.hasOwnProperty.call(rg.delays, nodeTag) : false
+              if (!hasMember && !hasDelay && rg.resolved !== nodeTag) return rg
+              rgChanged = true
+              const nextDelays = { ...(rg.delays || {}) }
+              if (res.latencyMs > 0) {
+                nextDelays[nodeTag] = res.latencyMs
+              } else {
+                delete nextDelays[nodeTag]
+              }
+              return {
+                ...rg,
+                delays: nextDelays,
+                delayMs: rg.resolved === nodeTag ? (res.latencyMs > 0 ? res.latencyMs : -1) : rg.delayMs
+              }
+            })
+            return {
+              testingProfileIds: nextTesting,
+              profiles: prev.profiles.map((p) =>
+                p.id === res.profileId ? { ...p, latencyMs: res.latencyMs } : p
+              ),
+              ...(rgChanged ? { runtimeGroups: nextRuntimeGroups } : {})
+            }
+          })
+        }
+      })
+      window.hacbox.onUpdateStateChange((u) => {
+        set({ updateState: u })
+      })
+    }
+
+    try {
+      const [meta, snap, logs, updateState] = await Promise.all([
+        window.hacbox.getMeta(),
+        window.hacbox.rpc<StateSnapshot>('state/get'),
+        window.hacbox.rpc<CoreLogEntry[]>('logs/recent'),
+        window.hacbox.updateGetState().catch(() => null)
+      ])
+      set({ meta, logs: logs || [], updateState })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message || 'Failed to connect core', 'error')
+    }
+  },
+
+  toggleCore: async () => {
+    const st = get().status?.state
+    try {
+      if (st === 'RUNNING' || st === 'STARTING') {
+        const snap = await window.hacbox.rpc<StateSnapshot>('core/stop')
+        get().applySnapshot(snap)
+      } else {
+        const snap = await window.hacbox.rpc<StateSnapshot>('core/start')
+        get().applySnapshot(snap)
+      }
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+      try {
+        const snap = await window.hacbox.rpc<StateSnapshot>('state/get')
+        get().applySnapshot(snap)
+      } catch {
+        // ignore
+      }
+    }
+  },
+
+  updateSettings: async (patch, reloadIfRunning = false) => {
+    const current = get().settings
+    if (!current) return
+    const merged: AppSettings = { ...current, ...patch }
+    set({ settings: merged })
+    try {
+      if (typeof patch.launchAtLogin === 'boolean') {
+        await window.hacbox.setLaunchAtLogin(patch.launchAtLogin)
+      }
+      const snap = await window.hacbox.rpc<StateSnapshot>('settings/update', {
+        settings: merged,
+        reloadIfRunning
+      })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+      const snap = await window.hacbox.rpc<StateSnapshot>('state/get').catch(() => null)
+      if (snap) get().applySnapshot(snap)
+    }
+  },
+
+  selectProfile: async (profileId) => {
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('profile/select', { profileId })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  activateGroup: async (groupId) => {
+    try {
+      const res = await window.hacbox.rpc<{
+        ok: boolean
+        empty?: boolean
+        directMode?: boolean
+        profile?: ProxyProfile
+        state: StateSnapshot
+      }>('group/activate', { groupId })
+      if (res.state) get().applySnapshot(res.state)
+      if (res.empty) {
+        const strings = resolveStrings(get().settings?.language || 'ZH_CN')
+        get().toast(strings.noNodesYet, 'info')
+        return null
+      }
+      if (!res.ok || !res.profile) return null
+      set({ viewingGroupId: groupId })
+      return res.profile
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+      return null
+    }
+  },
+
+  saveProfile: async (profile) => {
+    try {
+      const res = await window.hacbox.rpc<{ state: StateSnapshot }>('profile/save', profile)
+      get().applySnapshot(res.state)
+      const strings = resolveStrings(get().settings?.language || 'ZH_CN')
+      get().toast(strings.savedNodeMsg, 'success')
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  deleteProfile: async (profileId) => {
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('profile/delete', { profileId })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  importText: async (text, groupId, groupName) => {
+    const res = await window.hacbox.rpc<{ count: number; state: StateSnapshot }>('import/text', {
+      text,
+      groupId: groupId ?? (groupName ? 0 : get().settings?.selectedGroupId ?? 0),
+      groupName: groupName || ''
+    })
+    get().applySnapshot(res.state)
+    return res.count
+  },
+
+  addSubscription: async (url, name, importMode = 'NODES_ONLY') => {
+    const res = await window.hacbox.rpc<{ count: number; state: StateSnapshot }>('subscription/add', {
+      url,
+      name: name || '',
+      importMode
+    })
+    get().applySnapshot(res.state)
+    return res.count
+  },
+
+  importRawFullConfig: async (name, content, importMode) => {
+    const res = await window.hacbox.rpc<{
+      count: number
+      pgCount: number
+      ruleCount: number
+      state: StateSnapshot
+    }>('subscription/importRaw', { name, content, importMode })
+    get().applySnapshot(res.state)
+    return { count: res.count || 0, pgCount: res.pgCount || 0, ruleCount: res.ruleCount || 0 }
+  },
+
+  refreshSubscription: async (groupId) => {
+    const res = await window.hacbox.rpc<{ count: number; state: StateSnapshot }>('subscription/refresh', { groupId })
+    get().applySnapshot(res.state)
+    return res.count
+  },
+
+  saveGroup: async (group) => {
+    const snap = await window.hacbox.rpc<StateSnapshot>('group/save', group)
+    get().applySnapshot(snap)
+  },
+
+  deleteGroup: async (groupId) => {
+    const snap = await window.hacbox.rpc<StateSnapshot>('group/delete', { groupId })
+    get().applySnapshot(snap)
+  },
+
+  refreshAllSubscriptions: async () => {
+    const res = await window.hacbox.rpc<{ updatedGroups: number; totalNodes: number; state: StateSnapshot }>(
+      'subscription/refreshAll'
+    )
+    get().applySnapshot(res.state)
+    return { updatedGroups: res.updatedGroups, totalNodes: res.totalNodes }
+  },
+
+  clearLatencies: async (groupId) => {
+    const snap = await window.hacbox.rpc<StateSnapshot>('profiles/clearLatencies', { groupId })
+    get().applySnapshot(snap)
+  },
+
+  deleteTimedOut: async (groupId) => {
+    const res = await window.hacbox.rpc<{ removed: number; state: StateSnapshot }>('profiles/deleteTimedOut', {
+      groupId
+    })
+    get().applySnapshot(res.state)
+    return res.removed
+  },
+
+  testProfiles: async (profileIds) => {
+    if (profileIds.length === 0) return
+    set((prev) => {
+      const next = { ...prev.testingProfileIds }
+      for (const id of profileIds) next[id] = true
+      return { testingProfileIds: next }
+    })
+    try {
+      await window.hacbox.rpc('urltest/batch', { profileIds })
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    } finally {
+      set((prev) => {
+        const next = { ...prev.testingProfileIds }
+        for (const id of profileIds) delete next[id]
+        return { testingProfileIds: next }
+      })
+    }
+  },
+
+  saveRule: async (rule) => {
+    const snap = await window.hacbox.rpc<StateSnapshot>('rule/save', rule)
+    get().applySnapshot(snap)
+  },
+
+  deleteRule: async (ruleId) => {
+    const snap = await window.hacbox.rpc<StateSnapshot>('rule/delete', { ruleId })
+    get().applySnapshot(snap)
+  },
+
+  resetDefaultRules: async () => {
+    const snap = await window.hacbox.rpc<StateSnapshot>('rule/resetDefaults')
+    get().applySnapshot(snap)
+    get().toast('Default routing rules restored', 'success')
+  },
+
+  updateRuleSets: async () => {
+    try {
+      const res = await window.hacbox.rpc<{ updated: number }>('ruleset/updateAll')
+      get().toast(`Updated ${res.updated} offline .srs rule-sets`, 'success')
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  setFocusedPolicyGroupTag: (focusedPolicyGroupTag) => set({ focusedPolicyGroupTag }),
+
+  setEgressTargetGroupTag: (tag) => {
+    const clean = tag && tag.trim() ? tag.trim() : null
+    if (get().egressTargetGroupTag !== clean) {
+      set({ egressTargetGroupTag: clean })
+      routeEpoch++
+      void get().inspectEgressIp({ force: true })
+    }
+  },
+
+  refreshRuntimeGroups: async () => {
+    try {
+      const list = await window.hacbox.rpc<OutboundGroupSnapshot[]>('policy/runtimeGroups')
+      set({ runtimeGroups: list || [] })
+    } catch {
+      // ignore on older running core daemon
+    }
+  },
+
+  savePolicyGroup: async (group) => {
+    try {
+      const res = await window.hacbox.rpc<{ group: PolicyGroup; state: StateSnapshot }>('policy/save', { group })
+      if (res?.state) get().applySnapshot(res.state)
+      if (!get().settings?.policyGroupsEnabled) {
+        await get().updateSettings({ policyGroupsEnabled: true }, true)
+      }
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  deletePolicyGroup: async (id) => {
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('policy/delete', { id })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  applyPolicyTemplate: async () => {
+    try {
+      const lang = get().settings?.language || 'ZH_CN'
+      const snap = await window.hacbox.rpc<StateSnapshot>('policy/applyTemplate', { language: lang })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  selectPolicyOutbound: async (groupTag, targetTag, subGroupId) => {
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('policy/select', {
+        groupTag,
+        targetTag,
+        ...(subGroupId ? { subGroupId } : {})
+      })
+      get().applySnapshot(snap)
+      const snaps = snap.runtimeGroups || []
+      const wanted = get().egressTargetGroupTag
+      const watchedTag = (wanted && snaps.some((g) => g.tag === wanted) ? wanted : snaps[0]?.tag) || snap.policyGroups?.[0]?.tag
+      const watchedSnap = snaps.find((g) => g.tag === watchedTag)
+      const affectsWatched =
+        Boolean(watchedTag) &&
+        (groupTag === watchedTag || watchedSnap?.selected === groupTag || Boolean(watchedSnap?.chain?.includes(groupTag)))
+      if (affectsWatched && snap.status?.state === 'RUNNING') {
+        void get().inspectEgressIp({ force: true, delayMs: 220 })
+      }
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  testPolicyGroup: async (groupTag) => {
+    if (get().testingGroupTags[groupTag]) return
+    // Mark reachable leaf profile IDs as testing so each card stops spinning and reveals its
+    // fresh latency the instant its streamed event/urlTestResult arrives.
+    const rgByTag = new Map(get().runtimeGroups.map((g) => [g.tag, g]))
+    const visited = new Set<string>()
+    const leafIds: number[] = []
+    const collectLeaves = (tag: string) => {
+      if (visited.has(tag)) return
+      visited.add(tag)
+      const g = rgByTag.get(tag)
+      if (!g) return
+      for (const m of g.all || []) {
+        if (rgByTag.has(m)) {
+          collectLeaves(m)
+        } else if (m.startsWith('node_')) {
+          const pid = Number(m.slice(5))
+          if (Number.isFinite(pid) && pid > 0) leafIds.push(pid)
+        }
+      }
+    }
+    collectLeaves(groupTag)
+    set((s) => {
+      const nextTesting = { ...s.testingProfileIds }
+      for (const id of leafIds) nextTesting[id] = true
+      return {
+        testingGroupTags: { ...s.testingGroupTags, [groupTag]: true },
+        testingProfileIds: nextTesting
+      }
+    })
+    try {
+      const res = await window.hacbox.rpc<{ state?: StateSnapshot }>('policy/testGroup', { groupTag, timeoutMs: 5000 })
+      if (res?.state) get().applySnapshot(res.state)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    } finally {
+      set((s) => {
+        const nextGroups = { ...s.testingGroupTags }
+        delete nextGroups[groupTag]
+        const nextProfiles = { ...s.testingProfileIds }
+        for (const id of leafIds) delete nextProfiles[id]
+        return { testingGroupTags: nextGroups, testingProfileIds: nextProfiles }
+      })
+    }
+  },
+
+  refreshConnections: async () => {
+    try {
+      const list = await window.hacbox.rpc<ActiveConnection[]>('connections/list')
+      set({ connections: list || [] })
+    } catch {
+      // ignore
+    }
+  },
+
+  closeConnection: async (id) => {
+    await window.hacbox.rpc('connections/close', { id })
+    void get().refreshConnections()
+  },
+
+  closeAllConnections: async () => {
+    await window.hacbox.rpc('connections/closeAll')
+    set({ connections: [] })
+  },
+
+  clearLogs: async () => {
+    await window.hacbox.rpc('logs/clear')
+    set({ logs: [] })
+  },
+
+  inspectEgressIp: async (opts) => {
+    const force = Boolean(opts?.force)
+    const delayMs = opts?.delayMs ?? 0
+    const retryStep = opts?.retryStep ?? 0
+
+    const settings = get().settings
+    const status = get().status
+    if (!settings) return
+
+    const useProxy = status?.state === 'RUNNING' && settings.outboundMode !== 'DIRECT'
+    const snaps = get().runtimeGroups
+    const wantedGroup = get().egressTargetGroupTag
+    const targetGroupTag =
+      useProxy && settings.policyGroupsEnabled
+        ? (wantedGroup && snaps.some((g) => g.tag === wantedGroup)
+            ? wantedGroup
+            : snaps[0]?.tag || get().policyGroups[0]?.tag || '')
+        : ''
+    const probeKey = `${useProxy ? 'proxy' : 'direct'}:${settings.outboundMode}:${settings.policyGroupsEnabled ? `pg:${targetGroupTag}` : `node:${useProxy ? settings.selectedProfileId : -1}`}:${settings.mixedPort}:c${coreEpoch}:h${hostEpoch}:r${routeEpoch}`
+
+    const existingInfo = get().egressIp
+    const existingLoading = get().egressLoading
+    const existingError = get().egressError
+    const pathFlipped = existingInfo !== null && existingInfo.isDirect === useProxy
+    const routeChanged = lastEgressProbeKey !== null && lastEgressProbeKey !== probeKey
+
+    // Never fire non-forced background or off-tab probes; defer until Dashboard is visible
+    if (!force && (!appForeground || !dashboardVisible)) {
+      pendingEgressResync = true
+      if (pathFlipped) {
+        set({ egressIp: null, egressLoading: false, egressError: null })
+      }
+      return
+    }
+
+    if (!force) {
+      if (existingLoading && probeKey === inFlightProbeKey) return
+      if (!existingLoading && probeKey === lastEgressProbeKey && existingInfo !== null && existingError === null) {
+        return
+      }
+    }
+
+    clearEgressTimers()
+    const seq = ++egressProbeSeq
+    inFlightProbeKey = probeKey
+    pendingEgressResync = false
+    const clearStaleInfo = pathFlipped || (routeChanged && useProxy)
+    set({
+      egressIp: clearStaleInfo ? null : existingInfo,
+      egressLoading: true,
+      egressError: null
+    })
+
+    const runProbe = async () => {
+      if (egressProbeSeq !== seq) return
+      try {
+        const inspectParams = targetGroupTag ? { outboundTag: targetGroupTag } : undefined
+        let info: EgressIpInfo
+        try {
+          info = await window.hacbox.rpc<EgressIpInfo>('egress/inspect', inspectParams)
+        } catch (firstErr) {
+          // Two-stage failure confirmation (1:1 Android CoreController.kt):
+          // transient route-settle failure right after toggle/handoff silently confirms once after 1.2s
+          if (!force && retryStep === 0 && egressProbeSeq === seq) {
+            await sleepMs(EGRESS_CONFIRM_RETRY_MS)
+            if (egressProbeSeq !== seq) return
+            info = await window.hacbox.rpc<EgressIpInfo>('egress/inspect', inspectParams)
+          } else {
+            throw firstErr
+          }
+        }
+        if (egressProbeSeq !== seq) return
+        lastEgressProbeKey = probeKey
+        lastEgressSuccessMs = Date.now()
+        inFlightProbeKey = null
+        set({ egressIp: info, egressLoading: false, egressError: null })
+      } catch (err) {
+        if (egressProbeSeq !== seq) return
+        inFlightProbeKey = null
+        set((s) => ({
+          egressIp: clearStaleInfo ? null : s.egressIp,
+          egressLoading: false,
+          egressError: (err as Error)?.message || 'Inspection failed'
+        }))
+        // Foreground-only backoff recheck (15s -> 45s) while Dashboard is visible
+        const nextDelay = EGRESS_RECHECK_DELAYS_MS[retryStep]
+        if (nextDelay && appForeground && dashboardVisible) {
+          egressRetryTimer = window.setTimeout(() => {
+            egressRetryTimer = null
+            if (egressProbeSeq !== seq || !appForeground || !dashboardVisible) return
+            void get().inspectEgressIp({ force: false, delayMs: 0, retryStep: retryStep + 1 })
+          }, nextDelay)
+        }
+      }
+    }
+
+    if (delayMs > 0) {
+      egressDelayTimer = window.setTimeout(() => {
+        egressDelayTimer = null
+        void runProbe()
+      }, delayMs)
+    } else {
+      await runProbe()
+    }
+  },
+
+  setAppForeground: (foreground) => {
+    const prev = appForeground
+    appForeground = foreground
+    if (!foreground) {
+      if (egressRetryTimer !== null) {
+        window.clearTimeout(egressRetryTimer)
+        egressRetryTimer = null
+      }
+      return
+    }
+    const isStale = lastEgressSuccessMs > 0 && Date.now() - lastEgressSuccessMs >= EGRESS_RESUME_STALE_MS
+    if (!prev || isStale) {
+      const existingInfo = get().egressIp
+      const existingError = get().egressError
+      if (!dashboardVisible) {
+        if (isStale || existingInfo === null || existingError !== null) {
+          pendingEgressResync = true
+        }
+        return
+      }
+      const wasPending = pendingEgressResync
+      pendingEgressResync = false
+      const forceStale = isStale || existingError !== null
+      if (wasPending || existingInfo === null || forceStale) {
+        void get().inspectEgressIp({ force: forceStale, delayMs: 180 })
+      } else {
+        void get().inspectEgressIp({ force: false, delayMs: 0 })
+      }
+    }
+  },
+
+  setDashboardVisible: (visible) => {
+    const prev = dashboardVisible
+    dashboardVisible = visible
+    if (!visible) {
+      if (egressRetryTimer !== null) {
+        window.clearTimeout(egressRetryTimer)
+        egressRetryTimer = null
+      }
+      return
+    }
+    if (!prev || pendingEgressResync) {
+      const wasPending = pendingEgressResync
+      pendingEgressResync = false
+      const isStale = lastEgressSuccessMs > 0 && Date.now() - lastEgressSuccessMs >= EGRESS_RESUME_STALE_MS
+      const existingInfo = get().egressIp
+      const existingError = get().egressError
+      const forceStale = (wasPending && isStale) || existingError !== null
+      if (wasPending || existingInfo === null || forceStale) {
+        void get().inspectEgressIp({ force: forceStale, delayMs: 0 })
+      } else {
+        void get().inspectEgressIp({ force: false, delayMs: 0 })
+      }
+    }
+  },
+
+  onHostNetworkChanged: () => {
+    hostEpoch += 1
+    if (appForeground && dashboardVisible) {
+      void get().inspectEgressIp({ force: false, delayMs: 600 })
+    } else {
+      pendingEgressResync = true
+    }
+  },
+
+  loadAppBundles: async (refresh = false) => {
+    set({ bundlesLoading: true })
+    try {
+      const bundles = await window.hacbox.rpc<AppBundleInfo[]>('apps/bundles', { refresh })
+      set({ appBundles: bundles || [], bundlesLoading: false })
+    } catch (err) {
+      set({ bundlesLoading: false })
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  toggleAppBundle: async (scope, id) => {
+    const current = get().settings
+    if (!current) return
+    if (scope === 'winbridge') {
+      const existing = current.winBridgeBundles || []
+      const isEnabled = existing.includes(id)
+      const next = isEnabled ? existing.filter((x) => x !== id) : [...existing, id]
+      await get().updateSettings({ winBridgeBundles: next }, Boolean(current.winBridgeEnabled))
+    } else {
+      const existing = current.tunAppBundles || []
+      const isEnabled = existing.includes(id)
+      const next = isEnabled ? existing.filter((x) => x !== id) : [...existing, id]
+      await get().updateSettings(
+        {
+          tunAppBundles: next,
+          ...(next.length > 0 && !current.perAppEnabled ? { perAppEnabled: true } : {})
+        },
+        Boolean(current.tunEnabled)
+      )
+    }
+  },
+
+  syncLocalTool: async (id, name, enable) => {
+    set((s) => ({ syncingBundleIds: { ...s.syncingBundleIds, [id]: true } }))
+    try {
+      const bundles = await window.hacbox.rpc<AppBundleInfo[]>('apps/syncLocalTool', { id, enable })
+      set({ appBundles: bundles || [] })
+      const settings = get().settings
+      const strings = resolveStrings(settings?.language || 'ZH_CN')
+      get().toast(
+        enable ? strings.syncConfigToast(name, settings?.mixedPort || 2080) : strings.syncConfigClearedToast(name),
+        'success'
+      )
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    } finally {
+      set((s) => {
+        const next = { ...s.syncingBundleIds }
+        delete next[id]
+        return { syncingBundleIds: next }
+      })
+    }
+  },
+
+  loadInstalledApps: async () => {
+    set({ appsLoading: true })
+    try {
+      const apps = await window.hacbox.rpc<InstalledAppInfo[]>('apps/installed')
+      set({ installedApps: apps || [], appsLoading: false })
+    } catch (err) {
+      set({ appsLoading: false })
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  loadRunningProcesses: async () => {
+    try {
+      const procs = await window.hacbox.rpc<RunningProcessInfo[]>('apps/running')
+      set({ runningProcesses: procs || [] })
+    } catch {
+      // ignore
+    }
+  },
+
+  installPrivilege: async () => {
+    try {
+      await window.hacbox.rpc<PrivilegeStatus>('privilege/install')
+      // Reconnect Electron Main to the newly installed Windows Service (or re-spawn macOS setuid core)
+      await window.hacbox.reconnectCore()
+      const snap = await window.hacbox.rpc<StateSnapshot>('state/get')
+      get().applySnapshot(snap)
+      const strings = resolveStrings(snap.settings?.language || 'ZH_CN')
+      get().toast(strings.privReadyToast, 'success')
+      return true
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+      return false
+    }
+  },
+
+  uninstallPrivilege: async () => {
+    try {
+      await window.hacbox.rpc<PrivilegeStatus>('privilege/uninstall')
+      await window.hacbox.reconnectCore()
+      const snap = await window.hacbox.rpc<StateSnapshot>('state/get')
+      get().applySnapshot(snap)
+      get().toast('Privileged service removed', 'info')
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  checkDesktopUpdate: async () => {
+    const st = await window.hacbox.updateCheck()
+    set({ updateState: st })
+  },
+
+  downloadDesktopUpdate: async () => {
+    const st = await window.hacbox.updateDownload()
+    set({ updateState: st })
+  },
+
+  pauseDesktopUpdate: async () => {
+    const st = await window.hacbox.updatePause()
+    set({ updateState: st })
+  },
+
+  cancelDesktopUpdate: async () => {
+    const st = await window.hacbox.updateCancel()
+    set({ updateState: st })
+  },
+
+  installAndRestartDesktopUpdate: async () => {
+    try {
+      await window.hacbox.updateInstallAndRestart()
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  }
+}))

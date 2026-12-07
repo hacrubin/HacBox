@@ -1,0 +1,1089 @@
+package com.hacrubin.hacbox.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.IpPrefix
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.ProxyInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.SystemClock
+import java.net.DatagramSocket
+import java.net.Inet6Address
+import java.net.InetAddress
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.hacrubin.hacbox.HacBoxApp
+import com.hacrubin.hacbox.MainActivity
+import com.hacrubin.hacbox.R
+import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.CoreState
+import com.hacrubin.hacbox.data.model.Ipv6Mode
+import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ServiceMode
+import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
+import com.hacrubin.hacbox.data.repo.RuleSetManager
+import com.hacrubin.hacbox.libcore.AndroidPlatform
+import com.hacrubin.hacbox.ui.i18n.resolveStrings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.InetSocketAddress
+import java.util.concurrent.ConcurrentHashMap
+
+class HacBoxVpnService : VpnService(), AndroidPlatform {
+
+    companion object {
+        const val ACTION_START = "com.hacrubin.hacbox.ACTION_START"
+        const val ACTION_STOP = "com.hacrubin.hacbox.ACTION_STOP"
+        const val ACTION_RELOAD = "com.hacrubin.hacbox.ACTION_RELOAD"
+
+        private const val CHANNEL_ID = "hacbox_vpn_channel"
+        private const val NOTIFICATION_ID = 1001
+        private const val FG_POLL_INTERVAL_MS = 1000L
+        private const val BG_SCREEN_ON_POLL_INTERVAL_MS = 2000L
+        private const val SCREEN_OFF_HEARTBEAT_MS = 60_000L
+        private const val TRAFFIC_DB_FLUSH_INTERVAL_MS = 60_000L
+        private const val TRAFFIC_DB_FLUSH_BYTES = 1_048_576L
+        private const val IPV6_ADAPT_DEBOUNCE_MS = 700L
+
+        internal fun isGlobalUnicastIpv6(addr: InetAddress?): Boolean {
+            if (addr !is Inet6Address) return false
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return false
+            }
+            val b = addr.address
+            if (b.size != 16) return false
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            val b2 = b[2].toInt() and 0xFF
+            val b3 = b[3].toInt() and 0xFF
+            // Exclude Unique Local IPv6 (fc00::/7, including carrier IMS fc00:: and TUN fdfe::)
+            if ((b0 and 0xFE) == 0xFC) return false
+            // Exclude Teredo (2001::/32) and 6to4 (2002::/16) transition prefixes
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return false
+            if (b0 == 0x20 && b1 == 0x02) return false
+            // Exclude IPv4-mapped (::ffff:0:0/96)
+            val isV4Mapped = (0..9).all { b[it].toInt() == 0 } &&
+                (b[10].toInt() and 0xFF) == 0xFF &&
+                (b[11].toInt() and 0xFF) == 0xFF
+            if (isV4Mapped) return false
+            return true
+        }
+
+        internal fun hasGlobalIpv6Connectivity(lp: LinkProperties?): Boolean {
+            if (lp == null) return false
+            val hasGlobalAddr = lp.linkAddresses.any { isGlobalUnicastIpv6(it.address) }
+            if (!hasGlobalAddr) return false
+            // Do not require hasGateway(): cellular point-to-point IPv6 links advertise `::/0 -> :: ccmni*`.
+            return lp.routes.any { it.isDefaultRoute && it.destination.address is Inet6Address }
+        }
+
+        // Aligned with FlClash defaultBypassDomain so Android System WebView (JD / Zhihu / LAN)
+        // never breaks when user opts into `appendHttpProxy`.
+        private val DEFAULT_HTTP_PROXY_BYPASS_DOMAINS: List<String> = listOf(
+            "*jd.com",
+            "*360buyimg.com",
+            "*zhihu.com",
+            "*zhimg.com",
+            "100ime-iat-api.xfyun.cn",
+            "localhost",
+            "*.local",
+            "127.*",
+            "10.*",
+            "172.16.*",
+            "172.17.*",
+            "172.18.*",
+            "172.19.*",
+            "172.20.*",
+            "172.21.*",
+            "172.22.*",
+            "172.23.*",
+            "172.24.*",
+            "172.25.*",
+            "172.26.*",
+            "172.27.*",
+            "172.28.*",
+            "172.29.*",
+            "172.30.*",
+            "172.31.*",
+            "192.168.*",
+        )
+
+        fun startService(context: Context, action: String = ACTION_START) {
+            val intent = Intent(context, HacBoxVpnService::class.java).apply {
+                this.action = action
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stopService(context: Context) {
+            val intent = Intent(context, HacBoxVpnService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coreOpMutex = Mutex()
+    private val monitorWakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private var tunPfd: ParcelFileDescriptor? = null
+    private var monitorJob: Job? = null
+    private var ipv6ReloadJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var powerReceiver: BroadcastReceiver? = null
+    private var cachedConnectivityManager: ConnectivityManager? = null
+    private var cachedNotificationManager: NotificationManager? = null
+    private var cachedPowerManager: PowerManager? = null
+    private var cachedOpenPendingIntent: PendingIntent? = null
+    private var cachedStopPendingIntent: PendingIntent? = null
+    @Volatile
+    private var isScreenInteractive: Boolean = true
+    @Volatile
+    private var activeUnderlyingNetwork: Network? = null
+    @Volatile
+    private var hasSeenInitialUnderlyingNetwork = false
+    @Volatile
+    private var lastUnderlyingIpv6: Boolean = true
+    @Volatile
+    private var activeCoreIpv6Mode: Ipv6Mode = Ipv6Mode.ENABLE
+    private val uidPackageCache = ConcurrentHashMap<Int, String>()
+    private var activeNotificationTitle: String = "HacBox"
+    private var cachedProxyLabel: String = "Proxy"
+    private var cachedDirectLabel: String = "Direct"
+    private var cachedDisconnectLabel: String = "Disconnect"
+
+    private val app: HacBoxApp
+        get() = application as HacBoxApp
+
+    override fun onCreate() {
+        super.onCreate()
+        cachedConnectivityManager = getSystemService(ConnectivityManager::class.java)
+        cachedNotificationManager = getSystemService(NotificationManager::class.java)
+        cachedPowerManager = getSystemService(PowerManager::class.java)
+        isScreenInteractive = cachedPowerManager?.isInteractive != false
+        cachedOpenPendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        cachedStopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, HacBoxVpnService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        createNotificationChannel()
+        registerPowerReceiver()
+        app.coreController.setMonitorWakeCallback {
+            monitorWakeSignal.trySend(Unit)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                serviceScope.launch {
+                    stopCoreAndSelf()
+                }
+            }
+            ACTION_RELOAD, ACTION_START, null -> {
+                promoteToForeground("Starting sing-box…")
+                serviceScope.launch {
+                    startOrReloadCore()
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onRevoke() {
+        serviceScope.launch {
+            stopCoreAndSelf()
+        }
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        app.coreController.setMonitorWakeCallback(null)
+        unregisterPowerReceiver()
+        unregisterNetworkCallback()
+        ipv6ReloadJob?.cancel()
+        ipv6ReloadJob = null
+        monitorJob?.cancel()
+        runCatching { CoreBridge.stop() }
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+        uidPackageCache.clear()
+        app.coreController.onServiceStopped()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun registerPowerReceiver() {
+        unregisterPowerReceiver()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        isScreenInteractive = false
+                        monitorWakeSignal.trySend(Unit)
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        isScreenInteractive = true
+                        monitorWakeSignal.trySend(Unit)
+                    }
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                        val idle = cachedPowerManager?.isDeviceIdleMode == true
+                        serviceScope.launch {
+                            if (idle) {
+                                CoreBridge.devicePause()
+                            } else {
+                                CoreBridge.deviceWake()
+                                monitorWakeSignal.trySend(Unit)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            powerReceiver = receiver
+        }
+    }
+
+    private fun unregisterPowerReceiver() {
+        val receiver = powerReceiver ?: return
+        runCatching { unregisterReceiver(receiver) }
+        powerReceiver = null
+    }
+
+    private suspend fun startOrReloadCore() = coreOpMutex.withLock {
+        val controller = app.coreController
+        val repo = app.repository
+        controller.onServiceStarting()
+
+        // Clean up any previous run
+        ipv6ReloadJob?.cancel()
+        ipv6ReloadJob = null
+        monitorJob?.cancel()
+        CoreBridge.stop()
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+
+        val settings = repo.settings.current()
+        val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
+        val profile = if (isDirectMode) null else repo.getProfile(settings.selectedProfileId)
+        if (!isDirectMode && profile == null) {
+            controller.onServiceError("No proxy node selected. Please select or add a node first.")
+            stopCoreAndSelfLocked()
+            return
+        }
+
+        val strings = resolveStrings(settings.language)
+        cachedProxyLabel = strings.outboundProxyLabel
+        cachedDirectLabel = strings.outboundDirectLabel
+        cachedDisconnectLabel = strings.statusStopping.trimEnd('…', '.')
+
+        val sessionTitle = if (isDirectMode) strings.modeDirect else profile!!.name
+        val activeProfileId = if (isDirectMode) -1L else profile!!.id
+        activeNotificationTitle = sessionTitle
+        val config = if (isDirectMode) ProxyConfig() else repo.decodeConfig(profile!!)
+        val resolvedActiveGroupId = profile?.groupId?.takeIf { it > 0L }
+            ?: settings.selectedGroupId.takeIf { it > 0L }
+            ?: repo.getAllGroups().firstOrNull()?.id
+            ?: 0L
+        val policyMode = settings.policyGroupsEnabled
+        val rules = repo.effectiveEnabledRulesForSub(if (policyMode) resolvedActiveGroupId else 0L)
+        val hasPackageRules = rules.any { SingBoxConfigBuilder.splitTokens(it.packages).isNotEmpty() }
+        CoreBridge.setEagerConnectionOwnerLookup(hasPackageRules)
+        CoreBridge.setLogStreamEnabled(controller.hasLogObservers())
+        val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
+        val ruleSetPaths = RuleSetManager.resolveRuleSetPaths(this, requestedTags)
+
+        // In "Proxy Selected Only" (allowlist) mode with 0 valid installed apps selected,
+        // skip creating TUN altogether so zero apps (including Douyin/WeChat) are hijacked
+        // and HacBox's own networking / OEM acceleration remain completely unaffected.
+        val validAllowedPackages = if (settings.perAppEnabled && !settings.perAppBypassMode) {
+            settings.perAppPackages.filter { pkg ->
+                pkg != packageName && runCatching { packageManager.getPackageUid(pkg, 0) }.isSuccess
+            }
+        } else {
+            emptyList()
+        }
+        val emptyAllowlistMode = settings.serviceMode == ServiceMode.VPN &&
+            settings.perAppEnabled &&
+            !settings.perAppBypassMode &&
+            validAllowedPackages.isEmpty()
+        val effectiveSettings = if (emptyAllowlistMode) {
+            settings.copy(serviceMode = ServiceMode.PROXY_ONLY)
+        } else {
+            settings
+        }
+        val policyGroups = if (policyMode) {
+            val (rawPolicyGroups, _) = repo.effectivePolicyGroupsForSub(resolvedActiveGroupId)
+            CoreBridge.applyPolicyGroupOverrides(rawPolicyGroups, effectiveSettings.overrideJson)
+        } else {
+            emptyList()
+        }
+        val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
+        val hasCustomRuleTargets = rules.any { r ->
+            val ob = r.outbound.trim().lowercase()
+            ob.startsWith("pg:") || ob.startsWith("node:")
+        }
+        val needsTopologyCompiler = !isDirectMode && (
+            usePolicyGroups ||
+                config.protocol == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN ||
+                config.detourRef.isNotBlank() ||
+                hasCustomRuleTargets
+            )
+
+        val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java)
+        val initialUnderlyingNet = resolvePhysicalInternetNetwork(cm)
+        val underlyingIpv6Available = probeUnderlyingIpv6(cm, initialUnderlyingNet)
+        lastUnderlyingIpv6 = underlyingIpv6Available
+        activeCoreIpv6Mode = effectiveSettings.ipv6Mode
+        val tunIpv6Enabled = SingBoxConfigBuilder.effectiveTunIpv6Enabled(
+            effectiveSettings.ipv6Mode,
+            underlyingIpv6Available,
+        )
+
+        var desiredSelections: Map<String, String> = emptyMap()
+        var primaryTag = "proxy"
+        val baseSingBoxJson = if (needsTopologyCompiler) {
+            val rawProfiles = repo.getAllProfiles()
+            val allProfiles = rawProfiles.map { p ->
+                val cfg = repo.decodeConfig(p)
+                com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
+                    id = p.id,
+                    groupId = p.groupId,
+                    name = p.name,
+                    protocol = p.protocol,
+                    config = cfg,
+                    orderIndex = p.orderIndex,
+                )
+            }
+            val compiledRes = CoreBridge.compileTopology(
+                com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
+                    activeProfileId = activeProfileId,
+                    activeGroupId = resolvedActiveGroupId,
+                    profiles = allProfiles,
+                    policyGroups = policyGroups,
+                    policyGroupsEnabled = usePolicyGroups,
+                    ruleOutbounds = rules.map { it.outbound },
+                    serverDomainStrategy = effectiveSettings.serverDomainStrategy.singBoxValue,
+                    defaultUrlTestUrl = effectiveSettings.urlTestUrl,
+                    outboundMode = effectiveSettings.outboundMode.name,
+                ),
+            )
+            if (compiledRes.isFailure) {
+                val msg = compiledRes.exceptionOrNull()?.message ?: "Topology compile error"
+                controller.onServiceError("Config compile failed: $msg")
+                stopCoreAndSelfLocked()
+                return
+            }
+            val compiled = compiledRes.getOrThrow()
+            desiredSelections = compiled.desiredSelections
+            primaryTag = compiled.primaryTag.ifBlank { "proxy" }
+            compiled.warnings.forEach { w -> CoreBridge.appendLog(3, "topology warning: $w") }
+            SingBoxConfigBuilder.buildRuntimeConfigFromTopology(
+                compiled,
+                effectiveSettings,
+                rules,
+                ruleSetPaths,
+                underlyingIpv6Available = underlyingIpv6Available,
+            )
+        } else {
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config,
+                effectiveSettings,
+                rules,
+                ruleSetPaths,
+                underlyingIpv6Available = underlyingIpv6Available,
+            )
+        }
+
+        val singBoxJson = if (policyMode) {
+            val activeGroupEntity = if (resolvedActiveGroupId > 0L) repo.getGroup(resolvedActiveGroupId) else null
+            val subHostsJson = if (activeGroupEntity?.importMode.equals("FULL_CONFIG", ignoreCase = true)) {
+                activeGroupEntity?.hostsJson.orEmpty()
+            } else {
+                ""
+            }
+            val overrideRes = CoreBridge.applyConfigOverride(
+                configJson = baseSingBoxJson,
+                overrideJson = effectiveSettings.overrideJson,
+                subHostsJson = subHostsJson,
+                primaryTag = primaryTag,
+            )
+            if (overrideRes.isFailure) {
+                val msg = overrideRes.exceptionOrNull()?.message ?: "Override apply error"
+                controller.onServiceError("Config override failed: $msg")
+                stopCoreAndSelfLocked()
+                return
+            }
+            overrideRes.getOrThrow()
+        } else {
+            baseSingBoxJson
+        }
+
+        var tunFd = -1
+        if (effectiveSettings.serviceMode == ServiceMode.VPN) {
+            val pfd = buildTunInterface(effectiveSettings, sessionTitle, validAllowedPackages, tunIpv6Enabled)
+            if (pfd == null) {
+                controller.onServiceError("Failed to establish Android VPN TUN interface. Please grant VPN permission.")
+                stopCoreAndSelfLocked()
+                return
+            }
+            tunPfd = pfd
+            tunFd = pfd.fd
+            if (initialUnderlyingNet != null) {
+                activeUnderlyingNetwork = initialUnderlyingNet
+                runCatching { setUnderlyingNetworks(arrayOf(initialUnderlyingNet)) }
+            }
+        }
+        CoreBridge.appendLog(
+            4,
+            "network: underlying IPv6=$underlyingIpv6Available (mode=${effectiveSettings.ipv6Mode}, tunV6=$tunIpv6Enabled)",
+        )
+
+        val startRes = CoreBridge.start(singBoxJson, tunFd, this)
+        if (startRes.isFailure) {
+            val msg = startRes.exceptionOrNull()?.message ?: "Unknown sing-box start error"
+            controller.onServiceError("sing-box start failed: $msg")
+            stopCoreAndSelfLocked()
+            return
+        }
+        if (desiredSelections.isNotEmpty()) {
+            CoreBridge.applyOutboundSelections(desiredSelections)
+        }
+
+        registerNetworkCallback()
+        controller.onServiceStarted(activeProfileId, sessionTitle)
+        controller.refreshRuntimeGroups()
+        updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
+        startMonitoringLoop(activeProfileId)
+        HacBoxTileService.requestTileRefresh(this)
+    }
+
+    private fun buildTunInterface(
+        settings: AppSettings,
+        sessionName: String,
+        validAllowedPackages: List<String> = emptyList(),
+        tunIpv6Enabled: Boolean = settings.ipv6Enabled,
+    ): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession("HacBox - $sessionName")
+            .setMtu(settings.tunMtu.coerceIn(1280, 9000))
+            .addAddress("172.19.0.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("172.19.0.2")
+
+        if (tunIpv6Enabled) {
+            builder.addAddress("fdfe:dcba:9876::1", 126)
+            builder.addRoute("::", 0)
+            // Single IPv4 TUN DNS 172.19.0.2 serves both A & AAAA inside sing-box (aligned with NekoBox),
+            // avoiding Android dual-DNS duplicate queries; add IPv6 DNS only in IPv6-only mode.
+            if (settings.ipv6Mode == Ipv6Mode.ONLY) {
+                builder.addDnsServer("fdfe:dcba:9876::2")
+            }
+        }
+
+        // NekoBox bypassLan: exclude common private LAN subnets directly at Android TUN layer on Android 13+
+        // (keeping 172.19.0.0/30, 198.18.0.0/15, fc00::/18 FakeIP & fdfe:dcba:9876::/126 intact for TUN!).
+        if (settings.bypassLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val lanPrefixesV4 = listOf(
+                "10.0.0.0" to 8,
+                "100.64.0.0" to 10,
+                "169.254.0.0" to 16,
+                "192.168.0.0" to 16,
+                "224.0.0.0" to 4,
+            )
+            lanPrefixesV4.forEach { (addr, prefixLen) ->
+                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefixLen)) }
+            }
+            if (tunIpv6Enabled) {
+                // Only exclude link-local fe80::/10 at OS TUN layer; NEVER exclude fc00::/7 because
+                // fc00::/7 overlaps both sing-box IPv6 FakeIP (fc00::/18) and our TUN address (fdfe::/126).
+                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10)) }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+            if (settings.appendHttpProxy) {
+                runCatching {
+                    // Bypass domestic apps/WebViews (aligned with FlClash defaultBypassDomain) & LAN ranges
+                    // so Android System WebView (e.g. JD / Zhihu) never breaks behind local HTTP proxy.
+                    builder.setHttpProxy(
+                        ProxyInfo.buildDirectProxy(
+                            "127.0.0.1",
+                            settings.mixedPort,
+                            DEFAULT_HTTP_PROXY_BYPASS_DOMAINS,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // Per-app proxy logic (NekoBox-compatible bypass & allowlist modes)
+        if (settings.perAppEnabled) {
+            if (settings.perAppBypassMode) {
+                // Bypass selected apps + always bypass HacBox itself
+                runCatching { builder.addDisallowedApplication(packageName) }
+                settings.perAppPackages.forEach { pkg ->
+                    runCatching { builder.addDisallowedApplication(pkg) }
+                }
+            } else {
+                // Proxy ONLY validated installed apps (empty list handled before TUN creation)
+                validAllowedPackages.forEach { pkg ->
+                    runCatching { builder.addAllowedApplication(pkg) }
+                }
+            }
+        } else {
+            runCatching { builder.addDisallowedApplication(packageName) }
+        }
+
+        return runCatching { builder.establish() }.getOrNull()
+    }
+
+    private fun startMonitoringLoop(profileId: Long) {
+        monitorJob?.cancel()
+        monitorJob = serviceScope.launch {
+            var lastProxyUp = 0L
+            var lastProxyDown = 0L
+            var lastDirectUp = 0L
+            var lastDirectDown = 0L
+            var lastUpdaterDirectDown = app.updates.directDownloadBytes.get()
+            var lastTickMs = SystemClock.elapsedRealtime()
+            var lastDbFlushMs = lastTickMs
+            var pendingProfileUp = 0L
+            var pendingProfileDown = 0L
+            var lastNotifProxyLine: String? = null
+            var lastNotifDirectLine: String? = null
+            var lastNotifTotalSub: String? = null
+            var wasScreenInteractive = isScreenInteractive
+            try {
+                while (isActive) {
+                    val interactive = isScreenInteractive
+                    if (!interactive) {
+                        // Screen is off: flush any pending DB traffic once, then sleep without
+                        // polling stats or posting NotificationManager Binder IPCs until wake.
+                        if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
+                            app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                            pendingProfileUp = 0L
+                            pendingProfileDown = 0L
+                            lastDbFlushMs = SystemClock.elapsedRealtime()
+                        }
+                        wasScreenInteractive = false
+                        withTimeoutOrNull(SCREEN_OFF_HEARTBEAT_MS) {
+                            monitorWakeSignal.receive()
+                        }
+                        if (!CoreBridge.isRunning()) {
+                            break
+                        }
+                        continue
+                    }
+
+                    if (!wasScreenInteractive) {
+                        // Screen just woke up: reset dt baseline to avoid averaging screen-off traffic
+                        // into a fake speed spike, and refresh UI + notification immediately.
+                        wasScreenInteractive = true
+                        val wakeStats = CoreBridge.getStats()
+                        if (wakeStats.running) {
+                            val offProxyUp = (wakeStats.proxyUplinkTotal - lastProxyUp).coerceAtLeast(0L)
+                            val offProxyDown = (wakeStats.proxyDownlinkTotal - lastProxyDown).coerceAtLeast(0L)
+                            if (profileId > 0L && (offProxyUp > 0L || offProxyDown > 0L)) {
+                                pendingProfileUp += offProxyUp
+                                pendingProfileDown += offProxyDown
+                            }
+                            lastProxyUp = wakeStats.proxyUplinkTotal
+                            lastProxyDown = wakeStats.proxyDownlinkTotal
+                            lastDirectUp = wakeStats.directUplinkTotal
+                            lastDirectDown = wakeStats.directDownlinkTotal
+                            lastUpdaterDirectDown = app.updates.directDownloadBytes.get()
+                            lastTickMs = SystemClock.elapsedRealtime()
+                            val wakeConns = if (app.coreController.hasConnectionObservers()) {
+                                CoreBridge.getConnections()
+                            } else {
+                                null
+                            }
+                            app.coreController.onMonitorTick(
+                                stats = wakeStats,
+                                proxyUpRate = 0L,
+                                proxyDownRate = 0L,
+                                directUpRate = 0L,
+                                directDownRate = 0L,
+                                connections = wakeConns,
+                            )
+                            val wakeNotifTotalDown = wakeStats.downlinkTotal + lastUpdaterDirectDown
+                            val pLine = "$cachedProxyLabel  ↑ ${FormatUtils.formatSpeed(0L)}  ↓ ${FormatUtils.formatSpeed(0L)}"
+                            val dLine = "$cachedDirectLabel  ↑ ${FormatUtils.formatSpeed(0L)}  ↓ ${FormatUtils.formatSpeed(0L)}"
+                            val tSub = "↑ ${FormatUtils.formatBytes(wakeStats.uplinkTotal)}  ↓ ${FormatUtils.formatBytes(wakeNotifTotalDown)}"
+                            if (pLine != lastNotifProxyLine || dLine != lastNotifDirectLine || tSub != lastNotifTotalSub) {
+                                lastNotifProxyLine = pLine
+                                lastNotifDirectLine = dLine
+                                lastNotifTotalSub = tSub
+                                postTrafficNotification(pLine, dLine, tSub)
+                            }
+                        }
+                    }
+
+                    val inForeground = app.coreController.isAppForeground()
+                    if (inForeground) {
+                        delay(FG_POLL_INTERVAL_MS)
+                    } else {
+                        // Background with screen on: 2s cadence cuts wakeups & IPC in half while
+                        // still waking instantly when returning to foreground or turning screen off.
+                        withTimeoutOrNull(BG_SCREEN_ON_POLL_INTERVAL_MS) {
+                            monitorWakeSignal.receive()
+                        }
+                    }
+                    if (!isScreenInteractive) {
+                        continue
+                    }
+                    if (!CoreBridge.isRunning()) {
+                        break
+                    }
+                    val stats = CoreBridge.getStats()
+                    // Guard against transient empty/default snapshots so last* counters never reset to 0 and spike.
+                    if (!stats.running) {
+                        continue
+                    }
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val dtMs = (nowMs - lastTickMs).coerceAtLeast(100L)
+                    lastTickMs = nowMs
+
+                    val updaterDirectDown = app.updates.directDownloadBytes.get()
+                    val updaterDirectDelta = (updaterDirectDown - lastUpdaterDirectDown).coerceAtLeast(0L)
+                    lastUpdaterDirectDown = updaterDirectDown
+
+                    val proxyUpDelta = (stats.proxyUplinkTotal - lastProxyUp).coerceAtLeast(0L)
+                    val proxyDownDelta = (stats.proxyDownlinkTotal - lastProxyDown).coerceAtLeast(0L)
+                    val directUpDelta = (stats.directUplinkTotal - lastDirectUp).coerceAtLeast(0L)
+                    val directDownDelta = (stats.directDownlinkTotal - lastDirectDown).coerceAtLeast(0L)
+                    lastProxyUp = stats.proxyUplinkTotal
+                    lastProxyDown = stats.proxyDownlinkTotal
+                    lastDirectUp = stats.directUplinkTotal
+                    lastDirectDown = stats.directDownlinkTotal
+
+                    val proxyUpRate = (proxyUpDelta * 1000L) / dtMs
+                    val proxyDownRate = (proxyDownDelta * 1000L) / dtMs
+                    val directUpRate = (directUpDelta * 1000L) / dtMs
+                    val directDownRate = (directDownDelta * 1000L) / dtMs
+                    val updaterDirectRate = (updaterDirectDelta * 1000L) / dtMs
+
+                    // Only marshal full connection snapshots across Go/JNI when Connections UI is open.
+                    val conns = if (app.coreController.hasConnectionObservers()) {
+                        CoreBridge.getConnections()
+                    } else {
+                        null
+                    }
+                    app.coreController.onMonitorTick(
+                        stats = stats,
+                        proxyUpRate = proxyUpRate,
+                        proxyDownRate = proxyDownRate,
+                        directUpRate = directUpRate,
+                        directDownRate = directDownRate,
+                        connections = conns,
+                    )
+
+                    if (profileId > 0L) {
+                        pendingProfileUp += proxyUpDelta
+                        pendingProfileDown += proxyDownDelta
+                        val pendingTotal = pendingProfileUp + pendingProfileDown
+                        if (pendingTotal > 0L &&
+                            (nowMs - lastDbFlushMs >= TRAFFIC_DB_FLUSH_INTERVAL_MS || pendingTotal >= TRAFFIC_DB_FLUSH_BYTES)
+                        ) {
+                            app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                            pendingProfileUp = 0L
+                            pendingProfileDown = 0L
+                            lastDbFlushMs = nowMs
+                        }
+                    }
+
+                    val notifDirectDown = directDownRate + updaterDirectRate
+                    val notifTotalDown = stats.downlinkTotal + updaterDirectDown
+                    val proxyLine = "$cachedProxyLabel  ↑ ${FormatUtils.formatSpeed(proxyUpRate)}  ↓ ${FormatUtils.formatSpeed(proxyDownRate)}"
+                    val directLine = "$cachedDirectLabel  ↑ ${FormatUtils.formatSpeed(directUpRate)}  ↓ ${FormatUtils.formatSpeed(notifDirectDown)}"
+                    val totalSub = "↑ ${FormatUtils.formatBytes(stats.uplinkTotal)}  ↓ ${FormatUtils.formatBytes(notifTotalDown)}"
+                    if (proxyLine != lastNotifProxyLine ||
+                        directLine != lastNotifDirectLine ||
+                        totalSub != lastNotifTotalSub
+                    ) {
+                        lastNotifProxyLine = proxyLine
+                        lastNotifDirectLine = directLine
+                        lastNotifTotalSub = totalSub
+                        postTrafficNotification(proxyLine, directLine, totalSub)
+                    }
+                }
+            } finally {
+                if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
+                    withContext(NonCancellable) {
+                        runCatching {
+                            app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun stopCoreAndSelf() = coreOpMutex.withLock {
+        stopCoreAndSelfLocked()
+    }
+
+    private fun stopCoreAndSelfLocked() {
+        unregisterNetworkCallback()
+        ipv6ReloadJob?.cancel()
+        ipv6ReloadJob = null
+        monitorJob?.cancel()
+        monitorJob = null
+        CoreBridge.stop()
+        CoreBridge.setPlatform(null)
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+        app.coreController.onServiceStopped()
+        HacBoxTileService.requestTileRefresh(this)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun isPhysicalInternetNetwork(cm: ConnectivityManager?, network: Network?): Boolean {
+        if (cm == null || network == null) return false
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return false
+        return !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolvePhysicalInternetNetwork(cm: ConnectivityManager?): Network? {
+        if (cm == null) return null
+        activeUnderlyingNetwork?.takeIf { isPhysicalInternetNetwork(cm, it) }?.let { return it }
+        cm.activeNetwork?.takeIf { isPhysicalInternetNetwork(cm, it) }?.let { return it }
+        val candidates = runCatching { cm.allNetworks.filter { isPhysicalInternetNetwork(cm, it) } }
+            .getOrDefault(emptyList())
+        return candidates.firstOrNull { net ->
+            runCatching {
+                cm.getNetworkCapabilities(net)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            }.getOrDefault(false)
+        } ?: candidates.firstOrNull()
+    }
+
+    /**
+     * Zero-packet kernel IPv6 route lookup using the exact VpnService.protect() path that
+     * sing-box's outbound/direct uses. UDP connect() sends nothing over the wire and finishes
+     * in sub-millisecond time; ENETUNREACH immediately flags IPv4-only / unreachable IPv6 FIBs.
+     */
+    private fun canRouteProtectedIpv6(vpnActive: Boolean): Boolean {
+        var sock: DatagramSocket? = null
+        return try {
+            sock = DatagramSocket(null)
+            sock.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
+            if (vpnActive && !protect(sock)) {
+                return false
+            }
+            sock.connect(InetSocketAddress(InetAddress.getByName("2400:3200::1"), 53))
+            sock.isConnected && isGlobalUnicastIpv6(sock.localAddress)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
+    private fun probeUnderlyingIpv6(
+        cm: ConnectivityManager?,
+        network: Network?,
+        knownLinkProperties: LinkProperties? = null,
+    ): Boolean {
+        val target = network?.takeIf { isPhysicalInternetNetwork(cm, it) }
+            ?: resolvePhysicalInternetNetwork(cm)
+            ?: return false
+        val lp = knownLinkProperties ?: runCatching { cm?.getLinkProperties(target) }.getOrNull()
+        if (!hasGlobalIpv6Connectivity(lp)) return false
+        return canRouteProtectedIpv6(vpnActive = tunPfd != null)
+    }
+
+    private fun scheduleIpv6AdaptationIfNeeded(
+        cm: ConnectivityManager,
+        network: Network,
+        knownLinkProperties: LinkProperties? = null,
+    ) {
+        val mode = activeCoreIpv6Mode
+        if (mode != Ipv6Mode.ENABLE && mode != Ipv6Mode.PREFER) return
+        val probed = probeUnderlyingIpv6(cm, network, knownLinkProperties)
+        if (probed == lastUnderlyingIpv6) {
+            ipv6ReloadJob?.cancel()
+            ipv6ReloadJob = null
+            return
+        }
+        ipv6ReloadJob?.cancel()
+        ipv6ReloadJob = serviceScope.launch {
+            delay(IPV6_ADAPT_DEBOUNCE_MS)
+            if (!isActive || !CoreBridge.isRunning()) return@launch
+            val latestNet = resolvePhysicalInternetNetwork(cm)
+            val confirmed = probeUnderlyingIpv6(cm, latestNet)
+            if (confirmed != lastUnderlyingIpv6) {
+                CoreBridge.appendLog(
+                    4,
+                    "network: underlying IPv6 changed $lastUnderlyingIpv6 -> $confirmed, adapting TUN/DNS",
+                )
+                startOrReloadCore()
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        unregisterNetworkCallback()
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        activeUnderlyingNetwork = null
+        hasSeenInitialUnderlyingNetwork = false
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (!isPhysicalInternetNetwork(cm, network)) return
+                val prev = activeUnderlyingNetwork
+                activeUnderlyingNetwork = network
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
+                val hadInitial = hasSeenInitialUnderlyingNetwork
+                hasSeenInitialUnderlyingNetwork = true
+                CoreBridge.networkWake()
+                // Flush sing-box DNS/idle pools on actual network switches or offline -> online recovery,
+                // never on the initial registration callback.
+                if (hadInitial && prev != network) {
+                    CoreBridge.resetNetwork()
+                    app.coreController.onHostNetworkChanged("vpn-underlying-switch")
+                }
+                scheduleIpv6AdaptationIfNeeded(cm, network)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                if (!isPhysicalInternetNetwork(cm, network)) return
+                if (activeUnderlyingNetwork == null) {
+                    activeUnderlyingNetwork = network
+                    runCatching { setUnderlyingNetworks(arrayOf(network)) }
+                }
+                if (activeUnderlyingNetwork == network) {
+                    scheduleIpv6AdaptationIfNeeded(cm, network, linkProperties)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (activeUnderlyingNetwork == network) {
+                    activeUnderlyingNetwork = null
+                    runCatching { setUnderlyingNetworks(null) }
+                    CoreBridge.networkPause()
+                    CoreBridge.resetNetwork()
+                    app.coreController.onHostNetworkChanged("vpn-underlying-lost")
+                }
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        ipv6ReloadJob?.cancel()
+        ipv6ReloadJob = null
+        val cb = networkCallback ?: return
+        val cm = getSystemService(ConnectivityManager::class.java)
+        runCatching { cm?.unregisterNetworkCallback(cb) }
+        networkCallback = null
+        activeUnderlyingNetwork = null
+        hasSeenInitialUnderlyingNetwork = false
+    }
+
+    // ---- AndroidPlatform callbacks from Go libcore ----
+
+    override fun protectFd(fd: Int): Boolean = protect(fd)
+
+    override fun findConnectionOwner(
+        ipProtocol: Int,
+        sourceAddress: String,
+        sourcePort: Int,
+        destinationAddress: String,
+        destinationPort: Int,
+    ): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
+        return runCatching {
+            val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java) ?: return -1
+            cm.getConnectionOwnerUid(
+                ipProtocol,
+                InetSocketAddress(sourceAddress, sourcePort),
+                InetSocketAddress(destinationAddress, destinationPort),
+            )
+        }.getOrDefault(-1)
+    }
+
+    override fun packageNameByUid(uid: Int): String {
+        if (uid < 0) return ""
+        uidPackageCache[uid]?.let { return it }
+        val resolved = runCatching {
+            packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty()
+        }.getOrDefault("")
+        if (uidPackageCache.size > 512) {
+            uidPackageCache.clear()
+        }
+        if (resolved.isNotEmpty()) {
+            uidPackageCache[uid] = resolved
+        }
+        return resolved
+    }
+
+    override fun onLog(level: Int, message: String) {
+        app.coreController.appendLog(level, message)
+    }
+
+    // ---- Foreground Notification ----
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.vpn_notification_channel),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                setShowBadge(false)
+                description = "Persistent status notification for HacBox VPN tunnel"
+            }
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(
+        title: String,
+        contentText: String,
+        bigText: String? = null,
+        subText: String? = null,
+    ): Notification {
+        val openIntent = cachedOpenPendingIntent ?: PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        ).also { cachedOpenPendingIntent = it }
+        val stopIntent = cachedStopPendingIntent ?: PendingIntent.getService(
+            this,
+            1,
+            Intent(this, HacBoxVpnService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        ).also { cachedStopPendingIntent = it }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_qs_tile)
+            .setColor(0xFF007AFF.toInt())
+            .setContentTitle(title)
+            .setContentText(contentText)
+            .apply {
+                if (!bigText.isNullOrBlank()) {
+                    setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
+                }
+                if (!subText.isNullOrBlank()) {
+                    setSubText(subText)
+                }
+            }
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(openIntent)
+            .addAction(0, cachedDisconnectLabel, stopIntent)
+            .build()
+    }
+
+    private fun promoteToForeground(text: String) {
+        val notification = buildNotification(title = "HacBox", contentText = text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    /**
+     * NekoBox-aligned live notification showing both Proxy & Direct uplink/downlink speeds
+     * plus total session traffic in subText.
+     */
+    private fun updateTrafficNotification(
+        proxyUpRate: Long,
+        proxyDownRate: Long,
+        directUpRate: Long,
+        directDownRate: Long,
+        totalUp: Long,
+        totalDown: Long,
+    ) {
+        val proxyLine = "$cachedProxyLabel  ↑ ${FormatUtils.formatSpeed(proxyUpRate)}  ↓ ${FormatUtils.formatSpeed(proxyDownRate)}"
+        val directLine = "$cachedDirectLabel  ↑ ${FormatUtils.formatSpeed(directUpRate)}  ↓ ${FormatUtils.formatSpeed(directDownRate)}"
+        val totalSub = "↑ ${FormatUtils.formatBytes(totalUp)}  ↓ ${FormatUtils.formatBytes(totalDown)}"
+        postTrafficNotification(proxyLine, directLine, totalSub)
+    }
+
+    private fun postTrafficNotification(
+        proxyLine: String,
+        directLine: String,
+        totalSub: String,
+    ) {
+        val detail = "$proxyLine\n$directLine"
+        val nm = cachedNotificationManager ?: getSystemService(NotificationManager::class.java) ?: return
+        nm.notify(
+            NOTIFICATION_ID,
+            buildNotification(
+                title = activeNotificationTitle,
+                contentText = proxyLine,
+                bigText = detail,
+                subText = totalSub,
+            ),
+        )
+    }
+}

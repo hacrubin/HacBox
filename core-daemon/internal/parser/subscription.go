@@ -1,0 +1,1036 @@
+package parser
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"gopkg.in/yaml.v3"
+)
+
+type SubscriptionUserInfo struct {
+	Upload   int64
+	Download int64
+	Total    int64
+	ExpireMs int64
+}
+
+type SubscriptionFetchResult struct {
+	Title    string
+	UserInfo SubscriptionUserInfo
+	Proxies  []ParsedProxy
+	RawBody  string
+}
+
+func FetchSubscription(ctx context.Context, rawURL string, proxyPort int) (*SubscriptionFetchResult, error) {
+	transport := &http.Transport{
+		Proxy: nil,
+	}
+	if proxyPort > 0 {
+		if pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort)); err == nil {
+			transport.Proxy = http.ProxyURL(pu)
+		}
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   25 * time.Second,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "clash-verge/v2.2.3 mihomo/1.19 sing-box/1.14.6 HacBox/0.2.3")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("subscription HTTP %d", resp.StatusCode)
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	rawBody := string(bodyBytes)
+	proxies := ParseSubscriptionContent(rawBody)
+	if len(proxies) == 0 && !strings.Contains(rawBody, "proxy-providers:") && !strings.Contains(rawBody, "proxy-groups:") {
+		return nil, fmt.Errorf("no valid proxy nodes found in subscription")
+	}
+	title := extractSubscriptionTitle(resp.Header, rawURL)
+	userInfo := ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo"))
+	return &SubscriptionFetchResult{
+		Title:    title,
+		UserInfo: userInfo,
+		Proxies:  proxies,
+		RawBody:  rawBody,
+	}, nil
+}
+
+func ParseUserInfoHeader(raw string) SubscriptionUserInfo {
+	var info SubscriptionUserInfo
+	for _, part := range strings.Split(raw, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "upload":
+			info.Upload = n
+		case "download":
+			info.Download = n
+		case "total":
+			info.Total = n
+		case "expire":
+			if n > 0 && n < 10_000_000_000 {
+				info.ExpireMs = n * 1000
+			} else {
+				info.ExpireMs = n
+			}
+		}
+	}
+	return info
+}
+
+func extractSubscriptionTitle(h http.Header, rawURL string) string {
+	if v := strings.TrimSpace(h.Get("Profile-Title")); v != "" {
+		if strings.HasPrefix(v, "base64:") {
+			if dec, err := decodeBase64Flexible(strings.TrimPrefix(v, "base64:")); err == nil && strings.TrimSpace(dec) != "" {
+				return strings.TrimSpace(dec)
+			}
+		}
+		return v
+	}
+	if cd := h.Get("Content-Disposition"); cd != "" {
+		reUTF8 := regexp.MustCompile(`(?i)filename\*=UTF-8''([^;\r\n]+)`)
+		if m := reUTF8.FindStringSubmatch(cd); len(m) == 2 {
+			if dec := percentDecode(m[1]); dec != "" {
+				return trimSubExt(dec)
+			}
+		}
+		rePlain := regexp.MustCompile(`(?i)filename="?([^";\r\n]+)"?`)
+		if m := rePlain.FindStringSubmatch(cd); len(m) == 2 {
+			if dec := percentDecode(m[1]); dec != "" {
+				return trimSubExt(dec)
+			}
+		}
+	}
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		return u.Hostname()
+	}
+	return "Subscription"
+}
+
+func trimSubExt(s string) string {
+	for _, ext := range []string{".yaml", ".yml", ".json", ".txt", ".conf"} {
+		if strings.HasSuffix(strings.ToLower(s), ext) {
+			return s[:len(s)-len(ext)]
+		}
+	}
+	return s
+}
+
+func ParseSubscriptionContent(raw string) []ParsedProxy {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var out []ParsedProxy
+
+	// 1. JSON (sing-box config or SIP008 array)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		if res := parseJSONPayload(trimmed); len(res) > 0 {
+			return deduplicateNames(res)
+		}
+	}
+
+	// 2. WireGuard INI .conf
+	if strings.Contains(trimmed, "[Interface]") && strings.Contains(trimmed, "[Peer]") {
+		if wg, ok := parseWireGuardConf(trimmed); ok {
+			return []ParsedProxy{*wg}
+		}
+	}
+
+	// 3. Clash / Mihomo YAML
+	if strings.Contains(trimmed, "proxies:") {
+		if res := parseClashYAML(trimmed); len(res) > 0 {
+			return deduplicateNames(res)
+		}
+	}
+
+	// 4. Plain multi-line share links
+	for _, line := range strings.Split(trimmed, "\n") {
+		if p, ok := ParseShareLink(line); ok {
+			out = append(out, *p)
+		}
+	}
+	if len(out) > 0 {
+		return deduplicateNames(out)
+	}
+
+	// 5. Base64-encoded share links or Clash YAML
+	if dec, err := decodeBase64Flexible(trimmed); err == nil && strings.TrimSpace(dec) != "" && dec != trimmed {
+		if strings.Contains(dec, "proxies:") {
+			if res := parseClashYAML(dec); len(res) > 0 {
+				return deduplicateNames(res)
+			}
+		}
+		for _, line := range strings.Split(dec, "\n") {
+			if p, ok := ParseShareLink(line); ok {
+				out = append(out, *p)
+			}
+		}
+		if len(out) > 0 {
+			return deduplicateNames(out)
+		}
+	}
+
+	return nil
+}
+
+func parseJSONPayload(trimmed string) []ParsedProxy {
+	// SIP008 array
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+			var out []ParsedProxy
+			for _, item := range arr {
+				server := strVal(item["server"])
+				port := intVal(item["server_port"], 0)
+				method := strVal(item["method"])
+				pass := strVal(item["password"])
+				if server == "" || port <= 0 || method == "" {
+					continue
+				}
+				cfg := model.DefaultProxyConfig()
+				cfg.Protocol = model.ProtocolShadowsocks
+				cfg.Server = server
+				cfg.ServerPort = port
+				cfg.Method = normalizeSsCipher(method)
+				cfg.Password = pass
+				cfg.Plugin = strVal(item["plugin"])
+				cfg.PluginOpts = strVal(item["plugin_opts"])
+				name := firstNonEmpty(strVal(item["remarks"]), fmt.Sprintf("SS %s:%d", server, port))
+				out = append(out, ParsedProxy{Name: name, Config: cfg})
+			}
+			return out
+		}
+	}
+	// sing-box or V2Ray / Xray config JSON
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return nil
+	}
+	var out []ParsedProxy
+	if eps, ok := doc["endpoints"].([]any); ok {
+		for _, epRaw := range eps {
+			ep, ok := epRaw.(map[string]any)
+			if !ok || !strings.EqualFold(strVal(ep["type"]), "wireguard") {
+				continue
+			}
+			if p, ok := parseSingBoxWireGuard(ep); ok {
+				out = append(out, *p)
+			}
+		}
+	}
+	if obs, ok := doc["outbounds"].([]any); ok {
+		for _, obRaw := range obs {
+			ob, ok := obRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if p, ok := parseSingBoxOutbound(ob); ok {
+				out = append(out, *p)
+				continue
+			}
+			if v2Nodes := parseV2RayOutbound(ob); len(v2Nodes) > 0 {
+				out = append(out, v2Nodes...)
+			}
+		}
+	}
+	// Only wrap as Custom sing-box when the JSON actually uses sing-box schema (never V2Ray/Xray config JSON).
+	if len(out) == 0 && (doc["inbounds"] != nil || doc["outbounds"] != nil) && !isIncompatibleV2RayJSON(doc) {
+		cfg := model.DefaultProxyConfig()
+		cfg.Protocol = model.ProtocolCustom
+		cfg.RawSingBoxJson = trimmed
+		out = append(out, ParsedProxy{Name: "Custom sing-box", Config: cfg})
+	}
+	return out
+}
+
+// isIncompatibleV2RayJSON detects V2Ray / Xray full config JSONs (e.g. log.loglevel, routing,
+// protocol-keyed outbounds/inbounds) that sing-box rejects if stored verbatim as ProtocolCustom.
+func isIncompatibleV2RayJSON(doc map[string]any) bool {
+	if logMap, ok := doc["log"].(map[string]any); ok {
+		if _, hasLogLevel := logMap["loglevel"]; hasLogLevel {
+			return true
+		}
+	}
+	if _, hasRouting := doc["routing"]; hasRouting {
+		if _, hasRoute := doc["route"]; !hasRoute {
+			return true
+		}
+	}
+	for _, key := range []string{"outbounds", "inbounds"} {
+		if arr, ok := doc[key].([]any); ok {
+			for _, elem := range arr {
+				m, ok := elem.(map[string]any)
+				if !ok {
+					continue
+				}
+				if strVal(m["protocol"]) != "" && strVal(m["type"]) == "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// parseV2RayOutbound extracts individual proxy nodes from V2Ray / Xray JSON outbounds
+// (vless, vmess, trojan, shadowsocks, socks, http) along with streamSettings TLS/Reality/transport.
+func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
+	proto := strings.ToLower(strVal(ob["protocol"]))
+	switch proto {
+	case "", "freedom", "blackhole", "dns", "loopback", "direct", "block":
+		return nil
+	}
+	settings, _ := ob["settings"].(map[string]any)
+	if settings == nil {
+		return nil
+	}
+	tag := strVal(ob["tag"])
+	stream, _ := ob["streamSettings"].(map[string]any)
+
+	applyStream := func(cfg *model.ProxyConfig) {
+		if stream == nil {
+			return
+		}
+		sec := strings.ToLower(strVal(stream["security"]))
+		switch sec {
+		case "tls":
+			cfg.TlsEnabled = true
+			if tlsMap, ok := stream["tlsSettings"].(map[string]any); ok {
+				cfg.Sni = firstNonEmpty(strVal(tlsMap["serverName"]), cfg.Sni)
+				cfg.AllowInsecure = boolVal(tlsMap["allowInsecure"])
+				if alpn := anyToStringSlice(tlsMap["alpn"]); len(alpn) > 0 {
+					cfg.Alpn = alpn
+				}
+				cfg.UtlsFingerprint = firstNonEmpty(strVal(tlsMap["fingerprint"]), cfg.UtlsFingerprint)
+			}
+		case "reality":
+			cfg.TlsEnabled = true
+			cfg.RealityEnabled = true
+			if realMap, ok := stream["realitySettings"].(map[string]any); ok {
+				cfg.Sni = firstNonEmpty(strVal(realMap["serverName"]), cfg.Sni)
+				cfg.UtlsFingerprint = firstNonEmpty(strVal(realMap["fingerprint"]), cfg.UtlsFingerprint)
+				cfg.RealityPublicKey = strVal(realMap["publicKey"])
+				cfg.RealityShortId = strVal(realMap["shortId"])
+			}
+		}
+
+		netType := strings.ToLower(strVal(stream["network"]))
+		cfg.Transport = normalizeTransport(netType)
+		switch cfg.Transport {
+		case "ws":
+			if wsMap, ok := stream["wsSettings"].(map[string]any); ok {
+				cfg.TransportPath = strVal(wsMap["path"])
+				if h := strVal(wsMap["host"]); h != "" {
+					cfg.TransportHost = h
+				} else if hdrs, ok := wsMap["headers"].(map[string]any); ok {
+					cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
+				}
+			}
+		case "grpc":
+			if grpcMap, ok := stream["grpcSettings"].(map[string]any); ok {
+				cfg.GrpcServiceName = strVal(grpcMap["serviceName"])
+			}
+		case "httpupgrade":
+			if upMap, ok := stream["httpupgradeSettings"].(map[string]any); ok {
+				cfg.TransportPath = strVal(upMap["path"])
+				cfg.TransportHost = strVal(upMap["host"])
+			}
+		case "http":
+			if httpMap, ok := stream["httpSettings"].(map[string]any); ok {
+				cfg.TransportPath = strVal(httpMap["path"])
+				if hs := anyToStringSlice(httpMap["host"]); len(hs) > 0 {
+					cfg.TransportHost = hs[0]
+				}
+			}
+		}
+	}
+
+	var out []ParsedProxy
+	switch proto {
+	case "vless", "vmess":
+		vnext, _ := settings["vnext"].([]any)
+		for _, vnRaw := range vnext {
+			vn, ok := vnRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			server := strVal(vn["address"])
+			port := intVal(vn["port"], 443)
+			if server == "" {
+				continue
+			}
+			users, _ := vn["users"].([]any)
+			for _, uRaw := range users {
+				u, ok := uRaw.(map[string]any)
+				if !ok {
+					continue
+				}
+				uuid := strVal(u["id"])
+				if uuid == "" {
+					continue
+				}
+				cfg := model.DefaultProxyConfig()
+				cfg.Server = server
+				cfg.ServerPort = port
+				cfg.UUID = uuid
+				if proto == "vless" {
+					cfg.Protocol = model.ProtocolVLESS
+					cfg.Flow = normalizeVlessFlow(strVal(u["flow"]))
+					cfg.PacketEncoding = "xudp"
+				} else {
+					cfg.Protocol = model.ProtocolVMESS
+					cfg.Security = firstNonEmpty(strVal(u["security"]), "auto")
+					cfg.AlterID = intVal(u["alterId"], 0)
+				}
+				applyStream(&cfg)
+				name := firstNonEmpty(tag, fmt.Sprintf("%s %s:%d", strings.ToUpper(proto), server, port))
+				out = append(out, ParsedProxy{Name: name, Config: cfg})
+			}
+		}
+	case "trojan", "shadowsocks", "socks", "http":
+		servers, _ := settings["servers"].([]any)
+		for _, srvRaw := range servers {
+			srv, ok := srvRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			server := strVal(srv["address"])
+			port := intVal(srv["port"], 443)
+			if server == "" {
+				continue
+			}
+			cfg := model.DefaultProxyConfig()
+			cfg.Server = server
+			cfg.ServerPort = port
+			switch proto {
+			case "trojan":
+				cfg.Protocol = model.ProtocolTrojan
+				cfg.Password = strVal(srv["password"])
+				if cfg.Password == "" {
+					continue
+				}
+				cfg.TlsEnabled = true
+			case "shadowsocks":
+				cfg.Protocol = model.ProtocolShadowsocks
+				cfg.Method = normalizeSsCipher(strVal(srv["method"]))
+				cfg.Password = strVal(srv["password"])
+			case "socks":
+				cfg.Protocol = model.ProtocolSOCKS5
+				if us, ok := srv["users"].([]any); ok && len(us) > 0 {
+					if u, ok := us[0].(map[string]any); ok {
+						cfg.Username = strVal(u["user"])
+						cfg.Password = strVal(u["pass"])
+					}
+				}
+			case "http":
+				cfg.Protocol = model.ProtocolHTTP
+				if us, ok := srv["users"].([]any); ok && len(us) > 0 {
+					if u, ok := us[0].(map[string]any); ok {
+						cfg.Username = strVal(u["user"])
+						cfg.Password = strVal(u["pass"])
+					}
+				}
+			}
+			applyStream(&cfg)
+			name := firstNonEmpty(tag, fmt.Sprintf("%s %s:%d", strings.ToUpper(proto), server, port))
+			out = append(out, ParsedProxy{Name: name, Config: cfg})
+		}
+	}
+	return out
+}
+
+func parseSingBoxWireGuard(ep map[string]any) (*ParsedProxy, bool) {
+	peers, _ := ep["peers"].([]any)
+	if len(peers) == 0 {
+		return nil, false
+	}
+	peer, ok := peers[0].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	server := strVal(peer["address"])
+	port := intVal(peer["port"], 51820)
+	if server == "" {
+		return nil, false
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolWireGuard
+	cfg.Server = server
+	cfg.ServerPort = port
+	cfg.WgPrivateKey = strVal(ep["private_key"])
+	cfg.WgPeerPublicKey = strVal(peer["public_key"])
+	cfg.WgPreSharedKey = strVal(peer["pre_shared_key"])
+	cfg.WgMtu = intVal(ep["mtu"], 1280)
+	if addrs := anyToStringSlice(ep["address"]); len(addrs) > 0 {
+		cfg.WgLocalAddresses = addrs
+	}
+	name := firstNonEmpty(strVal(ep["tag"]), fmt.Sprintf("WG %s:%d", server, port))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
+	t := strings.ToLower(strVal(ob["type"]))
+	switch t {
+	case "direct", "block", "dns", "selector", "urltest", "":
+		return nil, false
+	}
+	server := strVal(ob["server"])
+	port := intVal(ob["server_port"], 443)
+	if server == "" {
+		return nil, false
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Server = server
+	cfg.ServerPort = port
+	name := firstNonEmpty(strVal(ob["tag"]), fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port))
+
+	switch t {
+	case "vless":
+		cfg.Protocol = model.ProtocolVLESS
+		cfg.UUID = strVal(ob["uuid"])
+		cfg.Flow = normalizeVlessFlow(strVal(ob["flow"]))
+		cfg.PacketEncoding = firstNonEmpty(strVal(ob["packet_encoding"]), "xudp")
+	case "vmess":
+		cfg.Protocol = model.ProtocolVMESS
+		cfg.UUID = strVal(ob["uuid"])
+		cfg.Security = firstNonEmpty(strVal(ob["security"]), "auto")
+		cfg.AlterID = intVal(ob["alter_id"], 0)
+	case "shadowsocks":
+		cfg.Protocol = model.ProtocolShadowsocks
+		cfg.Method = normalizeSsCipher(strVal(ob["method"]))
+		cfg.Password = strVal(ob["password"])
+		cfg.Plugin = strVal(ob["plugin"])
+		cfg.PluginOpts = strVal(ob["plugin_opts"])
+	case "trojan":
+		cfg.Protocol = model.ProtocolTrojan
+		cfg.Password = strVal(ob["password"])
+		cfg.TlsEnabled = true
+	case "hysteria2":
+		cfg.Protocol = model.ProtocolHysteria2
+		cfg.Password = strVal(ob["password"])
+		cfg.UpMbps = intVal(ob["up_mbps"], 0)
+		cfg.DownMbps = intVal(ob["down_mbps"], 0)
+		cfg.ServerPorts = anyToStringSlice(ob["server_ports"])
+		cfg.HopInterval = strVal(ob["hop_interval"])
+		cfg.TlsEnabled = true
+		if obfs, ok := ob["obfs"].(map[string]any); ok {
+			cfg.ObfsType = strVal(obfs["type"])
+			cfg.ObfsPassword = strVal(obfs["password"])
+		}
+	case "hysteria":
+		cfg.Protocol = model.ProtocolHysteria
+		cfg.Password = firstNonEmpty(strVal(ob["auth_str"]), strVal(ob["auth"]))
+		cfg.UpMbps = intVal(ob["up_mbps"], parseMbps(strVal(ob["up"])))
+		cfg.DownMbps = intVal(ob["down_mbps"], parseMbps(strVal(ob["down"])))
+		if cfg.UpMbps <= 0 {
+			cfg.UpMbps = 50
+		}
+		if cfg.DownMbps <= 0 {
+			cfg.DownMbps = 100
+		}
+		cfg.ObfsPassword = strVal(ob["obfs"])
+		cfg.ServerPorts = anyToStringSlice(ob["server_ports"])
+		cfg.HopInterval = strVal(ob["hop_interval"])
+		cfg.TlsEnabled = true
+	case "anytls":
+		cfg.Protocol = model.ProtocolAnyTLS
+		cfg.Password = strVal(ob["password"])
+		cfg.IdleSessionCheckInterval = strVal(ob["idle_session_check_interval"])
+		cfg.IdleSessionTimeout = strVal(ob["idle_session_timeout"])
+		cfg.MinIdleSession = intVal(ob["min_idle_session"], 0)
+		cfg.TlsEnabled = true
+	case "shadowtls":
+		cfg.Protocol = model.ProtocolShadowTLS
+		ver := intVal(ob["version"], 3)
+		if ver < 1 || ver > 3 {
+			ver = 3
+		}
+		cfg.ProtocolVersion = ver
+		cfg.Password = strVal(ob["password"])
+		cfg.TlsEnabled = true
+	case "ssh":
+		cfg.Protocol = model.ProtocolSSH
+		cfg.Username = firstNonEmpty(strVal(ob["user"]), "root")
+		cfg.Password = strVal(ob["password"])
+		if pks := anyToStringSlice(ob["private_key"]); len(pks) > 0 {
+			cfg.SshPrivateKey = strings.Join(pks, "\n")
+		}
+		cfg.SshPrivateKeyPassphrase = strVal(ob["private_key_passphrase"])
+		cfg.SshHostKey = anyToStringSlice(ob["host_key"])
+		cfg.SshClientVersion = strVal(ob["client_version"])
+	case "snell":
+		cfg.Protocol = model.ProtocolSnell
+		ver := 4
+		if intVal(ob["version"], 4) == 6 {
+			ver = 6
+		}
+		cfg.ProtocolVersion = ver
+		cfg.Password = strVal(ob["psk"])
+		cfg.SnellUserKey = strVal(ob["userkey"])
+		cfg.SnellReuse = boolVal(ob["reuse"])
+		cfg.ObfsType = strVal(ob["obfs_mode"])
+		cfg.TransportHost = strVal(ob["obfs_host"])
+		cfg.SnellMode = strVal(ob["mode"])
+	case "tuic":
+		cfg.Protocol = model.ProtocolTUIC
+		cfg.UUID = strVal(ob["uuid"])
+		cfg.Password = strVal(ob["password"])
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
+		cfg.UdpRelayMode = firstNonEmpty(strVal(ob["udp_relay_mode"]), "native")
+		cfg.ZeroRttHandshake = boolVal(ob["zero_rtt_handshake"])
+		cfg.TlsEnabled = true
+	case "socks":
+		cfg.Protocol = model.ProtocolSOCKS5
+		cfg.Username = strVal(ob["username"])
+		cfg.Password = strVal(ob["password"])
+	case "http":
+		cfg.Protocol = model.ProtocolHTTP
+		cfg.Username = strVal(ob["username"])
+		cfg.Password = strVal(ob["password"])
+	default:
+		return nil, false
+	}
+
+	if tlsMap, ok := ob["tls"].(map[string]any); ok && boolVal(tlsMap["enabled"]) {
+		cfg.TlsEnabled = true
+		cfg.Sni = strVal(tlsMap["server_name"])
+		cfg.AllowInsecure = boolVal(tlsMap["insecure"])
+		cfg.Alpn = anyToStringSlice(tlsMap["alpn"])
+		if utlsMap, ok := tlsMap["utls"].(map[string]any); ok && boolVal(utlsMap["enabled"]) {
+			cfg.UtlsFingerprint = strVal(utlsMap["fingerprint"])
+		}
+		if realMap, ok := tlsMap["reality"].(map[string]any); ok && boolVal(realMap["enabled"]) {
+			cfg.RealityEnabled = true
+			cfg.RealityPublicKey = strVal(realMap["public_key"])
+			cfg.RealityShortId = strVal(realMap["short_id"])
+		}
+	}
+	if trMap, ok := ob["transport"].(map[string]any); ok {
+		cfg.Transport = normalizeTransport(strVal(trMap["type"]))
+		cfg.TransportPath = strVal(trMap["path"])
+		cfg.GrpcServiceName = strVal(trMap["service_name"])
+		if h := strVal(trMap["host"]); h != "" {
+			cfg.TransportHost = h
+		} else if hs := anyToStringSlice(trMap["host"]); len(hs) > 0 {
+			cfg.TransportHost = hs[0]
+		} else if hdrs, ok := trMap["headers"].(map[string]any); ok {
+			cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
+		}
+	}
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolWireGuard
+	section := ""
+	for _, line := range strings.Split(raw, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") {
+			continue
+		}
+		if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+			section = strings.ToLower(t)
+			continue
+		}
+		k, v, ok := strings.Cut(t, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		switch section {
+		case "[interface]":
+			switch k {
+			case "privatekey":
+				cfg.WgPrivateKey = v
+			case "address":
+				cfg.WgLocalAddresses = splitCSV(v)
+			case "mtu":
+				if m, err := strconv.Atoi(v); err == nil && m >= 1280 {
+					cfg.WgMtu = m
+				}
+			}
+		case "[peer]":
+			switch k {
+			case "publickey":
+				cfg.WgPeerPublicKey = v
+			case "presharedkey":
+				cfg.WgPreSharedKey = v
+			case "endpoint":
+				if h, pStr, err := splitHostPort(v); err == nil {
+					cfg.Server = h
+					cfg.ServerPort = parsePortOrDefault(pStr, 51820)
+				}
+			}
+		}
+	}
+	if cfg.Server == "" || cfg.WgPrivateKey == "" || cfg.WgPeerPublicKey == "" {
+		return nil, false
+	}
+	return &ParsedProxy{Name: fmt.Sprintf("WG %s:%d", cfg.Server, cfg.ServerPort), Config: cfg}, true
+}
+
+type clashDoc struct {
+	Proxies []map[string]any `yaml:"proxies"`
+	DNS     struct {
+		NameserverPolicy map[string]any `yaml:"nameserver-policy"`
+	} `yaml:"dns"`
+}
+
+func parseClashYAML(raw string) []ParsedProxy {
+	var doc clashDoc
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil || len(doc.Proxies) == 0 {
+		return nil
+	}
+	policy := extractClashNameserverPolicy(doc.DNS.NameserverPolicy)
+	var out []ParsedProxy
+	for _, m := range doc.Proxies {
+		if p, ok := parseClashProxyMap(m, policy); ok {
+			out = append(out, *p)
+		}
+	}
+	return out
+}
+
+func extractClashNameserverPolicy(raw map[string]any) map[string]string {
+	out := make(map[string]string)
+	for k, v := range raw {
+		var dnsStr string
+		switch x := v.(type) {
+		case string:
+			dnsStr = strings.TrimSpace(x)
+		case []any:
+			if len(x) > 0 {
+				dnsStr = strVal(x[0])
+			}
+		}
+		if dnsStr != "" {
+			for _, pat := range strings.Split(k, ",") {
+				p := strings.TrimSpace(pat)
+				if p != "" {
+					out[strings.ToLower(p)] = dnsStr
+				}
+			}
+		}
+	}
+	return out
+}
+
+func matchNameserverPolicy(host string, policy map[string]string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || len(policy) == 0 {
+		return ""
+	}
+	if v, ok := policy[h]; ok {
+		return v
+	}
+	for pat, v := range policy {
+		if strings.HasPrefix(pat, "+.") {
+			suf := strings.TrimPrefix(pat, "+.")
+			if h == suf || strings.HasSuffix(h, "."+suf) {
+				return v
+			}
+		} else if strings.HasPrefix(pat, "*.") {
+			suf := strings.TrimPrefix(pat, "*.")
+			if strings.HasSuffix(h, "."+suf) {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedProxy, bool) {
+	t := strings.ToLower(strVal(m["type"]))
+	server := strVal(m["server"])
+	port := intVal(m["port"], 0)
+	if port <= 0 {
+		port = parseFirstPortFromPortsSpec(strVal(m["ports"]))
+	}
+	if server == "" || port <= 0 {
+		return nil, false
+	}
+	name := firstNonEmpty(strVal(m["name"]), fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port))
+	cfg := model.DefaultProxyConfig()
+	cfg.Server = server
+	cfg.ServerPort = port
+	cfg.ServerDns = matchNameserverPolicy(server, nsPolicy)
+	cfg.AllowInsecure = boolVal(m["skip-cert-verify"])
+	cfg.UtlsFingerprint = strVal(m["client-fingerprint"])
+	cfg.Alpn = anyToStringSlice(m["alpn"])
+
+	switch t {
+	case "vless":
+		cfg.Protocol = model.ProtocolVLESS
+		cfg.UUID = strVal(m["uuid"])
+		cfg.Flow = normalizeVlessFlow(strVal(m["flow"]))
+		cfg.PacketEncoding = firstNonEmpty(strVal(m["packet-encoding"]), "xudp")
+		cfg.TlsEnabled = boolVal(m["tls"])
+		cfg.Sni = firstNonEmpty(strVal(m["servername"]), strVal(m["sni"]))
+		if ro, ok := m["reality-opts"].(map[string]any); ok {
+			cfg.RealityEnabled = true
+			cfg.TlsEnabled = true
+			cfg.RealityPublicKey = strVal(ro["public-key"])
+			cfg.RealityShortId = strVal(ro["short-id"])
+		}
+		applyClashTransport(&cfg, m)
+	case "vmess":
+		cfg.Protocol = model.ProtocolVMESS
+		cfg.UUID = strVal(m["uuid"])
+		cfg.AlterID = intVal(m["alterId"], 0)
+		cfg.Security = firstNonEmpty(strVal(m["cipher"]), "auto")
+		cfg.TlsEnabled = boolVal(m["tls"])
+		cfg.Sni = firstNonEmpty(strVal(m["servername"]), strVal(m["sni"]))
+		applyClashTransport(&cfg, m)
+	case "ss", "shadowsocks":
+		cfg.Protocol = model.ProtocolShadowsocks
+		cfg.Method = normalizeSsCipher(strVal(m["cipher"]))
+		cfg.Password = strVal(m["password"])
+		cfg.Plugin = strVal(m["plugin"])
+	case "trojan":
+		cfg.Protocol = model.ProtocolTrojan
+		cfg.Password = strVal(m["password"])
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+		applyClashTransport(&cfg, m)
+	case "hysteria2":
+		cfg.Protocol = model.ProtocolHysteria2
+		cfg.Password = strVal(m["password"])
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+		cfg.ObfsType = strVal(m["obfs"])
+		cfg.ObfsPassword = strVal(m["obfs-password"])
+		cfg.UpMbps = parseMbps(strVal(m["up"]))
+		cfg.DownMbps = parseMbps(strVal(m["down"]))
+		if ps := strVal(m["ports"]); ps != "" {
+			cfg.ServerPorts = splitCSV(ps)
+		}
+		cfg.HopInterval = strVal(m["hop-interval"])
+	case "hysteria":
+		cfg.Protocol = model.ProtocolHysteria
+		cfg.Password = firstNonEmpty(strVal(m["auth-str"]), strVal(m["auth_str"]), strVal(m["auth"]))
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+		cfg.ObfsPassword = strVal(m["obfs"])
+		cfg.UpMbps = parseMbps(firstNonEmpty(strVal(m["up"]), strVal(m["up-speed"])))
+		cfg.DownMbps = parseMbps(firstNonEmpty(strVal(m["down"]), strVal(m["down-speed"])))
+		if cfg.UpMbps <= 0 {
+			cfg.UpMbps = 50
+		}
+		if cfg.DownMbps <= 0 {
+			cfg.DownMbps = 100
+		}
+		if ps := strVal(m["ports"]); ps != "" {
+			cfg.ServerPorts = splitCSV(ps)
+		}
+		cfg.HopInterval = strVal(m["hop-interval"])
+	case "anytls":
+		cfg.Protocol = model.ProtocolAnyTLS
+		cfg.Password = strVal(m["password"])
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+		cfg.IdleSessionCheckInterval = strVal(m["idle-session-check-interval"])
+		cfg.IdleSessionTimeout = strVal(m["idle-session-timeout"])
+		cfg.MinIdleSession = intVal(m["min-idle-session"], 0)
+	case "shadowtls", "shadow-tls":
+		cfg.Protocol = model.ProtocolShadowTLS
+		ver := intVal(m["version"], 3)
+		if ver < 1 || ver > 3 {
+			ver = 3
+		}
+		cfg.ProtocolVersion = ver
+		cfg.Password = strVal(m["password"])
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+	case "ssh":
+		cfg.Protocol = model.ProtocolSSH
+		cfg.Username = firstNonEmpty(strVal(m["username"]), strVal(m["user"]), "root")
+		cfg.Password = strVal(m["password"])
+		cfg.SshPrivateKey = firstNonEmpty(strVal(m["private-key"]), strVal(m["private_key"]))
+		cfg.SshPrivateKeyPassphrase = firstNonEmpty(strVal(m["private-key-passphrase"]), strVal(m["private_key_passphrase"]))
+		cfg.SshHostKey = anyToStringSlice(m["host-key"])
+		cfg.SshClientVersion = strVal(m["client-version"])
+	case "snell":
+		cfg.Protocol = model.ProtocolSnell
+		ver := 4
+		if intVal(m["version"], 4) == 6 {
+			ver = 6
+		}
+		cfg.ProtocolVersion = ver
+		cfg.Password = strVal(m["psk"])
+		cfg.SnellUserKey = strVal(m["userkey"])
+		cfg.SnellReuse = boolVal(m["reuse"])
+		if obfsOpts, ok := m["obfs-opts"].(map[string]any); ok {
+			cfg.ObfsType = strVal(obfsOpts["mode"])
+			cfg.TransportHost = strVal(obfsOpts["host"])
+		}
+		cfg.SnellMode = strVal(m["mode"])
+	case "tuic":
+		cfg.Protocol = model.ProtocolTUIC
+		cfg.UUID = strVal(m["uuid"])
+		cfg.Password = strVal(m["password"])
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-controller"]), "bbr")
+		cfg.UdpRelayMode = firstNonEmpty(strVal(m["udp-relay-mode"]), "native")
+		cfg.ZeroRttHandshake = boolVal(m["reduce-rtt"])
+	case "wireguard":
+		cfg.Protocol = model.ProtocolWireGuard
+		cfg.WgPrivateKey = strVal(m["private-key"])
+		cfg.WgPeerPublicKey = strVal(m["public-key"])
+		cfg.WgPreSharedKey = strVal(m["pre-shared-key"])
+		cfg.WgMtu = intVal(m["mtu"], 1280)
+		var addrs []string
+		if ip := strVal(m["ip"]); ip != "" {
+			if !strings.Contains(ip, "/") {
+				ip += "/32"
+			}
+			addrs = append(addrs, ip)
+		}
+		if ipv6 := strVal(m["ipv6"]); ipv6 != "" {
+			if !strings.Contains(ipv6, "/") {
+				ipv6 += "/128"
+			}
+			addrs = append(addrs, ipv6)
+		}
+		if len(addrs) > 0 {
+			cfg.WgLocalAddresses = addrs
+		}
+	case "socks5":
+		cfg.Protocol = model.ProtocolSOCKS5
+		cfg.Username = strVal(m["username"])
+		cfg.Password = strVal(m["password"])
+	case "http":
+		cfg.Protocol = model.ProtocolHTTP
+		cfg.Username = strVal(m["username"])
+		cfg.Password = strVal(m["password"])
+		cfg.TlsEnabled = boolVal(m["tls"])
+	default:
+		return nil, false
+	}
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {
+	netType := normalizeTransport(strVal(m["network"]))
+	cfg.Transport = netType
+	switch netType {
+	case "ws":
+		if opts, ok := m["ws-opts"].(map[string]any); ok {
+			cfg.TransportPath = strVal(opts["path"])
+			if hdrs, ok := opts["headers"].(map[string]any); ok {
+				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
+			}
+		}
+	case "grpc":
+		if opts, ok := m["grpc-opts"].(map[string]any); ok {
+			cfg.GrpcServiceName = strVal(opts["grpc-service-name"])
+		}
+	case "http":
+		if opts, ok := m["h2-opts"].(map[string]any); ok {
+			cfg.TransportPath = strVal(opts["path"])
+			if hs := anyToStringSlice(opts["host"]); len(hs) > 0 {
+				cfg.TransportHost = hs[0]
+			}
+		} else if opts, ok := m["http-opts"].(map[string]any); ok {
+			if ps := anyToStringSlice(opts["path"]); len(ps) > 0 {
+				cfg.TransportPath = ps[0]
+			}
+		}
+	}
+}
+
+func parseFirstPortFromPortsSpec(spec string) int {
+	for _, tok := range strings.Split(spec, ",") {
+		part := strings.TrimSpace(strings.Split(tok, "-")[0])
+		if n, err := strconv.Atoi(part); err == nil && n > 0 && n <= 65535 {
+			return n
+		}
+	}
+	return 0
+}
+
+func boolVal(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return isTruthy(x)
+	case int:
+		return x != 0
+	default:
+		return false
+	}
+}
+
+func anyToStringSlice(v any) []string {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case string:
+		return splitCSV(x)
+	case []any:
+		var out []string
+		for _, item := range x {
+			if s := strVal(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		return x
+	}
+	return nil
+}
+
+func deduplicateNames(items []ParsedProxy) []ParsedProxy {
+	counts := make(map[string]int, len(items))
+	out := make([]ParsedProxy, len(items))
+	for i, it := range items {
+		base := strings.TrimSpace(it.Name)
+		if base == "" {
+			base = fmt.Sprintf("Node %d", i+1)
+		}
+		c := counts[base]
+		counts[base] = c + 1
+		if c > 0 {
+			it.Name = fmt.Sprintf("%s (%d)", base, c+1)
+		} else {
+			it.Name = base
+		}
+		out[i] = it
+	}
+	return out
+}

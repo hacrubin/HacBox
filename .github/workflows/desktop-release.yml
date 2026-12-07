@@ -1,0 +1,213 @@
+name: Desktop Release (Windows MSI & macOS DMG)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to release (e.g. v0.2.3)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.os_label }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            os_label: Windows
+            target_os: windows
+            goarch: amd64
+            arch: x64
+            builder_cmd: npx electron-builder --win msi zip --x64 --publish never
+          - runner: macos-15
+            os_label: macOS
+            target_os: darwin
+            goarch: arm64
+            arch: arm64
+            builder_cmd: npx electron-builder --mac dmg zip --arm64 --publish never
+          - runner: macos-15
+            os_label: macOS
+            target_os: darwin
+            goarch: amd64
+            arch: x64
+            builder_cmd: npx electron-builder --mac dmg zip --x64 --publish never
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+
+      - name: Resolve version from tag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
+          SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "sing_box_version=${SING_BOX_VER}" >> "${GITHUB_OUTPUT}"
+          echo "Desktop release tag=${TAG} version=${VERSION} sing-box=v${SING_BOX_VER}"
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: core-daemon/go.sum
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Run Go core-shared & core-daemon tests
+        shell: bash
+        run: |
+          (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" ./...)
+          (cd core-daemon && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" ./...)
+
+      - name: Install desktop dependencies & stamp package version
+        working-directory: desktop
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          npm version "${{ steps.ver.outputs.version }}" --no-git-tag-version --allow-same-version
+
+      - name: Generate icons & compile hacbox-core
+        working-directory: desktop
+        env:
+          HACBOX_TARGET_OS: ${{ matrix.target_os }}
+          HACBOX_TARGET_ARCH: ${{ matrix.goarch }}
+        run: |
+          npm run build:icons
+          npm run build:core
+
+      - name: Verify Windows WinDivert driver assets
+        if: matrix.target_os == 'windows'
+        working-directory: desktop
+        shell: bash
+        run: |
+          test -s resources/bin/hacbox-core.exe
+          test -s resources/bin/WinDivert.dll
+          test -s resources/bin/WinDivert64.sys
+          test -s resources/bin/WinDivert-LICENSE.txt
+
+      - name: Typecheck & build Electron bundle
+        working-directory: desktop
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Package installer (Windows MSI+ZIP / macOS DMG+ZIP)
+        working-directory: desktop
+        env:
+          # Optional signing hooks (left empty = FlClash-aligned unsigned release)
+          CSC_LINK: ${{ secrets.DESKTOP_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.DESKTOP_CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: ${{ matrix.builder_cmd }}
+
+      - name: Upload desktop release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hacbox-desktop-${{ matrix.target_os }}-${{ matrix.arch }}
+          path: |
+            desktop/dist/*.msi
+            desktop/dist/*.zip
+            desktop/dist/*.dmg
+          if-no-files-found: error
+
+  publish-desktop:
+    name: Publish Desktop Metadata & Attach to GitHub Release
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+
+      - name: Download all desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: desktop_assets
+          merge-multiple: true
+
+      - name: Resolve tag & generate desktop checksums + release metadata
+        id: ver
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          SOURCE_COMMIT="$(git rev-parse HEAD)"
+          SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
+          SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+          cd desktop_assets
+          sha256sum * > SHA256SUMS-desktop.txt
+          cat SHA256SUMS-desktop.txt
+
+          node - "${TAG}" "${VERSION}" "${SING_BOX_VER}" "${SOURCE_COMMIT}" <<'EOF'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const [tag, version, singBoxVersion, sourceCommit] = process.argv.slice(2);
+          const files = fs.readdirSync('.').filter((f) => /\.(msi|dmg|zip)$/i.test(f));
+          const assets = {};
+          for (const name of files) {
+            const lower = name.toLowerCase();
+            let key = null;
+            if (lower.includes('-win-x64.msi')) key = 'win32-x64-msi';
+            else if (lower.includes('-win-x64.zip')) key = 'win32-x64-zip';
+            else if (lower.includes('-macos-arm64.dmg')) key = 'darwin-arm64-dmg';
+            else if (lower.includes('-macos-arm64.zip')) key = 'darwin-arm64-zip';
+            else if (lower.includes('-macos-x64.dmg')) key = 'darwin-x64-dmg';
+            else if (lower.includes('-macos-x64.zip')) key = 'darwin-x64-zip';
+            if (!key) continue;
+            const buf = fs.readFileSync(name);
+            const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+            assets[key] = { name, size: buf.length, sha256 };
+          }
+          const meta = {
+            tag,
+            version,
+            singBoxVersion,
+            sourceCommit,
+            builtAt: new Date().toISOString(),
+            assets,
+          };
+          fs.writeFileSync('desktop-release-meta.json', JSON.stringify(meta, null, 2) + '\n');
+          console.log(JSON.stringify(meta, null, 2));
+          EOF
+
+      - name: Upload desktop assets to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: HacBox ${{ steps.ver.outputs.tag }}
+          generate_release_notes: false
+          body_path: release-notes/${{ steps.ver.outputs.tag }}.md
+          files: desktop_assets/*

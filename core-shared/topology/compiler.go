@@ -1,0 +1,1449 @@
+package topology
+
+import (
+	"fmt"
+	"net/netip"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+const (
+	GroupTypeSelector = "selector"
+	GroupTypeURLTest  = "urltest"
+	GroupTypeFallback = "fallback"
+
+	DefaultInfoExcludeRegex = `(?i)剩余|流量|到期|过期|重置|官网|网址|订阅|通知|公告|客服|群组|expire|traffic|reset`
+)
+
+// ProxyConfig matches the exact portable JSON shape of both core-daemon/internal/model.ProxyConfig
+// and Android ProxyConfig.kt.
+type ProxyConfig struct {
+	Protocol          string   `json:"protocol"`
+	Server            string   `json:"server"`
+	ServerPort        int      `json:"serverPort"`
+	UUID              string   `json:"uuid,omitempty"`
+	Password          string   `json:"password,omitempty"`
+	Username          string   `json:"username,omitempty"`
+	Method            string   `json:"method,omitempty"`
+	AlterID           int      `json:"alterId,omitempty"`
+	Security          string   `json:"security,omitempty"`
+	Flow              string   `json:"flow,omitempty"`
+	PacketEncoding    string   `json:"packetEncoding,omitempty"`
+	Plugin            string   `json:"plugin,omitempty"`
+	PluginOpts        string   `json:"pluginOpts,omitempty"`
+	Transport         string   `json:"transport,omitempty"`
+	TransportPath     string   `json:"transportPath,omitempty"`
+	TransportHost     string   `json:"transportHost,omitempty"`
+	GrpcServiceName   string   `json:"grpcServiceName,omitempty"`
+	TlsEnabled        bool     `json:"tlsEnabled,omitempty"`
+	Sni               string   `json:"sni,omitempty"`
+	Alpn              []string `json:"alpn,omitempty"`
+	AllowInsecure     bool     `json:"allowInsecure,omitempty"`
+	UtlsFingerprint   string   `json:"utlsFingerprint,omitempty"`
+	RealityEnabled    bool     `json:"realityEnabled,omitempty"`
+	RealityPublicKey  string   `json:"realityPublicKey,omitempty"`
+	RealityShortId    string   `json:"realityShortId,omitempty"`
+	// Hysteria2 / Hysteria v1 port hopping & obfs
+	UpMbps       int      `json:"upMbps,omitempty"`
+	DownMbps     int      `json:"downMbps,omitempty"`
+	ObfsType     string   `json:"obfsType,omitempty"`
+	ObfsPassword string   `json:"obfsPassword,omitempty"`
+	ServerPorts  []string `json:"serverPorts,omitempty"`
+	HopInterval  string   `json:"hopInterval,omitempty"`
+	// AnyTLS
+	IdleSessionCheckInterval string `json:"idleSessionCheckInterval,omitempty"`
+	IdleSessionTimeout       string `json:"idleSessionTimeout,omitempty"`
+	MinIdleSession           int    `json:"minIdleSession,omitempty"`
+	// ShadowTLS (1/2/3) & Snell (4/6)
+	ProtocolVersion int `json:"protocolVersion,omitempty"`
+	// SSH
+	SshPrivateKey           string   `json:"sshPrivateKey,omitempty"`
+	SshPrivateKeyPassphrase string   `json:"sshPrivateKeyPassphrase,omitempty"`
+	SshHostKey              []string `json:"sshHostKey,omitempty"`
+	SshClientVersion        string   `json:"sshClientVersion,omitempty"`
+	// Snell
+	SnellUserKey string `json:"snellUserKey,omitempty"`
+	SnellReuse   bool   `json:"snellReuse,omitempty"`
+	SnellMode    string `json:"snellMode,omitempty"`
+	CongestionControl string   `json:"congestionControl,omitempty"`
+	UdpRelayMode      string   `json:"udpRelayMode,omitempty"`
+	ZeroRttHandshake  bool     `json:"zeroRttHandshake,omitempty"`
+	WgPrivateKey      string   `json:"wgPrivateKey,omitempty"`
+	WgPeerPublicKey   string   `json:"wgPeerPublicKey,omitempty"`
+	WgPreSharedKey    string   `json:"wgPreSharedKey,omitempty"`
+	WgLocalAddresses  []string `json:"wgLocalAddresses,omitempty"`
+	WgReserved        []int    `json:"wgReserved,omitempty"`
+	WgMtu             int      `json:"wgMtu,omitempty"`
+	ServerDns         string   `json:"serverDns,omitempty"`
+	RawSingBoxJson    string   `json:"rawSingBoxJson,omitempty"`
+	// Phase 1: Per-node upstream proxy (Clash dialer-proxy compatible) and multi-hop CHAIN profiles.
+	// Refs use canonical format: "node:<id>", "pg:<tag>", or raw group tag.
+	DetourRef string   `json:"detourRef,omitempty"`
+	ChainHops []string `json:"chainHops,omitempty"`
+}
+
+// ProfileInput represents a single persisted node or CHAIN profile.
+type ProfileInput struct {
+	ID         int64       `json:"id"`
+	GroupID    int64       `json:"groupId"`
+	Name       string      `json:"name"`
+	Protocol   string      `json:"protocol"`
+	Config     ProxyConfig `json:"config"`
+	OrderIndex int         `json:"orderIndex"`
+}
+
+// PolicyGroupInput represents a user-defined or imported outbound policy group.
+type PolicyGroupInput struct {
+	ID                        int64    `json:"id"`
+	Tag                       string   `json:"tag"`
+	Type                      string   `json:"type"` // selector | urltest | fallback
+	Selected                  string   `json:"selected,omitempty"`
+	MemberRefs                []string `json:"memberRefs,omitempty"`     // "direct", "block", "pg:<tag>", "node:<id>"
+	SourceGroupIds            []int64  `json:"sourceGroupIds,omitempty"` // [] + IncludeAllNodes=true => active/all groups
+	IncludeAllNodes           bool     `json:"includeAllNodes,omitempty"`
+	IncludeRegex              string   `json:"includeRegex,omitempty"`
+	ExcludeRegex              string   `json:"excludeRegex,omitempty"`
+	URL                       string   `json:"url,omitempty"`
+	IntervalSec               int      `json:"intervalSec,omitempty"`
+	ToleranceMs               int      `json:"toleranceMs,omitempty"`
+	IdleTimeoutSec            int      `json:"idleTimeoutSec,omitempty"`
+	InterruptExistConnections bool     `json:"interruptExistConnections,omitempty"`
+	Hidden                    bool     `json:"hidden,omitempty"`
+	OrderIndex                int      `json:"orderIndex,omitempty"`
+}
+
+// CompileRequest carries all inputs needed to compile outbounds, WireGuard endpoints,
+// per-node DNS resolvers, policy groups, chain expansions, and routing rule outbound mappings.
+type CompileRequest struct {
+	ActiveProfileID      int64              `json:"activeProfileId"`
+	ActiveGroupID        int64              `json:"activeGroupId"`
+	Profiles             []ProfileInput     `json:"profiles"`
+	PolicyGroups         []PolicyGroupInput `json:"policyGroups,omitempty"`
+	PolicyGroupsEnabled  bool               `json:"policyGroupsEnabled"`
+	RuleOutbounds        []string           `json:"ruleOutbounds,omitempty"`
+	ServerDomainStrategy string             `json:"serverDomainStrategy,omitempty"`
+	DefaultUrlTestUrl    string             `json:"defaultUrlTestUrl,omitempty"`
+	OutboundMode         string             `json:"outboundMode"` // RULE | GLOBAL | DIRECT
+}
+
+// CompileResult is the unified output consumed identically by libcore (Android) and core-daemon (Desktop).
+type CompileResult struct {
+	Outbounds             []map[string]any  `json:"outbounds"`
+	Endpoints             []map[string]any  `json:"endpoints,omitempty"`
+	NodeDnsServers        map[string]string `json:"nodeDnsServers,omitempty"`
+	PrimaryTag            string            `json:"primaryTag"`
+	FinalOutbound         string            `json:"finalOutbound"`
+	RuleOutboundMap       map[string]string `json:"ruleOutboundMap,omitempty"`
+	TagToProfileID        map[string]int64  `json:"tagToProfileId,omitempty"`
+	DesiredSelections     map[string]string `json:"desiredSelections,omitempty"`
+	DefaultResolverServer string            `json:"defaultResolverServer"`
+	NeedsBlock            bool              `json:"needsBlock"`
+	MultiGroupMode        bool              `json:"multiGroupMode"`
+	Warnings              []string          `json:"warnings,omitempty"`
+}
+
+// NodeTag returns the deterministic compiled sing-box outbound tag for a profile ID.
+func NodeTag(profileID int64) string {
+	return fmt.Sprintf("node_%d", profileID)
+}
+
+// ParseProfileIDFromTag parses "node_<id>" back to its profile ID (returns 0, false if not a node tag).
+func ParseProfileIDFromTag(tag string) (int64, bool) {
+	if !strings.HasPrefix(tag, "node_") {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(tag, "node_"), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// DefaultPolicyGroups builds HacBox's clean, zero-Emoji starter template localized by language.
+func DefaultPolicyGroups(language string) []PolicyGroupInput {
+	lang := strings.ToUpper(strings.TrimSpace(language))
+	isEn := lang == "EN"
+	isTw := lang == "ZH_TW"
+
+	tagMain, tagAuto, tagAI := "主选择", "自动优选", "AI 服务"
+	if isTw {
+		tagMain, tagAuto, tagAI = "主選擇", "自動優選", "AI 服務"
+	} else if isEn {
+		tagMain, tagAuto, tagAI = "Proxy", "Auto", "AI"
+	}
+
+	return []PolicyGroupInput{
+		{
+			Tag:             tagMain,
+			Type:            GroupTypeSelector,
+			Selected:        "pg:" + tagAuto,
+			MemberRefs:      []string{"pg:" + tagAuto, "direct"},
+			SourceGroupIds:  []int64{-1},
+			IncludeAllNodes: true,
+			ExcludeRegex:    DefaultInfoExcludeRegex,
+			OrderIndex:      0,
+		},
+		{
+			Tag:             tagAuto,
+			Type:            GroupTypeURLTest,
+			SourceGroupIds:  []int64{-1},
+			IncludeAllNodes: true,
+			ExcludeRegex:    DefaultInfoExcludeRegex,
+			IntervalSec:     600,
+			ToleranceMs:     50,
+			IdleTimeoutSec:  1800,
+			OrderIndex:      1,
+		},
+		{
+			Tag:             tagAI,
+			Type:            GroupTypeSelector,
+			Selected:        "pg:" + tagMain,
+			MemberRefs:      []string{"pg:" + tagMain, "pg:" + tagAuto},
+			SourceGroupIds:  []int64{-1},
+			IncludeAllNodes: true,
+			ExcludeRegex:    DefaultInfoExcludeRegex,
+			OrderIndex:      2,
+		},
+	}
+}
+
+// StripLeadingEmoji strips noisy leading emoji/flags/separators from imported group names
+// for display only; callers must always retain the raw tag for routing & selection APIs.
+func StripLeadingEmoji(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	i := 0
+	for i < len(runes) {
+		r := runes[i]
+		if unicode.IsSpace(r) || r == '\uFE0F' || r == '\uFE0E' || r == '\u200D' ||
+			r == '|' || r == '｜' || r == '-' || r == '–' || r == '—' || r == '•' || r == '·' ||
+			(r >= 0x1F1E6 && r <= 0x1F1FF) || // Regional indicators (flags)
+			(r >= 0x1F300 && r <= 0x1FAFF) || // Misc symbols, pictographs, emoticons
+			(r >= 0x2600 && r <= 0x27BF) || // Misc symbols & dingbats (⚡, ✨, ✈, etc.)
+			(r >= 0x2300 && r <= 0x23FF) || // Misc technical
+			(r >= 0x2B00 && r <= 0x2BFF) {
+			i++
+			continue
+		}
+		break
+	}
+	cleaned := strings.TrimSpace(string(runes[i:]))
+	if cleaned == "" {
+		return s
+	}
+	return cleaned
+}
+
+type compilerState struct {
+	req             CompileRequest
+	profilesByID    map[int64]ProfileInput
+	orderedProfiles []ProfileInput
+	groupsByTag     map[string]PolicyGroupInput
+	orderedGroups   []PolicyGroupInput
+
+	outbounds      []map[string]any
+	endpoints      []map[string]any
+	emittedTags    map[string]bool
+	nodeDnsServers map[string]string
+	dnsByAddr      map[string]string
+	tagToProfileID map[string]int64
+	desiredSelect  map[string]string
+	needsBlock     bool
+	warnings       []string
+	cloneCounter   int
+}
+
+// Compile expands single-node, multi-hop CHAIN, per-node detourRef, and multi-selector
+// PolicyGroup topologies into ready-to-embed sing-box v1.14.6 outbounds & endpoints.
+// Only referenced profiles are emitted to stay within Android's 96MiB GOMEMLIMIT.
+func Compile(req CompileRequest) (*CompileResult, error) {
+	isDirect := strings.EqualFold(strings.TrimSpace(req.OutboundMode), "DIRECT")
+	res := &CompileResult{
+		Outbounds:             []map[string]any{},
+		Endpoints:             []map[string]any{},
+		NodeDnsServers:        map[string]string{},
+		RuleOutboundMap:       map[string]string{},
+		TagToProfileID:        map[string]int64{},
+		DesiredSelections:     map[string]string{},
+		DefaultResolverServer: "dns-direct",
+		PrimaryTag:            "proxy",
+		FinalOutbound:         "proxy",
+	}
+	if isDirect {
+		res.FinalOutbound = "direct"
+		return res, nil
+	}
+
+	st := newCompilerState(req)
+	multi := req.PolicyGroupsEnabled && len(st.orderedGroups) > 0
+	if !multi {
+		active, ok := st.profilesByID[req.ActiveProfileID]
+		if !ok {
+			return nil, fmt.Errorf("active profile %d not found", req.ActiveProfileID)
+		}
+		// Compile active profile directly under canonical tag "proxy" for 100% single-node parity.
+		if err := st.compileProfileAsTag(active, "proxy", "", nil); err != nil {
+			return nil, err
+		}
+		// Also emit any explicit node:<id> targets referenced by enabled routing rules!
+		for _, rawOb := range req.RuleOutbounds {
+			rawOb = strings.TrimSpace(rawOb)
+			if rawOb == "" || strings.EqualFold(rawOb, "direct") || strings.EqualFold(rawOb, "block") || strings.EqualFold(rawOb, "proxy") {
+				continue
+			}
+			if pid, isNodeRef := parseNodeRef(rawOb); isNodeRef {
+				if pid == active.ID {
+					res.RuleOutboundMap[rawOb] = "proxy"
+				} else if p, exists := st.profilesByID[pid]; exists && !isCustomProtocol(p) {
+					tag, err := st.compileProfileCanonical(p, nil)
+					if err != nil {
+						return nil, err
+					}
+					res.RuleOutboundMap[rawOb] = tag
+				} else {
+					res.RuleOutboundMap[rawOb] = "proxy"
+					st.warnings = append(st.warnings, fmt.Sprintf("rule target %q missing, fell back to proxy", rawOb))
+				}
+			} else {
+				res.RuleOutboundMap[rawOb] = "proxy"
+			}
+		}
+
+		res.Outbounds = st.outbounds
+		res.Endpoints = st.endpoints
+		res.NodeDnsServers = st.nodeDnsServers
+		res.TagToProfileID = st.tagToProfileID
+		res.NeedsBlock = st.needsBlock
+		res.Warnings = st.warnings
+		if isWireGuardProtocol(active) && len(st.nodeDnsServers) > 0 {
+			for k := range st.nodeDnsServers {
+				res.DefaultResolverServer = k
+				break
+			}
+		}
+		return res, nil
+	}
+
+	// Multi-policy-group mode: validate cycles across groups, chains, and detourRefs first.
+	primaryTag := st.orderedGroups[0].Tag
+	res.MultiGroupMode = true
+	res.PrimaryTag = primaryTag
+	res.FinalOutbound = primaryTag
+	for _, g := range st.orderedGroups {
+		cleaned := strings.ToLower(StripLeadingEmoji(g.Tag))
+		if cleaned == "final" || cleaned == "match" || cleaned == "漏网之鱼" || cleaned == "漏網之魚" {
+			res.FinalOutbound = g.Tag
+			break
+		}
+	}
+
+	// Compile all defined policy groups (in order so SnapshotGroups reflects user order)
+	// and only the nodes/chains actually referenced by them or by enabled routing rules.
+	compiledGroups := make(map[string]map[string]any, len(st.orderedGroups))
+	groupOrder := make([]string, 0, len(st.orderedGroups))
+	for _, pg := range st.orderedGroups {
+		if err := st.compilePolicyGroup(pg, nil, compiledGroups, &groupOrder); err != nil {
+			return nil, err
+		}
+	}
+
+	// Append compiled policy group outbounds in the user's configured orderIndex order
+	// (sing-box resolves group member tags in StartStateStart, after all outbounds exist).
+	for _, pg := range st.orderedGroups {
+		if obj, ok := compiledGroups[pg.Tag]; ok {
+			st.outbounds = append(st.outbounds, obj)
+		}
+	}
+
+	// Resolve every enabled routing rule's outbound field safely.
+	for _, rawOb := range req.RuleOutbounds {
+		trimmed := strings.TrimSpace(rawOb)
+		if trimmed == "" {
+			continue
+		}
+		low := strings.ToLower(trimmed)
+		switch low {
+		case "direct":
+			res.RuleOutboundMap[rawOb] = "direct"
+		case "block":
+			res.RuleOutboundMap[rawOb] = "block"
+		case "proxy":
+			res.RuleOutboundMap[rawOb] = primaryTag
+		default:
+			if gTag, isPg := parsePolicyGroupRef(trimmed); isPg {
+				if _, ok := compiledGroups[gTag]; ok {
+					res.RuleOutboundMap[rawOb] = gTag
+				} else {
+					res.RuleOutboundMap[rawOb] = primaryTag
+					st.warnings = append(st.warnings, fmt.Sprintf("rule group %q missing, fell back to %q", gTag, primaryTag))
+				}
+			} else if _, ok := compiledGroups[trimmed]; ok {
+				res.RuleOutboundMap[rawOb] = trimmed
+			} else if pid, isNode := parseNodeRef(trimmed); isNode {
+				if p, exists := st.profilesByID[pid]; exists && !isCustomProtocol(p) {
+					tag, err := st.compileProfileCanonical(p, nil)
+					if err != nil {
+						return nil, err
+					}
+					res.RuleOutboundMap[rawOb] = tag
+				} else {
+					res.RuleOutboundMap[rawOb] = primaryTag
+					st.warnings = append(st.warnings, fmt.Sprintf("rule node %q missing, fell back to %q", trimmed, primaryTag))
+				}
+			} else {
+				res.RuleOutboundMap[rawOb] = primaryTag
+				st.warnings = append(st.warnings, fmt.Sprintf("rule target %q unresolved, fell back to %q", trimmed, primaryTag))
+			}
+		}
+	}
+
+	// If a policy group uses "block", emit block outbound cleanly.
+	if st.needsBlock && !st.emittedTags["block"] {
+		st.outbounds = append(st.outbounds, map[string]any{
+			"type": "block",
+			"tag":  "block",
+		})
+		st.emittedTags["block"] = true
+	}
+
+	res.Outbounds = st.outbounds
+	res.Endpoints = st.endpoints
+	res.NodeDnsServers = st.nodeDnsServers
+	res.TagToProfileID = st.tagToProfileID
+	res.DesiredSelections = st.desiredSelect
+	res.NeedsBlock = st.needsBlock
+	res.Warnings = st.warnings
+	return res, nil
+}
+
+// CompileForUrlTest compiles a single profile (including full CHAIN / detourRef / referenced policy group
+// entry hops) under targetTag for isolated end-to-end latency testing.
+func CompileForUrlTest(req CompileRequest, profileID int64, targetTag string) (*CompileResult, error) {
+	if strings.TrimSpace(targetTag) == "" {
+		targetTag = "proxy"
+	}
+	st := newCompilerState(req)
+	p, ok := st.profilesByID[profileID]
+	if !ok {
+		return nil, fmt.Errorf("profile %d not found", profileID)
+	}
+	if err := st.compileProfileAsTag(p, targetTag, "", nil); err != nil {
+		return nil, err
+	}
+	res := &CompileResult{
+		Outbounds:             st.outbounds,
+		Endpoints:             st.endpoints,
+		NodeDnsServers:        st.nodeDnsServers,
+		PrimaryTag:            targetTag,
+		FinalOutbound:         targetTag,
+		TagToProfileID:        st.tagToProfileID,
+		DefaultResolverServer: "dns-direct",
+		NeedsBlock:            st.needsBlock,
+		Warnings:              st.warnings,
+	}
+	if isWireGuardProtocol(p) && len(st.nodeDnsServers) > 0 {
+		for k := range st.nodeDnsServers {
+			res.DefaultResolverServer = k
+			break
+		}
+	}
+	return res, nil
+}
+
+func newCompilerState(req CompileRequest) *compilerState {
+	orderedProfiles := make([]ProfileInput, len(req.Profiles))
+	copy(orderedProfiles, req.Profiles)
+	sort.SliceStable(orderedProfiles, func(i, j int) bool {
+		if orderedProfiles[i].GroupID != orderedProfiles[j].GroupID {
+			return orderedProfiles[i].GroupID < orderedProfiles[j].GroupID
+		}
+		if orderedProfiles[i].OrderIndex != orderedProfiles[j].OrderIndex {
+			return orderedProfiles[i].OrderIndex < orderedProfiles[j].OrderIndex
+		}
+		return orderedProfiles[i].ID < orderedProfiles[j].ID
+	})
+	byID := make(map[int64]ProfileInput, len(orderedProfiles))
+	for _, p := range orderedProfiles {
+		byID[p.ID] = p
+	}
+
+	orderedGroups := make([]PolicyGroupInput, 0, len(req.PolicyGroups))
+	seenGroupTag := make(map[string]bool, len(req.PolicyGroups))
+	for _, g := range req.PolicyGroups {
+		g.Tag = strings.TrimSpace(g.Tag)
+		if g.Tag == "" || strings.EqualFold(g.Tag, "direct") || strings.EqualFold(g.Tag, "block") {
+			continue
+		}
+		if seenGroupTag[g.Tag] {
+			continue
+		}
+		seenGroupTag[g.Tag] = true
+		orderedGroups = append(orderedGroups, g)
+	}
+	sort.SliceStable(orderedGroups, func(i, j int) bool {
+		if orderedGroups[i].OrderIndex != orderedGroups[j].OrderIndex {
+			return orderedGroups[i].OrderIndex < orderedGroups[j].OrderIndex
+		}
+		return orderedGroups[i].ID < orderedGroups[j].ID
+	})
+	byTag := make(map[string]PolicyGroupInput, len(orderedGroups))
+	for _, g := range orderedGroups {
+		byTag[g.Tag] = g
+	}
+
+	return &compilerState{
+		req:             req,
+		profilesByID:    byID,
+		orderedProfiles: orderedProfiles,
+		groupsByTag:     byTag,
+		orderedGroups:   orderedGroups,
+		outbounds:       []map[string]any{},
+		endpoints:       []map[string]any{},
+		emittedTags:     map[string]bool{},
+		nodeDnsServers:  map[string]string{},
+		dnsByAddr:       map[string]string{},
+		tagToProfileID:  map[string]int64{},
+		desiredSelect:   map[string]string{},
+	}
+}
+
+func (st *compilerState) compilePolicyGroup(
+	pg PolicyGroupInput,
+	stack []string,
+	compiled map[string]map[string]any,
+	order *[]string,
+) error {
+	key := "pg:" + pg.Tag
+	if idx := indexOf(stack, key); idx >= 0 {
+		cycle := append(append([]string{}, stack[idx:]...), key)
+		return fmt.Errorf("policy group cycle detected: %s", strings.Join(cycle, " -> "))
+	}
+	if _, already := compiled[pg.Tag]; already {
+		return nil
+	}
+	nextStack := append(append([]string{}, stack...), key)
+
+	memberTags := make([]string, 0)
+	seenMember := make(map[string]bool)
+	addMember := func(tag string) {
+		if tag == "" || tag == pg.Tag || seenMember[tag] {
+			return
+		}
+		seenMember[tag] = true
+		memberTags = append(memberTags, tag)
+	}
+
+	// 1. Explicit ordered MemberRefs
+	for _, ref := range pg.MemberRefs {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			continue
+		}
+		low := strings.ToLower(ref)
+		switch low {
+		case "direct":
+			addMember("direct")
+		case "block", "reject":
+			st.needsBlock = true
+			addMember("block")
+		default:
+			if subTag, isPg := parsePolicyGroupRef(ref); isPg {
+				if sub, ok := st.groupsByTag[subTag]; ok {
+					if err := st.compilePolicyGroup(sub, nextStack, compiled, order); err != nil {
+						return err
+					}
+					addMember(sub.Tag)
+				}
+			} else if sub, ok := st.groupsByTag[ref]; ok {
+				if err := st.compilePolicyGroup(sub, nextStack, compiled, order); err != nil {
+					return err
+				}
+				addMember(sub.Tag)
+			} else if pid, isNode := parseNodeRef(ref); isNode {
+				if p, ok := st.profilesByID[pid]; ok && !isCustomProtocol(p) {
+					tag, err := st.compileProfileCanonical(p, nextStack)
+					if err != nil {
+						return err
+					}
+					addMember(tag)
+				}
+			}
+		}
+	}
+
+	// 2. Dynamic matching via SourceGroupIds / IncludeAllNodes + regex filters
+	if pg.IncludeAllNodes || len(pg.SourceGroupIds) > 0 {
+		var includeRe, excludeRe *regexp.Regexp
+		var err error
+		if strings.TrimSpace(pg.IncludeRegex) != "" {
+			includeRe, err = regexp.Compile(strings.TrimSpace(pg.IncludeRegex))
+			if err != nil {
+				return fmt.Errorf("invalid include regex in group %q: %w", pg.Tag, err)
+			}
+		}
+		if strings.TrimSpace(pg.ExcludeRegex) != "" {
+			excludeRe, err = regexp.Compile(strings.TrimSpace(pg.ExcludeRegex))
+			if err != nil {
+				return fmt.Errorf("invalid exclude regex in group %q: %w", pg.Tag, err)
+			}
+		}
+		allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
+		for _, gid := range pg.SourceGroupIds {
+			if gid == -1 && st.req.ActiveGroupID > 0 {
+				allowedGroups[st.req.ActiveGroupID] = true
+			} else if gid > 0 {
+				allowedGroups[gid] = true
+			}
+		}
+		for _, p := range st.orderedProfiles {
+			if isCustomProtocol(p) {
+				continue
+			}
+			if len(allowedGroups) > 0 && !allowedGroups[p.GroupID] {
+				continue
+			}
+			if includeRe != nil && !includeRe.MatchString(p.Name) {
+				continue
+			}
+			if excludeRe != nil && excludeRe.MatchString(p.Name) {
+				continue
+			}
+			// Avoid compiling an invalid cycle if a node inside this dynamic filter detours back into pg.
+			tag, err := st.compileProfileCanonical(p, nextStack)
+			if err != nil {
+				if strings.Contains(err.Error(), "cycle detected") {
+					st.warnings = append(st.warnings, fmt.Sprintf("skipped %q from group %q to avoid cycle", p.Name, pg.Tag))
+					continue
+				}
+				return err
+			}
+			addMember(tag)
+		}
+	}
+
+	// 3. Ensure group is never empty (sing-box rejects empty outbounds)
+	if len(memberTags) == 0 {
+		if active, ok := st.profilesByID[st.req.ActiveProfileID]; ok && !isCustomProtocol(active) {
+			if tag, err := st.compileProfileCanonical(active, nextStack); err == nil {
+				addMember(tag)
+			}
+		}
+	}
+	if len(memberTags) == 0 {
+		addMember("direct")
+		st.warnings = append(st.warnings, fmt.Sprintf("group %q had no matching nodes, defaulted to direct", pg.Tag))
+	}
+
+	gType := strings.ToLower(strings.TrimSpace(pg.Type))
+	switch gType {
+	case GroupTypeURLTest:
+		interval := pg.IntervalSec
+		if interval <= 0 {
+			interval = 600
+		}
+		idle := pg.IdleTimeoutSec
+		if idle <= 0 {
+			idle = 1800
+		}
+		if interval > idle {
+			idle = interval * 3
+		}
+		tol := pg.ToleranceMs
+		if tol <= 0 {
+			tol = 50
+		}
+		probeURL := strings.TrimSpace(pg.URL)
+		if probeURL == "" {
+			probeURL = strings.TrimSpace(st.req.DefaultUrlTestUrl)
+		}
+		obj := map[string]any{
+			"type":         GroupTypeURLTest,
+			"tag":          pg.Tag,
+			"outbounds":    memberTags,
+			"interval":     fmt.Sprintf("%ds", interval),
+			"tolerance":    tol,
+			"idle_timeout": fmt.Sprintf("%ds", idle),
+		}
+		if probeURL != "" {
+			obj["url"] = probeURL
+		}
+		if pg.InterruptExistConnections {
+			obj["interrupt_exist_connections"] = true
+		}
+		compiled[pg.Tag] = obj
+
+	case GroupTypeFallback:
+		interval := pg.IntervalSec
+		if interval <= 0 {
+			interval = 600
+		}
+		idle := pg.IdleTimeoutSec
+		if idle <= 0 {
+			idle = 1800
+		}
+		if interval > idle {
+			idle = interval * 3
+		}
+		probeURL := strings.TrimSpace(pg.URL)
+		if probeURL == "" {
+			probeURL = strings.TrimSpace(st.req.DefaultUrlTestUrl)
+		}
+		obj := map[string]any{
+			"type":         GroupTypeFallback,
+			"tag":          pg.Tag,
+			"outbounds":    memberTags,
+			"interval":     fmt.Sprintf("%ds", interval),
+			"idle_timeout": fmt.Sprintf("%ds", idle),
+		}
+		if probeURL != "" {
+			obj["url"] = probeURL
+		}
+		if pg.InterruptExistConnections {
+			obj["interrupt_exist_connections"] = true
+		}
+		compiled[pg.Tag] = obj
+
+	default: // selector
+		defaultTag := st.resolveRefToTag(pg.Selected, memberTags)
+		obj := map[string]any{
+			"type":      GroupTypeSelector,
+			"tag":       pg.Tag,
+			"outbounds": memberTags,
+		}
+		if defaultTag != "" {
+			obj["default"] = defaultTag
+			st.desiredSelect[pg.Tag] = defaultTag
+		}
+		if pg.InterruptExistConnections {
+			obj["interrupt_exist_connections"] = true
+		}
+		compiled[pg.Tag] = obj
+	}
+
+	st.emittedTags[pg.Tag] = true
+	*order = append(*order, pg.Tag)
+	return nil
+}
+
+func (st *compilerState) resolveRefToTag(ref string, allowed []string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	candidate := ref
+	if strings.EqualFold(ref, "direct") {
+		candidate = "direct"
+	} else if strings.EqualFold(ref, "block") || strings.EqualFold(ref, "reject") {
+		candidate = "block"
+	} else if gTag, isPg := parsePolicyGroupRef(ref); isPg {
+		candidate = gTag
+	} else if pid, isNode := parseNodeRef(ref); isNode {
+		candidate = NodeTag(pid)
+	}
+	for _, a := range allowed {
+		if a == candidate {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func (st *compilerState) compileProfileCanonical(p ProfileInput, stack []string) (string, error) {
+	tag := NodeTag(p.ID)
+	if st.emittedTags[tag] {
+		return tag, nil
+	}
+	if err := st.compileProfileAsTag(p, tag, "", stack); err != nil {
+		return "", err
+	}
+	return tag, nil
+}
+
+// compileProfileAsTag emits profile p under exact sing-box tag outTag.
+// If overrideDetourTag is non-empty, it wraps p's upstream dialer with overrideDetourTag
+// (used when p appears as hop[i>0] inside a multi-hop CHAIN).
+func (st *compilerState) compileProfileAsTag(
+	p ProfileInput,
+	outTag string,
+	overrideDetourTag string,
+	stack []string,
+) error {
+	nodeKey := fmt.Sprintf("node:%d(%s)", p.ID, p.Name)
+	idKey := fmt.Sprintf("node:%d", p.ID)
+	for i, s := range stack {
+		if s == idKey || strings.HasPrefix(s, idKey+"(") {
+			cycle := append(append([]string{}, stack[i:]...), nodeKey)
+			return fmt.Errorf("proxy chain cycle detected: %s", strings.Join(cycle, " -> "))
+		}
+	}
+	if st.emittedTags[outTag] {
+		return nil
+	}
+	nextStack := append(append([]string{}, stack...), nodeKey)
+
+	proto := effectiveProtocol(p)
+	if proto == "CHAIN" {
+		hops := compactStrings(p.Config.ChainHops)
+		if len(hops) == 0 {
+			return fmt.Errorf("chain profile %q has no hops", p.Name)
+		}
+		prevTag := overrideDetourTag
+		for i, hopRef := range hops {
+			isLast := i == len(hops)-1
+			if isLast {
+				if err := st.compileHopRef(hopRef, outTag, prevTag, nextStack); err != nil {
+					return fmt.Errorf("chain %q hop %d: %w", p.Name, i+1, err)
+				}
+				st.tagToProfileID[outTag] = p.ID
+				return nil
+			}
+			// Entry hop with no overrideDetourTag can reuse its canonical outbound directly!
+			if prevTag == "" {
+				reusedTag, err := st.resolveOrCompileDetourRef(hopRef, nextStack)
+				if err != nil {
+					return fmt.Errorf("chain %q hop %d: %w", p.Name, i+1, err)
+				}
+				prevTag = reusedTag
+				continue
+			}
+			// Intermediate hop with a predecessor needs a cloned tag to avoid detour collisions
+			// when multiple chains share the same middle node with different entry hops.
+			st.cloneCounter++
+			cloneTag := fmt.Sprintf("ch_%d_h%d_%d", p.ID, i, st.cloneCounter)
+			if err := st.compileHopRef(hopRef, cloneTag, prevTag, nextStack); err != nil {
+				return fmt.Errorf("chain %q hop %d: %w", p.Name, i+1, err)
+			}
+			prevTag = cloneTag
+		}
+		return nil
+	}
+
+	if proto == "CUSTOM" {
+		return fmt.Errorf("custom raw JSON profile %q cannot be embedded inside a chain or policy group", p.Name)
+	}
+
+	// Determine effective detour: explicit chain predecessor wins over per-node detourRef;
+	// if both exist, attach the chain predecessor underneath the node's own detour!
+	detourTag := overrideDetourTag
+	if nodeDetour := strings.TrimSpace(p.Config.DetourRef); nodeDetour != "" {
+		if overrideDetourTag == "" {
+			resolved, err := st.resolveOrCompileDetourRef(nodeDetour, nextStack)
+			if err != nil {
+				return fmt.Errorf("profile %q detour: %w", p.Name, err)
+			}
+			detourTag = resolved
+		} else {
+			st.cloneCounter++
+			cloneTag := fmt.Sprintf("dt_%d_%d", p.ID, st.cloneCounter)
+			if err := st.compileHopRef(nodeDetour, cloneTag, overrideDetourTag, nextStack); err != nil {
+				return fmt.Errorf("profile %q detour: %w", p.Name, err)
+			}
+			detourTag = cloneTag
+		}
+	}
+
+	dnsTag := st.registerNodeDns(p.Config)
+	if proto == "WIREGUARD" {
+		ep := BuildWireGuardEndpoint(p.Config, outTag, detourTag)
+		st.endpoints = append(st.endpoints, ep)
+	} else {
+		ob := BuildProxyOutbound(p.Config, proto, outTag, dnsTag, st.req.ServerDomainStrategy, detourTag)
+		st.outbounds = append(st.outbounds, ob)
+	}
+	st.emittedTags[outTag] = true
+	if overrideDetourTag == "" {
+		st.tagToProfileID[outTag] = p.ID
+	}
+	return nil
+}
+
+func (st *compilerState) compileHopRef(hopRef, outTag, prevDetourTag string, stack []string) error {
+	hopRef = strings.TrimSpace(hopRef)
+	if pid, ok := parseNodeRef(hopRef); ok {
+		p, exists := st.profilesByID[pid]
+		if !exists {
+			return fmt.Errorf("referenced node %d not found", pid)
+		}
+		return st.compileProfileAsTag(p, outTag, prevDetourTag, stack)
+	}
+	// Policy group can be used as entry hop (prevDetourTag == ""); as a landing/middle hop it cannot accept detour.
+	if gTag, isPg := parsePolicyGroupRef(hopRef); isPg {
+		if prevDetourTag != "" {
+			return fmt.Errorf("policy group %q can only be used as the first (entry) hop of a chain", gTag)
+		}
+		return fmt.Errorf("policy group %q cannot be the final exit hop of a chain", gTag)
+	}
+	return fmt.Errorf("invalid hop reference %q", hopRef)
+}
+
+func (st *compilerState) resolveOrCompileDetourRef(ref string, stack []string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if strings.EqualFold(ref, "direct") {
+		return "direct", nil
+	}
+	if pid, ok := parseNodeRef(ref); ok {
+		p, exists := st.profilesByID[pid]
+		if !exists {
+			return "", fmt.Errorf("referenced node %d not found", pid)
+		}
+		return st.compileProfileCanonical(p, stack)
+	}
+	gTag := ref
+	if parsed, isPg := parsePolicyGroupRef(ref); isPg {
+		gTag = parsed
+	}
+	if _, ok := st.groupsByTag[gTag]; ok {
+		if !st.req.PolicyGroupsEnabled {
+			// Single-node / standalone URLTest fallback: pick the group's selected node or first member!
+			return st.compileGroupFallbackNode(st.groupsByTag[gTag], stack)
+		}
+		key := "pg:" + gTag
+		if idx := indexOf(stack, key); idx >= 0 {
+			cycle := append(append([]string{}, stack[idx:]...), key)
+			return "", fmt.Errorf("proxy cycle detected via group: %s", strings.Join(cycle, " -> "))
+		}
+		return gTag, nil
+	}
+	return "", fmt.Errorf("detour target %q not found", ref)
+}
+
+// compileGroupFallbackNode resolves a policy group entry hop to its selected (or first) leaf profile
+// when compiling outside multi-group mode (e.g. single-node connection or standalone chain URLTest).
+func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []string) (string, error) {
+	key := "pg:" + pg.Tag
+	if idx := indexOf(stack, key); idx >= 0 {
+		cycle := append(append([]string{}, stack[idx:]...), key)
+		return "", fmt.Errorf("proxy cycle detected via group: %s", strings.Join(cycle, " -> "))
+	}
+	nextStack := append(append([]string{}, stack...), key)
+	if sel := strings.TrimSpace(pg.Selected); sel != "" {
+		if tag, err := st.resolveOrCompileDetourRef(sel, nextStack); err == nil {
+			return tag, nil
+		}
+	}
+	for _, ref := range pg.MemberRefs {
+		if tag, err := st.resolveOrCompileDetourRef(ref, nextStack); err == nil {
+			return tag, nil
+		}
+	}
+	// Fallback to first matching dynamic node
+	var incRe, excRe *regexp.Regexp
+	if strings.TrimSpace(pg.IncludeRegex) != "" {
+		incRe, _ = regexp.Compile(strings.TrimSpace(pg.IncludeRegex))
+	}
+	if strings.TrimSpace(pg.ExcludeRegex) != "" {
+		excRe, _ = regexp.Compile(strings.TrimSpace(pg.ExcludeRegex))
+	}
+	for _, p := range st.orderedProfiles {
+		if isCustomProtocol(p) {
+			continue
+		}
+		if incRe != nil && !incRe.MatchString(p.Name) {
+			continue
+		}
+		if excRe != nil && excRe.MatchString(p.Name) {
+			continue
+		}
+		return st.compileProfileCanonical(p, nextStack)
+	}
+	return "", fmt.Errorf("policy group %q has no available entry node", pg.Tag)
+}
+
+func (st *compilerState) registerNodeDns(c ProxyConfig) string {
+	dnsAddr := strings.TrimSpace(c.ServerDns)
+	if dnsAddr == "" || isIpLiteral(c.Server) {
+		return ""
+	}
+	if existing, ok := st.dnsByAddr[dnsAddr]; ok {
+		return existing
+	}
+	tag := "dns-node"
+	if len(st.dnsByAddr) > 0 {
+		tag = fmt.Sprintf("dns-node-%d", len(st.dnsByAddr)+1)
+	}
+	st.dnsByAddr[dnsAddr] = tag
+	st.nodeDnsServers[tag] = dnsAddr
+	return tag
+}
+
+// BuildWireGuardEndpoint constructs a sing-box v1.13+ WireGuard endpoint object with optional detour.
+func BuildWireGuardEndpoint(c ProxyConfig, tag, detourTag string) map[string]any {
+	addrs := c.WgLocalAddresses
+	if len(addrs) == 0 {
+		addrs = []string{"10.0.0.2/32"}
+	}
+	peer := map[string]any{
+		"address":     c.Server,
+		"port":        c.ServerPort,
+		"public_key":  c.WgPeerPublicKey,
+		"allowed_ips": []string{"0.0.0.0/0", "::/0"},
+	}
+	if c.WgPreSharedKey != "" {
+		peer["pre_shared_key"] = c.WgPreSharedKey
+	}
+	if len(c.WgReserved) == 3 {
+		peer["reserved"] = c.WgReserved
+	}
+	ep := map[string]any{
+		"type":        "wireguard",
+		"tag":         tag,
+		"mtu":         clampInt(c.WgMtu, 1280, 1500),
+		"address":     addrs,
+		"private_key": c.WgPrivateKey,
+		"peers":       []any{peer},
+	}
+	if detourTag != "" && !strings.EqualFold(detourTag, "direct") {
+		ep["detour"] = detourTag
+	}
+	return ep
+}
+
+// BuildProxyOutbound constructs a sing-box v1.14.6 outbound map matching HacBox's existing builder 1:1.
+func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainResolverStrategy, detourTag string) map[string]any {
+	ob := map[string]any{"tag": tag}
+	if detourTag != "" && !strings.EqualFold(detourTag, "direct") {
+		ob["detour"] = detourTag
+	}
+	if domainResolverTag != "" && detourTag == "" {
+		if domainResolverStrategy != "" {
+			ob["domain_resolver"] = map[string]any{
+				"server":   domainResolverTag,
+				"strategy": domainResolverStrategy,
+			}
+		} else {
+			ob["domain_resolver"] = domainResolverTag
+		}
+	}
+
+	switch strings.ToUpper(strings.TrimSpace(proto)) {
+	case "VLESS":
+		ob["type"] = "vless"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ob["uuid"] = c.UUID
+		if c.Flow != "" {
+			ob["flow"] = c.Flow
+		}
+		if c.PacketEncoding != "" {
+			ob["packet_encoding"] = c.PacketEncoding
+		}
+		putTlsIfEnabled(ob, c, false)
+		putTransportIfNeeded(ob, c)
+	case "VMESS":
+		ob["type"] = "vmess"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ob["uuid"] = c.UUID
+		sec := c.Security
+		if sec == "" {
+			sec = "auto"
+		}
+		ob["security"] = sec
+		ob["alter_id"] = c.AlterID
+		putTlsIfEnabled(ob, c, false)
+		putTransportIfNeeded(ob, c)
+	case "SHADOWSOCKS":
+		ob["type"] = "shadowsocks"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		m := c.Method
+		if m == "" {
+			m = "aes-256-gcm"
+		}
+		ob["method"] = m
+		ob["password"] = c.Password
+		if c.Plugin != "" {
+			ob["plugin"] = c.Plugin
+			if c.PluginOpts != "" {
+				ob["plugin_opts"] = c.PluginOpts
+			}
+		}
+	case "TROJAN":
+		ob["type"] = "trojan"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ob["password"] = c.Password
+		putTlsIfEnabled(ob, c, true)
+		putTransportIfNeeded(ob, c)
+	case "HYSTERIA2":
+		ob["type"] = "hysteria2"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ob["password"] = c.Password
+		if ports := normalizeHysteriaPorts(c.ServerPorts); len(ports) > 0 {
+			ob["server_ports"] = ports
+		}
+		if hop := normalizeDurationString(c.HopInterval); hop != "" {
+			ob["hop_interval"] = hop
+		}
+		if c.UpMbps > 0 {
+			ob["up_mbps"] = c.UpMbps
+		}
+		if c.DownMbps > 0 {
+			ob["down_mbps"] = c.DownMbps
+		}
+		if c.ObfsType != "" {
+			ob["obfs"] = map[string]any{
+				"type":     c.ObfsType,
+				"password": c.ObfsPassword,
+			}
+		}
+		putTlsIfEnabled(ob, c, true)
+	case "HYSTERIA":
+		ob["type"] = "hysteria"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		if ports := normalizeHysteriaPorts(c.ServerPorts); len(ports) > 0 {
+			ob["server_ports"] = ports
+		}
+		if hop := normalizeDurationString(c.HopInterval); hop != "" {
+			ob["hop_interval"] = hop
+		}
+		up := c.UpMbps
+		if up <= 0 {
+			up = 50
+		}
+		down := c.DownMbps
+		if down <= 0 {
+			down = 100
+		}
+		ob["up_mbps"] = up
+		ob["down_mbps"] = down
+		if c.Password != "" {
+			ob["auth_str"] = c.Password
+		}
+		obfsPw := strings.TrimSpace(c.ObfsPassword)
+		if obfsPw == "" {
+			ot := strings.TrimSpace(c.ObfsType)
+			if ot != "" && !strings.EqualFold(ot, "xplus") && !strings.EqualFold(ot, "none") {
+				obfsPw = ot
+			}
+		}
+		if obfsPw != "" {
+			ob["obfs"] = obfsPw
+		}
+		putTlsIfEnabled(ob, c, true)
+	case "ANYTLS":
+		ob["type"] = "anytls"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ob["password"] = c.Password
+		if iv := normalizeDurationString(c.IdleSessionCheckInterval); iv != "" {
+			ob["idle_session_check_interval"] = iv
+		}
+		if to := normalizeDurationString(c.IdleSessionTimeout); to != "" {
+			ob["idle_session_timeout"] = to
+		}
+		if c.MinIdleSession > 0 {
+			ob["min_idle_session"] = c.MinIdleSession
+		}
+		putTlsIfEnabled(ob, c, true)
+	case "SHADOWTLS":
+		ob["type"] = "shadowtls"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ver := c.ProtocolVersion
+		if ver < 1 || ver > 3 {
+			ver = 3
+		}
+		ob["version"] = ver
+		if ver >= 2 && c.Password != "" {
+			ob["password"] = c.Password
+		}
+		putTlsIfEnabled(ob, c, true)
+	case "SSH":
+		ob["type"] = "ssh"
+		ob["server"] = c.Server
+		port := c.ServerPort
+		if port <= 0 {
+			port = 22
+		}
+		ob["server_port"] = port
+		user := strings.TrimSpace(c.Username)
+		if user == "" {
+			user = "root"
+		}
+		ob["user"] = user
+		if c.Password != "" {
+			ob["password"] = c.Password
+		}
+		if pk := strings.TrimSpace(c.SshPrivateKey); pk != "" {
+			ob["private_key"] = []string{pk}
+		}
+		if c.SshPrivateKeyPassphrase != "" {
+			ob["private_key_passphrase"] = c.SshPrivateKeyPassphrase
+		}
+		if hks := compactStrings(c.SshHostKey); len(hks) > 0 {
+			ob["host_key"] = hks
+		}
+		if cv := strings.TrimSpace(c.SshClientVersion); cv != "" {
+			ob["client_version"] = cv
+		}
+	case "SNELL":
+		ob["type"] = "snell"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ver := 4
+		if c.ProtocolVersion == 6 {
+			ver = 6
+		}
+		ob["version"] = ver
+		ob["psk"] = c.Password
+		if uk := strings.TrimSpace(c.SnellUserKey); uk != "" {
+			ob["userkey"] = uk
+		}
+		if c.SnellReuse {
+			ob["reuse"] = true
+		}
+		if ver == 4 {
+			switch strings.ToLower(strings.TrimSpace(c.ObfsType)) {
+			case "none", "http", "tls":
+				ob["obfs_mode"] = strings.ToLower(strings.TrimSpace(c.ObfsType))
+			}
+			if oh := strings.TrimSpace(c.TransportHost); oh != "" {
+				ob["obfs_host"] = oh
+			}
+		} else {
+			switch strings.ToLower(strings.TrimSpace(c.SnellMode)) {
+			case "default", "unshaped", "unsafe-raw":
+				ob["mode"] = strings.ToLower(strings.TrimSpace(c.SnellMode))
+			}
+		}
+	case "TUIC":
+		ob["type"] = "tuic"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ob["uuid"] = c.UUID
+		ob["password"] = c.Password
+		cc := c.CongestionControl
+		if cc == "" {
+			cc = "bbr"
+		}
+		ob["congestion_control"] = cc
+		rm := c.UdpRelayMode
+		if rm == "" {
+			rm = "native"
+		}
+		ob["udp_relay_mode"] = rm
+		if c.ZeroRttHandshake {
+			ob["zero_rtt_handshake"] = true
+		}
+		putTlsIfEnabled(ob, c, true)
+	case "SOCKS5":
+		ob["type"] = "socks"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ob["version"] = "5"
+		if c.Username != "" {
+			ob["username"] = c.Username
+		}
+		if c.Password != "" {
+			ob["password"] = c.Password
+		}
+	case "HTTP":
+		ob["type"] = "http"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		if c.Username != "" {
+			ob["username"] = c.Username
+		}
+		if c.Password != "" {
+			ob["password"] = c.Password
+		}
+		putTlsIfEnabled(ob, c, false)
+	default:
+		ob["type"] = "direct"
+	}
+	return ob
+}
+
+func putTlsIfEnabled(ob map[string]any, c ProxyConfig, forceTls bool) {
+	if !forceTls && !c.TlsEnabled && !c.RealityEnabled {
+		return
+	}
+	tlsObj := map[string]any{"enabled": true}
+	sni := strings.TrimSpace(c.Sni)
+	if sni == "" {
+		sni = c.Server
+	}
+	if sni != "" {
+		tlsObj["server_name"] = sni
+	}
+	if c.AllowInsecure {
+		tlsObj["insecure"] = true
+	}
+	if len(c.Alpn) > 0 {
+		tlsObj["alpn"] = c.Alpn
+	}
+	fp := strings.TrimSpace(c.UtlsFingerprint)
+	if fp == "" && c.RealityEnabled {
+		fp = "chrome"
+	}
+	if fp != "" {
+		tlsObj["utls"] = map[string]any{
+			"enabled":     true,
+			"fingerprint": fp,
+		}
+	}
+	if c.RealityEnabled && c.RealityPublicKey != "" {
+		realObj := map[string]any{
+			"enabled":    true,
+			"public_key": c.RealityPublicKey,
+		}
+		if c.RealityShortId != "" {
+			realObj["short_id"] = c.RealityShortId
+		}
+		tlsObj["reality"] = realObj
+	}
+	ob["tls"] = tlsObj
+}
+
+func putTransportIfNeeded(ob map[string]any, c ProxyConfig) {
+	switch strings.ToLower(strings.TrimSpace(c.Transport)) {
+	case "ws":
+		tr := map[string]any{"type": "ws"}
+		if c.TransportPath != "" {
+			tr["path"] = c.TransportPath
+		}
+		if c.TransportHost != "" {
+			tr["headers"] = map[string]any{"Host": c.TransportHost}
+		}
+		ob["transport"] = tr
+	case "grpc":
+		tr := map[string]any{"type": "grpc"}
+		if c.GrpcServiceName != "" {
+			tr["service_name"] = c.GrpcServiceName
+		}
+		ob["transport"] = tr
+	case "http", "h2":
+		tr := map[string]any{"type": "http"}
+		if c.TransportPath != "" {
+			tr["path"] = c.TransportPath
+		}
+		if c.TransportHost != "" {
+			tr["host"] = []string{c.TransportHost}
+		}
+		ob["transport"] = tr
+	case "httpupgrade":
+		tr := map[string]any{"type": "httpupgrade"}
+		if c.TransportPath != "" {
+			tr["path"] = c.TransportPath
+		}
+		if c.TransportHost != "" {
+			tr["host"] = c.TransportHost
+		}
+		ob["transport"] = tr
+	}
+}
+
+func effectiveProtocol(p ProfileInput) string {
+	pr := strings.ToUpper(strings.TrimSpace(p.Protocol))
+	if pr == "" {
+		pr = strings.ToUpper(strings.TrimSpace(p.Config.Protocol))
+	}
+	return pr
+}
+
+func isCustomProtocol(p ProfileInput) bool {
+	return effectiveProtocol(p) == "CUSTOM"
+}
+
+func isWireGuardProtocol(p ProfileInput) bool {
+	return effectiveProtocol(p) == "WIREGUARD"
+}
+
+func parseNodeRef(ref string) (int64, bool) {
+	if !strings.HasPrefix(ref, "node:") {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(ref, "node:")), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+func parsePolicyGroupRef(ref string) (string, bool) {
+	if !strings.HasPrefix(ref, "pg:") {
+		return "", false
+	}
+	tag := strings.TrimSpace(strings.TrimPrefix(ref, "pg:"))
+	if tag == "" {
+		return "", false
+	}
+	return tag, true
+}
+
+func compactStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func indexOf(slice []string, target string) int {
+	for i, s := range slice {
+		if s == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func isIpLiteral(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if h == "" {
+		return false
+	}
+	_, err := netip.ParseAddr(h)
+	return err == nil
+}
+
+func normalizeHysteriaPorts(raw []string) []string {
+	var out []string
+	for _, entry := range raw {
+		for _, part := range strings.FieldsFunc(entry, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == ';' }) {
+			tok := strings.TrimSpace(part)
+			if tok == "" {
+				continue
+			}
+			tok = strings.ReplaceAll(tok, "-", ":")
+			if strings.Contains(tok, ":") {
+				out = append(out, tok)
+			} else if p, err := strconv.Atoi(tok); err == nil && p > 0 && p <= 65535 {
+				out = append(out, fmt.Sprintf("%d:%d", p, p))
+			}
+		}
+	}
+	return out
+}
+
+func normalizeDurationString(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		return fmt.Sprintf("%ds", n)
+	}
+	return s
+}
+
+func clampInt(v, minV, maxV int) int {
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
+}

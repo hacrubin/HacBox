@@ -1,0 +1,636 @@
+package libcore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
+
+	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
+	"github.com/hacrubin/hacbox/core-shared/override"
+	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
+	"github.com/hacrubin/hacbox/core-shared/subscription"
+	"github.com/hacrubin/hacbox/core-shared/topology"
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
+	singjson "github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
+	"github.com/sagernet/sing/service/pause"
+)
+
+// AndroidPlatform is implemented on the Kotlin/Android side and passed into libcore.
+type AndroidPlatform interface {
+	ProtectFd(fd int32) bool
+	FindConnectionOwner(ipProtocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32) int32
+	PackageNameByUid(uid int32) string
+	OnLog(level int32, message string)
+}
+
+var (
+	coreMu               sync.Mutex
+	mainBox              *box.Box
+	mainCtx              context.Context
+	mainCancel           context.CancelFunc
+	mainTracker          *trafficTracker
+	mainPause            pause.Manager
+	mainPlatform         AndroidPlatform
+	eagerConnOwnerLookup atomic.Bool
+	baseDir              string
+	workingDir           string
+	tempDir              string
+)
+
+// Version returns the embedded sing-box and Go runtime version string.
+func Version() string {
+	return fmt.Sprintf("sing-box %s (%s %s/%s)", C.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+}
+
+// SingBoxVersion returns only the upstream sing-box version tag.
+func SingBoxVersion() string {
+	return C.Version
+}
+
+// Setup configures directories and mobile-friendly GC tuning before starting the core.
+func Setup(basePath, workingPath, tempPath string) error {
+	coreMu.Lock()
+	defer coreMu.Unlock()
+
+	baseDir = basePath
+	workingDir = workingPath
+	tempDir = tempPath
+
+	for _, dir := range []string{basePath, workingPath, tempPath} {
+		if dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Keep Android VPN service well below OEM memory limits via soft GOMEMLIMIT while letting
+	// GOGC=100 avoid aggressive GC CPU churn during active streaming / downloads.
+	debug.SetMemoryLimit(96 * 1024 * 1024)
+	debug.SetGCPercent(100)
+	return nil
+}
+
+// SetPlatform registers the Android platform callback (also used for socket protection during URL tests).
+func SetPlatform(platform AndroidPlatform) {
+	coreMu.Lock()
+	mainPlatform = platform
+	coreMu.Unlock()
+	globalLogHub.SetPlatform(platform)
+}
+
+func newBaseContext() context.Context {
+	ctx := context.Background()
+	wd := workingDir
+	td := tempDir
+	if wd == "" {
+		wd = "."
+	}
+	if td == "" {
+		td = os.TempDir()
+	}
+	ctx = filemanager.WithDefault(ctx, wd, td, os.Getuid(), os.Getgid())
+	ctx = pause.WithDefaultManager(ctx)
+	ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
+	return box.Context(
+		ctx,
+		include.InboundRegistry(),
+		outboundgroup.NewOutboundRegistry(),
+		include.EndpointRegistry(),
+		include.DNSTransportRegistry(),
+		include.ServiceRegistry(),
+		include.CertificateProviderRegistry(),
+	)
+}
+
+func parseSingBoxOptions(ctx context.Context, configJson string) (option.Options, error) {
+	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, []byte(configJson))
+	if err != nil {
+		return option.Options{}, E.Cause(err, "invalid sing-box config")
+	}
+	return opts, nil
+}
+
+// CheckConfig validates a sing-box v1.14+ JSON configuration without starting any listeners.
+func CheckConfig(configJson string) error {
+	ctx, cancel := context.WithCancel(newBaseContext())
+	defer cancel()
+
+	opts, err := parseSingBoxOptions(ctx, configJson)
+	if err != nil {
+		return err
+	}
+
+	ctx = service.ContextWith[adapter.PlatformInterface](ctx, newPlatformBridge(nil, -1))
+	instance, err := box.New(box.Options{
+		Context: ctx,
+		Options: opts,
+	})
+	if err != nil {
+		return err
+	}
+	_ = instance.Close()
+	return nil
+}
+
+// Start launches a sing-box instance. Pass tunFd < 0 for proxy-only mode (no TUN inbound).
+func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
+	coreMu.Lock()
+	defer coreMu.Unlock()
+
+	if mainBox != nil {
+		stopLocked()
+	}
+
+	if platform != nil {
+		mainPlatform = platform
+		globalLogHub.SetPlatform(platform)
+	}
+
+	ctx, cancel := context.WithCancel(newBaseContext())
+	opts, err := parseSingBoxOptions(ctx, configJson)
+	if err != nil {
+		cancel()
+		return err
+	}
+	if opts.Log == nil {
+		opts.Log = &option.LogOptions{}
+	}
+	opts.Log.DisableColor = true
+
+	bridge := newPlatformBridge(mainPlatform, tunFd)
+	ctx = service.ContextWith[adapter.PlatformInterface](ctx, bridge)
+
+	instance, err := box.New(box.Options{
+		Context:           ctx,
+		Options:           opts,
+		PlatformLogWriter: globalLogHub,
+	})
+	if err != nil {
+		cancel()
+		return E.Cause(err, "create sing-box instance")
+	}
+
+	tracker := newTrafficTracker(mainPlatform)
+	instance.Router().AppendTracker(tracker)
+
+	if err := instance.Start(); err != nil {
+		_ = instance.Close()
+		cancel()
+		return E.Cause(err, "start sing-box instance")
+	}
+
+	mainBox = instance
+	mainCtx = ctx
+	mainCancel = cancel
+	mainTracker = tracker
+	mainPause = service.FromContext[pause.Manager](ctx)
+	return nil
+}
+
+// Stop gracefully tears down the active sing-box instance.
+func Stop() error {
+	coreMu.Lock()
+	defer coreMu.Unlock()
+	return stopLocked()
+}
+
+func stopLocked() error {
+	var firstErr error
+	if mainTracker != nil {
+		mainTracker.CloseAll()
+	}
+	if mainBox != nil {
+		if err := mainBox.Close(); err != nil {
+			firstErr = err
+		}
+		mainBox = nil
+	}
+	if mainCancel != nil {
+		mainCancel()
+		mainCancel = nil
+	}
+	mainCtx = nil
+	mainTracker = nil
+	mainPause = nil
+	runtime.GC()
+	return firstErr
+}
+
+// IsRunning returns whether a sing-box instance is currently active.
+func IsRunning() bool {
+	coreMu.Lock()
+	defer coreMu.Unlock()
+	return mainBox != nil
+}
+
+// ResetNetwork notifies sing-box that the underlying Android network changed.
+func ResetNetwork() {
+	coreMu.Lock()
+	instance := mainBox
+	coreMu.Unlock()
+	if instance != nil {
+		instance.Router().ResetNetwork()
+		instance.CloseIdleConnections()
+	}
+}
+
+// DevicePause notifies sing-box that Android entered Doze / deep idle so idle pools close,
+// periodic background timers pause, and spare Go heap pages are returned to the OS.
+func DevicePause() {
+	coreMu.Lock()
+	instance := mainBox
+	pm := mainPause
+	coreMu.Unlock()
+	if instance != nil {
+		instance.CloseIdleConnections()
+	}
+	if pm != nil {
+		pm.DevicePause()
+	}
+	debug.FreeOSMemory()
+}
+
+// DeviceWake notifies sing-box that Android exited Doze / deep idle.
+func DeviceWake() {
+	coreMu.Lock()
+	pm := mainPause
+	coreMu.Unlock()
+	if pm != nil {
+		pm.DeviceWake()
+	}
+}
+
+// NetworkPause notifies sing-box that the underlying Android network was lost (e.g. pauses WireGuard retries).
+func NetworkPause() {
+	coreMu.Lock()
+	pm := mainPause
+	coreMu.Unlock()
+	if pm != nil {
+		pm.NetworkPause()
+	}
+}
+
+// NetworkWake notifies sing-box that an underlying Android network is available again.
+func NetworkWake() {
+	coreMu.Lock()
+	pm := mainPause
+	coreMu.Unlock()
+	if pm != nil {
+		pm.NetworkWake()
+	}
+}
+
+// SetLogStreamEnabled controls whether sing-box log lines are pushed immediately over JNI to Kotlin.
+// Go's ring buffer always retains the latest 3000 logs regardless of this flag.
+func SetLogStreamEnabled(enabled bool) {
+	globalLogHub.SetStreamEnabled(enabled)
+}
+
+// SetEagerConnectionOwnerLookup enables per-connection Android UID lookup during routing
+// (required only when an enabled routing rule filters by package_name; otherwise Connections UI resolves lazily).
+func SetEagerConnectionOwnerLookup(enabled bool) {
+	eagerConnOwnerLookup.Store(enabled)
+}
+
+// AppendLog writes a Kotlin/service-originated log entry into the unified Go ring buffer.
+func AppendLog(level int32, message string) {
+	globalLogHub.WriteMessage(log.Level(level), message)
+}
+
+type CoreStats struct {
+	Running            bool  `json:"running"`
+	UplinkTotal        int64 `json:"uplinkTotal"`
+	DownlinkTotal      int64 `json:"downlinkTotal"`
+	ProxyUplinkTotal   int64 `json:"proxyUplinkTotal"`
+	ProxyDownlinkTotal int64 `json:"proxyDownlinkTotal"`
+	DirectUplinkTotal  int64 `json:"directUplinkTotal"`
+	DirectDownlinkTotal int64 `json:"directDownlinkTotal"`
+	ActiveConnections  int   `json:"activeConnections"`
+	MemoryBytes        int64 `json:"memoryBytes"`
+	Goroutines         int   `json:"goroutines"`
+	LogCount           int   `json:"logCount"`
+}
+
+// readMemoryUsageBytes delegates to core-shared's zero-STW runtime/metrics readout.
+func readMemoryUsageBytes() int64 {
+	return coreruntime.ReadMemoryUsageBytes()
+}
+
+// CompileTopologyJson compiles single-node, multi-hop CHAIN, per-node detourRef, and
+// multi-selector PolicyGroup topologies using the shared Go engine.
+func CompileTopologyJson(requestJson string) (string, error) {
+	var req topology.CompileRequest
+	if err := json.Unmarshal([]byte(requestJson), &req); err != nil {
+		return "", E.Cause(err, "invalid topology request")
+	}
+	res, err := topology.Compile(req)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// CompileUrlTestTopologyJson compiles a single profile (including full CHAIN / detour hops)
+// under targetTag for end-to-end standalone URLTest probing.
+func CompileUrlTestTopologyJson(requestJson string, profileId int64, targetTag string) (string, error) {
+	var req topology.CompileRequest
+	if err := json.Unmarshal([]byte(requestJson), &req); err != nil {
+		return "", E.Cause(err, "invalid topology request")
+	}
+	res, err := topology.CompileForUrlTest(req, profileId, targetTag)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// DefaultPolicyGroupsJson returns HacBox's localized zero-Emoji starter policy groups JSON.
+func DefaultPolicyGroupsJson(language string) string {
+	groups := topology.DefaultPolicyGroups(language)
+	raw, _ := json.Marshal(groups)
+	return string(raw)
+}
+
+// ApplyOutboundSelectionsJson aligns live selector outbounds with persisted app selections
+// immediately after Start so choices made while disconnected override stale cache.db entries.
+func ApplyOutboundSelectionsJson(selectionsJson string) {
+	if selectionsJson == "" {
+		return
+	}
+	var selections map[string]string
+	if err := json.Unmarshal([]byte(selectionsJson), &selections); err != nil || len(selections) == 0 {
+		return
+	}
+	coreMu.Lock()
+	instance := mainBox
+	coreMu.Unlock()
+	coreruntime.ApplySelections(instance, selections)
+}
+
+// SelectOutbound switches a live selector policy group to targetTag with 0ms core restart.
+func SelectOutbound(groupTag string, targetTag string) error {
+	coreMu.Lock()
+	instance := mainBox
+	coreMu.Unlock()
+	return coreruntime.SelectOutbound(instance, groupTag, targetTag)
+}
+
+// GetOutboundGroupsJson returns live metadata and latency history for all outbound groups.
+func GetOutboundGroupsJson() string {
+	coreMu.Lock()
+	instance := mainBox
+	ctx := mainCtx
+	coreMu.Unlock()
+	snaps := coreruntime.SnapshotGroups(instance, ctx)
+	raw, _ := json.Marshal(snaps)
+	return string(raw)
+}
+
+// TestOutboundGroupJson probes all candidate outbounds in groupTag through the live running core,
+// updates URLTest history & urltest/fallback group selections, and returns a JSON map of tag -> delayMs.
+func TestOutboundGroupJson(groupTag string, testUrl string, timeoutMs int32) (string, error) {
+	return TestOutboundGroupStreamJson(groupTag, testUrl, 24, timeoutMs, nil)
+}
+
+// TestOutboundGroupStreamJson probes all unique leaf outbounds reachable from groupTag with
+// configurable concurrency & strict per-node timeout, streaming each completion to cb in real time.
+func TestOutboundGroupStreamJson(groupTag string, testUrl string, concurrency int32, timeoutMs int32, cb UrlTestBatchCallback) (string, error) {
+	coreMu.Lock()
+	instance := mainBox
+	ctx := mainCtx
+	coreMu.Unlock()
+	if instance == nil || ctx == nil {
+		return "", errors.New("core is not running")
+	}
+	var onResult func(tag string, delayMs int)
+	if cb != nil {
+		onResult = func(tag string, delayMs int) {
+			errMsg := ""
+			if delayMs <= 0 {
+				errMsg = "timeout"
+			}
+			cb.OnResult(tag, int32(delayMs), errMsg)
+		}
+	}
+	results, err := coreruntime.TestGroupWithOptions(ctx, ctx, instance, groupTag, testUrl, int(timeoutMs), int(concurrency), onResult)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(results)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// TestSingleOutbound probes a single live compiled outbound tag directly inside the running core
+// without spawning a temporary sing-box instance, updating HistoryStorage immediately.
+// Returns -2 if the tag is not present in the live box (caller should fall back to standalone UrlTest).
+func TestSingleOutbound(outboundTag string, testUrl string, timeoutMs int32) (int32, error) {
+	coreMu.Lock()
+	instance := mainBox
+	ctx := mainCtx
+	coreMu.Unlock()
+	if instance == nil || ctx == nil {
+		return -2, nil
+	}
+	ms, found, err := coreruntime.TestSingleOutbound(ctx, ctx, instance, outboundTag, testUrl, int(timeoutMs))
+	if !found {
+		return -2, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return int32(ms), nil
+}
+
+// SetOutboundDelay synchronizes an externally measured latency into the live sing-box HistoryStorage.
+func SetOutboundDelay(outboundTag string, delayMs int32) {
+	coreMu.Lock()
+	instance := mainBox
+	ctx := mainCtx
+	coreMu.Unlock()
+	if instance == nil || ctx == nil {
+		return
+	}
+	coreruntime.SetOutboundDelay(ctx, instance, outboundTag, int(delayMs))
+}
+
+// ParseFullSubscriptionJson parses a complete Clash/Mihomo YAML or native sing-box JSON document
+// (proxies, dialer-proxy, proxy-providers, proxy-groups, rule-providers, rules, hosts) into JSON.
+func ParseFullSubscriptionJson(rawContent string) (string, error) {
+	return ParseFullSubscriptionWithProvidersJson(rawContent, 0, "")
+}
+
+// ParseFullSubscriptionWithProvidersJson parses a complete Clash/Mihomo YAML or native sing-box JSON
+// document and best-effort fetches/merges any HTTP proxy-providers before returning the bundle JSON.
+func ParseFullSubscriptionWithProvidersJson(rawContent string, proxyPort int32, userAgent string) (string, error) {
+	bundle, err := subscription.ParseFullConfig(rawContent)
+	if err != nil {
+		return "", err
+	}
+	if len(bundle.ProxyProviders) > 0 {
+		subscription.FetchAndMergeProxyProviders(context.Background(), bundle, int(proxyPort), userAgent)
+	}
+	raw, err := json.Marshal(bundle)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ApplyPolicyGroupOverridesJson applies appendNodeGroups from overrideJson onto policyGroupsJson.
+func ApplyPolicyGroupOverridesJson(policyGroupsJson string, overrideJson string) (string, error) {
+	if policyGroupsJson == "" || overrideJson == "" {
+		return policyGroupsJson, nil
+	}
+	var groups []topology.PolicyGroupInput
+	if err := json.Unmarshal([]byte(policyGroupsJson), &groups); err != nil {
+		return "", err
+	}
+	var cfg override.Config
+	if err := json.Unmarshal([]byte(overrideJson), &cfg); err != nil {
+		return "", err
+	}
+	merged := override.ApplyToPolicyGroups(groups, cfg)
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ApplyConfigOverrideJson applies prepend/append rules, merged static hosts, DNS overrides,
+// and RFC 7396 JSON Merge Patch onto a compiled sing-box v1.14.6 JSON document.
+func ApplyConfigOverrideJson(configJson string, overrideJson string, subHostsJson string, primaryTag string) (string, error) {
+	var cfg override.Config
+	if overrideJson != "" {
+		if err := json.Unmarshal([]byte(overrideJson), &cfg); err != nil {
+			return "", E.Cause(err, "invalid override JSON")
+		}
+	}
+	var subHosts map[string][]string
+	if subHostsJson != "" {
+		_ = json.Unmarshal([]byte(subHostsJson), &subHosts)
+	}
+	out, _, err := override.ApplyToSingBoxJSON(configJson, cfg, subHosts, primaryTag)
+	if err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+// GetStatsJson returns live traffic totals (split into proxy & direct), active connection count,
+// log count, and STW-free Go runtime memory stats.
+func GetStatsJson() string {
+	coreMu.Lock()
+	running := mainBox != nil
+	tracker := mainTracker
+	coreMu.Unlock()
+
+	stats := CoreStats{
+		Running:     running,
+		MemoryBytes: readMemoryUsageBytes(),
+		Goroutines:  runtime.NumGoroutine(),
+		LogCount:    globalLogHub.Count(),
+	}
+	if tracker != nil {
+		pu, pd, du, dd := tracker.TotalsSplit()
+		stats.ProxyUplinkTotal = pu
+		stats.ProxyDownlinkTotal = pd
+		stats.DirectUplinkTotal = du
+		stats.DirectDownlinkTotal = dd
+		stats.UplinkTotal = pu + du
+		stats.DownlinkTotal = pd + dd
+		stats.ActiveConnections = tracker.Count()
+	}
+	data, _ := json.Marshal(stats)
+	return string(data)
+}
+
+// GetConnectionsJson returns a JSON array of active tracked connections.
+func GetConnectionsJson() string {
+	coreMu.Lock()
+	tracker := mainTracker
+	coreMu.Unlock()
+	if tracker == nil {
+		return "[]"
+	}
+	return tracker.ConnectionsJson()
+}
+
+// CloseConnection closes a specific tracked connection by its UUID string.
+func CloseConnection(id string) bool {
+	coreMu.Lock()
+	tracker := mainTracker
+	coreMu.Unlock()
+	if tracker == nil {
+		return false
+	}
+	return tracker.CloseByID(id)
+}
+
+// CloseAllConnections forcefully closes every tracked active connection.
+func CloseAllConnections() {
+	coreMu.Lock()
+	tracker := mainTracker
+	coreMu.Unlock()
+	if tracker != nil {
+		tracker.CloseAll()
+	}
+}
+
+// GetRecentLogsJson returns buffered log entries as a JSON array.
+func GetRecentLogsJson() string {
+	return globalLogHub.RecentJson()
+}
+
+// ClearLogs clears the in-memory log ring buffer.
+func ClearLogs() {
+	globalLogHub.Clear()
+}
+
+// IsOutboundDirect reports whether the specified outbound/policy group currently resolves to direct.
+func IsOutboundDirect(outboundTag string) bool {
+	coreMu.Lock()
+	inst := mainBox
+	coreMu.Unlock()
+	return coreruntime.IsOutboundDirect(inst, outboundTag)
+}
+
+// HttpGetViaOutbound performs an HTTP GET directly through the given outbound/policy group tag.
+func HttpGetViaOutbound(outboundTag string, rawURL string, timeoutMs int32) (string, error) {
+	coreMu.Lock()
+	inst := mainBox
+	coreMu.Unlock()
+	if inst == nil {
+		return "", errors.New("core is not running")
+	}
+	return coreruntime.HttpGetViaOutbound(context.Background(), inst, outboundTag, rawURL, int(timeoutMs))
+}
+
+var errNoOutbound = errors.New("outbound not found")

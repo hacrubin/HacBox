@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.HacBox" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#121318</item>
+        <item name="android:windowSplashScreenBackground">#121318</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="android:windowSplashScreenAnimationDuration">200</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

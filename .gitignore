@@ -1,0 +1,56 @@
+# Gradle, Kotlin & Build outputs
+.gradle/
+.kotlin/
+.cxx/
+build/
+**/build/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.hprof
+
+# Test reports, logs & temporary dumps
+*.log
+logs/
+test-results/
+*.tmp
+*.bak
+*.orig
+hacbox_*.xml
+/*.png
+/*.jpg
+/*.jpeg
+
+# Local config & signing secrets
+local.properties
+*.jks
+*.keystore
+*.p12
+release-signing.properties
+oauth-local.properties
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Generated native core binary (rebuilt via scripts/build_libcore.{ps1,sh} or CI)
+app/libs/*.aar
+app/libs/*.jar
+libcore/build/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Desktop (Electron + Go core-daemon) build artifacts
+desktop/node_modules/
+desktop/out/
+desktop/dist/
+desktop/resources/bin/
+desktop/resources/rulesets/
+*.tsbuildinfo
+core-daemon/bin/
+
