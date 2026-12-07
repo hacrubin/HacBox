@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-desktop:
-    name: Build ${{ matrix.os_label }} (${{ matrix.arch }})
+    name: Build ${{ matrix.os_label }} (${{ matrix.label_arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -24,23 +24,13 @@ jobs:
           - runner: windows-latest
             os_label: Windows
             target_os: windows
-            goarch: amd64
-            arch: x64
-            builder_cmd: npx electron-builder --win msi zip --x64 --publish never
-          - runner: macos-15
+            label_arch: x64
+          - runner: macos-15-intel
             os_label: macOS
             target_os: darwin
-            goarch: arm64
-            arch: arm64
-            builder_cmd: npx electron-builder --mac dmg zip --arm64 --publish never
-          - runner: macos-15
-            os_label: macOS
-            target_os: darwin
-            goarch: amd64
-            arch: x64
-            builder_cmd: npx electron-builder --mac dmg zip --x64 --publish never
+            label_arch: arm64+x64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -91,46 +81,55 @@ jobs:
           npm install --no-audit --no-fund
           npm version "${{ steps.ver.outputs.version }}" --no-git-tag-version --allow-same-version
 
-      - name: Generate icons & compile hacbox-core
+      - name: Generate icons, typecheck & build Electron bundle
         working-directory: desktop
-        env:
-          HACBOX_TARGET_OS: ${{ matrix.target_os }}
-          HACBOX_TARGET_ARCH: ${{ matrix.goarch }}
         run: |
           npm run build:icons
-          npm run build:core
+          npm run typecheck
+          npm run build
 
-      - name: Verify Windows WinDivert driver assets
+      - name: Compile core & package Windows (x64 MSI+ZIP)
         if: matrix.target_os == 'windows'
         working-directory: desktop
         shell: bash
+        env:
+          HACBOX_TARGET_OS: windows
+          HACBOX_TARGET_ARCH: amd64
+          # Optional signing hooks (left empty = unsigned release)
+          CSC_LINK: ${{ secrets.DESKTOP_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.DESKTOP_CSC_KEY_PASSWORD }}
         run: |
+          npm run build:core
           test -s resources/bin/hacbox-core.exe
           test -s resources/bin/WinDivert.dll
           test -s resources/bin/WinDivert64.sys
           test -s resources/bin/WinDivert-LICENSE.txt
+          npx electron-builder --win msi zip --x64 --publish never
 
-      - name: Typecheck & build Electron bundle
+      - name: Compile core & package macOS (arm64 + x64 DMG+ZIP)
+        if: matrix.target_os == 'darwin'
         working-directory: desktop
-        run: |
-          npm run typecheck
-          npm run build
-
-      - name: Package installer (Windows MSI+ZIP / macOS DMG+ZIP)
-        working-directory: desktop
+        shell: bash
         env:
-          # Optional signing hooks (left empty = FlClash-aligned unsigned release)
+          # Optional signing hooks (left empty = unsigned release)
           CSC_LINK: ${{ secrets.DESKTOP_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.DESKTOP_CSC_KEY_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: ${{ matrix.builder_cmd }}
+        run: |
+          HACBOX_TARGET_OS=darwin HACBOX_TARGET_ARCH=arm64 npm run build:core
+          file resources/bin/hacbox-core | grep -q 'arm64'
+          npx electron-builder --mac dmg zip --arm64 --publish never
+
+          HACBOX_TARGET_OS=darwin HACBOX_TARGET_ARCH=amd64 npm run build:core
+          file resources/bin/hacbox-core | grep -q 'x86_64'
+          npx electron-builder --mac dmg zip --x64 --publish never
 
       - name: Upload desktop release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hacbox-desktop-${{ matrix.target_os }}-${{ matrix.arch }}
+          name: hacbox-desktop-${{ matrix.target_os }}
           path: |
             desktop/dist/*.msi
             desktop/dist/*.zip
@@ -140,6 +139,7 @@ jobs:
   publish-desktop:
     name: Publish Desktop Metadata & Attach to GitHub Release
     needs: build-desktop
+    if: ${{ always() && contains(fromJSON('["success","failure","cancelled"]'), needs.build-desktop.result) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -147,14 +147,18 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
 
-      - name: Download all desktop artifacts
+      - name: Download available desktop artifacts
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           path: desktop_assets
           merge-multiple: true
 
       - name: Resolve tag & generate desktop checksums + release metadata
         id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_RESULT: ${{ needs.build-desktop.result }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG="${{ inputs.tag }}"
@@ -167,16 +171,40 @@ jobs:
           SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
-          cd desktop_assets
-          sha256sum * > SHA256SUMS-desktop.txt
-          cat SHA256SUMS-desktop.txt
+          mkdir -p desktop_assets
+          FOUND="$(find desktop_assets -maxdepth 1 -type f \( -name '*.msi' -o -name '*.dmg' -o -name '*.zip' \) | wc -l)"
+          if [[ "${FOUND}" -eq 0 ]]; then
+            echo "::error::No desktop artifacts were produced (build-desktop result: ${BUILD_RESULT})."
+            exit 1
+          fi
+          if [[ "${BUILD_RESULT}" != "success" ]]; then
+            echo "::warning::Publishing partial desktop release artifacts (build-desktop result: ${BUILD_RESULT})."
+          fi
 
-          node - "${TAG}" "${VERSION}" "${SING_BOX_VER}" "${SOURCE_COMMIT}" <<'EOF'
+          # Preserve previously uploaded platform entries when retrying a partial release
+          PREV_META="${RUNNER_TEMP}/prev-desktop-release-meta.json"
+          rm -f "${PREV_META}"
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/octet-stream" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/desktop-release-meta.json" \
+            -o "${PREV_META}" 2>/dev/null || rm -f "${PREV_META}"
+
+          cd desktop_assets
+          node - "${TAG}" "${VERSION}" "${SING_BOX_VER}" "${SOURCE_COMMIT}" "${PREV_META}" <<'EOF'
           const fs = require('node:fs');
           const crypto = require('node:crypto');
-          const [tag, version, singBoxVersion, sourceCommit] = process.argv.slice(2);
-          const files = fs.readdirSync('.').filter((f) => /\.(msi|dmg|zip)$/i.test(f));
+          const [tag, version, singBoxVersion, sourceCommit, prevMetaPath] = process.argv.slice(2);
           const assets = {};
+          if (prevMetaPath && fs.existsSync(prevMetaPath)) {
+            try {
+              const prev = JSON.parse(fs.readFileSync(prevMetaPath, 'utf8'));
+              if (prev && prev.tag === tag && prev.assets && typeof prev.assets === 'object') {
+                Object.assign(assets, prev.assets);
+              }
+            } catch { /* ignore invalid prior metadata */ }
+          }
+          const files = fs.readdirSync('.').filter((f) => /\.(msi|dmg|zip)$/i.test(f)).sort();
           for (const name of files) {
             const lower = name.toLowerCase();
             let key = null;
@@ -200,6 +228,12 @@ jobs:
             assets,
           };
           fs.writeFileSync('desktop-release-meta.json', JSON.stringify(meta, null, 2) + '\n');
+          const sumLines = Object.values(assets)
+            .filter((a) => a && a.sha256 && a.name)
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((a) => `${a.sha256}  ${a.name}`);
+          fs.writeFileSync('SHA256SUMS-desktop.txt', sumLines.join('\n') + '\n');
+          console.log(sumLines.join('\n'));
           console.log(JSON.stringify(meta, null, 2));
           EOF
 
