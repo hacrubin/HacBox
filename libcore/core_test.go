@@ -1,8 +1,10 @@
 package libcore
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -14,11 +16,13 @@ import (
 	"time"
 
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
+	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -577,7 +581,8 @@ type mockPowerPlatform struct {
 	logCalls   atomic.Int32
 }
 
-func (m *mockPowerPlatform) ProtectFd(fd int32) bool { return true }
+func (m *mockPowerPlatform) ProtectFd(fd int32) bool                               { return true }
+func (m *mockPowerPlatform) BindPhysicalSocket(fd int32, networkHandle int64) bool { return true }
 func (m *mockPowerPlatform) FindConnectionOwner(ipProtocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32) int32 {
 	m.ownerCalls.Add(1)
 	return 10498
@@ -937,5 +942,153 @@ func TestLibcoreIsRunningNonBlockingDuringSlowStart(t *testing.T) {
 	_ = Stop()
 	if IsRunning() {
 		t.Fatal("expected IsRunning()=false after Stop()")
+	}
+}
+
+func TestResetNetworkConcurrentWithStopDoesNotRaceOrPanic(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	SetDefaultInterface("wlan0", 7)
+	defer SetDefaultInterface("", 0)
+
+	cfg := `{
+		"log":{"level":"error"},
+		"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],
+		"outbounds":[{"type":"direct","tag":"direct"}],
+		"route":{"final":"direct"}
+	}`
+	for iter := 0; iter < 5; iter++ {
+		if err := Start(cfg, -1, nil); err != nil {
+			t.Fatalf("iter %d Start: %v", iter, err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 4; i++ {
+				ResetNetwork()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			_ = Stop()
+		}()
+		wg.Wait()
+		_ = Stop()
+	}
+}
+
+type testPhysicalPlatform struct {
+	mockPowerPlatform
+	handle atomic.Int64
+}
+
+func (p *testPhysicalPlatform) BindPhysicalSocket(_ int32, handle int64) bool {
+	p.handle.Store(handle)
+	return true
+}
+
+func TestPhysicalDNSFollowsNetworkAndPreservesLocal(t *testing.T) {
+	dir := t.TempDir()
+	if err := Setup(dir, dir, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	platform := &testPhysicalPlatform{}
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	server := &mDNS.Server{
+		PacketConn:        listener,
+		NotifyStartedFunc: func() { close(ready) },
+		Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, query *mDNS.Msg) {
+			response := new(mDNS.Msg).SetReply(query)
+			addr := net.IPv4(192, 0, 2, byte(platform.handle.Load()))
+			response.Answer = []mDNS.RR{&mDNS.A{
+				Hdr: mDNS.RR_Header{Name: query.Question[0].Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 120},
+				A:   addr,
+			}}
+			_ = w.WriteMsg(response)
+		}),
+	}
+	go server.ActivateAndServe()
+	<-ready
+	t.Cleanup(func() { _ = server.Shutdown() })
+
+	cfg := `{
+		"dns": {
+			"servers": [{"type":"local","tag":"system"},{"type":"android-physical","tag":"physical"}],
+			"rules": [{"preferred_by":"system","server":"system"}],
+			"final": "physical",
+			"strategy": "ipv4_only"
+		},
+		"outbounds": [{"type":"direct","tag":"direct"}],
+		"route": {"final":"direct"}
+	}`
+	if err := Start(cfg, -1, platform); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = Stop()
+		SetPhysicalDnsServers(0, "")
+		SetPlatform(nil)
+	})
+	router := service.FromContext[adapter.DNSRouter](mainCtx)
+	servers := []netip.AddrPort{listener.LocalAddr().(*net.UDPAddr).AddrPort()}
+	for _, handle := range []int64{1, 2} {
+		currentPhysicalNetwork.Store(newPhysicalNetwork(handle, servers))
+		ResetNetwork()
+		addrs, err := router.Lookup(context.Background(), "portal.office.example", adapter.DNSQueryOptions{})
+		want := fmt.Sprintf("192.0.2.%d", handle)
+		if err != nil || len(addrs) != 1 || addrs[0].String() != want {
+			t.Fatalf("network %d lookup = %v, %v; want %s", handle, addrs, err, want)
+		}
+	}
+
+	SetPhysicalDnsServers(0, "")
+	if _, err := router.Lookup(context.Background(), "portal.office.example", adapter.DNSQueryOptions{}); err == nil {
+		t.Fatal("physical DNS lookup succeeded after the network was removed")
+	}
+}
+
+type testForwardRouter struct {
+	adapter.Router
+}
+
+func (testForwardRouter) PreMatch(adapter.InboundContext, []byte) adapter.PreMatchResult {
+	return adapter.PreMatchResult{Action: adapter.PreMatchContinue}
+}
+
+func TestTunSubnetUDPPreMatch(t *testing.T) {
+	tun := &option.TunInboundOptions{
+		Address: []netip.Prefix{
+			netip.MustParsePrefix("192.0.2.5/30"),
+			netip.MustParsePrefix("198.51.100.11/31"),
+			netip.MustParsePrefix("198.51.100.20/32"),
+		},
+	}
+	router := &tunSubnetRouter{Router: testForwardRouter{}, networkAddresses: tunNetworkAddresses(tun)}
+	for _, tc := range []struct {
+		network string
+		target  string
+		want    adapter.PreMatchAction
+	}{
+		{"udp", "192.0.2.4:8567", adapter.PreMatchDrop},
+		{"udp", "192.0.2.4:56481", adapter.PreMatchDrop},
+		{"udp", "192.0.2.6:53", adapter.PreMatchContinue},
+		{"udp", "203.0.113.17:56481", adapter.PreMatchContinue},
+		{"udp", "198.51.100.10:8567", adapter.PreMatchContinue},
+		{"udp", "198.51.100.20:8567", adapter.PreMatchContinue},
+		{"tcp", "192.0.2.4:8567", adapter.PreMatchContinue},
+	} {
+		metadata := adapter.InboundContext{Network: tc.network, Destination: M.ParseSocksaddr(tc.target)}
+		if got := router.PreMatch(metadata, nil).Action; got != tc.want {
+			t.Errorf("%s %s = %v, want %v", tc.network, tc.target, got, tc.want)
+		}
 	}
 }

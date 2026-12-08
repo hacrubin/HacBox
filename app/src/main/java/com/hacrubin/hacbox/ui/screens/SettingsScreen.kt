@@ -117,11 +117,18 @@ fun SettingsScreen(
     var serverStrategyMenuOpen by remember { mutableStateOf(false) }
 
     var textDialogTitle by remember { mutableStateOf<String?>(null) }
+    var textDialogPlaceholder by remember { mutableStateOf("") }
     var textDialogValue by remember { mutableStateOf("") }
     var textDialogApply by remember { mutableStateOf<((String) -> Unit)?>(null) }
 
-    fun openTextEditor(title: String, initial: String, onApply: (String) -> Unit) {
+    fun openTextEditor(
+        title: String,
+        initial: String,
+        placeholder: String = title,
+        onApply: (String) -> Unit,
+    ) {
         textDialogTitle = title
+        textDialogPlaceholder = placeholder
         textDialogValue = initial
         textDialogApply = onApply
     }
@@ -565,6 +572,20 @@ fun SettingsScreen(
                             },
                         )
                         PrismHairlineDivider()
+                        PrismSettingRow(
+                            title = strings.localDnsSuffixesLabel,
+                            valueText = settings.localDnsDomainSuffixes.trim().ifEmpty { strings.localDnsSuffixesNotSet },
+                            onClick = {
+                                openTextEditor(
+                                    title = strings.localDnsSuffixesLabel,
+                                    initial = settings.localDnsDomainSuffixes,
+                                    placeholder = strings.localDnsSuffixesPlaceholder,
+                                ) { v ->
+                                    onUpdateCoreSettings { it.copy(localDnsDomainSuffixes = v.trim()) }
+                                }
+                            },
+                        )
+                        PrismHairlineDivider()
                         PrismDropdownRow(
                             title = strings.serverDomainStrategyLabel,
                             valueText = strings.domainStrategyLabel(settings.serverDomainStrategy),
@@ -692,7 +713,7 @@ fun SettingsScreen(
             PrismTextField(
                 value = textDialogValue,
                 onValueChange = { textDialogValue = it },
-                placeholder = title,
+                placeholder = textDialogPlaceholder.ifBlank { title },
             )
             Spacer(Modifier.height(2.dp))
         }

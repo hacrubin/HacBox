@@ -69,6 +69,14 @@ object CoreBridge {
         runCatching { Libcore.setDefaultInterface(name, index) }
     }
 
+    fun setPhysicalDnsServers(handle: Long, serversCsv: String) {
+        runCatching { Libcore.setPhysicalDnsServers(handle, serversCsv) }
+    }
+
+    fun droppedTunSubnetUdpCount(): Long = runCatching {
+        Libcore.droppedTunSubnetUdpCount()
+    }.getOrDefault(0L)
+
     fun trimMemory() {
         runCatching { Libcore.trimMemory() }
     }

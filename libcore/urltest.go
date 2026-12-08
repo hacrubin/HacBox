@@ -63,9 +63,7 @@ func UrlTest(configJson string, outboundTag string, testUrl string, timeoutMs in
 		testUrl = "https://www.google.com/generate_204"
 	}
 
-	coreMu.Lock()
-	platform := mainPlatform
-	coreMu.Unlock()
+	platform := getCurrentPlatform()
 
 	baseCtx, baseCancel := context.WithCancel(newBaseContext())
 	defer baseCancel()
@@ -154,9 +152,7 @@ func UrlTestBatch(
 		return nil
 	}
 
-	coreMu.Lock()
-	platform := mainPlatform
-	coreMu.Unlock()
+	platform := getCurrentPlatform()
 
 	batchCtx, cancel := context.WithCancel(newBaseContext())
 	batchMu.Lock()

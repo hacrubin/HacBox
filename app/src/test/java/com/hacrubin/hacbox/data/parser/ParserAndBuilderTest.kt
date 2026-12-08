@@ -8,6 +8,11 @@ import com.hacrubin.hacbox.data.model.Ipv6Mode
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
+import com.hacrubin.hacbox.data.sync.CloudSyncMapper
+import com.hacrubin.hacbox.service.UnderlyingNetworkSnapshot
+import com.hacrubin.hacbox.service.UnderlyingNetworkStateMachine
+import com.hacrubin.hacbox.service.filterPhysicalDnsServers
+import java.net.InetAddress
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -849,5 +854,259 @@ class ParserAndBuilderTest {
         assertEquals(mapOf("Proxy" to "node_4"), coord.pendingSnapshot())
         coord.onStopped()
         assertTrue(coord.pendingSnapshot().isEmpty())
+    }
+
+    @Test
+    fun underlyingNetworkStateMachineHandlesCellularRebuildDelayedOnLostAndWakeReconcile() {
+        val sm = UnderlyingNetworkStateMachine()
+
+        // 1. Seed startup baseline on cellular network 948 -> initial callbacks for 948 must NOT reset core.
+        sm.seedInitial(
+            UnderlyingNetworkSnapshot(
+                handle = 948L,
+                interfaceName = "rmnet_data1",
+                dnsServers = listOf("10.0.0.53"),
+                hasLinkProperties = true,
+            ),
+        )
+        val initialAvail = sm.onPhysicalNetworkUpdate(
+            UnderlyingNetworkSnapshot(
+                handle = 948L,
+                interfaceName = "rmnet_data1",
+                dnsServers = listOf("10.0.0.53"),
+                hasLinkProperties = true,
+            ),
+            source = "available",
+        )
+        assertTrue(!initialAvail.shouldResetCore)
+        assertTrue(!initialAvail.adoptNetwork)
+        assertEquals(948L, sm.currentHandle())
+
+        // 2. Overnight cellular rebuild 948 -> 952 with identical interface name `rmnet_data1`.
+        val switched = sm.onPhysicalNetworkUpdate(
+            UnderlyingNetworkSnapshot(
+                handle = 952L,
+                interfaceName = "rmnet_data1",
+                dnsServers = emptyList(),
+                hasLinkProperties = false,
+            ),
+            source = "capabilities",
+        )
+        assertTrue(switched.adoptNetwork)
+        assertTrue(switched.shouldWakeNetwork)
+        assertTrue(switched.shouldResetCore)
+        assertEquals("vpn-underlying-switch", switched.notifyHostReason)
+        assertEquals(952L, sm.currentHandle())
+
+        // Follow-up LinkProperties for 952 updates physical DNS without redundant core reset.
+        val lpUpdate = sm.onPhysicalNetworkUpdate(
+            UnderlyingNetworkSnapshot(
+                handle = 952L,
+                interfaceName = "rmnet_data1",
+                dnsServers = listOf("198.51.100.53"),
+                hasLinkProperties = true,
+            ),
+            source = "link-properties",
+        )
+        assertTrue(!lpUpdate.shouldResetCore)
+        assertTrue(!lpUpdate.adoptNetwork)
+        assertTrue(lpUpdate.syncInterfaceAndDns)
+        assertEquals(listOf("198.51.100.53"), sm.currentDnsServers())
+
+        // 3. Delayed onLost(948) arriving AFTER 952 is active MUST be ignored.
+        val staleLost = sm.onNetworkLost(948L)
+        assertTrue(!staleLost.clearUnderlying)
+        assertTrue(!staleLost.shouldPauseNetwork)
+        assertTrue(!staleLost.shouldResetCore)
+        assertEquals(952L, sm.currentHandle())
+        assertEquals(listOf("198.51.100.53"), sm.currentDnsServers())
+
+        // 4. Repeated screen-on reconciliation on unchanged 952 MUST NOT reset active connections/audio.
+        val screenOnSame = sm.onPhysicalNetworkUpdate(
+            UnderlyingNetworkSnapshot(
+                handle = 952L,
+                interfaceName = "rmnet_data1",
+                dnsServers = listOf("198.51.100.53"),
+                hasLinkProperties = true,
+            ),
+            source = "screen-on",
+        )
+        assertTrue(!screenOnSame.shouldResetCore)
+        assertTrue(!screenOnSame.adoptNetwork)
+        assertTrue(!screenOnSame.syncInterfaceAndDns)
+
+        // 5. Doze exit discovers missed switch 952 -> 960 -> adopts 960 and resets core.
+        val dozeExitChanged = sm.onPhysicalNetworkUpdate(
+            UnderlyingNetworkSnapshot(
+                handle = 960L,
+                interfaceName = "wlan0",
+                dnsServers = listOf("10.0.0.1"),
+                hasLinkProperties = true,
+            ),
+            source = "doze-exit",
+        )
+        assertTrue(dozeExitChanged.adoptNetwork)
+        assertTrue(dozeExitChanged.shouldResetCore)
+        assertEquals(960L, sm.currentHandle())
+        assertEquals(listOf("10.0.0.1"), sm.currentDnsServers())
+
+        // 6. Genuine onLost(960) pauses and resets; subsequent recovery on 965 wakes and resets.
+        val realLost = sm.onNetworkLost(960L)
+        assertTrue(realLost.clearUnderlying)
+        assertTrue(realLost.shouldPauseNetwork)
+        assertTrue(realLost.shouldResetCore)
+        assertEquals("vpn-underlying-lost", realLost.notifyHostReason)
+        assertEquals(null, sm.currentHandle())
+
+        val recovered = sm.onPhysicalNetworkUpdate(
+            UnderlyingNetworkSnapshot(
+                handle = 965L,
+                interfaceName = "rmnet_data1",
+                dnsServers = listOf("198.51.100.54"),
+                hasLinkProperties = true,
+            ),
+            source = "available",
+        )
+        assertTrue(recovered.adoptNetwork)
+        assertTrue(recovered.shouldWakeNetwork)
+        assertTrue(recovered.shouldResetCore)
+        assertEquals(965L, sm.currentHandle())
+
+    }
+
+    @Test
+    fun physicalDnsFiltersTunnelAndUnusableAddresses() {
+        val filteredV4Only = filterPhysicalDnsServers(
+            addresses = listOf(
+                InetAddress.getByName("172.19.0.2"),
+                InetAddress.getByName("172.19.0.1"),
+                InetAddress.getByName("127.0.0.1"),
+                InetAddress.getByName("0.0.0.0"),
+                InetAddress.getByName("fdfe:dcba:9876::2"),
+                InetAddress.getByName("::1"),
+                InetAddress.getByName("fe80::1"),
+                InetAddress.getByName("2001:db8::53"),
+                InetAddress.getByName("10.0.0.53"),
+                InetAddress.getByName("10.0.0.53"),
+            ),
+            allowIpv6 = false,
+            preferIpv4First = true,
+        )
+        assertEquals(listOf("10.0.0.53"), filteredV4Only)
+
+        val filteredDualStack = filterPhysicalDnsServers(
+            addresses = listOf(
+                InetAddress.getByName("2001:db8::53"),
+                InetAddress.getByName("10.0.0.53"),
+                InetAddress.getByName("172.19.0.2"),
+            ),
+            allowIpv6 = true,
+            preferIpv4First = true,
+        )
+        assertEquals(2, filteredDualStack.size)
+        assertEquals("10.0.0.53", filteredDualStack[0])
+        assertEquals(
+            InetAddress.getByName("2001:db8::53"),
+            InetAddress.getByName(filteredDualStack[1]),
+        )
+    }
+
+    @Test
+    fun localDnsDomainSuffixesRoutesToPhysicalDnsWhilePreservingDefaultDirectDns() {
+        val link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=tls&type=tcp#Node"
+        val parsed = ShareLinkParser.parseLine(link)!!
+
+        // 1. Default settings: empty localDnsDomainSuffixes, default directDns (Alibaba DoH) untouched, no dns-physical DNS rule.
+        val defaultSettings = AppSettings(outboundMode = OutboundMode.RULE)
+        assertEquals("", defaultSettings.localDnsDomainSuffixes)
+        val defaultJson = SingBoxConfigBuilder.buildRuntimeConfig(parsed.config, defaultSettings, emptyList())
+        val defaultRoot = json.parseToJsonElement(defaultJson).jsonObject
+        val defaultServers = defaultRoot["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(defaultServers.none { it["tag"]?.jsonPrimitive?.content == "dns-physical" })
+        val directServer = defaultServers.first { it["tag"]?.jsonPrimitive?.content == "dns-direct" }
+        assertEquals("https", directServer["type"]!!.jsonPrimitive.content)
+        assertEquals("223.5.5.5", directServer["server"]!!.jsonPrimitive.content)
+        val defaultDnsRules = defaultRoot["dns"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(defaultDnsRules.none { it["server"]?.jsonPrimitive?.content == "dns-physical" })
+
+        // 2. Configured suffixes in RULE mode: placed before dns-direct/evaluate/dns-fakeip and emits route resolve rule.
+        val suffixSettings = defaultSettings.copy(
+            localDnsDomainSuffixes = " .Campus.Example , corp.local\ncampus.example ",
+            enableFakeDns = true,
+        )
+        val directRule = RoutingRuleEntity(
+            name = "Campus Direct",
+            domainSuffixes = "campus.example",
+            outbound = "direct",
+        )
+        val ruleJson = SingBoxConfigBuilder.buildRuntimeConfig(
+            parsed.config,
+            suffixSettings,
+            listOf(directRule),
+            underlyingIpv6Available = false,
+        )
+        val ruleRoot = json.parseToJsonElement(ruleJson).jsonObject
+        val configuredServers = ruleRoot["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(configuredServers.any {
+            it["tag"]?.jsonPrimitive?.content == "dns-physical" && it["type"]?.jsonPrimitive?.content == "android-physical"
+        })
+        val dnsRules = ruleRoot["dns"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val localDnsIdx = dnsRules.indexOfFirst { it["server"]?.jsonPrimitive?.content == "dns-physical" }
+        val directDnsIdx = dnsRules.indexOfFirst { it["server"]?.jsonPrimitive?.content == "dns-direct" }
+        val fakeIpIdx = dnsRules.indexOfFirst { it["server"]?.jsonPrimitive?.content == "dns-fakeip" }
+        assertTrue(localDnsIdx >= 0)
+        assertTrue(localDnsIdx < directDnsIdx)
+        assertTrue(localDnsIdx < fakeIpIdx)
+        assertEquals(
+            listOf("campus.example", "corp.local"),
+            dnsRules[localDnsIdx]["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+
+        val routeRules = ruleRoot["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val resolveIdx = routeRules.indexOfFirst {
+            it["action"]?.jsonPrimitive?.content == "resolve" &&
+                it["server"]?.jsonPrimitive?.content == "dns-physical"
+        }
+        val privateIdx = routeRules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.content == "true" }
+        assertTrue(resolveIdx >= 0 && resolveIdx < privateIdx)
+        assertEquals("ipv4_only", routeRules[resolveIdx]["strategy"]!!.jsonPrimitive.content)
+
+        // 3. DIRECT mode also applies localDnsDomainSuffixes to dns-physical.
+        val directModeJson = SingBoxConfigBuilder.buildRuntimeConfig(
+            parsed.config,
+            suffixSettings.copy(outboundMode = OutboundMode.DIRECT),
+            emptyList(),
+        )
+        val directModeDnsRules = json.parseToJsonElement(directModeJson).jsonObject["dns"]!!
+            .jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(directModeDnsRules.any {
+            it["server"]?.jsonPrimitive?.content == "dns-physical" &&
+                it["domain_suffix"]?.jsonArray?.map { s -> s.jsonPrimitive.content } == listOf("campus.example", "corp.local")
+        })
+
+        // 4. GLOBAL mode does not divert localDnsDomainSuffixes to private local DNS (consistent with bypassLanInCore).
+        val globalModeJson = SingBoxConfigBuilder.buildRuntimeConfig(
+            parsed.config,
+            suffixSettings.copy(outboundMode = OutboundMode.GLOBAL),
+            emptyList(),
+        )
+        val globalDnsRules = json.parseToJsonElement(globalModeJson).jsonObject["dns"]!!
+            .jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(globalDnsRules.none { it["server"]?.jsonPrimitive?.content == "dns-physical" })
+
+        // 5. CloudSync round-trip preserves localDnsDomainSuffixes and legacy null does not clobber local value.
+        val payload = CloudSyncMapper.buildPayload(
+            settings = suffixSettings,
+            groups = emptyList(),
+            profiles = emptyList(),
+            rules = emptyList(),
+            deviceName = "Test",
+        )
+        assertEquals(suffixSettings.localDnsDomainSuffixes, payload.sharedSettings.localDnsDomainSuffixes)
+        val mergedLegacy = CloudSyncMapper.mergePayloadIntoSettings(
+            local = suffixSettings,
+            payload = payload.copy(sharedSettings = payload.sharedSettings.copy(localDnsDomainSuffixes = null)),
+        )
+        assertEquals(suffixSettings.localDnsDomainSuffixes, mergedLegacy.localDnsDomainSuffixes)
     }
 }

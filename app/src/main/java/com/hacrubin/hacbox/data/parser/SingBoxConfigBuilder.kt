@@ -136,6 +136,7 @@ object SingBoxConfigBuilder {
                     tunIpv6Enabled = tunIpv6,
                     directIpv6Enabled = directIpv6,
                     clientInbounds = clientInbounds,
+                    includeLocalDnsSuffixes = settings.outboundMode != OutboundMode.GLOBAL,
                 ),
             )
 
@@ -235,6 +236,12 @@ object SingBoxConfigBuilder {
                     addJsonObject {
                         put("protocol", "dns")
                         put("action", "hijack-dns")
+                    }
+                    if (settings.outboundMode != OutboundMode.GLOBAL && !(settings.resolveDestination && !settings.enableFakeDns)) {
+                        val localDnsSuffixes = normalizeDomainSuffixTokens(settings.localDnsDomainSuffixes)
+                        if (localDnsSuffixes.isNotEmpty()) {
+                            add(buildLocalDnsResolveRule(localDnsSuffixes, settings, directIpv6))
+                        }
                     }
                     if (settings.resolveDestination && !settings.enableFakeDns) {
                         addJsonObject {
@@ -399,11 +406,17 @@ object SingBoxConfigBuilder {
         tunIpv6Enabled: Boolean = settings.ipv6Enabled,
         directIpv6Enabled: Boolean = settings.ipv6Enabled,
         clientInbounds: List<String> = emptyList(),
+        includeLocalDnsSuffixes: Boolean = false,
     ): JsonObject = buildJsonObject {
         val useFakeIp = includeRemote &&
             settings.enableFakeDns &&
             settings.serviceMode == ServiceMode.VPN &&
             settings.outboundMode != OutboundMode.DIRECT
+        val localDnsSuffixes = if (includeLocalDnsSuffixes) {
+            normalizeDomainSuffixTokens(settings.localDnsDomainSuffixes)
+        } else {
+            emptyList()
+        }
 
         putJsonArray("servers") {
             if (includeRemote) {
@@ -416,6 +429,12 @@ object SingBoxConfigBuilder {
             addJsonObject {
                 put("type", "local")
                 put("tag", "dns-local")
+            }
+            if (localDnsSuffixes.isNotEmpty()) {
+                addJsonObject {
+                    put("type", "android-physical")
+                    put("tag", PHYSICAL_DNS_TAG)
+                }
             }
             if (useFakeIp) {
                 // Keep FakeIP IPv4-only under default ENABLE (prefer_ipv4) mode so sing-box returns
@@ -470,6 +489,18 @@ object SingBoxConfigBuilder {
             // DNS lookups unaffected.
             if (!tunIpv6Enabled && clientInbounds.isNotEmpty()) {
                 addClientQuerySuppression(queryTypes = listOf("AAAA"))
+            }
+
+            // User-configured domain suffixes resolved via the active physical underlying network DNS
+            // (`dns-physical`), taking precedence over DoH direct/remote/FakeIP rules for split-horizon networks.
+            if (localDnsSuffixes.isNotEmpty()) {
+                if (!directIpv6Enabled && tunIpv6Enabled && clientInbounds.isNotEmpty()) {
+                    addClientQuerySuppression(queryTypes = listOf("AAAA"), suffixes = localDnsSuffixes)
+                }
+                dnsRuleObjects += buildJsonObject {
+                    putJsonArray("domain_suffix") { localDnsSuffixes.forEach { add(it) } }
+                    put("server", PHYSICAL_DNS_TAG)
+                }
             }
 
             fun addHttpsSvcbSuppression(
@@ -653,9 +684,10 @@ object SingBoxConfigBuilder {
                     dnsRuleObjects.forEach { add(it) }
                 }
             }
-        } else if (!directIpv6Enabled && clientInbounds.isNotEmpty()) {
-            putJsonArray("rules") {
-                addJsonObject {
+        } else {
+            val directDnsRuleObjects = mutableListOf<JsonObject>()
+            if (!directIpv6Enabled && clientInbounds.isNotEmpty()) {
+                directDnsRuleObjects += buildJsonObject {
                     putJsonArray("inbound") { clientInbounds.forEach { add(it) } }
                     putJsonArray("query_type") {
                         add("AAAA")
@@ -664,6 +696,17 @@ object SingBoxConfigBuilder {
                     }
                     put("action", "predefined")
                     put("rcode", "NOERROR")
+                }
+            }
+            if (localDnsSuffixes.isNotEmpty()) {
+                directDnsRuleObjects += buildJsonObject {
+                    putJsonArray("domain_suffix") { localDnsSuffixes.forEach { add(it) } }
+                    put("server", PHYSICAL_DNS_TAG)
+                }
+            }
+            if (directDnsRuleObjects.isNotEmpty()) {
+                putJsonArray("rules") {
+                    directDnsRuleObjects.forEach { add(it) }
                 }
             }
         }
@@ -1170,6 +1213,7 @@ object SingBoxConfigBuilder {
                     tunIpv6Enabled = tunIpv6,
                     directIpv6Enabled = directIpv6,
                     clientInbounds = clientInbounds,
+                    includeLocalDnsSuffixes = settings.outboundMode != OutboundMode.GLOBAL,
                 ),
             )
 
@@ -1257,6 +1301,12 @@ object SingBoxConfigBuilder {
                     addJsonObject {
                         put("protocol", "dns")
                         put("action", "hijack-dns")
+                    }
+                    if (settings.outboundMode != OutboundMode.GLOBAL && !(settings.resolveDestination && !settings.enableFakeDns)) {
+                        val localDnsSuffixes = normalizeDomainSuffixTokens(settings.localDnsDomainSuffixes)
+                        if (localDnsSuffixes.isNotEmpty()) {
+                            add(buildLocalDnsResolveRule(localDnsSuffixes, settings, directIpv6))
+                        }
                     }
                     if (settings.resolveDestination && !settings.enableFakeDns) {
                         addJsonObject {
@@ -1346,6 +1396,33 @@ object SingBoxConfigBuilder {
         }
         return prettyJson.encodeToString(JsonObject.serializer(), root)
     }
+
+    private const val PHYSICAL_DNS_TAG = "dns-physical"
+
+    private fun buildLocalDnsResolveRule(
+        suffixes: List<String>,
+        settings: AppSettings,
+        directIpv6: Boolean,
+    ): JsonObject = buildJsonObject {
+        putJsonArray("domain_suffix") { suffixes.forEach { add(it) } }
+        put("action", "resolve")
+        put("server", PHYSICAL_DNS_TAG)
+        val resolveStrat = settings.directDnsStrategy.singBoxValue
+            .ifBlank { if (!directIpv6) "ipv4_only" else "" }
+        if (resolveStrat.isNotBlank()) {
+            put("strategy", resolveStrat)
+        }
+    }
+
+    internal fun normalizeDomainSuffixTokens(raw: String): List<String> =
+        splitTokens(raw)
+            .map { token -> token.trim().trim('.').lowercase() }
+            .filter { token ->
+                token.isNotEmpty() &&
+                    !token.contains("://") &&
+                    !token.any { it.isWhitespace() }
+            }
+            .distinct()
 
     fun splitTokens(raw: String): List<String> =
         raw.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }

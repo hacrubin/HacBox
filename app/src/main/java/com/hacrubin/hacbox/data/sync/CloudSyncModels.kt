@@ -174,6 +174,7 @@ data class SharedSettingsDto(
     val remoteDnsStrategy: String = DomainStrategyOption.AUTO.name,
     val directDns: String = "https://223.5.5.5/dns-query",
     val directDnsStrategy: String = DomainStrategyOption.AUTO.name,
+    val localDnsDomainSuffixes: String? = null,
     val serverDomainStrategy: String = DomainStrategyOption.AUTO.name,
     val enableDnsRouting: Boolean = true,
     val enableFakeDns: Boolean = true,
@@ -401,6 +402,7 @@ object CloudSyncMapper {
                 remoteDnsStrategy = settings.remoteDnsStrategy.name,
                 directDns = settings.directDns,
                 directDnsStrategy = settings.directDnsStrategy.name,
+                localDnsDomainSuffixes = settings.localDnsDomainSuffixes,
                 serverDomainStrategy = settings.serverDomainStrategy.name,
                 enableDnsRouting = settings.enableDnsRouting,
                 enableFakeDns = settings.enableFakeDns,
@@ -449,6 +451,7 @@ object CloudSyncMapper {
             directDns = s.directDns.ifBlank { local.directDns },
             directDnsStrategy = runCatching { DomainStrategyOption.valueOf(s.directDnsStrategy) }
                 .getOrDefault(local.directDnsStrategy),
+            localDnsDomainSuffixes = s.localDnsDomainSuffixes?.trim() ?: local.localDnsDomainSuffixes,
             serverDomainStrategy = runCatching { DomainStrategyOption.valueOf(s.serverDomainStrategy) }
                 .getOrDefault(local.serverDomainStrategy),
             enableDnsRouting = s.enableDnsRouting,

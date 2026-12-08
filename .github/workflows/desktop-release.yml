@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+      # Four-part versions are Android hotfixes.
+      - '!v[0-9]+.[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:

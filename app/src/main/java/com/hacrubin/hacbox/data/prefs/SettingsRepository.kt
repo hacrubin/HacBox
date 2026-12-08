@@ -44,6 +44,7 @@ class SettingsRepository(private val context: Context) {
         val REMOTE_DNS_STRATEGY = stringPreferencesKey("remote_dns_strategy")
         val DIRECT_DNS = stringPreferencesKey("direct_dns")
         val DIRECT_DNS_STRATEGY = stringPreferencesKey("direct_dns_strategy")
+        val LOCAL_DNS_DOMAIN_SUFFIXES = stringPreferencesKey("local_dns_domain_suffixes")
         val SERVER_DOMAIN_STRATEGY = stringPreferencesKey("server_domain_strategy")
         val ENABLE_DNS_ROUTING = booleanPreferencesKey("enable_dns_routing")
         val ENABLE_FAKE_DNS = booleanPreferencesKey("enable_fake_dns")
@@ -123,6 +124,7 @@ class SettingsRepository(private val context: Context) {
             directDnsStrategy = prefs[Keys.DIRECT_DNS_STRATEGY]
                 ?.let { runCatching { DomainStrategyOption.valueOf(it) }.getOrNull() }
                 ?: DomainStrategyOption.AUTO,
+            localDnsDomainSuffixes = prefs[Keys.LOCAL_DNS_DOMAIN_SUFFIXES] ?: "",
             serverDomainStrategy = prefs[Keys.SERVER_DOMAIN_STRATEGY]
                 ?.let { runCatching { DomainStrategyOption.valueOf(it) }.getOrNull() }
                 ?: DomainStrategyOption.AUTO,
@@ -203,6 +205,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.REMOTE_DNS_STRATEGY] = updated.remoteDnsStrategy.name
             prefs[Keys.DIRECT_DNS] = updated.directDns
             prefs[Keys.DIRECT_DNS_STRATEGY] = updated.directDnsStrategy.name
+            prefs[Keys.LOCAL_DNS_DOMAIN_SUFFIXES] = updated.localDnsDomainSuffixes.trim()
             prefs[Keys.SERVER_DOMAIN_STRATEGY] = updated.serverDomainStrategy.name
             prefs[Keys.ENABLE_DNS_ROUTING] = updated.enableDnsRouting
             prefs[Keys.ENABLE_FAKE_DNS] = updated.enableFakeDns

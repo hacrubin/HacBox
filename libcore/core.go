@@ -34,6 +34,7 @@ import (
 // AndroidPlatform is implemented on the Kotlin/Android side and passed into libcore.
 type AndroidPlatform interface {
 	ProtectFd(fd int32) bool
+	BindPhysicalSocket(fd int32, networkHandle int64) bool
 	FindConnectionOwner(ipProtocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32) int32
 	PackageNameByUid(uid int32) string
 	OnLog(level int32, message string)
@@ -41,6 +42,8 @@ type AndroidPlatform interface {
 
 var (
 	coreMu               sync.Mutex
+	instanceMu           sync.RWMutex
+	platformMu           sync.RWMutex
 	mainBox              *box.Box
 	mainCtx              context.Context
 	mainCancel           context.CancelFunc
@@ -54,6 +57,19 @@ var (
 	workingDir           string
 	tempDir              string
 )
+
+func setCurrentPlatform(platform AndroidPlatform) {
+	platformMu.Lock()
+	mainPlatform = platform
+	platformMu.Unlock()
+}
+
+func getCurrentPlatform() AndroidPlatform {
+	platformMu.RLock()
+	p := mainPlatform
+	platformMu.RUnlock()
+	return p
+}
 
 // Version returns the embedded sing-box and Go runtime version string.
 func Version() string {
@@ -91,9 +107,7 @@ func Setup(basePath, workingPath, tempPath string) error {
 
 // SetPlatform registers the Android platform callback (also used for socket protection during URL tests).
 func SetPlatform(platform AndroidPlatform) {
-	coreMu.Lock()
-	mainPlatform = platform
-	coreMu.Unlock()
+	setCurrentPlatform(platform)
 	globalLogHub.SetPlatform(platform)
 }
 
@@ -112,10 +126,10 @@ func newBaseContext() context.Context {
 	ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
 	return box.Context(
 		ctx,
-		include.InboundRegistry(),
+		tunInboundRegistry{include.InboundRegistry()},
 		outboundgroup.NewOutboundRegistry(),
 		include.EndpointRegistry(),
-		include.DNSTransportRegistry(),
+		registerPhysicalDNS(include.DNSTransportRegistry()),
 		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),
 	)
@@ -159,11 +173,13 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 	if mainBox != nil {
 		stopLocked()
 	}
+	droppedTunSubnetUDP.Store(0)
 
 	if platform != nil {
-		mainPlatform = platform
+		setCurrentPlatform(platform)
 		globalLogHub.SetPlatform(platform)
 	}
+	activePlatform := getCurrentPlatform()
 
 	ctx, cancel := context.WithCancel(newBaseContext())
 	opts, err := parseSingBoxOptions(ctx, configJson)
@@ -183,7 +199,7 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 	}
 	globalLogHub.SetMaxLevel(maxLogLevel)
 
-	bridge := newPlatformBridge(mainPlatform, tunFd)
+	bridge := newPlatformBridge(activePlatform, tunFd)
 	ctx = service.ContextWith[adapter.PlatformInterface](ctx, bridge)
 
 	coreruntime.EnsureImplicitCacheFile(&opts)
@@ -209,7 +225,7 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 		return E.Cause(err, "attach clash mode manager")
 	}
 
-	tracker := newTrafficTracker(mainPlatform)
+	tracker := newTrafficTracker(activePlatform)
 	instance.Router().AppendTracker(tracker)
 
 	if err := instance.Start(); err != nil {
@@ -218,8 +234,8 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 		return E.Cause(err, "start sing-box instance")
 	}
 
+	instanceMu.Lock()
 	mainBox = instance
-	coreRunning.Store(true)
 	mainCtx = ctx
 	mainCancel = cancel
 	mainTracker = tracker
@@ -229,6 +245,8 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 			debug.FreeOSMemory()
 		}
 	})
+	coreRunning.Store(true)
+	instanceMu.Unlock()
 	return nil
 }
 
@@ -242,6 +260,11 @@ func Stop() error {
 func stopLocked() error {
 	var firstErr error
 	coreRunning.Store(false)
+	// Cancel context before acquiring instanceMu.Lock so any concurrent ResetNetwork exits promptly.
+	if mainCancel != nil {
+		mainCancel()
+	}
+	instanceMu.Lock()
 	if mainTracker != nil {
 		mainTracker.CloseAll()
 	}
@@ -251,10 +274,7 @@ func stopLocked() error {
 		}
 		mainBox = nil
 	}
-	if mainCancel != nil {
-		mainCancel()
-		mainCancel = nil
-	}
+	mainCancel = nil
 	if mainTrimTimer != nil {
 		mainTrimTimer.Stop()
 		mainTrimTimer = nil
@@ -262,6 +282,7 @@ func stopLocked() error {
 	mainCtx = nil
 	mainTracker = nil
 	mainPause = nil
+	instanceMu.Unlock()
 	runtime.GC()
 	debug.FreeOSMemory()
 	return firstErr
@@ -273,61 +294,76 @@ func IsRunning() bool {
 	return coreRunning.Load()
 }
 
-// ResetNetwork notifies sing-box that the underlying Android network changed.
+// ResetNetwork notifies sing-box that the underlying Android network changed, closing stale
+// connections bound to the dead network and notifying endpoints/inbounds/outbounds/DNS transports.
 func ResetNetwork() {
-	coreMu.Lock()
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
 	instance := mainBox
-	coreMu.Unlock()
-	if instance != nil {
-		instance.Router().ResetNetwork()
-		instance.CloseIdleConnections()
+	ctx := mainCtx
+	if instance == nil {
+		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	resetCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if nm := instance.Network(); nm != nil {
+		nm.ResetNetwork(resetCtx)
+	} else if r := instance.Router(); r != nil {
+		r.ResetNetwork()
+	}
+	instance.CloseIdleConnections()
 }
 
 // DevicePause notifies sing-box that Android entered Doze / deep idle so idle pools close,
 // periodic background timers pause, and spare Go heap pages are returned to the OS.
 func DevicePause() {
-	coreMu.Lock()
+	instanceMu.RLock()
 	instance := mainBox
 	pm := mainPause
-	coreMu.Unlock()
 	if instance != nil {
 		instance.CloseIdleConnections()
 	}
 	if pm != nil {
 		pm.DevicePause()
 	}
+	instanceMu.RUnlock()
 	debug.FreeOSMemory()
 }
 
 // DeviceWake notifies sing-box that Android exited Doze / deep idle.
 func DeviceWake() {
-	coreMu.Lock()
+	instanceMu.RLock()
 	pm := mainPause
-	coreMu.Unlock()
 	if pm != nil {
 		pm.DeviceWake()
 	}
+	instanceMu.RUnlock()
 }
 
 // NetworkPause notifies sing-box that the underlying Android network was lost (e.g. pauses WireGuard retries).
 func NetworkPause() {
-	coreMu.Lock()
+	instanceMu.RLock()
 	pm := mainPause
-	coreMu.Unlock()
 	if pm != nil {
 		pm.NetworkPause()
 	}
+	instanceMu.RUnlock()
 }
 
 // NetworkWake notifies sing-box that an underlying Android network is available again.
 func NetworkWake() {
-	coreMu.Lock()
+	instanceMu.RLock()
 	pm := mainPause
-	coreMu.Unlock()
 	if pm != nil {
 		pm.NetworkWake()
 	}
+	instanceMu.RUnlock()
 }
 
 // SetDefaultInterface records Android's active underlying physical network interface so
@@ -339,12 +375,11 @@ func SetDefaultInterface(name string, index int32) {
 
 // TrimMemory closes idle pooled connections and asks the Go runtime to release unused heap pages to Android.
 func TrimMemory() {
-	coreMu.Lock()
-	instance := mainBox
-	coreMu.Unlock()
-	if instance != nil {
-		instance.CloseIdleConnections()
+	instanceMu.RLock()
+	if mainBox != nil {
+		mainBox.CloseIdleConnections()
 	}
+	instanceMu.RUnlock()
 	debug.FreeOSMemory()
 }
 
@@ -366,17 +401,17 @@ func AppendLog(level int32, message string) {
 }
 
 type CoreStats struct {
-	Running            bool  `json:"running"`
-	UplinkTotal        int64 `json:"uplinkTotal"`
-	DownlinkTotal      int64 `json:"downlinkTotal"`
-	ProxyUplinkTotal   int64 `json:"proxyUplinkTotal"`
-	ProxyDownlinkTotal int64 `json:"proxyDownlinkTotal"`
-	DirectUplinkTotal  int64 `json:"directUplinkTotal"`
+	Running             bool  `json:"running"`
+	UplinkTotal         int64 `json:"uplinkTotal"`
+	DownlinkTotal       int64 `json:"downlinkTotal"`
+	ProxyUplinkTotal    int64 `json:"proxyUplinkTotal"`
+	ProxyDownlinkTotal  int64 `json:"proxyDownlinkTotal"`
+	DirectUplinkTotal   int64 `json:"directUplinkTotal"`
 	DirectDownlinkTotal int64 `json:"directDownlinkTotal"`
-	ActiveConnections  int   `json:"activeConnections"`
-	MemoryBytes        int64 `json:"memoryBytes"`
-	Goroutines         int   `json:"goroutines"`
-	LogCount           int   `json:"logCount"`
+	ActiveConnections   int   `json:"activeConnections"`
+	MemoryBytes         int64 `json:"memoryBytes"`
+	Goroutines          int   `json:"goroutines"`
+	LogCount            int   `json:"logCount"`
 }
 
 // readMemoryUsageBytes delegates to core-shared's zero-STW runtime/metrics readout.
@@ -599,10 +634,10 @@ func ApplyConfigOverrideJson(configJson string, overrideJson string, subHostsJso
 // GetStatsJson returns live traffic totals (split into proxy & direct), active connection count,
 // log count, and STW-free Go runtime memory stats.
 func GetStatsJson() string {
-	coreMu.Lock()
+	instanceMu.RLock()
 	running := mainBox != nil
 	tracker := mainTracker
-	coreMu.Unlock()
+	instanceMu.RUnlock()
 
 	stats := CoreStats{
 		Running:     running,
@@ -626,9 +661,9 @@ func GetStatsJson() string {
 
 // GetConnectionsJson returns a JSON array of active tracked connections.
 func GetConnectionsJson() string {
-	coreMu.Lock()
+	instanceMu.RLock()
 	tracker := mainTracker
-	coreMu.Unlock()
+	instanceMu.RUnlock()
 	if tracker == nil {
 		return "[]"
 	}
@@ -637,9 +672,9 @@ func GetConnectionsJson() string {
 
 // CloseConnection closes a specific tracked connection by its UUID string.
 func CloseConnection(id string) bool {
-	coreMu.Lock()
+	instanceMu.RLock()
 	tracker := mainTracker
-	coreMu.Unlock()
+	instanceMu.RUnlock()
 	if tracker == nil {
 		return false
 	}
@@ -648,9 +683,9 @@ func CloseConnection(id string) bool {
 
 // CloseAllConnections forcefully closes every tracked active connection.
 func CloseAllConnections() {
-	coreMu.Lock()
+	instanceMu.RLock()
 	tracker := mainTracker
-	coreMu.Unlock()
+	instanceMu.RUnlock()
 	if tracker != nil {
 		tracker.CloseAll()
 	}

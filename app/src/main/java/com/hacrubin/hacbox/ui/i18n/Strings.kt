@@ -264,6 +264,9 @@ interface HacBoxStrings {
     val remoteDnsStrategyLabel: String
     val directDnsLabel: String
     val directDnsStrategyLabel: String
+    val localDnsSuffixesLabel: String
+    val localDnsSuffixesPlaceholder: String
+    val localDnsSuffixesNotSet: String
     val serverDomainStrategyLabel: String
     val enableDnsRoutingTitle: String
     val enableFakeDnsTitle: String
@@ -657,6 +660,9 @@ object StringsZhCn : HacBoxStrings {
     override val remoteDnsStrategyLabel = "远程域名策略"
     override val directDnsLabel = "直连 DNS"
     override val directDnsStrategyLabel = "直连域名策略"
+    override val localDnsSuffixesLabel = "本地物理 DNS 域名后缀"
+    override val localDnsSuffixesPlaceholder = "如 example.edu, corp.local（逗号或换行分隔）"
+    override val localDnsSuffixesNotSet = "未设置"
     override val serverDomainStrategyLabel = "服务器域名策略"
     override val enableDnsRoutingTitle = "启用 DNS 路由"
     override val enableFakeDnsTitle = "启用 FakeDNS (FakeIP)"
@@ -993,6 +999,9 @@ object StringsZhTw : HacBoxStrings {
     override val remoteDnsStrategyLabel = "遠端網域策略"
     override val directDnsLabel = "直連 DNS"
     override val directDnsStrategyLabel = "直連網域策略"
+    override val localDnsSuffixesLabel = "本機實體 DNS 網域後綴"
+    override val localDnsSuffixesPlaceholder = "如 example.edu, corp.local（逗號或換行分隔）"
+    override val localDnsSuffixesNotSet = "未設定"
     override val serverDomainStrategyLabel = "伺服器網域策略"
     override val enableDnsRoutingTitle = "啟用 DNS 路由"
     override val enableFakeDnsTitle = "啟用 FakeDNS (FakeIP)"
@@ -1329,6 +1338,9 @@ object StringsEn : HacBoxStrings {
     override val remoteDnsStrategyLabel = "Remote Domain Strategy"
     override val directDnsLabel = "Direct DNS"
     override val directDnsStrategyLabel = "Direct Domain Strategy"
+    override val localDnsSuffixesLabel = "Local Physical DNS Suffixes"
+    override val localDnsSuffixesPlaceholder = "e.g. example.edu, corp.local (comma or newline separated)"
+    override val localDnsSuffixesNotSet = "Not set"
     override val serverDomainStrategyLabel = "Server Domain Strategy"
     override val enableDnsRoutingTitle = "Enable DNS Routing"
     override val enableFakeDnsTitle = "Enable FakeDNS (FakeIP)"

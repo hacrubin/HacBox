@@ -60,6 +60,8 @@ import java.io.FileDescriptor
 import java.io.PrintWriter
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class HacBoxVpnService : VpnService(), AndroidPlatform {
 
@@ -166,11 +168,16 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val networkEventDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val networkCallbackGeneration = AtomicLong(0L)
+    private val networkStateLock = Any()
+    private val networkStateMachine = UnderlyingNetworkStateMachine()
     private val coreOpMutex = Mutex()
     private val monitorWakeSignal = Channel<Unit>(Channel.CONFLATED)
     private var tunPfd: ParcelFileDescriptor? = null
     private var monitorJob: Job? = null
-    private var ipv6ReloadJob: Job? = null
+    private val ipv6ReloadJobRef = AtomicReference<Job?>(null)
     private var screenOffTrimJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var powerReceiver: BroadcastReceiver? = null
@@ -183,8 +190,6 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private var isScreenInteractive: Boolean = true
     @Volatile
     private var activeUnderlyingNetwork: Network? = null
-    @Volatile
-    private var hasSeenInitialUnderlyingNetwork = false
     @Volatile
     private var lastUnderlyingIpv6: Boolean = true
     @Volatile
@@ -259,8 +264,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         app.coreController.setMonitorWakeCallback(null)
         unregisterPowerReceiver()
         unregisterNetworkCallback()
-        ipv6ReloadJob?.cancel()
-        ipv6ReloadJob = null
+        cancelIpv6ReloadJob()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
         monitorJob?.cancel()
@@ -294,6 +298,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         screenOffTrimJob?.cancel()
                         screenOffTrimJob = null
                         monitorWakeSignal.trySend(Unit)
+                        scheduleUnderlyingNetworkReconcile("screen-on")
                     }
                     PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                         val idle = cachedPowerManager?.isDeviceIdleMode == true
@@ -303,6 +308,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                             } else {
                                 CoreBridge.deviceWake()
                                 monitorWakeSignal.trySend(Unit)
+                                scheduleUnderlyingNetworkReconcile("doze-exit")
                             }
                         }
                     }
@@ -359,6 +365,32 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         CoreBridge.setDefaultInterface(ifName, idx)
     }
 
+    private fun extractPhysicalDnsServers(lp: LinkProperties?, allowIpv6: Boolean = lastUnderlyingIpv6): List<String> {
+        val raw = lp?.dnsServers ?: return emptyList()
+        return filterPhysicalDnsServers(
+            addresses = raw,
+            allowIpv6 = allowIpv6,
+            preferIpv4First = activeCoreIpv6Mode != Ipv6Mode.PREFER && activeCoreIpv6Mode != Ipv6Mode.ONLY,
+        )
+    }
+
+    private fun buildUnderlyingSnapshot(
+        cm: ConnectivityManager?,
+        network: Network,
+        knownLinkProperties: LinkProperties? = null,
+        allowIpv6: Boolean = lastUnderlyingIpv6,
+    ): Pair<UnderlyingNetworkSnapshot, LinkProperties?> {
+        val lp = knownLinkProperties ?: runCatching { cm?.getLinkProperties(network) }.getOrNull()
+        val ifName = lp?.interfaceName?.trim().orEmpty()
+        val dnsServers = if (lp != null) extractPhysicalDnsServers(lp, allowIpv6) else emptyList()
+        return UnderlyingNetworkSnapshot(
+            handle = network.networkHandle,
+            interfaceName = ifName,
+            dnsServers = dnsServers,
+            hasLinkProperties = lp != null,
+        ) to lp
+    }
+
     private suspend fun startOrReloadCore(isReloadOnly: Boolean = false) = coreOpMutex.withLock {
         val controller = app.coreController
         val repo = app.repository
@@ -372,8 +404,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         controller.onServiceStarting()
 
         // Clean up any previous run
-        ipv6ReloadJob?.cancel()
-        ipv6ReloadJob = null
+        unregisterNetworkCallback()
+        cancelIpv6ReloadJob()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
         monitorJob?.cancel()
@@ -450,7 +482,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
         val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java)
         val initialUnderlyingNet = resolvePhysicalInternetNetwork(cm)
-        val underlyingIpv6Available = probeUnderlyingIpv6(cm, initialUnderlyingNet)
+        val initialLinkProperties = initialUnderlyingNet?.let {
+            runCatching { cm?.getLinkProperties(it) }.getOrNull()
+        }
+        val underlyingIpv6Available = probeUnderlyingIpv6(cm, initialUnderlyingNet, initialLinkProperties)
         lastUnderlyingIpv6 = underlyingIpv6Available
         activeCoreIpv6Mode = effectiveSettings.ipv6Mode
         val tunIpv6Enabled = SingBoxConfigBuilder.effectiveTunIpv6Enabled(
@@ -552,10 +587,20 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 runCatching { setUnderlyingNetworks(arrayOf(initialUnderlyingNet)) }
             }
         }
-        syncDefaultInterfaceToCore(cm, initialUnderlyingNet)
+        val initialSnapshot = initialUnderlyingNet?.let {
+            buildUnderlyingSnapshot(cm, it, initialLinkProperties, underlyingIpv6Available).first
+        }
+        syncDefaultInterfaceToCore(cm, initialUnderlyingNet, initialLinkProperties)
+        CoreBridge.setPhysicalDnsServers(
+            initialSnapshot?.handle ?: 0L,
+            initialSnapshot?.dnsServers?.joinToString(",").orEmpty(),
+        )
         CoreBridge.appendLog(
             4,
-            "network: underlying IPv6=$underlyingIpv6Available (mode=${effectiveSettings.ipv6Mode}, tunV6=$tunIpv6Enabled)",
+            "network: underlying IPv6=$underlyingIpv6Available (mode=${effectiveSettings.ipv6Mode}, " +
+                "tunV6=$tunIpv6Enabled, handle=${initialSnapshot?.handle ?: "none"}, " +
+                "iface=${initialSnapshot?.interfaceName?.ifEmpty { "?" } ?: "none"}, " +
+                "physDns=${initialSnapshot?.dnsServers?.size ?: 0})",
         )
 
         val startRes = CoreBridge.start(singBoxJson, tunFd, this)
@@ -567,7 +612,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
         controller.applyStartupSelections(desiredSelections)
 
-        registerNetworkCallback()
+        registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
         controller.onServiceStarted(activeProfileId, sessionTitle)
         controller.refreshRuntimeGroups()
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
@@ -851,8 +896,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
     private fun stopCoreAndSelfLocked() {
         unregisterNetworkCallback()
-        ipv6ReloadJob?.cancel()
-        ipv6ReloadJob = null
+        cancelIpv6ReloadJob()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
         monitorJob?.cancel()
@@ -867,26 +911,42 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         stopSelf()
     }
 
-    private fun isPhysicalInternetNetwork(cm: ConnectivityManager?, network: Network?): Boolean {
-        if (cm == null || network == null) return false
-        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return false
+    private fun isPhysicalInternetCapabilities(caps: NetworkCapabilities?): Boolean {
+        if (caps == null) return false
         return !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
     }
 
+    private fun isPhysicalInternetNetwork(cm: ConnectivityManager?, network: Network?): Boolean {
+        if (cm == null || network == null) return false
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+        return isPhysicalInternetCapabilities(caps)
+    }
+
+    /**
+     * Resolves Android's current system physical default network without preferring stale cached
+     * state when reconciling after a missed switch during Doze.
+     */
     @Suppress("DEPRECATION")
     private fun resolvePhysicalInternetNetwork(cm: ConnectivityManager?): Network? {
         if (cm == null) return null
-        activeUnderlyingNetwork?.takeIf { isPhysicalInternetNetwork(cm, it) }?.let { return it }
         cm.activeNetwork?.takeIf { isPhysicalInternetNetwork(cm, it) }?.let { return it }
         val candidates = runCatching { cm.allNetworks.filter { isPhysicalInternetNetwork(cm, it) } }
             .getOrDefault(emptyList())
-        return candidates.firstOrNull { net ->
-            runCatching {
-                cm.getNetworkCapabilities(net)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-            }.getOrDefault(false)
-        } ?: candidates.firstOrNull()
+        if (candidates.isEmpty()) {
+            return activeUnderlyingNetwork?.takeIf { isPhysicalInternetNetwork(cm, it) }
+        }
+        fun score(net: Network): Int {
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return 0
+            var s = 0
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) s += 100
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) s += 30
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) s += 20
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) s += 10
+            return s
+        }
+        return candidates.maxByOrNull { score(it) }
     }
 
     /**
@@ -924,6 +984,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         return canRouteProtectedIpv6(vpnActive = tunPfd != null)
     }
 
+    private fun cancelIpv6ReloadJob() {
+        ipv6ReloadJobRef.getAndSet(null)?.cancel()
+    }
+
     private fun scheduleIpv6AdaptationIfNeeded(
         cm: ConnectivityManager,
         network: Network,
@@ -933,12 +997,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         if (mode != Ipv6Mode.ENABLE && mode != Ipv6Mode.PREFER) return
         val probed = probeUnderlyingIpv6(cm, network, knownLinkProperties)
         if (probed == lastUnderlyingIpv6) {
-            ipv6ReloadJob?.cancel()
-            ipv6ReloadJob = null
+            cancelIpv6ReloadJob()
             return
         }
-        ipv6ReloadJob?.cancel()
-        ipv6ReloadJob = serviceScope.launch {
+        val newJob = serviceScope.launch {
             delay(IPV6_ADAPT_DEBOUNCE_MS)
             if (!isActive || !CoreBridge.isRunning()) return@launch
             val latestNet = resolvePhysicalInternetNetwork(cm)
@@ -948,55 +1010,168 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     4,
                     "network: underlying IPv6 changed $lastUnderlyingIpv6 -> $confirmed, adapting TUN/DNS",
                 )
-                startOrReloadCore()
+                // Launch on a detached coroutine so unregisterNetworkCallback()/cancelIpv6ReloadJob()
+                // inside startOrReloadCore() never cancels the active IPv6 adaptation reload.
+                ipv6ReloadJobRef.compareAndSet(coroutineContext[Job], null)
+                serviceScope.launch {
+                    startOrReloadCore(isReloadOnly = true)
+                }
             }
+        }
+        ipv6ReloadJobRef.getAndSet(newJob)?.cancel()
+    }
+
+    private fun scheduleUnderlyingNetworkReconcile(reason: String) {
+        val gen = networkCallbackGeneration.get()
+        if (gen == 0L || networkCallback == null) return
+        serviceScope.launch(networkEventDispatcher) {
+            if (networkCallbackGeneration.get() != gen || !CoreBridge.isRunning()) return@launch
+            val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java) ?: return@launch
+            val latest = resolvePhysicalInternetNetwork(cm)
+            if (latest == null) {
+                activeUnderlyingNetwork?.let { handlePhysicalNetworkLost(cm, it) }
+                return@launch
+            }
+            val caps = runCatching { cm.getNetworkCapabilities(latest) }.getOrNull()
+            if (!isPhysicalInternetCapabilities(caps)) return@launch
+            handlePhysicalNetworkCandidate(cm, latest, knownLinkProperties = null, source = reason)
         }
     }
 
-    private fun registerNetworkCallback() {
-        unregisterNetworkCallback()
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        activeUnderlyingNetwork = null
-        hasSeenInitialUnderlyingNetwork = false
+    private fun handlePhysicalNetworkCandidate(
+        cm: ConnectivityManager,
+        network: Network,
+        knownLinkProperties: LinkProperties?,
+        source: String,
+    ) {
+        val (snapshot, lp) = buildUnderlyingSnapshot(cm, network, knownLinkProperties)
+        val decision = synchronized(networkStateLock) {
+            networkStateMachine.onPhysicalNetworkUpdate(snapshot, source)
+        }
+        applyUnderlyingDecision(cm, network, lp, snapshot, decision)
+        if (decision.adoptNetwork ||
+            decision.syncInterfaceAndDns ||
+            source == "link-properties" ||
+            source == "screen-on" ||
+            source == "doze-exit"
+        ) {
+            scheduleIpv6AdaptationIfNeeded(cm, network, lp)
+        }
+    }
+
+    private fun handlePhysicalNetworkLost(cm: ConnectivityManager, lostNetwork: Network) {
+        val lostHandle = lostNetwork.networkHandle
+        val decision = synchronized(networkStateLock) {
+            networkStateMachine.onNetworkLost(lostHandle)
+        }
+        if (!decision.clearUnderlying) return
+
+        // If Android already switched to a live replacement physical network before delivering
+        // the old network's onLost callback, adopt the replacement directly instead of pausing.
+        val replacement = resolvePhysicalInternetNetwork(cm)
+            ?.takeIf { it.networkHandle != lostHandle }
+        if (replacement != null) {
+            handlePhysicalNetworkCandidate(cm, replacement, knownLinkProperties = null, source = "lost-replacement")
+            return
+        }
+
+        applyUnderlyingDecision(cm, network = null, lp = null, snapshot = null, decision = decision)
+    }
+
+    private fun applyUnderlyingDecision(
+        cm: ConnectivityManager,
+        network: Network?,
+        lp: LinkProperties?,
+        snapshot: UnderlyingNetworkSnapshot?,
+        decision: UnderlyingNetworkDecision,
+    ) {
+        decision.transitionLog?.let { CoreBridge.appendLog(4, it) }
+
+        if (decision.adoptNetwork && network != null) {
+            activeUnderlyingNetwork = network
+            if (tunPfd != null) {
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
+            }
+        } else if (decision.clearUnderlying) {
+            activeUnderlyingNetwork = null
+            if (tunPfd != null) {
+                runCatching { setUnderlyingNetworks(null) }
+            }
+        }
+
+        if (decision.syncInterfaceAndDns) {
+            if (network != null) {
+                syncDefaultInterfaceToCore(cm, network, lp)
+                val dnsList = synchronized(networkStateLock) { networkStateMachine.currentDnsServers() }
+                if (snapshot?.hasLinkProperties == true || decision.adoptNetwork) {
+                    CoreBridge.setPhysicalDnsServers(network.networkHandle, dnsList.joinToString(","))
+                }
+            } else {
+                CoreBridge.setDefaultInterface("", 0)
+                CoreBridge.setPhysicalDnsServers(0L, "")
+            }
+        }
+
+        if (decision.shouldWakeNetwork) {
+            CoreBridge.networkWake()
+        } else if (decision.shouldPauseNetwork) {
+            CoreBridge.networkPause()
+        }
+
+        if (decision.shouldResetCore) {
+            CoreBridge.resetNetwork()
+        }
+
+        decision.notifyHostReason?.let { reason ->
+            app.coreController.onHostNetworkChanged(reason)
+        }
+    }
+
+    private fun registerNetworkCallback(
+        initialNetwork: Network? = null,
+        initialSnapshot: UnderlyingNetworkSnapshot? = null,
+    ) {
+        unregisterNetworkCallback(clearPhysicalDns = false)
+        val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java) ?: return
+        val gen = networkCallbackGeneration.incrementAndGet()
+        synchronized(networkStateLock) {
+            networkStateMachine.seedInitial(initialSnapshot)
+        }
+        activeUnderlyingNetwork = initialNetwork
+
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (!isPhysicalInternetNetwork(cm, network)) return
-                val prev = activeUnderlyingNetwork
-                activeUnderlyingNetwork = network
-                runCatching { setUnderlyingNetworks(arrayOf(network)) }
-                syncDefaultInterfaceToCore(cm, network)
-                val hadInitial = hasSeenInitialUnderlyingNetwork
-                hasSeenInitialUnderlyingNetwork = true
-                CoreBridge.networkWake()
-                // Flush sing-box DNS/idle pools on actual network switches or offline -> online recovery,
-                // never on the initial registration callback.
-                if (hadInitial && prev != network) {
-                    CoreBridge.resetNetwork()
-                    app.coreController.onHostNetworkChanged("vpn-underlying-switch")
+                serviceScope.launch(networkEventDispatcher) {
+                    if (networkCallbackGeneration.get() != gen) return@launch
+                    // Do not drop the network permanently if capabilities are not yet populated:
+                    // Android delivers onCapabilitiesChanged / onLinkPropertiesChanged immediately after.
+                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                    if (!isPhysicalInternetCapabilities(caps)) return@launch
+                    handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = null, source = "available")
                 }
-                scheduleIpv6AdaptationIfNeeded(cm, network)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (!isPhysicalInternetCapabilities(networkCapabilities)) return
+                serviceScope.launch(networkEventDispatcher) {
+                    if (networkCallbackGeneration.get() != gen) return@launch
+                    handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = null, source = "capabilities")
+                }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                if (!isPhysicalInternetNetwork(cm, network)) return
-                if (activeUnderlyingNetwork == null) {
-                    activeUnderlyingNetwork = network
-                    runCatching { setUnderlyingNetworks(arrayOf(network)) }
-                }
-                if (activeUnderlyingNetwork == network) {
-                    syncDefaultInterfaceToCore(cm, network, linkProperties)
-                    scheduleIpv6AdaptationIfNeeded(cm, network, linkProperties)
+                serviceScope.launch(networkEventDispatcher) {
+                    if (networkCallbackGeneration.get() != gen) return@launch
+                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                    if (!isPhysicalInternetCapabilities(caps)) return@launch
+                    handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = linkProperties, source = "link-properties")
                 }
             }
 
             override fun onLost(network: Network) {
-                if (activeUnderlyingNetwork == network) {
-                    activeUnderlyingNetwork = null
-                    runCatching { setUnderlyingNetworks(null) }
-                    CoreBridge.setDefaultInterface("", 0)
-                    CoreBridge.networkPause()
-                    CoreBridge.resetNetwork()
-                    app.coreController.onHostNetworkChanged("vpn-underlying-lost")
+                serviceScope.launch(networkEventDispatcher) {
+                    if (networkCallbackGeneration.get() != gen) return@launch
+                    handlePhysicalNetworkLost(cm, network)
                 }
             }
         }
@@ -1006,20 +1181,34 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
     }
 
-    private fun unregisterNetworkCallback() {
-        ipv6ReloadJob?.cancel()
-        ipv6ReloadJob = null
-        val cb = networkCallback ?: return
-        val cm = getSystemService(ConnectivityManager::class.java)
-        runCatching { cm?.unregisterNetworkCallback(cb) }
+    private fun unregisterNetworkCallback(clearPhysicalDns: Boolean = true) {
+        networkCallbackGeneration.incrementAndGet()
+        cancelIpv6ReloadJob()
+        val cb = networkCallback
         networkCallback = null
+        if (cb != null) {
+            val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java)
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        synchronized(networkStateLock) {
+            networkStateMachine.reset()
+        }
         activeUnderlyingNetwork = null
-        hasSeenInitialUnderlyingNetwork = false
+        if (clearPhysicalDns) {
+            CoreBridge.setPhysicalDnsServers(0L, "")
+        }
     }
 
     // ---- AndroidPlatform callbacks from Go libcore ----
 
     override fun protectFd(fd: Int): Boolean = protect(fd)
+
+    override fun bindPhysicalSocket(fd: Int, networkHandle: Long): Boolean = runCatching {
+        if (tunPfd != null && !protect(fd)) return false
+        val network = Network.fromNetworkHandle(networkHandle)
+        ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
+        true
+    }.getOrDefault(false)
 
     override fun findConnectionOwner(
         ipProtocol: Int,
@@ -1177,6 +1366,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             "stats: running=${stats.running} activeConns=${stats.activeConnections} " +
                 "snapshotConns=${conns.size} memMB=${"%.2f".format(stats.memoryBytes / (1024.0 * 1024.0))} " +
                 "goroutines=${stats.goroutines} logCount=${stats.logCount} " +
+                "droppedTunSubnetUdp=${CoreBridge.droppedTunSubnetUdpCount()} " +
                 "proxyUp=${stats.proxyUplinkTotal} proxyDown=${stats.proxyDownlinkTotal} " +
                 "directUp=${stats.directUplinkTotal} directDown=${stats.directDownlinkTotal}",
         )

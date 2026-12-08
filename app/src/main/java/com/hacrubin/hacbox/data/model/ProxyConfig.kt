@@ -215,6 +215,7 @@ data class AppSettings(
     val remoteDnsStrategy: DomainStrategyOption = DomainStrategyOption.AUTO,
     val directDns: String = "https://223.5.5.5/dns-query",
     val directDnsStrategy: DomainStrategyOption = DomainStrategyOption.AUTO,
+    val localDnsDomainSuffixes: String = "",
     val serverDomainStrategy: DomainStrategyOption = DomainStrategyOption.AUTO,
     val enableDnsRouting: Boolean = true,
     val enableFakeDns: Boolean = true,
