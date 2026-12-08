@@ -86,15 +86,17 @@ type ParsedRuleAtom struct {
 
 // ParsedBundle is the full structured subscription representation shared between Android (libcore) and Desktop (core-daemon).
 type ParsedBundle struct {
-	Format         string              `json:"format"` // "clash_yaml" | "singbox_json"
-	Proxies        []ParsedProxy       `json:"proxies"`
-	ProxyProviders []ProxyProviderSpec `json:"proxyProviders,omitempty"`
-	PolicyGroups   []ParsedPolicyGroup `json:"policyGroups,omitempty"`
-	RuleProviders  []RuleProviderSpec  `json:"ruleProviders,omitempty"`
-	Rules          []ParsedRule        `json:"rules,omitempty"`
-	Hosts          map[string][]string `json:"hosts,omitempty"`
-	FinalOutbound  string              `json:"finalOutbound,omitempty"`
-	Warnings       []string            `json:"warnings,omitempty"`
+	Format                string              `json:"format"` // "clash_yaml" | "singbox_json"
+	Proxies               []ParsedProxy       `json:"proxies"`
+	ProxyProviders        []ProxyProviderSpec `json:"proxyProviders,omitempty"`
+	PolicyGroups          []ParsedPolicyGroup `json:"policyGroups,omitempty"`
+	RuleProviders         []RuleProviderSpec  `json:"ruleProviders,omitempty"`
+	Rules                 []ParsedRule        `json:"rules,omitempty"`
+	Hosts                 map[string][]string `json:"hosts,omitempty"`
+	FinalOutbound         string              `json:"finalOutbound,omitempty"`
+	Warnings              []string            `json:"warnings,omitempty"`
+	ProviderFetchFailures []string            `json:"providerFetchFailures,omitempty"`
+	dnsCfg                clashDNSConfig
 }
 
 // HasFullConfig reports whether the parsed subscription actually carries policy groups, rules, hosts, or providers.
@@ -136,41 +138,86 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		}
 	}
 	client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
+	directClient := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 12 * time.Second}
 	if strings.TrimSpace(userAgent) == "" {
-		userAgent = "clash.meta/1.19 HacBox/0.2.4"
+		userAgent = "HacBox/0.2.5 (Prefer ClashMeta Format; clash-verge; mihomo)"
+	}
+
+	doFetch := func(c *http.Client, spec ProxyProviderSpec) (*http.Response, error) {
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", userAgent)
+		for k, v := range spec.Headers {
+			req.Header.Set(k, v)
+		}
+		return c.Do(req)
 	}
 
 	for _, spec := range bundle.ProxyProviders {
 		if !strings.EqualFold(spec.Type, "http") || spec.URL == "" {
 			continue
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.URL, nil)
-		if err != nil {
-			cancel()
+		if _, err := url.ParseRequestURI(spec.URL); err != nil {
 			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q invalid URL: %v", spec.Name, err))
+			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
 			continue
 		}
-		req.Header.Set("User-Agent", userAgent)
-		for k, v := range spec.Headers {
-			req.Header.Set(k, v)
+		resp, err := doFetch(client, spec)
+		if err != nil && proxyPort > 0 && ctx.Err() == nil {
+			// Fallback to direct once if the running local proxy cannot reach the provider host.
+			resp, err = doFetch(directClient, spec)
 		}
-		resp, err := client.Do(req)
 		if err != nil {
-			cancel()
 			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q fetch failed: %v", spec.Name, err))
+			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 		_ = resp.Body.Close()
-		cancel()
 		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q HTTP %d", spec.Name, resp.StatusCode))
+			if readErr != nil {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q read error: %v", spec.Name, readErr))
+			} else {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q HTTP %d", spec.Name, resp.StatusCode))
+			}
+			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
 			continue
 		}
 		MergeProviderProxies(bundle, spec, string(body))
 	}
 	ExpandProviderGroups(bundle)
+}
+
+func mergeClashDNSConfig(parent, child clashDNSConfig) clashDNSConfig {
+	out := clashDNSConfig{
+		proxyServerDefault: parent.proxyServerDefault,
+	}
+	if child.proxyServerDefault != "" {
+		out.proxyServerDefault = child.proxyServerDefault
+	}
+	if len(parent.proxyServerPolicy) > 0 || len(child.proxyServerPolicy) > 0 {
+		out.proxyServerPolicy = make(map[string]string, len(parent.proxyServerPolicy)+len(child.proxyServerPolicy))
+		for k, v := range parent.proxyServerPolicy {
+			out.proxyServerPolicy[k] = v
+		}
+		for k, v := range child.proxyServerPolicy {
+			out.proxyServerPolicy[k] = v
+		}
+	}
+	if len(parent.nameserverPolicy) > 0 || len(child.nameserverPolicy) > 0 {
+		out.nameserverPolicy = make(map[string]string, len(parent.nameserverPolicy)+len(child.nameserverPolicy))
+		for k, v := range parent.nameserverPolicy {
+			out.nameserverPolicy[k] = v
+		}
+		for k, v := range child.nameserverPolicy {
+			out.nameserverPolicy[k] = v
+		}
+	}
+	return out
 }
 
 // MergeProviderProxies parses a YAML proxy-provider payload and attaches filtered proxies to bundle.
@@ -180,9 +227,14 @@ func MergeProviderProxies(bundle *ParsedBundle, spec ProxyProviderSpec, rawConte
 	}
 	var doc struct {
 		Proxies []map[string]any `yaml:"proxies"`
+		DNS     map[string]any   `yaml:"dns"`
 	}
 	if err := yaml.Unmarshal([]byte(rawContent), &doc); err != nil || len(doc.Proxies) == 0 {
 		return 0
+	}
+	effectiveDNS := bundle.dnsCfg
+	if len(doc.DNS) > 0 {
+		effectiveDNS = mergeClashDNSConfig(bundle.dnsCfg, extractClashDNSConfig(map[string]any{"dns": doc.DNS}))
 	}
 	incRe := compileOptionalRegex(spec.Filter)
 	excRe := compileOptionalRegex(spec.ExcludeFilter)
@@ -192,7 +244,7 @@ func MergeProviderProxies(bundle *ParsedBundle, spec ProxyProviderSpec, rawConte
 	}
 	added := 0
 	for _, m := range doc.Proxies {
-		p, ok := parseClashProxyMap(m, nil)
+		p, ok := parseClashProxyMap(m, effectiveDNS)
 		if !ok {
 			continue
 		}
@@ -369,7 +421,8 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 		Hosts:  make(map[string][]string),
 	}
 
-	nsPolicies := extractClashNameserverPolicy(raw)
+	dnsCfg := extractClashDNSConfig(raw)
+	bundle.dnsCfg = dnsCfg
 
 	// 1. Proxies (preserving exact original names, deduplicating collisions)
 	seenNames := make(map[string]bool)
@@ -379,7 +432,7 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			if !ok {
 				continue
 			}
-			p, ok := parseClashProxyMap(m, nsPolicies)
+			p, ok := parseClashProxyMap(m, dnsCfg)
 			if !ok {
 				continue
 			}
@@ -792,10 +845,11 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 	if len(bundle.Hosts) == 0 {
 		bundle.Hosts = nil
 	}
-	return bundle, len(bundle.Proxies) > 0 || len(bundle.PolicyGroups) > 0
+	// Reject routing-only sing-box skeletons with zero proxy nodes/endpoints so UA fallback can fetch real nodes.
+	return bundle, len(bundle.Proxies) > 0
 }
 
-func parseClashProxyMap(m map[string]any, nsPolicies map[string]string) (ParsedProxy, bool) {
+func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, bool) {
 	t := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
 	name := strings.TrimSpace(strVal(m["name"]))
 	server := strings.TrimSpace(strVal(m["server"]))
@@ -1046,7 +1100,7 @@ func parseClashProxyMap(m map[string]any, nsPolicies map[string]string) (ParsedP
 		cfg.EchConfig = strVal(echOpts["config"])
 		cfg.EchQueryServerName = strVal(echOpts["query-server-name"])
 	}
-	if ns := matchNameserverPolicy(cfg.Server, nsPolicies); ns != "" {
+	if ns := resolveClashProxyServerDNS(cfg.Server, dnsCfg); ns != "" {
 		cfg.ServerDns = ns
 	}
 	return ParsedProxy{
@@ -1295,7 +1349,11 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 }
 
 func applyClashTransport(cfg *topology.ProxyConfig, m map[string]any) {
-	netType := normalizeTransport(strVal(m["network"]))
+	rawNet := strings.TrimSpace(strVal(m["network"]))
+	netType := normalizeTransport(rawNet)
+	if rawNet == "" && (m["xhttp-opts"] != nil || m["splithttp-opts"] != nil) {
+		netType = "xhttp"
+	}
 	cfg.Transport = netType
 	switch netType {
 	case "ws", "httpupgrade":
@@ -1341,67 +1399,255 @@ func applyClashTransport(cfg *topology.ProxyConfig, m map[string]any) {
 		}
 		if xo != nil {
 			cfg.TransportPath = strVal(xo["path"])
-			cfg.TransportHost = strVal(xo["host"])
-			cfg.XhttpMode = strVal(xo["mode"])
-			if ex, exists := xo["extra"]; exists && ex != nil {
-				if s, ok := ex.(string); ok {
-					cfg.XhttpExtra = strings.TrimSpace(s)
-				} else if rawEx, err := json.Marshal(ex); err == nil {
-					cfg.XhttpExtra = string(rawEx)
-				}
+			if h := strVal(xo["host"]); h != "" {
+				cfg.TransportHost = h
+			} else if hdrs, ok := xo["headers"].(map[string]any); ok {
+				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
 			}
+			cfg.XhttpMode = strVal(xo["mode"])
+			cfg.XhttpExtra = extractClashXhttpExtra(xo)
 		}
 	}
 }
 
-func extractClashNameserverPolicy(raw map[string]any) map[string]string {
-	dnsObj, ok := raw["dns"].(map[string]any)
-	if !ok {
-		return nil
+func extractClashXhttpExtra(xo map[string]any) string {
+	extra := map[string]any{}
+	if v := strVal(xo["x-padding-bytes"]); v != "" {
+		extra["xPaddingBytes"] = v
 	}
-	nsp, ok := dnsObj["nameserver-policy"].(map[string]any)
-	if !ok || len(nsp) == 0 {
-		return nil
+	if _, ok := xo["no-grpc-header"]; ok && boolVal(xo["no-grpc-header"]) {
+		extra["noGRPCHeader"] = true
 	}
-	out := make(map[string]string, len(nsp))
-	for pattern, val := range nsp {
-		if sv := anyToStringSlice(val); len(sv) > 0 {
-			for _, tok := range strings.Split(pattern, ",") {
-				k := strings.ToLower(strings.TrimSpace(tok))
-				if k != "" {
-					out[k] = sv[0]
+	if v := strVal(xo["sc-max-each-post-bytes"]); v != "" {
+		extra["scMaxEachPostBytes"] = v
+	}
+	if v := strVal(xo["sc-min-posts-interval-ms"]); v != "" {
+		extra["scMinPostsIntervalMs"] = v
+	}
+	if _, ok := xo["x-padding-obfs-mode"]; ok && boolVal(xo["x-padding-obfs-mode"]) {
+		extra["xPaddingObfsMode"] = true
+	}
+	if v := strVal(xo["x-padding-placement"]); v != "" {
+		extra["xPaddingPlacement"] = v
+	}
+	if v := strVal(xo["x-padding-key"]); v != "" {
+		extra["xPaddingKey"] = v
+	}
+	if v := strVal(xo["x-padding-header"]); v != "" {
+		extra["xPaddingHeader"] = v
+	}
+	if v := strVal(xo["uplink-http-method"]); v != "" {
+		extra["uplinkHTTPMethod"] = v
+	}
+	siblingHdrs := map[string]any{}
+	if hdrs, ok := xo["headers"].(map[string]any); ok && len(hdrs) > 0 {
+		for k, v := range hdrs {
+			if strings.EqualFold(k, "host") {
+				continue
+			}
+			if sv := strVal(v); sv != "" {
+				siblingHdrs[k] = sv
+			}
+		}
+		if len(siblingHdrs) > 0 {
+			extra["headers"] = siblingHdrs
+		}
+	}
+
+	if ex, exists := xo["extra"]; exists && ex != nil {
+		var explicitMap map[string]any
+		var rawFallback string
+		switch tv := ex.(type) {
+		case string:
+			trimmed := strings.TrimSpace(tv)
+			if trimmed != "" {
+				if err := json.Unmarshal([]byte(trimmed), &explicitMap); err != nil {
+					rawFallback = trimmed
 				}
+			}
+		default:
+			if rawEx, err := json.Marshal(ex); err == nil {
+				_ = json.Unmarshal(rawEx, &explicitMap)
+			}
+		}
+		if explicitMap != nil {
+			for k, v := range explicitMap {
+				if strings.EqualFold(k, "headers") {
+					if exHdrs, ok := v.(map[string]any); ok {
+						merged := map[string]any{}
+						for hk, hv := range siblingHdrs {
+							merged[hk] = hv
+						}
+						for hk, hv := range exHdrs {
+							merged[hk] = hv
+						}
+						if len(merged) > 0 {
+							extra["headers"] = merged
+						}
+						continue
+					}
+				}
+				extra[k] = v
+			}
+		} else if rawFallback != "" && len(extra) == 0 {
+			return rawFallback
+		}
+	}
+
+	if len(extra) == 0 {
+		return ""
+	}
+	rawEx, err := json.Marshal(extra)
+	if err != nil {
+		return ""
+	}
+	return string(rawEx)
+}
+
+type clashDNSConfig struct {
+	proxyServerPolicy  map[string]string
+	nameserverPolicy   map[string]string
+	proxyServerDefault string
+}
+
+func cleanClashDNSCandidate(raw string) string {
+	s, _, _ := strings.Cut(strings.TrimSpace(raw), "#")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if lower == "system" || lower == "fake-ip" ||
+		strings.HasPrefix(lower, "dhcp://") ||
+		strings.HasPrefix(lower, "rcode://") {
+		return ""
+	}
+	for _, prefix := range []string{"https://", "tls://", "tcp://", "udp://", "quic://", "h3://"} {
+		if strings.HasPrefix(lower, prefix) {
+			return s
+		}
+	}
+	host := s
+	if strings.HasPrefix(host, "[") {
+		if idx := strings.Index(host, "]"); idx > 1 {
+			host = host[1:idx]
+		}
+	} else if h, _, ok := strings.Cut(host, ":"); ok && strings.Count(host, ":") == 1 {
+		host = h
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return s
+	}
+	return ""
+}
+
+func extractClashDNSPolicyMap(raw map[string]any) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(raw))
+	for pattern, val := range raw {
+		var chosen string
+		for _, cand := range anyToStringSlice(val) {
+			if cleaned := cleanClashDNSCandidate(cand); cleaned != "" {
+				chosen = cleaned
+				break
+			}
+		}
+		if chosen == "" {
+			continue
+		}
+		for _, tok := range strings.Split(pattern, ",") {
+			k := strings.ToLower(strings.Trim(strings.TrimSpace(tok), `"'`))
+			if k != "" {
+				out[k] = chosen
 			}
 		}
 	}
 	return out
 }
 
+func extractClashDNSConfig(raw map[string]any) clashDNSConfig {
+	dnsObj, ok := raw["dns"].(map[string]any)
+	if !ok {
+		return clashDNSConfig{}
+	}
+	var cfg clashDNSConfig
+	if psp, ok := dnsObj["proxy-server-nameserver-policy"].(map[string]any); ok {
+		cfg.proxyServerPolicy = extractClashDNSPolicyMap(psp)
+	}
+	if nsp, ok := dnsObj["nameserver-policy"].(map[string]any); ok {
+		cfg.nameserverPolicy = extractClashDNSPolicyMap(nsp)
+	}
+	for _, cand := range anyToStringSlice(dnsObj["proxy-server-nameserver"]) {
+		if cleaned := cleanClashDNSCandidate(cand); cleaned != "" {
+			cfg.proxyServerDefault = cleaned
+			break
+		}
+	}
+	return cfg
+}
+
 func matchNameserverPolicy(server string, policies map[string]string) string {
 	if len(policies) == 0 || server == "" {
 		return ""
 	}
-	s := strings.ToLower(strings.TrimSpace(server))
-	if _, err := netip.ParseAddr(s); err == nil {
+	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(server)), ".")
+	if _, err := netip.ParseAddr(strings.Trim(s, "[]")); err == nil {
 		return ""
 	}
-	if v, ok := policies[s]; ok {
-		return v
-	}
+	bestServer := ""
+	bestScore := -1
 	for k, v := range policies {
-		if strings.HasPrefix(k, "+.") {
-			suf := k[2:]
+		pat := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(k)), ".")
+		if pat == "" || strings.HasPrefix(pat, "geosite:") || strings.HasPrefix(pat, "rule-set:") {
+			continue
+		}
+		score := -1
+		switch {
+		case strings.HasPrefix(pat, "+."):
+			suf := pat[2:]
 			if s == suf || strings.HasSuffix(s, "."+suf) {
-				return v
+				score = len(suf)
 			}
-		} else if strings.HasPrefix(k, "*.") {
-			suf := k[2:]
+		case strings.HasPrefix(pat, "*."):
+			suf := pat[2:]
 			if strings.HasSuffix(s, "."+suf) {
-				return v
+				score = len(suf)
+			}
+		case strings.HasPrefix(pat, "."):
+			suf := pat[1:]
+			if strings.HasSuffix(s, "."+suf) {
+				score = len(suf)
+			}
+		default:
+			if s == pat {
+				score = len(pat) + 1000
 			}
 		}
+		if score > bestScore {
+			bestScore = score
+			bestServer = v
+		}
 	}
-	return ""
+	return bestServer
+}
+
+func resolveClashProxyServerDNS(server string, dnsCfg clashDNSConfig) string {
+	s := strings.TrimSpace(server)
+	if s == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(strings.Trim(s, "[]")); err == nil {
+		return ""
+	}
+	if ns := matchNameserverPolicy(s, dnsCfg.proxyServerPolicy); ns != "" {
+		return ns
+	}
+	if ns := matchNameserverPolicy(s, dnsCfg.nameserverPolicy); ns != "" {
+		return ns
+	}
+	return dnsCfg.proxyServerDefault
 }
 
 func compileOptionalRegex(expr string) *regexp.Regexp {

@@ -124,6 +124,7 @@ type ProxyGroup struct {
 	Name                 string    `json:"name"`
 	Type                 GroupType `json:"type"`
 	SubscriptionUrl      string    `json:"subscriptionUrl,omitempty"`
+	UserAgent            string    `json:"userAgent,omitempty"`
 	AutoUpdate           bool      `json:"autoUpdate"`
 	AutoUpdateIntervalHr int       `json:"autoUpdateIntervalHr"`
 	LastUpdatedMs        int64     `json:"lastUpdatedMs"`

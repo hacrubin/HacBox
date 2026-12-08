@@ -164,7 +164,11 @@ export interface DesktopStrings {
   editGroupTitle: string
   autoUpdateLabel: string
   autoUpdateIntervalLabel: string
+  autoUpdateIntervalHint: string
   autoUpdateEveryH: (h: number) => string
+  customUserAgentLabel: string
+  defaultUaPlaceholder: string
+  defaultOption: string
   copySubLink: string
   pasteImportTab: string
   pasteNodesLabel: string
@@ -547,7 +551,11 @@ const ZH_CN: DesktopStrings = {
   editGroupTitle: '编辑分组',
   autoUpdateLabel: '自动更新',
   autoUpdateIntervalLabel: '更新间隔（小时）',
-  autoUpdateEveryH: (h) => `每 ${h}h`,
+  autoUpdateIntervalHint: '输入 1 ~ 720 小时',
+  autoUpdateEveryH: (h) => (h >= 24 && h % 24 === 0 ? `每 ${h / 24} 天` : `每 ${h} 小时`),
+  customUserAgentLabel: '自定义 User-Agent',
+  defaultUaPlaceholder: '留空使用默认 UA（兼容 ClashMeta / Mihomo）',
+  defaultOption: '默认',
   copySubLink: '复制链接',
   pasteImportTab: '粘贴内容',
   pasteNodesLabel: '节点链接 / Clash YAML / sing-box JSON',
@@ -992,7 +1000,11 @@ const EN: DesktopStrings = {
   editGroupTitle: 'Edit Profile Group',
   autoUpdateLabel: 'Auto Update',
   autoUpdateIntervalLabel: 'Interval (hours)',
-  autoUpdateEveryH: (h) => `Every ${h}h`,
+  autoUpdateIntervalHint: 'Enter 1 – 720 hours',
+  autoUpdateEveryH: (h) => (h >= 24 && h % 24 === 0 ? `Every ${h / 24}d` : `Every ${h}h`),
+  customUserAgentLabel: 'Custom User-Agent',
+  defaultUaPlaceholder: 'Leave blank for default UA (ClashMeta / Mihomo)',
+  defaultOption: 'Default',
   copySubLink: 'Copy URL',
   pasteImportTab: 'Paste Text',
   pasteNodesLabel: 'Share Links / Clash YAML / sing-box JSON',

@@ -540,6 +540,7 @@ fun OverrideScreen(
             onDismiss = { injectDialogOpen = false },
             onConfirm = { saveInjectEditor() },
             actionMode = PrismDialogActionMode.HEADER_CHECK,
+            scrollable = false,
         ) {
             Column(
                 modifier = Modifier
@@ -654,6 +655,7 @@ fun OverrideScreen(
             onDismiss = { previewOpen = false },
             onConfirm = { previewOpen = false },
             actionMode = PrismDialogActionMode.HEADER_CHECK,
+            scrollable = false,
         ) {
             Column(
                 modifier = Modifier

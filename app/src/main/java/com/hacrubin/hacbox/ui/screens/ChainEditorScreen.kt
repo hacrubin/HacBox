@@ -448,6 +448,7 @@ fun ChainEditorScreen(
             },
             onDismiss = ::closePicker,
             actionMode = PrismDialogActionMode.HEADER_CLOSE,
+            scrollable = false,
         ) {
             Column(
                 modifier = Modifier

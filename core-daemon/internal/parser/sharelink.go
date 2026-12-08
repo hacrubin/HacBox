@@ -77,7 +77,7 @@ func parseVless(line string) (*ParsedProxy, bool) {
 	sec := strings.ToLower(q.Get("security"))
 	isReality := sec == "reality"
 	isTls := sec == "tls" || sec == "xtls" || isReality
-	transport := normalizeTransport(firstNonEmpty(q.Get("type"), q.Get("net"), "tcp"))
+	transport := normalizeTransport(firstNonEmpty(q.Get("type"), q.Get("net"), q.Get("network"), "tcp"))
 	name := percentDecode(u.Fragment)
 	if name == "" {
 		name = fmt.Sprintf("VLESS %s:%d", u.Hostname(), port)
@@ -178,7 +178,7 @@ func parseVmess(line string) (*ParsedProxy, bool) {
 	cfg.ServerPort = port
 	cfg.UUID = u.User.Username()
 	cfg.Security = firstNonEmpty(q.Get("encryption"), "auto")
-	cfg.Transport = normalizeTransport(firstNonEmpty(q.Get("type"), "tcp"))
+	cfg.Transport = normalizeTransport(firstNonEmpty(q.Get("type"), q.Get("net"), q.Get("network"), "tcp"))
 	cfg.TransportPath = q.Get("path")
 	cfg.TransportHost = q.Get("host")
 	cfg.GrpcServiceName = firstNonEmpty(q.Get("serviceName"), q.Get("service_name"))
@@ -307,7 +307,7 @@ func parseTrojan(line string) (*ParsedProxy, bool) {
 	cfg.Alpn = splitCSV(q.Get("alpn"))
 	cfg.AllowInsecure = resolveAllowInsecure(q.Get("allowInsecure"), q.Get("insecure"), q.Get("allow_insecure"), q.Get("skip-cert-verify"))
 	cfg.UtlsFingerprint = firstNonEmpty(q.Get("fp"), q.Get("fingerprint"))
-	cfg.Transport = normalizeTransport(firstNonEmpty(q.Get("type"), "tcp"))
+	cfg.Transport = normalizeTransport(firstNonEmpty(q.Get("type"), q.Get("net"), q.Get("network"), "tcp"))
 	cfg.TransportPath = q.Get("path")
 	cfg.TransportHost = q.Get("host")
 	cfg.GrpcServiceName = firstNonEmpty(q.Get("serviceName"), q.Get("service_name"))

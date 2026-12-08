@@ -794,7 +794,7 @@ fun ProxiesScreen(
                 )
                 if (!isPolicyView) {
                     PrismTopIconButton(
-                        glyph = if (gridColumns == 2) HacGlyph.List else HacGlyph.Grid,
+                        glyph = if (gridColumns <= 1) HacGlyph.List else HacGlyph.Cols2,
                         contentDescription = null,
                         onClick = onToggleGridColumns,
                     )

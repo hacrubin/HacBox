@@ -365,8 +365,14 @@ export const QuietLatencySpan: React.FC<{ latencyMs: number; testing: boolean; t
 }) => {
   if (testing) {
     return (
-      <span className="text-[12px] hb-mono whitespace-nowrap" style={{ color: 'var(--hb-text-muted)' }}>
-        …
+      <span className="inline-flex items-center justify-center w-[14px] h-[14px] shrink-0" aria-label="Testing">
+        <span
+          className="w-[12px] h-[12px] rounded-full border-[1.7px] animate-spin"
+          style={{
+            borderColor: 'rgba(var(--hb-primary-rgb), 0.22)',
+            borderTopColor: 'var(--hb-primary)'
+          }}
+        />
       </span>
     )
   }

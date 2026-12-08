@@ -804,6 +804,7 @@ const NodeEditorForm: React.FC<{
             {strings.nodeProtocolLabel}
           </label>
           <PrismSelect
+            size="field"
             className="w-full"
             value={cfg.protocol}
             options={PROTOCOLS.map((pr) => ({ value: pr, label: pr }))}
@@ -927,15 +928,28 @@ const NodeEditorForm: React.FC<{
 
           {cfg.protocol === 'NAIVE' && (
             <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
-              <div className="flex flex-wrap items-center gap-5">
-                <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                NaiveProxy
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div
+                  className="flex items-center justify-between gap-2 rounded-[14px] px-3.5 py-2.5 cursor-pointer"
+                  style={{ backgroundColor: 'var(--hb-card)', border: '1px solid var(--hb-divider)' }}
+                  onClick={() => patch({ naiveQuic: !cfg.naiveQuic })}
+                >
+                  <span className="text-[13px] font-medium">
+                    {isEnglish ? 'HTTP/3 (QUIC)' : '使用 QUIC (HTTP/3)'}
+                  </span>
                   <PrismSwitch checked={Boolean(cfg.naiveQuic)} onChange={(v) => patch({ naiveQuic: v })} />
-                  <span>{isEnglish ? 'HTTP/3 (QUIC)' : '使用 QUIC (HTTP/3)'}</span>
-                </label>
-                <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+                </div>
+                <div
+                  className="flex items-center justify-between gap-2 rounded-[14px] px-3.5 py-2.5 cursor-pointer"
+                  style={{ backgroundColor: 'var(--hb-card)', border: '1px solid var(--hb-divider)' }}
+                  onClick={() => patch({ naiveUot: !(cfg.naiveUot !== false) })}
+                >
+                  <span className="text-[13px] font-medium">UDP over TCP</span>
                   <PrismSwitch checked={cfg.naiveUot !== false} onChange={(v) => patch({ naiveUot: v })} />
-                  <span>UDP over TCP</span>
-                </label>
+                </div>
               </div>
               <PrismTextField
                 surface="card"
@@ -954,6 +968,7 @@ const NodeEditorForm: React.FC<{
                 {isEnglish ? 'SOCKS Version' : 'SOCKS 版本'}
               </label>
               <PrismSelect
+                size="field"
                 className="w-full"
                 value={cfg.socksVersion || '5'}
                 options={[
@@ -1099,6 +1114,7 @@ const NodeEditorForm: React.FC<{
                   {isEnglish ? 'Version' : '协议版本'}
                 </label>
                 <PrismSelect
+                  size="field"
                   className="w-full"
                   value={String(cfg.protocolVersion && cfg.protocolVersion >= 1 && cfg.protocolVersion <= 3 ? cfg.protocolVersion : 3)}
                   options={[
@@ -1164,6 +1180,7 @@ const NodeEditorForm: React.FC<{
                   {isEnglish ? 'Version (v4 / v6)' : '协议版本 (v4 / v6)'}
                 </label>
                 <PrismSelect
+                  size="field"
                   className="w-full"
                   value={String(cfg.protocolVersion === 6 ? 6 : 4)}
                   options={[
@@ -1191,6 +1208,7 @@ const NodeEditorForm: React.FC<{
                     {isEnglish ? 'Mode' : '模式'}
                   </label>
                   <PrismSelect
+                    size="field"
                     className="w-full"
                     value={cfg.snellMode || 'default'}
                     options={[
@@ -1208,6 +1226,7 @@ const NodeEditorForm: React.FC<{
                       Obfs
                     </label>
                     <PrismSelect
+                      size="field"
                       className="w-full"
                       value={cfg.obfsType || 'none'}
                       options={[
@@ -1230,8 +1249,12 @@ const NodeEditorForm: React.FC<{
                   )}
                 </>
               )}
-              <div className="col-span-2 flex items-center justify-between pt-1">
-                <span className="text-[12.5px]" style={{ color: 'var(--hb-text-muted)' }}>
+              <div
+                className="col-span-2 flex items-center justify-between rounded-[14px] px-3.5 py-2.5 cursor-pointer"
+                style={{ backgroundColor: 'var(--hb-block)' }}
+                onClick={() => patch({ snellReuse: !cfg.snellReuse })}
+              >
+                <span className="text-[13px] font-medium">
                   {isEnglish ? 'Reuse Connections' : '连接复用'}
                 </span>
                 <PrismSwitch checked={Boolean(cfg.snellReuse)} onChange={(v) => patch({ snellReuse: v })} />
@@ -1277,6 +1300,7 @@ const NodeEditorForm: React.FC<{
                   {strings.nodeTransportLabel}
                 </label>
                 <PrismSelect
+                  size="field"
                   className="w-full"
                   value={cfg.transport || 'tcp'}
                   options={[
@@ -1304,6 +1328,7 @@ const NodeEditorForm: React.FC<{
                     {isEnglish ? 'XHTTP Mode' : 'XHTTP 模式'}
                   </label>
                   <PrismSelect
+                    size="field"
                     className="w-full"
                     value={cfg.xhttpMode || 'auto'}
                     options={[
@@ -1362,73 +1387,122 @@ const NodeEditorForm: React.FC<{
           )}
 
           {supportsTls && (
-            <div className="rounded-[18px] p-4 space-y-3.5" style={{ backgroundColor: 'var(--hb-block)' }}>
-              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
-                {strings.nodeTlsSection}
-              </div>
-              <div className="flex flex-wrap items-center gap-5">
-                <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="flex items-center justify-between gap-3">
+                <div className="text-[12.5px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                  {strings.nodeTlsSection}
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-[12.5px] font-medium" style={{ color: 'var(--hb-text-muted)' }}>
+                    {strings.nodeEnableTls}
+                  </span>
                   <PrismSwitch
                     checked={Boolean(cfg.tlsEnabled)}
                     onChange={(v) => patch({ tlsEnabled: v, realityEnabled: v ? cfg.realityEnabled : false })}
                   />
-                  <span>{strings.nodeEnableTls}</span>
-                </label>
-                <label className="flex items-center gap-2 text-[13px] cursor-pointer">
-                  <PrismSwitch checked={Boolean(cfg.allowInsecure)} onChange={(v) => patch({ allowInsecure: v })} />
-                  <span>{strings.nodeAllowInsecure}</span>
-                </label>
-                {cfg.protocol === 'VLESS' && (
-                  <label className="flex items-center gap-2 text-[13px] cursor-pointer">
-                    <PrismSwitch
-                      checked={Boolean(cfg.realityEnabled)}
-                      onChange={(v) => patch({ realityEnabled: v, tlsEnabled: v ? true : cfg.tlsEnabled })}
-                    />
-                    <span>{strings.nodeEnableReality}</span>
-                  </label>
-                )}
+                </div>
               </div>
 
               {(cfg.tlsEnabled || cfg.realityEnabled) && (
-                <div className="grid grid-cols-2 gap-3">
-                  <PrismTextField
-                    surface="card"
-                    mono
-                    label={strings.nodeSniLabel}
-                    value={cfg.sni || ''}
-                    onChange={(v) => patch({ sni: v })}
-                    placeholder={cfg.server || 'example.com'}
-                  />
-                  <div>
-                    <label
-                      className="block text-[12px] font-medium mb-1.5 pl-1"
-                      style={{ color: 'var(--hb-text-muted)' }}
-                    >
-                      {strings.nodeFingerprint}
-                    </label>
-                    <PrismSelect
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <PrismTextField
                       surface="card"
-                      className="w-full"
-                      value={cfg.utlsFingerprint || ''}
-                      options={[
-                        { value: '', label: strings.offLabel },
-                        { value: 'chrome', label: 'chrome' },
-                        { value: 'firefox', label: 'firefox' },
-                        { value: 'safari', label: 'safari' },
-                        { value: 'ios', label: 'ios' },
-                        { value: 'android', label: 'android' },
-                        { value: 'edge', label: 'edge' },
-                        { value: 'random', label: 'random' },
-                        { value: 'randomized', label: 'randomized' }
-                      ]}
-                      onChange={(v) => patch({ utlsFingerprint: v })}
+                      mono
+                      label={strings.nodeSniLabel}
+                      value={cfg.sni || ''}
+                      onChange={(v) => patch({ sni: v })}
+                      placeholder={cfg.server || 'example.com'}
+                    />
+                    <div>
+                      <label
+                        className="block text-[12px] font-medium mb-1.5 pl-1"
+                        style={{ color: 'var(--hb-text-muted)' }}
+                      >
+                        {strings.nodeFingerprint}
+                      </label>
+                      <PrismSelect
+                        surface="card"
+                        size="field"
+                        className="w-full"
+                        value={cfg.utlsFingerprint || ''}
+                        options={[
+                          { value: '', label: strings.offLabel },
+                          { value: 'chrome', label: 'chrome' },
+                          { value: 'firefox', label: 'firefox' },
+                          { value: 'safari', label: 'safari' },
+                          { value: 'ios', label: 'ios' },
+                          { value: 'android', label: 'android' },
+                          { value: 'edge', label: 'edge' },
+                          { value: 'random', label: 'random' },
+                          { value: 'randomized', label: 'randomized' }
+                        ]}
+                        onChange={(v) => patch({ utlsFingerprint: v })}
+                      />
+                    </div>
+                    <PrismTextField
+                      className="col-span-2"
+                      surface="card"
+                      mono
+                      label="ALPN"
+                      value={(cfg.alpn || []).join(', ')}
+                      onChange={(v) =>
+                        patch({
+                          alpn: v
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                        })
+                      }
+                      placeholder="h2, http/1.1"
                     />
                   </div>
-                </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div
+                      className="flex items-center justify-between gap-2 rounded-[14px] px-3.5 py-2.5 cursor-pointer"
+                      style={{ backgroundColor: 'var(--hb-card)', border: '1px solid var(--hb-divider)' }}
+                      onClick={() => patch({ allowInsecure: !cfg.allowInsecure })}
+                    >
+                      <span className="text-[12.5px] font-medium truncate">{strings.nodeAllowInsecure}</span>
+                      <PrismSwitch
+                        checked={Boolean(cfg.allowInsecure)}
+                        onChange={(v) => patch({ allowInsecure: v })}
+                      />
+                    </div>
+                    {(cfg.protocol === 'VLESS' || cfg.protocol === 'VMESS' || cfg.protocol === 'TROJAN') && (
+                      <div
+                        className="flex items-center justify-between gap-2 rounded-[14px] px-3.5 py-2.5 cursor-pointer"
+                        style={{ backgroundColor: 'var(--hb-card)', border: '1px solid var(--hb-divider)' }}
+                        onClick={() =>
+                          patch({ realityEnabled: !cfg.realityEnabled, tlsEnabled: !cfg.realityEnabled ? true : cfg.tlsEnabled })
+                        }
+                      >
+                        <span className="text-[12.5px] font-medium truncate">{strings.nodeEnableReality}</span>
+                        <PrismSwitch
+                          checked={Boolean(cfg.realityEnabled)}
+                          onChange={(v) => patch({ realityEnabled: v, tlsEnabled: v ? true : cfg.tlsEnabled })}
+                        />
+                      </div>
+                    )}
+                    <div
+                      className={`flex items-center justify-between gap-2 rounded-[14px] px-3.5 py-2.5 cursor-pointer ${
+                        cfg.protocol === 'VLESS' || cfg.protocol === 'VMESS' || cfg.protocol === 'TROJAN' ? 'col-span-2' : ''
+                      }`}
+                      style={{ backgroundColor: 'var(--hb-card)', border: '1px solid var(--hb-divider)' }}
+                      onClick={() => patch({ echEnabled: !cfg.echEnabled })}
+                    >
+                      <span className="text-[12.5px] font-medium truncate">
+                        {isEnglish ? 'Encrypted Client Hello (ECH)' : '启用 ECH (Encrypted Client Hello)'}
+                      </span>
+                      <PrismSwitch checked={Boolean(cfg.echEnabled)} onChange={(v) => patch({ echEnabled: v })} />
+                    </div>
+                  </div>
+                </>
               )}
 
               {cfg.realityEnabled && (
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-2 gap-3 pt-0.5">
                   <PrismTextField
                     surface="card"
                     mono
@@ -1446,30 +1520,22 @@ const NodeEditorForm: React.FC<{
                 </div>
               )}
 
-              {(cfg.tlsEnabled || cfg.realityEnabled) && (
-                <div className="space-y-3 pt-1">
-                  <label className="flex items-center gap-2 text-[13px] cursor-pointer">
-                    <PrismSwitch checked={Boolean(cfg.echEnabled)} onChange={(v) => patch({ echEnabled: v })} />
-                    <span>{isEnglish ? 'Encrypted Client Hello (ECH)' : '启用 ECH (Encrypted Client Hello)'}</span>
-                  </label>
-                  {cfg.echEnabled && (
-                    <div className="grid grid-cols-2 gap-3">
-                      <PrismTextField
-                        surface="card"
-                        mono
-                        label={isEnglish ? 'ECH Config (PEM / Base64, optional)' : 'ECH 配置（可选，留空走 DNS）'}
-                        value={cfg.echConfig || ''}
-                        onChange={(v) => patch({ echConfig: v })}
-                      />
-                      <PrismTextField
-                        surface="card"
-                        mono
-                        label={isEnglish ? 'ECH Query Server Name' : 'ECH 查询域名（可选）'}
-                        value={cfg.echQueryServerName || ''}
-                        onChange={(v) => patch({ echQueryServerName: v })}
-                      />
-                    </div>
-                  )}
+              {(cfg.tlsEnabled || cfg.realityEnabled) && cfg.echEnabled && (
+                <div className="grid grid-cols-2 gap-3 pt-0.5">
+                  <PrismTextField
+                    surface="card"
+                    mono
+                    label={isEnglish ? 'ECH Config (PEM / Base64, optional)' : 'ECH 配置（可选，留空走 DNS）'}
+                    value={cfg.echConfig || ''}
+                    onChange={(v) => patch({ echConfig: v })}
+                  />
+                  <PrismTextField
+                    surface="card"
+                    mono
+                    label={isEnglish ? 'ECH Query Server Name' : 'ECH 查询域名（可选）'}
+                    value={cfg.echQueryServerName || ''}
+                    onChange={(v) => patch({ echQueryServerName: v })}
+                  />
                 </div>
               )}
             </div>
@@ -1478,7 +1544,7 @@ const NodeEditorForm: React.FC<{
           {supportsMultiplex && (
             <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
               <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                <span className="text-[12.5px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
                   {isEnglish ? 'Multiplex' : '多路复用 (Multiplex)'}
                 </span>
                 <PrismSwitch checked={Boolean(cfg.muxEnabled)} onChange={(v) => patch({ muxEnabled: v })} />
@@ -1491,6 +1557,7 @@ const NodeEditorForm: React.FC<{
                     </label>
                     <PrismSelect
                       surface="card"
+                      size="field"
                       className="w-full"
                       value={cfg.muxProtocol || 'h2mux'}
                       options={[
@@ -1517,11 +1584,15 @@ const NodeEditorForm: React.FC<{
                     value={String(cfg.muxMinStreams || 0)}
                     onChange={(v) => patch({ muxMinStreams: Math.max(0, Number(v) || 0) })}
                   />
-                  <div className="flex items-center justify-between px-1 pt-5">
-                    <span className="text-[12.5px]" style={{ color: 'var(--hb-text-muted)' }}>
-                      Padding
-                    </span>
-                    <PrismSwitch checked={Boolean(cfg.muxPadding)} onChange={(v) => patch({ muxPadding: v })} />
+                  <div className="flex flex-col justify-end">
+                    <div
+                      className="h-[40px] flex items-center justify-between rounded-[14px] px-3.5 cursor-pointer"
+                      style={{ backgroundColor: 'var(--hb-card)', border: '1px solid var(--hb-divider)' }}
+                      onClick={() => patch({ muxPadding: !cfg.muxPadding })}
+                    >
+                      <span className="text-[12.5px] font-medium">Padding</span>
+                      <PrismSwitch checked={Boolean(cfg.muxPadding)} onChange={(v) => patch({ muxPadding: v })} />
+                    </div>
                   </div>
                 </div>
               )}
@@ -1532,6 +1603,7 @@ const NodeEditorForm: React.FC<{
               {isEnglish ? 'Upstream' : '前置出站'}
             </label>
             <PrismSelect
+              size="field"
               className="w-full"
               value={cfg.detourRef || ''}
               options={[

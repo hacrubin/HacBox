@@ -390,10 +390,7 @@ fun RuleEditorScreen(
             actionMode = PrismDialogActionMode.HEADER_CHECK,
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 360.dp)
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 RuleSetManager.ALL_BUNDLED_TAGS.forEach { tag ->

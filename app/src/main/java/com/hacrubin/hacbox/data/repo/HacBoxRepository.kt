@@ -7,6 +7,7 @@ import com.hacrubin.hacbox.data.db.ProxyGroupEntity
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.GroupType
+import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.parser.ParsedProxy
 import com.hacrubin.hacbox.data.parser.SubscriptionParser
@@ -27,6 +28,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -37,10 +41,20 @@ class HacBoxRepository(
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    private fun subscriptionHttpClient(proxyPort: Int): OkHttpClient =
+        if (proxyPort in 1024..65535) {
+            httpClient.newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+                .build()
+        } else {
+            httpClient
+        }
 
     private val _refreshingGroupIds = MutableStateFlow<Set<Long>>(emptySet())
     val refreshingGroupIdsFlow: StateFlow<Set<Long>> = _refreshingGroupIds.asStateFlow()
@@ -213,7 +227,10 @@ class HacBoxRepository(
 
     private fun looksLikeFullConfig(raw: String): Boolean {
         val trimmed = raw.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-        if (trimmed.startsWith("{") && trimmed.contains("\"outbounds\"")) return true
+        if (trimmed.startsWith("{")) {
+            if (SubscriptionParser.isRoutingOnlySingBoxJson(trimmed)) return false
+            return trimmed.contains("\"outbounds\"") || trimmed.contains("\"endpoints\"")
+        }
         return trimmed.contains("proxy-groups:") ||
             trimmed.contains("proxy-providers:") ||
             trimmed.contains("proxies:")
@@ -258,8 +275,19 @@ class HacBoxRepository(
         userAgent: String = "",
         prevSelectedEntity: ProxyProfileEntity? = null,
         prevSelectedWasInThisGroup: Boolean = false,
+        isRefresh: Boolean = false,
+        verifyBeforeWrite: (suspend () -> Unit)? = null,
     ): FullImportSummary? {
         val bundle = CoreBridge.parseFullSubscription(rawBody, proxyPort, userAgent).getOrNull() ?: return null
+        verifyBeforeWrite?.invoke()
+        if (bundle.providerFetchFailures.isNotEmpty()) {
+            val hasExisting = isRefresh && db.profileDao().getByGroup(groupId).isNotEmpty()
+            if (bundle.proxies.isEmpty() || hasExisting) {
+                throw IllegalStateException(
+                    "Proxy provider fetch failed (${bundle.providerFetchFailures.joinToString(", ")}); existing nodes preserved",
+                )
+            }
+        }
         if (bundle.proxies.isEmpty() && bundle.policyGroups.isEmpty()) return null
 
         var activeChainOrDetourAffected = false
@@ -484,7 +512,7 @@ class HacBoxRepository(
         }
     }
 
-    private fun fetchSubscriptionWithFallback(
+    private suspend fun fetchSubscriptionWithFallback(
         url: String,
         preferredUserAgent: String,
         fallbackTitle: String,
@@ -492,51 +520,93 @@ class HacBoxRepository(
     ): FetchedSubscription {
         val cleanedPreferred = normalizeStoredUserAgent(preferredUserAgent)
         val primaryUa = cleanedPreferred.ifBlank { DEFAULT_SUBSCRIPTION_UA }
-        val userAgents = linkedSetOf(primaryUa, DEFAULT_SUBSCRIPTION_UA, FALLBACK_CLASH_UA, FALLBACK_NEKOBOX_UA).toList()
-        var lastError: Throwable? = null
-        for (ua in userAgents) {
-            val attempt = runCatching {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", ua)
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        error("HTTP ${resp.code}: ${resp.message}")
+        val userAgents = linkedSetOf(
+            primaryUa,
+            DEFAULT_SUBSCRIPTION_UA,
+            FALLBACK_CLASH_UA,
+            FALLBACK_NEKOBOX_UA,
+            FALLBACK_SINGBOX_UA,
+            FALLBACK_V2RAYN_UA,
+        ).toList()
+
+        fun attemptWithClient(client: OkHttpClient): Result<FetchedSubscription> {
+            var lastError: Throwable? = null
+            for (ua in userAgents) {
+                try {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", ua)
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            lastError = IllegalStateException("HTTP ${resp.code}: ${resp.message}")
+                            return@use
+                        }
+                        val respBody = resp.body ?: run {
+                            lastError = IllegalStateException("Empty subscription response")
+                            return@use
+                        }
+                        val contentLen = respBody.contentLength()
+                        if (contentLen > MAX_SUBSCRIPTION_BYTES) {
+                            lastError = IllegalStateException("Subscription payload exceeds 16 MB safety limit")
+                            return@use
+                        }
+                        val source = respBody.source()
+                        if (source.request(MAX_SUBSCRIPTION_BYTES + 1L)) {
+                            lastError = IllegalStateException("Subscription payload exceeds 16 MB safety limit")
+                            return@use
+                        }
+                        val body = respBody.string()
+                        val titleHeader = resp.header("profile-title") ?: resp.header("Profile-Title")
+                        val cdHeader = resp.header("Content-Disposition") ?: resp.header("content-disposition")
+                        val uiHeader = resp.header("Subscription-Userinfo") ?: resp.header("subscription-userinfo")
+                        val resolvedTitle = fallbackTitle.ifBlank {
+                            SubscriptionParser.extractSubscriptionTitle(url, titleHeader, cdHeader) ?: "Imported"
+                        }
+                        // Always reject routing-only sing-box JSON skeletons during network subscription fetch
+                        // (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents run instead of saving CUSTOM.
+                        val parsed = SubscriptionParser.parseContent(body, resolvedTitle, nodesOnly = true)
+                        if (parsed.isEmpty() && !(allowFullConfig && looksLikeFullConfig(body))) {
+                            lastError = IllegalStateException("No supported proxy nodes found in subscription response")
+                            return@use
+                        }
+                        return Result.success(
+                            FetchedSubscription(
+                                body = body,
+                                profileTitleHeader = titleHeader,
+                                contentDispositionHeader = cdHeader,
+                                userInfoHeader = uiHeader,
+                                parsed = parsed,
+                            ),
+                        )
                     }
-                    val respBody = resp.body ?: error("Empty subscription response")
-                    val contentLen = respBody.contentLength()
-                    if (contentLen > MAX_SUBSCRIPTION_BYTES) {
-                        error("Subscription payload exceeds 16 MB safety limit")
-                    }
-                    val source = respBody.source()
-                    if (source.request(MAX_SUBSCRIPTION_BYTES + 1L)) {
-                        error("Subscription payload exceeds 16 MB safety limit")
-                    }
-                    val body = respBody.string()
-                    val titleHeader = resp.header("profile-title") ?: resp.header("Profile-Title")
-                    val cdHeader = resp.header("Content-Disposition") ?: resp.header("content-disposition")
-                    val uiHeader = resp.header("Subscription-Userinfo") ?: resp.header("subscription-userinfo")
-                    val resolvedTitle = fallbackTitle.ifBlank {
-                        SubscriptionParser.extractSubscriptionTitle(url, titleHeader, cdHeader) ?: "Imported"
-                    }
-                    val parsed = SubscriptionParser.parseContent(body, resolvedTitle)
-                    if (parsed.isEmpty() && !(allowFullConfig && looksLikeFullConfig(body))) {
-                        error("No supported proxy nodes found in subscription response")
-                    }
-                    FetchedSubscription(
-                        body = body,
-                        profileTitleHeader = titleHeader,
-                        contentDispositionHeader = cdHeader,
-                        userInfoHeader = uiHeader,
-                        parsed = parsed,
-                    )
+                } catch (ioe: IOException) {
+                    // Transport/DNS/connect timeouts won't be fixed by rotating User-Agent; fail fast
+                    // so proxy <-> direct fallback runs immediately instead of stalling across 6 UAs.
+                    lastError = ioe
+                    break
+                } catch (t: Throwable) {
+                    lastError = t
                 }
             }
-            if (attempt.isSuccess) return attempt.getOrThrow()
-            lastError = attempt.exceptionOrNull()
+            return Result.failure(lastError ?: IllegalStateException("Failed to fetch subscription"))
         }
-        throw lastError ?: IllegalStateException("Failed to fetch subscription")
+
+        val cur = settings.current()
+        val proxyPort = if (CoreBridge.isRunning() && cur.outboundMode != OutboundMode.DIRECT) {
+            cur.mixedPort.coerceIn(1024, 65535)
+        } else {
+            0
+        }
+        if (proxyPort > 0) {
+            val viaProxy = attemptWithClient(subscriptionHttpClient(proxyPort))
+            if (viaProxy.isSuccess) return viaProxy.getOrThrow()
+            val direct = attemptWithClient(httpClient)
+            if (direct.isSuccess) return direct.getOrThrow()
+            throw direct.exceptionOrNull() ?: viaProxy.exceptionOrNull()
+                ?: IllegalStateException("Failed to fetch subscription")
+        }
+        return attemptWithClient(httpClient).getOrThrow()
     }
 
     /**
@@ -549,15 +619,20 @@ class HacBoxRepository(
         name: String,
         url: String,
         importMode: String = "NODES_ONLY",
+        autoUpdate: Boolean = false,
+        autoUpdateIntervalHours: Int = 24,
+        userAgent: String = "",
     ): Result<Pair<String, Int>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val cleanUrl = url.trim()
                 require(cleanUrl.isNotBlank()) { "Subscription URL is empty" }
                 val mode = normalizeImportMode(importMode)
+                val cleanUa = normalizeStoredUserAgent(userAgent)
+                val clampedHours = autoUpdateIntervalHours.coerceIn(1, 720)
                 val fetched = fetchSubscriptionWithFallback(
                     url = cleanUrl,
-                    preferredUserAgent = DEFAULT_SUBSCRIPTION_UA,
+                    preferredUserAgent = cleanUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
                     fallbackTitle = name.trim(),
                     allowFullConfig = mode == "FULL_CONFIG",
                 )
@@ -574,46 +649,54 @@ class HacBoxRepository(
                     name = resolvedName,
                     type = GroupType.SUBSCRIPTION.name,
                     subscriptionUrl = cleanUrl,
+                    userAgent = cleanUa,
                     uploadBytes = userInfo.uploadBytes,
                     downloadBytes = userInfo.downloadBytes,
                     totalBytes = userInfo.totalBytes,
                     expireTimestampMs = userInfo.expireTimestampMs,
                     lastUpdatedMs = System.currentTimeMillis(),
                     orderIndex = count,
+                    autoUpdate = autoUpdate,
+                    autoUpdateIntervalHours = clampedHours,
                     importMode = mode,
                 )
                 val groupId = db.groupDao().insert(group)
-                val imported = if (mode == "FULL_CONFIG") {
-                    val cur = settings.current()
-                    val proxyPort = if (CoreBridge.isRunning()) cur.mixedPort.coerceIn(1024, 65535) else 0
-                    val summary = applyFullSubscriptionBody(
-                        groupId = groupId,
-                        groupName = resolvedName,
-                        rawBody = fetched.body,
-                        proxyPort = proxyPort,
-                        userAgent = DEFAULT_SUBSCRIPTION_UA,
-                    )
-                    if (summary != null) {
-                        val inserted = db.profileDao().getByGroup(groupId)
-                        if (cur.selectedProfileId <= 0L && inserted.isNotEmpty()) {
-                            val chosen = pickDefaultProfile(inserted, null) ?: inserted.first()
-                            settings.update {
-                                it.copy(
-                                    selectedProfileId = chosen.id,
-                                    selectedGroupId = groupId,
-                                    lastProfileByGroup = it.lastProfileByGroup + (groupId to chosen.id),
-                                )
+                val imported = try {
+                    if (mode == "FULL_CONFIG") {
+                        val cur = settings.current()
+                        val proxyPort = if (CoreBridge.isRunning()) cur.mixedPort.coerceIn(1024, 65535) else 0
+                        val summary = applyFullSubscriptionBody(
+                            groupId = groupId,
+                            groupName = resolvedName,
+                            rawBody = fetched.body,
+                            proxyPort = proxyPort,
+                            userAgent = cleanUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
+                            isRefresh = false,
+                        )
+                        if (summary != null) {
+                            val inserted = db.profileDao().getByGroup(groupId)
+                            if (cur.selectedProfileId <= 0L && inserted.isNotEmpty()) {
+                                val chosen = pickDefaultProfile(inserted, null) ?: inserted.first()
+                                settings.update {
+                                    it.copy(
+                                        selectedProfileId = chosen.id,
+                                        selectedGroupId = groupId,
+                                        lastProfileByGroup = it.lastProfileByGroup + (groupId to chosen.id),
+                                    )
+                                }
                             }
+                            summary.nodeCount
+                        } else if (fetched.parsed.isNotEmpty()) {
+                            insertParsedProxies(fetched.parsed, groupId)
+                        } else {
+                            error("No supported proxy nodes or policy groups found")
                         }
-                        summary.nodeCount
-                    } else if (fetched.parsed.isNotEmpty()) {
-                        insertParsedProxies(fetched.parsed, groupId)
                     } else {
-                        db.groupDao().getById(groupId)?.let { db.groupDao().delete(it) }
-                        error("No supported proxy nodes or policy groups found")
+                        insertParsedProxies(fetched.parsed, groupId)
                     }
-                } else {
-                    insertParsedProxies(fetched.parsed, groupId)
+                } catch (t: Throwable) {
+                    db.groupDao().getById(groupId)?.let { db.groupDao().delete(it) }
+                    throw t
                 }
                 resolvedName to imported
             }
@@ -638,16 +721,31 @@ class HacBoxRepository(
             _refreshingGroupIds.update { it + group.id }
             try {
                 runCatching {
-                    val currentGroup = db.groupDao().getById(group.id) ?: group
+                    val currentGroup = db.groupDao().getById(group.id)
+                        ?: error("Subscription group not found")
                     val subUrl = currentGroup.subscriptionUrl.trim()
                     require(subUrl.isNotBlank()) { "Subscription URL is empty" }
-                    val isFullMode = currentGroup.importMode.equals("FULL_CONFIG", ignoreCase = true)
+                    val reqUa = normalizeStoredUserAgent(currentGroup.userAgent)
+                    val reqMode = normalizeImportMode(currentGroup.importMode)
+                    val isFullMode = reqMode == "FULL_CONFIG"
                     val fetched = fetchSubscriptionWithFallback(
                         url = subUrl,
-                        preferredUserAgent = currentGroup.userAgent,
+                        preferredUserAgent = reqUa,
                         fallbackTitle = currentGroup.name,
                         allowFullConfig = isFullMode,
                     )
+                    suspend fun assertGroupUnchanged(): ProxyGroupEntity {
+                        val latest = db.groupDao().getById(currentGroup.id)
+                            ?: error("Subscription group was deleted during refresh")
+                        if (latest.subscriptionUrl.trim() != subUrl ||
+                            normalizeStoredUserAgent(latest.userAgent) != reqUa ||
+                            normalizeImportMode(latest.importMode) != reqMode
+                        ) {
+                            error("Subscription settings changed during refresh; stale response discarded")
+                        }
+                        return latest
+                    }
+                    val verifiedGroup = assertGroupUnchanged()
                     val userInfo = SubscriptionParser.parseUserInfoHeader(fetched.userInfoHeader)
 
                     val curSettings = settings.current()
@@ -673,18 +771,20 @@ class HacBoxRepository(
                     if (isFullMode) {
                         val proxyPort = if (CoreBridge.isRunning()) curSettings.mixedPort.coerceIn(1024, 65535) else 0
                         val fullRes = applyFullSubscriptionBody(
-                            groupId = currentGroup.id,
-                            groupName = currentGroup.name,
+                            groupId = verifiedGroup.id,
+                            groupName = verifiedGroup.name,
                             rawBody = fetched.body,
                             proxyPort = proxyPort,
-                            userAgent = normalizeStoredUserAgent(currentGroup.userAgent).ifBlank { DEFAULT_SUBSCRIPTION_UA },
+                            userAgent = reqUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
                             prevSelectedEntity = prevSelectedEntity,
                             prevSelectedWasInThisGroup = prevSelectedWasInThisGroup,
+                            isRefresh = true,
+                            verifyBeforeWrite = { assertGroupUnchanged() },
                         )
                         if (fullRes != null) {
                             appliedFullConfig = true
                             insertedCount = fullRes.nodeCount
-                            updatedProfiles = db.profileDao().getByGroup(currentGroup.id)
+                            updatedProfiles = db.profileDao().getByGroup(verifiedGroup.id)
                             activeChainOrDetourAffected = fullRes.activeChainOrDetourAffected
                         }
                     }
@@ -1370,15 +1470,28 @@ class HacBoxRepository(
     companion object {
         private const val LEGACY_DEFAULT_UA = "HacBox/1.0 sing-box/1.14"
         private val DEFAULT_SUBSCRIPTION_UA =
-            "HacBox/${BuildConfig.VERSION_NAME} (Prefer ClashMeta Format; clash-verge; sing-box/1.14)"
+            "HacBox/${BuildConfig.VERSION_NAME} (Prefer ClashMeta Format; clash-verge; mihomo)"
         private const val FALLBACK_CLASH_UA = "clash-verge/v2.0.0"
         private const val FALLBACK_NEKOBOX_UA = "NekoBox/Android/1.3.8 (Prefer ClashMeta Format)"
+        private const val FALLBACK_SINGBOX_UA = "sing-box/1.14.6"
+        private const val FALLBACK_V2RAYN_UA = "v2rayN/7.0"
         private const val MAX_SUBSCRIPTION_BYTES = 16L * 1024L * 1024L
         private const val AUTO_UPDATE_FAILURE_BACKOFF_MS = 15L * 60L * 1000L
 
         fun normalizeStoredUserAgent(raw: String): String {
             val trimmed = raw.trim()
-            return if (trimmed.isEmpty() || trimmed.equals(LEGACY_DEFAULT_UA, ignoreCase = true)) "" else trimmed
+            if (trimmed.isEmpty() || trimmed.equals(LEGACY_DEFAULT_UA, ignoreCase = true)) return ""
+            val lower = trimmed.lowercase()
+            if (lower.startsWith("hacbox/") &&
+                lower.contains("prefer clashmeta format") &&
+                lower.contains("sing-box/")
+            ) {
+                return ""
+            }
+            if (lower.contains("clash-verge/v2.2.3 mihomo/1.19 sing-box/")) {
+                return ""
+            }
+            return trimmed
         }
 
         fun isGroupDueForAutoUpdate(

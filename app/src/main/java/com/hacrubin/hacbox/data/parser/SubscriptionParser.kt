@@ -157,19 +157,24 @@ object SubscriptionParser {
     }
 
     private val proxiesKeyRegex = Regex("(?m)^\\s*proxies\\s*:")
+    private val routingOutboundTypes = setOf("direct", "block", "dns", "selector", "urltest", "fallback")
 
-    fun parseContent(raw: String, fallbackName: String = "Imported Config"): List<ParsedProxy> {
+    fun parseContent(
+        raw: String,
+        fallbackName: String = "Imported Config",
+        nodesOnly: Boolean = false,
+    ): List<ParsedProxy> {
         val trimmed = raw.removePrefix("\uFEFF").trim()
         if (trimmed.isEmpty()) return emptyList()
 
-        val result = parseContentInternal(trimmed, fallbackName)
+        val result = parseContentInternal(trimmed, fallbackName, nodesOnly)
         return deduplicateNames(result)
     }
 
-    private fun parseContentInternal(trimmed: String, fallbackName: String): List<ParsedProxy> {
+    private fun parseContentInternal(trimmed: String, fallbackName: String, nodesOnly: Boolean): List<ParsedProxy> {
         // 1. Check JSON (sing-box config outbounds/endpoints or SIP008 Shadowsocks array)
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-            parseJsonPayload(trimmed, fallbackName)?.takeIf { it.isNotEmpty() }?.let { return it }
+            parseJsonPayload(trimmed, fallbackName, nodesOnly)?.takeIf { it.isNotEmpty() }?.let { return it }
         }
 
         // 2. Check Clash / Mihomo YAML (contains top-level "proxies:")
@@ -191,7 +196,7 @@ object SubscriptionParser {
         if (!decoded.isNullOrBlank()) {
             val cleanDecoded = decoded.removePrefix("\uFEFF").trim()
             if (cleanDecoded.startsWith("{") || cleanDecoded.startsWith("[")) {
-                parseJsonPayload(cleanDecoded, fallbackName)?.takeIf { it.isNotEmpty() }?.let { return it }
+                parseJsonPayload(cleanDecoded, fallbackName, nodesOnly)?.takeIf { it.isNotEmpty() }?.let { return it }
             }
             if (proxiesKeyRegex.containsMatchIn(cleanDecoded)) {
                 parseClashYaml(cleanDecoded).takeIf { it.isNotEmpty() }?.let { return it }
@@ -240,11 +245,27 @@ object SubscriptionParser {
         )
     }
 
-    private fun parseJsonPayload(content: String, fallbackName: String): List<ParsedProxy>? {
+    fun isRoutingOnlySingBoxJson(raw: String): Boolean {
+        val trimmed = raw.removePrefix("\uFEFF").trim()
+        if (!trimmed.startsWith("{")) return false
+        val obj = runCatching { json.parseToJsonElement(trimmed) }.getOrNull() as? JsonObject ?: return false
+        if (extractSingBoxJsonProxies(obj).isNotEmpty()) return false
+        return hasOnlyRoutingOutbounds(obj)
+    }
+
+    private fun parseJsonPayload(content: String, fallbackName: String, nodesOnly: Boolean): List<ParsedProxy>? {
         val element = runCatching { json.parseToJsonElement(content) }.getOrNull() ?: return null
 
-        // SIP008 Shadowsocks JSON array or object with "servers"
+        // Array of V2Ray/sing-box config objects (e.g. 3x-ui /json/) or SIP008 Shadowsocks array
         if (element is JsonArray) {
+            val fromConfigs = mutableListOf<ParsedProxy>()
+            element.forEach { item ->
+                val obj = item as? JsonObject ?: return@forEach
+                if (obj.containsKey("outbounds") || obj.containsKey("endpoints")) {
+                    fromConfigs.addAll(extractSingBoxJsonProxies(obj))
+                }
+            }
+            if (fromConfigs.isNotEmpty()) return fromConfigs
             return parseSip008Array(element)
         }
         val obj = element as? JsonObject ?: return null
@@ -262,6 +283,10 @@ object SubscriptionParser {
             if (isIncompatibleV2RayJson(obj)) {
                 return emptyList()
             }
+            // A subscription server may return just routing groups for one User-Agent and nodes for another.
+            if (nodesOnly && hasOnlyRoutingOutbounds(obj)) {
+                return emptyList()
+            }
             return listOf(
                 ParsedProxy(
                     name = fallbackName,
@@ -275,6 +300,15 @@ object SubscriptionParser {
             )
         }
         return null
+    }
+
+    private fun hasOnlyRoutingOutbounds(root: JsonObject): Boolean {
+        val outbounds = root["outbounds"] as? JsonArray ?: return false
+        if (!(root["endpoints"] as? JsonArray).isNullOrEmpty()) return false
+        return outbounds.all { entry ->
+            val type = ((entry as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull
+            type in routingOutboundTypes
+        }
     }
 
     private fun isIncompatibleV2RayJson(root: JsonObject): Boolean {
@@ -558,7 +592,7 @@ object SubscriptionParser {
 
     private fun parseSingBoxOutbound(ob: JsonObject): ParsedProxy? {
         val type = ob["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: return null
-        if (type in setOf("direct", "block", "dns", "selector", "urltest")) return null
+        if (type in routingOutboundTypes) return null
 
         val server = ob["server"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val port = ob["server_port"]?.jsonPrimitive?.intOrNull
@@ -1203,31 +1237,39 @@ object SubscriptionParser {
         return out.toString().takeIf { inSection && it.isNotBlank() }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun extractClashNameserverPolicy(yamlContent: String): Map<String, String> {
-        val dnsSection = extractTopLevelSection(yamlContent, "dns:") ?: return emptyMap()
-        val parsed = runCatching {
-            createSafeYaml().load<Any?>(SafeSurrogateReader(dnsSection))
-        }.getOrNull() as? Map<*, *> ?: return emptyMap()
-        val dnsMap = parsed["dns"] as? Map<*, *> ?: return emptyMap()
-        val policyMap = dnsMap["nameserver-policy"] as? Map<*, *> ?: return emptyMap()
+    private data class ClashDnsConfig(
+        val proxyServerPolicy: Map<String, String> = emptyMap(),
+        val nameserverPolicy: Map<String, String> = emptyMap(),
+        val proxyServerDefault: String = "",
+    )
 
-        fun cleanDnsCandidate(raw: String): String? {
-            val noFrag = raw.trim().substringBefore('#').trim()
-            if (noFrag.isEmpty()) return null
-            val lower = noFrag.lowercase()
-            if (lower == "system" || lower.startsWith("dhcp://") || lower.startsWith("rcode://") || lower.startsWith("quic://")) {
-                return null
-            }
-            if (lower.startsWith("tcp://") || lower.startsWith("udp://") ||
-                lower.startsWith("tls://") || lower.startsWith("https://")
-            ) {
-                return noFrag
-            }
-            val hostOnly = noFrag.substringBefore(':')
-            return if (isIpLiteral(hostOnly)) noFrag else null
+    private fun cleanClashDnsCandidate(raw: String): String? {
+        val noFrag = raw.trim().substringBefore('#').trim()
+        if (noFrag.isEmpty()) return null
+        val lower = noFrag.lowercase()
+        if (lower == "system" || lower == "fake-ip" ||
+            lower.startsWith("dhcp://") || lower.startsWith("rcode://")
+        ) {
+            return null
         }
+        if (lower.startsWith("tcp://") || lower.startsWith("udp://") ||
+            lower.startsWith("tls://") || lower.startsWith("https://") ||
+            lower.startsWith("quic://") || lower.startsWith("h3://")
+        ) {
+            return noFrag
+        }
+        val hostOnly = if (noFrag.startsWith("[")) {
+            noFrag.substringAfter('[').substringBefore(']')
+        } else if (noFrag.count { it == ':' } == 1) {
+            noFrag.substringBefore(':')
+        } else {
+            noFrag
+        }
+        return if (isIpLiteral(hostOnly)) noFrag else null
+    }
 
+    private fun parseClashDnsPolicyMap(policyMap: Map<*, *>?): Map<String, String> {
+        if (policyMap == null || policyMap.isEmpty()) return emptyMap()
         val out = linkedMapOf<String, String>()
         policyMap.forEach { (k, v) ->
             val keyStr = k?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEach
@@ -1235,10 +1277,42 @@ object SubscriptionParser {
                 is List<*> -> v.mapNotNull { it?.toString() }
                 else -> listOfNotNull(v?.toString())
             }
-            val server = candidates.firstNotNullOfOrNull { cleanDnsCandidate(it) } ?: return@forEach
+            val server = candidates.firstNotNullOfOrNull { cleanClashDnsCandidate(it) } ?: return@forEach
             out[keyStr] = server
         }
         return out
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun extractClashDnsConfig(yamlContent: String): ClashDnsConfig {
+        val dnsSection = extractTopLevelSection(yamlContent, "dns:") ?: return ClashDnsConfig()
+        val parsed = runCatching {
+            createSafeYaml().load<Any?>(SafeSurrogateReader(dnsSection))
+        }.getOrNull() as? Map<*, *> ?: return ClashDnsConfig()
+        val dnsMap = parsed["dns"] as? Map<*, *> ?: return ClashDnsConfig()
+
+        val proxyPolicy = parseClashDnsPolicyMap(dnsMap["proxy-server-nameserver-policy"] as? Map<*, *>)
+        val nameserverPolicy = parseClashDnsPolicyMap(dnsMap["nameserver-policy"] as? Map<*, *>)
+        val proxyServerRaw = dnsMap["proxy-server-nameserver"]
+        val proxyServerCandidates = when (proxyServerRaw) {
+            is List<*> -> proxyServerRaw.mapNotNull { it?.toString() }
+            else -> listOfNotNull(proxyServerRaw?.toString())
+        }
+        val proxyServerDefault = proxyServerCandidates.firstNotNullOfOrNull { cleanClashDnsCandidate(it) }.orEmpty()
+        return ClashDnsConfig(
+            proxyServerPolicy = proxyPolicy,
+            nameserverPolicy = nameserverPolicy,
+            proxyServerDefault = proxyServerDefault,
+        )
+    }
+
+    private fun resolveClashProxyServerDns(server: String, dnsConfig: ClashDnsConfig): String {
+        if (server.isBlank() || isIpLiteral(server)) return ""
+        val byProxyPolicy = matchNameserverPolicy(server, dnsConfig.proxyServerPolicy)
+        if (byProxyPolicy.isNotBlank()) return byProxyPolicy
+        val byPolicy = matchNameserverPolicy(server, dnsConfig.nameserverPolicy)
+        if (byPolicy.isNotBlank()) return byPolicy
+        return dnsConfig.proxyServerDefault
     }
 
     private fun matchNameserverPolicy(server: String, policies: Map<String, String>): String {
@@ -1276,7 +1350,7 @@ object SubscriptionParser {
 
     private fun parseClashYaml(yamlContent: String): List<ParsedProxy> {
         val globalFingerprint = globalFingerprintRegex.find(yamlContent)?.groupValues?.getOrNull(1).orEmpty()
-        val nameserverPolicies = extractClashNameserverPolicy(yamlContent)
+        val clashDns = extractClashDnsConfig(yamlContent)
         val section = extractProxiesSection(yamlContent)
         val hasYamlAlias = section != null && Regex("(?<![a-zA-Z0-9_])\\*[a-zA-Z0-9_-]+").containsMatchIn(section)
 
@@ -1299,7 +1373,7 @@ object SubscriptionParser {
 
         if (proxyMaps.isNullOrEmpty()) return emptyList()
         return proxyMaps.mapNotNull { map ->
-            runCatching { parseClashProxyMap(map, globalFingerprint, nameserverPolicies) }.getOrNull()
+            runCatching { parseClashProxyMap(map, globalFingerprint, clashDns) }.getOrNull()
         }
     }
 
@@ -1369,11 +1443,103 @@ object SubscriptionParser {
         return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
     }
 
+    private fun anyToJsonElement(v: Any?): kotlinx.serialization.json.JsonElement? = when (v) {
+        null -> null
+        is Boolean -> JsonPrimitive(v)
+        is Number -> JsonPrimitive(v)
+        is String -> JsonPrimitive(v)
+        is Map<*, *> -> JsonObject(
+            buildMap {
+                v.forEach { (k, mv) ->
+                    val ks = k?.toString()?.takeIf { it.isNotEmpty() } ?: return@forEach
+                    anyToJsonElement(mv)?.let { put(ks, it) }
+                }
+            },
+        )
+        is List<*> -> JsonArray(v.mapNotNull { anyToJsonElement(it) })
+        else -> JsonPrimitive(v.toString())
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun extractClashXhttpExtra(xhttpOpts: Map<String, Any?>?): String {
+        if (xhttpOpts == null) return ""
+        val synthesized = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+        fun strOpt(key: String): String? = xhttpOpts[key]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        strOpt("x-padding-bytes")?.let { synthesized["xPaddingBytes"] = JsonPrimitive(it) }
+        if (xhttpOpts.containsKey("no-grpc-header") && asBool(xhttpOpts["no-grpc-header"], false)) {
+            synthesized["noGRPCHeader"] = JsonPrimitive(true)
+        }
+        strOpt("sc-max-each-post-bytes")?.let { synthesized["scMaxEachPostBytes"] = JsonPrimitive(it) }
+        strOpt("sc-min-posts-interval-ms")?.let { synthesized["scMinPostsIntervalMs"] = JsonPrimitive(it) }
+        if (xhttpOpts.containsKey("x-padding-obfs-mode") && asBool(xhttpOpts["x-padding-obfs-mode"], false)) {
+            synthesized["xPaddingObfsMode"] = JsonPrimitive(true)
+        }
+        strOpt("x-padding-placement")?.let { synthesized["xPaddingPlacement"] = JsonPrimitive(it) }
+        strOpt("x-padding-key")?.let { synthesized["xPaddingKey"] = JsonPrimitive(it) }
+        strOpt("x-padding-header")?.let { synthesized["xPaddingHeader"] = JsonPrimitive(it) }
+        strOpt("uplink-http-method")?.let { synthesized["uplinkHTTPMethod"] = JsonPrimitive(it) }
+        val siblingHeaders = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+        val xhHeaders = xhttpOpts["headers"] as? Map<String, Any?>
+        if (!xhHeaders.isNullOrEmpty()) {
+            xhHeaders.forEach { (k, v) ->
+                if (!k.equals("host", ignoreCase = true)) {
+                    v?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        siblingHeaders[k] = JsonPrimitive(it)
+                    }
+                }
+            }
+            if (siblingHeaders.isNotEmpty()) {
+                synthesized["headers"] = JsonObject(siblingHeaders)
+            }
+        }
+
+        val rawExtra = xhttpOpts["extra"]
+        if (rawExtra != null) {
+            var explicitObj: JsonObject? = null
+            var rawFallback: String? = null
+            if (rawExtra is String) {
+                val trimmed = rawExtra.trim()
+                if (trimmed.isNotEmpty()) {
+                    val parsed = runCatching { json.parseToJsonElement(trimmed) }.getOrNull()
+                    if (parsed is JsonObject) {
+                        explicitObj = parsed
+                    } else {
+                        rawFallback = trimmed
+                    }
+                }
+            } else {
+                val converted = anyToJsonElement(rawExtra)
+                if (converted is JsonObject) {
+                    explicitObj = converted
+                } else if (converted != null) {
+                    rawFallback = converted.toString()
+                }
+            }
+            if (explicitObj != null) {
+                explicitObj.forEach { (k, v) ->
+                    if (k.equals("headers", ignoreCase = true) && v is JsonObject) {
+                        val mergedHeaders = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+                        mergedHeaders.putAll(siblingHeaders)
+                        mergedHeaders.putAll(v)
+                        if (mergedHeaders.isNotEmpty()) {
+                            synthesized["headers"] = JsonObject(mergedHeaders)
+                        }
+                    } else {
+                        synthesized[k] = v
+                    }
+                }
+            } else if (!rawFallback.isNullOrEmpty() && synthesized.isEmpty()) {
+                return rawFallback
+            }
+        }
+        return if (synthesized.isEmpty()) "" else JsonObject(synthesized).toString()
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun parseClashProxyMap(
         m: Map<String, Any?>,
         globalClientFingerprint: String = "",
-        nameserverPolicies: Map<String, String> = emptyMap(),
+        clashDns: ClashDnsConfig = ClashDnsConfig(),
     ): ParsedProxy? {
         val rawType = (m["type"]?.toString())?.trim()?.lowercase() ?: return null
         val type = when (rawType) {
@@ -1388,7 +1554,7 @@ object SubscriptionParser {
         val server = (m["server"]?.toString())?.trim()?.ifBlank { null } ?: return null
         val port = asInt(m["port"]) ?: parseFirstPortFromPortsSpec(m["ports"]) ?: return null
 
-        val rawNetwork = (m["network"]?.toString())?.trim()?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
+        val explicitNetwork = (m["network"]?.toString())?.trim()?.lowercase().orEmpty()
         val wsOpts = m["ws-opts"] as? Map<String, Any?>
         val grpcOpts = m["grpc-opts"] as? Map<String, Any?>
         val h2Opts = m["h2-opts"] as? Map<String, Any?>
@@ -1399,9 +1565,14 @@ object SubscriptionParser {
         val echOpts = m["ech-opts"] as? Map<String, Any?>
         val wsHeaders = (wsOpts?.get("headers") ?: m["ws-headers"]) as? Map<String, Any?>
         val httpHeaders = httpOpts?.get("headers") as? Map<String, Any?>
+        val xhttpHeaders = xhttpOpts?.get("headers") as? Map<String, Any?>
 
         val isHttpUpgrade = asBool(wsOpts?.get("v2ray-http-upgrade"), false)
-        val network = if (isHttpUpgrade) "httpupgrade" else normalizeTransport(rawNetwork)
+        val network = when {
+            isHttpUpgrade -> "httpupgrade"
+            explicitNetwork.isEmpty() && xhttpOpts != null -> "xhttp"
+            else -> normalizeTransport(explicitNetwork.ifBlank { "tcp" })
+        }
 
         fun firstString(v: Any?): String? = when (v) {
             is List<*> -> v.firstOrNull()?.toString()?.trim()?.takeIf { it.isNotEmpty() }
@@ -1420,6 +1591,7 @@ object SubscriptionParser {
             ?: firstString(httpOpts?.get("path"))
             ?: ""
         val wsHost = firstString(xhttpOpts?.get("host"))
+            ?: headerHost(xhttpHeaders)
             ?: headerHost(wsHeaders)
             ?: firstString(h2Opts?.get("host"))
             ?: headerHost(httpHeaders)
@@ -1427,7 +1599,8 @@ object SubscriptionParser {
             ?: ""
         val grpcService = firstString(grpcOpts?.get("grpc-service-name")) ?: ""
         val xhttpMode = firstString(xhttpOpts?.get("mode")) ?: ""
-        val echEnabled = asBool(echOpts?.get("enable"), false)
+        val xhttpExtra = extractClashXhttpExtra(xhttpOpts)
+        val echEnabled = asBool(echOpts?.get("enable"), false) || asBool(echOpts?.get("enabled"), false)
         val echConfig = firstString(echOpts?.get("config")) ?: ""
         val echQueryServerName = firstString(echOpts?.get("query-server-name")) ?: ""
         val muxEnabled = asBool(smuxOpts?.get("enabled"), false)
@@ -1466,6 +1639,7 @@ object SubscriptionParser {
                 transportHost = wsHost,
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
+                xhttpExtra = xhttpExtra,
                 tlsEnabled = tls || realityOpts != null,
                 sni = resolvedSni,
                 alpn = alpn,
@@ -1496,6 +1670,7 @@ object SubscriptionParser {
                 transportHost = wsHost,
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
+                xhttpExtra = xhttpExtra,
                 tlsEnabled = tls || realityOpts != null,
                 sni = resolvedSni,
                 alpn = alpn,
@@ -1563,6 +1738,7 @@ object SubscriptionParser {
                 transportHost = wsHost,
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
+                xhttpExtra = xhttpExtra,
                 tlsEnabled = true,
                 sni = resolvedSni.ifBlank { server },
                 alpn = alpn,
@@ -1747,7 +1923,7 @@ object SubscriptionParser {
             )
             else -> return null
         }
-        val matchedServerDns = matchNameserverPolicy(config.server, nameserverPolicies)
+        val matchedServerDns = resolveClashProxyServerDns(config.server, clashDns)
         return ParsedProxy(
             name = name,
             config = if (matchedServerDns.isNotBlank()) config.copy(serverDns = matchedServerDns) else config,

@@ -988,7 +988,8 @@ func buildDnsObjectWithOptions(
 }
 
 func parseDnsServer(raw, tag, detour, bootstrapResolver string) map[string]any {
-	value := strings.TrimSpace(raw)
+	value, _, _ := strings.Cut(strings.TrimSpace(raw), "#")
+	value = strings.TrimSpace(value)
 	if value == "" {
 		value = "https://223.5.5.5/dns-query"
 	}
@@ -998,7 +999,7 @@ func parseDnsServer(raw, tag, detour, bootstrapResolver string) map[string]any {
 	switch {
 	case lower == "local":
 		obj["type"] = "local"
-	case strings.HasPrefix(lower, "https://"):
+	case strings.HasPrefix(lower, "https://"), strings.HasPrefix(lower, "h3://"):
 		u, _ := url.Parse(value)
 		serverHost = "1.1.1.1"
 		port := 443
@@ -1010,14 +1011,36 @@ func parseDnsServer(raw, tag, detour, bootstrapResolver string) map[string]any {
 			if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
 				port = p
 			}
-			if u.EscapedPath() != "" {
-				path = u.EscapedPath()
+			if ep := u.EscapedPath(); ep != "" {
+				path = ep
+			}
+			if u.RawQuery != "" {
+				path += "?" + u.RawQuery
 			}
 		}
-		obj["type"] = "https"
+		if strings.HasPrefix(lower, "h3://") {
+			obj["type"] = "h3"
+		} else {
+			obj["type"] = "https"
+		}
 		obj["server"] = serverHost
 		obj["server_port"] = port
 		obj["path"] = path
+	case strings.HasPrefix(lower, "quic://"):
+		u, _ := url.Parse(value)
+		serverHost = "1.1.1.1"
+		port := 853
+		if u != nil {
+			if u.Hostname() != "" {
+				serverHost = u.Hostname()
+			}
+			if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
+				port = p
+			}
+		}
+		obj["type"] = "quic"
+		obj["server"] = serverHost
+		obj["server_port"] = port
 	case strings.HasPrefix(lower, "tls://"):
 		u, _ := url.Parse(value)
 		serverHost = "1.1.1.1"
@@ -1049,7 +1072,22 @@ func parseDnsServer(raw, tag, detour, bootstrapResolver string) map[string]any {
 	default:
 		clean := strings.TrimPrefix(value, "udp://")
 		clean, _, _ = strings.Cut(clean, "/")
-		host, portStr, hasPort := strings.Cut(clean, ":")
+		var host, portStr string
+		var hasPort bool
+		if strings.HasPrefix(clean, "[") {
+			if end := strings.Index(clean, "]"); end > 1 {
+				host = clean[1:end]
+				rest := clean[end+1:]
+				if strings.HasPrefix(rest, ":") {
+					portStr = rest[1:]
+					hasPort = true
+				}
+			}
+		} else if strings.Count(clean, ":") == 1 {
+			host, portStr, hasPort = strings.Cut(clean, ":")
+		} else {
+			host = clean
+		}
 		if strings.TrimSpace(host) == "" {
 			host = "223.5.5.5"
 		}

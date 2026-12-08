@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -120,6 +121,7 @@ fun ProfileEditorScreen(
     var xhttpExtra by remember { mutableStateOf(initialConfig.xhttpExtra) }
     var tlsEnabled by remember { mutableStateOf(initialConfig.tlsEnabled) }
     var sni by remember { mutableStateOf(initialConfig.sni) }
+    var alpnText by remember { mutableStateOf(initialConfig.alpn.joinToString(", ")) }
     var allowInsecure by remember { mutableStateOf(initialConfig.allowInsecure) }
     var utlsFingerprint by remember { mutableStateOf(initialConfig.utlsFingerprint) }
     var realityEnabled by remember { mutableStateOf(initialConfig.realityEnabled) }
@@ -213,10 +215,11 @@ fun ProfileEditorScreen(
         transportPath = transportPath.trim(),
         transportHost = transportHost.trim(),
         grpcServiceName = grpcServiceName.trim(),
-        xhttpMode = if (transport.equals("xhttp", true)) xhttpMode.trim() else "",
-        xhttpExtra = if (transport.equals("xhttp", true)) xhttpExtra.trim() else "",
+        xhttpMode = if (transport.equals("xhttp", true) || transport.equals("splithttp", true)) xhttpMode.trim() else "",
+        xhttpExtra = if (transport.equals("xhttp", true) || transport.equals("splithttp", true)) xhttpExtra.trim() else "",
         tlsEnabled = tlsEnabled || realityEnabled || protocol == ProxyProtocol.NAIVE,
         sni = sni.trim(),
+        alpn = alpnText.split(",").map { it.trim() }.filter { it.isNotEmpty() },
         allowInsecure = allowInsecure,
         utlsFingerprint = utlsFingerprint.trim(),
         realityEnabled = realityEnabled,
@@ -279,6 +282,7 @@ fun ProfileEditorScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
+                    .imePadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
@@ -610,7 +614,8 @@ fun ProfileEditorScreen(
                                         }
                                     },
                                 )
-                                if (transport in listOf("ws", "http", "httpupgrade")) {
+                                val normTransport = transport.trim().lowercase()
+                                if (normTransport in listOf("ws", "http", "h2", "httpupgrade")) {
                                     PrismHairlineDivider()
                                     Column(
                                         modifier = Modifier.padding(16.dp),
@@ -619,7 +624,7 @@ fun ProfileEditorScreen(
                                         PrismTextField(transportPath, { transportPath = it }, "/ws", label = "Path")
                                         PrismTextField(transportHost, { transportHost = it }, "Host", label = "Host")
                                     }
-                                } else if (transport == "xhttp") {
+                                } else if (normTransport == "xhttp" || normTransport == "splithttp") {
                                     PrismHairlineDivider()
                                     val activeMode = xhttpMode.lowercase().takeIf { m -> XHTTP_MODE_OPTIONS.any { it.first == m } } ?: "auto"
                                     PrismDropdownRow(
@@ -654,7 +659,7 @@ fun ProfileEditorScreen(
                                             maxLines = 5,
                                         )
                                     }
-                                } else if (transport == "grpc") {
+                                } else if (normTransport == "grpc") {
                                     PrismHairlineDivider()
                                     Column(
                                         modifier = Modifier.padding(16.dp),
@@ -681,6 +686,7 @@ fun ProfileEditorScreen(
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
                                         PrismTextField(sni, { sni = it }, "SNI", label = "SNI")
+                                        PrismTextField(alpnText, { alpnText = it }, "h2, http/1.1", label = "ALPN")
                                         PrismTextField(utlsFingerprint, { utlsFingerprint = it }, "chrome / firefox / safari", label = "uTLS Fingerprint")
                                     }
                                     PrismHairlineDivider()
@@ -843,6 +849,7 @@ fun ProfileEditorScreen(
             title = if (isEnglish) "Upstream" else "前置出站",
             onDismiss = { detourPickerOpen = false },
             actionMode = com.hacrubin.hacbox.ui.components.PrismDialogActionMode.HEADER_CLOSE,
+            scrollable = false,
         ) {
             Column(
                 modifier = Modifier
@@ -960,21 +967,19 @@ fun ProfileEditorScreen(
             onDismiss = { previewJson = null },
             actionMode = com.hacrubin.hacbox.ui.components.PrismDialogActionMode.HEADER_CLOSE,
         ) {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                validationResult?.let {
-                    Text(
-                        text = it,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (it == strings.validSingBoxConfig) MaterialTheme.colorScheme.primary else Color(0xFFFF3B30),
-                    )
-                    Spacer(Modifier.height(8.dp))
-                }
+            validationResult?.let {
                 Text(
-                    text = jsonText,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
+                    text = it,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (it == strings.validSingBoxConfig) MaterialTheme.colorScheme.primary else Color(0xFFFF3B30),
                 )
+                Spacer(Modifier.height(8.dp))
             }
+            Text(
+                text = jsonText,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+            )
         }
     }
 }

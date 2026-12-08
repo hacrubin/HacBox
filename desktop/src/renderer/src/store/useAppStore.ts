@@ -118,7 +118,12 @@ interface AppStoreState {
   saveProfile: (profile: ProxyProfile) => Promise<void>
   deleteProfile: (profileId: number) => Promise<void>
   importText: (text: string, groupId?: number, groupName?: string) => Promise<number>
-  addSubscription: (url: string, name?: string, importMode?: 'NODES_ONLY' | 'FULL_CONFIG') => Promise<number>
+  addSubscription: (
+    url: string,
+    name?: string,
+    importMode?: 'NODES_ONLY' | 'FULL_CONFIG',
+    options?: { autoUpdate?: boolean; autoUpdateIntervalHr?: number; userAgent?: string }
+  ) => Promise<number>
   importRawFullConfig: (name: string, content: string, importMode: 'NODES_ONLY' | 'FULL_CONFIG') => Promise<{ count: number; pgCount: number; ruleCount: number }>
   refreshSubscription: (groupId: number) => Promise<number>
   saveGroup: (group: ProxyGroup) => Promise<void>
@@ -458,7 +463,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   toast: (message, tone = 'info') => {
     const id = toastSeq++
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, message, tone }] }))
+    const cleaned = String(message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '').trim()
+    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, message: cleaned || message, tone }] }))
     setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }))
     }, 3200)
@@ -765,11 +771,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     return res.count
   },
 
-  addSubscription: async (url, name, importMode = 'NODES_ONLY') => {
+  addSubscription: async (url, name, importMode = 'NODES_ONLY', options) => {
     const res = await window.hacbox.rpc<{ count: number; state: StateSnapshot }>('subscription/add', {
       url,
       name: name || '',
-      importMode
+      importMode,
+      ...(options?.userAgent !== undefined ? { userAgent: options.userAgent } : {}),
+      ...(options?.autoUpdate !== undefined ? { autoUpdate: options.autoUpdate } : {}),
+      ...(options?.autoUpdateIntervalHr !== undefined ? { autoUpdateIntervalHr: options.autoUpdateIntervalHr } : {})
     })
     get().applySnapshot(res.state)
     return res.count

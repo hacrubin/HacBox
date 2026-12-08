@@ -21,12 +21,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -68,6 +70,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -143,7 +146,13 @@ fun ProfilesScreen(
         importMode: String,
     ) -> Unit,
     onCopySubscriptionUrl: (ProxyGroupEntity) -> Unit,
-    onAddSubscription: (name: String, url: String, importMode: String) -> Unit,
+    onAddSubscription: (
+        name: String,
+        url: String,
+        importMode: String,
+        autoUpdate: Boolean,
+        autoUpdateIntervalHours: Int,
+    ) -> Unit,
     onAddManualGroup: (name: String) -> Unit,
     onImportRawConfig: (name: String, rawContent: String, importMode: String) -> Unit = { _, _, _ -> },
     onOpenOverrides: () -> Unit = {},
@@ -164,6 +173,8 @@ fun ProfilesScreen(
     var inputName by remember { mutableStateOf("") }
     var inputUrl by remember { mutableStateOf("") }
     var inputImportMode by remember { mutableStateOf("NODES_ONLY") }
+    var inputAutoUpdate by remember { mutableStateOf(false) }
+    var inputAutoUpdateHoursText by remember { mutableStateOf("24") }
 
     // Long-press touch-anchored context menu state
     var contextMenuTarget by remember { mutableStateOf<Pair<ProxyGroupEntity, IntOffset>?>(null) }
@@ -708,6 +719,8 @@ fun ProfilesScreen(
                                             inputName = ""
                                             inputUrl = ""
                                             inputImportMode = "NODES_ONLY"
+                                            inputAutoUpdate = false
+                                            inputAutoUpdateHoursText = "24"
                                             dialogMode = "url"
                                         },
                                     ),
@@ -820,6 +833,8 @@ fun ProfilesScreen(
     }
 
     if (dialogMode == "url") {
+        val addIntervalPresets = remember { listOf(1, 6, 12, 24, 72, 168) }
+        val parsedAddHours = inputAutoUpdateHoursText.trim().toIntOrNull()?.coerceIn(1, 720) ?: 24
         PrismDialog(
             title = strings.addSubscriptionTitle,
             onDismiss = { dialogMode = null },
@@ -827,7 +842,13 @@ fun ProfilesScreen(
             cancelText = strings.cancel,
             confirmEnabled = inputUrl.isNotBlank(),
             onConfirm = {
-                onAddSubscription(inputName, inputUrl, if (policyGroupsEnabled) inputImportMode else "NODES_ONLY")
+                onAddSubscription(
+                    inputName,
+                    inputUrl,
+                    if (policyGroupsEnabled) inputImportMode else "NODES_ONLY",
+                    inputAutoUpdate,
+                    parsedAddHours,
+                )
                 dialogMode = null
             },
         ) {
@@ -854,6 +875,65 @@ fun ProfilesScreen(
                     isEnglish = isEnglish,
                     onChange = { inputImportMode = it },
                 )
+            }
+            Spacer(Modifier.height(12.dp))
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = surfaces.block,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    PrismSwitchRow(
+                        title = strings.autoUpdateTitle,
+                        checked = inputAutoUpdate,
+                        onCheckedChange = { inputAutoUpdate = it },
+                    )
+                    AnimatedVisibility(visible = inputAutoUpdate) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PrismHairlineDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                addIntervalPresets.forEach { preset ->
+                                    val selected = inputAutoUpdateHoursText.trim().toIntOrNull() == preset
+                                    val label = if (preset >= 24 && preset % 24 == 0) "${preset / 24}d" else "${preset}h"
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else surfaces.card,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable { inputAutoUpdateHoursText = preset.toString() },
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            PrismTextField(
+                                value = inputAutoUpdateHoursText,
+                                onValueChange = { raw ->
+                                    inputAutoUpdateHoursText = raw.filter { it.isDigit() }.take(3)
+                                },
+                                label = strings.autoUpdateIntervalLabel,
+                                placeholder = strings.autoUpdateIntervalHint,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            )
+                        }
+                    }
+                }
             }
         }
     } else if (dialogMode == "raw" && policyGroupsEnabled) {
@@ -1414,8 +1494,11 @@ private fun EditProfileGroupSheet(
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
     val isSub = group.groupType == GroupType.SUBSCRIPTION
-    // Matches ManageAndReorderProfilesSheet: starts cleanly at half-height and drags up to 90%
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    // Always skip partially-expanded half height so IME resize shrinks the visible scroll viewport
+    // directly above the keyboard instead of pushing lower fields (URL / Auto-Update / User-Agent) off-screen.
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.90f)
+    val formScrollState = rememberScrollState()
 
     var name by remember(group.id) { mutableStateOf(group.name) }
     var subUrl by remember(group.id) { mutableStateOf(group.subscriptionUrl) }
@@ -1434,13 +1517,13 @@ private fun EditProfileGroupSheet(
         ?: group.autoUpdateIntervalHours.coerceIn(1, 720)
     val canSave = name.trim().isNotEmpty() && (!isSub || subUrl.trim().isNotEmpty())
 
-    val intervalPresets = remember { listOf(6, 12, 24, 72, 168) }
+    val intervalPresets = remember { listOf(1, 6, 12, 24, 72, 168) }
     val uaPresets = remember(strings.defaultOption) {
         listOf(
             strings.defaultOption to "",
             "Clash Verge" to "clash-verge/v2.0.0",
             "NekoBox" to "NekoBox/Android/1.3.8 (Prefer ClashMeta Format)",
-            "sing-box" to "sing-box/1.14",
+            "sing-box" to "sing-box/1.14.6",
         )
     }
 
@@ -1450,6 +1533,7 @@ private fun EditProfileGroupSheet(
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = surfaces.card,
         contentColor = MaterialTheme.colorScheme.onSurface,
+        contentWindowInsets = { WindowInsets(0) },
         dragHandle = {
             Box(
                 modifier = Modifier
@@ -1469,7 +1553,7 @@ private fun EditProfileGroupSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.90f)
+                .heightIn(max = maxSheetHeight)
                 .navigationBarsPadding()
                 .imePadding(),
         ) {
@@ -1515,8 +1599,8 @@ private fun EditProfileGroupSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
+                    .weight(1f, fill = false)
+                    .verticalScroll(formScrollState)
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -1554,7 +1638,7 @@ private fun EditProfileGroupSheet(
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             PrismSwitchRow(
-                                title = strings.autoUpdateTitle,
+                                title = if (autoUpdate) "${strings.autoUpdateTitle} · ${strings.autoUpdateBadge(parsedHours)}" else strings.autoUpdateTitle,
                                 checked = autoUpdate,
                                 onCheckedChange = { autoUpdate = it },
                             )
@@ -1663,7 +1747,7 @@ private fun EditProfileGroupSheet(
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(24.dp))
             }
         }
     }

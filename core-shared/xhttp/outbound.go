@@ -343,9 +343,9 @@ func NewVMessOutbound(
 	if security == "" {
 		security = "auto"
 	}
-	if security == "auto" && tlsConfig != nil {
-		security = "zero"
-	}
+	// Keep "auto" as AEAD (aes-128-gcm / chacha20-poly1305) rather than downgrading to "zero"/"none"
+	// under TLS: XHTTP servers run Xray-core, which rejects VMess SecurityType_NONE ("zero") with
+	// "proxy/vmess/encoding: unknown security type: UNKNOWN".
 	vmClient, err := singvmess.NewClient(options.UUID, security, options.AlterId, clientOpts...)
 	if err != nil {
 		return nil, err

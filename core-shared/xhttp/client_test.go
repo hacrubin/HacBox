@@ -10,11 +10,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -578,5 +581,81 @@ func TestXHTTPHTTP2ResetReleasesOldTCPConn(t *testing.T) {
 	}
 	if n := cl.active.Load(); n != 0 {
 		t.Fatalf("replacement XHTTP H2 TCP connection leaked after CloseIdleConnections (active=%d)", n)
+	}
+}
+
+func TestXHTTPExtraStringUnwrapAndDeadlineHalfCloseContract(t *testing.T) {
+	// 1. Stringified JSON extra + mode extraction
+	opts := xhttp.Options{
+		Extra: []byte(`"{\"mode\":\"stream-one\",\"noGRPCHeader\":true,\"xPaddingBytes\":\"64-128\"}"`),
+	}
+	opts.ApplyExtra()
+	if opts.Mode != xhttp.ModeStreamOne || !opts.NoGRPCHeader || opts.XPaddingBytes == nil || opts.XPaddingBytes.From != 64 || opts.XPaddingBytes.To != 128 {
+		t.Fatalf("unexpected ApplyExtra result from stringified JSON: %+v", opts)
+	}
+
+	// 2. Half-close (CloseWrite) + NeedAdditionalReadDeadline + os.ErrInvalid on SetReadDeadline
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ACK:"))
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(u.Port())
+	ctx := context.Background()
+	d, err := dialer.New(ctx, option.DialerOptions{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := xhttp.NewClient(
+		ctx,
+		d,
+		M.ParseSocksaddrHostPort(u.Hostname(), uint16(port)),
+		xhttp.Options{Path: "/halfclose", Mode: xhttp.ModeStreamOne},
+		nil,
+		false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	conn, err := client.DialContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	type deadlineNeed interface {
+		NeedAdditionalReadDeadline() bool
+	}
+	if dn, ok := conn.(deadlineNeed); !ok || !dn.NeedAdditionalReadDeadline() {
+		t.Fatalf("xhttp conn must advertise NeedAdditionalReadDeadline() == true")
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("expected os.ErrInvalid from SetReadDeadline, got %v", err)
+	}
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	cw, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatalf("xhttp conn must implement CloseWrite()")
+	}
+	if err := cw.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite failed: %v", err)
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("ReadAll after CloseWrite failed: %v", err)
+	}
+	if string(resp) != "ACK:ping" {
+		t.Fatalf("unexpected half-close response: %q", string(resp))
 	}
 }

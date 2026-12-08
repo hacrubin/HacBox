@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, nativeTheme, powerMonitor } from 'electron'
 import { CoreClient } from './core-client'
+import { getAppVersion } from './app-version'
 import { registerIpcHandlers } from './ipc'
 import { UserSessionSysProxy } from './sysproxy'
 import { TrayController } from './tray'
@@ -148,7 +149,7 @@ app.on('second-instance', () => {
 app.whenReady().then(async () => {
   app.setAboutPanelOptions({
     applicationName: 'HacBox',
-    applicationVersion: app.getVersion(),
+    applicationVersion: getAppVersion(),
     copyright: 'Copyright © 2026 hacrubin'
   })
 

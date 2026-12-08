@@ -4,8 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-      # Four-part versions are Android hotfixes.
-      - '!v[0-9]+.[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:
@@ -50,12 +48,23 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           VERSION="${TAG#v}"
+          PKG_VERSION="${VERSION}"
+          BUILD_NUM=""
+          DISPLAY_VERSION=""
+          if [[ "${VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)$ ]]; then
+            PKG_VERSION="${BASH_REMATCH[1]}"
+            BUILD_NUM="${BASH_REMATCH[2]}"
+            DISPLAY_VERSION="${VERSION}"
+          fi
           SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
           SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "pkg_version=${PKG_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_number=${BUILD_NUM}" >> "${GITHUB_OUTPUT}"
+          echo "display_version=${DISPLAY_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "sing_box_version=${SING_BOX_VER}" >> "${GITHUB_OUTPUT}"
-          echo "Desktop release tag=${TAG} version=${VERSION} sing-box=v${SING_BOX_VER}"
+          echo "Desktop release tag=${TAG} version=${VERSION} pkg_version=${PKG_VERSION} build_number=${BUILD_NUM:-none} sing-box=v${SING_BOX_VER}"
 
       - name: Set up Go 1.26
         uses: actions/setup-go@v5
@@ -81,7 +90,7 @@ jobs:
         shell: bash
         run: |
           npm install --no-audit --no-fund
-          npm version "${{ steps.ver.outputs.version }}" --no-git-tag-version --allow-same-version
+          node -e "const fs=require('node:fs'); const [pkgVer, dispVer]=process.argv.slice(1); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.version=pkgVer; if (dispVer) p.displayVersion=dispVer; else delete p.displayVersion; fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');" "${{ steps.ver.outputs.pkg_version }}" "${{ steps.ver.outputs.display_version }}"
 
       - name: Generate icons, typecheck & build Electron bundle
         working-directory: desktop
@@ -106,7 +115,15 @@ jobs:
           test -s resources/bin/WinDivert.dll
           test -s resources/bin/WinDivert64.sys
           test -s resources/bin/WinDivert-LICENSE.txt
-          npx electron-builder --win msi zip --x64 --publish never
+          EB_ARGS=(--win msi zip --x64 --publish never)
+          if [[ -n "${{ steps.ver.outputs.display_version }}" ]]; then
+            EB_ARGS+=(
+              "-c.buildNumber=${{ steps.ver.outputs.build_number }}"
+              "-c.buildVersion=${{ steps.ver.outputs.display_version }}"
+              '-c.win.artifactName=HacBox-v${{ steps.ver.outputs.display_version }}-win-${arch}.${ext}'
+            )
+          fi
+          npx electron-builder "${EB_ARGS[@]}"
 
       - name: Compile core & package macOS (arm64 + x64 DMG+ZIP)
         if: matrix.target_os == 'darwin'
@@ -120,13 +137,22 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
+          EB_EXTRA=()
+          if [[ -n "${{ steps.ver.outputs.display_version }}" ]]; then
+            EB_EXTRA+=(
+              "-c.buildNumber=${{ steps.ver.outputs.build_number }}"
+              "-c.buildVersion=${{ steps.ver.outputs.display_version }}"
+              '-c.mac.artifactName=HacBox-v${{ steps.ver.outputs.display_version }}-macos-${arch}.${ext}'
+              "-c.dmg.title=HacBox ${{ steps.ver.outputs.display_version }}"
+            )
+          fi
           HACBOX_TARGET_OS=darwin HACBOX_TARGET_ARCH=arm64 npm run build:core
           file resources/bin/hacbox-core | grep -q 'arm64'
-          npx electron-builder --mac dmg zip --arm64 --publish never
+          npx electron-builder --mac dmg zip --arm64 --publish never "${EB_EXTRA[@]}"
 
           HACBOX_TARGET_OS=darwin HACBOX_TARGET_ARCH=amd64 npm run build:core
           file resources/bin/hacbox-core | grep -q 'x86_64'
-          npx electron-builder --mac dmg zip --x64 --publish never
+          npx electron-builder --mac dmg zip --x64 --publish never "${EB_EXTRA[@]}"
 
       - name: Upload desktop release artifacts
         uses: actions/upload-artifact@v4

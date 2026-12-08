@@ -129,6 +129,7 @@ interface HacBoxStrings {
     val subscriptionAdded: (Int) -> String
     val subscriptionAddedNamed: (String, Int) -> String
     val importingSubscription: String
+    val importingScannedSubscription: String
     val subscriptionUpdated: (String, Int) -> String
     val subscriptionFailed: (String) -> String
     // Tools
@@ -545,6 +546,7 @@ object StringsZhCn : HacBoxStrings {
     override val subscriptionAdded: (Int) -> String = { "已添加（$it 个节点）" }
     override val subscriptionAddedNamed: (String, Int) -> String = { name, n -> "已导入订阅「$name」（$n 个节点）" }
     override val importingSubscription = "正在从剪贴板导入订阅…"
+    override val importingScannedSubscription = "正在导入扫码订阅…"
     override val subscriptionUpdated: (String, Int) -> String = { name, n -> "已更新 $name（$n 个节点）" }
     override val subscriptionFailed: (String) -> String = { "更新失败：$it" }
     override val toolsTitle = "工具"
@@ -896,6 +898,7 @@ object StringsZhTw : HacBoxStrings {
     override val subscriptionAdded: (Int) -> String = { "已新增（$it 個節點）" }
     override val subscriptionAddedNamed: (String, Int) -> String = { name, n -> "已匯入訂閱「$name」（$n 個節點）" }
     override val importingSubscription = "正在從剪貼簿匯入訂閱…"
+    override val importingScannedSubscription = "正在匯入掃碼訂閱…"
     override val subscriptionUpdated: (String, Int) -> String = { name, n -> "已更新 $name（$n 個節點）" }
     override val subscriptionFailed: (String) -> String = { "更新失敗：$it" }
     override val toolsTitle = "工具"
@@ -1247,6 +1250,7 @@ object StringsEn : HacBoxStrings {
     override val subscriptionAdded: (Int) -> String = { "Added ($it nodes)" }
     override val subscriptionAddedNamed: (String, Int) -> String = { name, n -> "Imported \"$name\" ($n nodes)" }
     override val importingSubscription = "Importing subscription from clipboard…"
+    override val importingScannedSubscription = "Importing scanned subscription…"
     override val subscriptionUpdated: (String, Int) -> String = { name, n -> "Updated $name ($n nodes)" }
     override val subscriptionFailed: (String) -> String = { "Update failed: $it" }
     override val toolsTitle = "Tools"

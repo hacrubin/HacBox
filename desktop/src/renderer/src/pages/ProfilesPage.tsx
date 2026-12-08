@@ -48,11 +48,34 @@ export const ProfilesPage: React.FC = () => {
   const [refreshingIds, setRefreshingIds] = useState<Record<number, boolean>>({})
   const [refreshingAll, setRefreshingAll] = useState(false)
   const [editingGroup, setEditingGroup] = useState<ProxyGroup | null>(null)
+  const [editIntervalDraft, setEditIntervalDraft] = useState('24')
+  const [addAutoUpdate, setAddAutoUpdate] = useState(true)
+  const [addIntervalDraft, setAddIntervalDraft] = useState('24')
   const [importMode, setImportMode] = useState<'NODES_ONLY' | 'FULL_CONFIG'>('NODES_ONLY')
   const [showOverrides, setShowOverrides] = useState(false)
   const [qrTargetGroupId, setQrTargetGroupId] = useState<number | null>(null)
   const isEn = (settings?.language || '').toUpperCase().startsWith('EN')
   const policyGroupsEnabled = Boolean(settings?.policyGroupsEnabled)
+  const intervalPresets = [1, 6, 12, 24, 72, 168]
+  const uaPresets = [
+    { label: strings.defaultOption, value: '' },
+    { label: 'Clash Verge', value: 'clash-verge/v2.0.0' },
+    { label: 'NekoBox', value: 'NekoBox/Android/1.3.8 (Prefer ClashMeta Format)' },
+    { label: 'sing-box', value: 'sing-box/1.14.6' }
+  ]
+
+  const clampIntervalHr = (raw: string, fallback = 24): number => {
+    const n = Number.parseInt(raw.trim(), 10)
+    if (!Number.isFinite(n)) return fallback
+    return Math.max(1, Math.min(720, n))
+  }
+
+  const openEditGroup = (g: ProxyGroup) => {
+    const copy = structuredClone(g)
+    const hr = Math.max(1, Math.min(720, copy.autoUpdateIntervalHr || 24))
+    setEditIntervalDraft(String(hr))
+    setEditingGroup(copy)
+  }
 
   const openAddDialog = (mode: 'sub' | 'paste' | 'local' = 'sub') => {
     setAddMode(mode)
@@ -60,6 +83,8 @@ export const ProfilesPage: React.FC = () => {
     setPasteRaw('')
     setGroupName('')
     setImportMode('NODES_ONLY')
+    setAddAutoUpdate(true)
+    setAddIntervalDraft('24')
     setShowAdd(true)
   }
 
@@ -70,7 +95,10 @@ export const ProfilesPage: React.FC = () => {
       if (addMode === 'sub') {
         if (!subUrl.trim()) return
         const effectiveMode = policyGroupsEnabled ? importMode : 'NODES_ONLY'
-        const n = await addSubscription(subUrl.trim(), groupName.trim(), effectiveMode)
+        const n = await addSubscription(subUrl.trim(), groupName.trim(), effectiveMode, {
+          autoUpdate: addAutoUpdate,
+          autoUpdateIntervalHr: clampIntervalHr(addIntervalDraft, 24)
+        })
         toast(strings.subImportedMsg(n), 'success')
       } else if (addMode === 'paste') {
         if (!pasteRaw.trim()) return
@@ -356,7 +384,7 @@ export const ProfilesPage: React.FC = () => {
                         {
                           label: strings.edit,
                           glyph: 'Edit',
-                          onClick: () => setEditingGroup(structuredClone(g))
+                          onClick: () => openEditGroup(g)
                         },
                         ...(isSub
                           ? [
@@ -500,6 +528,46 @@ export const ProfilesPage: React.FC = () => {
                   />
                 </div>
               )}
+              <div
+                className="rounded-[14px] p-3 space-y-2.5"
+                style={{ backgroundColor: 'var(--hb-surface-subtle, rgba(128,128,128,0.08))' }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[13px] font-medium">{strings.autoUpdateLabel}</span>
+                  <PrismSwitch checked={addAutoUpdate} onChange={setAddAutoUpdate} />
+                </div>
+                {addAutoUpdate && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap gap-1.5">
+                      {intervalPresets.map((hr) => {
+                        const selected = Number.parseInt(addIntervalDraft.trim(), 10) === hr
+                        const label = hr >= 24 && hr % 24 === 0 ? `${hr / 24}d` : `${hr}h`
+                        return (
+                          <button
+                            key={hr}
+                            type="button"
+                            onClick={() => setAddIntervalDraft(String(hr))}
+                            className="px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer transition-colors"
+                            style={{
+                              backgroundColor: selected ? 'var(--hb-primary)' : 'var(--hb-card)',
+                              color: selected ? 'var(--hb-on-primary)' : 'var(--hb-text)'
+                            }}
+                          >
+                            {label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <PrismTextField
+                      mono
+                      label={strings.autoUpdateIntervalLabel}
+                      placeholder={strings.autoUpdateIntervalHint}
+                      value={addIntervalDraft}
+                      onChange={(v) => setAddIntervalDraft(v.replace(/\D/g, '').slice(0, 3))}
+                    />
+                  </div>
+                )}
+              </div>
             </>
           )}
 
@@ -586,7 +654,12 @@ export const ProfilesPage: React.FC = () => {
             className="space-y-4"
             onSubmit={async (e) => {
               e.preventDefault()
-              await saveGroup(editingGroup)
+              const nextHours = clampIntervalHr(editIntervalDraft, editingGroup.autoUpdateIntervalHr || 24)
+              await saveGroup({
+                ...editingGroup,
+                userAgent: (editingGroup.userAgent || '').trim(),
+                autoUpdateIntervalHr: nextHours
+              })
               setEditingGroup(null)
             }}
           >
@@ -622,27 +695,86 @@ export const ProfilesPage: React.FC = () => {
                     />
                   </div>
                 )}
-                <div className="flex items-center justify-between py-1">
-                  <span className="text-[13.5px] font-medium">{strings.autoUpdateLabel}</span>
-                  <PrismSwitch
-                    checked={editingGroup.autoUpdate}
-                    onChange={(v) => setEditingGroup({ ...editingGroup, autoUpdate: v })}
-                  />
+                <div
+                  className="rounded-[14px] p-3 space-y-2.5"
+                  style={{ backgroundColor: 'var(--hb-surface-subtle, rgba(128,128,128,0.08))' }}
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-[13.5px] font-medium">{strings.autoUpdateLabel}</div>
+                      {editingGroup.autoUpdate && (
+                        <div className="text-[11.5px]" style={{ color: 'var(--hb-text-muted)' }}>
+                          {strings.autoUpdateEveryH(clampIntervalHr(editIntervalDraft, editingGroup.autoUpdateIntervalHr || 24))}
+                        </div>
+                      )}
+                    </div>
+                    <PrismSwitch
+                      checked={editingGroup.autoUpdate}
+                      onChange={(v) => setEditingGroup({ ...editingGroup, autoUpdate: v })}
+                    />
+                  </div>
+                  {editingGroup.autoUpdate && (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap gap-1.5">
+                        {intervalPresets.map((hr) => {
+                          const selected = Number.parseInt(editIntervalDraft.trim(), 10) === hr
+                          const label = hr >= 24 && hr % 24 === 0 ? `${hr / 24}d` : `${hr}h`
+                          return (
+                            <button
+                              key={hr}
+                              type="button"
+                              onClick={() => setEditIntervalDraft(String(hr))}
+                              className="px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer transition-colors"
+                              style={{
+                                backgroundColor: selected ? 'var(--hb-primary)' : 'var(--hb-card)',
+                                color: selected ? 'var(--hb-on-primary)' : 'var(--hb-text)'
+                              }}
+                            >
+                              {label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                      <PrismTextField
+                        mono
+                        label={strings.autoUpdateIntervalLabel}
+                        placeholder={strings.autoUpdateIntervalHint}
+                        value={editIntervalDraft}
+                        onChange={(v) => setEditIntervalDraft(v.replace(/\D/g, '').slice(0, 3))}
+                      />
+                    </div>
+                  )}
                 </div>
-                {editingGroup.autoUpdate && (
+                <div className="space-y-2">
                   <PrismTextField
-                    type="number"
                     mono
-                    label={strings.autoUpdateIntervalLabel}
-                    value={String(editingGroup.autoUpdateIntervalHr || 24)}
-                    onChange={(v) =>
-                      setEditingGroup({
-                        ...editingGroup,
-                        autoUpdateIntervalHr: Math.max(1, Math.min(720, Number(v) || 24))
-                      })
-                    }
+                    label={strings.customUserAgentLabel}
+                    placeholder={strings.defaultUaPlaceholder}
+                    value={editingGroup.userAgent || ''}
+                    onChange={(v) => setEditingGroup({ ...editingGroup, userAgent: v })}
                   />
-                )}
+                  <div className="flex flex-wrap gap-1.5">
+                    {uaPresets.map((preset) => {
+                      const selected = (editingGroup.userAgent || '').trim() === preset.value
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => setEditingGroup({ ...editingGroup, userAgent: preset.value })}
+                          className="px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer transition-colors"
+                          style={{
+                            backgroundColor: selected
+                              ? 'color-mix(in srgb, var(--hb-primary) 16%, transparent)'
+                              : 'var(--hb-surface-subtle, rgba(128,128,128,0.10))',
+                            color: selected ? 'var(--hb-primary)' : 'var(--hb-text-muted)'
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
               </>
             )}
             <div className="flex justify-end gap-2 pt-1">

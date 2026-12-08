@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -15,6 +16,28 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"gopkg.in/yaml.v3"
 )
+
+const (
+	DefaultSubscriptionUA = "HacBox/0.2.5 (Prefer ClashMeta Format; clash-verge; mihomo)"
+	fallbackClashUA       = "clash-verge/v2.0.0"
+	fallbackNekoBoxUA     = "NekoBox/Android/1.3.8 (Prefer ClashMeta Format)"
+	fallbackSingBoxUA     = "sing-box/1.14.6"
+	fallbackV2RayNUA      = "v2rayN/7.0"
+)
+
+func NormalizeStoredUserAgent(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "hacbox/1.0 sing-box/1.14" ||
+		strings.Contains(lower, "clash-verge/v2.2.3 mihomo/1.19 sing-box/") ||
+		(strings.HasPrefix(lower, "hacbox/") && strings.Contains(lower, "prefer clashmeta format") && strings.Contains(lower, "sing-box/")) {
+		return ""
+	}
+	return trimmed
+}
 
 type SubscriptionUserInfo struct {
 	Upload   int64
@@ -31,6 +54,16 @@ type SubscriptionFetchResult struct {
 }
 
 func FetchSubscription(ctx context.Context, rawURL string, proxyPort int) (*SubscriptionFetchResult, error) {
+	return FetchSubscriptionWithOptions(ctx, rawURL, proxyPort, "", false)
+}
+
+func FetchSubscriptionWithOptions(
+	ctx context.Context,
+	rawURL string,
+	proxyPort int,
+	preferredUserAgent string,
+	allowFullConfig bool,
+) (*SubscriptionFetchResult, error) {
 	transport := &http.Transport{
 		Proxy: nil,
 	}
@@ -41,38 +74,90 @@ func FetchSubscription(ctx context.Context, rawURL string, proxyPort int) (*Subs
 	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   25 * time.Second,
+		Timeout:   12 * time.Second,
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
-	if err != nil {
-		return nil, err
+
+	cleanedPreferred := NormalizeStoredUserAgent(preferredUserAgent)
+	candidates := []string{
+		cleanedPreferred,
+		DefaultSubscriptionUA,
+		fallbackClashUA,
+		fallbackNekoBoxUA,
+		fallbackSingBoxUA,
+		fallbackV2RayNUA,
 	}
-	req.Header.Set("User-Agent", "clash-verge/v2.2.3 mihomo/1.19 sing-box/1.14.6 HacBox/0.2.4")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+	seenUA := make(map[string]bool, len(candidates))
+	userAgents := make([]string, 0, len(candidates))
+	for _, ua := range candidates {
+		if ua == "" || seenUA[ua] {
+			continue
+		}
+		seenUA[ua] = true
+		userAgents = append(userAgents, ua)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("subscription HTTP %d", resp.StatusCode)
+
+	var lastErr error
+	for _, ua := range userAgents {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", ua)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			// Transport/DNS/timeout errors will not be cured by rotating User-Agent; fail fast
+			// so the caller can immediately try proxy/direct fallback or surface the error.
+			break
+		}
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("subscription HTTP %d", resp.StatusCode)
+			continue
+		}
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		rawBody := string(bodyBytes)
+		// Always reject routing-only sing-box JSON skeletons during network subscription fetch
+		// (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents are tried instead of saving
+		// a placeholder CUSTOM node.
+		proxies := ParseSubscriptionContentWithOptions(rawBody, true)
+		if len(proxies) == 0 && !(allowFullConfig && looksLikeFullSubscriptionPayload(rawBody)) {
+			lastErr = fmt.Errorf("no valid proxy nodes found in subscription")
+			continue
+		}
+		title := extractSubscriptionTitle(resp.Header, rawURL)
+		userInfo := ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo"))
+		return &SubscriptionFetchResult{
+			Title:    title,
+			UserInfo: userInfo,
+			Proxies:  proxies,
+			RawBody:  rawBody,
+		}, nil
 	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-	if err != nil {
-		return nil, err
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	rawBody := string(bodyBytes)
-	proxies := ParseSubscriptionContent(rawBody)
-	if len(proxies) == 0 && !strings.Contains(rawBody, "proxy-providers:") && !strings.Contains(rawBody, "proxy-groups:") {
-		return nil, fmt.Errorf("no valid proxy nodes found in subscription")
+	return nil, fmt.Errorf("failed to fetch subscription")
+}
+
+func looksLikeFullSubscriptionPayload(raw string) bool {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+	if trimmed == "" {
+		return false
 	}
-	title := extractSubscriptionTitle(resp.Header, rawURL)
-	userInfo := ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo"))
-	return &SubscriptionFetchResult{
-		Title:    title,
-		UserInfo: userInfo,
-		Proxies:  proxies,
-		RawBody:  rawBody,
-	}, nil
+	if strings.HasPrefix(trimmed, "{") {
+		if IsRoutingOnlySingBoxJSON(trimmed) {
+			return false
+		}
+		return strings.Contains(trimmed, `"outbounds"`) || strings.Contains(trimmed, `"endpoints"`)
+	}
+	return strings.Contains(trimmed, "proxy-providers:") ||
+		strings.Contains(trimmed, "proxy-groups:") ||
+		strings.Contains(trimmed, "proxies:")
 }
 
 func ParseUserInfoHeader(raw string) SubscriptionUserInfo {
@@ -143,15 +228,19 @@ func trimSubExt(s string) string {
 }
 
 func ParseSubscriptionContent(raw string) []ParsedProxy {
-	trimmed := strings.TrimSpace(raw)
+	return ParseSubscriptionContentWithOptions(raw, false)
+}
+
+func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedProxy {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if trimmed == "" {
 		return nil
 	}
 	var out []ParsedProxy
 
-	// 1. JSON (sing-box config or SIP008 array)
+	// 1. JSON (sing-box config, V2Ray config/array, or SIP008 array)
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		if res := parseJSONPayload(trimmed); len(res) > 0 {
+		if res := parseJSONPayload(trimmed, nodesOnly); len(res) > 0 {
 			return deduplicateNames(res)
 		}
 	}
@@ -180,14 +269,20 @@ func ParseSubscriptionContent(raw string) []ParsedProxy {
 		return deduplicateNames(out)
 	}
 
-	// 5. Base64-encoded share links or Clash YAML
+	// 5. Base64-encoded share links, Clash YAML, or JSON
 	if dec, err := decodeBase64Flexible(trimmed); err == nil && strings.TrimSpace(dec) != "" && dec != trimmed {
-		if strings.Contains(dec, "proxies:") {
-			if res := parseClashYAML(dec); len(res) > 0 {
+		cleanDec := strings.TrimSpace(strings.TrimPrefix(dec, "\uFEFF"))
+		if strings.HasPrefix(cleanDec, "{") || strings.HasPrefix(cleanDec, "[") {
+			if res := parseJSONPayload(cleanDec, nodesOnly); len(res) > 0 {
 				return deduplicateNames(res)
 			}
 		}
-		for _, line := range strings.Split(dec, "\n") {
+		if strings.Contains(cleanDec, "proxies:") {
+			if res := parseClashYAML(cleanDec); len(res) > 0 {
+				return deduplicateNames(res)
+			}
+		}
+		for _, line := range strings.Split(cleanDec, "\n") {
 			if p, ok := ParseShareLink(line); ok {
 				out = append(out, *p)
 			}
@@ -200,39 +295,7 @@ func ParseSubscriptionContent(raw string) []ParsedProxy {
 	return nil
 }
 
-func parseJSONPayload(trimmed string) []ParsedProxy {
-	// SIP008 array
-	if strings.HasPrefix(trimmed, "[") {
-		var arr []map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
-			var out []ParsedProxy
-			for _, item := range arr {
-				server := strVal(item["server"])
-				port := intVal(item["server_port"], 0)
-				method := strVal(item["method"])
-				pass := strVal(item["password"])
-				if server == "" || port <= 0 || method == "" {
-					continue
-				}
-				cfg := model.DefaultProxyConfig()
-				cfg.Protocol = model.ProtocolShadowsocks
-				cfg.Server = server
-				cfg.ServerPort = port
-				cfg.Method = normalizeSsCipher(method)
-				cfg.Password = pass
-				cfg.Plugin = strVal(item["plugin"])
-				cfg.PluginOpts = strVal(item["plugin_opts"])
-				name := firstNonEmpty(strVal(item["remarks"]), fmt.Sprintf("SS %s:%d", server, port))
-				out = append(out, ParsedProxy{Name: name, Config: cfg})
-			}
-			return out
-		}
-	}
-	// sing-box or V2Ray / Xray config JSON
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
-		return nil
-	}
+func extractOutboundsFromJSONDoc(doc map[string]any) []ParsedProxy {
 	var out []ParsedProxy
 	if eps, ok := doc["endpoints"].([]any); ok {
 		for _, epRaw := range eps {
@@ -260,8 +323,96 @@ func parseJSONPayload(trimmed string) []ParsedProxy {
 			}
 		}
 	}
+	return out
+}
+
+func hasOnlyRoutingOutbounds(doc map[string]any) bool {
+	obs, ok := doc["outbounds"].([]any)
+	if !ok {
+		return false
+	}
+	if eps, ok := doc["endpoints"].([]any); ok && len(eps) > 0 {
+		return false
+	}
+	for _, obRaw := range obs {
+		ob, ok := obRaw.(map[string]any)
+		if !ok {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(strVal(ob["type"]))) {
+		case "direct", "block", "dns", "selector", "urltest", "fallback":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func IsRoutingOnlySingBoxJSON(raw string) bool {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+	if !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return false
+	}
+	if len(extractOutboundsFromJSONDoc(doc)) > 0 {
+		return false
+	}
+	return hasOnlyRoutingOutbounds(doc)
+}
+
+func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
+	// Array of V2Ray/sing-box configs (e.g. 3x-ui /json/) or SIP008 Shadowsocks array
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+			var out []ParsedProxy
+			for _, item := range arr {
+				if item["outbounds"] != nil || item["endpoints"] != nil {
+					out = append(out, extractOutboundsFromJSONDoc(item)...)
+					continue
+				}
+				server := strVal(item["server"])
+				port := intVal(item["server_port"], 0)
+				method := strVal(item["method"])
+				pass := strVal(item["password"])
+				if server == "" || port <= 0 || method == "" {
+					continue
+				}
+				cfg := model.DefaultProxyConfig()
+				cfg.Protocol = model.ProtocolShadowsocks
+				cfg.Server = server
+				cfg.ServerPort = port
+				cfg.Method = normalizeSsCipher(method)
+				cfg.Password = pass
+				cfg.Plugin = strVal(item["plugin"])
+				cfg.PluginOpts = strVal(item["plugin_opts"])
+				name := firstNonEmpty(strVal(item["remarks"]), fmt.Sprintf("SS %s:%d", server, port))
+				out = append(out, ParsedProxy{Name: name, Config: cfg})
+			}
+			return out
+		}
+	}
+	// sing-box or V2Ray / Xray config JSON
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return nil
+	}
+	out := extractOutboundsFromJSONDoc(doc)
+	if len(out) > 0 {
+		return out
+	}
+	if isIncompatibleV2RayJSON(doc) {
+		return nil
+	}
+	// A subscription server may return only routing skeletons for one User-Agent and real nodes for another.
+	if nodesOnly && hasOnlyRoutingOutbounds(doc) {
+		return nil
+	}
 	// Only wrap as Custom sing-box when the JSON actually uses sing-box schema (never V2Ray/Xray config JSON).
-	if len(out) == 0 && (doc["inbounds"] != nil || doc["outbounds"] != nil) && !isIncompatibleV2RayJSON(doc) {
+	if doc["inbounds"] != nil || doc["outbounds"] != nil || doc["endpoints"] != nil {
 		cfg := model.DefaultProxyConfig()
 		cfg.Protocol = model.ProtocolCustom
 		cfg.RawSingBoxJson = trimmed
@@ -742,8 +893,16 @@ func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
 type clashDoc struct {
 	Proxies []map[string]any `yaml:"proxies"`
 	DNS     struct {
-		NameserverPolicy map[string]any `yaml:"nameserver-policy"`
+		ProxyServerNameserver       any            `yaml:"proxy-server-nameserver"`
+		ProxyServerNameserverPolicy map[string]any `yaml:"proxy-server-nameserver-policy"`
+		NameserverPolicy            map[string]any `yaml:"nameserver-policy"`
 	} `yaml:"dns"`
+}
+
+type clashDNSConfig struct {
+	proxyServerPolicy  map[string]string
+	nameserverPolicy   map[string]string
+	proxyServerDefault string
 }
 
 func parseClashYAML(raw string) []ParsedProxy {
@@ -751,33 +910,71 @@ func parseClashYAML(raw string) []ParsedProxy {
 	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil || len(doc.Proxies) == 0 {
 		return nil
 	}
-	policy := extractClashNameserverPolicy(doc.DNS.NameserverPolicy)
+	dnsCfg := clashDNSConfig{
+		proxyServerPolicy: extractClashNameserverPolicy(doc.DNS.ProxyServerNameserverPolicy),
+		nameserverPolicy:  extractClashNameserverPolicy(doc.DNS.NameserverPolicy),
+	}
+	for _, cand := range anyToStringSlice(doc.DNS.ProxyServerNameserver) {
+		if cleaned := cleanClashDNSCandidate(cand); cleaned != "" {
+			dnsCfg.proxyServerDefault = cleaned
+			break
+		}
+	}
 	var out []ParsedProxy
 	for _, m := range doc.Proxies {
-		if p, ok := parseClashProxyMap(m, policy); ok {
+		if p, ok := parseClashProxyMap(m, dnsCfg); ok {
 			out = append(out, *p)
 		}
 	}
 	return out
 }
 
+func cleanClashDNSCandidate(raw string) string {
+	s, _, _ := strings.Cut(strings.TrimSpace(raw), "#")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if lower == "system" || lower == "fake-ip" ||
+		strings.HasPrefix(lower, "dhcp://") ||
+		strings.HasPrefix(lower, "rcode://") {
+		return ""
+	}
+	for _, prefix := range []string{"https://", "tls://", "tcp://", "udp://", "quic://", "h3://"} {
+		if strings.HasPrefix(lower, prefix) {
+			return s
+		}
+	}
+	host := s
+	if strings.HasPrefix(host, "[") {
+		if idx := strings.Index(host, "]"); idx > 1 {
+			host = host[1:idx]
+		}
+	} else if h, _, ok := strings.Cut(host, ":"); ok && strings.Count(host, ":") == 1 {
+		host = h
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return s
+	}
+	return ""
+}
+
 func extractClashNameserverPolicy(raw map[string]any) map[string]string {
 	out := make(map[string]string)
 	for k, v := range raw {
 		var dnsStr string
-		switch x := v.(type) {
-		case string:
-			dnsStr = strings.TrimSpace(x)
-		case []any:
-			if len(x) > 0 {
-				dnsStr = strVal(x[0])
+		for _, cand := range anyToStringSlice(v) {
+			if cleaned := cleanClashDNSCandidate(cand); cleaned != "" {
+				dnsStr = cleaned
+				break
 			}
 		}
 		if dnsStr != "" {
 			for _, pat := range strings.Split(k, ",") {
-				p := strings.TrimSpace(pat)
+				p := strings.ToLower(strings.Trim(strings.TrimSpace(pat), `"'`))
 				if p != "" {
-					out[strings.ToLower(p)] = dnsStr
+					out[p] = dnsStr
 				}
 			}
 		}
@@ -786,30 +983,68 @@ func extractClashNameserverPolicy(raw map[string]any) map[string]string {
 }
 
 func matchNameserverPolicy(host string, policy map[string]string) string {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if h == "" || len(policy) == 0 {
 		return ""
 	}
-	if v, ok := policy[h]; ok {
-		return v
+	if _, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil {
+		return ""
 	}
-	for pat, v := range policy {
-		if strings.HasPrefix(pat, "+.") {
+	bestServer := ""
+	bestScore := -1
+	for rawPat, v := range policy {
+		pat := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawPat)), ".")
+		if pat == "" || strings.HasPrefix(pat, "geosite:") || strings.HasPrefix(pat, "rule-set:") {
+			continue
+		}
+		score := -1
+		switch {
+		case strings.HasPrefix(pat, "+."):
 			suf := strings.TrimPrefix(pat, "+.")
 			if h == suf || strings.HasSuffix(h, "."+suf) {
-				return v
+				score = len(suf)
 			}
-		} else if strings.HasPrefix(pat, "*.") {
+		case strings.HasPrefix(pat, "*."):
 			suf := strings.TrimPrefix(pat, "*.")
 			if strings.HasSuffix(h, "."+suf) {
-				return v
+				score = len(suf)
+			}
+		case strings.HasPrefix(pat, "."):
+			suf := strings.TrimPrefix(pat, ".")
+			if strings.HasSuffix(h, "."+suf) {
+				score = len(suf)
+			}
+		default:
+			if h == pat {
+				score = len(pat) + 1000
 			}
 		}
+		if score > bestScore {
+			bestScore = score
+			bestServer = v
+		}
 	}
-	return ""
+	return bestServer
 }
 
-func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedProxy, bool) {
+func resolveClashProxyServerDNS(server string, dnsCfg clashDNSConfig) string {
+	s := strings.TrimSpace(server)
+	if s == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(strings.Trim(s, "[]")); err == nil {
+		return ""
+	}
+	if ns := matchNameserverPolicy(s, dnsCfg.proxyServerPolicy); ns != "" {
+		return ns
+	}
+	if ns := matchNameserverPolicy(s, dnsCfg.nameserverPolicy); ns != "" {
+		return ns
+	}
+	return dnsCfg.proxyServerDefault
+}
+
+func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (*ParsedProxy, bool) {
 	t := strings.ToLower(strVal(m["type"]))
 	server := strVal(m["server"])
 	port := intVal(m["port"], 0)
@@ -823,7 +1058,7 @@ func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedPr
 	cfg := model.DefaultProxyConfig()
 	cfg.Server = server
 	cfg.ServerPort = port
-	cfg.ServerDns = matchNameserverPolicy(server, nsPolicy)
+	cfg.ServerDns = resolveClashProxyServerDNS(server, dnsCfg)
 	cfg.AllowInsecure = boolVal(m["skip-cert-verify"])
 	cfg.UtlsFingerprint = strVal(m["client-fingerprint"])
 	cfg.Alpn = anyToStringSlice(m["alpn"])
@@ -1024,7 +1259,11 @@ func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedPr
 }
 
 func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {
-	netType := normalizeTransport(strVal(m["network"]))
+	rawNet := strings.TrimSpace(strVal(m["network"]))
+	netType := normalizeTransport(rawNet)
+	if rawNet == "" && (m["xhttp-opts"] != nil || m["splithttp-opts"] != nil) {
+		netType = "xhttp"
+	}
 	cfg.Transport = netType
 	switch netType {
 	case "ws", "httpupgrade":
@@ -1076,9 +1315,99 @@ func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {
 				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
 			}
 			cfg.XhttpMode = strVal(xo["mode"])
-			cfg.XhttpExtra = jsonOrStringVal(xo["extra"])
+			cfg.XhttpExtra = extractClashXhttpExtra(xo)
 		}
 	}
+}
+
+func extractClashXhttpExtra(xo map[string]any) string {
+	extra := map[string]any{}
+	if v := strVal(xo["x-padding-bytes"]); v != "" {
+		extra["xPaddingBytes"] = v
+	}
+	if _, ok := xo["no-grpc-header"]; ok && boolVal(xo["no-grpc-header"]) {
+		extra["noGRPCHeader"] = true
+	}
+	if v := strVal(xo["sc-max-each-post-bytes"]); v != "" {
+		extra["scMaxEachPostBytes"] = v
+	}
+	if v := strVal(xo["sc-min-posts-interval-ms"]); v != "" {
+		extra["scMinPostsIntervalMs"] = v
+	}
+	if _, ok := xo["x-padding-obfs-mode"]; ok && boolVal(xo["x-padding-obfs-mode"]) {
+		extra["xPaddingObfsMode"] = true
+	}
+	if v := strVal(xo["x-padding-placement"]); v != "" {
+		extra["xPaddingPlacement"] = v
+	}
+	if v := strVal(xo["x-padding-key"]); v != "" {
+		extra["xPaddingKey"] = v
+	}
+	if v := strVal(xo["x-padding-header"]); v != "" {
+		extra["xPaddingHeader"] = v
+	}
+	if v := strVal(xo["uplink-http-method"]); v != "" {
+		extra["uplinkHTTPMethod"] = v
+	}
+	siblingHdrs := map[string]any{}
+	if hdrs, ok := xo["headers"].(map[string]any); ok && len(hdrs) > 0 {
+		for k, v := range hdrs {
+			if strings.EqualFold(k, "host") {
+				continue
+			}
+			if sv := strVal(v); sv != "" {
+				siblingHdrs[k] = sv
+			}
+		}
+		if len(siblingHdrs) > 0 {
+			extra["headers"] = siblingHdrs
+		}
+	}
+
+	if ex, exists := xo["extra"]; exists && ex != nil {
+		var explicitMap map[string]any
+		var rawFallback string
+		switch tv := ex.(type) {
+		case string:
+			trimmed := strings.TrimSpace(tv)
+			if trimmed != "" {
+				if err := json.Unmarshal([]byte(trimmed), &explicitMap); err != nil {
+					rawFallback = trimmed
+				}
+			}
+		default:
+			if rawEx, err := json.Marshal(ex); err == nil {
+				_ = json.Unmarshal(rawEx, &explicitMap)
+			}
+		}
+		if explicitMap != nil {
+			for k, v := range explicitMap {
+				if strings.EqualFold(k, "headers") {
+					if exHdrs, ok := v.(map[string]any); ok {
+						merged := map[string]any{}
+						for hk, hv := range siblingHdrs {
+							merged[hk] = hv
+						}
+						for hk, hv := range exHdrs {
+							merged[hk] = hv
+						}
+						if len(merged) > 0 {
+							extra["headers"] = merged
+						}
+						continue
+					}
+				}
+				extra[k] = v
+			}
+		} else if rawFallback != "" && len(extra) == 0 {
+			return rawFallback
+		}
+	}
+
+	if len(extra) == 0 {
+		return ""
+	}
+	return jsonOrStringVal(extra)
 }
 
 func parseFirstPortFromPortsSpec(spec string) int {

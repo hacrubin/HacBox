@@ -363,7 +363,12 @@ private fun HacBoxRoot(
             // automatically fetch & create subscription group(s) instead of adding an HTTP proxy node.
             val subUrls = SubscriptionParser.extractSubscriptionUrls(text)
             if (subUrls.isNotEmpty()) {
-                val toastJob = launch { snackbarHostState.showSnackbar(strings.importingSubscription) }
+                val toastJob = launch {
+                    snackbarHostState.showSnackbar(
+                        message = if (fromQr) strings.importingScannedSubscription else strings.importingSubscription,
+                        duration = androidx.compose.material3.SnackbarDuration.Indefinite,
+                    )
+                }
                 var totalNodes = 0
                 var lastSubName = ""
                 var lastError: String? = null
@@ -537,7 +542,8 @@ private fun HacBoxRoot(
                                 modifier = Modifier.fillMaxSize(),
                                 label = "topTabTransition",
                             ) { tab ->
-                                val isActiveTab = (tab == currentTab) && isHomeTop
+                                val isSelectedTab = tab == currentTab
+                                val isActiveTab = isSelectedTab && isHomeTop
                                 val tabHazeKey = tab.name
                                 when (tab) {
                                     TopTab.DASHBOARD -> DashboardScreen(
@@ -560,6 +566,7 @@ private fun HacBoxRoot(
                                         hazeState = hazeState,
                                         hazeSourceKey = tabHazeKey,
                                         isActiveTab = isActiveTab,
+                                        isHazeActive = isSelectedTab,
                                         onToggleCore = ::toggleCore,
                                         onSelectOutboundMode = { mode -> app.coreController.setOutboundMode(context, mode) },
                                         onTestSelectedProfile = { app.coreController.testSingleProfile(it) },
@@ -587,7 +594,7 @@ private fun HacBoxRoot(
                                         isDirectMode = isDirectMode,
                                         hazeState = hazeState,
                                         hazeSourceKey = tabHazeKey,
-                                        isActiveTab = isActiveTab,
+                                        isActiveTab = isSelectedTab,
                                         policyGroupsEnabled = settings.policyGroupsEnabled,
                                         stripGroupEmojis = settings.stripGroupEmojis,
                                         language = settings.language,
@@ -707,7 +714,7 @@ private fun HacBoxRoot(
                                         isDirectMode = isDirectMode,
                                         hazeState = hazeState,
                                         hazeSourceKey = tabHazeKey,
-                                        isActiveTab = isActiveTab,
+                                        isActiveTab = isSelectedTab,
                                         onToggleGroupExpanded = { gid ->
                                             scope.launch {
                                                 app.settingsRepository.update { cur ->
@@ -819,9 +826,15 @@ private fun HacBoxRoot(
                                                 copyToClipboard(group.name, group.subscriptionUrl)
                                             }
                                         },
-                                        onAddSubscription = { name, url, importMode ->
+                                        onAddSubscription = { name, url, importMode, autoUpdate, intervalHours ->
                                             scope.launch {
-                                                val res = app.repository.createAndFetchSubscriptionDetailed(name, url, importMode)
+                                                val res = app.repository.createAndFetchSubscriptionDetailed(
+                                                    name = name,
+                                                    url = url,
+                                                    importMode = importMode,
+                                                    autoUpdate = autoUpdate,
+                                                    autoUpdateIntervalHours = intervalHours,
+                                                )
                                                 val msg = res.fold(
                                                     onSuccess = { (resolvedName, count) ->
                                                         strings.subscriptionAddedNamed(resolvedName, count)
@@ -872,7 +885,7 @@ private fun HacBoxRoot(
                                         coreVersion = app.coreController.coreVersion,
                                         hazeState = hazeState,
                                         hazeSourceKey = tabHazeKey,
-                                        isActiveTab = isActiveTab,
+                                        isActiveTab = isSelectedTab,
                                         onOpenConnections = { navigateSingleTop("connections") },
                                         onOpenLogs = { navigateSingleTop("logs") },
                                         onOpenRouting = { navigateSingleTop("routing") },
@@ -886,7 +899,8 @@ private fun HacBoxRoot(
                             }
 
                             // FlClash-inspired Liquid Glass Floating Pill Navigation Dock
-                            // Filters exclusively to the active tab's HazeArea key so exiting tabs never ghost.
+                            // Keep blurEnabled constant across home->child transitions so Haze never snaps
+                            // to fallbackTint and flashes when entering a secondary screen.
                             FloatingGlassNavigationDock(
                                 items = dockItems,
                                 selectedIndex = currentTab.ordinal,
@@ -900,7 +914,6 @@ private fun HacBoxRoot(
                                     }
                                 },
                                 hapticsEnabled = settings.navBarHapticsEnabled,
-                                blurEnabledState = isHomeSettledState,
                                 modifier = Modifier.align(Alignment.BottomCenter),
                             )
                         }

@@ -214,6 +214,7 @@ data class FullSubscriptionBundleDto(
     val hosts: Map<String, List<String>> = emptyMap(),
     val finalOutbound: String = "",
     val warnings: List<String> = emptyList(),
+    val providerFetchFailures: List<String> = emptyList(),
 ) {
     val hasFullConfig: Boolean
         get() = policyGroups.isNotEmpty() || rules.isNotEmpty() || hosts.isNotEmpty() || proxyProviders.isNotEmpty()

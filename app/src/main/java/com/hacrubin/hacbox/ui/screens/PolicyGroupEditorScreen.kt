@@ -559,10 +559,7 @@ fun PolicyGroupEditorScreen(
             actionMode = PrismDialogActionMode.HEADER_CHECK,
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 340.dp)
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 subscriptionGroups.forEach { sg ->
@@ -588,10 +585,7 @@ fun PolicyGroupEditorScreen(
             actionMode = PrismDialogActionMode.HEADER_CHECK,
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 360.dp)
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 extraOutboundOptions.forEach { (ref, label) ->
@@ -617,10 +611,7 @@ fun PolicyGroupEditorScreen(
             actionMode = PrismDialogActionMode.HEADER_CHECK,
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 390.dp)
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (isPrimaryGroup) {
@@ -675,6 +666,7 @@ fun PolicyGroupEditorScreen(
             onDismiss = { nodePickerOpen = false },
             onConfirm = { nodePickerOpen = false },
             actionMode = PrismDialogActionMode.HEADER_CHECK,
+            scrollable = false,
         ) {
             Column(
                 modifier = Modifier

@@ -129,7 +129,7 @@ func newBaseContext() context.Context {
 		tunInboundRegistry{include.InboundRegistry()},
 		outboundgroup.NewOutboundRegistry(),
 		include.EndpointRegistry(),
-		registerPhysicalDNS(include.DNSTransportRegistry()),
+		registerPhysicalDNS(coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry())),
 		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),
 	)

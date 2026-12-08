@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/baderror"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -504,15 +506,16 @@ type naiveStreamConn struct {
 	readRemaining    int
 	paddingRemaining int
 
-	writeMu      sync.Mutex
-	writePadding int
-
-	closeOnce sync.Once
+	writeMu        sync.Mutex
+	writePadding   int
+	closeWriteOnce sync.Once
+	closeOnce      sync.Once
 }
 
 func (c *naiveStreamConn) Read(p []byte) (int, error) {
 	if !c.usePadding {
-		return c.reader.Read(p)
+		n, err := c.reader.Read(p)
+		return n, baderror.WrapH2(err)
 	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
@@ -522,18 +525,18 @@ func (c *naiveStreamConn) Read(p []byte) (int, error) {
 		}
 		n, err := c.reader.Read(p)
 		c.readRemaining -= n
-		return n, err
+		return n, baderror.WrapH2(err)
 	}
 	if c.paddingRemaining > 0 {
 		if err := rw.SkipN(c.reader, c.paddingRemaining); err != nil {
-			return 0, err
+			return 0, baderror.WrapH2(err)
 		}
 		c.paddingRemaining = 0
 	}
 	if c.readPadding < naivePaddingFrames {
 		var hdr [3]byte
 		if _, err := io.ReadFull(c.reader, hdr[:]); err != nil {
-			return 0, err
+			return 0, baderror.WrapH2(err)
 		}
 		dataLen := int(binary.BigEndian.Uint16(hdr[:2]))
 		padLen := int(hdr[2])
@@ -542,19 +545,21 @@ func (c *naiveStreamConn) Read(p []byte) (int, error) {
 		}
 		n, err := c.reader.Read(p)
 		if err != nil {
-			return n, err
+			return n, baderror.WrapH2(err)
 		}
 		c.readPadding++
 		c.readRemaining = dataLen - n
 		c.paddingRemaining = padLen
 		return n, nil
 	}
-	return c.reader.Read(p)
+	n, err := c.reader.Read(p)
+	return n, baderror.WrapH2(err)
 }
 
 func (c *naiveStreamConn) Write(p []byte) (int, error) {
 	if !c.usePadding {
-		return c.writer.Write(p)
+		n, err := c.writer.Write(p)
+		return n, baderror.WrapH2(err)
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -562,7 +567,7 @@ func (c *naiveStreamConn) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		if c.writePadding >= naivePaddingFrames {
 			n, err := c.writer.Write(p)
-			return total + n, err
+			return total + n, baderror.WrapH2(err)
 		}
 		chunk := p
 		if len(chunk) > 65535 {
@@ -578,7 +583,7 @@ func (c *naiveStreamConn) Write(p []byte) (int, error) {
 		_, err := c.writer.Write(b.Bytes())
 		b.Release()
 		if err != nil {
-			return total, err
+			return total, baderror.WrapH2(err)
 		}
 		c.writePadding++
 		total += len(chunk)
@@ -587,9 +592,19 @@ func (c *naiveStreamConn) Write(p []byte) (int, error) {
 	return total, nil
 }
 
+func (c *naiveStreamConn) CloseWrite() error {
+	var err error
+	c.closeWriteOnce.Do(func() {
+		if c.writer != nil {
+			err = c.writer.Close()
+		}
+	})
+	return err
+}
+
 func (c *naiveStreamConn) Close() error {
 	c.closeOnce.Do(func() {
-		_ = c.writer.Close()
+		_ = c.CloseWrite()
 		c.cancel()
 		_ = c.reader.Close()
 		if c.tr != nil {
@@ -601,6 +616,7 @@ func (c *naiveStreamConn) Close() error {
 
 func (c *naiveStreamConn) LocalAddr() net.Addr              { return M.Socksaddr{} }
 func (c *naiveStreamConn) RemoteAddr() net.Addr             { return c.outbound.serverAddr }
-func (c *naiveStreamConn) SetDeadline(time.Time) error      { return nil }
-func (c *naiveStreamConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *naiveStreamConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *naiveStreamConn) SetDeadline(time.Time) error      { return os.ErrInvalid }
+func (c *naiveStreamConn) SetReadDeadline(time.Time) error  { return os.ErrInvalid }
+func (c *naiveStreamConn) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
+func (c *naiveStreamConn) NeedAdditionalReadDeadline() bool { return true }

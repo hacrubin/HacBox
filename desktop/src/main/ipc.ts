@@ -1,4 +1,5 @@
 import { app, clipboard, dialog, ipcMain, shell, type BrowserWindow } from 'electron'
+import { getAppVersion } from './app-version'
 import { openDialogSchema, openExternalSchema, rpcCallSchema, windowActionSchema } from '../shared/schemas'
 import type { DesktopMeta, StateSnapshot } from '../shared/types'
 import type { CoreClient } from './core-client'
@@ -49,7 +50,7 @@ export function registerIpcHandlers(
   })
 
   ipcMain.handle('hacbox:meta', (): DesktopMeta => ({
-    appVersion: app.getVersion(),
+    appVersion: getAppVersion(),
     platform: process.platform,
     arch: process.arch,
     dataDir: core.dataDir,
@@ -93,7 +94,20 @@ export function registerIpcHandlers(
   ipcMain.handle('hacbox:clipboard:read', () => clipboard.readText())
   ipcMain.handle('hacbox:clipboard:readImage', () => {
     const img = clipboard.readImage()
-    return img.isEmpty() ? null : img.toDataURL()
+    if (img.isEmpty()) return null
+    // Downscale oversized HiDPI screenshots in native C++ before PNG encoding so QR import feels instant.
+    const { width, height } = img.getSize()
+    const maxDim = Math.max(width, height)
+    if (maxDim > 1800) {
+      const scale = 1800 / maxDim
+      const resized = img.resize({
+        width: Math.max(1, Math.round(width * scale)),
+        height: Math.max(1, Math.round(height * scale)),
+        quality: 'good'
+      })
+      return resized.toDataURL()
+    }
+    return img.toDataURL()
   })
   ipcMain.handle('hacbox:clipboard:write', (_event, text: unknown) => {
     if (typeof text === 'string') clipboard.writeText(text)

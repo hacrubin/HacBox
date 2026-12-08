@@ -103,6 +103,9 @@ type Server struct {
 	state            model.CoreState
 	activeProfileID  int64
 	activeProfile    string
+	activeConfigJSON string
+	activeWinBridge  bool
+	activeSysProxy   bool
 	connectedSinceMs int64
 	tunActive        bool
 	lastError        string
@@ -119,6 +122,10 @@ type Server struct {
 
 	urlTestMu     sync.Mutex
 	urlTestCancel context.CancelFunc
+
+	refreshMu           sync.Mutex
+	refreshingGroups    map[int64]bool
+	autoUpdateAttemptMs map[int64]int64
 
 	clientsMu sync.RWMutex
 	clients   map[*clientConn]struct{}
@@ -147,9 +154,11 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 		rules:           rsm,
 		winBridge:       winbridge.New(),
 		state:           model.StateStopped,
-		activeProfileID: -1,
-		clients:         make(map[*clientConn]struct{}),
-		stopCh:          make(chan struct{}),
+		activeProfileID:     -1,
+		refreshingGroups:    make(map[int64]bool),
+		autoUpdateAttemptMs: make(map[int64]int64),
+		clients:             make(map[*clientConn]struct{}),
+		stopCh:              make(chan struct{}),
 	}
 
 	eng.LogHub().SetListener(func(entry model.CoreLogEntry) {
@@ -157,6 +166,7 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 	})
 
 	go srv.monitorLoop()
+	go srv.autoUpdateLoop()
 	return srv, nil
 }
 
@@ -653,6 +663,9 @@ func (s *Server) startCoreLocked() error {
 
 	s.state = model.StateRunning
 	s.tunActive = settings.TunEnabled
+	s.activeConfigJSON = built.ConfigJSON
+	s.activeWinBridge = useWinBridge
+	s.activeSysProxy = settings.SystemProxyEnabled
 	s.connectedSinceMs = model.NowMs()
 	if isDirect {
 		s.activeProfileID = -1
@@ -687,6 +700,9 @@ func (s *Server) stopCore() error {
 	err := s.engine.Stop()
 	s.state = model.StateStopped
 	s.tunActive = false
+	s.activeConfigJSON = ""
+	s.activeWinBridge = false
+	s.activeSysProxy = false
 	s.connectedSinceMs = 0
 	s.broadcast("event/coreState", s.currentStatus())
 	return err
@@ -699,6 +715,81 @@ func (s *Server) reloadCoreIfRunning() error {
 		return nil
 	}
 	return s.startCoreLocked()
+}
+
+// reloadCoreIfRunningIfChanged rebuilds the effective runtime config without stopping the live core;
+// if the compiled sing-box JSON and system/bridge modes are identical, active connections remain
+// completely untouched. When the effective config did change, it validates the candidate config first
+// so a broken candidate never tears down a healthy running core.
+func (s *Server) reloadCoreIfRunningIfChanged() (bool, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.state != model.StateRunning {
+		return false, nil
+	}
+
+	settings := s.store.Settings()
+	isDirect := strings.EqualFold(settings.OutboundMode, "DIRECT")
+	var prof model.ProxyProfile
+	var hasProf bool
+	if !isDirect {
+		prof, hasProf = s.store.GetProfile(settings.SelectedProfileId)
+		if !hasProf {
+			all := s.store.Profiles()
+			if len(all) > 0 {
+				prof = all[0]
+				hasProf = true
+				_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+					st.SelectedProfileId = prof.ID
+					st.SelectedGroupId = prof.GroupID
+				})
+				settings = s.store.Settings()
+			}
+		}
+		if !hasProf {
+			return false, fmt.Errorf("no proxy node selected for running core")
+		}
+	}
+
+	useWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
+	coreSettings := s.resolveTunPerApp(settings)
+	if useWinBridge {
+		coreSettings.PerAppEnabled = false
+	}
+	activeID := int64(-1)
+	if !isDirect {
+		activeID = prof.ID
+	}
+	built, err := s.buildActiveRuntimeWithOverrides(activeID, coreSettings, settings.OverrideJson)
+	if err != nil {
+		return false, err
+	}
+
+	if s.activeConfigJSON != "" &&
+		built.ConfigJSON == s.activeConfigJSON &&
+		useWinBridge == s.activeWinBridge &&
+		settings.SystemProxyEnabled == s.activeSysProxy {
+		s.engine.SetPrimaryTag(built.PrimaryTag)
+		if len(built.DesiredSelections) > 0 {
+			s.engine.ApplySelections(built.DesiredSelections)
+		}
+		if isDirect {
+			s.activeProfileID = -1
+			s.activeProfile = "Direct"
+		} else {
+			s.activeProfileID = prof.ID
+			s.activeProfile = prof.Name
+		}
+		return false, nil
+	}
+
+	if err := s.engine.CheckConfig(built.ConfigJSON); err != nil {
+		return false, fmt.Errorf("updated config validation failed: %w", err)
+	}
+	if err := s.startCoreLocked(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error) {
@@ -1045,14 +1136,21 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 
 	case "subscription/add":
 		var p struct {
-			URL        string `json:"url"`
-			Name       string `json:"name"`
-			ImportMode string `json:"importMode"`
+			URL                  string `json:"url"`
+			Name                 string `json:"name"`
+			ImportMode           string `json:"importMode"`
+			UserAgent            string `json:"userAgent"`
+			AutoUpdate           *bool  `json:"autoUpdate"`
+			AutoUpdateIntervalHr int    `json:"autoUpdateIntervalHr"`
 		}
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
-		return s.importSubscriptionURLWithMode(p.URL, p.Name, p.ImportMode)
+		autoUpdate := true
+		if p.AutoUpdate != nil {
+			autoUpdate = *p.AutoUpdate
+		}
+		return s.importSubscriptionURLWithOptions(p.URL, p.Name, p.ImportMode, p.UserAgent, autoUpdate, p.AutoUpdateIntervalHr)
 
 	case "subscription/importRaw":
 		var p struct {
@@ -1080,7 +1178,9 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(context.Background(), grp, p.Content, 0)
+		applyCtx, applyCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(applyCtx, grp, p.Content, 0, false, nil)
+		applyCancel()
 		if !handled || fErr != nil {
 			if fErr != nil {
 				_ = s.store.DeleteGroup(grp.ID)
@@ -1125,11 +1225,22 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
+		p.UserAgent = parser.NormalizeStoredUserAgent(p.UserAgent)
+		if p.AutoUpdateIntervalHr < 1 {
+			p.AutoUpdateIntervalHr = 24
+		} else if p.AutoUpdateIntervalHr > 720 {
+			p.AutoUpdateIntervalHr = 720
+		}
 		var err error
 		if p.ID <= 0 {
 			_, err = s.store.CreateGroup(p)
 		} else {
 			_, err = s.store.UpdateGroup(p)
+			if err == nil && p.AutoUpdate {
+				s.refreshMu.Lock()
+				delete(s.autoUpdateAttemptMs, p.ID)
+				s.refreshMu.Unlock()
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -1659,31 +1770,61 @@ func (s *Server) handleSyncPull() (any, error) {
 }
 
 func (s *Server) importSubscriptionURL(rawURL, customName string) (any, error) {
-	return s.importSubscriptionURLWithMode(rawURL, customName, "NODES_ONLY")
+	return s.importSubscriptionURLWithOptions(rawURL, customName, "NODES_ONLY", "", true, 24)
 }
 
 func (s *Server) importSubscriptionURLWithMode(rawURL, customName, importMode string) (any, error) {
+	return s.importSubscriptionURLWithOptions(rawURL, customName, importMode, "", true, 24)
+}
+
+func normalizeImportMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "FULL_CONFIG") {
+		return "FULL_CONFIG"
+	}
+	return "NODES_ONLY"
+}
+
+func (s *Server) fetchSubscriptionWithFallback(
+	rawURL string,
+	proxyPort int,
+	userAgent string,
+	allowFullConfig bool,
+) (*parser.SubscriptionFetchResult, error) {
+	primaryCtx, primaryCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	res, err := parser.FetchSubscriptionWithOptions(primaryCtx, rawURL, proxyPort, userAgent, allowFullConfig)
+	primaryCancel()
+	if err != nil && proxyPort > 0 {
+		// Use a fresh context so the direct fallback is never poisoned by an expired proxy timeout.
+		directCtx, directCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		res, err = parser.FetchSubscriptionWithOptions(directCtx, rawURL, 0, userAgent, allowFullConfig)
+		directCancel()
+	}
+	return res, err
+}
+
+func (s *Server) importSubscriptionURLWithOptions(
+	rawURL, customName, importMode, userAgent string,
+	autoUpdate bool,
+	autoUpdateIntervalHr int,
+) (any, error) {
 	settings := s.store.Settings()
 	proxyPort := 0
 	if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
 		proxyPort = settings.MixedPort
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	res, err := parser.FetchSubscription(ctx, rawURL, proxyPort)
-	if err != nil && proxyPort > 0 {
-		// Fallback to direct if current proxy cannot reach subscription host
-		res, err = parser.FetchSubscription(ctx, rawURL, 0)
+	mode := normalizeImportMode(importMode)
+	cleanUA := parser.NormalizeStoredUserAgent(userAgent)
+	if autoUpdateIntervalHr < 1 {
+		autoUpdateIntervalHr = 24
+	} else if autoUpdateIntervalHr > 720 {
+		autoUpdateIntervalHr = 720
 	}
+
+	res, err := s.fetchSubscriptionWithFallback(rawURL, proxyPort, cleanUA, mode == "FULL_CONFIG")
 	if err != nil {
 		return nil, err
 	}
 
-	mode := strings.ToUpper(strings.TrimSpace(importMode))
-	if mode != "FULL_CONFIG" {
-		mode = "NODES_ONLY"
-	}
 	name := strings.TrimSpace(customName)
 	if name == "" {
 		name = res.Title
@@ -1692,8 +1833,9 @@ func (s *Server) importSubscriptionURLWithMode(rawURL, customName, importMode st
 		Name:                 name,
 		Type:                 model.GroupSubscription,
 		SubscriptionUrl:      strings.TrimSpace(rawURL),
-		AutoUpdate:           true,
-		AutoUpdateIntervalHr: 24,
+		UserAgent:            cleanUA,
+		AutoUpdate:           autoUpdate,
+		AutoUpdateIntervalHr: autoUpdateIntervalHr,
 		LastUpdatedMs:        model.NowMs(),
 		UploadBytes:          res.UserInfo.Upload,
 		DownloadBytes:        res.UserInfo.Download,
@@ -1706,8 +1848,11 @@ func (s *Server) importSubscriptionURLWithMode(rawURL, customName, importMode st
 	}
 
 	if mode == "FULL_CONFIG" {
-		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(ctx, grp, res.RawBody, proxyPort)
+		applyCtx, applyCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(applyCtx, grp, res.RawBody, proxyPort, false, nil)
+		applyCancel()
 		if fErr != nil {
+			_ = s.store.DeleteGroup(grp.ID)
 			return nil, fErr
 		}
 		if handled && count > 0 {
@@ -1722,6 +1867,10 @@ func (s *Server) importSubscriptionURLWithMode(rawURL, customName, importMode st
 		}
 	}
 
+	if len(res.Proxies) == 0 {
+		_ = s.store.DeleteGroup(grp.ID)
+		return nil, fmt.Errorf("no valid proxy nodes found in subscription")
+	}
 	profiles := make([]model.ProxyProfile, 0, len(res.Proxies))
 	for _, p := range res.Proxies {
 		profiles = append(profiles, model.ProxyProfile{
@@ -1733,6 +1882,7 @@ func (s *Server) importSubscriptionURLWithMode(rawURL, customName, importMode st
 	}
 	added, err := s.store.ReplaceGroupProfiles(grp.ID, profiles)
 	if err != nil {
+		_ = s.store.DeleteGroup(grp.ID)
 		return nil, err
 	}
 	_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
@@ -1743,39 +1893,104 @@ func (s *Server) importSubscriptionURLWithMode(rawURL, customName, importMode st
 }
 
 func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
+	s.refreshMu.Lock()
+	if s.refreshingGroups[grp.ID] {
+		s.refreshMu.Unlock()
+		return nil, fmt.Errorf("subscription is already refreshing")
+	}
+	s.refreshingGroups[grp.ID] = true
+	s.refreshMu.Unlock()
+	defer func() {
+		s.refreshMu.Lock()
+		delete(s.refreshingGroups, grp.ID)
+		s.refreshMu.Unlock()
+	}()
+
+	latestAtStart, ok := s.store.GetGroup(grp.ID)
+	if !ok {
+		return nil, fmt.Errorf("subscription group not found")
+	}
+	grp = latestAtStart
+	reqURL := strings.TrimSpace(grp.SubscriptionUrl)
+	reqUA := parser.NormalizeStoredUserAgent(grp.UserAgent)
+	reqMode := normalizeImportMode(grp.ImportMode)
+	if reqURL == "" {
+		return nil, fmt.Errorf("subscription URL is empty")
+	}
+
 	settings := s.store.Settings()
 	proxyPort := 0
 	if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
 		proxyPort = settings.MixedPort
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	isFullMode := reqMode == "FULL_CONFIG"
 
-	res, err := parser.FetchSubscription(ctx, grp.SubscriptionUrl, proxyPort)
-	if err != nil && proxyPort > 0 {
-		res, err = parser.FetchSubscription(ctx, grp.SubscriptionUrl, 0)
-	}
+	res, err := s.fetchSubscriptionWithFallback(reqURL, proxyPort, reqUA, isFullMode)
 	if err != nil {
 		return nil, err
 	}
 
-	grp.LastUpdatedMs = model.NowMs()
-	grp.UploadBytes = res.UserInfo.Upload
-	grp.DownloadBytes = res.UserInfo.Download
-	grp.TotalBytes = res.UserInfo.Total
-	grp.ExpireMs = res.UserInfo.ExpireMs
-	if _, err := s.store.UpdateGroup(grp); err != nil {
+	// Re-read latest group row before applying so we never overwrite a group whose URL, UA, or import mode
+	// was changed (or deleted) while the network fetch was in flight.
+	verifyGroupUnchanged := func() (model.ProxyGroup, error) {
+		latest, exists := s.store.GetGroup(grp.ID)
+		if !exists {
+			return model.ProxyGroup{}, fmt.Errorf("subscription group was deleted during refresh")
+		}
+		if strings.TrimSpace(latest.SubscriptionUrl) != reqURL ||
+			parser.NormalizeStoredUserAgent(latest.UserAgent) != reqUA ||
+			normalizeImportMode(latest.ImportMode) != reqMode {
+			return model.ProxyGroup{}, fmt.Errorf("subscription settings changed during refresh; stale response discarded")
+		}
+		return latest, nil
+	}
+
+	latest, err := verifyGroupUnchanged()
+	if err != nil {
 		return nil, err
 	}
 
-	if strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
-		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(ctx, grp, res.RawBody, proxyPort)
+	applyFreshMeta := func() error {
+		metaGrp, mErr := verifyGroupUnchanged()
+		if mErr != nil {
+			return mErr
+		}
+		metaGrp.LastUpdatedMs = model.NowMs()
+		if res.UserInfo.Total > 0 || res.UserInfo.Upload > 0 || res.UserInfo.Download > 0 || res.UserInfo.ExpireMs > 0 {
+			metaGrp.UploadBytes = res.UserInfo.Upload
+			metaGrp.DownloadBytes = res.UserInfo.Download
+			metaGrp.TotalBytes = res.UserInfo.Total
+			metaGrp.ExpireMs = res.UserInfo.ExpireMs
+		}
+		_, uErr := s.store.UpdateGroup(metaGrp)
+		return uErr
+	}
+
+	if isFullMode {
+		applyCtx, applyCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(
+			applyCtx,
+			latest,
+			res.RawBody,
+			proxyPort,
+			true,
+			func() error {
+				_, vErr := verifyGroupUnchanged()
+				return vErr
+			},
+		)
+		applyCancel()
 		if fErr != nil {
 			return nil, fErr
 		}
 		if handled && (count > 0 || pgCount > 0) {
-			if s.engine.IsRunning() && settings.SelectedGroupId == grp.ID {
-				_ = s.reloadCoreIfRunning()
+			if err := applyFreshMeta(); err != nil {
+				return nil, err
+			}
+			if s.engine.IsRunning() {
+				if _, reloadErr := s.reloadCoreIfRunningIfChanged(); reloadErr != nil {
+					return nil, fmt.Errorf("subscription updated (%d nodes), but failed to reload running core: %w", count, reloadErr)
+				}
 			}
 			return map[string]any{"count": count, "pgCount": pgCount, "ruleCount": ruleCount, "warnings": warnings, "state": s.stateSnapshot()}, nil
 		}
@@ -1784,17 +1999,106 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 	profiles := make([]model.ProxyProfile, 0, len(res.Proxies))
 	for _, p := range res.Proxies {
 		profiles = append(profiles, model.ProxyProfile{
-			GroupID:  grp.ID,
+			GroupID:  latest.ID,
 			Name:     p.Name,
 			Protocol: p.Config.Protocol,
 			Config:   p.Config,
 		})
 	}
-	added, err := s.store.ReplaceGroupProfiles(grp.ID, profiles)
-	if err != nil {
+	existingProfiles := s.groupProfiles(latest.ID)
+	count := len(existingProfiles)
+	if !profilesContentEqual(existingProfiles, profiles) {
+		added, err := s.store.ReplaceGroupProfiles(latest.ID, profiles)
+		if err != nil {
+			return nil, err
+		}
+		count = len(added)
+	}
+	if err := applyFreshMeta(); err != nil {
 		return nil, err
 	}
-	return map[string]any{"count": len(added), "state": s.stateSnapshot()}, nil
+	if s.engine.IsRunning() {
+		if _, reloadErr := s.reloadCoreIfRunningIfChanged(); reloadErr != nil {
+			return nil, fmt.Errorf("subscription updated (%d nodes), but failed to reload running core: %w", count, reloadErr)
+		}
+	}
+	return map[string]any{"count": count, "state": s.stateSnapshot()}, nil
+}
+
+const autoUpdateFailureBackoffMs = int64(15 * 60 * 1000)
+
+func isGroupDueForAutoUpdate(g model.ProxyGroup, nowMs, lastAttemptMs int64) bool {
+	if g.Type != model.GroupSubscription || !g.AutoUpdate || strings.TrimSpace(g.SubscriptionUrl) == "" {
+		return false
+	}
+	if lastAttemptMs > 0 && nowMs-lastAttemptMs < autoUpdateFailureBackoffMs {
+		return false
+	}
+	hours := g.AutoUpdateIntervalHr
+	if hours < 1 {
+		hours = 1
+	} else if hours > 720 {
+		hours = 720
+	}
+	intervalMs := int64(hours) * 3_600_000
+	return nowMs-g.LastUpdatedMs >= intervalMs
+}
+
+func (s *Server) autoUpdateLoop() {
+	initTimer := time.NewTimer(10 * time.Second)
+	defer initTimer.Stop()
+	select {
+	case <-s.stopCh:
+		return
+	case <-initTimer.C:
+	}
+
+	s.checkAndAutoUpdateDueSubscriptions()
+
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.checkAndAutoUpdateDueSubscriptions()
+		}
+	}
+}
+
+func (s *Server) checkAndAutoUpdateDueSubscriptions() int {
+	nowMs := model.NowMs()
+	groups := s.store.Groups()
+	var due []model.ProxyGroup
+	s.refreshMu.Lock()
+	for _, g := range groups {
+		if isGroupDueForAutoUpdate(g, nowMs, s.autoUpdateAttemptMs[g.ID]) {
+			due = append(due, g)
+		}
+	}
+	s.refreshMu.Unlock()
+
+	updated := 0
+	for _, g := range due {
+		select {
+		case <-s.stopCh:
+			return updated
+		default:
+		}
+		s.refreshMu.Lock()
+		s.autoUpdateAttemptMs[g.ID] = model.NowMs()
+		s.refreshMu.Unlock()
+		if _, err := s.refreshSubscriptionGroup(g); err == nil {
+			updated++
+		} else if s.engine != nil {
+			s.engine.LogHub().AppendSystem(3, fmt.Sprintf("auto-update subscription %q failed: %v", g.Name, err))
+		}
+	}
+	if updated > 0 {
+		s.broadcast("event/stateSync", s.stateSnapshot())
+	}
+	return updated
 }
 
 func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {

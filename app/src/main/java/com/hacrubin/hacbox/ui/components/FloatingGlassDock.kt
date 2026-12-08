@@ -91,7 +91,7 @@ fun FloatingGlassNavigationDock(
             backgroundColor = surfaces.card,
             tint = HazeTint(surfaces.glassFill),
             fallbackTint = HazeTint(
-                if (surfaces.isDark) Color(0xF2262628) else surfaces.card.copy(alpha = 0.93f),
+                if (surfaces.isDark) Color(0xEB222226) else Color(0xEAFFFFFF),
             ),
             blurRadius = 24.dp,
             noiseFactor = 0f,

@@ -726,7 +726,7 @@ object SingBoxConfigBuilder {
         detour: String?,
         bootstrapResolver: String = "dns-local",
     ): JsonObject {
-        val value = raw.trim().ifBlank { "https://223.5.5.5/dns-query" }
+        val value = raw.trim().substringBefore('#').trim().ifBlank { "https://223.5.5.5/dns-query" }
         return buildJsonObject {
             put("tag", tag)
             var serverHost = ""
@@ -734,14 +734,22 @@ object SingBoxConfigBuilder {
                 value.equals("local", ignoreCase = true) -> {
                     put("type", "local")
                 }
-                value.startsWith("https://", ignoreCase = true) -> {
+                value.startsWith("https://", ignoreCase = true) || value.startsWith("h3://", ignoreCase = true) -> {
                     val uri = runCatching { URI(value) }.getOrNull()
                     serverHost = uri?.host ?: "1.1.1.1"
-                    put("type", "https")
+                    put("type", if (value.startsWith("h3://", ignoreCase = true)) "h3" else "https")
                     put("server", serverHost)
                     put("server_port", if ((uri?.port ?: -1) > 0) uri!!.port else 443)
-                    val path = uri?.rawPath?.takeIf { it.isNotBlank() } ?: "/dns-query"
-                    put("path", path)
+                    val basePath = uri?.rawPath?.takeIf { it.isNotBlank() } ?: "/dns-query"
+                    val fullPath = if (!uri?.rawQuery.isNullOrBlank()) "$basePath?${uri!!.rawQuery}" else basePath
+                    put("path", fullPath)
+                }
+                value.startsWith("quic://", ignoreCase = true) -> {
+                    val uri = runCatching { URI(value) }.getOrNull()
+                    serverHost = uri?.host ?: "1.1.1.1"
+                    put("type", "quic")
+                    put("server", serverHost)
+                    put("server_port", if ((uri?.port ?: -1) > 0) uri!!.port else 853)
                 }
                 value.startsWith("tls://", ignoreCase = true) -> {
                     val uri = runCatching { URI(value) }.getOrNull()
@@ -759,8 +767,18 @@ object SingBoxConfigBuilder {
                 }
                 else -> {
                     val clean = value.removePrefix("udp://").substringBefore("/")
-                    val host = clean.substringBefore(":").ifBlank { "223.5.5.5" }
-                    val port = clean.substringAfter(":", "").toIntOrNull()
+                    val host: String
+                    val port: Int?
+                    if (clean.startsWith("[") && clean.contains("]")) {
+                        host = clean.substringAfter('[').substringBefore(']').ifBlank { "223.5.5.5" }
+                        port = clean.substringAfter("]:", "").toIntOrNull()
+                    } else if (clean.count { it == ':' } == 1) {
+                        host = clean.substringBefore(":").ifBlank { "223.5.5.5" }
+                        port = clean.substringAfter(":", "").toIntOrNull()
+                    } else {
+                        host = clean.ifBlank { "223.5.5.5" }
+                        port = null
+                    }
                     serverHost = host
                     put("type", "udp")
                     put("server", host)

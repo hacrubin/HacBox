@@ -1539,4 +1539,71 @@ class ParserAndBuilderTest {
         assertFalse(ShareLinkParser.parseLine(conflictB64)!!.config.allowInsecure)
         assertTrue(ShareLinkParser.parseLine("vmess://11111111-2222-3333-4444-555555555555@198.51.100.94:443?tls=tls&skip-cert-verify=true#SingleTrue")!!.config.allowInsecure)
     }
+
+    @Test
+    fun parseClashXhttpExtraMergesSiblingFieldsAndRejectsRoutingOnlyInSubscriptionFetch() {
+        val yaml = """
+            proxies:
+              - name: XHTTP-Merge-Map
+                type: vless
+                server: xh.example.com
+                port: 443
+                uuid: 11111111-2222-3333-4444-555555555555
+                tls: true
+                network: xhttp
+                xhttp-opts:
+                  path: /xh
+                  mode: packet-up
+                  x-padding-bytes: "100-200"
+                  no-grpc-header: true
+                  headers:
+                    Host: cdn.example.com
+                    X-Sibling: keep-me
+                    X-Overlap: from-sibling
+                  extra:
+                    scMaxEachPostBytes: "500000"
+                    headers:
+                      X-Overlap: from-extra
+                      X-Extra-Only: extra-val
+              - name: XHTTP-Merge-JsonString
+                type: vless
+                server: xh2.example.com
+                port: 443
+                uuid: 11111111-2222-3333-4444-555555555555
+                tls: true
+                network: xhttp
+                xhttp-opts:
+                  path: /xh2
+                  x-padding-bytes: "200-400"
+                  headers:
+                    Host: cdn2.example.com
+                    X-Custom: hello
+                  extra: '{"scMinPostsIntervalMs":"30"}'
+        """.trimIndent()
+        val parsed = SubscriptionParser.parseContent(yaml)
+        assertEquals(2, parsed.size)
+        assertEquals("cdn.example.com", parsed[0].config.transportHost)
+        val ex1 = json.parseToJsonElement(parsed[0].config.xhttpExtra).jsonObject
+        assertEquals("100-200", ex1["xPaddingBytes"]!!.jsonPrimitive.content)
+        assertEquals("true", ex1["noGRPCHeader"]!!.jsonPrimitive.content)
+        assertEquals("500000", ex1["scMaxEachPostBytes"]!!.jsonPrimitive.content)
+        val hdrs1 = ex1["headers"]!!.jsonObject
+        assertEquals("keep-me", hdrs1["X-Sibling"]!!.jsonPrimitive.content)
+        assertEquals("from-extra", hdrs1["X-Overlap"]!!.jsonPrimitive.content)
+        assertEquals("extra-val", hdrs1["X-Extra-Only"]!!.jsonPrimitive.content)
+        assertFalse(hdrs1.containsKey("Host"))
+
+        val ex2 = json.parseToJsonElement(parsed[1].config.xhttpExtra).jsonObject
+        assertEquals("200-400", ex2["xPaddingBytes"]!!.jsonPrimitive.content)
+        assertEquals("30", ex2["scMinPostsIntervalMs"]!!.jsonPrimitive.content)
+        assertEquals("hello", ex2["headers"]!!.jsonObject["X-Custom"]!!.jsonPrimitive.content)
+
+        // Routing-only sing-box JSON is rejected when nodesOnly=true (used by subscription fetch),
+        // while manual custom config import (nodesOnly=false) still allows importing it.
+        val routingOnly = """{"outbounds":[{"type":"selector","tag":"proxy","outbounds":["auto"]},{"type":"direct","tag":"direct"}]}"""
+        assertTrue(SubscriptionParser.parseContent(routingOnly, "Sub", nodesOnly = true).isEmpty())
+        val manual = SubscriptionParser.parseContent(routingOnly, "Custom", nodesOnly = false)
+        assertEquals(1, manual.size)
+        assertEquals(ProxyProtocol.CUSTOM, manual[0].config.protocol)
+    }
 }

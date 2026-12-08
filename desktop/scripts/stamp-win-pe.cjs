@@ -27,7 +27,7 @@ function readDesktopMeta(desktopDir) {
         ? pkg.author.name.trim()
         : 'hacrubin'
   const productName = (pkg.productName || 'HacBox').trim()
-  const version = String(pkg.version || '0.0.0').trim()
+  const version = String(pkg.displayVersion || pkg.version || '0.0.0').trim()
 
   let copyright = `Copyright © ${new Date().getFullYear()} ${authorName || productName}`
   const builderCfgPath = path.join(desktopDir, 'electron-builder.yml')

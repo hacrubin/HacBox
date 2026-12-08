@@ -69,6 +69,7 @@ fun DashboardScreen(
     hazeState: HazeState = remember { HazeState() },
     hazeSourceKey: Any? = "tab_dashboard",
     isActiveTab: Boolean = true,
+    isHazeActive: Boolean = isActiveTab,
     onToggleCore: () -> Unit,
     onSelectOutboundMode: (OutboundMode) -> Unit,
     onTestSelectedProfile: (ProxyProfileEntity) -> Unit,
@@ -97,7 +98,7 @@ fun DashboardScreen(
                 .fillMaxSize()
                 .background(surfaces.page)
                 .then(
-                    if (isActiveTab) {
+                    if (isHazeActive) {
                         Modifier.hazeSource(state = headerHazeState, key = hazeSourceKey)
                     } else {
                         Modifier
@@ -184,7 +185,7 @@ fun DashboardScreen(
         PrismFloatingHeader(
             hazeState = headerHazeState,
             hazeSourceKey = hazeSourceKey,
-            blurAllowed = isActiveTab && headerNeedsBlur,
+            blurAllowed = isHazeActive && headerNeedsBlur,
             modifier = Modifier.align(Alignment.TopCenter),
             leading = {
                 HacBoxAppIcon(

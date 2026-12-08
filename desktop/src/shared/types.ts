@@ -129,6 +129,7 @@ export interface ProxyGroup {
   name: string
   type: GroupType
   subscriptionUrl?: string
+  userAgent?: string
   autoUpdate: boolean
   autoUpdateIntervalHr: number
   lastUpdatedMs: number

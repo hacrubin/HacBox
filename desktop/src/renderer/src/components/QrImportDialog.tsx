@@ -10,6 +10,12 @@ interface QrImportDialogProps {
   onDecoded: (text: string) => Promise<void> | void
 }
 
+type QrStage = 'idle' | 'reading' | 'decoding' | 'importing'
+
+function nextPaint(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()))
+}
+
 async function decodeImageSource(img: HTMLImageElement): Promise<string | null> {
   const natW = img.naturalWidth || img.width
   const natH = img.naturalHeight || img.height
@@ -31,11 +37,12 @@ async function decodeImageSource(img: HTMLImageElement): Promise<string | null> 
     return text || null
   }
 
-  // Fast pass capped at 1600px, then high-res 2600px fallback for tall screenshots with small QR codes
-  const first = runPass(1600)
+  // Fast 1200px pass first for instant response; only run 2200px fallback on high-res screenshots if needed.
+  const first = runPass(1200)
   if (first) return first
-  if (Math.max(natW, natH) > 1600) {
-    const second = runPass(2600)
+  if (Math.max(natW, natH) > 1200) {
+    await nextPaint()
+    const second = runPass(2200)
     if (second) return second
   }
   return null
@@ -53,7 +60,7 @@ function loadImageFromUrl(src: string): Promise<HTMLImageElement> {
 export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish, onClose, onDecoded }) => {
   const [mode, setMode] = useState<'image' | 'camera'>('image')
   const [dragOver, setDragOver] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [stage, setStage] = useState<QrStage>('idle')
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [cameraReady, setCameraReady] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -61,40 +68,59 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const handledRef = useRef(false)
 
+  const busy = stage !== 'idle'
+
+  const formatImportError = useCallback(
+    (err: unknown) => {
+      const raw = err instanceof Error ? err.message : String(err || '')
+      const cleaned = raw.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '').trim()
+      if (!cleaned) return isEnglish ? 'Import failed' : '导入失败'
+      if (/context deadline exceeded|timeout|timed out/i.test(cleaned)) {
+        return isEnglish
+          ? 'Connection timed out — please check the subscription URL or network'
+          : '连接订阅超时，请检查链接可用性或当前网络'
+      }
+      return cleaned
+    },
+    [isEnglish]
+  )
+
   const handlePayload = useCallback(
     async (text: string) => {
       if (handledRef.current) return
       handledRef.current = true
-      setBusy(true)
+      setStage('importing')
+      await nextPaint()
       try {
         await onDecoded(text)
         onClose()
       } catch (err) {
         handledRef.current = false
-        setErrorMsg((err as Error).message || (isEnglish ? 'Import failed' : '导入失败'))
+        setErrorMsg(formatImportError(err))
       } finally {
-        setBusy(false)
+        setStage('idle')
       }
     },
-    [onDecoded, onClose, isEnglish]
+    [onDecoded, onClose, formatImportError]
   )
 
   const decodeDataUrl = useCallback(
     async (dataUrl: string) => {
-      setBusy(true)
+      setStage('decoding')
       setErrorMsg(null)
+      await nextPaint()
       try {
         const img = await loadImageFromUrl(dataUrl)
         const text = await decodeImageSource(img)
         if (!text) {
           setErrorMsg(isEnglish ? 'No QR code found in the image' : '未在图片中识别到二维码')
+          setStage('idle')
           return
         }
         await handlePayload(text)
       } catch {
         setErrorMsg(isEnglish ? 'Failed to read selected image' : '无法读取所选图片')
-      } finally {
-        setBusy(false)
+        setStage('idle')
       }
     },
     [handlePayload, isEnglish]
@@ -113,39 +139,39 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
   )
 
   const handlePasteClipboardImage = useCallback(async () => {
+    if (busy) return
     setErrorMsg(null)
+    setStage('reading')
+    await nextPaint()
     try {
       const dataUrl = await window.hacbox.readClipboardImage()
       if (!dataUrl) {
-        setErrorMsg(
-          isEnglish
-            ? 'No image in clipboard — take a screenshot or copy a QR image first'
-            : '剪贴板中没有图片，请先截图或复制二维码图片'
-        )
+        setErrorMsg(isEnglish ? 'No image in clipboard' : '剪贴板中没有图片')
+        setStage('idle')
         return
       }
       await decodeDataUrl(dataUrl)
     } catch {
       setErrorMsg(isEnglish ? 'Failed to read clipboard image' : '读取剪贴板图片失败')
+      setStage('idle')
     }
-  }, [decodeDataUrl, isEnglish])
+  }, [busy, decodeDataUrl, isEnglish])
 
-  // Reset state whenever dialog opens
   useEffect(() => {
     if (open) {
       handledRef.current = false
       setErrorMsg(null)
-      setBusy(false)
+      setStage('idle')
       setDragOver(false)
       setMode('image')
       setCameraReady(false)
     }
   }, [open])
 
-  // Support Ctrl+V pasting a QR screenshot directly while the dialog is open
   useEffect(() => {
     if (!open || mode !== 'image') return
     const onPaste = (e: ClipboardEvent) => {
+      if (busy) return
       const items = e.clipboardData?.items
       if (items) {
         for (const item of Array.from(items)) {
@@ -163,9 +189,8 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
     }
     window.addEventListener('paste', onPaste)
     return () => window.removeEventListener('paste', onPaste)
-  }, [open, mode, decodeFile, handlePasteClipboardImage])
+  }, [open, mode, busy, decodeFile, handlePasteClipboardImage])
 
-  // Optional webcam live QR scan mode (auto-cleans tracks on close or mode change)
   useEffect(() => {
     if (!open || mode !== 'camera') {
       setCameraReady(false)
@@ -179,7 +204,7 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
       setErrorMsg(null)
       setCameraReady(false)
       if (!navigator.mediaDevices?.getUserMedia) {
-        setErrorMsg(isEnglish ? 'Camera is not available on this device' : '当前设备不支持摄像头访问')
+        setErrorMsg(isEnglish ? 'Camera is not available on this device' : '当前设备不支持摄像头')
         return
       }
       try {
@@ -230,8 +255,8 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
         if (!cancelled) {
           setErrorMsg(
             isEnglish
-              ? 'Unable to access camera. You can still pick an image or paste a screenshot.'
-              : '无法打开摄像头（无设备或未授权），可切换到本机图片或剪贴板截图识别。'
+              ? 'Unable to access camera. Switch to Image mode instead.'
+              : '无法打开摄像头，可切换到图片识别。'
           )
         }
       }
@@ -245,21 +270,40 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
     }
   }, [open, mode, handlePayload, isEnglish])
 
+  const stageLabel =
+    stage === 'reading'
+      ? isEnglish
+        ? 'Reading clipboard…'
+        : '正在读取剪贴板…'
+      : stage === 'decoding'
+        ? isEnglish
+          ? 'Scanning QR code…'
+          : '正在识别二维码…'
+        : stage === 'importing'
+          ? isEnglish
+            ? 'Importing…'
+            : '正在导入…'
+          : isEnglish
+            ? 'Drop or click to choose QR image'
+            : '点击选择或拖拽二维码图片'
+
   return (
     <PrismDialog
       open={open}
-      title={isEnglish ? 'Scan / Import QR Code' : '二维码导入'}
+      title={isEnglish ? 'QR Import' : '扫码导入'}
       onClose={onClose}
-      widthClass="max-w-[460px]"
+      widthClass="max-w-[392px]"
     >
-      <div className="space-y-4">
+      <div className="space-y-3.5">
         <PrismSegmentedControl
+          fullWidth
           value={mode}
           options={[
-            { value: 'image', label: isEnglish ? 'Image / Clipboard' : '本机图片 / 剪贴板' },
-            { value: 'camera', label: isEnglish ? 'Camera Scan' : '摄像头扫码' }
+            { value: 'image', label: isEnglish ? 'Image' : '图片' },
+            { value: 'camera', label: isEnglish ? 'Camera' : '摄像头' }
           ]}
           onChange={(v) => {
+            if (busy) return
             setErrorMsg(null)
             setMode(v as 'image' | 'camera')
           }}
@@ -281,18 +325,20 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
             <div
               onDragOver={(e) => {
                 e.preventDefault()
-                setDragOver(true)
+                if (!busy) setDragOver(true)
               }}
               onDragLeave={() => setDragOver(false)}
               onDrop={(e) => {
                 e.preventDefault()
                 setDragOver(false)
+                if (busy) return
                 const file = e.dataTransfer.files?.[0]
                 if (file) void decodeFile(file)
               }}
               onClick={() => !busy && fileInputRef.current?.click()}
-              className="rounded-[20px] px-5 py-9 text-center cursor-pointer transition-all duration-150"
+              className="rounded-[20px] px-5 py-7 text-center transition-all duration-150"
               style={{
+                cursor: busy ? 'default' : 'pointer',
                 backgroundColor: dragOver ? 'rgba(var(--hb-primary-rgb), 0.10)' : 'var(--hb-block)',
                 border: dragOver
                   ? '1.5px dashed var(--hb-primary)'
@@ -300,52 +346,48 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
               }}
             >
               <div
-                className="h-12 w-12 rounded-[15px] mx-auto mb-3 flex items-center justify-center"
+                className="h-11 w-11 rounded-[14px] mx-auto mb-2.5 flex items-center justify-center"
                 style={{
-                  backgroundColor: 'rgba(var(--hb-primary-rgb), 0.13)',
+                  backgroundColor: 'rgba(var(--hb-primary-rgb), 0.12)',
                   color: 'var(--hb-primary)'
                 }}
               >
-                <HacIcon glyph="QrCode" size={23} color="var(--hb-primary)" />
+                {busy ? (
+                  <span
+                    className="w-5 h-5 rounded-full border-2 animate-spin"
+                    style={{
+                      borderColor: 'rgba(var(--hb-primary-rgb), 0.25)',
+                      borderTopColor: 'var(--hb-primary)'
+                    }}
+                  />
+                ) : (
+                  <HacIcon glyph="QrCode" size={22} color="var(--hb-primary)" />
+                )}
               </div>
-              <div className="text-[14px] font-semibold">
-                {busy
-                  ? isEnglish
-                    ? 'Decoding QR code…'
-                    : '正在识别二维码…'
-                  : isEnglish
-                    ? 'Click or drop a QR code image here'
-                    : '点击选择图片，或直接拖拽二维码图片到此处'}
-              </div>
-              <div className="text-[12px] mt-1.5" style={{ color: 'var(--hb-text-muted)' }}>
-                {isEnglish
-                  ? 'Supports subscriptions, clash:// / sing-box:// links, share links, and Ctrl+V screenshots'
-                  : '支持订阅链接、节点分享链接、clash:// 与 sing-box:// 深链，支持 Ctrl+V 直接粘贴截图'}
-              </div>
+              <div className="text-[13.5px] font-semibold">{stageLabel}</div>
+              {!busy && (
+                <div className="text-[11.5px] mt-1" style={{ color: 'var(--hb-text-muted)' }}>
+                  {isEnglish ? 'Or press Ctrl+V to paste screenshot' : '支持 Ctrl+V 直接粘贴截图'}
+                </div>
+              )}
             </div>
 
-            <div className="flex items-center justify-between gap-2.5">
-              <PrismPillButton
-                className="flex-1"
-                glyph="Gallery"
-                disabled={busy}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                {isEnglish ? 'Choose Image' : '选择本机图片'}
-              </PrismPillButton>
-              <PrismPillButton
-                className="flex-1"
-                variant="primary"
-                glyph="Clipboard"
-                disabled={busy}
-                onClick={() => void handlePasteClipboardImage()}
-              >
-                {isEnglish ? 'Paste Screenshot' : '识别剪贴板图片'}
-              </PrismPillButton>
-            </div>
+            <PrismPillButton
+              className="w-full"
+              variant="primary"
+              glyph="Clipboard"
+              disabled={busy}
+              onClick={() => void handlePasteClipboardImage()}
+            >
+              {busy
+                ? stageLabel
+                : isEnglish
+                  ? 'Paste Clipboard Image'
+                  : '识别剪贴板图片'}
+            </PrismPillButton>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             <div className="relative rounded-[20px] overflow-hidden bg-[#0a0d14] aspect-[4/3] flex items-center justify-center">
               <video
                 ref={videoRef}
@@ -354,10 +396,9 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
                 className="w-full h-full object-cover transition-opacity duration-200"
                 style={{ opacity: cameraReady ? 1 : 0 }}
               />
-              {/* Continuous rounded-rect luminous Prism viewfinder frame */}
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                 <div
-                  className="w-[186px] h-[186px] rounded-[22px]"
+                  className="w-[176px] h-[176px] rounded-[22px]"
                   style={{
                     border: '2px solid rgba(var(--hb-primary-rgb), 0.92)',
                     boxShadow:
@@ -365,25 +406,26 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
                   }}
                 />
               </div>
-              {!cameraReady && !errorMsg && (
-                <div className="absolute text-[12.5px] text-white/75">
-                  {isEnglish ? 'Opening camera…' : '正在打开摄像头…'}
+              {(!cameraReady || busy) && !errorMsg && (
+                <div className="absolute flex items-center gap-2 rounded-full bg-black/55 px-3.5 py-1.5 text-[12px] text-white/90">
+                  <span className="w-3.5 h-3.5 rounded-full border-[1.8px] border-white/30 border-t-white animate-spin" />
+                  <span>
+                    {busy ? stageLabel : isEnglish ? 'Opening camera…' : '正在打开摄像头…'}
+                  </span>
                 </div>
               )}
             </div>
-            <div className="text-center text-[12px]" style={{ color: 'var(--hb-text-muted)' }}>
-              {isEnglish
-                ? 'Hold a QR code inside the rounded frame to import automatically'
-                : '将二维码对准圆角蓝框即可自动识别导入'}
+            <div className="text-center text-[11.5px]" style={{ color: 'var(--hb-text-muted)' }}>
+              {isEnglish ? 'Place QR code inside the frame' : '将二维码置于框内自动识别'}
             </div>
           </div>
         )}
 
         {errorMsg && (
           <div
-            className="rounded-[14px] px-3.5 py-2.5 text-[12.5px] font-medium"
+            className="rounded-[14px] px-3.5 py-2.5 text-[12px] leading-relaxed break-words"
             style={{
-              backgroundColor: 'rgba(239, 68, 68, 0.12)',
+              backgroundColor: 'rgba(255, 59, 48, 0.10)',
               color: 'var(--hb-red)'
             }}
           >

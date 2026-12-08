@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/baderror"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -174,10 +175,24 @@ func decideHTTPVersion(tlsConfig tls.Config, hasReality bool) string {
 		return "1.1"
 	}
 	alpn := tlsConfig.NextProtos()
-	if !hasReality && len(alpn) == 1 && strings.EqualFold(alpn[0], "h3") {
+	if len(alpn) == 0 {
+		return "2"
+	}
+	var hasH2, hasH3, hasH1 bool
+	for _, proto := range alpn {
+		switch strings.ToLower(strings.TrimSpace(proto)) {
+		case "h2":
+			hasH2 = true
+		case "h3":
+			hasH3 = true
+		case "http/1.1":
+			hasH1 = true
+		}
+	}
+	if !hasReality && hasH3 && !hasH2 && !hasH1 {
 		return "3"
 	}
-	if len(alpn) == 1 && strings.EqualFold(alpn[0], "http/1.1") {
+	if !hasH2 && (hasH1 || len(alpn) > 0) {
 		return "1.1"
 	}
 	return "2"
@@ -197,7 +212,7 @@ func NewClient(
 	var newTransport func() (*clientTransport, error)
 	switch httpVer {
 	case "3":
-		if tlsConfig != nil && len(tlsConfig.NextProtos()) == 0 {
+		if tlsConfig != nil {
 			tlsConfig.SetNextProtos([]string{"h3"})
 		}
 		newTransport = func() (*clientTransport, error) {
@@ -208,18 +223,26 @@ func NewClient(
 			return &clientTransport{rt: rt, closeIdle: idleFn, closeAll: closeFn}, nil
 		}
 	case "2":
-		if len(tlsConfig.NextProtos()) == 0 {
+		if tlsConfig != nil {
 			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
 		}
 		newTransport = func() (*clientTransport, error) {
 			tracker := newConnTracker()
 			tlsDialer := tls.NewDialer(&trackingDialer{Dialer: dialer, tracker: tracker}, tlsConfig)
 			h2 := &http2.Transport{
-				ReadIdleTimeout:    30 * time.Second,
-				PingTimeout:        15 * time.Second,
+				ReadIdleTimeout:    15 * time.Second,
+				PingTimeout:        5 * time.Second,
 				DisableCompression: true,
 				DialTLSContext: func(dialCtx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
-					return tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(dialCtx), serverAddr)
+					conn, err := tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(dialCtx), serverAddr)
+					if err != nil {
+						return nil, err
+					}
+					if negotiated := conn.ConnectionState().NegotiatedProtocol; negotiated != "" && negotiated != http2.NextProtoTLS {
+						_ = conn.Close()
+						return nil, E.New("xhttp h2: server negotiated ALPN ", negotiated, " instead of h2")
+					}
+					return conn, nil
 				},
 			}
 			return &clientTransport{
@@ -236,7 +259,7 @@ func NewClient(
 			}, nil
 		}
 	default:
-		if tlsConfig != nil && len(tlsConfig.NextProtos()) == 0 {
+		if tlsConfig != nil {
 			tlsConfig.SetNextProtos([]string{"http/1.1"})
 		}
 		newTransport = func() (*clientTransport, error) {
@@ -673,13 +696,14 @@ type splitConn struct {
 	cancel      context.CancelFunc
 	keepSession bool
 
-	readyOnce sync.Once
-	readyCh   chan struct{}
-	mu        sync.Mutex
-	reader    io.ReadCloser
-	readErr   error
-	closed    atomic.Bool
-	closeOnce sync.Once
+	readyOnce      sync.Once
+	readyCh        chan struct{}
+	mu             sync.Mutex
+	reader         io.ReadCloser
+	readErr        error
+	closed         atomic.Bool
+	closeWriteOnce sync.Once
+	closeOnce      sync.Once
 }
 
 func newSplitConn(client *Client, tr *clientTransport, writer io.WriteCloser, cancel context.CancelFunc, keepSession bool) *splitConn {
@@ -709,7 +733,7 @@ func (c *splitConn) setupDownlink(reader io.ReadCloser, err error) {
 		c.mu.Unlock()
 		close(c.readyCh)
 		if err != nil {
-			_ = c.writer.Close()
+			_ = c.CloseWrite()
 		}
 	})
 }
@@ -718,7 +742,7 @@ func (c *splitConn) failUplink(err error) {
 	if pu, ok := c.writer.(*packetUploader); ok {
 		pu.fail(err)
 	} else {
-		_ = c.writer.Close()
+		_ = c.CloseWrite()
 	}
 	c.setupDownlink(nil, err)
 	c.cancel()
@@ -731,12 +755,13 @@ func (c *splitConn) Read(p []byte) (int, error) {
 	err := c.readErr
 	c.mu.Unlock()
 	if err != nil {
-		return 0, err
+		return 0, baderror.WrapH2(err)
 	}
 	if reader == nil {
 		return 0, net.ErrClosed
 	}
-	return reader.Read(p)
+	n, err := reader.Read(p)
+	return n, baderror.WrapH2(err)
 }
 
 func (c *splitConn) Write(p []byte) (int, error) {
@@ -749,16 +774,26 @@ func (c *splitConn) Write(p []byte) (int, error) {
 		readErr := c.readErr
 		c.mu.Unlock()
 		if readErr != nil {
-			return n, readErr
+			return n, baderror.WrapH2(readErr)
 		}
 	}
-	return n, err
+	return n, baderror.WrapH2(err)
+}
+
+func (c *splitConn) CloseWrite() error {
+	var err error
+	c.closeWriteOnce.Do(func() {
+		if c.writer != nil {
+			err = c.writer.Close()
+		}
+	})
+	return err
 }
 
 func (c *splitConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		_ = c.writer.Close()
+		_ = c.CloseWrite()
 		c.cancel()
 		c.mu.Lock()
 		reader := c.reader
@@ -774,8 +809,9 @@ func (c *splitConn) Close() error {
 	return nil
 }
 
-func (c *splitConn) LocalAddr() net.Addr                { return M.Socksaddr{} }
-func (c *splitConn) RemoteAddr() net.Addr               { return c.client.serverAddr }
-func (c *splitConn) SetDeadline(time.Time) error        { return nil }
-func (c *splitConn) SetReadDeadline(time.Time) error    { return nil }
-func (c *splitConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *splitConn) LocalAddr() net.Addr              { return M.Socksaddr{} }
+func (c *splitConn) RemoteAddr() net.Addr             { return c.client.serverAddr }
+func (c *splitConn) SetDeadline(time.Time) error      { return os.ErrInvalid }
+func (c *splitConn) SetReadDeadline(time.Time) error  { return os.ErrInvalid }
+func (c *splitConn) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
+func (c *splitConn) NeedAdditionalReadDeadline() bool { return true }

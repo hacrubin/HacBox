@@ -10,6 +10,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,17 +28,22 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -84,6 +90,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
@@ -518,10 +525,14 @@ fun PrismDropdownRow(
             },
         )
         if (expanded) {
+            val density = LocalDensity.current
+            val menuOffset = remember(density) {
+                with(density) { IntOffset((-8).dp.roundToPx(), 48.dp.roundToPx()) }
+            }
             PrismPopoverMenu(
                 expanded = true,
                 onDismissRequest = { onExpandedChange(false) },
-                offset = IntOffset(-16, 124),
+                offset = menuOffset,
                 minWidth = 168.dp,
                 maxWidth = 248.dp,
                 actions = actions(),
@@ -1147,6 +1158,7 @@ fun <T> PrismSegmentedControl(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PrismTextField(
     value: String,
@@ -1160,15 +1172,26 @@ fun PrismTextField(
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
 ) {
     val surfaces = LocalPrismSurfaces.current
+    val density = LocalDensity.current
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    val imeBottom = WindowInsets.ime.getBottom(density)
     val borderColor by animateColorAsState(
         targetValue = if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
         animationSpec = tween(160),
         label = "inputBorder",
     )
 
-    Column(modifier = modifier) {
+    // Keep focused inputs smoothly scrolled above the soft keyboard as IME opens or resizes.
+    LaunchedEffect(focused, imeBottom) {
+        if (focused) {
+            delay(80L)
+            runCatching { bringIntoViewRequester.bringIntoView() }
+        }
+    }
+
+    Column(modifier = modifier.bringIntoViewRequester(bringIntoViewRequester)) {
         if (!label.isNullOrBlank()) {
             Text(
                 text = label,
@@ -1412,8 +1435,8 @@ fun PrismPopoverMenu(
         scope.launch {
             launch { cornerProgress.animateTo(0f, tween(90)) }
             openProgress.animateTo(0f, tween(115, easing = FastOutSlowInEasing))
-            onDismissRequest()
             after?.invoke()
+            onDismissRequest()
         }
     }
 
@@ -1715,11 +1738,13 @@ fun PrismDialog(
     onConfirm: () -> Unit = onDismiss,
     confirmEnabled: Boolean = true,
     actionMode: PrismDialogActionMode = PrismDialogActionMode.HEADER_CHECK,
+    scrollable: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val surfaces = LocalPrismSurfaces.current
     val view = LocalView.current
     val shape = RoundedCornerShape(26.dp)
+    val maxDialogHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.86f)
 
     Dialog(onDismissRequest = onDismiss) {
         val enterProgress = remember { Animatable(0f) }
@@ -1733,6 +1758,8 @@ fun PrismDialog(
             color = if (surfaces.isDark) Color(0xFF222224) else surfaces.card,
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = maxDialogHeight)
+                .imePadding()
                 .graphicsLayer {
                     val s = 0.93f + 0.07f * p
                     scaleX = s
@@ -1810,7 +1837,16 @@ fun PrismDialog(
                     }
                 }
                 Spacer(Modifier.height(14.dp))
-                content()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .let { base ->
+                            if (scrollable) base.verticalScroll(rememberScrollState()) else base
+                        },
+                ) {
+                    content()
+                }
                 if (actionMode == PrismDialogActionMode.FOOTER_CONFIRM) {
                     Spacer(Modifier.height(20.dp))
                     Row(

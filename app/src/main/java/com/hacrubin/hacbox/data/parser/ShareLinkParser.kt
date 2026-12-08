@@ -58,7 +58,7 @@ object ShareLinkParser {
         val security = query["security"]?.lowercase() ?: "none"
         val tlsEnabled = security == "tls" || security == "reality"
         val realityEnabled = security == "reality"
-        val type = query["type"]?.lowercase() ?: "tcp"
+        val type = (query["type"] ?: query["net"] ?: query["network"])?.lowercase() ?: "tcp"
         val rawFlow = query["flow"] ?: ""
         val normalizedFlow = if (rawFlow.contains("xtls-rprx-vision", ignoreCase = true)) "xtls-rprx-vision" else rawFlow
 
@@ -163,7 +163,7 @@ object ShareLinkParser {
                 serverPort = port,
                 uuid = percentDecode(uri.rawUserInfo),
                 security = query["encryption"] ?: "auto",
-                transport = normalizeTransport(query["type"] ?: "tcp"),
+                transport = normalizeTransport(query["type"] ?: query["net"] ?: query["network"] ?: "tcp"),
                 transportPath = query["path"] ?: "",
                 transportHost = query["host"] ?: "",
                 grpcServiceName = query["serviceName"] ?: query["service_name"] ?: "",
@@ -267,7 +267,7 @@ object ShareLinkParser {
                 server = host,
                 serverPort = port,
                 password = password,
-                transport = normalizeTransport(query["type"] ?: "tcp"),
+                transport = normalizeTransport(query["type"] ?: query["net"] ?: query["network"] ?: "tcp"),
                 transportPath = query["path"] ?: "",
                 transportHost = query["host"] ?: "",
                 grpcServiceName = query["serviceName"] ?: "",
@@ -736,7 +736,7 @@ object ShareLinkParser {
                 if (config.transportPath.isNotBlank()) params["path"] = config.transportPath
                 if (config.transportHost.isNotBlank()) params["host"] = config.transportHost
                 if (config.grpcServiceName.isNotBlank()) params["serviceName"] = config.grpcServiceName
-                if (config.transport == "xhttp") {
+                if (config.transport.equals("xhttp", true)) {
                     if (config.xhttpMode.isNotBlank()) params["mode"] = config.xhttpMode
                     if (config.xhttpExtra.isNotBlank()) params["extra"] = config.xhttpExtra
                 }

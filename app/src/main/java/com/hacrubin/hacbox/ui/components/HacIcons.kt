@@ -39,6 +39,7 @@ enum class HacGlyph {
     Search,
     Bolt,
     Grid,
+    Cols2,
     List,
     More,
     Play,
@@ -308,6 +309,11 @@ private fun DrawScope.drawGlyph(
             rRect(13.4f, 3.6f, 7.0f, 7.0f, 2.4f, false)
             rRect(3.6f, 13.4f, 7.0f, 7.0f, 2.4f, false)
             rRect(13.4f, 13.4f, 7.0f, 7.0f, 2.4f, false)
+        }
+
+        HacGlyph.Cols2 -> {
+            rRect(3.6f, 4.0f, 7.0f, 16.0f, 2.6f, false)
+            rRect(13.4f, 4.0f, 7.0f, 16.0f, 2.6f, false)
         }
 
         HacGlyph.List -> {

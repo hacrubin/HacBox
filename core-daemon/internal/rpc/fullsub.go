@@ -87,6 +87,132 @@ func fromTopologyProxyConfig(c topology.ProxyConfig) model.ProxyConfig {
 	}
 }
 
+func (s *Server) groupProfiles(groupID int64) []model.ProxyProfile {
+	all := s.store.Profiles()
+	out := make([]model.ProxyProfile, 0)
+	for _, p := range all {
+		if p.GroupID == groupID {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func profilesContentEqual(existing, incoming []model.ProxyProfile) bool {
+	if len(existing) != len(incoming) {
+		return false
+	}
+	type cmp struct {
+		Name     string              `json:"name"`
+		Protocol model.ProxyProtocol `json:"protocol"`
+		Config   model.ProxyConfig   `json:"config"`
+	}
+	for i := range existing {
+		a, errA := json.Marshal(cmp{Name: existing[i].Name, Protocol: existing[i].Protocol, Config: existing[i].Config})
+		b, errB := json.Marshal(cmp{Name: incoming[i].Name, Protocol: incoming[i].Protocol, Config: incoming[i].Config})
+		if errA != nil || errB != nil || string(a) != string(b) {
+			return false
+		}
+	}
+	return true
+}
+
+func fullConfigArtifactsEqual(
+	existingPGs, incomingPGs []model.PolicyGroup,
+	existingRules, incomingRules []model.RoutingRule,
+	existingHosts, incomingHosts string,
+) bool {
+	if strings.TrimSpace(existingHosts) != strings.TrimSpace(incomingHosts) {
+		return false
+	}
+	if len(existingPGs) != len(incomingPGs) || len(existingRules) != len(incomingRules) {
+		return false
+	}
+	type pgCmp struct {
+		Tag             string   `json:"tag"`
+		Type            string   `json:"type"`
+		MemberRefs      []string `json:"memberRefs"`
+		SourceGroupIds  []int64  `json:"sourceGroupIds"`
+		IncludeAllNodes bool     `json:"includeAllNodes"`
+		IncludeRegex    string   `json:"includeRegex"`
+		ExcludeRegex    string   `json:"excludeRegex"`
+		URL             string   `json:"url"`
+		IntervalSec     int      `json:"intervalSec"`
+		ToleranceMs     int      `json:"toleranceMs"`
+		IdleTimeoutSec  int      `json:"idleTimeoutSec"`
+		Hidden          bool     `json:"hidden"`
+	}
+	normStrs := func(in []string) []string {
+		if len(in) == 0 {
+			return []string{}
+		}
+		return in
+	}
+	normInt64s := func(in []int64) []int64 {
+		if len(in) == 0 {
+			return []int64{}
+		}
+		return in
+	}
+	for i := range existingPGs {
+		a, errA := json.Marshal(pgCmp{
+			Tag: existingPGs[i].Tag, Type: existingPGs[i].Type,
+			MemberRefs: normStrs(existingPGs[i].MemberRefs), SourceGroupIds: normInt64s(existingPGs[i].SourceGroupIds),
+			IncludeAllNodes: existingPGs[i].IncludeAllNodes, IncludeRegex: existingPGs[i].IncludeRegex,
+			ExcludeRegex: existingPGs[i].ExcludeRegex, URL: existingPGs[i].URL,
+			IntervalSec: existingPGs[i].IntervalSec, ToleranceMs: existingPGs[i].ToleranceMs,
+			IdleTimeoutSec: existingPGs[i].IdleTimeoutSec, Hidden: existingPGs[i].Hidden,
+		})
+		b, errB := json.Marshal(pgCmp{
+			Tag: incomingPGs[i].Tag, Type: incomingPGs[i].Type,
+			MemberRefs: normStrs(incomingPGs[i].MemberRefs), SourceGroupIds: normInt64s(incomingPGs[i].SourceGroupIds),
+			IncludeAllNodes: incomingPGs[i].IncludeAllNodes, IncludeRegex: incomingPGs[i].IncludeRegex,
+			ExcludeRegex: incomingPGs[i].ExcludeRegex, URL: incomingPGs[i].URL,
+			IntervalSec: incomingPGs[i].IntervalSec, ToleranceMs: incomingPGs[i].ToleranceMs,
+			IdleTimeoutSec: incomingPGs[i].IdleTimeoutSec, Hidden: incomingPGs[i].Hidden,
+		})
+		if errA != nil || errB != nil || string(a) != string(b) {
+			return false
+		}
+	}
+	type ruleCmp struct {
+		Name           string `json:"name"`
+		Enabled        bool   `json:"enabled"`
+		Domains        string `json:"domains"`
+		DomainSuffixes string `json:"domainSuffixes"`
+		DomainKeywords string `json:"domainKeywords"`
+		IpCidrs        string `json:"ipCidrs"`
+		Ports          string `json:"ports"`
+		ProcessNames   string `json:"processNames"`
+		Packages       string `json:"packages"`
+		Network        string `json:"network"`
+		RuleSets       string `json:"ruleSets"`
+		Outbound       string `json:"outbound"`
+	}
+	for i := range existingRules {
+		a, errA := json.Marshal(ruleCmp{
+			Name: existingRules[i].Name, Enabled: existingRules[i].Enabled,
+			Domains: existingRules[i].Domains, DomainSuffixes: existingRules[i].DomainSuffixes,
+			DomainKeywords: existingRules[i].DomainKeywords, IpCidrs: existingRules[i].IpCidrs,
+			Ports: existingRules[i].Ports, ProcessNames: existingRules[i].ProcessNames,
+			Packages: existingRules[i].Packages, Network: existingRules[i].Network,
+			RuleSets: existingRules[i].RuleSets, Outbound: existingRules[i].Outbound,
+		})
+		b, errB := json.Marshal(ruleCmp{
+			Name: incomingRules[i].Name, Enabled: incomingRules[i].Enabled,
+			Domains: incomingRules[i].Domains, DomainSuffixes: incomingRules[i].DomainSuffixes,
+			DomainKeywords: incomingRules[i].DomainKeywords, IpCidrs: incomingRules[i].IpCidrs,
+			Ports: incomingRules[i].Ports, ProcessNames: incomingRules[i].ProcessNames,
+			Packages: incomingRules[i].Packages, Network: incomingRules[i].Network,
+			RuleSets: incomingRules[i].RuleSets, Outbound: incomingRules[i].Outbound,
+		})
+		if errA != nil || errB != nil || string(a) != string(b) {
+			return false
+		}
+	}
+	return true
+}
+
 // applyFullSubscriptionBody parses a Clash/Mihomo YAML or native sing-box JSON document via core-shared,
 // optionally fetches remote proxy-providers, persists nodes with resolved dialer-proxy refs, and
 // stores subscription-scoped policy groups, routing rules, and static DNS hosts without touching user rows.
@@ -95,13 +221,29 @@ func (s *Server) applyFullSubscriptionBody(
 	grp model.ProxyGroup,
 	rawBody string,
 	proxyPort int,
+	isRefresh bool,
+	verifyBeforeWrite func() error,
 ) (int, int, int, []string, bool, error) {
 	bundle, err := subscription.ParseFullConfig(rawBody)
 	if err != nil || bundle == nil {
 		return 0, 0, 0, nil, false, err
 	}
 	if len(bundle.ProxyProviders) > 0 {
-		subscription.FetchAndMergeProxyProviders(ctx, bundle, proxyPort, "")
+		subscription.FetchAndMergeProxyProviders(ctx, bundle, proxyPort, grp.UserAgent)
+	}
+	if verifyBeforeWrite != nil {
+		if err := verifyBeforeWrite(); err != nil {
+			return 0, 0, 0, bundle.Warnings, true, err
+		}
+	}
+	existingProfiles := s.groupProfiles(grp.ID)
+	if len(bundle.ProviderFetchFailures) > 0 {
+		if len(bundle.Proxies) == 0 || (isRefresh && len(existingProfiles) > 0) {
+			return 0, 0, 0, bundle.Warnings, true, fmt.Errorf(
+				"proxy-provider fetch failed (%s); existing nodes preserved",
+				strings.Join(bundle.ProviderFetchFailures, ", "),
+			)
+		}
 	}
 	if len(bundle.Proxies) == 0 && len(bundle.PolicyGroups) == 0 {
 		return 0, 0, 0, bundle.Warnings, false, nil
@@ -117,6 +259,53 @@ func (s *Server) applyFullSubscriptionBody(
 			Config:   cfg,
 		})
 	}
+
+	groupTags := make(map[string]bool, len(bundle.PolicyGroups))
+	for _, pg := range bundle.PolicyGroups {
+		groupTags[pg.Tag] = true
+	}
+
+	// Fast no-op check on refresh: if incoming profiles + resolved detours + policy groups + rules + hosts
+	// are identical to existing persisted state, keep existing profile IDs untouched so live policy/chain
+	// outbound tags stay in sync and the running core does not need to restart.
+	if isRefresh && len(existingProfiles) == len(profiles) {
+		existingNameToID := make(map[string]int64, len(existingProfiles))
+		for _, ep := range existingProfiles {
+			existingNameToID[ep.Name] = ep.ID
+		}
+		candidateProfiles := make([]model.ProxyProfile, len(profiles))
+		copy(candidateProfiles, profiles)
+		for i, bp := range bundle.Proxies {
+			if bp.DialerProxyName == "" {
+				continue
+			}
+			ref := subscription.NormalizeTargetRef(bp.DialerProxyName, groupTags, existingNameToID)
+			if ref != "proxy" && ref != "direct" && ref != "block" {
+				candidateProfiles[i].Config.DetourRef = ref
+			}
+		}
+		if profilesContentEqual(existingProfiles, candidateProfiles) {
+			candPGs := buildImportedPolicyGroups(grp.ID, bundle.PolicyGroups, groupTags, existingNameToID)
+			candRules := buildImportedRules(grp.ID, bundle.Rules, groupTags, existingNameToID)
+			candHosts := marshalHostsJSON(bundle.Hosts)
+			var ownedPGs []model.PolicyGroup
+			for _, pg := range s.store.PolicyGroups() {
+				if pg.OriginGroupId == grp.ID {
+					ownedPGs = append(ownedPGs, pg)
+				}
+			}
+			var ownedRules []model.RoutingRule
+			for _, r := range s.store.Rules() {
+				if r.OriginGroupId == grp.ID {
+					ownedRules = append(ownedRules, r)
+				}
+			}
+			if fullConfigArtifactsEqual(ownedPGs, candPGs, ownedRules, candRules, grp.HostsJson, candHosts) {
+				return len(existingProfiles), len(ownedPGs), len(ownedRules), bundle.Warnings, true, nil
+			}
+		}
+	}
+
 	added, err := s.store.ReplaceGroupProfiles(grp.ID, profiles)
 	if err != nil {
 		return 0, 0, 0, bundle.Warnings, true, err
@@ -125,10 +314,6 @@ func (s *Server) applyFullSubscriptionBody(
 	nameToID := make(map[string]int64, len(added))
 	for _, ap := range added {
 		nameToID[ap.Name] = ap.ID
-	}
-	groupTags := make(map[string]bool, len(bundle.PolicyGroups))
-	for _, pg := range bundle.PolicyGroups {
-		groupTags[pg.Tag] = true
 	}
 
 	// Resolve dialer-proxy / detour names to canonical node:<id> or pg:<tag> refs
@@ -144,8 +329,24 @@ func (s *Server) applyFullSubscriptionBody(
 		}
 	}
 
-	importedPGs := make([]model.PolicyGroup, 0, len(bundle.PolicyGroups))
-	for i, pg := range bundle.PolicyGroups {
+	importedPGs := buildImportedPolicyGroups(grp.ID, bundle.PolicyGroups, groupTags, nameToID)
+	importedRules := buildImportedRules(grp.ID, bundle.Rules, groupTags, nameToID)
+	hostsJson := marshalHostsJSON(bundle.Hosts)
+
+	if err := s.store.ReplaceSubscriptionFullConfig(grp.ID, importedPGs, importedRules, hostsJson); err != nil {
+		return len(added), 0, 0, bundle.Warnings, true, err
+	}
+	return len(added), len(importedPGs), len(importedRules), bundle.Warnings, true, nil
+}
+
+func buildImportedPolicyGroups(
+	groupID int64,
+	parsed []subscription.ParsedPolicyGroup,
+	groupTags map[string]bool,
+	nameToID map[string]int64,
+) []model.PolicyGroup {
+	importedPGs := make([]model.PolicyGroup, 0, len(parsed))
+	for i, pg := range parsed {
 		refs := make([]string, 0, len(pg.Members))
 		for _, m := range pg.Members {
 			r := subscription.NormalizeTargetRef(m, groupTags, nameToID)
@@ -155,7 +356,7 @@ func (s *Server) applyFullSubscriptionBody(
 		}
 		var srcIDs []int64
 		if pg.IncludeAllNodes || len(refs) == 0 {
-			srcIDs = []int64{grp.ID}
+			srcIDs = []int64{groupID}
 		}
 		iv := pg.IntervalSec
 		if iv <= 0 {
@@ -166,25 +367,33 @@ func (s *Server) applyFullSubscriptionBody(
 			tol = 50
 		}
 		importedPGs = append(importedPGs, model.PolicyGroup{
-			Tag:            pg.Tag,
-			Type:           pg.Type,
-			MemberRefs:     refs,
-			SourceGroupIds: srcIDs,
+			Tag:             pg.Tag,
+			Type:            pg.Type,
+			MemberRefs:      refs,
+			SourceGroupIds:  srcIDs,
 			IncludeAllNodes: pg.IncludeAllNodes,
-			IncludeRegex:   pg.IncludeRegex,
-			ExcludeRegex:   pg.ExcludeRegex,
-			URL:            pg.URL,
-			IntervalSec:    iv,
-			ToleranceMs:    tol,
-			IdleTimeoutSec: 1800,
-			Hidden:         pg.Hidden,
-			OrderIndex:     i,
-			OriginGroupId:  grp.ID,
+			IncludeRegex:    pg.IncludeRegex,
+			ExcludeRegex:    pg.ExcludeRegex,
+			URL:             pg.URL,
+			IntervalSec:     iv,
+			ToleranceMs:     tol,
+			IdleTimeoutSec:  1800,
+			Hidden:          pg.Hidden,
+			OrderIndex:      i,
+			OriginGroupId:   groupID,
 		})
 	}
+	return importedPGs
+}
 
-	importedRules := make([]model.RoutingRule, 0, len(bundle.Rules))
-	for i, r := range bundle.Rules {
+func buildImportedRules(
+	groupID int64,
+	parsed []subscription.ParsedRule,
+	groupTags map[string]bool,
+	nameToID map[string]int64,
+) []model.RoutingRule {
+	importedRules := make([]model.RoutingRule, 0, len(parsed))
+	for i, r := range parsed {
 		target := subscription.NormalizeTargetRef(r.Outbound, groupTags, nameToID)
 		importedRules = append(importedRules, model.RoutingRule{
 			Name:           r.Name,
@@ -200,21 +409,21 @@ func (s *Server) applyFullSubscriptionBody(
 			Network:        r.Network,
 			RuleSets:       r.RuleSets,
 			Outbound:       target,
-			OriginGroupId:  grp.ID,
+			OriginGroupId:  groupID,
 		})
 	}
+	return importedRules
+}
 
-	hostsJson := ""
-	if len(bundle.Hosts) > 0 {
-		if rawH, mErr := json.Marshal(bundle.Hosts); mErr == nil {
-			hostsJson = string(rawH)
-		}
+func marshalHostsJSON(hosts map[string][]string) string {
+	if len(hosts) == 0 {
+		return ""
 	}
-
-	if err := s.store.ReplaceSubscriptionFullConfig(grp.ID, importedPGs, importedRules, hostsJson); err != nil {
-		return len(added), 0, 0, bundle.Warnings, true, err
+	rawH, err := json.Marshal(hosts)
+	if err != nil {
+		return ""
 	}
-	return len(added), len(importedPGs), len(importedRules), bundle.Warnings, true, nil
+	return string(rawH)
 }
 
 // buildActiveRuntimeWithOverrides builds the effective sing-box runtime config for the active profile/group.

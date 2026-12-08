@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -124,6 +125,7 @@ type Options struct {
 }
 
 type extraCamelOptions struct {
+	Mode               string            `json:"mode,omitempty"`
 	Headers            map[string]string `json:"headers,omitempty"`
 	XPaddingBytes      *IntRange         `json:"xPaddingBytes,omitempty"`
 	NoGRPCHeader       *bool             `json:"noGRPCHeader,omitempty"`
@@ -138,12 +140,23 @@ type extraCamelOptions struct {
 
 // ApplyExtra merges Xray's `extra` JSON (or camelCase fields) onto Options without overwriting explicit fields.
 func (o *Options) ApplyExtra() {
-	if len(o.Extra) == 0 {
+	raw := bytes.TrimSpace(o.Extra)
+	if len(raw) == 0 {
 		return
 	}
+	// Unwrap stringified JSON objects (e.g. extra: "{\"xPaddingBytes\":\"100-500\"}")
+	if raw[0] == '"' {
+		var unwrapped string
+		if err := json.Unmarshal(raw, &unwrapped); err == nil {
+			raw = bytes.TrimSpace([]byte(unwrapped))
+		}
+	}
 	var ex extraCamelOptions
-	if err := json.Unmarshal(o.Extra, &ex); err != nil {
+	if err := json.Unmarshal(raw, &ex); err != nil {
 		return
+	}
+	if strings.TrimSpace(o.Mode) == "" && strings.TrimSpace(ex.Mode) != "" {
+		o.Mode = strings.TrimSpace(ex.Mode)
 	}
 	if len(ex.Headers) > 0 {
 		if o.Headers == nil {

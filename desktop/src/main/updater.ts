@@ -18,6 +18,7 @@ import {
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { app, session, type BrowserWindow } from 'electron'
+import { getAppVersion } from './app-version'
 import type { CoreClient } from './core-client'
 import type {
   DesktopReleaseInfo,
@@ -196,7 +197,7 @@ export class DesktopUpdater {
   }
 
   private loadPersistedState(): DesktopUpdateState {
-    const currentVersion = app.getVersion()
+    const currentVersion = getAppVersion()
     const base: DesktopUpdateState = {
       phase: 'IDLE',
       currentVersion,
@@ -312,7 +313,7 @@ export class DesktopUpdater {
         url,
         {
           method: 'GET',
-          headers: { 'User-Agent': `HacBox-Desktop-Updater/${app.getVersion()}` }
+          headers: { 'User-Agent': `HacBox-Desktop-Updater/${getAppVersion()}` }
         },
         proxyPort
       )
@@ -364,7 +365,7 @@ export class DesktopUpdater {
           headers: {
             Accept: 'application/vnd.github+json',
             'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': `HacBox-Desktop-Updater/${app.getVersion()}`
+            'User-Agent': `HacBox-Desktop-Updater/${getAppVersion()}`
           }
         },
         proxyPort
@@ -481,7 +482,7 @@ export class DesktopUpdater {
         installerAsset
       }
 
-      const hasUpdate = Boolean(updateAsset) && compareSemver(release.latestVersion, app.getVersion()) > 0
+      const hasUpdate = Boolean(updateAsset) && compareSemver(release.latestVersion, getAppVersion()) > 0
       const sameAsset =
         Boolean(updateAsset) &&
         (!prevAsset ||
@@ -569,7 +570,7 @@ export class DesktopUpdater {
 
     try {
       const headers: Record<string, string> = {
-        'User-Agent': `HacBox-Desktop-Updater/${app.getVersion()}`
+        'User-Agent': `HacBox-Desktop-Updater/${getAppVersion()}`
       }
       if (resumeFrom > 0) {
         headers['Range'] = `bytes=${resumeFrom}-`

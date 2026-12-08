@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { HacIcon, type HacGlyph } from '@/prism/HacIcon'
 import { protocolShortTag } from '@/utils/format'
@@ -543,7 +543,7 @@ export const PrismTextField: React.FC<{
           {label}
         </label>
       )}
-      <div style={containerStyle} className="px-3.5 py-2.5">
+      <div style={containerStyle} className={multiline ? 'px-3.5 py-2.5' : 'h-[40px] flex items-center px-3.5'}>
         {multiline ? (
           <textarea
             rows={rows}
@@ -565,7 +565,7 @@ export const PrismTextField: React.FC<{
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             onChange={(e) => onChange(e.target.value)}
-            className={`w-full bg-transparent outline-none text-[13px] ${mono ? 'hb-mono' : ''}`}
+            className={`w-full bg-transparent outline-none text-[13px] leading-none ${mono ? 'hb-mono' : ''}`}
             style={{ color: 'var(--hb-text)' }}
           />
         )}
@@ -683,19 +683,25 @@ const PrismFluidMenuPortal: React.FC<{
 }) => {
   const menuRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const didAutoScrollRef = useRef(false)
   const [pos, setPos] = useState<{ top: number; left: number; width: number; flipUp: boolean; maxH: number } | null>(null)
   const [fadeState, setFadeState] = useState<{ top: boolean; bottom: boolean }>({ top: false, bottom: false })
 
-  const updateFades = () => {
+  const updateFades = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
     const top = el.scrollTop > 4
     const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 4
     setFadeState((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }))
-  }
+  }, [])
 
   useLayoutEffect(() => {
-    if (!open || !anchorRef.current) return
+    if (!open) {
+      didAutoScrollRef.current = false
+      setPos(null)
+      return
+    }
+    if (!anchorRef.current) return
     const compute = () => {
       const el = anchorRef.current
       if (!el) return
@@ -712,32 +718,45 @@ const PrismFluidMenuPortal: React.FC<{
       let left = align === 'right' ? rect.right - width : rect.left
       left = Math.max(margin, Math.min(vw - width - margin, left))
       const top = flipUp ? rect.top - gap : rect.bottom + gap
-      setPos({ top, left, width, flipUp, maxH: avail })
+      setPos((prev) =>
+        prev &&
+        prev.top === top &&
+        prev.left === left &&
+        prev.width === width &&
+        prev.flipUp === flipUp &&
+        prev.maxH === avail
+          ? prev
+          : { top, left, width, flipUp, maxH: avail }
+      )
+    }
+    const onScroll = (e: Event) => {
+      // Ignore scrolling inside the dropdown menu itself so wheel/trackpad scrolling never recomputes pos
+      // or retriggers auto-centering.
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return
+      compute()
     }
     compute()
     window.addEventListener('resize', compute)
-    window.addEventListener('scroll', compute, true)
+    window.addEventListener('scroll', onScroll, true)
     return () => {
       window.removeEventListener('resize', compute)
-      window.removeEventListener('scroll', compute, true)
+      window.removeEventListener('scroll', onScroll, true)
     }
   }, [open, anchorRef, align, minWidth, maxWidth, maxHeight])
 
-  // Auto-center active item and initialize fade edges once mounted
-  useEffect(() => {
-    if (!open || !pos) return
-    const frame = requestAnimationFrame(() => {
-      const sc = scrollRef.current
-      if (!sc) return
-      const activeEl = sc.querySelector<HTMLElement>('[data-active="true"]')
-      if (activeEl) {
-        const targetTop = activeEl.offsetTop - sc.clientHeight * 0.36
-        if (targetTop > 0) sc.scrollTop = targetTop
-      }
-      updateFades()
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [open, pos])
+  // Auto-center active item ONCE when opened and initialize edge fades without fighting manual scroll
+  useLayoutEffect(() => {
+    if (!open || !pos || didAutoScrollRef.current) return
+    const sc = scrollRef.current
+    if (!sc) return
+    didAutoScrollRef.current = true
+    const activeEl = sc.querySelector<HTMLElement>('[data-active="true"]')
+    if (activeEl) {
+      const targetTop = activeEl.offsetTop - sc.clientHeight * 0.36
+      if (targetTop > 0) sc.scrollTop = targetTop
+    }
+    updateFades()
+  }, [open, pos, updateFades])
 
   useEffect(() => {
     if (!open) return
@@ -771,7 +790,7 @@ const PrismFluidMenuPortal: React.FC<{
   return createPortal(
     <div
       ref={menuRef}
-      className={`hb-glass ${animClass} fixed z-[140] rounded-[18px] overflow-hidden`}
+      className={`hb-popover-surface ${animClass} fixed z-[140] rounded-[18px] overflow-hidden`}
       style={{
         left: pos.left,
         top: pos.flipUp ? undefined : pos.top,
@@ -797,14 +816,14 @@ const PrismFluidMenuPortal: React.FC<{
           className="pointer-events-none absolute inset-x-0 top-0 h-5 transition-opacity duration-150"
           style={{
             opacity: fadeState.top ? 1 : 0,
-            background: 'linear-gradient(to bottom, var(--hb-glass-bg), transparent)'
+            background: 'linear-gradient(to bottom, var(--hb-popover-bg), transparent)'
           }}
         />
         <div
           className="pointer-events-none absolute inset-x-0 bottom-0 h-5 transition-opacity duration-150"
           style={{
             opacity: fadeState.bottom ? 1 : 0,
-            background: 'linear-gradient(to top, var(--hb-glass-bg), transparent)'
+            background: 'linear-gradient(to top, var(--hb-popover-bg), transparent)'
           }}
         />
       </div>
@@ -821,7 +840,8 @@ export const PrismSelect: React.FC<{
   className?: string
   align?: 'left' | 'right'
   surface?: 'block' | 'card'
-}> = ({ value, options, onChange, className = '', align = 'left', surface = 'block' }) => {
+  size?: 'compact' | 'field'
+}> = ({ value, options, onChange, className = '', align = 'left', surface = 'block', size = 'compact' }) => {
   const [open, setOpen] = useState(false)
   const [closing, setClosing] = useState(false)
   const closeTimerRef = useRef<number | null>(null)
@@ -833,7 +853,7 @@ export const PrismSelect: React.FC<{
     closeTimerRef.current = window.setTimeout(() => {
       setOpen(false)
       setClosing(false)
-    }, 125)
+    }, 145)
   }
 
   const toggleOpen = () => {
@@ -857,16 +877,22 @@ export const PrismSelect: React.FC<{
   )
 
   const current = options.find((o) => o.value === value)
+  const heightCls = size === 'field' ? 'h-[40px] text-[13px]' : 'h-[36px] text-[12.5px]'
 
   return (
     <div ref={triggerRef} className={`relative inline-block ${className}`}>
       <button
         type="button"
         onClick={toggleOpen}
-        className="w-full h-[36px] flex items-center justify-between gap-2.5 px-3.5 rounded-[14px] text-[12.5px] font-medium cursor-pointer hb-interactive hover:opacity-88"
+        className={`w-full ${heightCls} flex items-center justify-between gap-2.5 px-3.5 rounded-[14px] font-medium cursor-pointer hb-interactive hover:opacity-88 active:scale-[0.985]`}
         style={{
           backgroundColor: surface === 'card' ? 'var(--hb-card)' : 'var(--hb-block)',
-          border: surface === 'card' ? '1px solid var(--hb-card-border)' : '1px solid transparent',
+          border:
+            open && !closing
+              ? '1.3px solid var(--hb-primary)'
+              : surface === 'card'
+                ? '1.3px solid var(--hb-divider)'
+                : '1.3px solid transparent',
           color: 'var(--hb-text)'
         }}
       >
@@ -877,7 +903,7 @@ export const PrismSelect: React.FC<{
           color="var(--hb-text-muted)"
           style={{
             transform: open && !closing ? 'rotate(180deg)' : 'rotate(0deg)',
-            transition: 'transform 210ms var(--hb-ease)'
+            transition: 'transform 220ms cubic-bezier(0.2, 1.12, 0.32, 1)'
           }}
         />
       </button>
@@ -935,7 +961,7 @@ export const PrismPopoverMenu: React.FC<{
     closeTimerRef.current = window.setTimeout(() => {
       setOpen(false)
       setClosing(false)
-    }, 125)
+    }, 145)
   }
 
   const toggleOpen = () => {
