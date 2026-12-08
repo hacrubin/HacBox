@@ -5,6 +5,7 @@ import com.hacrubin.hacbox.data.model.ProxyProtocol
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -59,6 +60,25 @@ object SubscriptionParser {
                 val decoded = ShareLinkParser.decodeBase64Flexible(trimmed.substring(6)) ?: return null
                 val inner = decoded.trim()
                 if (inner.startsWith("http://", true) || inner.startsWith("https://", true)) inner else return null
+            }
+            lower.startsWith("clash://") ||
+                lower.startsWith("clashmeta://") ||
+                lower.startsWith("mihomo://") ||
+                lower.startsWith("sing-box://") ||
+                lower.startsWith("hacbox://") -> {
+                val rawQuery = trimmed.substringAfter('?', "").substringBefore('#')
+                if (rawQuery.isBlank()) return null
+                val urlParam = rawQuery.split('&')
+                    .mapNotNull { part ->
+                        val eq = part.indexOf('=')
+                        if (eq <= 0) null else part.substring(0, eq).lowercase() to part.substring(eq + 1)
+                    }
+                    .firstOrNull { it.first == "url" }
+                    ?.second
+                    ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                    ?.trim()
+                    ?: return null
+                if (urlParam.startsWith("http://", true) || urlParam.startsWith("https://", true)) urlParam else return null
             }
             lower.startsWith("http://") || lower.startsWith("https://") -> trimmed
             else -> return null
@@ -278,18 +298,18 @@ object SubscriptionParser {
         val endpoints = root["endpoints"] as? JsonArray
         endpoints?.forEach { elem ->
             val ep = elem as? JsonObject ?: return@forEach
-            if (ep["type"]?.jsonPrimitive?.contentOrNull?.equals("wireguard", true) == true) {
-                parseSingBoxWireGuardEndpoint(ep)?.let { out.add(it) }
+            if ((ep["type"] as? JsonPrimitive)?.contentOrNull?.equals("wireguard", true) == true) {
+                runCatching { parseSingBoxWireGuardEndpoint(ep) }.getOrNull()?.let { out.add(it) }
             }
         }
         val outbounds = root["outbounds"] as? JsonArray
         outbounds?.forEach { elem ->
             val ob = elem as? JsonObject ?: return@forEach
-            val sb = parseSingBoxOutbound(ob)
+            val sb = runCatching { parseSingBoxOutbound(ob) }.getOrNull()
             if (sb != null) {
                 out.add(sb)
             } else {
-                out.addAll(parseV2RayOutbound(ob))
+                runCatching { parseV2RayOutbound(ob) }.getOrNull()?.let { out.addAll(it) }
             }
         }
         return out
@@ -327,27 +347,42 @@ object SubscriptionParser {
         val grpcObj = stream?.get("grpcSettings") as? JsonObject
         val upObj = stream?.get("httpupgradeSettings") as? JsonObject
         val httpObj = stream?.get("httpSettings") as? JsonObject
+        val xhttpObj = (stream?.get("xhttpSettings") as? JsonObject) ?: (stream?.get("splithttpSettings") as? JsonObject)
         val wsHeaders = wsObj?.get("headers") as? JsonObject
 
         val trPath = when (trType) {
-            "ws" -> wsObj?.get("path")?.jsonPrimitive?.contentOrNull.orEmpty()
-            "httpupgrade" -> upObj?.get("path")?.jsonPrimitive?.contentOrNull.orEmpty()
-            "http" -> httpObj?.get("path")?.jsonPrimitive?.contentOrNull.orEmpty()
+            "ws" -> (wsObj?.get("path") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            "httpupgrade" -> (upObj?.get("path") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            "http" -> (httpObj?.get("path") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            "xhttp" -> (xhttpObj?.get("path") as? JsonPrimitive)?.contentOrNull.orEmpty()
             else -> ""
         }
         val trHost = when (trType) {
-            "ws" -> wsObj?.get("host")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                ?: wsHeaders?.get("Host")?.jsonPrimitive?.contentOrNull
-                ?: wsHeaders?.get("host")?.jsonPrimitive?.contentOrNull
+            "ws" -> (wsObj?.get("host") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: (wsHeaders?.get("Host") as? JsonPrimitive)?.contentOrNull
+                ?: (wsHeaders?.get("host") as? JsonPrimitive)?.contentOrNull
                 ?: ""
-            "httpupgrade" -> upObj?.get("host")?.jsonPrimitive?.contentOrNull.orEmpty()
-            "http" -> (httpObj?.get("host") as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
-                ?: httpObj?.get("host")?.jsonPrimitive?.contentOrNull
-                ?: ""
+            "httpupgrade" -> (upObj?.get("host") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            "http" -> when (val hElem = httpObj?.get("host")) {
+                is JsonArray -> hElem.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+                is JsonPrimitive -> hElem.contentOrNull.orEmpty()
+                else -> ""
+            }
+            "xhttp" -> (xhttpObj?.get("host") as? JsonPrimitive)?.contentOrNull.orEmpty()
             else -> ""
         }
         val grpcService = if (trType == "grpc") {
-            grpcObj?.get("serviceName")?.jsonPrimitive?.contentOrNull.orEmpty()
+            (grpcObj?.get("serviceName") as? JsonPrimitive)?.contentOrNull.orEmpty()
+        } else {
+            ""
+        }
+        val xhttpMode = if (trType == "xhttp") (xhttpObj?.get("mode") as? JsonPrimitive)?.contentOrNull.orEmpty() else ""
+        val xhttpExtra = if (trType == "xhttp") {
+            when (val extraElem = xhttpObj?.get("extra")) {
+                null -> ""
+                is JsonPrimitive -> extraElem.contentOrNull.orEmpty()
+                else -> extraElem.toString()
+            }
         } else {
             ""
         }
@@ -380,6 +415,8 @@ object SubscriptionParser {
                                 transportPath = trPath,
                                 transportHost = trHost,
                                 grpcServiceName = grpcService,
+                                xhttpMode = xhttpMode,
+                                xhttpExtra = xhttpExtra,
                                 tlsEnabled = tlsEnabled,
                                 sni = sni.ifBlank { if (tlsEnabled) server else "" },
                                 alpn = alpn,
@@ -401,11 +438,16 @@ object SubscriptionParser {
                                 transportPath = trPath,
                                 transportHost = trHost,
                                 grpcServiceName = grpcService,
+                                xhttpMode = xhttpMode,
+                                xhttpExtra = xhttpExtra,
                                 tlsEnabled = tlsEnabled,
                                 sni = sni.ifBlank { if (tlsEnabled) server else "" },
                                 alpn = alpn,
                                 allowInsecure = insecure,
                                 utlsFingerprint = fp,
+                                realityEnabled = realityEnabled,
+                                realityPublicKey = realityPbk,
+                                realityShortId = realitySid,
                             )
                         }
                         out.add(ParsedProxy(name = tag.ifBlank { "${proto.uppercase()} $server:$port" }, config = cfg))
@@ -434,6 +476,8 @@ object SubscriptionParser {
                                 transportPath = trPath,
                                 transportHost = trHost,
                                 grpcServiceName = grpcService,
+                                xhttpMode = xhttpMode,
+                                xhttpExtra = xhttpExtra,
                                 tlsEnabled = true,
                                 sni = sni.ifBlank { server },
                                 alpn = alpn,
@@ -537,17 +581,46 @@ object SubscriptionParser {
         val realityEnabled = realityObj?.get("enabled")?.jsonPrimitive?.booleanOrNull == true
         val realityPbk = realityObj?.get("public_key")?.jsonPrimitive?.contentOrNull.orEmpty()
         val realitySid = realityObj?.get("short_id")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val echObj = tlsObj?.get("ech") as? JsonObject
+        val echEnabled = (echObj?.get("enabled") as? JsonPrimitive)?.booleanOrNull == true
+        val echConfig = when (val cfgElem = echObj?.get("config")) {
+            is JsonArray -> cfgElem.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.joinToString("\n")
+            is JsonPrimitive -> cfgElem.contentOrNull.orEmpty()
+            else -> ""
+        }
+        val echQueryServerName = (echObj?.get("query_server_name") as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+        val muxObj = ob["multiplex"] as? JsonObject
+        val muxEnabled = (muxObj?.get("enabled") as? JsonPrimitive)?.booleanOrNull == true
+        val muxProtocol = (muxObj?.get("protocol") as? JsonPrimitive)?.contentOrNull?.ifBlank { "h2mux" } ?: "h2mux"
+        val muxMaxConns = (muxObj?.get("max_connections") as? JsonPrimitive)?.intOrNull ?: 0
+        val muxMinStreams = (muxObj?.get("min_streams") as? JsonPrimitive)?.intOrNull ?: 0
+        val muxMaxStreams = (muxObj?.get("max_streams") as? JsonPrimitive)?.intOrNull ?: 0
+        val muxPadding = (muxObj?.get("padding") as? JsonPrimitive)?.booleanOrNull == true
 
         val trObj = ob["transport"] as? JsonObject
-        val trType = normalizeTransport(trObj?.get("type")?.jsonPrimitive?.contentOrNull.orEmpty())
-        val trPath = trObj?.get("path")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val trType = normalizeTransport((trObj?.get("type") as? JsonPrimitive)?.contentOrNull.orEmpty())
+        val trPath = (trObj?.get("path") as? JsonPrimitive)?.contentOrNull.orEmpty()
         val trHeaders = trObj?.get("headers") as? JsonObject
-        val trHost = trHeaders?.get("Host")?.jsonPrimitive?.contentOrNull
-            ?: trHeaders?.get("host")?.jsonPrimitive?.contentOrNull
-            ?: (trObj?.get("host") as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
-            ?: trObj?.get("host")?.jsonPrimitive?.contentOrNull
-            ?: ""
-        val grpcService = trObj?.get("service_name")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val hdrHostElem = trHeaders?.get("Host") ?: trHeaders?.get("host")
+        val trHeaderHost = when (hdrHostElem) {
+            is JsonPrimitive -> hdrHostElem.contentOrNull
+            is JsonArray -> hdrHostElem.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull }
+            else -> null
+        }
+        val trHostField = when (val hostElem = trObj?.get("host")) {
+            is JsonArray -> hostElem.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull }
+            is JsonPrimitive -> hostElem.contentOrNull
+            else -> null
+        }
+        val trHost = trHeaderHost ?: trHostField ?: ""
+        val grpcService = (trObj?.get("service_name") as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val xhttpMode = (trObj?.get("mode") as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val xhttpExtra = when (val extraElem = trObj?.get("extra")) {
+            null -> ""
+            is JsonPrimitive -> extraElem.contentOrNull.orEmpty()
+            else -> extraElem.toString()
+        }
 
         val config = when (type) {
             "vless" -> ProxyConfig(
@@ -561,6 +634,8 @@ object SubscriptionParser {
                 transportPath = trPath,
                 transportHost = trHost,
                 grpcServiceName = grpcService,
+                xhttpMode = xhttpMode,
+                xhttpExtra = xhttpExtra,
                 tlsEnabled = tlsEnabled || realityEnabled,
                 sni = sni,
                 alpn = alpn,
@@ -569,6 +644,15 @@ object SubscriptionParser {
                 realityEnabled = realityEnabled,
                 realityPublicKey = realityPbk,
                 realityShortId = realitySid,
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+                muxEnabled = muxEnabled,
+                muxProtocol = muxProtocol,
+                muxMaxConnections = muxMaxConns,
+                muxMinStreams = muxMinStreams,
+                muxMaxStreams = muxMaxStreams,
+                muxPadding = muxPadding,
             )
             "vmess" -> ProxyConfig(
                 protocol = ProxyProtocol.VMESS,
@@ -581,11 +665,25 @@ object SubscriptionParser {
                 transportPath = trPath,
                 transportHost = trHost,
                 grpcServiceName = grpcService,
-                tlsEnabled = tlsEnabled,
+                xhttpMode = xhttpMode,
+                xhttpExtra = xhttpExtra,
+                tlsEnabled = tlsEnabled || realityEnabled,
                 sni = sni,
                 alpn = alpn,
                 allowInsecure = insecure,
                 utlsFingerprint = fp,
+                realityEnabled = realityEnabled,
+                realityPublicKey = realityPbk,
+                realityShortId = realitySid,
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+                muxEnabled = muxEnabled,
+                muxProtocol = muxProtocol,
+                muxMaxConnections = muxMaxConns,
+                muxMinStreams = muxMinStreams,
+                muxMaxStreams = muxMaxStreams,
+                muxPadding = muxPadding,
             )
             "shadowsocks" -> ProxyConfig(
                 protocol = ProxyProtocol.SHADOWSOCKS,
@@ -595,6 +693,12 @@ object SubscriptionParser {
                 password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 plugin = ob["plugin"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 pluginOpts = ob["plugin_opts"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                muxEnabled = muxEnabled,
+                muxProtocol = muxProtocol,
+                muxMaxConnections = muxMaxConns,
+                muxMinStreams = muxMinStreams,
+                muxMaxStreams = muxMaxStreams,
+                muxPadding = muxPadding,
             )
             "trojan" -> ProxyConfig(
                 protocol = ProxyProtocol.TROJAN,
@@ -605,6 +709,8 @@ object SubscriptionParser {
                 transportPath = trPath,
                 transportHost = trHost,
                 grpcServiceName = grpcService,
+                xhttpMode = xhttpMode,
+                xhttpExtra = xhttpExtra,
                 tlsEnabled = true,
                 sni = sni.ifBlank { server },
                 alpn = alpn,
@@ -613,6 +719,15 @@ object SubscriptionParser {
                 realityEnabled = realityEnabled,
                 realityPublicKey = realityPbk,
                 realityShortId = realitySid,
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+                muxEnabled = muxEnabled,
+                muxProtocol = muxProtocol,
+                muxMaxConnections = muxMaxConns,
+                muxMinStreams = muxMinStreams,
+                muxMaxStreams = muxMaxStreams,
+                muxPadding = muxPadding,
             )
             "hysteria2" -> {
                 val obfsObj = ob["obfs"] as? JsonObject
@@ -727,7 +842,7 @@ object SubscriptionParser {
                 password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 tlsEnabled = true,
                 sni = sni.ifBlank { server },
-                alpn = alpn.ifEmpty { listOf("h3") },
+                alpn = alpn,
                 allowInsecure = insecure,
                 congestionControl = ob["congestion_control"]?.jsonPrimitive?.contentOrNull ?: "bbr",
                 udpRelayMode = ob["udp_relay_mode"]?.jsonPrimitive?.contentOrNull ?: "native",
@@ -751,8 +866,34 @@ object SubscriptionParser {
                     wgMtu = ob["mtu"]?.jsonPrimitive?.intOrNull ?: 1280,
                 )
             }
+            "naive" -> {
+                val uotOn = when (val uotElem = ob["udp_over_tcp"]) {
+                    is JsonObject -> (uotElem["enabled"] as? JsonPrimitive)?.booleanOrNull == true
+                    is JsonPrimitive -> uotElem.booleanOrNull == true
+                    else -> false
+                }
+                ProxyConfig(
+                    protocol = ProxyProtocol.NAIVE,
+                    server = server,
+                    serverPort = port,
+                    username = (ob["username"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    password = (ob["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    naiveQuic = (ob["quic"] as? JsonPrimitive)?.booleanOrNull == true,
+                    naiveUot = uotOn,
+                    naiveInsecureConcurrency = (ob["insecure_concurrency"] as? JsonPrimitive)?.intOrNull ?: 0,
+                    tlsEnabled = true,
+                    sni = sni.ifBlank { server },
+                    alpn = alpn,
+                    allowInsecure = insecure,
+                    utlsFingerprint = fp,
+                    echEnabled = echEnabled,
+                    echConfig = echConfig,
+                    echQueryServerName = echQueryServerName,
+                )
+            }
             "socks" -> ProxyConfig(
                 protocol = ProxyProtocol.SOCKS5,
+                socksVersion = ob["version"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "5" },
                 server = server,
                 serverPort = port,
                 username = ob["username"]?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -1202,6 +1343,8 @@ object SubscriptionParser {
         "grpc" -> "grpc"
         "http", "h2" -> "http"
         "httpupgrade" -> "httpupgrade"
+        "xhttp", "splithttp" -> "xhttp"
+        "quic" -> "quic"
         else -> "tcp"
     }
 
@@ -1238,6 +1381,7 @@ object SubscriptionParser {
             "hy2" -> "hysteria2"
             "wg" -> "wireguard"
             "socks", "socks5h" -> "socks5"
+            "socks4", "socks4a" -> rawType
             else -> rawType
         }
         val name = (m["name"]?.toString())?.trim()?.ifBlank { null } ?: "Unnamed"
@@ -1249,7 +1393,10 @@ object SubscriptionParser {
         val grpcOpts = m["grpc-opts"] as? Map<String, Any?>
         val h2Opts = m["h2-opts"] as? Map<String, Any?>
         val httpOpts = m["http-opts"] as? Map<String, Any?>
+        val xhttpOpts = (m["xhttp-opts"] ?: m["splithttp-opts"]) as? Map<String, Any?>
         val realityOpts = m["reality-opts"] as? Map<String, Any?>
+        val smuxOpts = m["smux"] as? Map<String, Any?>
+        val echOpts = m["ech-opts"] as? Map<String, Any?>
         val wsHeaders = (wsOpts?.get("headers") ?: m["ws-headers"]) as? Map<String, Any?>
         val httpHeaders = httpOpts?.get("headers") as? Map<String, Any?>
 
@@ -1266,17 +1413,29 @@ object SubscriptionParser {
             return firstString(entry?.value)
         }
 
-        val path = firstString(wsOpts?.get("path"))
+        val path = firstString(xhttpOpts?.get("path"))
+            ?: firstString(wsOpts?.get("path"))
             ?: firstString(m["ws-path"])
             ?: firstString(h2Opts?.get("path"))
             ?: firstString(httpOpts?.get("path"))
             ?: ""
-        val wsHost = headerHost(wsHeaders)
+        val wsHost = firstString(xhttpOpts?.get("host"))
+            ?: headerHost(wsHeaders)
             ?: firstString(h2Opts?.get("host"))
             ?: headerHost(httpHeaders)
             ?: firstString(httpOpts?.get("host"))
             ?: ""
         val grpcService = firstString(grpcOpts?.get("grpc-service-name")) ?: ""
+        val xhttpMode = firstString(xhttpOpts?.get("mode")) ?: ""
+        val echEnabled = asBool(echOpts?.get("enable"), false)
+        val echConfig = firstString(echOpts?.get("config")) ?: ""
+        val echQueryServerName = firstString(echOpts?.get("query-server-name")) ?: ""
+        val muxEnabled = asBool(smuxOpts?.get("enabled"), false)
+        val muxProtocol = firstString(smuxOpts?.get("protocol")) ?: "h2mux"
+        val muxMaxConns = asInt(smuxOpts?.get("max-connections")) ?: 0
+        val muxMinStreams = asInt(smuxOpts?.get("min-streams")) ?: 0
+        val muxMaxStreams = asInt(smuxOpts?.get("max-streams")) ?: 0
+        val muxPadding = asBool(smuxOpts?.get("padding"), false)
         val tls = asBool(m["tls"], false)
         val explicitSni = firstString(m["servername"]) ?: firstString(m["sni"]) ?: ""
         val resolvedSni = when {
@@ -1306,6 +1465,7 @@ object SubscriptionParser {
                 transportPath = path,
                 transportHost = wsHost,
                 grpcServiceName = grpcService,
+                xhttpMode = xhttpMode,
                 tlsEnabled = tls || realityOpts != null,
                 sni = resolvedSni,
                 alpn = alpn,
@@ -1314,6 +1474,15 @@ object SubscriptionParser {
                 realityEnabled = realityOpts != null,
                 realityPublicKey = realityOpts?.get("public-key")?.toString()?.trim() ?: "",
                 realityShortId = realityOpts?.get("short-id")?.toString()?.trim() ?: "",
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+                muxEnabled = muxEnabled,
+                muxProtocol = muxProtocol,
+                muxMaxConnections = muxMaxConns,
+                muxMinStreams = muxMinStreams,
+                muxMaxStreams = muxMaxStreams,
+                muxPadding = muxPadding,
             )
             "vmess" -> ProxyConfig(
                 protocol = ProxyProtocol.VMESS,
@@ -1326,11 +1495,24 @@ object SubscriptionParser {
                 transportPath = path,
                 transportHost = wsHost,
                 grpcServiceName = grpcService,
-                tlsEnabled = tls,
+                xhttpMode = xhttpMode,
+                tlsEnabled = tls || realityOpts != null,
                 sni = resolvedSni,
                 alpn = alpn,
                 allowInsecure = insecure,
                 utlsFingerprint = resolvedFp,
+                realityEnabled = realityOpts != null,
+                realityPublicKey = realityOpts?.get("public-key")?.toString()?.trim() ?: "",
+                realityShortId = realityOpts?.get("short-id")?.toString()?.trim() ?: "",
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+                muxEnabled = muxEnabled,
+                muxProtocol = muxProtocol,
+                muxMaxConnections = muxMaxConns,
+                muxMinStreams = muxMinStreams,
+                muxMaxStreams = muxMaxStreams,
+                muxPadding = muxPadding,
             )
             "ss" -> {
                 val rawPlugin = m["plugin"]?.toString()?.trim().orEmpty()
@@ -1363,6 +1545,12 @@ object SubscriptionParser {
                     password = m["password"]?.toString() ?: "",
                     plugin = resolvedPlugin,
                     pluginOpts = resolvedPluginOpts,
+                    muxEnabled = muxEnabled,
+                    muxProtocol = muxProtocol,
+                    muxMaxConnections = muxMaxConns,
+                    muxMinStreams = muxMinStreams,
+                    muxMaxStreams = muxMaxStreams,
+                    muxPadding = muxPadding,
                 )
             }
             "trojan" -> ProxyConfig(
@@ -1374,6 +1562,7 @@ object SubscriptionParser {
                 transportPath = path,
                 transportHost = wsHost,
                 grpcServiceName = grpcService,
+                xhttpMode = xhttpMode,
                 tlsEnabled = true,
                 sni = resolvedSni.ifBlank { server },
                 alpn = alpn,
@@ -1382,6 +1571,15 @@ object SubscriptionParser {
                 realityEnabled = realityOpts != null,
                 realityPublicKey = realityOpts?.get("public-key")?.toString()?.trim() ?: "",
                 realityShortId = realityOpts?.get("short-id")?.toString()?.trim() ?: "",
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+                muxEnabled = muxEnabled,
+                muxProtocol = muxProtocol,
+                muxMaxConnections = muxMaxConns,
+                muxMinStreams = muxMinStreams,
+                muxMaxStreams = muxMaxStreams,
+                muxPadding = muxPadding,
             )
             "hysteria2" -> ProxyConfig(
                 protocol = ProxyProtocol.HYSTERIA2,
@@ -1481,7 +1679,7 @@ object SubscriptionParser {
                     password = m["password"]?.toString() ?: "",
                     tlsEnabled = true,
                     sni = tuicSni,
-                    alpn = alpn.ifEmpty { listOf("h3") },
+                    alpn = alpn,
                     allowInsecure = insecure,
                     congestionControl = firstString(m["congestion-controller"]) ?: firstString(m["congestion-control"]) ?: "bbr",
                     udpRelayMode = firstString(m["udp-relay-mode"]) ?: "native",
@@ -1508,8 +1706,30 @@ object SubscriptionParser {
                     wgMtu = asInt(m["mtu"]) ?: 1280,
                 )
             }
-            "socks5" -> ProxyConfig(
+            "naive" -> ProxyConfig(
+                protocol = ProxyProtocol.NAIVE,
+                server = server,
+                serverPort = port,
+                username = m["username"]?.toString() ?: "",
+                password = m["password"]?.toString() ?: "",
+                naiveQuic = asBool(m["quic"], false),
+                naiveUot = asBool(m["udp"], false) || asBool(m["udp-over-tcp"], false),
+                tlsEnabled = true,
+                sni = resolvedSni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = resolvedFp,
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+            )
+            "socks5", "socks4", "socks4a", "socks" -> ProxyConfig(
                 protocol = ProxyProtocol.SOCKS5,
+                socksVersion = when (type) {
+                    "socks4" -> "4"
+                    "socks4a" -> "4a"
+                    else -> firstString(m["version"]) ?: "5"
+                },
                 server = server,
                 serverPort = port,
                 username = m["username"]?.toString() ?: "",

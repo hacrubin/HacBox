@@ -94,6 +94,7 @@ export interface DesktopStrings {
   addNode: string
   editNode: string
   importClipboard: string
+  importQrCode: string
   clipboardEmpty: string
   importedNodes: (n: number) => string
   copyShareLink: string
@@ -477,6 +478,7 @@ const ZH_CN: DesktopStrings = {
   addNode: '新建节点',
   editNode: '编辑节点',
   importClipboard: '剪贴板导入',
+  importQrCode: '二维码导入',
   clipboardEmpty: '剪贴板为空',
   importedNodes: (n) => `已导入 ${n} 个节点`,
   copyShareLink: '复制分享链接',
@@ -797,6 +799,7 @@ const ZH_TW: DesktopStrings = {
   testAll: '並發測速',
   timeout: '逾時',
   importClipboard: '剪貼簿匯入',
+  importQrCode: 'QR Code 匯入',
   addNode: '新增節點',
   winBridgePageTitle: '透明代理',
   tunAppProxyTitle: 'TUN 分應用',
@@ -920,6 +923,7 @@ const EN: DesktopStrings = {
   addNode: 'Add Node',
   editNode: 'Edit Node',
   importClipboard: 'Clipboard',
+  importQrCode: 'Scan QR',
   clipboardEmpty: 'Clipboard is empty',
   importedNodes: (n) => `Imported ${n} node(s)`,
   copyShareLink: 'Copy Share Link',

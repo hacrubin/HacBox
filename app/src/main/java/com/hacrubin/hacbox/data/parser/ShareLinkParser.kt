@@ -4,6 +4,7 @@ import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -38,7 +39,8 @@ object ShareLinkParser {
                 lower.startsWith("ssh://") -> parseSsh(line)
                 lower.startsWith("snell://") -> parseSnell(line)
                 lower.startsWith("wireguard://") || lower.startsWith("wg://") -> parseWireGuard(line)
-                lower.startsWith("socks://") || lower.startsWith("socks5://") || lower.startsWith("socks5h://") -> parseSocks(line)
+                lower.startsWith("naive+https://") || lower.startsWith("naive+quic://") || lower.startsWith("naive://") -> parseNaive(line)
+                lower.startsWith("socks://") || lower.startsWith("socks5://") || lower.startsWith("socks5h://") || lower.startsWith("socks4a://") || lower.startsWith("socks4://") -> parseSocks(line)
                 lower.startsWith("http://") || lower.startsWith("https://") -> parseHttp(line)
                 else -> null
             }
@@ -73,14 +75,18 @@ object ShareLinkParser {
                 transportPath = query["path"] ?: "",
                 transportHost = query["host"] ?: "",
                 grpcServiceName = query["serviceName"] ?: "",
+                xhttpMode = query["mode"] ?: "",
+                xhttpExtra = query["extra"] ?: "",
                 tlsEnabled = tlsEnabled,
                 sni = query["sni"] ?: query["peer"] ?: "",
                 alpn = splitCsv(query["alpn"]),
-                allowInsecure = isTruthy(query["allowInsecure"]) || isTruthy(query["insecure"]),
+                allowInsecure = resolveAllowInsecure(query["allowInsecure"], query["insecure"], query["allow_insecure"], query["skip-cert-verify"]),
                 utlsFingerprint = query["fp"] ?: if (realityEnabled) "chrome" else "",
                 realityEnabled = realityEnabled,
                 realityPublicKey = query["pbk"] ?: "",
                 realityShortId = query["sid"] ?: "",
+                echEnabled = !query["ech"].isNullOrBlank(),
+                echConfig = query["ech"] ?: "",
             ),
         )
     }
@@ -101,7 +107,9 @@ object ShareLinkParser {
             val net = obj.str("net").orEmpty().ifBlank { "tcp" }
             val host = obj.str("host").orEmpty()
             val path = obj.str("path").orEmpty()
-            val tls = obj.str("tls").orEmpty().equals("tls", ignoreCase = true)
+            val tlsRaw = obj.str("tls").orEmpty().trim().lowercase()
+            val reality = tlsRaw == "reality"
+            val tls = reality || tlsRaw == "tls" || tlsRaw == "1" || tlsRaw == "true"
             val sni = obj.str("sni").orEmpty().ifBlank { host }
             val fp = obj.str("fp").orEmpty()
             val alpn = splitCsv(obj.str("alpn"))
@@ -119,12 +127,19 @@ object ShareLinkParser {
                     transport = normalizeTransport(net),
                     transportPath = path,
                     transportHost = host,
-                    grpcServiceName = if (net.equals("grpc", true)) path else "",
+                    grpcServiceName = if (net.equals("grpc", true)) path.ifBlank { obj.str("serviceName").orEmpty() } else "",
+                    xhttpMode = obj.str("mode").orEmpty(),
+                    xhttpExtra = obj.strOrJson("extra").orEmpty(),
                     tlsEnabled = tls,
                     sni = sni,
                     alpn = alpn,
                     utlsFingerprint = fp,
-                    allowInsecure = obj.str("skip-cert-verify") == "true",
+                    realityEnabled = reality,
+                    realityPublicKey = if (reality) obj.str("pbk").orEmpty() else "",
+                    realityShortId = if (reality) obj.str("sid").orEmpty() else "",
+                    allowInsecure = resolveAllowInsecure(obj.str("skip-cert-verify"), obj.str("allowInsecure"), obj.str("insecure"), obj.str("allow_insecure")),
+                    echEnabled = !obj.str("ech").isNullOrBlank(),
+                    echConfig = obj.str("ech").orEmpty(),
                 ),
             )
         }
@@ -134,6 +149,12 @@ object ShareLinkParser {
         val port = if (uri.port > 0) uri.port else 443
         val query = parseQuery(uri.rawQuery)
         val name = uri.fragment.ifBlank { "$host:$port" }
+        val isReality = query["security"]?.equals("reality", true) == true ||
+            query["tls"]?.equals("reality", true) == true
+        val tlsEnabled = isReality ||
+            query["tls"]?.equals("tls", true) == true ||
+            isTruthy(query["tls"]) ||
+            query["security"]?.equals("tls", true) == true
         return ParsedProxy(
             name = name,
             config = ProxyConfig(
@@ -145,10 +166,19 @@ object ShareLinkParser {
                 transport = normalizeTransport(query["type"] ?: "tcp"),
                 transportPath = query["path"] ?: "",
                 transportHost = query["host"] ?: "",
-                tlsEnabled = query["security"]?.equals("tls", true) == true,
+                grpcServiceName = query["serviceName"] ?: query["service_name"] ?: "",
+                xhttpMode = query["mode"] ?: "",
+                xhttpExtra = query["extra"] ?: "",
+                tlsEnabled = tlsEnabled,
                 sni = query["sni"] ?: "",
-                utlsFingerprint = query["fp"] ?: "",
-                allowInsecure = isTruthy(query["allowInsecure"]) || isTruthy(query["insecure"]),
+                alpn = splitCsv(query["alpn"]),
+                utlsFingerprint = query["fp"] ?: query["fingerprint"] ?: "",
+                realityEnabled = isReality,
+                realityPublicKey = if (isReality) query["pbk"] ?: "" else "",
+                realityShortId = if (isReality) query["sid"] ?: "" else "",
+                allowInsecure = resolveAllowInsecure(query["allowInsecure"], query["insecure"], query["allow_insecure"], query["skip-cert-verify"]),
+                echEnabled = !query["ech"].isNullOrBlank(),
+                echConfig = query["ech"] ?: "",
             ),
         )
     }
@@ -241,14 +271,18 @@ object ShareLinkParser {
                 transportPath = query["path"] ?: "",
                 transportHost = query["host"] ?: "",
                 grpcServiceName = query["serviceName"] ?: "",
+                xhttpMode = query["mode"] ?: "",
+                xhttpExtra = query["extra"] ?: "",
                 tlsEnabled = security != "none",
                 sni = query["sni"] ?: query["peer"] ?: host,
                 alpn = splitCsv(query["alpn"]),
-                allowInsecure = isTruthy(query["allowInsecure"]) || isTruthy(query["insecure"]),
+                allowInsecure = resolveAllowInsecure(query["allowInsecure"], query["insecure"], query["allow_insecure"], query["skip-cert-verify"]),
                 utlsFingerprint = query["fp"] ?: "",
                 realityEnabled = security == "reality",
                 realityPublicKey = query["pbk"] ?: "",
                 realityShortId = query["sid"] ?: "",
+                echEnabled = !query["ech"].isNullOrBlank(),
+                echConfig = query["ech"] ?: "",
             ),
         )
     }
@@ -277,7 +311,7 @@ object ShareLinkParser {
                 tlsEnabled = true,
                 sni = query["sni"] ?: host,
                 alpn = splitCsv(query["alpn"]),
-                allowInsecure = isTruthy(query["insecure"]) || isTruthy(query["allowInsecure"]),
+                allowInsecure = resolveAllowInsecure(query["insecure"], query["allowInsecure"], query["allow_insecure"], query["skip-cert-verify"]),
                 obfsType = query["obfs"] ?: "",
                 obfsPassword = query["obfs-password"] ?: "",
                 upMbps = parseMbps(query["upmbps"] ?: query["up"], 0),
@@ -310,7 +344,7 @@ object ShareLinkParser {
                 tlsEnabled = true,
                 sni = query["peer"] ?: query["sni"] ?: host,
                 alpn = splitCsv(query["alpn"]),
-                allowInsecure = isTruthy(query["insecure"]) || isTruthy(query["allowInsecure"]),
+                allowInsecure = resolveAllowInsecure(query["insecure"], query["allowInsecure"], query["allow_insecure"], query["skip-cert-verify"]),
                 obfsType = query["obfs"] ?: "",
                 obfsPassword = query["obfsParam"] ?: query["obfs-password"] ?: "",
                 upMbps = parseMbps(query["upmbps"] ?: query["up"], 50).coerceAtLeast(1),
@@ -339,7 +373,7 @@ object ShareLinkParser {
                 tlsEnabled = true,
                 sni = query["sni"] ?: query["peer"] ?: host,
                 alpn = splitCsv(query["alpn"]),
-                allowInsecure = isTruthy(query["insecure"]) || isTruthy(query["allowInsecure"]),
+                allowInsecure = resolveAllowInsecure(query["insecure"], query["allowInsecure"], query["allow_insecure"], query["skip-cert-verify"]),
                 utlsFingerprint = query["fp"] ?: query["fingerprint"] ?: "",
                 realityEnabled = pbk.isNotBlank(),
                 realityPublicKey = pbk,
@@ -386,7 +420,7 @@ object ShareLinkParser {
                 tlsEnabled = true,
                 sni = sni.ifBlank { host },
                 alpn = splitCsv(query["alpn"]),
-                allowInsecure = isTruthy(query["insecure"]) || isTruthy(query["allowInsecure"]),
+                allowInsecure = resolveAllowInsecure(query["insecure"], query["allowInsecure"], query["allow_insecure"], query["skip-cert-verify"]),
                 utlsFingerprint = query["fp"] ?: query["fingerprint"] ?: "",
             ),
         )
@@ -470,8 +504,8 @@ object ShareLinkParser {
                 password = password,
                 tlsEnabled = true,
                 sni = query["sni"] ?: host,
-                alpn = splitCsv(query["alpn"]).ifEmpty { listOf("h3") },
-                allowInsecure = isTruthy(query["allow_insecure"]) || isTruthy(query["insecure"]) || isTruthy(query["allowInsecure"]),
+                alpn = splitCsv(query["alpn"]),
+                allowInsecure = resolveAllowInsecure(query["allow_insecure"], query["insecure"], query["allowInsecure"], query["skip-cert-verify"]),
                 congestionControl = query["congestion_control"] ?: "bbr",
                 udpRelayMode = query["udp_relay_mode"] ?: "native",
                 zeroRttHandshake = isTruthy(query["reduce_rtt"]) || isTruthy(query["zero_rtt_handshake"]),
@@ -510,6 +544,47 @@ object ShareLinkParser {
         )
     }
 
+    private fun parseNaive(link: String): ParsedProxy? {
+        val lower = link.lowercase()
+        val isQuic = lower.startsWith("naive+quic://")
+        val normalized = when {
+            lower.startsWith("naive+https://") -> "https://" + link.substring("naive+https://".length)
+            lower.startsWith("naive+quic://") -> "https://" + link.substring("naive+quic://".length)
+            lower.startsWith("naive://") -> "https://" + link.substring("naive://".length)
+            else -> link
+        }
+        val uri = parseUri(normalized) ?: return null
+        val host = uri.host
+        val port = if (uri.port > 0) uri.port else 443
+        val userInfo = percentDecode(uri.rawUserInfo)
+        val user = if (userInfo.contains(":")) userInfo.substringBefore(":") else userInfo
+        val pass = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
+        val query = parseQuery(uri.rawQuery)
+        val name = uri.fragment.ifBlank { "Naive $host:$port" }
+        val uotRaw = query["uot"]
+        val uotEnabled = uotRaw == null || (!uotRaw.equals("0", true) && !uotRaw.equals("false", true))
+
+        return ParsedProxy(
+            name = name,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.NAIVE,
+                server = host,
+                serverPort = port,
+                username = user,
+                password = pass,
+                naiveQuic = isQuic || isTruthy(query["quic"]),
+                naiveUot = uotEnabled,
+                naiveInsecureConcurrency = (query["insecure-concurrency"] ?: query["insecure_concurrency"])?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                tlsEnabled = true,
+                sni = query["sni"] ?: query["peer"] ?: host,
+                allowInsecure = resolveAllowInsecure(query["allowInsecure"], query["insecure"], query["allow_insecure"], query["skip-cert-verify"]),
+                utlsFingerprint = query["fp"] ?: "",
+                echEnabled = !query["ech"].isNullOrBlank(),
+                echConfig = query["ech"] ?: "",
+            ),
+        )
+    }
+
     private fun parseSocks(link: String): ParsedProxy? {
         val uri = parseUri(link) ?: return null
         val host = uri.host
@@ -522,12 +597,18 @@ object ShareLinkParser {
         }
         val user = if (userInfo.contains(":")) userInfo.substringBefore(":") else userInfo
         val pass = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
-        val name = uri.fragment.ifBlank { "SOCKS $host:$port" }
+        val ver = when (uri.scheme.lowercase()) {
+            "socks4" -> "4"
+            "socks4a" -> "4a"
+            else -> "5"
+        }
+        val name = uri.fragment.ifBlank { "SOCKS$ver $host:$port" }
 
         return ParsedProxy(
             name = name,
             config = ProxyConfig(
                 protocol = ProxyProtocol.SOCKS5,
+                socksVersion = ver,
                 server = host,
                 serverPort = port,
                 username = user,
@@ -584,16 +665,55 @@ object ShareLinkParser {
                 if (config.transportPath.isNotBlank()) params["path"] = config.transportPath
                 if (config.transportHost.isNotBlank()) params["host"] = config.transportHost
                 if (config.grpcServiceName.isNotBlank()) params["serviceName"] = config.grpcServiceName
+                if (config.transport.equals("xhttp", true) && config.xhttpMode.isNotBlank()) params["mode"] = config.xhttpMode
+                if (config.transport.equals("xhttp", true) && config.xhttpExtra.isNotBlank()) params["extra"] = config.xhttpExtra
+                if (config.echEnabled && config.echConfig.isNotBlank()) params["ech"] = config.echConfig
                 if (config.allowInsecure) params["allowInsecure"] = "1"
                 "vless://${encodeUrl(config.uuid)}@$host:${config.serverPort}?${buildQuery(params)}#$frag"
             }
             ProxyProtocol.VMESS -> {
+                val tlsField = when {
+                    config.realityEnabled -> "reality"
+                    config.tlsEnabled -> "tls"
+                    else -> ""
+                }
+                val exportedPath = if (config.transport.equals("grpc", true) && config.grpcServiceName.isNotBlank()) {
+                    config.grpcServiceName
+                } else {
+                    config.transportPath
+                }
                 val payload = buildString {
                     append("""{"v":"2","ps":"${escapeJson(name)}","add":"${escapeJson(config.server)}","port":"${config.serverPort}",""")
                     append(""""id":"${escapeJson(config.uuid)}","aid":"${config.alterId}","scy":"${escapeJson(config.security)}",""")
                     append(""""net":"${escapeJson(config.transport)}","type":"none","host":"${escapeJson(config.transportHost)}",""")
-                    append(""""path":"${escapeJson(config.transportPath)}","tls":"${if (config.tlsEnabled) "tls" else ""}",""")
-                    append(""""sni":"${escapeJson(config.sni)}","fp":"${escapeJson(config.utlsFingerprint)}"}""")
+                    append(""""path":"${escapeJson(exportedPath)}","tls":"$tlsField",""")
+                    append(""""sni":"${escapeJson(config.sni)}","fp":"${escapeJson(config.utlsFingerprint)}"""")
+                    if (config.realityEnabled) {
+                        if (config.realityPublicKey.isNotBlank()) {
+                            append(""","pbk":"${escapeJson(config.realityPublicKey)}"""")
+                        }
+                        if (config.realityShortId.isNotBlank()) {
+                            append(""","sid":"${escapeJson(config.realityShortId)}"""")
+                        }
+                    }
+                    if (config.alpn.isNotEmpty()) {
+                        append(""","alpn":"${escapeJson(config.alpn.joinToString(","))}"""")
+                    }
+                    if (config.transport.equals("xhttp", true)) {
+                        if (config.xhttpMode.isNotBlank()) {
+                            append(""","mode":"${escapeJson(config.xhttpMode)}"""")
+                        }
+                        if (config.xhttpExtra.isNotBlank()) {
+                            append(""","extra":"${escapeJson(config.xhttpExtra)}"""")
+                        }
+                    }
+                    if (config.echEnabled && config.echConfig.isNotBlank()) {
+                        append(""","ech":"${escapeJson(config.echConfig)}"""")
+                    }
+                    if (config.allowInsecure) {
+                        append(""","allowInsecure":"1","skip-cert-verify":"true"""")
+                    }
+                    append("}")
                 }
                 "vmess://" + Base64.getEncoder().encodeToString(payload.toByteArray(Charsets.UTF_8))
             }
@@ -604,11 +724,23 @@ object ShareLinkParser {
             }
             ProxyProtocol.TROJAN -> {
                 val params = linkedMapOf<String, String>()
+                if (config.realityEnabled) {
+                    params["security"] = "reality"
+                    if (config.realityPublicKey.isNotBlank()) params["pbk"] = config.realityPublicKey
+                    if (config.realityShortId.isNotBlank()) params["sid"] = config.realityShortId
+                }
                 params["type"] = config.transport
                 if (config.sni.isNotBlank()) params["sni"] = config.sni
                 if (config.utlsFingerprint.isNotBlank()) params["fp"] = config.utlsFingerprint
+                if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.transportPath.isNotBlank()) params["path"] = config.transportPath
                 if (config.transportHost.isNotBlank()) params["host"] = config.transportHost
+                if (config.grpcServiceName.isNotBlank()) params["serviceName"] = config.grpcServiceName
+                if (config.transport == "xhttp") {
+                    if (config.xhttpMode.isNotBlank()) params["mode"] = config.xhttpMode
+                    if (config.xhttpExtra.isNotBlank()) params["extra"] = config.xhttpExtra
+                }
+                if (config.echEnabled && config.echConfig.isNotBlank()) params["ech"] = config.echConfig
                 if (config.allowInsecure) params["allowInsecure"] = "1"
                 "trojan://${encodeUrl(config.password)}@$host:${config.serverPort}?${buildQuery(params)}#$frag"
             }
@@ -707,9 +839,28 @@ object ShareLinkParser {
                 if (config.wgReserved.isNotEmpty()) params["reserved"] = config.wgReserved.joinToString(",")
                 "wireguard://${encodeUrl(config.wgPrivateKey)}@$host:${config.serverPort}?${buildQuery(params)}#$frag"
             }
+            ProxyProtocol.NAIVE -> {
+                val scheme = if (config.naiveQuic) "naive+quic" else "naive+https"
+                val auth = if (config.username.isNotBlank() || config.password.isNotBlank()) {
+                    "${encodeUrl(config.username)}:${encodeUrl(config.password)}@"
+                } else {
+                    ""
+                }
+                val params = linkedMapOf<String, String>()
+                if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
+                if (config.utlsFingerprint.isNotBlank()) params["fp"] = config.utlsFingerprint
+                if (config.allowInsecure) params["insecure"] = "1"
+                if (!config.naiveUot) params["uot"] = "0"
+                if (config.naiveInsecureConcurrency > 0) params["insecure-concurrency"] = config.naiveInsecureConcurrency.toString()
+                if (config.echEnabled && config.echConfig.isNotBlank()) params["ech"] = config.echConfig
+                val qs = buildQuery(params).let { if (it.isNotEmpty()) "?$it" else "" }
+                "$scheme://$auth$host:${config.serverPort}$qs#$frag"
+            }
             ProxyProtocol.SOCKS5 -> {
+                val ver = config.socksVersion.trim().lowercase().takeIf { it in listOf("4", "4a", "5") } ?: "5"
+                val scheme = "socks$ver"
                 val auth = if (config.username.isNotBlank()) "${encodeUrl(config.username)}:${encodeUrl(config.password)}@" else ""
-                "socks5://$auth$host:${config.serverPort}#$frag"
+                "$scheme://$auth$host:${config.serverPort}#$frag"
             }
             ProxyProtocol.HTTP -> {
                 val scheme = if (config.tlsEnabled) "https" else "http"
@@ -726,6 +877,8 @@ object ShareLinkParser {
         "grpc" -> "grpc"
         "http", "h2" -> "http"
         "httpupgrade" -> "httpupgrade"
+        "xhttp", "splithttp" -> "xhttp"
+        "quic" -> "quic"
         else -> "tcp"
     }
 
@@ -746,7 +899,25 @@ object ShareLinkParser {
 
     private fun isTruthy(raw: String?): Boolean {
         val v = raw?.trim()?.lowercase() ?: return false
-        return v == "1" || v == "true" || v == "yes"
+        return v == "1" || v == "true" || v == "yes" || v == "on"
+    }
+
+    /**
+     * Fail-closed resolution across insecure-TLS parameter aliases (allowInsecure, insecure,
+     * allow_insecure, skip-cert-verify): if any present alias explicitly disables insecure mode
+     * ("0"/"false"/"no"/"off"), certificate verification is preserved regardless of alias order.
+     */
+    private fun resolveAllowInsecure(vararg values: String?): Boolean {
+        var sawTrue = false
+        for (raw in values) {
+            val v = raw?.trim()?.lowercase() ?: continue
+            if (v.isEmpty()) continue
+            when (v) {
+                "0", "false", "no", "off" -> return false
+                "1", "true", "yes", "on" -> sawTrue = true
+            }
+        }
+        return sawTrue
     }
 
     private fun parseMbps(raw: String?, default: Int): Int {
@@ -905,10 +1076,19 @@ object ShareLinkParser {
         URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
 
     private fun escapeJson(s: String): String =
-        s.replace("\\", "\\\\").replace("\"", "\\\"")
+        s.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
 
     private fun JsonObject.str(key: String): String? =
-        this[key]?.jsonPrimitive?.contentOrNull
+        (this[key] as? JsonPrimitive)?.contentOrNull
+
+    private fun JsonObject.strOrJson(key: String): String? {
+        val elem = this[key] ?: return null
+        return if (elem is JsonPrimitive) elem.contentOrNull else elem.toString()
+    }
 
     fun decodeBase64Flexible(input: String): String? {
         val raw = input.removePrefix("\uFEFF").trim()

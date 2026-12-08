@@ -21,6 +21,7 @@ import {
   QuietLatencySpan,
   stripLeadingGroupEmoji
 } from '@/components/PolicyGroupsPanel'
+import { QrImportDialog } from '@/components/QrImportDialog'
 import { resolveActiveGroupId, useAppStore } from '@/store/useAppStore'
 import { protocolShortTag } from '@/utils/format'
 import type { PolicyGroup, ProxyConfig, ProxyProfile, ProxyProtocol } from '@shared/types'
@@ -38,6 +39,7 @@ const PROTOCOLS: ProxyProtocol[] = [
   'SSH',
   'SNELL',
   'WIREGUARD',
+  'NAIVE',
   'SOCKS5',
   'HTTP',
   'CUSTOM'
@@ -112,6 +114,7 @@ export const ProxiesPage: React.FC = () => {
   const isCoreRunning = status?.state === 'RUNNING'
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<ProxyProfile | null>(null)
+  const [qrOpen, setQrOpen] = useState(false)
   const [chainDialogOpen, setChainDialogOpen] = useState(false)
   const [editingChain, setEditingChain] = useState<ProxyProfile | null>(null)
   const [editingPolicy, setEditingPolicy] = useState<PolicyGroup | null>(null)
@@ -286,6 +289,11 @@ export const ProxiesPage: React.FC = () => {
       title={strings.navProxies}
       actions={
         <div className="flex items-center gap-2">
+          <PrismTopIconButton
+            glyph="QrCode"
+            title={strings.importQrCode}
+            onClick={() => setQrOpen(true)}
+          />
           <PrismTopIconButton
             glyph="Clipboard"
             title={strings.importClipboard}
@@ -485,9 +493,12 @@ export const ProxiesPage: React.FC = () => {
           <div className="text-[13px] mt-1.5 mb-5 max-w-md mx-auto" style={{ color: 'var(--hb-text-muted)' }}>
             {strings.noNodesHint}
           </div>
-          <div className="flex justify-center gap-2.5">
+          <div className="flex justify-center gap-2.5 flex-wrap">
             <PrismPillButton variant="primary" glyph="Clipboard" onClick={() => void handleImportClipboard()}>
               {strings.importClipboard}
+            </PrismPillButton>
+            <PrismPillButton glyph="QrCode" onClick={() => setQrOpen(true)}>
+              {strings.importQrCode}
             </PrismPillButton>
             <PrismPillButton glyph="Add" onClick={() => setEditing(emptyProfile(activeGroupId))}>
               {strings.addNode}
@@ -718,6 +729,15 @@ export const ProxiesPage: React.FC = () => {
           }
         }}
       />
+      <QrImportDialog
+        open={qrOpen}
+        isEnglish={isEnglish}
+        onClose={() => setQrOpen(false)}
+        onDecoded={async (text) => {
+          const n = await importText(text, activeGroupId)
+          toast(strings.importedNodes(n), 'success')
+        }}
+      />
     </PrismPageShell>
   )
 }
@@ -749,9 +769,15 @@ const NodeEditorForm: React.FC<{
     cfg.protocol === 'TUIC' ||
     cfg.protocol === 'ANYTLS' ||
     cfg.protocol === 'SHADOWTLS' ||
+    cfg.protocol === 'NAIVE' ||
     cfg.protocol === 'HTTP'
 
   const supportsTransport = cfg.protocol === 'VLESS' || cfg.protocol === 'VMESS' || cfg.protocol === 'TROJAN'
+  const supportsMultiplex =
+    cfg.protocol === 'VMESS' ||
+    cfg.protocol === 'SHADOWSOCKS' ||
+    cfg.protocol === 'TROJAN' ||
+    (cfg.protocol === 'VLESS' && (!cfg.flow || cfg.transport === 'xhttp' || cfg.transport === 'splithttp'))
 
   return (
     <form
@@ -792,6 +818,9 @@ const NodeEditorForm: React.FC<{
               } else if (next === 'SSH') {
                 if (!cfg.serverPort || cfg.serverPort === 443) extra.serverPort = 22
                 if (!cfg.username) extra.username = 'root'
+              } else if (next === 'NAIVE') {
+                extra.tlsEnabled = true
+                if (cfg.naiveUot === undefined) extra.naiveUot = true
               } else if (next === 'ANYTLS' || next === 'HYSTERIA' || next === 'HYSTERIA2' || next === 'TUIC' || next === 'TROJAN') {
                 extra.tlsEnabled = true
               }
@@ -859,6 +888,7 @@ const NodeEditorForm: React.FC<{
             cfg.protocol === 'HYSTERIA' ||
             cfg.protocol === 'ANYTLS' ||
             cfg.protocol === 'TUIC' ||
+            cfg.protocol === 'NAIVE' ||
             cfg.protocol === 'SOCKS5' ||
             cfg.protocol === 'HTTP') && (
             <div className="grid grid-cols-2 gap-3">
@@ -870,7 +900,7 @@ const NodeEditorForm: React.FC<{
                   onChange={(v) => patch({ method: v })}
                 />
               )}
-              {(cfg.protocol === 'SOCKS5' || cfg.protocol === 'HTTP') && (
+              {(cfg.protocol === 'NAIVE' || cfg.protocol === 'SOCKS5' || cfg.protocol === 'HTTP') && (
                 <PrismTextField
                   label={strings.nodeUsernameLabel}
                   value={cfg.username || ''}
@@ -891,6 +921,47 @@ const NodeEditorForm: React.FC<{
                 label={cfg.protocol === 'HYSTERIA' ? 'Auth' : strings.nodePasswordLabel}
                 value={cfg.password || ''}
                 onChange={(v) => patch({ password: v })}
+              />
+            </div>
+          )}
+
+          {cfg.protocol === 'NAIVE' && (
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="flex flex-wrap items-center gap-5">
+                <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+                  <PrismSwitch checked={Boolean(cfg.naiveQuic)} onChange={(v) => patch({ naiveQuic: v })} />
+                  <span>{isEnglish ? 'HTTP/3 (QUIC)' : '使用 QUIC (HTTP/3)'}</span>
+                </label>
+                <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+                  <PrismSwitch checked={cfg.naiveUot !== false} onChange={(v) => patch({ naiveUot: v })} />
+                  <span>UDP over TCP</span>
+                </label>
+              </div>
+              <PrismTextField
+                surface="card"
+                type="number"
+                mono
+                label={isEnglish ? 'Insecure Concurrency (0 = off)' : '并发隧道数 (0 关闭)'}
+                value={String(cfg.naiveInsecureConcurrency || 0)}
+                onChange={(v) => patch({ naiveInsecureConcurrency: Math.max(0, Number(v) || 0) })}
+              />
+            </div>
+          )}
+
+          {cfg.protocol === 'SOCKS5' && (
+            <div>
+              <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                {isEnglish ? 'SOCKS Version' : 'SOCKS 版本'}
+              </label>
+              <PrismSelect
+                className="w-full"
+                value={cfg.socksVersion || '5'}
+                options={[
+                  { value: '5', label: 'SOCKS5' },
+                  { value: '4a', label: 'SOCKS4a' },
+                  { value: '4', label: 'SOCKS4' }
+                ]}
+                onChange={(v) => patch({ socksVersion: v })}
               />
             </div>
           )}
@@ -1213,7 +1284,9 @@ const NodeEditorForm: React.FC<{
                     { value: 'ws', label: 'WebSocket' },
                     { value: 'grpc', label: 'gRPC' },
                     { value: 'httpupgrade', label: 'HTTPUpgrade' },
-                    { value: 'http', label: 'HTTP/2' }
+                    { value: 'http', label: 'HTTP/2' },
+                    { value: 'xhttp', label: 'XHTTP (SplitHTTP)' },
+                    { value: 'quic', label: 'QUIC' }
                   ]}
                   onChange={(v) => patch({ transport: v })}
                 />
@@ -1225,6 +1298,23 @@ const NodeEditorForm: React.FC<{
                   value={cfg.grpcServiceName || ''}
                   onChange={(v) => patch({ grpcServiceName: v })}
                 />
+              ) : cfg.transport === 'xhttp' || cfg.transport === 'splithttp' ? (
+                <div>
+                  <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                    {isEnglish ? 'XHTTP Mode' : 'XHTTP 模式'}
+                  </label>
+                  <PrismSelect
+                    className="w-full"
+                    value={cfg.xhttpMode || 'auto'}
+                    options={[
+                      { value: 'auto', label: 'auto' },
+                      { value: 'packet-up', label: 'packet-up' },
+                      { value: 'stream-up', label: 'stream-up' },
+                      { value: 'stream-one', label: 'stream-one' }
+                    ]}
+                    onChange={(v) => patch({ xhttpMode: v })}
+                  />
+                </div>
               ) : (
                 <PrismTextField
                   mono
@@ -1233,6 +1323,31 @@ const NodeEditorForm: React.FC<{
                   onChange={(v) => patch({ transportPath: v })}
                   placeholder="/"
                 />
+              )}
+              {(cfg.transport === 'xhttp' || cfg.transport === 'splithttp') && (
+                <>
+                  <PrismTextField
+                    mono
+                    label={strings.nodeTransportPathLabel}
+                    value={cfg.transportPath || ''}
+                    onChange={(v) => patch({ transportPath: v })}
+                    placeholder="/"
+                  />
+                  <PrismTextField
+                    mono
+                    label={strings.nodeTransportHostLabel}
+                    value={cfg.transportHost || ''}
+                    onChange={(v) => patch({ transportHost: v })}
+                  />
+                  <PrismTextField
+                    className="col-span-2"
+                    mono
+                    label={isEnglish ? 'XHTTP Extra JSON (optional)' : 'XHTTP Extra JSON（可选）'}
+                    value={cfg.xhttpExtra || ''}
+                    onChange={(v) => patch({ xhttpExtra: v })}
+                    placeholder='{"xPaddingBytes":"100-1000"}'
+                  />
+                </>
               )}
               {(cfg.transport === 'ws' || cfg.transport === 'http' || cfg.transport === 'httpupgrade') && (
                 <PrismTextField
@@ -1328,6 +1443,86 @@ const NodeEditorForm: React.FC<{
                     value={cfg.realityShortId || ''}
                     onChange={(v) => patch({ realityShortId: v })}
                   />
+                </div>
+              )}
+
+              {(cfg.tlsEnabled || cfg.realityEnabled) && (
+                <div className="space-y-3 pt-1">
+                  <label className="flex items-center gap-2 text-[13px] cursor-pointer">
+                    <PrismSwitch checked={Boolean(cfg.echEnabled)} onChange={(v) => patch({ echEnabled: v })} />
+                    <span>{isEnglish ? 'Encrypted Client Hello (ECH)' : '启用 ECH (Encrypted Client Hello)'}</span>
+                  </label>
+                  {cfg.echEnabled && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <PrismTextField
+                        surface="card"
+                        mono
+                        label={isEnglish ? 'ECH Config (PEM / Base64, optional)' : 'ECH 配置（可选，留空走 DNS）'}
+                        value={cfg.echConfig || ''}
+                        onChange={(v) => patch({ echConfig: v })}
+                      />
+                      <PrismTextField
+                        surface="card"
+                        mono
+                        label={isEnglish ? 'ECH Query Server Name' : 'ECH 查询域名（可选）'}
+                        value={cfg.echQueryServerName || ''}
+                        onChange={(v) => patch({ echQueryServerName: v })}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {supportsMultiplex && (
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="flex items-center justify-between">
+                <span className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                  {isEnglish ? 'Multiplex' : '多路复用 (Multiplex)'}
+                </span>
+                <PrismSwitch checked={Boolean(cfg.muxEnabled)} onChange={(v) => patch({ muxEnabled: v })} />
+              </div>
+              {cfg.muxEnabled && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                      {isEnglish ? 'Protocol' : '复用协议'}
+                    </label>
+                    <PrismSelect
+                      surface="card"
+                      className="w-full"
+                      value={cfg.muxProtocol || 'h2mux'}
+                      options={[
+                        { value: 'h2mux', label: 'h2mux' },
+                        { value: 'smux', label: 'smux' },
+                        { value: 'yamux', label: 'yamux' }
+                      ]}
+                      onChange={(v) => patch({ muxProtocol: v })}
+                    />
+                  </div>
+                  <PrismTextField
+                    surface="card"
+                    type="number"
+                    mono
+                    label={isEnglish ? 'Max Connections' : '最大连接数'}
+                    value={String(cfg.muxMaxConnections || 0)}
+                    onChange={(v) => patch({ muxMaxConnections: Math.max(0, Number(v) || 0) })}
+                  />
+                  <PrismTextField
+                    surface="card"
+                    type="number"
+                    mono
+                    label={isEnglish ? 'Min Streams' : '最小流数'}
+                    value={String(cfg.muxMinStreams || 0)}
+                    onChange={(v) => patch({ muxMinStreams: Math.max(0, Number(v) || 0) })}
+                  />
+                  <div className="flex items-center justify-between px-1 pt-5">
+                    <span className="text-[12.5px]" style={{ color: 'var(--hb-text-muted)' }}>
+                      Padding
+                    </span>
+                    <PrismSwitch checked={Boolean(cfg.muxPadding)} onChange={(v) => patch({ muxPadding: v })} />
+                  </div>
                 </div>
               )}
             </div>

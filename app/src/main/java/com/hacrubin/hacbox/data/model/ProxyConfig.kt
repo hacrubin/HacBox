@@ -17,7 +17,8 @@ enum class ProxyProtocol(val displayName: String, val shortTag: String) {
     SSH("SSH", "SSH"),
     SNELL("Snell", "Snell"),
     WIREGUARD("WireGuard", "WG"),
-    SOCKS5("SOCKS5", "SOCKS"),
+    NAIVE("NaiveProxy", "Naive"),
+    SOCKS5("SOCKS", "SOCKS"),
     HTTP("HTTP", "HTTP"),
     CHAIN("Chain", "CHAIN"),
     CUSTOM("Custom sing-box", "JSON"),
@@ -41,12 +42,14 @@ data class ProxyConfig(
     // Shadowsocks plugin
     val plugin: String = "",
     val pluginOpts: String = "",
-    // Transport (tcp / ws / grpc / http / httpupgrade)
+    // Transport (tcp / ws / grpc / http / httpupgrade / xhttp / quic)
     val transport: String = "tcp",
     val transportPath: String = "",
     val transportHost: String = "",
     val grpcServiceName: String = "",
-    // TLS / Reality / uTLS
+    val xhttpMode: String = "",
+    val xhttpExtra: String = "",
+    // TLS / Reality / uTLS / ECH
     val tlsEnabled: Boolean = false,
     val sni: String = "",
     val alpn: List<String> = emptyList(),
@@ -55,6 +58,22 @@ data class ProxyConfig(
     val realityEnabled: Boolean = false,
     val realityPublicKey: String = "",
     val realityShortId: String = "",
+    val echEnabled: Boolean = false,
+    val echConfig: String = "",
+    val echQueryServerName: String = "",
+    // Multiplex (h2mux / smux / yamux)
+    val muxEnabled: Boolean = false,
+    val muxProtocol: String = "h2mux",
+    val muxMaxConnections: Int = 0,
+    val muxMinStreams: Int = 0,
+    val muxMaxStreams: Int = 0,
+    val muxPadding: Boolean = false,
+    // NaiveProxy
+    val naiveQuic: Boolean = false,
+    val naiveUot: Boolean = true,
+    val naiveInsecureConcurrency: Int = 0,
+    // SOCKS version ("5" | "4a" | "4")
+    val socksVersion: String = "",
     // Hysteria2 / Hysteria v1 (for Hy2, 0 omits up_mbps/down_mbps for adaptive BBR; Hy1 defaults to 50/100)
     val upMbps: Int = 0,
     val downMbps: Int = 0,

@@ -15,6 +15,7 @@ import {
   ProfileTrafficBar
 } from '@/prism/PrismKit'
 import { OverridesDialog } from '@/components/OverridesDialog'
+import { QrImportDialog } from '@/components/QrImportDialog'
 import { resolveActiveGroupId, useAppStore } from '@/store/useAppStore'
 import { formatBytes, formatRelativeDate } from '@/utils/format'
 import type { ProxyGroup } from '@shared/types'
@@ -49,6 +50,7 @@ export const ProfilesPage: React.FC = () => {
   const [editingGroup, setEditingGroup] = useState<ProxyGroup | null>(null)
   const [importMode, setImportMode] = useState<'NODES_ONLY' | 'FULL_CONFIG'>('NODES_ONLY')
   const [showOverrides, setShowOverrides] = useState(false)
+  const [qrTargetGroupId, setQrTargetGroupId] = useState<number | null>(null)
   const isEn = (settings?.language || '').toUpperCase().startsWith('EN')
   const policyGroupsEnabled = Boolean(settings?.policyGroupsEnabled)
 
@@ -183,6 +185,11 @@ export const ProfilesPage: React.FC = () => {
             />
           )}
           <PrismTopIconButton
+            glyph="QrCode"
+            title={strings.importQrCode}
+            onClick={() => setQrTargetGroupId(0)}
+          />
+          <PrismTopIconButton
             glyph="Clipboard"
             title={strings.importClipboard}
             onClick={() => void handleImportClipboard()}
@@ -208,6 +215,9 @@ export const ProfilesPage: React.FC = () => {
           <div className="flex items-center justify-center gap-2.5 flex-wrap">
             <PrismPillButton variant="primary" glyph="Add" onClick={() => openAddDialog('sub')}>
               {strings.addSubscription}
+            </PrismPillButton>
+            <PrismPillButton variant="ghost" glyph="QrCode" onClick={() => setQrTargetGroupId(0)}>
+              {strings.importQrCode}
             </PrismPillButton>
             <PrismPillButton variant="ghost" glyph="Clipboard" onClick={() => void handleImportClipboard()}>
               {strings.importClipboard}
@@ -337,6 +347,11 @@ export const ProfilesPage: React.FC = () => {
                           label: strings.importIntoGroup,
                           glyph: 'Clipboard',
                           onClick: () => void handleImportClipboard(g.id)
+                        },
+                        {
+                          label: strings.importQrCode,
+                          glyph: 'QrCode',
+                          onClick: () => setQrTargetGroupId(g.id)
                         },
                         {
                           label: strings.edit,
@@ -642,6 +657,15 @@ export const ProfilesPage: React.FC = () => {
         )}
       </PrismDialog>
       <OverridesDialog open={showOverrides} onClose={() => setShowOverrides(false)} />
+      <QrImportDialog
+        open={qrTargetGroupId !== null}
+        isEnglish={isEn}
+        onClose={() => setQrTargetGroupId(null)}
+        onDecoded={async (text) => {
+          const n = await importText(text, qrTargetGroupId || undefined)
+          toast(strings.importedNodes(n), 'success')
+        }}
+      />
     </PrismPageShell>
   )
 }

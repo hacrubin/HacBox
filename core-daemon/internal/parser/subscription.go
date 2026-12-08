@@ -369,6 +369,17 @@ func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
 					cfg.TransportHost = hs[0]
 				}
 			}
+		case "xhttp":
+			xMap, _ := stream["xhttpSettings"].(map[string]any)
+			if xMap == nil {
+				xMap, _ = stream["splithttpSettings"].(map[string]any)
+			}
+			if xMap != nil {
+				cfg.TransportPath = strVal(xMap["path"])
+				cfg.TransportHost = strVal(xMap["host"])
+				cfg.XhttpMode = strVal(xMap["mode"])
+				cfg.XhttpExtra = jsonOrStringVal(xMap["extra"])
+			}
 		}
 	}
 
@@ -606,8 +617,21 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.UdpRelayMode = firstNonEmpty(strVal(ob["udp_relay_mode"]), "native")
 		cfg.ZeroRttHandshake = boolVal(ob["zero_rtt_handshake"])
 		cfg.TlsEnabled = true
+	case "naive":
+		cfg.Protocol = model.ProtocolNaive
+		cfg.Username = strVal(ob["username"])
+		cfg.Password = strVal(ob["password"])
+		cfg.NaiveQuic = boolVal(ob["quic"])
+		cfg.NaiveInsecureConcurrency = intVal(ob["insecure_concurrency"], 0)
+		if uotMap, ok := ob["udp_over_tcp"].(map[string]any); ok {
+			cfg.NaiveUot = boolVal(uotMap["enabled"])
+		} else if boolVal(ob["udp_over_tcp"]) {
+			cfg.NaiveUot = true
+		}
+		cfg.TlsEnabled = true
 	case "socks":
 		cfg.Protocol = model.ProtocolSOCKS5
+		cfg.SocksVersion = firstNonEmpty(strVal(ob["version"]), "5")
 		cfg.Username = strVal(ob["username"])
 		cfg.Password = strVal(ob["password"])
 	case "http":
@@ -631,11 +655,28 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 			cfg.RealityPublicKey = strVal(realMap["public_key"])
 			cfg.RealityShortId = strVal(realMap["short_id"])
 		}
+		if echMap, ok := tlsMap["ech"].(map[string]any); ok && boolVal(echMap["enabled"]) {
+			cfg.EchEnabled = true
+			if cfgs := anyToStringSlice(echMap["config"]); len(cfgs) > 0 {
+				cfg.EchConfig = strings.Join(cfgs, "\n")
+			}
+			cfg.EchQueryServerName = strVal(echMap["query_server_name"])
+		}
+	}
+	if muxMap, ok := ob["multiplex"].(map[string]any); ok && boolVal(muxMap["enabled"]) {
+		cfg.MuxEnabled = true
+		cfg.MuxProtocol = firstNonEmpty(strVal(muxMap["protocol"]), "h2mux")
+		cfg.MuxMaxConnections = intVal(muxMap["max_connections"], 0)
+		cfg.MuxMinStreams = intVal(muxMap["min_streams"], 0)
+		cfg.MuxMaxStreams = intVal(muxMap["max_streams"], 0)
+		cfg.MuxPadding = boolVal(muxMap["padding"])
 	}
 	if trMap, ok := ob["transport"].(map[string]any); ok {
 		cfg.Transport = normalizeTransport(strVal(trMap["type"]))
 		cfg.TransportPath = strVal(trMap["path"])
 		cfg.GrpcServiceName = strVal(trMap["service_name"])
+		cfg.XhttpMode = strVal(trMap["mode"])
+		cfg.XhttpExtra = jsonOrStringVal(trMap["extra"])
 		if h := strVal(trMap["host"]); h != "" {
 			cfg.TransportHost = h
 		} else if hs := anyToStringSlice(trMap["host"]); len(hs) > 0 {
@@ -809,6 +850,12 @@ func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedPr
 		cfg.Security = firstNonEmpty(strVal(m["cipher"]), "auto")
 		cfg.TlsEnabled = boolVal(m["tls"])
 		cfg.Sni = firstNonEmpty(strVal(m["servername"]), strVal(m["sni"]))
+		if ro, ok := m["reality-opts"].(map[string]any); ok {
+			cfg.RealityEnabled = true
+			cfg.TlsEnabled = true
+			cfg.RealityPublicKey = strVal(ro["public-key"])
+			cfg.RealityShortId = strVal(ro["short-id"])
+		}
 		applyClashTransport(&cfg, m)
 	case "ss", "shadowsocks":
 		cfg.Protocol = model.ProtocolShadowsocks
@@ -820,6 +867,11 @@ func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedPr
 		cfg.Password = strVal(m["password"])
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+		if ro, ok := m["reality-opts"].(map[string]any); ok {
+			cfg.RealityEnabled = true
+			cfg.RealityPublicKey = strVal(ro["public-key"])
+			cfg.RealityShortId = strVal(ro["short-id"])
+		}
 		applyClashTransport(&cfg, m)
 	case "hysteria2":
 		cfg.Protocol = model.ProtocolHysteria2
@@ -899,7 +951,7 @@ func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedPr
 		cfg.Password = strVal(m["password"])
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
-		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-controller"]), "bbr")
+		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-controller"]), strVal(m["congestion-control"]), "bbr")
 		cfg.UdpRelayMode = firstNonEmpty(strVal(m["udp-relay-mode"]), "native")
 		cfg.ZeroRttHandshake = boolVal(m["reduce-rtt"])
 	case "wireguard":
@@ -924,8 +976,25 @@ func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedPr
 		if len(addrs) > 0 {
 			cfg.WgLocalAddresses = addrs
 		}
-	case "socks5":
+	case "naive":
+		cfg.Protocol = model.ProtocolNaive
+		cfg.Username = strVal(m["username"])
+		cfg.Password = strVal(m["password"])
+		cfg.NaiveQuic = boolVal(m["quic"])
+		cfg.NaiveUot = boolVal(m["udp"]) || boolVal(m["udp-over-tcp"])
+		cfg.NaiveInsecureConcurrency = intVal(m["insecure-concurrency"], 0)
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+	case "socks5", "socks4", "socks4a", "socks":
 		cfg.Protocol = model.ProtocolSOCKS5
+		switch t {
+		case "socks4":
+			cfg.SocksVersion = "4"
+		case "socks4a":
+			cfg.SocksVersion = "4a"
+		default:
+			cfg.SocksVersion = firstNonEmpty(strVal(m["version"]), "5")
+		}
 		cfg.Username = strVal(m["username"])
 		cfg.Password = strVal(m["password"])
 	case "http":
@@ -933,8 +1002,23 @@ func parseClashProxyMap(m map[string]any, nsPolicy map[string]string) (*ParsedPr
 		cfg.Username = strVal(m["username"])
 		cfg.Password = strVal(m["password"])
 		cfg.TlsEnabled = boolVal(m["tls"])
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
 	default:
 		return nil, false
+	}
+
+	if smux, ok := m["smux"].(map[string]any); ok && boolVal(smux["enabled"]) {
+		cfg.MuxEnabled = true
+		cfg.MuxProtocol = firstNonEmpty(strVal(smux["protocol"]), "h2mux")
+		cfg.MuxMaxConnections = intVal(smux["max-connections"], 0)
+		cfg.MuxMinStreams = intVal(smux["min-streams"], 0)
+		cfg.MuxMaxStreams = intVal(smux["max-streams"], 0)
+		cfg.MuxPadding = boolVal(smux["padding"])
+	}
+	if echOpts, ok := m["ech-opts"].(map[string]any); ok && (boolVal(echOpts["enable"]) || boolVal(echOpts["enabled"])) {
+		cfg.EchEnabled = true
+		cfg.EchConfig = strVal(echOpts["config"])
+		cfg.EchQueryServerName = strVal(echOpts["query-server-name"])
 	}
 	return &ParsedProxy{Name: name, Config: cfg}, true
 }
@@ -943,11 +1027,25 @@ func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {
 	netType := normalizeTransport(strVal(m["network"]))
 	cfg.Transport = netType
 	switch netType {
-	case "ws":
+	case "ws", "httpupgrade":
 		if opts, ok := m["ws-opts"].(map[string]any); ok {
 			cfg.TransportPath = strVal(opts["path"])
 			if hdrs, ok := opts["headers"].(map[string]any); ok {
 				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
+			}
+			if boolVal(opts["v2ray-http-upgrade"]) {
+				cfg.Transport = "httpupgrade"
+			}
+		}
+		if opts, ok := m["httpupgrade-opts"].(map[string]any); ok {
+			cfg.Transport = "httpupgrade"
+			if p := strVal(opts["path"]); p != "" {
+				cfg.TransportPath = p
+			}
+			if h := strVal(opts["host"]); h != "" {
+				cfg.TransportHost = h
+			} else if hdrs, ok := opts["headers"].(map[string]any); ok {
+				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]), cfg.TransportHost)
 			}
 		}
 	case "grpc":
@@ -965,6 +1063,21 @@ func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {
 				cfg.TransportPath = ps[0]
 			}
 		}
+	case "xhttp":
+		xo, _ := m["xhttp-opts"].(map[string]any)
+		if xo == nil {
+			xo, _ = m["splithttp-opts"].(map[string]any)
+		}
+		if xo != nil {
+			cfg.TransportPath = strVal(xo["path"])
+			if h := strVal(xo["host"]); h != "" {
+				cfg.TransportHost = h
+			} else if hdrs, ok := xo["headers"].(map[string]any); ok {
+				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
+			}
+			cfg.XhttpMode = strVal(xo["mode"])
+			cfg.XhttpExtra = jsonOrStringVal(xo["extra"])
+		}
 	}
 }
 
@@ -976,6 +1089,20 @@ func parseFirstPortFromPortsSpec(spec string) int {
 		}
 	}
 	return 0
+}
+
+func jsonOrStringVal(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 func boolVal(v any) bool {

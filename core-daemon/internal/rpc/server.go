@@ -1003,9 +1003,9 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if raw == "" {
 			return nil, fmt.Errorf("empty import text")
 		}
-		// If it looks like a single HTTP(S) subscription URL, fetch it as a subscription group
-		if isLikelySubscriptionURL(raw) {
-			return s.importSubscriptionURL(raw, p.GroupName)
+		// If it looks like a subscription URL (HTTP/HTTPS, sub://, clash://, sing-box://, etc.), fetch it as a subscription group
+		if subURL, ok := parser.ExtractSubscriptionURL(raw); ok {
+			return s.importSubscriptionURL(subURL, p.GroupName)
 		}
 		parsed := parser.ParseSubscriptionContent(raw)
 		if len(parsed) == 0 {
@@ -1832,7 +1832,7 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 			_ = s.store.UpdateProfileLatency(pid, ms)
 			errText := ""
 			if testErr != nil {
-				errText = testErr.Error()
+				errText = engine.SanitizeProbeError(testErr)
 			}
 			s.broadcast("event/urlTestResult", map[string]any{
 				"profileId": pid,
@@ -1846,7 +1846,7 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 
 	cfgJson, err := config.BuildBatchUrlTestConfigWithTopology(targets, s.store.Profiles(), s.store.PolicyGroups(), settings)
 	if err != nil {
-		return nil, err
+		return nil, errors.New(engine.SanitizeStageError("configuration", err))
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
@@ -1890,20 +1890,12 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 		_ = s.store.Flush()
 	}
 	if err != nil {
-		return nil, err
+		return nil, errors.New(engine.SanitizeProbeError(err))
 	}
 	if s.engine.IsRunning() {
 		s.broadcast("event/stateSync", s.stateSnapshot())
 	}
 	return map[string]any{"tested": len(results), "results": results}, nil
-}
-
-func isLikelySubscriptionURL(s string) bool {
-	if strings.ContainsAny(s, "\r\n ") {
-		return false
-	}
-	lower := strings.ToLower(s)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
 func maxInt64(a, b int64) int64 {

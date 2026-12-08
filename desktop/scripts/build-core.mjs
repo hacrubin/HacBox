@@ -38,6 +38,7 @@ const env = {
 const ldflagsParts = [
   '-s',
   '-w',
+  '-X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsmlkem=0',
   `-X github.com/sagernet/sing-box/constant.Version=${singBoxVersion}`
 ]
 

@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -38,6 +39,8 @@ type ProxyConfig struct {
 	TransportPath     string   `json:"transportPath,omitempty"`
 	TransportHost     string   `json:"transportHost,omitempty"`
 	GrpcServiceName   string   `json:"grpcServiceName,omitempty"`
+	XhttpMode         string   `json:"xhttpMode,omitempty"`
+	XhttpExtra        string   `json:"xhttpExtra,omitempty"`
 	TlsEnabled        bool     `json:"tlsEnabled,omitempty"`
 	Sni               string   `json:"sni,omitempty"`
 	Alpn              []string `json:"alpn,omitempty"`
@@ -46,6 +49,19 @@ type ProxyConfig struct {
 	RealityEnabled    bool     `json:"realityEnabled,omitempty"`
 	RealityPublicKey  string   `json:"realityPublicKey,omitempty"`
 	RealityShortId    string   `json:"realityShortId,omitempty"`
+	EchEnabled         bool     `json:"echEnabled,omitempty"`
+	EchConfig          string   `json:"echConfig,omitempty"`
+	EchQueryServerName string   `json:"echQueryServerName,omitempty"`
+	MuxEnabled         bool     `json:"muxEnabled,omitempty"`
+	MuxProtocol        string   `json:"muxProtocol,omitempty"`
+	MuxMaxConnections  int      `json:"muxMaxConnections,omitempty"`
+	MuxMinStreams      int      `json:"muxMinStreams,omitempty"`
+	MuxMaxStreams      int      `json:"muxMaxStreams,omitempty"`
+	MuxPadding         bool     `json:"muxPadding,omitempty"`
+	NaiveQuic                bool   `json:"naiveQuic,omitempty"`
+	NaiveUot                 bool   `json:"naiveUot,omitempty"`
+	NaiveInsecureConcurrency int    `json:"naiveInsecureConcurrency,omitempty"`
+	SocksVersion             string `json:"socksVersion,omitempty"`
 	// Hysteria2 / Hysteria v1 port hopping & obfs
 	UpMbps       int      `json:"upMbps,omitempty"`
 	DownMbps     int      `json:"downMbps,omitempty"`
@@ -851,6 +867,16 @@ func (st *compilerState) compileProfileAsTag(
 	dnsTag := st.registerNodeDns(p.Config)
 	if proto == "WIREGUARD" {
 		ep := BuildWireGuardEndpoint(p.Config, outTag, detourTag)
+		if dnsTag != "" && detourTag == "" {
+			if st.req.ServerDomainStrategy != "" {
+				ep["domain_resolver"] = map[string]any{
+					"server":   dnsTag,
+					"strategy": st.req.ServerDomainStrategy,
+				}
+			} else {
+				ep["domain_resolver"] = dnsTag
+			}
+		}
 		st.endpoints = append(st.endpoints, ep)
 	} else {
 		ob := BuildProxyOutbound(p.Config, proto, outTag, dnsTag, st.req.ServerDomainStrategy, detourTag)
@@ -1027,7 +1053,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		ob["server"] = c.Server
 		ob["server_port"] = c.ServerPort
 		ob["uuid"] = c.UUID
-		if c.Flow != "" {
+		if c.Flow != "" && !strings.EqualFold(strings.TrimSpace(c.Transport), "xhttp") && !strings.EqualFold(strings.TrimSpace(c.Transport), "splithttp") {
 			ob["flow"] = c.Flow
 		}
 		if c.PacketEncoding != "" {
@@ -1035,6 +1061,9 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		}
 		putTlsIfEnabled(ob, c, false)
 		putTransportIfNeeded(ob, c)
+		if ob["flow"] == nil {
+			putMultiplexIfEnabled(ob, c)
+		}
 	case "VMESS":
 		ob["type"] = "vmess"
 		ob["server"] = c.Server
@@ -1048,6 +1077,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		ob["alter_id"] = c.AlterID
 		putTlsIfEnabled(ob, c, false)
 		putTransportIfNeeded(ob, c)
+		putMultiplexIfEnabled(ob, c)
 	case "SHADOWSOCKS":
 		ob["type"] = "shadowsocks"
 		ob["server"] = c.Server
@@ -1064,6 +1094,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 				ob["plugin_opts"] = c.PluginOpts
 			}
 		}
+		putMultiplexIfEnabled(ob, c)
 	case "TROJAN":
 		ob["type"] = "trojan"
 		ob["server"] = c.Server
@@ -1071,6 +1102,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		ob["password"] = c.Password
 		putTlsIfEnabled(ob, c, true)
 		putTransportIfNeeded(ob, c)
+		putMultiplexIfEnabled(ob, c)
 	case "HYSTERIA2":
 		ob["type"] = "hysteria2"
 		ob["server"] = c.Server
@@ -1235,11 +1267,35 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 			ob["zero_rtt_handshake"] = true
 		}
 		putTlsIfEnabled(ob, c, true)
+	case "NAIVE":
+		ob["type"] = "naive"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		if c.Username != "" {
+			ob["username"] = c.Username
+		}
+		if c.Password != "" {
+			ob["password"] = c.Password
+		}
+		if c.NaiveQuic {
+			ob["quic"] = true
+		}
+		if c.NaiveInsecureConcurrency > 0 {
+			ob["insecure_concurrency"] = c.NaiveInsecureConcurrency
+		}
+		if c.NaiveUot {
+			ob["udp_over_tcp"] = map[string]any{"enabled": true}
+		}
+		putTlsIfEnabled(ob, c, true)
 	case "SOCKS5":
 		ob["type"] = "socks"
 		ob["server"] = c.Server
 		ob["server_port"] = c.ServerPort
-		ob["version"] = "5"
+		ver := strings.ToLower(strings.TrimSpace(c.SocksVersion))
+		if ver != "4" && ver != "4a" {
+			ver = "5"
+		}
+		ob["version"] = ver
 		if c.Username != "" {
 			ob["username"] = c.Username
 		}
@@ -1301,7 +1357,46 @@ func putTlsIfEnabled(ob map[string]any, c ProxyConfig, forceTls bool) {
 		}
 		tlsObj["reality"] = realObj
 	}
+	if c.EchEnabled {
+		echObj := map[string]any{"enabled": true}
+		if cfg := strings.TrimSpace(c.EchConfig); cfg != "" {
+			echObj["config"] = []string{cfg}
+		}
+		if qsn := strings.TrimSpace(c.EchQueryServerName); qsn != "" {
+			echObj["query_server_name"] = qsn
+		}
+		tlsObj["ech"] = echObj
+	}
 	ob["tls"] = tlsObj
+}
+
+func putMultiplexIfEnabled(ob map[string]any, c ProxyConfig) {
+	if !c.MuxEnabled {
+		return
+	}
+	proto := strings.ToLower(strings.TrimSpace(c.MuxProtocol))
+	switch proto {
+	case "h2mux", "smux", "yamux":
+	default:
+		proto = "h2mux"
+	}
+	muxObj := map[string]any{
+		"enabled":  true,
+		"protocol": proto,
+	}
+	if c.MuxMaxConnections > 0 {
+		muxObj["max_connections"] = c.MuxMaxConnections
+	}
+	if c.MuxMinStreams > 0 {
+		muxObj["min_streams"] = c.MuxMinStreams
+	}
+	if c.MuxMaxStreams > 0 {
+		muxObj["max_streams"] = c.MuxMaxStreams
+	}
+	if c.MuxPadding {
+		muxObj["padding"] = true
+	}
+	ob["multiplex"] = muxObj
 }
 
 func putTransportIfNeeded(ob map[string]any, c ProxyConfig) {
@@ -1337,6 +1432,26 @@ func putTransportIfNeeded(ob map[string]any, c ProxyConfig) {
 		}
 		if c.TransportHost != "" {
 			tr["host"] = c.TransportHost
+		}
+		ob["transport"] = tr
+	case "quic":
+		ob["transport"] = map[string]any{"type": "quic"}
+	case "xhttp", "splithttp":
+		tr := map[string]any{"type": "xhttp"}
+		if c.TransportPath != "" {
+			tr["path"] = c.TransportPath
+		}
+		if c.TransportHost != "" {
+			tr["host"] = c.TransportHost
+		}
+		if m := strings.TrimSpace(c.XhttpMode); m != "" {
+			tr["mode"] = m
+		}
+		if ex := strings.TrimSpace(c.XhttpExtra); ex != "" {
+			var parsed any
+			if err := json.Unmarshal([]byte(ex), &parsed); err == nil {
+				tr["extra"] = parsed
+			}
 		}
 		ob["transport"] = tr
 	}

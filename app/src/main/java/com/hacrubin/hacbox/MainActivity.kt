@@ -80,6 +80,7 @@ import com.hacrubin.hacbox.ui.screens.LogsScreen
 import com.hacrubin.hacbox.ui.screens.ProfileEditorScreen
 import com.hacrubin.hacbox.ui.screens.ProfilesScreen
 import com.hacrubin.hacbox.ui.screens.ProxiesScreen
+import com.hacrubin.hacbox.ui.screens.QrScannerScreen
 import com.hacrubin.hacbox.ui.screens.RoutingScreen
 import com.hacrubin.hacbox.ui.screens.SettingsScreen
 import com.hacrubin.hacbox.ui.screens.ToolsScreen
@@ -273,6 +274,7 @@ private fun HacBoxRoot(
     var editingPolicyGroupTarget by remember { mutableStateOf<com.hacrubin.hacbox.data.model.PolicyGroupDto?>(null) }
     var editingRuleTarget by remember { mutableStateOf<com.hacrubin.hacbox.data.db.RoutingRuleEntity?>(null) }
     var editingNewProtocol by remember { mutableStateOf(com.hacrubin.hacbox.data.model.ProxyProtocol.VLESS) }
+    var qrScanTargetGroupId by remember { mutableLongStateOf(-1L) }
     var focusedPolicyGroupTag by remember { mutableStateOf<String?>(null) }
 
     val dashboardPolicyModels: List<com.hacrubin.hacbox.ui.screens.PolicyGroupDisplayModel> = remember(
@@ -346,17 +348,20 @@ private fun HacBoxRoot(
         app.coreController.start(context)
     }
 
-    fun importClipboard(groupId: Long) {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-        if (clipText.isBlank()) {
-            scope.launch { snackbarHostState.showSnackbar(strings.clipboardEmpty) }
+    fun importTextPayload(rawText: String, groupId: Long, fromQr: Boolean = false) {
+        val text = rawText.trim()
+        if (text.isBlank()) {
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    if (fromQr) strings.qrNoValidNodes else strings.clipboardEmpty,
+                )
+            }
             return
         }
         scope.launch {
-            // NekoBox-aligned behavior: if clipboard contains subscription URL(s),
+            // NekoBox-aligned behavior: if payload contains subscription URL(s) (or clash:// / sing-box:// / sub://),
             // automatically fetch & create subscription group(s) instead of adding an HTTP proxy node.
-            val subUrls = SubscriptionParser.extractSubscriptionUrls(clipText)
+            val subUrls = SubscriptionParser.extractSubscriptionUrls(text)
             if (subUrls.isNotEmpty()) {
                 val toastJob = launch { snackbarHostState.showSnackbar(strings.importingSubscription) }
                 var totalNodes = 0
@@ -385,10 +390,25 @@ private fun HacBoxRoot(
                 return@launch
             }
 
-            val count = app.repository.importFromText(clipText, groupId)
-            val msg = if (count > 0) strings.importedNodes(count) else strings.noValidNodesInClipboard
+            val count = app.repository.importFromText(text, groupId)
+            val msg = when {
+                count > 0 -> strings.importedNodes(count)
+                fromQr -> strings.qrNoValidNodes
+                else -> strings.noValidNodesInClipboard
+            }
             snackbarHostState.showSnackbar(msg)
         }
+    }
+
+    fun importClipboard(groupId: Long) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+        importTextPayload(clipText, groupId, fromQr = false)
+    }
+
+    fun openQrScanner(groupId: Long) {
+        qrScanTargetGroupId = groupId
+        navigateSingleTop("qr_scanner")
     }
 
     fun copyToClipboard(label: String, text: String) {
@@ -654,6 +674,7 @@ private fun HacBoxRoot(
                                             navigateSingleTop("editor")
                                         },
                                         onImportClipboard = ::importClipboard,
+                                        onScanQrCode = ::openQrScanner,
                                         onCopyShareLink = { profile ->
                                             val cfg = app.repository.decodeConfig(profile)
                                             val link = ShareLinkParser.exportLink(profile.name, cfg)
@@ -840,6 +861,7 @@ private fun HacBoxRoot(
                                         policyGroupsEnabled = settings.policyGroupsEnabled,
                                         isEnglish = com.hacrubin.hacbox.ui.screens.isEnglishLanguage(settings.language),
                                         onImportFromClipboard = ::importClipboard,
+                                        onScanQrCode = ::openQrScanner,
                                     )
 
                                     TopTab.TOOLS -> ToolsScreen(
@@ -1281,6 +1303,19 @@ private fun HacBoxRoot(
                                     }
                                 },
                                 onBack = { navController.popBackStack() },
+                            )
+                        }
+                    }
+
+                    composable("qr_scanner") { entry ->
+                        PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
+                            QrScannerScreen(
+                                onBack = { navController.popBackStack() },
+                                onQrDecoded = { decoded ->
+                                    val targetId = qrScanTargetGroupId
+                                    navController.popBackStack()
+                                    importTextPayload(decoded, targetId, fromQr = true)
+                                },
                             )
                         }
                     }

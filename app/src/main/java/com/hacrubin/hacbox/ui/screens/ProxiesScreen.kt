@@ -124,6 +124,7 @@ fun ProxiesScreen(
     onEditProfile: (ProxyProfileEntity) -> Unit,
     onCreateNewProfile: (Long) -> Unit,
     onImportClipboard: (Long) -> Unit,
+    onScanQrCode: (Long) -> Unit = {},
     onCopyShareLink: (ProxyProfileEntity) -> Unit,
     onDeleteProfile: (ProxyProfileEntity) -> Unit,
     onToggleGridColumns: () -> Unit,
@@ -853,6 +854,11 @@ fun ProxiesScreen(
                                         onClick = { onCreateNewChainProfile(selectedGroupId) },
                                     ),
                                     PrismMenuAction(
+                                        title = strings.scanQrCode,
+                                        glyph = HacGlyph.QrCode,
+                                        onClick = { onScanQrCode(selectedGroupId) },
+                                    ),
+                                    PrismMenuAction(
                                         title = if (isEnglish) "Hide Leading Emoji" else "净化组名 Emoji",
                                         glyph = HacGlyph.Check,
                                         selected = stripGroupEmojis,
@@ -893,6 +899,11 @@ fun ProxiesScreen(
                                         title = if (isEnglish) "New Chain Proxy" else "新建链式代理",
                                         glyph = HacGlyph.Link,
                                         onClick = { onCreateNewChainProfile(selectedGroupId) },
+                                    ),
+                                    PrismMenuAction(
+                                        title = strings.scanQrCode,
+                                        glyph = HacGlyph.QrCode,
+                                        onClick = { onScanQrCode(selectedGroupId) },
                                     ),
                                     PrismMenuAction(
                                         title = strings.importFromClipboard,

@@ -17,6 +17,7 @@
     "dist:mac": "npm run build:icons && npm run build:core && npm run build && electron-builder --mac"
   },
   "dependencies": {
+    "jsqr": "^1.4.0",
     "zod": "^3.24.2",
     "zustand": "^5.0.3"
   },

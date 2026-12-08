@@ -150,6 +150,7 @@ fun ProfilesScreen(
     policyGroupsEnabled: Boolean = false,
     isEnglish: Boolean = false,
     onImportFromClipboard: (groupId: Long) -> Unit,
+    onScanQrCode: (groupId: Long) -> Unit = {},
 ) {
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
@@ -245,7 +246,10 @@ fun ProfilesScreen(
                             textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(20.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = MaterialTheme.colorScheme.primary,
@@ -262,25 +266,54 @@ fun ProfilesScreen(
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
                                 )
                             }
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = surfaces.block,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .prismPressable(scaleDown = 0.94f) {
-                                        onImportFromClipboard(selectedGroupId)
-                                    },
-                            ) {
-                                Text(
-                                    text = strings.clipboardBtn,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = surfaces.block,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .prismPressable(scaleDown = 0.94f) {
+                                            onScanQrCode(selectedGroupId)
+                                        },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        HacIcon(
+                                            glyph = HacGlyph.QrCode,
+                                            size = 16.dp,
+                                            tint = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.scanQrCode,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = surfaces.block,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .prismPressable(scaleDown = 0.94f) {
+                                            onImportFromClipboard(selectedGroupId)
+                                        },
+                                ) {
+                                    Text(
+                                        text = strings.clipboardBtn,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -693,6 +726,13 @@ fun ProfilesScreen(
                                         ),
                                     )
                                 }
+                                add(
+                                    PrismMenuAction(
+                                        title = strings.scanQrCode,
+                                        glyph = HacGlyph.QrCode,
+                                        onClick = { onScanQrCode(selectedGroupId) },
+                                    ),
+                                )
                                 add(
                                     PrismMenuAction(
                                         title = strings.importFromClipboard,

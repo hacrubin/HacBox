@@ -659,7 +659,161 @@ export const PrismPillButton: React.FC<{
   )
 }
 
-// Custom frosted glass dropdown (zero native <select>)
+// Shared ColorOS-inspired Portal-mounted fluid scrollable menu surface
+const PrismFluidMenuPortal: React.FC<{
+  anchorRef: React.RefObject<HTMLElement | null>
+  open: boolean
+  closing: boolean
+  align?: 'left' | 'right'
+  minWidth?: number
+  maxWidth?: number
+  maxHeight?: number
+  onRequestClose: () => void
+  children: React.ReactNode
+}> = ({
+  anchorRef,
+  open,
+  closing,
+  align = 'left',
+  minWidth = 152,
+  maxWidth = 264,
+  maxHeight = 304,
+  onRequestClose,
+  children
+}) => {
+  const menuRef = useRef<HTMLDivElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<{ top: number; left: number; width: number; flipUp: boolean; maxH: number } | null>(null)
+  const [fadeState, setFadeState] = useState<{ top: boolean; bottom: boolean }>({ top: false, bottom: false })
+
+  const updateFades = () => {
+    const el = scrollRef.current
+    if (!el) return
+    const top = el.scrollTop > 4
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 4
+    setFadeState((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }))
+  }
+
+  useLayoutEffect(() => {
+    if (!open || !anchorRef.current) return
+    const compute = () => {
+      const el = anchorRef.current
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const margin = 12
+      const gap = 6
+      const spaceBelow = vh - rect.bottom - margin - gap
+      const spaceAbove = rect.top - margin - gap
+      const flipUp = spaceBelow < 210 && spaceAbove > spaceBelow
+      const avail = Math.max(120, Math.min(maxHeight, flipUp ? spaceAbove : spaceBelow))
+      const width = Math.max(minWidth, Math.min(maxWidth, rect.width))
+      let left = align === 'right' ? rect.right - width : rect.left
+      left = Math.max(margin, Math.min(vw - width - margin, left))
+      const top = flipUp ? rect.top - gap : rect.bottom + gap
+      setPos({ top, left, width, flipUp, maxH: avail })
+    }
+    compute()
+    window.addEventListener('resize', compute)
+    window.addEventListener('scroll', compute, true)
+    return () => {
+      window.removeEventListener('resize', compute)
+      window.removeEventListener('scroll', compute, true)
+    }
+  }, [open, anchorRef, align, minWidth, maxWidth, maxHeight])
+
+  // Auto-center active item and initialize fade edges once mounted
+  useEffect(() => {
+    if (!open || !pos) return
+    const frame = requestAnimationFrame(() => {
+      const sc = scrollRef.current
+      if (!sc) return
+      const activeEl = sc.querySelector<HTMLElement>('[data-active="true"]')
+      if (activeEl) {
+        const targetTop = activeEl.offsetTop - sc.clientHeight * 0.36
+        if (targetTop > 0) sc.scrollTop = targetTop
+      }
+      updateFades()
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [open, pos])
+
+  useEffect(() => {
+    if (!open) return
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (anchorRef.current?.contains(target)) return
+      if (menuRef.current?.contains(target)) return
+      onRequestClose()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onRequestClose()
+    }
+    document.addEventListener('mousedown', onDocDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onDocDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open, anchorRef, onRequestClose])
+
+  if (!open || !pos) return null
+
+  const animClass = closing
+    ? pos.flipUp
+      ? 'hb-popover-exit-up'
+      : 'hb-popover-exit'
+    : pos.flipUp
+      ? 'hb-popover-enter-up'
+      : 'hb-popover-enter'
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      className={`hb-glass ${animClass} fixed z-[140] rounded-[18px] overflow-hidden`}
+      style={{
+        left: pos.left,
+        top: pos.flipUp ? undefined : pos.top,
+        bottom: pos.flipUp ? window.innerHeight - pos.top : undefined,
+        minWidth: pos.width,
+        maxWidth,
+        transformOrigin: `${align === 'right' ? 'right' : 'left'} ${pos.flipUp ? 'bottom' : 'top'}`,
+        boxShadow: 'var(--hb-popover-shadow)',
+        border: '1px solid var(--hb-tooltip-border)'
+      }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="relative">
+        <div
+          ref={scrollRef}
+          onScroll={updateFades}
+          className="hb-menu-scroll overflow-y-auto p-1.5 space-y-0.5"
+          style={{ maxHeight: pos.maxH }}
+        >
+          {children}
+        </div>
+        <div
+          className="pointer-events-none absolute inset-x-0 top-0 h-5 transition-opacity duration-150"
+          style={{
+            opacity: fadeState.top ? 1 : 0,
+            background: 'linear-gradient(to bottom, var(--hb-glass-bg), transparent)'
+          }}
+        />
+        <div
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-5 transition-opacity duration-150"
+          style={{
+            opacity: fadeState.bottom ? 1 : 0,
+            background: 'linear-gradient(to top, var(--hb-glass-bg), transparent)'
+          }}
+        />
+      </div>
+    </div>,
+    document.body
+  )
+}
+
+// Custom frosted glass dropdown (zero native <select>, Portal-mounted with ColorOS fluid scroll)
 export const PrismSelect: React.FC<{
   value: string
   options: { value: string; label: string }[]
@@ -669,24 +823,46 @@ export const PrismSelect: React.FC<{
   surface?: 'block' | 'card'
 }> = ({ value, options, onChange, className = '', align = 'left', surface = 'block' }) => {
   const [open, setOpen] = useState(false)
-  const ref = useRef<HTMLDivElement>(null)
+  const [closing, setClosing] = useState(false)
+  const closeTimerRef = useRef<number | null>(null)
+  const triggerRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    if (!open) return
-    const onDocClick = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
+  const requestClose = () => {
+    if (!open || closing) return
+    setClosing(true)
+    closeTimerRef.current = window.setTimeout(() => {
+      setOpen(false)
+      setClosing(false)
+    }, 125)
+  }
+
+  const toggleOpen = () => {
+    if (closeTimerRef.current) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
     }
-    document.addEventListener('mousedown', onDocClick)
-    return () => document.removeEventListener('mousedown', onDocClick)
-  }, [open])
+    if (open && !closing) {
+      requestClose()
+    } else {
+      setClosing(false)
+      setOpen(true)
+    }
+  }
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current)
+    },
+    []
+  )
 
   const current = options.find((o) => o.value === value)
 
   return (
-    <div ref={ref} className={`relative inline-block ${className}`}>
+    <div ref={triggerRef} className={`relative inline-block ${className}`}>
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggleOpen}
         className="w-full h-[36px] flex items-center justify-between gap-2.5 px-3.5 rounded-[14px] text-[12.5px] font-medium cursor-pointer hb-interactive hover:opacity-88"
         style={{
           backgroundColor: surface === 'card' ? 'var(--hb-card)' : 'var(--hb-block)',
@@ -700,46 +876,46 @@ export const PrismSelect: React.FC<{
           size={13}
           color="var(--hb-text-muted)"
           style={{
-            transform: open ? 'rotate(180deg)' : 'rotate(0deg)',
-            transition: 'transform var(--hb-dur-fast) var(--hb-ease)'
+            transform: open && !closing ? 'rotate(180deg)' : 'rotate(0deg)',
+            transition: 'transform 210ms var(--hb-ease)'
           }}
         />
       </button>
 
-      {open && (
-        <div
-          className={`hb-glass hb-popover-enter absolute z-40 mt-1.5 min-w-[152px] w-max max-w-[260px] rounded-[18px] p-1.5 ${
-            align === 'right' ? 'right-0' : 'left-0'
-          }`}
-          style={{
-            boxShadow: 'var(--hb-popover-shadow)',
-            border: '1px solid var(--hb-tooltip-border)'
-          }}
-        >
-          {options.map((opt) => {
-            const active = opt.value === value
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => {
-                  onChange(opt.value)
-                  setOpen(false)
-                }}
-                className="w-full flex items-center justify-between gap-3 px-3 py-2 rounded-[12px] text-[12.5px] text-left transition-colors cursor-pointer"
-                style={{
-                  backgroundColor: active ? 'rgba(var(--hb-primary-rgb), 0.13)' : 'transparent',
-                  color: active ? 'var(--hb-primary)' : 'var(--hb-text)',
-                  fontWeight: active ? 600 : 400
-                }}
-              >
-                <span className="truncate">{opt.label}</span>
-                {active && <HacIcon glyph="Check" size={13} color="var(--hb-primary)" />}
-              </button>
-            )
-          })}
-        </div>
-      )}
+      <PrismFluidMenuPortal
+        anchorRef={triggerRef}
+        open={open}
+        closing={closing}
+        align={align}
+        minWidth={156}
+        maxWidth={268}
+        maxHeight={304}
+        onRequestClose={requestClose}
+      >
+        {options.map((opt) => {
+          const active = opt.value === value
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              data-active={active ? 'true' : undefined}
+              onClick={() => {
+                onChange(opt.value)
+                requestClose()
+              }}
+              className="w-full flex items-center justify-between gap-3 px-3 py-2 rounded-[12px] text-[12.5px] text-left transition-all duration-150 cursor-pointer hover:bg-black/[0.045] dark:hover:bg-white/[0.065] active:scale-[0.985]"
+              style={{
+                backgroundColor: active ? 'rgba(var(--hb-primary-rgb), 0.13)' : undefined,
+                color: active ? 'var(--hb-primary)' : 'var(--hb-text)',
+                fontWeight: active ? 600 : 400
+              }}
+            >
+              <span className="truncate">{opt.label}</span>
+              {active && <HacIcon glyph="Check" size={13} color="var(--hb-primary)" />}
+            </button>
+          )
+        })}
+      </PrismFluidMenuPortal>
     </div>
   )
 }
@@ -749,45 +925,68 @@ export const PrismPopoverMenu: React.FC<{
   actions: { label: string; glyph?: HacGlyph; danger?: boolean; onClick: () => void }[]
 }> = ({ trigger, actions }) => {
   const [open, setOpen] = useState(false)
-  const ref = useRef<HTMLDivElement>(null)
+  const [closing, setClosing] = useState(false)
+  const closeTimerRef = useRef<number | null>(null)
+  const triggerRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    if (!open) return
-    const onDocClick = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
+  const requestClose = () => {
+    if (!open || closing) return
+    setClosing(true)
+    closeTimerRef.current = window.setTimeout(() => {
+      setOpen(false)
+      setClosing(false)
+    }, 125)
+  }
+
+  const toggleOpen = () => {
+    if (closeTimerRef.current) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
     }
-    document.addEventListener('mousedown', onDocClick)
-    return () => document.removeEventListener('mousedown', onDocClick)
-  }, [open])
+    if (open && !closing) {
+      requestClose()
+    } else {
+      setClosing(false)
+      setOpen(true)
+    }
+  }
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current)
+    },
+    []
+  )
 
   return (
-    <div ref={ref} className="relative inline-block" onClick={(e) => e.stopPropagation()}>
-      <div onClick={() => setOpen((v) => !v)}>{trigger}</div>
-      {open && (
-        <div
-          className="hb-glass hb-popover-enter absolute right-0 mt-1.5 z-40 min-w-[148px] rounded-[18px] p-1.5"
-          style={{
-            boxShadow: 'var(--hb-popover-shadow)',
-            border: '1px solid var(--hb-tooltip-border)'
-          }}
-        >
-          {actions.map((act, idx) => (
-            <button
-              key={idx}
-              type="button"
-              onClick={() => {
-                setOpen(false)
-                act.onClick()
-              }}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[12px] text-[12.5px] font-medium text-left transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06] cursor-pointer"
-              style={{ color: act.danger ? 'var(--hb-red)' : 'var(--hb-text)' }}
-            >
-              {act.glyph && <HacIcon glyph={act.glyph} size={15} color={act.danger ? 'var(--hb-red)' : 'var(--hb-text-muted)'} />}
-              <span className="truncate">{act.label}</span>
-            </button>
-          ))}
-        </div>
-      )}
+    <div ref={triggerRef} className="relative inline-block" onClick={(e) => e.stopPropagation()}>
+      <div onClick={toggleOpen}>{trigger}</div>
+      <PrismFluidMenuPortal
+        anchorRef={triggerRef}
+        open={open}
+        closing={closing}
+        align="right"
+        minWidth={152}
+        maxWidth={240}
+        maxHeight={320}
+        onRequestClose={requestClose}
+      >
+        {actions.map((act, idx) => (
+          <button
+            key={idx}
+            type="button"
+            onClick={() => {
+              requestClose()
+              act.onClick()
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[12px] text-[12.5px] font-medium text-left transition-all duration-150 hover:bg-black/[0.045] dark:hover:bg-white/[0.065] active:scale-[0.985] cursor-pointer"
+            style={{ color: act.danger ? 'var(--hb-red)' : 'var(--hb-text)' }}
+          >
+            {act.glyph && <HacIcon glyph={act.glyph} size={15} color={act.danger ? 'var(--hb-red)' : 'var(--hb-text-muted)'} />}
+            <span className="truncate">{act.label}</span>
+          </button>
+        ))}
+      </PrismFluidMenuPortal>
     </div>
   )
 }

@@ -11,6 +11,7 @@ export type ProxyProtocol =
   | 'SSH'
   | 'SNELL'
   | 'WIREGUARD'
+  | 'NAIVE'
   | 'SOCKS5'
   | 'HTTP'
   | 'CHAIN'
@@ -34,6 +35,8 @@ export interface ProxyConfig {
   transportPath?: string
   transportHost?: string
   grpcServiceName?: string
+  xhttpMode?: string
+  xhttpExtra?: string
   tlsEnabled?: boolean
   sni?: string
   alpn?: string[]
@@ -42,6 +45,19 @@ export interface ProxyConfig {
   realityEnabled?: boolean
   realityPublicKey?: string
   realityShortId?: string
+  echEnabled?: boolean
+  echConfig?: string
+  echQueryServerName?: string
+  muxEnabled?: boolean
+  muxProtocol?: string
+  muxMaxConnections?: number
+  muxMinStreams?: number
+  muxMaxStreams?: number
+  muxPadding?: boolean
+  naiveQuic?: boolean
+  naiveUot?: boolean
+  naiveInsecureConcurrency?: number
+  socksVersion?: string
   upMbps?: number
   downMbps?: number
   obfsType?: string

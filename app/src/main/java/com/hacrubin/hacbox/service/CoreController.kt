@@ -39,6 +39,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+private val urlTestFailurePattern = Regex(
+    "(configuration|core setup|core startup|outbound selection|test URL|DNS lookup|" +
+        "proxy setup|proxy connection|proxy handshake|QUIC setup|target TLS|HTTP request|HTTP response): " +
+        "(failed|timeout|cancelled|connection refused|unreachable|certificate rejected|connection closed)",
+)
+
+internal fun urlTestFailureDetail(message: String?): String =
+    message?.takeIf(urlTestFailurePattern::matches) ?: "probe failed"
+
 internal class StartupSelectionCoordinator {
     private val lock = Any()
     private val pending = LinkedHashMap<String, String>()
@@ -805,8 +814,8 @@ class CoreController(
                         val profile = tagToProfile[tag] ?: return@urlTestBatch
                         completedIds.add(profile.id)
                         val normalized = if (latencyMs > 0) latencyMs else 0
-                        if (normalized == 0 && errMsg.isNotBlank()) {
-                            recordLocalLog(5, "URLTest [${profile.name}] failed: $errMsg")
+                        if (normalized == 0) {
+                            recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: ${urlTestFailureDetail(errMsg)}")
                         }
                         if (CoreBridge.isRunning()) {
                             CoreBridge.setOutboundDelay("node_${profile.id}", normalized)
@@ -824,7 +833,8 @@ class CoreController(
                     if (batchRes.isFailure) {
                         val remaining = chunk.map { it.first }.filter { it.id !in completedIds }
                         if (remaining.isNotEmpty()) {
-                            recordLocalLog(5, "Batch URLTest fallback (${remaining.size} nodes): ${batchRes.exceptionOrNull()?.message}")
+                            val detail = urlTestFailureDetail(batchRes.exceptionOrNull()?.message)
+                            recordLocalLog(3, "Batch URLTest fallback: $detail")
                             val fallbackSem = Semaphore(concurrency.coerceAtMost(4))
                             remaining.map { profile ->
                                 async {
@@ -883,7 +893,7 @@ class CoreController(
                 }
                 if (liveMs != null) {
                     if (liveMs == 0) {
-                        recordLocalLog(5, "URLTest [${profile.name}] failed: timeout")
+                        recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: live probe failed")
                     }
                     repository.updateLatency(profile.id, liveMs)
                     _runtimeGroups.value = CoreBridge.getOutboundGroups()
@@ -918,8 +928,8 @@ class CoreController(
                     profileId = profile.id,
                     targetTag = "proxy",
                 )
-                val compiled = compiledRes.getOrElse { err ->
-                    recordLocalLog(5, "URLTest [${profile.name}] topology error: ${err.message}")
+                val compiled = compiledRes.getOrElse {
+                    recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: topology compilation failed")
                     repository.updateLatency(profile.id, 0)
                     return
                 }
@@ -943,7 +953,7 @@ class CoreController(
                 )
             }
             val latency = testRes.getOrElse { err ->
-                recordLocalLog(5, "URLTest [${profile.name}] failed: ${err.message}")
+                recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: ${urlTestFailureDetail(err.message)}")
                 0
             }
             repository.updateLatency(profile.id, latency)
@@ -953,8 +963,8 @@ class CoreController(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            recordLocalLog(5, "URLTest [${profile.name}] error: ${t.message}")
+        } catch (_: Throwable) {
+            recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: probe failed")
             runCatching { repository.updateLatency(profile.id, 0) }
         } finally {
             _testingProfileIds.update { it - profile.id }
@@ -1297,8 +1307,8 @@ class CoreController(
                         }
                     }
                 }
-                val delays = res.getOrElse { err ->
-                    recordLocalLog(5, "Group URLTest [$groupTag] failed: ${err.message}")
+                val delays = res.getOrElse {
+                    recordLocalLog(3, "Group URLTest: live group probe failed")
                     emptyMap()
                 }
                 pendingUpdates.toList().forEach { it.join() }

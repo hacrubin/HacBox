@@ -91,6 +91,10 @@ export function registerIpcHandlers(
   })
 
   ipcMain.handle('hacbox:clipboard:read', () => clipboard.readText())
+  ipcMain.handle('hacbox:clipboard:readImage', () => {
+    const img = clipboard.readImage()
+    return img.isEmpty() ? null : img.toDataURL()
+  })
   ipcMain.handle('hacbox:clipboard:write', (_event, text: unknown) => {
     if (typeof text === 'string') clipboard.writeText(text)
   })

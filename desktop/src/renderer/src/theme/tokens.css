@@ -266,11 +266,44 @@ html.hb-tray-mode #root {
 @keyframes hbPopoverIn {
   from {
     opacity: 0;
-    transform: translate3d(0, -4px, 0) scale(0.97);
+    transform: translate3d(0, -6px, 0) scale(0.92);
   }
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hbPopoverInUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hbPopoverOut {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.94);
+  }
+}
+
+@keyframes hbPopoverOutUp {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(0.94);
   }
 }
 
@@ -309,7 +342,42 @@ html.hb-tray-mode #root {
 }
 
 .hb-popover-enter {
-  animation: hbPopoverIn var(--hb-dur-fast) var(--hb-ease) both;
+  animation: hbPopoverIn 210ms var(--hb-ease) both;
+}
+
+.hb-popover-enter-up {
+  animation: hbPopoverInUp 210ms var(--hb-ease) both;
+}
+
+.hb-popover-exit {
+  animation: hbPopoverOut 130ms ease-in both;
+  pointer-events: none;
+}
+
+.hb-popover-exit-up {
+  animation: hbPopoverOutUp 130ms ease-in both;
+  pointer-events: none;
+}
+
+/* ColorOS-style slim scrollable dropdown list */
+.hb-menu-scroll {
+  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(142, 142, 147, 0.24) transparent;
+}
+
+.hb-menu-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.hb-menu-scroll::-webkit-scrollbar-thumb {
+  background: rgba(142, 142, 147, 0.22);
+  border-radius: 999px;
+}
+
+.hb-menu-scroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(142, 142, 147, 0.44);
 }
 
 .hb-tooltip-enter {
@@ -325,6 +393,9 @@ html.hb-tray-mode #root {
   .hb-backdrop-enter,
   .hb-dialog-enter,
   .hb-popover-enter,
+  .hb-popover-enter-up,
+  .hb-popover-exit,
+  .hb-popover-exit-up,
   .hb-tooltip-enter,
   .hb-toast-enter {
     animation: none !important;

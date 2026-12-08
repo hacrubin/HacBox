@@ -6,19 +6,31 @@ import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.DomainStrategyOption
 import com.hacrubin.hacbox.data.model.Ipv6Mode
 import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.model.TopologyCompileResultDto
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.data.sync.CloudSyncMapper
 import com.hacrubin.hacbox.service.UnderlyingNetworkSnapshot
 import com.hacrubin.hacbox.service.UnderlyingNetworkStateMachine
 import com.hacrubin.hacbox.service.filterPhysicalDnsServers
+import com.hacrubin.hacbox.service.urlTestFailureDetail
 import java.net.InetAddress
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.hacrubin.hacbox.ui.screens.QrCodeDecoder
+import java.nio.ByteBuffer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -216,6 +228,85 @@ class ParserAndBuilderTest {
         assertEquals(1, batchRoot["endpoints"]!!.jsonArray.size)
         // p_1 + direct
         assertEquals(2, batchRoot["outbounds"]!!.jsonArray.size)
+    }
+
+    @Test
+    fun offlineTestsUseRuntimeResolverSettings() {
+        val node = ProxyConfig(server = "node.example", serverDns = "local")
+        val compiled = TopologyCompileResultDto()
+        for (strategy in DomainStrategyOption.entries) {
+            val settings = AppSettings(
+                ipv6Mode = Ipv6Mode.PREFER,
+                serverDomainStrategy = strategy,
+                remoteDnsStrategy = DomainStrategyOption.IPV6_ONLY,
+            )
+            val runtime = json.parseToJsonElement(
+                SingBoxConfigBuilder.buildRuntimeConfig(node, settings, emptyList()),
+            ).jsonObject
+            val batch = json.parseToJsonElement(
+                SingBoxConfigBuilder.buildBatchUrlTestConfig(
+                    listOf("one" to node, "two" to node.copy(protocol = ProxyProtocol.WIREGUARD)),
+                    settings,
+                ),
+            ).jsonObject
+            val probes = listOf(
+                json.parseToJsonElement(SingBoxConfigBuilder.buildUrlTestConfig(node, settings)).jsonObject,
+                batch,
+                json.parseToJsonElement(
+                    SingBoxConfigBuilder.buildUrlTestConfigFromTopology(compiled, settings),
+                ).jsonObject,
+            )
+            for (probe in probes) {
+                assertEquals(runtime["dns"]!!.jsonObject["strategy"], probe["dns"]!!.jsonObject["strategy"])
+                assertEquals(
+                    runtime["route"]!!.jsonObject["default_domain_resolver"],
+                    probe["route"]!!.jsonObject["default_domain_resolver"],
+                )
+            }
+            val singleOutbound = probes.first()["outbounds"]!!.jsonArray.first().jsonObject
+            assertEquals(
+                runtime["outbounds"]!!.jsonArray.first().jsonObject["domain_resolver"],
+                singleOutbound["domain_resolver"],
+            )
+            val resolver = batch["outbounds"]!!.jsonArray.first().jsonObject["domain_resolver"]!!
+            assertEquals(resolver, batch["endpoints"]!!.jsonArray.first().jsonObject["domain_resolver"])
+            if (strategy == DomainStrategyOption.AUTO) {
+                assertEquals("dns-node-0", resolver.jsonPrimitive.content)
+            } else {
+                assertEquals("dns-node-0", resolver.jsonObject["server"]!!.jsonPrimitive.content)
+                assertEquals(strategy.singBoxValue, resolver.jsonObject["strategy"]!!.jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test
+    fun offlineTestsInheritDirectModeDnsStrategy() {
+        val node = ProxyConfig(server = "node.example")
+        val settings = AppSettings(
+            outboundMode = OutboundMode.DIRECT,
+            ipv6Mode = Ipv6Mode.PREFER,
+            directDnsStrategy = DomainStrategyOption.IPV4_ONLY,
+            remoteDnsStrategy = DomainStrategyOption.IPV6_ONLY,
+        )
+        val configs = listOf(
+            SingBoxConfigBuilder.buildRuntimeConfig(node, settings, emptyList()),
+            SingBoxConfigBuilder.buildUrlTestConfig(node, settings),
+            SingBoxConfigBuilder.buildBatchUrlTestConfig(listOf("one" to node), settings),
+            SingBoxConfigBuilder.buildUrlTestConfigFromTopology(TopologyCompileResultDto(), settings),
+        )
+        for (config in configs) {
+            val dns = json.parseToJsonElement(config).jsonObject["dns"]!!.jsonObject
+            assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun urlTestLogsOnlyRecognizedDiagnostics() {
+        assertEquals("DNS lookup: timeout", urlTestFailureDetail("DNS lookup: timeout"))
+        assertEquals("probe failed", urlTestFailureDetail("DNS lookup: timeout at node.example"))
+        assertEquals("probe failed", urlTestFailureDetail("HTTP response: failed\nexample-node 192.0.2.1"))
+        assertEquals("probe failed", urlTestFailureDetail("proxy connection: unreachable [2001:db8::1]"))
+        assertEquals("probe failed", urlTestFailureDetail(null))
     }
 
     @Test
@@ -1108,5 +1199,344 @@ class ParserAndBuilderTest {
             payload = payload.copy(sharedSettings = payload.sharedSettings.copy(localDnsDomainSuffixes = null)),
         )
         assertEquals(suffixSettings.localDnsDomainSuffixes, mergedLegacy.localDnsDomainSuffixes)
+    }
+
+    @Test
+    fun parseAndBuildXhttpNaiveSocks4EchAndMultiplex() {
+        // 1. VLESS + XHTTP + REALITY + ECH share-link -> sing-box config -> export round-trip
+        val xhttpLink = "vless://11111111-2222-3333-4444-555555555555@xhttp.example.com:443?" +
+            "type=xhttp&mode=packet-up&path=%2Fsplit&host=cdn.example.com&security=reality&sni=www.example.com" +
+            "&fp=chrome&pbk=TEST_PBK&sid=12ab&flow=xtls-rprx-vision&ech=TEST_ECH_CONFIG#XHTTP-Node"
+        val parsedXhttp = ShareLinkParser.parseLine(xhttpLink)
+        assertNotNull(parsedXhttp)
+        assertEquals("xhttp", parsedXhttp!!.config.transport)
+        assertEquals("packet-up", parsedXhttp.config.xhttpMode)
+        assertEquals("/split", parsedXhttp.config.transportPath)
+        assertEquals("cdn.example.com", parsedXhttp.config.transportHost)
+        assertTrue(parsedXhttp.config.echEnabled)
+        assertEquals("TEST_ECH_CONFIG", parsedXhttp.config.echConfig)
+
+        val xhttpOut = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                parsedXhttp.config.copy(muxEnabled = true, muxProtocol = "h2mux", muxMaxConnections = 4),
+                AppSettings(),
+                emptyList(),
+            ),
+        ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        // XHTTP must NOT carry XTLS Vision flow
+        assertNull(xhttpOut["flow"])
+        val tr = xhttpOut["transport"]!!.jsonObject
+        assertEquals("xhttp", tr["type"]!!.jsonPrimitive.content)
+        assertEquals("packet-up", tr["mode"]!!.jsonPrimitive.content)
+        assertEquals("/split", tr["path"]!!.jsonPrimitive.content)
+        assertEquals("cdn.example.com", tr["host"]!!.jsonPrimitive.content)
+        val echObj = xhttpOut["tls"]!!.jsonObject["ech"]!!.jsonObject
+        assertTrue(echObj["enabled"]!!.jsonPrimitive.boolean)
+        // Because XHTTP strips XTLS Vision flow, multiplex is permitted on VLESS+XHTTP
+        assertTrue(xhttpOut["multiplex"]!!.jsonObject["enabled"]!!.jsonPrimitive.boolean)
+        // Conversely, TCP VLESS with active XTLS Vision flow must omit multiplex
+        val visionTcpOut = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                parsedXhttp.config.copy(transport = "tcp", muxEnabled = true, muxProtocol = "h2mux"),
+                AppSettings(),
+                emptyList(),
+            ),
+        ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        assertEquals("xtls-rprx-vision", visionTcpOut["flow"]!!.jsonPrimitive.content)
+        assertNull(visionTcpOut["multiplex"])
+        val exportedXhttp = ShareLinkParser.exportLink(parsedXhttp.name, parsedXhttp.config)
+        assertTrue(exportedXhttp.contains("type=xhttp"))
+        assertTrue(exportedXhttp.contains("mode=packet-up"))
+        assertTrue(exportedXhttp.contains("ech=TEST_ECH_CONFIG"))
+
+        // 2. NaiveProxy (HTTP/2 & HTTP/3 QUIC + UoT)
+        val naiveLink = "naive+quic://alice:s3cr3t@naive.example.com:443?sni=naive.example.com&uot=1&insecure-concurrency=2#Naive-H3"
+        val parsedNaive = ShareLinkParser.parseLine(naiveLink)
+        assertNotNull(parsedNaive)
+        assertEquals(ProxyProtocol.NAIVE, parsedNaive!!.config.protocol)
+        assertTrue(parsedNaive.config.naiveQuic)
+        assertTrue(parsedNaive.config.naiveUot)
+        assertEquals(2, parsedNaive.config.naiveInsecureConcurrency)
+        val naiveOut = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(parsedNaive.config, AppSettings(), emptyList()),
+        ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        assertEquals("naive", naiveOut["type"]!!.jsonPrimitive.content)
+        assertEquals("alice", naiveOut["username"]!!.jsonPrimitive.content)
+        assertEquals("s3cr3t", naiveOut["password"]!!.jsonPrimitive.content)
+        assertTrue(naiveOut["quic"]!!.jsonPrimitive.boolean)
+        assertTrue(naiveOut["udp_over_tcp"]!!.jsonObject["enabled"]!!.jsonPrimitive.boolean)
+        assertTrue(naiveOut["tls"]!!.jsonObject["enabled"]!!.jsonPrimitive.boolean)
+        val exportedNaive = ShareLinkParser.exportLink(parsedNaive.name, parsedNaive.config)
+        assertTrue(exportedNaive.startsWith("naive+quic://"))
+        assertTrue(exportedNaive.contains("insecure-concurrency=2"))
+        assertTrue(ShareLinkParser.exportLink(parsedNaive.name, parsedNaive.config.copy(naiveUot = false)).contains("uot=0"))
+
+        // 3. SOCKS4 & SOCKS4a + Multiplex on VMess
+        val socks4a = ShareLinkParser.parseLine("socks4a://user1@socks.example.com:1080#S4A")
+        assertNotNull(socks4a)
+        assertEquals(ProxyProtocol.SOCKS5, socks4a!!.config.protocol)
+        assertEquals("4a", socks4a.config.socksVersion)
+        val socks4aOut = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(socks4a.config, AppSettings(), emptyList()),
+        ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        assertEquals("socks", socks4aOut["type"]!!.jsonPrimitive.content)
+        assertEquals("4a", socks4aOut["version"]!!.jsonPrimitive.content)
+        assertTrue(ShareLinkParser.exportLink(socks4a.name, socks4a.config).startsWith("socks4a://"))
+
+        val vmessMux = ProxyConfig(
+            protocol = ProxyProtocol.VMESS,
+            server = "vmess.example.com",
+            serverPort = 443,
+            uuid = "11111111-2222-3333-4444-555555555555",
+            tlsEnabled = true,
+            muxEnabled = true,
+            muxProtocol = "smux",
+            muxMaxConnections = 2,
+            muxMinStreams = 4,
+            muxPadding = true,
+        )
+        val vmessOut = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(vmessMux, AppSettings(), emptyList()),
+        ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        val muxObj = vmessOut["multiplex"]!!.jsonObject
+        assertTrue(muxObj["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals("smux", muxObj["protocol"]!!.jsonPrimitive.content)
+        assertEquals(2, muxObj["max_connections"]!!.jsonPrimitive.int)
+        assertEquals(4, muxObj["min_streams"]!!.jsonPrimitive.int)
+        assertTrue(muxObj["padding"]!!.jsonPrimitive.boolean)
+
+        // 4. Topology URLTest config enables auto_detect_interface so VpnService.protect works while VPN is active
+        val topoJson = SingBoxConfigBuilder.buildUrlTestConfigFromTopology(
+            compiled = TopologyCompileResultDto(
+                outbounds = listOf(json.parseToJsonElement("""{"type":"direct","tag":"proxy"}""").jsonObject),
+                primaryTag = "proxy",
+                finalOutbound = "proxy",
+            ),
+            settings = AppSettings(),
+        )
+        val topoRoute = json.parseToJsonElement(topoJson).jsonObject["route"]!!.jsonObject
+        assertTrue(topoRoute["auto_detect_interface"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun qrCodeDecoderAndDeepLinkSubscriptionExtraction() {
+        val samplePayload = "vless://11111111-2222-3333-4444-555555555555@qr.example.com:443?type=xhttp&mode=auto#QR-Test"
+        val size = 320
+        val hints = mapOf(EncodeHintType.CHARACTER_SET to "UTF-8", EncodeHintType.MARGIN to 4)
+        val matrix = QRCodeWriter().encode(samplePayload, BarcodeFormat.QR_CODE, size, size, hints)
+
+        // Normal black-on-white ARGB QR
+        val normalPixels = IntArray(size * size)
+        val invertedPixels = IntArray(size * size)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                val black = matrix.get(x, y)
+                normalPixels[y * size + x] = if (black) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+                invertedPixels[y * size + x] = if (black) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+            }
+        }
+        assertEquals(samplePayload, QrCodeDecoder.decodeArgbPixels(normalPixels, size, size))
+        // Dark-mode inverted white-on-black QR
+        assertEquals(samplePayload, QrCodeDecoder.decodeArgbPixels(invertedPixels, size, size))
+
+        // CameraX YUV plane with padded rowStride > width (e.g. Qualcomm/MediaTek alignment)
+        val rowStride = size + 32
+        val paddedYuv = ByteArray(rowStride * (size - 1) + size) // omit trailing padding on last row like Android ImageProxy
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                paddedYuv[y * rowStride + x] = if (matrix.get(x, y)) 0x10.toByte() else 0xF0.toByte()
+            }
+        }
+        val tightlyPacked = QrCodeDecoder.extractLuminancePlane(
+            buffer = ByteBuffer.wrap(paddedYuv),
+            width = size,
+            height = size,
+            rowStride = rowStride,
+            pixelStride = 1,
+        )
+        assertEquals(size * size, tightlyPacked.size)
+        assertEquals(samplePayload, QrCodeDecoder.decodeYuvLuminance(tightlyPacked, size, size))
+
+        // Subscription QR deep-link schemes (clash:// & sing-box://)
+        val clashQr = "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%2Fv1%2Fclient%2Fsubscribe%3Ftoken%3Dabc"
+        val singBoxQr = "sing-box://import-remote-profile?url=https%3A%2F%2Fsub.example.com%2Fsb.json#MySub"
+        assertEquals(
+            listOf("https://sub.example.com/api/v1/client/subscribe?token=abc"),
+            SubscriptionParser.extractSubscriptionUrls(clashQr),
+        )
+        assertEquals(
+            listOf("https://sub.example.com/sb.json"),
+            SubscriptionParser.extractSubscriptionUrls(singBoxQr),
+        )
+        // Non-QR noise returns null cleanly
+        assertNull(QrCodeDecoder.decodeArgbPixels(IntArray(64 * 64) { 0xFFFFFFFF.toInt() }, 64, 64))
+        assertFalse(QrCodeDecoder.computeSampleSize(4032, 3024, 1600) < 2)
+    }
+
+    @Test
+    fun vmessShareLinkRoundTripAndTuicAlpnPreservation() {
+        // 1. VMess Base64 JSON with allowInsecure=1, mode, JSON-object extra, alpn, ech
+        val rawVmessJson = """{"v":"2","ps":"VM-XHTTP-Strict","add":"198.51.100.60","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"aes-128-gcm","net":"xhttp","path":"/vm","host":"cdn.example","mode":"stream-one","extra":{"noGRPCHeader":true},"tls":"tls","sni":"vm.example","alpn":"h2","allowInsecure":"1","ech":"VMECH"}"""
+        val vmessLink = "vmess://" + java.util.Base64.getEncoder().encodeToString(rawVmessJson.toByteArray(Charsets.UTF_8))
+        val parsed = ShareLinkParser.parseLine(vmessLink)
+        assertNotNull(parsed)
+        assertEquals("xhttp", parsed!!.config.transport)
+        assertEquals("stream-one", parsed.config.xhttpMode)
+        assertEquals("""{"noGRPCHeader":true}""", parsed.config.xhttpExtra)
+        assertTrue(parsed.config.allowInsecure)
+        assertEquals(listOf("h2"), parsed.config.alpn)
+        assertTrue(parsed.config.echEnabled)
+        assertEquals("VMECH", parsed.config.echConfig)
+
+        // Round-trip export must preserve mode, extra, alpn, ech, and explicit allowInsecure
+        val reExported = ShareLinkParser.exportLink(parsed.name, parsed.config)
+        val reparsed = ShareLinkParser.parseLine(reExported)
+        assertNotNull(reparsed)
+        assertEquals("stream-one", reparsed!!.config.xhttpMode)
+        assertEquals("""{"noGRPCHeader":true}""", reparsed.config.xhttpExtra)
+        assertTrue(reparsed.config.allowInsecure)
+        assertEquals(listOf("h2"), reparsed.config.alpn)
+        assertTrue(reparsed.config.echEnabled)
+        assertEquals("VMECH", reparsed.config.echConfig)
+
+        // Strict default: exporting with allowInsecure=false must NOT set allowInsecure
+        val safeExported = ShareLinkParser.exportLink("VM-Safe", parsed.config.copy(allowInsecure = false))
+        val safeReparsed = ShareLinkParser.parseLine(safeExported)
+        assertNotNull(safeReparsed)
+        assertFalse(safeReparsed!!.config.allowInsecure)
+
+        // 2. TUIC sing-box JSON, Clash YAML, and share link without ALPN must NOT force "h3"
+        val tuicJson = """{"outbounds":[{"type":"tuic","tag":"TUIC-NoAlpn","server":"198.51.100.70","server_port":8443,"uuid":"11111111-2222-3333-4444-555555555555","password":"pw","tls":{"enabled":true,"server_name":"tuic.example"}}]}"""
+        val tuicFromJson = SubscriptionParser.parseContent(tuicJson)
+        assertEquals(1, tuicFromJson.size)
+        assertTrue(tuicFromJson[0].config.alpn.isEmpty())
+        val tuicRuntimeOut = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(tuicFromJson[0].config, AppSettings(), emptyList()),
+        ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        assertNull(tuicRuntimeOut["tls"]!!.jsonObject["alpn"])
+
+        val tuicWithH3Json = """{"outbounds":[{"type":"tuic","tag":"TUIC-H3","server":"198.51.100.70","server_port":8443,"uuid":"11111111-2222-3333-4444-555555555555","password":"pw","tls":{"enabled":true,"server_name":"tuic.example","alpn":["h3"]}}]}"""
+        val tuicH3Parsed = SubscriptionParser.parseContent(tuicWithH3Json)
+        assertEquals(listOf("h3"), tuicH3Parsed[0].config.alpn)
+
+        val tuicYaml = "proxies:\n  - {name: \"TUIC-Y\", type: tuic, server: tuic.example, port: 8443, uuid: 11111111-2222-3333-4444-555555555555, password: pw}\n"
+        val tuicFromYaml = SubscriptionParser.parseContent(tuicYaml)
+        assertEquals(1, tuicFromYaml.size)
+        assertTrue(tuicFromYaml[0].config.alpn.isEmpty())
+
+        val tuicFromLink = ShareLinkParser.parseLine("tuic://11111111-2222-3333-4444-555555555555:pw@tuic.example:8443?sni=tuic.example#TUIC-L")
+        assertNotNull(tuicFromLink)
+        assertTrue(tuicFromLink!!.config.alpn.isEmpty())
+
+        // 3. Android VMess URI form with tls=tls&alpn=h2 must preserve TLS and ALPN in final runtime config
+        val vmessUri = "vmess://11111111-2222-3333-4444-555555555555@vm-uri.example.com:443?type=xhttp&path=%2Fvm&mode=stream-one&tls=tls&sni=vm-uri.example.com&alpn=h2&fp=chrome#VM-URI"
+        val vmessUriParsed = ShareLinkParser.parseLine(vmessUri)
+        assertNotNull(vmessUriParsed)
+        assertTrue(vmessUriParsed!!.config.tlsEnabled)
+        assertEquals(listOf("h2"), vmessUriParsed.config.alpn)
+        assertEquals("stream-one", vmessUriParsed.config.xhttpMode)
+        val vmessUriRuntime = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(vmessUriParsed.config, AppSettings(), emptyList()),
+        ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        val vmessUriTls = vmessUriRuntime["tls"]!!.jsonObject
+        assertTrue(vmessUriTls["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals(listOf("h2"), vmessUriTls["alpn"]!!.jsonArray.map { it.jsonPrimitive.content })
+
+        // 4. Android VMess REALITY round-trip through exportLink -> parseLine
+        val vmRealCfg = vmessUriParsed.config.copy(
+            realityEnabled = true,
+            realityPublicKey = "ANDROID_PUBKEY",
+            realityShortId = "12ab",
+        )
+        val vmRealReparsed = ShareLinkParser.parseLine(ShareLinkParser.exportLink("VM-Real", vmRealCfg))
+        assertNotNull(vmRealReparsed)
+        assertTrue(vmRealReparsed!!.config.tlsEnabled)
+        assertTrue(vmRealReparsed.config.realityEnabled)
+        assertEquals("ANDROID_PUBKEY", vmRealReparsed.config.realityPublicKey)
+        assertEquals("12ab", vmRealReparsed.config.realityShortId)
+
+        // 5. Mixed Naive + SOCKS sing-box JSON with udp_over_tcp={"version":2} (omitting enabled) must NOT crash
+        //    and must match Windows/sing-box default (naiveUot=false when omitted or enabled omitted).
+        val mixedNaiveJson = """{"outbounds":[
+            {"type":"naive","tag":"Naive-Ver2Only","server":"198.51.100.80","server_port":443,"username":"u","password":"p","udp_over_tcp":{"version":2},"tls":{"enabled":true,"server_name":"n1.example"}},
+            {"type":"naive","tag":"Naive-NoUot","server":"198.51.100.81","server_port":443,"username":"u","password":"p","tls":{"enabled":true,"server_name":"n2.example"}},
+            {"type":"naive","tag":"Naive-UotObjOn","server":"198.51.100.82","server_port":443,"username":"u","password":"p","udp_over_tcp":{"enabled":true,"version":2},"tls":{"enabled":true,"server_name":"n3.example"}},
+            {"type":"naive","tag":"Naive-UotBoolOn","server":"198.51.100.83","server_port":443,"username":"u","password":"p","udp_over_tcp":true,"tls":{"enabled":true,"server_name":"n4.example"}},
+            {"type":"socks","tag":"Socks-Sibling","server":"198.51.100.84","server_port":1080,"version":"4a"}
+        ]}"""
+        val mixedNaive = SubscriptionParser.parseContent(mixedNaiveJson)
+        assertEquals(5, mixedNaive.size)
+        assertEquals(ProxyProtocol.NAIVE, mixedNaive[0].config.protocol)
+        assertFalse(mixedNaive[0].config.naiveUot)
+        assertFalse(mixedNaive[1].config.naiveUot)
+        assertTrue(mixedNaive[2].config.naiveUot)
+        assertTrue(mixedNaive[3].config.naiveUot)
+        assertEquals(ProxyProtocol.SOCKS5, mixedNaive[4].config.protocol)
+        assertEquals("4a", mixedNaive[4].config.socksVersion)
+
+        // Clash YAML Naive omitting udp also defaults naiveUot to false (consistent with Windows).
+        val naiveYaml = "proxies:\n  - {name: \"Naive-Y\", type: naive, server: n.example, port: 443, username: u, password: p}\n"
+        val naiveFromYaml = SubscriptionParser.parseContent(naiveYaml)
+        assertEquals(1, naiveFromYaml.size)
+        assertFalse(naiveFromYaml[0].config.naiveUot)
+
+        // 6. Android VMess REALITY imported from sing-box JSON, V2Ray JSON, and Clash YAML must all retain
+        //    REALITY in final SingBoxConfigBuilder runtime JSON.
+        val sbVmessReality = """{"outbounds":[{"type":"vmess","tag":"SB-VM-Real","server":"198.51.100.90","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","security":"aes-128-gcm","tls":{"enabled":true,"server_name":"real.example","utls":{"enabled":true,"fingerprint":"chrome"},"reality":{"enabled":true,"public_key":"SB_PUBKEY","short_id":"ab12"}}}]}"""
+        val v2VmessReality = """{"outbounds":[{"protocol":"vmess","tag":"V2-VM-Real","settings":{"vnext":[{"address":"198.51.100.91","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555","security":"aes-128-gcm"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"real2.example","fingerprint":"chrome","publicKey":"V2_PUBKEY","shortId":"cd34"}}}]}"""
+        val yamlVmessReality = "proxies:\n  - {name: \"Y-VM-Real\", type: vmess, server: 198.51.100.92, port: 443, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: aes-128-gcm, tls: true, servername: real3.example, client-fingerprint: chrome, reality-opts: {public-key: Y_PUBKEY, short-id: ef56}}\n"
+
+        listOf(
+            Triple(sbVmessReality, "SB_PUBKEY", "ab12"),
+            Triple(v2VmessReality, "V2_PUBKEY", "cd34"),
+            Triple(yamlVmessReality, "Y_PUBKEY", "ef56"),
+        ).forEach { (payload, wantPbk, wantSid) ->
+            val items = SubscriptionParser.parseContent(payload)
+            assertEquals(1, items.size)
+            assertTrue(items[0].config.tlsEnabled)
+            assertTrue(items[0].config.realityEnabled)
+            assertEquals(wantPbk, items[0].config.realityPublicKey)
+            assertEquals(wantSid, items[0].config.realityShortId)
+            val rtOut = json.parseToJsonElement(
+                SingBoxConfigBuilder.buildRuntimeConfig(items[0].config, AppSettings(), emptyList()),
+            ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+            val rtReality = rtOut["tls"]!!.jsonObject["reality"]!!.jsonObject
+            assertTrue(rtReality["enabled"]!!.jsonPrimitive.boolean)
+            assertEquals(wantPbk, rtReality["public_key"]!!.jsonPrimitive.content)
+            assertEquals(wantSid, rtReality["short_id"]!!.jsonPrimitive.content)
+        }
+
+        // 7. Android VMess gRPC share-link round-trip must preserve service_name in both parsed config and runtime JSON.
+        val vmGrpcJson = """{"outbounds":[{"type":"vmess","tag":"VM-gRPC","server":"198.51.100.93","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","security":"aes-128-gcm","transport":{"type":"grpc","service_name":"android-grpc-svc"}}]}"""
+        val vmGrpcInitial = SubscriptionParser.parseContent(vmGrpcJson)
+        assertEquals(1, vmGrpcInitial.size)
+        assertEquals("android-grpc-svc", vmGrpcInitial[0].config.grpcServiceName)
+        val vmGrpcReparsed = ShareLinkParser.parseLine(ShareLinkParser.exportLink(vmGrpcInitial[0].name, vmGrpcInitial[0].config))
+        assertNotNull(vmGrpcReparsed)
+        assertEquals("grpc", vmGrpcReparsed!!.config.transport)
+        assertEquals("android-grpc-svc", vmGrpcReparsed.config.grpcServiceName)
+        val vmGrpcRtOut = json.parseToJsonElement(
+            SingBoxConfigBuilder.buildRuntimeConfig(vmGrpcReparsed.config, AppSettings(), emptyList()),
+        ).jsonObject["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        assertEquals("android-grpc-svc", vmGrpcRtOut["transport"]!!.jsonObject["service_name"]!!.jsonPrimitive.content)
+
+        // 8. Conflicting certificate-verification aliases must fail closed (allowInsecure == false) regardless of order.
+        val conflictLinks = listOf(
+            "vmess://11111111-2222-3333-4444-555555555555@198.51.100.94:443?tls=tls&allowInsecure=0&skip-cert-verify=true#C1",
+            "vmess://11111111-2222-3333-4444-555555555555@198.51.100.94:443?tls=tls&allowInsecure=1&skip-cert-verify=false#C2",
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.94:443?security=tls&allowInsecure=0&insecure=1#C3",
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.94:443?security=tls&allowInsecure=1&insecure=0#C4",
+            "tuic://11111111-2222-3333-4444-555555555555:pw@198.51.100.94:443?allow_insecure=0&insecure=1#C5",
+        )
+        conflictLinks.forEach { raw ->
+            val p = ShareLinkParser.parseLine(raw)
+            assertNotNull(p)
+            assertFalse(p!!.config.allowInsecure)
+        }
+        val conflictB64 = "vmess://" + java.util.Base64.getEncoder().encodeToString(
+            """{"v":"2","ps":"ConflictB64","add":"198.51.100.94","port":"443","id":"11111111-2222-3333-4444-555555555555","tls":"tls","allowInsecure":"0","skip-cert-verify":"true"}""".toByteArray(Charsets.UTF_8),
+        )
+        assertFalse(ShareLinkParser.parseLine(conflictB64)!!.config.allowInsecure)
+        assertTrue(ShareLinkParser.parseLine("vmess://11111111-2222-3333-4444-555555555555@198.51.100.94:443?tls=tls&skip-cert-verify=true#SingleTrue")!!.config.allowInsecure)
     }
 }

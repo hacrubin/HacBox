@@ -363,6 +363,19 @@ interface HacBoxStrings {
     val cloudSyncPassphraseNotSet: String
     val cloudSyncFileNameLabel: String
     val cloudSyncScopeHint: String
+    // QR Scanner
+    val scanQrCode: String
+    val qrScannerTitle: String
+    val qrScannerHint: String
+    val pickQrFromGallery: String
+    val qrDecodingImage: String
+    val qrNoCodeFound: String
+    val qrNoValidNodes: String
+    val qrCameraPermissionTitle: String
+    val qrCameraPermissionBody: String
+    val qrGrantCameraPermission: String
+    val qrOpenSettings: String
+    val qrFlashlight: String
     fun outboundModeLabel(mode: OutboundMode): String = when (mode) {
         OutboundMode.RULE -> modeRule
         OutboundMode.GLOBAL -> modeGlobal
@@ -757,6 +770,18 @@ object StringsZhCn : HacBoxStrings {
     override val cloudSyncPassphraseNotSet = "未设置（明文）"
     override val cloudSyncFileNameLabel = "云端备份文件名"
     override val cloudSyncScopeHint = "同步内容：订阅组、节点、分流规则、DNS 与外观设置。Android 分应用包名与桌面端分应用列表按平台隔离保存，本机端口与同步凭证仅保存在本地。"
+    override val scanQrCode = "扫码导入"
+    override val qrScannerTitle = "扫码导入"
+    override val qrScannerHint = "将二维码放入框内自动识别，支持订阅链接、节点链接与配置"
+    override val pickQrFromGallery = "从相册选择图片"
+    override val qrDecodingImage = "正在识别图片二维码..."
+    override val qrNoCodeFound = "未在所选图片中识别到二维码"
+    override val qrNoValidNodes = "二维码中未识别到有效订阅或节点"
+    override val qrCameraPermissionTitle = "需要相机权限"
+    override val qrCameraPermissionBody = "授予相机权限以扫描二维码，或直接点击下方按钮从本机相册选择图片识别。"
+    override val qrGrantCameraPermission = "授予相机权限"
+    override val qrOpenSettings = "前往系统设置"
+    override val qrFlashlight = "手电筒"
 }
 
 object StringsZhTw : HacBoxStrings {
@@ -1096,6 +1121,18 @@ object StringsZhTw : HacBoxStrings {
     override val cloudSyncPassphraseNotSet = "未設定（明文）"
     override val cloudSyncFileNameLabel = "雲端備份檔名"
     override val cloudSyncScopeHint = "同步項目：訂閱群組、節點、分流規則、DNS 與外觀設定。Android 與桌面端分應用清單按平台隔離儲存，本機連接埠與同步憑證僅留在裝置端。"
+    override val scanQrCode = "掃碼匯入"
+    override val qrScannerTitle = "掃碼匯入"
+    override val qrScannerHint = "將 QR Code 放入框內自動辨識，支援訂閱連結、節點連結與設定"
+    override val pickQrFromGallery = "從相簿選擇圖片"
+    override val qrDecodingImage = "正在辨識圖片 QR Code..."
+    override val qrNoCodeFound = "未在所選圖片中辨識到 QR Code"
+    override val qrNoValidNodes = "QR Code 中未辨識到有效訂閱或節點"
+    override val qrCameraPermissionTitle = "需要相機權限"
+    override val qrCameraPermissionBody = "授予相機權限以掃描 QR Code，或直接點擊下方按鈕從本機相簿選擇圖片辨識。"
+    override val qrGrantCameraPermission = "授予相機權限"
+    override val qrOpenSettings = "前往系統設定"
+    override val qrFlashlight = "手電筒"
 }
 
 object StringsEn : HacBoxStrings {
@@ -1435,6 +1472,18 @@ object StringsEn : HacBoxStrings {
     override val cloudSyncPassphraseNotSet = "Not set (plaintext)"
     override val cloudSyncFileNameLabel = "Backup File Name"
     override val cloudSyncScopeHint = "Syncs groups, nodes, routing rules, DNS, and theme settings. Per-app lists are stored per OS, while local ports and sync credentials never leave this device."
+    override val scanQrCode = "Scan QR Code"
+    override val qrScannerTitle = "Scan QR Code"
+    override val qrScannerHint = "Align a QR code inside the frame to import subscriptions or nodes"
+    override val pickQrFromGallery = "Choose from Gallery"
+    override val qrDecodingImage = "Scanning image for QR code..."
+    override val qrNoCodeFound = "No QR code found in the selected image"
+    override val qrNoValidNodes = "No valid subscription or proxy nodes found in QR code"
+    override val qrCameraPermissionTitle = "Camera Permission Needed"
+    override val qrCameraPermissionBody = "Grant camera access to scan live QR codes, or pick an image from your device below."
+    override val qrGrantCameraPermission = "Allow Camera"
+    override val qrOpenSettings = "Open Settings"
+    override val qrFlashlight = "Flashlight"
 }
 
 fun resolveStrings(language: AppLanguage): HacBoxStrings = when (language) {

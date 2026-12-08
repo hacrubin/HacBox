@@ -17,6 +17,7 @@ const (
 	ProtocolSSH         ProxyProtocol = "SSH"
 	ProtocolSnell       ProxyProtocol = "SNELL"
 	ProtocolWireGuard   ProxyProtocol = "WIREGUARD"
+	ProtocolNaive       ProxyProtocol = "NAIVE"
 	ProtocolSOCKS5      ProxyProtocol = "SOCKS5"
 	ProtocolHTTP        ProxyProtocol = "HTTP"
 	ProtocolChain       ProxyProtocol = "CHAIN"
@@ -41,6 +42,8 @@ type ProxyConfig struct {
 	TransportPath     string        `json:"transportPath,omitempty"`
 	TransportHost     string        `json:"transportHost,omitempty"`
 	GrpcServiceName   string        `json:"grpcServiceName,omitempty"`
+	XhttpMode         string        `json:"xhttpMode,omitempty"`
+	XhttpExtra        string        `json:"xhttpExtra,omitempty"`
 	TlsEnabled        bool          `json:"tlsEnabled,omitempty"`
 	Sni               string        `json:"sni,omitempty"`
 	Alpn              []string      `json:"alpn,omitempty"`
@@ -49,6 +52,19 @@ type ProxyConfig struct {
 	RealityEnabled    bool          `json:"realityEnabled,omitempty"`
 	RealityPublicKey  string        `json:"realityPublicKey,omitempty"`
 	RealityShortId    string        `json:"realityShortId,omitempty"`
+	EchEnabled               bool   `json:"echEnabled,omitempty"`
+	EchConfig                string `json:"echConfig,omitempty"`
+	EchQueryServerName       string `json:"echQueryServerName,omitempty"`
+	MuxEnabled               bool   `json:"muxEnabled,omitempty"`
+	MuxProtocol              string `json:"muxProtocol,omitempty"`
+	MuxMaxConnections        int    `json:"muxMaxConnections,omitempty"`
+	MuxMinStreams            int    `json:"muxMinStreams,omitempty"`
+	MuxMaxStreams            int    `json:"muxMaxStreams,omitempty"`
+	MuxPadding               bool   `json:"muxPadding,omitempty"`
+	NaiveQuic                bool   `json:"naiveQuic,omitempty"`
+	NaiveUot                 bool   `json:"naiveUot,omitempty"`
+	NaiveInsecureConcurrency int    `json:"naiveInsecureConcurrency,omitempty"`
+	SocksVersion             string `json:"socksVersion,omitempty"`
 	UpMbps                   int           `json:"upMbps,omitempty"`
 	DownMbps                 int           `json:"downMbps,omitempty"`
 	ObfsType                 string        `json:"obfsType,omitempty"`

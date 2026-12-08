@@ -509,7 +509,18 @@ func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSe
 			}
 		}
 		if c.Protocol == model.ProtocolWireGuard {
-			endpoints = append(endpoints, buildWireGuardEndpoint(c, tag))
+			ep := buildWireGuardEndpoint(c, tag)
+			if nodeDnsTag != "" {
+				if serverStrat != "" {
+					ep["domain_resolver"] = map[string]any{
+						"server":   nodeDnsTag,
+						"strategy": serverStrat,
+					}
+				} else {
+					ep["domain_resolver"] = nodeDnsTag
+				}
+			}
+			endpoints = append(endpoints, ep)
 		} else {
 			outbounds = append(outbounds, buildProxyOutbound(c, tag, nodeDnsTag, serverStrat))
 		}
@@ -532,7 +543,7 @@ func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSe
 			"level":     "error",
 			"timestamp": false,
 		},
-		"dns": buildDnsObject(settings, nil, false, true, nil, extraNodeDns, false, false),
+		"dns": buildDnsObject(settings, nil, false, false, nil, extraNodeDns, false, false),
 		"outbounds": outbounds,
 		"route": map[string]any{
 			"auto_detect_interface":   false,
@@ -953,7 +964,7 @@ func buildDnsObjectWithOptions(
 		if ds := domainStrategyValue(settings.DirectDnsStrategy); ds != "" {
 			globalStrategy = ds
 		}
-	} else if includeRemote {
+	} else {
 		if rs := domainStrategyValue(settings.RemoteDnsStrategy); rs != "" {
 			globalStrategy = rs
 		}
@@ -1088,195 +1099,7 @@ func buildWireGuardEndpoint(c model.ProxyConfig, tag string) map[string]any {
 }
 
 func buildProxyOutbound(c model.ProxyConfig, tag, domainResolverTag, domainResolverStrategy string) map[string]any {
-	ob := map[string]any{"tag": tag}
-	if domainResolverTag != "" {
-		if domainResolverStrategy != "" {
-			ob["domain_resolver"] = map[string]any{
-				"server":   domainResolverTag,
-				"strategy": domainResolverStrategy,
-			}
-		} else {
-			ob["domain_resolver"] = domainResolverTag
-		}
-	}
-
-	switch c.Protocol {
-	case model.ProtocolVLESS:
-		ob["type"] = "vless"
-		ob["server"] = c.Server
-		ob["server_port"] = c.ServerPort
-		ob["uuid"] = c.UUID
-		if c.Flow != "" {
-			ob["flow"] = c.Flow
-		}
-		if c.PacketEncoding != "" {
-			ob["packet_encoding"] = c.PacketEncoding
-		}
-		putTlsIfEnabled(ob, c, false)
-		putTransportIfNeeded(ob, c)
-	case model.ProtocolVMESS:
-		ob["type"] = "vmess"
-		ob["server"] = c.Server
-		ob["server_port"] = c.ServerPort
-		ob["uuid"] = c.UUID
-		sec := c.Security
-		if sec == "" {
-			sec = "auto"
-		}
-		ob["security"] = sec
-		ob["alter_id"] = c.AlterID
-		putTlsIfEnabled(ob, c, false)
-		putTransportIfNeeded(ob, c)
-	case model.ProtocolShadowsocks:
-		ob["type"] = "shadowsocks"
-		ob["server"] = c.Server
-		ob["server_port"] = c.ServerPort
-		m := c.Method
-		if m == "" {
-			m = "aes-256-gcm"
-		}
-		ob["method"] = m
-		ob["password"] = c.Password
-		if c.Plugin != "" {
-			ob["plugin"] = c.Plugin
-			if c.PluginOpts != "" {
-				ob["plugin_opts"] = c.PluginOpts
-			}
-		}
-	case model.ProtocolTrojan:
-		ob["type"] = "trojan"
-		ob["server"] = c.Server
-		ob["server_port"] = c.ServerPort
-		ob["password"] = c.Password
-		putTlsIfEnabled(ob, c, true)
-		putTransportIfNeeded(ob, c)
-	case model.ProtocolHysteria2, model.ProtocolHysteria, model.ProtocolAnyTLS, model.ProtocolShadowTLS, model.ProtocolSSH, model.ProtocolSnell:
-		return topology.BuildProxyOutbound(toTopologyConfig(c), string(c.Protocol), tag, domainResolverTag, domainResolverStrategy, "")
-	case model.ProtocolTUIC:
-		ob["type"] = "tuic"
-		ob["server"] = c.Server
-		ob["server_port"] = c.ServerPort
-		ob["uuid"] = c.UUID
-		ob["password"] = c.Password
-		cc := c.CongestionControl
-		if cc == "" {
-			cc = "bbr"
-		}
-		ob["congestion_control"] = cc
-		rm := c.UdpRelayMode
-		if rm == "" {
-			rm = "native"
-		}
-		ob["udp_relay_mode"] = rm
-		if c.ZeroRttHandshake {
-			ob["zero_rtt_handshake"] = true
-		}
-		putTlsIfEnabled(ob, c, true)
-	case model.ProtocolSOCKS5:
-		ob["type"] = "socks"
-		ob["server"] = c.Server
-		ob["server_port"] = c.ServerPort
-		ob["version"] = "5"
-		if c.Username != "" {
-			ob["username"] = c.Username
-		}
-		if c.Password != "" {
-			ob["password"] = c.Password
-		}
-	case model.ProtocolHTTP:
-		ob["type"] = "http"
-		ob["server"] = c.Server
-		ob["server_port"] = c.ServerPort
-		if c.Username != "" {
-			ob["username"] = c.Username
-		}
-		if c.Password != "" {
-			ob["password"] = c.Password
-		}
-		putTlsIfEnabled(ob, c, false)
-	default:
-		ob["type"] = "direct"
-	}
-	return ob
-}
-
-func putTlsIfEnabled(ob map[string]any, c model.ProxyConfig, forceTls bool) {
-	if !forceTls && !c.TlsEnabled && !c.RealityEnabled {
-		return
-	}
-	tlsObj := map[string]any{"enabled": true}
-	sni := strings.TrimSpace(c.Sni)
-	if sni == "" {
-		sni = c.Server
-	}
-	if sni != "" {
-		tlsObj["server_name"] = sni
-	}
-	if c.AllowInsecure {
-		tlsObj["insecure"] = true
-	}
-	if len(c.Alpn) > 0 {
-		tlsObj["alpn"] = c.Alpn
-	}
-	fp := strings.TrimSpace(c.UtlsFingerprint)
-	if fp == "" && c.RealityEnabled {
-		fp = "chrome"
-	}
-	if fp != "" {
-		tlsObj["utls"] = map[string]any{
-			"enabled":     true,
-			"fingerprint": fp,
-		}
-	}
-	if c.RealityEnabled && c.RealityPublicKey != "" {
-		realObj := map[string]any{
-			"enabled":    true,
-			"public_key": c.RealityPublicKey,
-		}
-		if c.RealityShortId != "" {
-			realObj["short_id"] = c.RealityShortId
-		}
-		tlsObj["reality"] = realObj
-	}
-	ob["tls"] = tlsObj
-}
-
-func putTransportIfNeeded(ob map[string]any, c model.ProxyConfig) {
-	switch strings.ToLower(strings.TrimSpace(c.Transport)) {
-	case "ws":
-		tr := map[string]any{"type": "ws"}
-		if c.TransportPath != "" {
-			tr["path"] = c.TransportPath
-		}
-		if c.TransportHost != "" {
-			tr["headers"] = map[string]any{"Host": c.TransportHost}
-		}
-		ob["transport"] = tr
-	case "grpc":
-		tr := map[string]any{"type": "grpc"}
-		if c.GrpcServiceName != "" {
-			tr["service_name"] = c.GrpcServiceName
-		}
-		ob["transport"] = tr
-	case "http", "h2":
-		tr := map[string]any{"type": "http"}
-		if c.TransportPath != "" {
-			tr["path"] = c.TransportPath
-		}
-		if c.TransportHost != "" {
-			tr["host"] = []string{c.TransportHost}
-		}
-		ob["transport"] = tr
-	case "httpupgrade":
-		tr := map[string]any{"type": "httpupgrade"}
-		if c.TransportPath != "" {
-			tr["path"] = c.TransportPath
-		}
-		if c.TransportHost != "" {
-			tr["host"] = c.TransportHost
-		}
-		ob["transport"] = tr
-	}
+	return topology.BuildProxyOutbound(toTopologyConfig(c), string(c.Protocol), tag, domainResolverTag, domainResolverStrategy, "")
 }
 
 func buildRouteRules(r model.RoutingRule, availableRuleSets map[string]bool) []any {

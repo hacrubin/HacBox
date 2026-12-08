@@ -2,8 +2,11 @@ package libcore
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +15,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -214,6 +218,138 @@ func TestUrlTestBatchLocalHttpServer(t *testing.T) {
 		if !ok || ms <= 0 {
 			t.Fatalf("expected positive latency for %s, got ok=%v ms=%d err=%q", tag, ok, ms, cb.errs[tag])
 		}
+	}
+}
+
+func TestUrlTestFailureStages(t *testing.T) {
+	const direct = `{"outbounds":[{"type":"direct","tag":"private-node"}]}`
+	check := func(t *testing.T, config, target, want string) {
+		t.Helper()
+		ms, err := UrlTest(config, "private-node", target, 500)
+		if ms > 0 || err == nil || err.Error() != want {
+			t.Fatalf("single result = (%d, %v), want %q", ms, err, want)
+		}
+		cb := &testBatchCallback{results: make(map[string]int32), errs: make(map[string]string)}
+		err = UrlTestBatch(config, "private-node", target, 1, 500, cb)
+		if err != nil || cb.errs["private-node"] != want {
+			t.Fatalf("batch result = (%q, %v), want %q", cb.errs["private-node"], err, want)
+		}
+	}
+
+	t.Run("invalid URL", func(t *testing.T) {
+		check(t, direct, "https://node.example/%zz", "test URL: failed")
+	})
+	t.Run("connection refused", func(t *testing.T) {
+		err := &net.OpError{
+			Op:   "dial",
+			Net:  "tcp",
+			Addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443},
+			Err:  syscall.ECONNREFUSED,
+		}
+		if got := probeFailure("proxy connection", err).Error(); got != "proxy connection: connection refused" {
+			t.Fatalf("unexpected diagnostic: %q", got)
+		}
+	})
+	t.Run("uTLS x509 certificate", func(t *testing.T) {
+		if got := probeFailure("proxy handshake", x509.UnknownAuthorityError{}).Error(); got != "proxy handshake: certificate rejected" {
+			t.Fatalf("unexpected uTLS cert diagnostic: %q", got)
+		}
+		if got := probeFailure("proxy handshake", x509.HostnameError{Host: "node.example"}).Error(); got != "proxy handshake: certificate rejected" {
+			t.Fatalf("unexpected hostname cert diagnostic: %q", got)
+		}
+	})
+	t.Run("target certificate", func(t *testing.T) {
+		server := httptest.NewUnstartedServer(http.NotFoundHandler())
+		server.Config.ErrorLog = stdlog.New(io.Discard, "", 0)
+		server.StartTLS()
+		defer server.Close()
+		check(t, direct, server.URL, "target TLS: certificate rejected")
+	})
+	t.Run("response timeout", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+		check(t, direct, server.URL, "HTTP response: timeout")
+	})
+	t.Run("node DNS timeout", func(t *testing.T) {
+		packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer packet.Close()
+		config := fmt.Sprintf(`{
+			"dns":{"servers":[{"type":"udp","tag":"resolver","server":"127.0.0.1","server_port":%d}]},
+			"outbounds":[{"type":"socks","tag":"private-node","server":"node.example","server_port":1080}],
+			"route":{"default_domain_resolver":"resolver"}
+		}`, packet.LocalAddr().(*net.UDPAddr).Port)
+		check(t, config, "http://192.0.2.1/", "DNS lookup: timeout")
+	})
+	t.Run("proxy handshake timeout", func(t *testing.T) {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		// Leave both connections in the accept queue so TCP succeeds but SOCKS never replies.
+		config := fmt.Sprintf(`{"outbounds":[{"type":"socks","tag":"private-node",
+			"server":"127.0.0.1","server_port":%d}]}`, listener.Addr().(*net.TCPAddr).Port)
+		check(t, config, "http://192.0.2.1/", "proxy handshake: timeout")
+	})
+	t.Run("QUIC setup timeout", func(t *testing.T) {
+		packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer packet.Close()
+		config := fmt.Sprintf(`{"outbounds":[{"type":"hysteria2","tag":"private-node",
+			"server":"127.0.0.1","server_port":%d,"password":"example",
+			"tls":{"enabled":true,"server_name":"node.example"}}]}`, packet.LocalAddr().(*net.UDPAddr).Port)
+		check(t, config, "http://192.0.2.1/", "QUIC setup: timeout")
+	})
+}
+
+func TestUrlTestBatchKeepsFailureStagesAcrossRetries(t *testing.T) {
+	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packet.Close()
+	var count atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	config := fmt.Sprintf(`{
+		"dns":{"servers":[{"type":"udp","tag":"resolver","server":"127.0.0.1","server_port":%d}]},
+		"outbounds":[{"type":"socks","tag":"one","server":"node.example","server_port":1080},
+			{"type":"direct","tag":"two"}],
+		"route":{"default_domain_resolver":"resolver"}
+	}`, packet.LocalAddr().(*net.UDPAddr).Port)
+	cb := &testBatchCallback{results: make(map[string]int32), errs: make(map[string]string)}
+	if err := UrlTestBatch(config, "one,two", server.URL, 2, 500, cb); err != nil {
+		t.Fatal(err)
+	}
+	if cb.errs["one"] != "DNS lookup: timeout" || cb.errs["two"] != "HTTP response: timeout" || count.Load() != 2 {
+		t.Fatalf("batch diagnostics = %v, HTTP requests = %d", cb.errs, count.Load())
+	}
+}
+
+func TestUrlTestKeepsWarmupResult(t *testing.T) {
+	var count atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if count.Add(1) == 1 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	config := `{"outbounds":[{"type":"direct","tag":"test"}]}`
+	ms, err := UrlTest(config, "test", server.URL, 500)
+	if err != nil || ms <= 0 || count.Load() != 2 {
+		t.Fatalf("warmup result = (%d, %v), requests = %d", ms, err, count.Load())
 	}
 }
 
@@ -710,10 +846,8 @@ func TestPowerOptimizations_MetricsRingLogAndLazyOwner(t *testing.T) {
 	TrimMemory()
 
 	// Verify Start does NOT instantiate duplicate upstream trafficcontrol.Manager
-	tmpDir := t.TempDir()
-	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
-		t.Fatalf("Setup: %v", err)
-	}
+	tmpDir := setupTempDirs(t)
+	_ = tmpDir
 	SetDefaultInterface("wlan0", 7)
 	defer SetDefaultInterface("", 0)
 	minimalCfg := `{"log":{"level":"info"},"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
@@ -769,10 +903,7 @@ func TestLibcoreImplicitCacheAndPersistedClashMode(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tmpDir := t.TempDir()
-	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
-		t.Fatalf("Setup: %v", err)
-	}
+	_ = setupTempDirs(t)
 	SetDefaultInterface("wlan0", 7)
 	defer SetDefaultInterface("", 0)
 
@@ -814,10 +945,7 @@ func TestLibcoreImplicitCacheAndPersistedClashMode(t *testing.T) {
 	}
 
 	// 2. Persisted "Global" clash_mode in cache.db is restored when clash_api is absent.
-	modeDir := t.TempDir()
-	if err := Setup(modeDir, modeDir, modeDir); err != nil {
-		t.Fatalf("Setup(modeDir): %v", err)
-	}
+	_ = setupTempDirs(t)
 	modeCfg := `{
 		"log":{"level":"info"},
 		"experimental":{"cache_file":{"enabled":true}},
@@ -882,10 +1010,7 @@ func TestLibcoreIsRunningNonBlockingDuringSlowStart(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tmpDir := t.TempDir()
-	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
-		t.Fatalf("Setup: %v", err)
-	}
+	_ = setupTempDirs(t)
 	SetDefaultInterface("wlan0", 7)
 	defer SetDefaultInterface("", 0)
 
@@ -945,11 +1070,25 @@ func TestLibcoreIsRunningNonBlockingDuringSlowStart(t *testing.T) {
 	}
 }
 
-func TestResetNetworkConcurrentWithStopDoesNotRaceOrPanic(t *testing.T) {
-	tmpDir := t.TempDir()
-	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
+func setupTempDirs(t *testing.T) string {
+	t.Helper()
+	coreMu.Lock()
+	prevBase, prevWork, prevTemp := baseDir, workingDir, tempDir
+	coreMu.Unlock()
+	t.Cleanup(func() {
+		coreMu.Lock()
+		baseDir, workingDir, tempDir = prevBase, prevWork, prevTemp
+		coreMu.Unlock()
+	})
+	dir := t.TempDir()
+	if err := Setup(dir, dir, dir); err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
+	return dir
+}
+
+func TestResetNetworkConcurrentWithStopDoesNotRaceOrPanic(t *testing.T) {
+	_ = setupTempDirs(t)
 	SetDefaultInterface("wlan0", 7)
 	defer SetDefaultInterface("", 0)
 
@@ -992,10 +1131,7 @@ func (p *testPhysicalPlatform) BindPhysicalSocket(_ int32, handle int64) bool {
 }
 
 func TestPhysicalDNSFollowsNetworkAndPreservesLocal(t *testing.T) {
-	dir := t.TempDir()
-	if err := Setup(dir, dir, dir); err != nil {
-		t.Fatal(err)
-	}
+	_ = setupTempDirs(t)
 
 	platform := &testPhysicalPlatform{}
 	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-shared/naiveoutbound"
+	"github.com/hacrubin/hacbox/core-shared/xhttp"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
@@ -40,10 +42,13 @@ type FallbackOutboundOptions struct {
 }
 
 // NewOutboundRegistry returns sing-box's standard outbound registry augmented with
-// HacBox's custom "fallback" priority failover group.
+// HacBox's custom "fallback" priority failover group, pure-Go XHTTP transport support
+// for VLESS/VMess/Trojan, and pure-Go NaiveProxy outbound.
 func NewOutboundRegistry() *outbound.Registry {
 	registry := include.OutboundRegistry()
 	RegisterFallback(registry)
+	xhttp.RegisterOutbounds(registry)
+	naiveoutbound.RegisterOutbound(registry)
 	return registry
 }
 

@@ -2,11 +2,13 @@ package coreruntime
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime/metrics"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/group"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/service"
 )
 
@@ -244,7 +247,9 @@ func refreshAutoGroups(om adapter.OutboundManager, history *urltest.HistoryStora
 	}
 }
 
-func probeDialerBounded(parentCtx context.Context, testURL string, dialer N.Dialer, timeout time.Duration) (uint16, error) {
+var errProbeNoRedirect = errors.New("no redirect")
+
+func probeDialerBounded(parentCtx context.Context, boxCtx context.Context, testURL string, dialer N.Dialer, timeout time.Duration) (uint16, error) {
 	probeCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 	type res struct {
@@ -253,7 +258,7 @@ func probeDialerBounded(parentCtx context.Context, testURL string, dialer N.Dial
 	}
 	ch := make(chan res, 1)
 	go func() {
-		d, err := urltest.URLTest(probeCtx, testURL, dialer)
+		d, err := compactURLTest(probeCtx, boxCtx, testURL, dialer)
 		ch <- res{delay: d, err: err}
 	}()
 	select {
@@ -262,6 +267,69 @@ func probeDialerBounded(parentCtx context.Context, testURL string, dialer N.Dial
 	case <-probeCtx.Done():
 		return 0, probeCtx.Err()
 	}
+}
+
+// compactURLTest performs a single-packet-ClientHello URLTest probe (classic X25519/P-256/P-384
+// curves instead of Go 1.24+ X25519MLKEM768 ~1750B ClientHello that exceeds 1460B TCP MSS and
+// stalls on PMTU/NAT/middlebox-constrained Wi-Fi or cellular paths).
+func compactURLTest(ctx context.Context, boxCtx context.Context, rawURL string, dialer N.Dialer) (uint16, error) {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return 0, err
+	}
+	if parsedURL.Scheme == "" {
+		parsedURL.Scheme = "http"
+		rawURL = parsedURL.String()
+	}
+	tlsCtx := boxCtx
+	if tlsCtx == nil {
+		tlsCtx = ctx
+	}
+	tr := &http.Transport{
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
+		},
+		TLSClientConfig: &tls.Config{
+			Time:             ntp.TimeFuncFromContext(tlsCtx),
+			RootCAs:          adapter.RootPoolFromContext(tlsCtx),
+			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
+		},
+		DisableKeepAlives:     true,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     false,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 6 * time.Second,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return errProbeNoRedirect
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", "curl/8.0")
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil && !errors.Is(err, errProbeNoRedirect) {
+		return 0, err
+	}
+	if resp != nil && resp.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}
+	ms := int(time.Since(start) / time.Millisecond)
+	if ms < 1 {
+		ms = 1
+	}
+	if ms > 65535 {
+		ms = 65535
+	}
+	return uint16(ms), nil
 }
 
 // SetOutboundDelay synchronizes an externally measured latency (e.g. standalone single-node or
@@ -331,7 +399,7 @@ func TestSingleOutbound(
 	if strings.TrimSpace(testURL) == "" {
 		testURL = "https://www.google.com/generate_204"
 	}
-	delay, err := probeDialerBounded(parentCtx, testURL, dialer, time.Duration(timeoutMs)*time.Millisecond)
+	delay, err := probeDialerBounded(parentCtx, boxCtx, testURL, dialer, time.Duration(timeoutMs)*time.Millisecond)
 	ms := 0
 	if err == nil && delay > 0 {
 		ms = int(delay)
@@ -468,7 +536,7 @@ func TestGroupWithOptions(
 			case <-parentCtx.Done():
 				return
 			}
-			delay, err := probeDialerBounded(parentCtx, testURL, leaf.dialer, perTimeout)
+			delay, err := probeDialerBounded(parentCtx, boxCtx, testURL, leaf.dialer, perTimeout)
 			ms := 0
 			if err == nil && delay > 0 {
 				ms = int(delay)

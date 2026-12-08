@@ -16,7 +16,8 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
-	E "github.com/sagernet/sing/common/exceptions"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
@@ -52,8 +53,8 @@ func CancelUrlTestBatch() {
 // instance without interrupting any active VPN tunnel.
 //
 // Matches NekoBox's UrlTestStandard_RTT methodology:
-//  1) Request 1 warms up the proxy tunnel & Keep-Alive connection (verifying end-to-end reachability).
-//  2) Request 2 reuses the warm connection and measures GotFirstResponseByte - WroteHeaders (pure 1-RTT),
+//  1. Request 1 warms up the proxy tunnel & Keep-Alive connection (verifying end-to-end reachability).
+//  2. Request 2 reuses the warm connection and measures GotFirstResponseByte - WroteHeaders (pure 1-RTT),
 //     producing accurate, NekoBox-consistent latencies instead of inflated 3-4 RTT cold-handshake numbers.
 func UrlTest(configJson string, outboundTag string, testUrl string, timeoutMs int32) (int32, error) {
 	if timeoutMs <= 0 {
@@ -65,13 +66,14 @@ func UrlTest(configJson string, outboundTag string, testUrl string, timeoutMs in
 
 	platform := getCurrentPlatform()
 
-	baseCtx, baseCancel := context.WithCancel(newBaseContext())
+	baseCtx, baseCancel := context.WithCancel(newProbeContext())
 	defer baseCancel()
 
 	opts, err := parseSingBoxOptions(baseCtx, configJson)
 	if err != nil {
-		return -1, err
+		return -1, probeFailure("configuration", err)
 	}
+	opts.Log = &option.LogOptions{Disabled: true}
 	if platform == nil && opts.Route != nil {
 		opts.Route.AutoDetectInterface = false
 	}
@@ -84,12 +86,12 @@ func UrlTest(configJson string, outboundTag string, testUrl string, timeoutMs in
 		Options: opts,
 	})
 	if err != nil {
-		return -1, E.Cause(err, "create urltest box")
+		return -1, probeFailure("core setup", err)
 	}
 	defer instance.Close()
 
 	if err := instance.Start(); err != nil {
-		return -1, E.Cause(err, "start urltest box")
+		return -1, probeFailure("core startup", err)
 	}
 
 	dialer := lookupDialer(instance, outboundTag)
@@ -97,13 +99,13 @@ func UrlTest(configJson string, outboundTag string, testUrl string, timeoutMs in
 		dialer = instance.Outbound().Default()
 	}
 	if dialer == nil {
-		return -1, errNoOutbound
+		return -1, probeFailure("outbound selection", errNoOutbound)
 	}
 
 	reqCtx, reqCancel := context.WithTimeout(baseCtx, time.Duration(timeoutMs)*time.Millisecond)
 	defer reqCancel()
 
-	ms, err := measureHttpRtt(reqCtx, testUrl, dialer)
+	ms, err := measureHttpRttBounded(reqCtx, testUrl, dialer)
 	if err != nil {
 		return -1, err
 	}
@@ -154,7 +156,7 @@ func UrlTestBatch(
 
 	platform := getCurrentPlatform()
 
-	batchCtx, cancel := context.WithCancel(newBaseContext())
+	batchCtx, cancel := context.WithCancel(newProbeContext())
 	batchMu.Lock()
 	if batchCancel != nil {
 		batchCancel()
@@ -176,8 +178,9 @@ func UrlTestBatch(
 
 	opts, err := parseSingBoxOptions(batchCtx, configJson)
 	if err != nil {
-		return err
+		return probeFailure("configuration", err)
 	}
+	opts.Log = &option.LogOptions{Disabled: true}
 	if platform == nil && opts.Route != nil {
 		opts.Route.AutoDetectInterface = false
 	}
@@ -189,12 +192,12 @@ func UrlTestBatch(
 		Options: opts,
 	})
 	if err != nil {
-		return E.Cause(err, "create batch urltest box")
+		return probeFailure("core setup", err)
 	}
 	defer instance.Close()
 
 	if err := instance.Start(); err != nil {
-		return E.Cause(err, "start batch urltest box")
+		return probeFailure("core startup", err)
 	}
 
 	type failedEntry struct {
@@ -255,7 +258,7 @@ func UrlTestBatch(
 				}
 				dialer := lookupDialer(instance, tag)
 				if dialer == nil {
-					emit(tag, 0, "outbound not found")
+					emit(tag, 0, "outbound selection: failed")
 					continue
 				}
 
@@ -345,20 +348,26 @@ func UrlTestBatch(
 }
 
 func measureHttpRttBounded(ctx context.Context, link string, detour N.Dialer) (int32, error) {
+	var progress probeTrace
+	progress.stage.Store("test URL")
+	ctx = context.WithValue(ctx, probeTraceKey{}, &progress)
 	type res struct {
 		ms  int32
 		err error
 	}
 	ch := make(chan res, 1)
 	go func() {
-		ms, err := measureHttpRtt(ctx, link, detour)
+		ms, err := measureHttpRtt(ctx, link, detour, &progress)
 		ch <- res{ms: ms, err: err}
 	}()
 	select {
 	case r := <-ch:
 		return r.ms, r.err
 	case <-ctx.Done():
-		return -1, ctx.Err()
+		if ms := progress.firstRTT.Load(); ms > 0 {
+			return ms, nil
+		}
+		return -1, progress.failure(ctx.Err())
 	}
 }
 
@@ -377,23 +386,38 @@ func lookupDialer(instance *box.Box, outboundTag string) N.Dialer {
 	return nil
 }
 
-func measureHttpRtt(ctx context.Context, link string, detour N.Dialer) (int32, error) {
+func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress *probeTrace) (int32, error) {
 	parsedURL, err := url.Parse(link)
 	if err != nil {
-		return -1, err
+		return -1, probeFailure("test URL", err)
 	}
 	if parsedURL.Scheme == "" {
 		parsedURL.Scheme = "http"
 		link = parsedURL.String()
 	}
 
+	setupStage := "proxy setup"
+	if outbound, ok := detour.(adapter.Outbound); ok {
+		switch outbound.Type() {
+		case C.TypeHysteria, C.TypeHysteria2, C.TypeTUIC:
+			// QUIC clients can establish a shared session outside the HTTP request context.
+			setupStage = "QUIC setup"
+		}
+	}
 	transport := &http.Transport{
 		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			return detour.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
+			progress.stage.Store(setupStage)
+			// Keep the probe deadline on the outbound dial, and trace the target HTTP exchange separately.
+			ctx, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(dialCtx, cancel)
+			defer stop()
+			defer cancel()
+			return detour.DialContext(httptrace.WithClientTrace(ctx, progress.connectTrace()), network, M.ParseSocksaddr(addr))
 		},
 		TLSClientConfig: &tls.Config{
-			Time:    ntp.TimeFuncFromContext(ctx),
-			RootCAs: adapter.RootPoolFromContext(ctx),
+			Time:             ntp.TimeFuncFromContext(ctx),
+			RootCAs:          adapter.RootPoolFromContext(ctx),
+			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
 		},
 		TLSHandshakeTimeout:   5 * time.Second,
 		DisableKeepAlives:     false,
@@ -434,6 +458,13 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer) (int32, e
 			reqStart     = time.Now()
 		)
 		trace := &httptrace.ClientTrace{
+			TLSHandshakeStart: func() { progress.stage.Store("target TLS") },
+			GotConn:           func(httptrace.GotConnInfo) { progress.stage.Store("HTTP request") },
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					progress.stage.Store("HTTP response")
+				}
+			},
 			WroteHeaders: func() {
 				wroteHeaders = time.Now()
 			},
@@ -452,7 +483,7 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer) (int32, e
 			if attemptCancel != nil {
 				attemptCancel()
 			}
-			return -1, reqErr
+			return -1, probeFailure("test URL", reqErr)
 		}
 		req.Header.Set("User-Agent", "curl/8.0")
 		req.Header.Set("Connection", "keep-alive")
@@ -466,13 +497,8 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer) (int32, e
 				// Pass 1 succeeded cleanly; return Pass 1 RTT if Pass 2 was aborted/closed by server
 				break
 			}
-			return -1, doErr
+			return -1, progress.failure(doErr)
 		}
-		if resp != nil && resp.Body != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-		}
-
 		end := firstByte
 		if end.IsZero() {
 			end = time.Now()
@@ -486,11 +512,18 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer) (int32, e
 			rtt = time.Since(reqStart)
 		}
 		lastRtt = rtt
+		if !haveResult {
+			progress.firstRTT.Store(max(1, int32(rtt/time.Millisecond)))
+		}
 		haveResult = true
+		if resp != nil && resp.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}
 	}
 
 	if !haveResult {
-		return -1, E.New("urltest produced no response")
+		return -1, errors.New("HTTP response: failed")
 	}
 	return int32(lastRtt / time.Millisecond), nil
 }

@@ -74,6 +74,9 @@ enum class HacGlyph {
     Update,
     Download,
     Key,
+    QrCode,
+    Gallery,
+    Flash,
 }
 
 @Composable
@@ -659,6 +662,51 @@ private fun DrawScope.drawGlyph(
             drawLine(tint, Offset(12.4f * u, 12f * u), Offset(19.6f * u, 12f * u), 2.2f * u, StrokeCap.Round)
             drawLine(tint, Offset(16.6f * u, 12f * u), Offset(16.6f * u, 15.2f * u), 2.1f * u, StrokeCap.Round)
             drawLine(tint, Offset(19.2f * u, 12f * u), Offset(19.2f * u, 14.5f * u), 2.1f * u, StrokeCap.Round)
+        }
+
+        HacGlyph.QrCode -> {
+            // Three finder squares + crisp data dots
+            rRect(3.6f, 3.6f, 6.4f, 6.4f, 1.8f, false)
+            rRect(14.0f, 3.6f, 6.4f, 6.4f, 1.8f, false)
+            rRect(3.6f, 14.0f, 6.4f, 6.4f, 1.8f, false)
+            drawCircle(tint, 1.15f * u, Offset(6.8f * u, 6.8f * u))
+            drawCircle(tint, 1.15f * u, Offset(17.2f * u, 6.8f * u))
+            drawCircle(tint, 1.15f * u, Offset(6.8f * u, 17.2f * u))
+            rRect(14.0f, 14.0f, 2.5f, 2.5f, 0.8f, true)
+            rRect(18.0f, 14.0f, 2.4f, 2.4f, 0.8f, true)
+            rRect(14.0f, 18.0f, 2.4f, 2.4f, 0.8f, true)
+            rRect(17.6f, 17.6f, 2.8f, 2.8f, 0.9f, true)
+        }
+
+        HacGlyph.Gallery -> {
+            // Rounded photo frame with sun dot & mountain ridge
+            rRect(3.6f, 4.6f, 16.8f, 14.8f, 3.2f, false)
+            drawCircle(tint, 1.55f * u, Offset(8.6f * u, 9.4f * u))
+            drawPath(Path().apply {
+                moveTo(4.6f * u, 17.0f * u)
+                lineTo(9.4f * u, 12.6f * u)
+                lineTo(12.6f * u, 15.4f * u)
+                lineTo(15.6f * u, 11.8f * u)
+                lineTo(19.6f * u, 16.6f * u)
+            }, tint, style = Stroke(width = 2.0f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+
+        HacGlyph.Flash -> {
+            // Rounded flashlight / torch beam glyph
+            val path = Path().apply {
+                moveTo(13.4f * u, 3.4f * u)
+                lineTo(6.2f * u, 13.0f * u)
+                lineTo(11.6f * u, 13.0f * u)
+                lineTo(10.6f * u, 20.6f * u)
+                lineTo(17.8f * u, 11.0f * u)
+                lineTo(12.4f * u, 11.0f * u)
+                close()
+            }
+            if (filled) {
+                drawPath(path, tint, style = Fill)
+            } else {
+                drawPath(path, tint, style = Stroke(width = 2.0f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
         }
     }
 }

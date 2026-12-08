@@ -51,6 +51,8 @@ export type HacGlyph =
   | 'Update'
   | 'Download'
   | 'Key'
+  | 'QrCode'
+  | 'Gallery'
   | 'Sidebar'
 
 export const HacIcon: React.FC<{
@@ -494,6 +496,29 @@ export const HacIcon: React.FC<{
             <line x1="12.4" y1="12" x2="19.6" y2="12" stroke={color} strokeWidth="2.2" strokeLinecap="round" />
             <line x1="16.6" y1="12" x2="16.6" y2="15.2" stroke={color} strokeWidth="2.1" strokeLinecap="round" />
             <line x1="19.2" y1="12" x2="19.2" y2="14.5" stroke={color} strokeWidth="2.1" strokeLinecap="round" />
+          </>
+        )
+      case 'QrCode':
+        return (
+          <>
+            {RRect(3.6, 3.6, 6.4, 6.4, 1.8, false)}
+            {RRect(14, 3.6, 6.4, 6.4, 1.8, false)}
+            {RRect(3.6, 14, 6.4, 6.4, 1.8, false)}
+            <circle cx="6.8" cy="6.8" r="1.15" fill={color} />
+            <circle cx="17.2" cy="6.8" r="1.15" fill={color} />
+            <circle cx="6.8" cy="17.2" r="1.15" fill={color} />
+            {RRect(14, 14, 2.5, 2.5, 0.8, true)}
+            {RRect(18, 14, 2.4, 2.4, 0.8, true)}
+            {RRect(14, 18, 2.4, 2.4, 0.8, true)}
+            {RRect(17.6, 17.6, 2.8, 2.8, 0.9, true)}
+          </>
+        )
+      case 'Gallery':
+        return (
+          <>
+            {RRect(3.6, 4.6, 16.8, 14.8, 3.2, false)}
+            <circle cx="8.6" cy="9.4" r="1.55" fill={color} />
+            <path d="M4.6 17L9.4 12.6L12.6 15.4L15.6 11.8L19.6 16.6" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
           </>
         )
     }

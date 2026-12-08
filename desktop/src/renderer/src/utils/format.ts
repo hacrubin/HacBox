@@ -69,6 +69,8 @@ export function protocolShortTag(protocol: string): string {
       return 'Snell'
     case 'WIREGUARD':
       return 'WG'
+    case 'NAIVE':
+      return 'Naive'
     case 'SOCKS5':
       return 'SOCKS'
     case 'HTTP':

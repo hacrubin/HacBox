@@ -66,7 +66,19 @@ private val TRANSPORT_OPTIONS = listOf(
     "grpc" to "gRPC",
     "http" to "HTTP/2 (H2)",
     "httpupgrade" to "HTTPUpgrade",
+    "xhttp" to "XHTTP (SplitHTTP)",
+    "quic" to "QUIC",
 )
+
+private val XHTTP_MODE_OPTIONS = listOf(
+    "auto" to "auto",
+    "packet-up" to "packet-up",
+    "stream-up" to "stream-up",
+    "stream-one" to "stream-one",
+)
+
+private val MUX_PROTOCOL_OPTIONS = listOf("h2mux", "smux", "yamux")
+private val SOCKS_VERSION_OPTIONS = listOf("5", "4a", "4")
 
 private fun transportDisplayLabel(raw: String): String =
     TRANSPORT_OPTIONS.firstOrNull { it.first.equals(raw, ignoreCase = true) }?.second
@@ -104,6 +116,8 @@ fun ProfileEditorScreen(
     var transportPath by remember { mutableStateOf(initialConfig.transportPath) }
     var transportHost by remember { mutableStateOf(initialConfig.transportHost) }
     var grpcServiceName by remember { mutableStateOf(initialConfig.grpcServiceName) }
+    var xhttpMode by remember { mutableStateOf(initialConfig.xhttpMode.ifBlank { "auto" }) }
+    var xhttpExtra by remember { mutableStateOf(initialConfig.xhttpExtra) }
     var tlsEnabled by remember { mutableStateOf(initialConfig.tlsEnabled) }
     var sni by remember { mutableStateOf(initialConfig.sni) }
     var allowInsecure by remember { mutableStateOf(initialConfig.allowInsecure) }
@@ -111,6 +125,17 @@ fun ProfileEditorScreen(
     var realityEnabled by remember { mutableStateOf(initialConfig.realityEnabled) }
     var realityPublicKey by remember { mutableStateOf(initialConfig.realityPublicKey) }
     var realityShortId by remember { mutableStateOf(initialConfig.realityShortId) }
+    var echEnabled by remember { mutableStateOf(initialConfig.echEnabled) }
+    var echConfig by remember { mutableStateOf(initialConfig.echConfig) }
+    var echQueryServerName by remember { mutableStateOf(initialConfig.echQueryServerName) }
+    var muxEnabled by remember { mutableStateOf(initialConfig.muxEnabled) }
+    var muxProtocol by remember { mutableStateOf(initialConfig.muxProtocol.ifBlank { "h2mux" }) }
+    var muxMaxConnections by remember { mutableStateOf(if (initialConfig.muxMaxConnections > 0) initialConfig.muxMaxConnections.toString() else "") }
+    var muxMinStreams by remember { mutableStateOf(if (initialConfig.muxMinStreams > 0) initialConfig.muxMinStreams.toString() else "") }
+    var muxPadding by remember { mutableStateOf(initialConfig.muxPadding) }
+    var naiveQuic by remember { mutableStateOf(initialConfig.naiveQuic) }
+    var naiveUot by remember { mutableStateOf(initialConfig.naiveUot) }
+    var socksVersion by remember { mutableStateOf(initialConfig.socksVersion.ifBlank { "5" }) }
     var obfsType by remember { mutableStateOf(initialConfig.obfsType) }
     var obfsPassword by remember { mutableStateOf(initialConfig.obfsPassword) }
     var upMbps by remember { mutableStateOf(if (initialConfig.upMbps > 0) initialConfig.upMbps.toString() else "") }
@@ -145,6 +170,9 @@ fun ProfileEditorScreen(
     var snellObfsMenuOpen by remember { mutableStateOf(false) }
     var snellModeMenuOpen by remember { mutableStateOf(false) }
     var transportMenuOpen by remember { mutableStateOf(false) }
+    var xhttpModeMenuOpen by remember { mutableStateOf(false) }
+    var muxProtocolMenuOpen by remember { mutableStateOf(false) }
+    var socksVersionMenuOpen by remember { mutableStateOf(false) }
     var detourPickerOpen by remember { mutableStateOf(false) }
     var pickerSearch by remember { mutableStateOf("") }
     var previewJson by remember { mutableStateOf<String?>(null) }
@@ -185,13 +213,26 @@ fun ProfileEditorScreen(
         transportPath = transportPath.trim(),
         transportHost = transportHost.trim(),
         grpcServiceName = grpcServiceName.trim(),
-        tlsEnabled = tlsEnabled || realityEnabled,
+        xhttpMode = if (transport.equals("xhttp", true)) xhttpMode.trim() else "",
+        xhttpExtra = if (transport.equals("xhttp", true)) xhttpExtra.trim() else "",
+        tlsEnabled = tlsEnabled || realityEnabled || protocol == ProxyProtocol.NAIVE,
         sni = sni.trim(),
         allowInsecure = allowInsecure,
         utlsFingerprint = utlsFingerprint.trim(),
         realityEnabled = realityEnabled,
         realityPublicKey = realityPublicKey.trim(),
         realityShortId = realityShortId.trim(),
+        echEnabled = echEnabled,
+        echConfig = echConfig.trim(),
+        echQueryServerName = echQueryServerName.trim(),
+        muxEnabled = muxEnabled,
+        muxProtocol = muxProtocol.trim().ifBlank { "h2mux" },
+        muxMaxConnections = muxMaxConnections.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+        muxMinStreams = muxMinStreams.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+        muxPadding = muxPadding,
+        naiveQuic = naiveQuic,
+        naiveUot = naiveUot,
+        socksVersion = if (protocol == ProxyProtocol.SOCKS5) socksVersion else "",
         obfsType = obfsType.trim(),
         obfsPassword = obfsPassword,
         upMbps = upMbps.toIntOrNull()?.coerceAtLeast(0) ?: 0,
@@ -273,7 +314,7 @@ fun ProfileEditorScreen(
                                                 if (serverPort == "443" || serverPort.isBlank()) serverPort = "22"
                                                 if (username.isBlank()) username = "root"
                                             }
-                                            ProxyProtocol.ANYTLS, ProxyProtocol.HYSTERIA, ProxyProtocol.HYSTERIA2, ProxyProtocol.TUIC, ProxyProtocol.TROJAN -> {
+                                            ProxyProtocol.ANYTLS, ProxyProtocol.HYSTERIA, ProxyProtocol.HYSTERIA2, ProxyProtocol.TUIC, ProxyProtocol.TROJAN, ProxyProtocol.NAIVE -> {
                                                 tlsEnabled = true
                                             }
                                             else -> Unit
@@ -506,7 +547,39 @@ fun ProfileEditorScreen(
                                     Spacer(Modifier.height(10.dp))
                                     PrismTextField(wgPeerPublicKey, { wgPeerPublicKey = it }, "Peer Public Key", label = "Peer Public Key")
                                 }
-                                ProxyProtocol.SOCKS5, ProxyProtocol.HTTP -> {
+                                ProxyProtocol.NAIVE -> {
+                                    PrismTextField(username, { username = it }, "Username", label = "Username")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    Spacer(Modifier.height(6.dp))
+                                    PrismSwitchRow(if (isEnglish) "QUIC (HTTP/3)" else "QUIC (HTTP/3)", naiveQuic, { naiveQuic = it })
+                                    PrismSwitchRow(if (isEnglish) "UDP over TCP (UoT)" else "UDP over TCP (UoT)", naiveUot, { naiveUot = it })
+                                }
+                                ProxyProtocol.SOCKS5 -> {
+                                    val activeSocksVer = socksVersion.lowercase().takeIf { it in SOCKS_VERSION_OPTIONS } ?: "5"
+                                    PrismDropdownRow(
+                                        title = if (isEnglish) "Version" else "协议版本",
+                                        valueText = "SOCKS$activeSocksVer",
+                                        expanded = socksVersionMenuOpen,
+                                        onExpandedChange = { socksVersionMenuOpen = it },
+                                        actions = {
+                                            SOCKS_VERSION_OPTIONS.map { v ->
+                                                PrismMenuAction(
+                                                    title = "SOCKS$v",
+                                                    selected = activeSocksVer == v,
+                                                    onClick = { socksVersion = v },
+                                                )
+                                            }
+                                        },
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(username, { username = it }, "Username", label = "Username")
+                                    if (activeSocksVer == "5") {
+                                        Spacer(Modifier.height(10.dp))
+                                        PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    }
+                                }
+                                ProxyProtocol.HTTP -> {
                                     PrismTextField(username, { username = it }, "Username", label = "Username")
                                     Spacer(Modifier.height(10.dp))
                                     PrismTextField(password, { password = it }, "Password", label = "Password")
@@ -545,6 +618,41 @@ fun ProfileEditorScreen(
                                     ) {
                                         PrismTextField(transportPath, { transportPath = it }, "/ws", label = "Path")
                                         PrismTextField(transportHost, { transportHost = it }, "Host", label = "Host")
+                                    }
+                                } else if (transport == "xhttp") {
+                                    PrismHairlineDivider()
+                                    val activeMode = xhttpMode.lowercase().takeIf { m -> XHTTP_MODE_OPTIONS.any { it.first == m } } ?: "auto"
+                                    PrismDropdownRow(
+                                        title = "Mode",
+                                        valueText = activeMode,
+                                        expanded = xhttpModeMenuOpen,
+                                        onExpandedChange = { xhttpModeMenuOpen = it },
+                                        actions = {
+                                            XHTTP_MODE_OPTIONS.map { (k, label) ->
+                                                PrismMenuAction(
+                                                    title = label,
+                                                    selected = activeMode == k,
+                                                    onClick = { xhttpMode = k },
+                                                )
+                                            }
+                                        },
+                                    )
+                                    PrismHairlineDivider()
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        PrismTextField(transportPath, { transportPath = it }, "/xhttp", label = "Path")
+                                        PrismTextField(transportHost, { transportHost = it }, "Host", label = "Host")
+                                        PrismTextField(
+                                            value = xhttpExtra,
+                                            onValueChange = { xhttpExtra = it },
+                                            placeholder = """{"xPaddingBytes":"100-1000"}""",
+                                            label = if (isEnglish) "Extra JSON (optional)" else "Extra JSON（可选）",
+                                            singleLine = false,
+                                            minLines = 2,
+                                            maxLines = 5,
+                                        )
                                     }
                                 } else if (transport == "grpc") {
                                     PrismHairlineDivider()
@@ -594,6 +702,71 @@ fun ProfileEditorScreen(
                                             }
                                         }
                                     }
+                                    PrismHairlineDivider()
+                                    PrismSwitchRow(if (isEnglish) "Enable ECH" else "启用 ECH", echEnabled, { echEnabled = it })
+                                    if (echEnabled) {
+                                        PrismHairlineDivider()
+                                        Column(
+                                            modifier = Modifier.padding(16.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            PrismTextField(
+                                                value = echQueryServerName,
+                                                onValueChange = { echQueryServerName = it },
+                                                placeholder = "cloudflare-ech.com",
+                                                label = if (isEnglish) "ECH Query Server Name (optional)" else "ECH 查询域名（可选）",
+                                            )
+                                            PrismTextField(
+                                                value = echConfig,
+                                                onValueChange = { echConfig = it },
+                                                placeholder = "-----BEGIN ECH CONFIGS-----",
+                                                label = if (isEnglish) "ECH Config PEM (optional)" else "ECH 配置（可选）",
+                                                singleLine = false,
+                                                minLines = 2,
+                                                maxLines = 5,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (protocol in listOf(ProxyProtocol.VLESS, ProxyProtocol.VMESS, ProxyProtocol.SHADOWSOCKS, ProxyProtocol.TROJAN)) {
+                    item(key = "multiplex") {
+                        Column {
+                            PrismGroupLabel(if (isEnglish) "Multiplex" else "多路复用 (Multiplex)")
+                            PrismGroupedCard {
+                                PrismSwitchRow(if (isEnglish) "Enable Multiplex" else "启用多路复用", muxEnabled, { muxEnabled = it })
+                                if (muxEnabled) {
+                                    PrismHairlineDivider()
+                                    val activeMux = muxProtocol.lowercase().takeIf { it in MUX_PROTOCOL_OPTIONS } ?: "h2mux"
+                                    PrismDropdownRow(
+                                        title = if (isEnglish) "Protocol" else "复用协议",
+                                        valueText = activeMux,
+                                        expanded = muxProtocolMenuOpen,
+                                        onExpandedChange = { muxProtocolMenuOpen = it },
+                                        actions = {
+                                            MUX_PROTOCOL_OPTIONS.map { proto ->
+                                                PrismMenuAction(
+                                                    title = proto,
+                                                    selected = activeMux == proto,
+                                                    onClick = { muxProtocol = proto },
+                                                )
+                                            }
+                                        },
+                                    )
+                                    PrismHairlineDivider()
+                                    Row(
+                                        modifier = Modifier.padding(16.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        PrismTextField(muxMaxConnections, { muxMaxConnections = it }, "4", label = if (isEnglish) "Max Conns" else "最大连接", modifier = Modifier.weight(1f))
+                                        PrismTextField(muxMinStreams, { muxMinStreams = it }, "4", label = if (isEnglish) "Min Streams" else "最小流数", modifier = Modifier.weight(1f))
+                                    }
+                                    PrismHairlineDivider()
+                                    PrismSwitchRow(if (isEnglish) "Padding" else "启用 Padding", muxPadding, { muxPadding = it })
                                 }
                             }
                         }

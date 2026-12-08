@@ -20,6 +20,9 @@ const api = {
   readClipboard: (): Promise<string> =>
     ipcRenderer.invoke('hacbox:clipboard:read'),
 
+  readClipboardImage: (): Promise<string | null> =>
+    ipcRenderer.invoke('hacbox:clipboard:readImage'),
+
   writeClipboard: (text: string): Promise<void> =>
     ipcRenderer.invoke('hacbox:clipboard:write', text),
 

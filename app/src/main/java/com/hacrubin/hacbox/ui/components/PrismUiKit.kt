@@ -67,6 +67,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -490,6 +491,11 @@ fun PrismDropdownRow(
             onClick = { onExpandedChange(true) },
             trailing = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    val chevronRotation by animateFloatAsState(
+                        targetValue = if (expanded) 180f else 0f,
+                        animationSpec = PrismMotion.SegmentedSpring,
+                        label = "dropdown_chevron",
+                    )
                     Text(
                         text = valueText,
                         style = MaterialTheme.typography.bodyMedium,
@@ -506,6 +512,7 @@ fun PrismDropdownRow(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
                             alpha = if (LocalPrismSurfaces.current.isDark) 0.78f else 0.65f,
                         ),
+                        modifier = Modifier.graphicsLayer { rotationZ = chevronRotation },
                     )
                 }
             },
@@ -1365,19 +1372,35 @@ fun PrismPopoverMenu(
 
     val surfaces = LocalPrismSurfaces.current
     val scope = rememberCoroutineScope()
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val scrollState = rememberScrollState()
 
     val openProgress = remember { Animatable(0f) }
     val cornerProgress = remember { Animatable(0f) }
+    val selectedIndex = remember(actions) { actions.indexOfFirst { it.selected } }
+
+    // ColorOS-inspired critically-smooth fluid expansion (zero harsh rubber overshoot)
+    val fluidOpenSpec = remember {
+        spring<Float>(dampingRatio = 0.86f, stiffness = 460f)
+    }
 
     LaunchedEffect(Unit) {
+        // Center currently selected option immediately for long scrollable dropdowns (e.g. 16 protocols)
+        if (selectedIndex > 3) {
+            val estRowPx = with(density) { 44.dp.toPx() }
+            val estViewportPx = with(density) { 336.dp.toPx() }
+            val targetPx = (selectedIndex * estRowPx - estViewportPx * 0.35f).toInt().coerceAtLeast(0)
+            scrollState.scrollTo(targetPx)
+        }
         launch {
             openProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = PrismMotion.PopoverOpenSpring,
+                animationSpec = fluidOpenSpec,
             )
         }
         launch {
-            delay(40L)
+            delay(30L)
             cornerProgress.animateTo(
                 targetValue = 1f,
                 animationSpec = PrismMotion.PopoverCornerSpring,
@@ -1387,8 +1410,8 @@ fun PrismPopoverMenu(
 
     fun dismissWithMorph(after: (() -> Unit)? = null) {
         scope.launch {
-            launch { cornerProgress.animateTo(0f, tween(95)) }
-            openProgress.animateTo(0f, tween(120, easing = FastOutSlowInEasing))
+            launch { cornerProgress.animateTo(0f, tween(90)) }
+            openProgress.animateTo(0f, tween(115, easing = FastOutSlowInEasing))
             onDismissRequest()
             after?.invoke()
         }
@@ -1396,108 +1419,202 @@ fun PrismPopoverMenu(
 
     val p = openProgress.value.coerceAtLeast(0f)
     val c = cornerProgress.value.coerceIn(0f, 1f)
-    val cornerDp = (38f - 18f * c).dp
+    val cornerDp = (28f - 8f * c).dp
     val shape = RoundedCornerShape(cornerDp)
+    val surfaceColor = if (surfaces.isDark) Color(0xFF282A2E) else Color.White
+    val borderColor = if (surfaces.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
+
+    val topFadeAlpha by animateFloatAsState(
+        targetValue = if (scrollState.canScrollBackward) 1f else 0f,
+        animationSpec = tween(160),
+        label = "menu_top_fade",
+    )
+    val bottomFadeAlpha by animateFloatAsState(
+        targetValue = if (scrollState.canScrollForward) 1f else 0f,
+        animationSpec = tween(160),
+        label = "menu_bottom_fade",
+    )
+    val scrollbarAlpha by animateFloatAsState(
+        targetValue = when {
+            scrollState.maxValue <= 0 -> 0f
+            scrollState.isScrollInProgress -> 0.45f
+            else -> 0.16f
+        },
+        animationSpec = tween(if (scrollState.isScrollInProgress) 120 else 420),
+        label = "menu_scrollbar_alpha",
+    )
+    val thumbColor = MaterialTheme.colorScheme.onSurfaceVariant
 
     val popupContent: @Composable () -> Unit = {
         Surface(
             shape = shape,
-            color = if (surfaces.isDark) Color(0xFF2E2E30) else Color.White,
+            color = surfaceColor,
             modifier = Modifier
                 .graphicsLayer {
                     transformOrigin = origin
-                    scaleX = 0.28f + 0.72f * p
-                    scaleY = 0.16f + 0.84f * p
-                    translationY = (-14f * (1f - p).coerceAtLeast(0f)) * density
-                    alpha = (p * 1.6f).coerceIn(0f, 1f)
+                    scaleX = 0.84f + 0.16f * p
+                    scaleY = 0.74f + 0.26f * p
+                    translationY = (-10f * (1f - p).coerceAtLeast(0f)) * this.density
+                    alpha = (p * 1.5f).coerceIn(0f, 1f)
                 }
                 .shadow(
-                    elevation = if (surfaces.isDark) 28.dp else 22.dp,
+                    elevation = if (surfaces.isDark) 26.dp else 20.dp,
                     shape = shape,
                     clip = false,
-                    ambientColor = Color.Black.copy(alpha = if (surfaces.isDark) 0.62f else 0.09f),
-                    spotColor = Color.Black.copy(alpha = if (surfaces.isDark) 0.78f else 0.16f),
-                ),
+                    ambientColor = Color.Black.copy(alpha = if (surfaces.isDark) 0.58f else 0.08f),
+                    spotColor = Color.Black.copy(alpha = if (surfaces.isDark) 0.74f else 0.15f),
+                )
+                .border(0.8.dp, borderColor, shape),
         ) {
-            Column(
+            Box(
                 modifier = Modifier
                     .width(IntrinsicSize.Max)
                     .widthIn(min = minWidth, max = maxWidth)
-                    .heightIn(max = 380.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(vertical = 5.dp),
+                    .heightIn(max = 336.dp)
+                    .drawWithContent {
+                        drawContent()
+                        // Sleek floating ColorOS-style pill scrollbar for long lists
+                        if (scrollState.maxValue > 0 && scrollbarAlpha > 0.01f) {
+                            val totalContent = size.height + scrollState.maxValue
+                            val thumbH = ((size.height / totalContent) * size.height)
+                                .coerceIn(24.dp.toPx(), size.height * 0.55f)
+                            val trackPad = 10.dp.toPx()
+                            val trackTravel = (size.height - thumbH - trackPad * 2f).coerceAtLeast(0f)
+                            val progress = (scrollState.value.toFloat() / scrollState.maxValue.toFloat()).coerceIn(0f, 1f)
+                            val thumbW = 3.dp.toPx()
+                            drawRoundRect(
+                                color = thumbColor.copy(alpha = scrollbarAlpha),
+                                topLeft = Offset(size.width - thumbW - 3.dp.toPx(), trackPad + trackTravel * progress),
+                                size = Size(thumbW, thumbH),
+                                cornerRadius = CornerRadius(thumbW / 2f, thumbW / 2f),
+                            )
+                        }
+                    },
             ) {
-                actions.forEachIndexed { idx, action ->
-                    val rowAnim = remember { Animatable(0f) }
-                    LaunchedEffect(Unit) {
-                        delay(minOf(idx, 5) * 16L)
-                        rowAnim.animateTo(
-                            targetValue = 1f,
-                            animationSpec = PrismMotion.DialogSpring,
-                        )
-                    }
-                    val rp = rowAnim.value.coerceIn(0f, 1.10f)
-                    val fg = when {
-                        action.destructive -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFFF3B30)
-                        action.selected -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.onSurface
-                    }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .prismVerticalOverscroll()
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    actions.forEachIndexed { idx, action ->
+                        val rowAnim = remember { Animatable(if (idx > 7) 1f else 0f) }
+                        LaunchedEffect(Unit) {
+                            if (idx <= 7) {
+                                delay(idx * 12L)
+                                rowAnim.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = fluidOpenSpec,
+                                )
+                            }
+                        }
+                        val rp = rowAnim.value.coerceIn(0f, 1.05f)
+                        val fg = when {
+                            action.destructive -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFFF3B30)
+                            action.selected -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
+                        val rowShape = RoundedCornerShape(13.dp)
 
-                    Row(
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer {
+                                    alpha = rp.coerceIn(0f, 1f)
+                                    translationY = (-4f * (1f - rp)) * this.density
+                                    val s = 0.97f + 0.03f * rp
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                                .clip(rowShape)
+                                .background(
+                                    if (action.selected) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = if (surfaces.isDark) 0.16f else 0.11f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                )
+                                .prismRowClickable {
+                                    HacHaptics.selectTick(view)
+                                    if (action.immediate) {
+                                        onDismissRequest()
+                                        action.onClick()
+                                    } else {
+                                        dismissWithMorph(after = action.onClick)
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) {
+                                if (action.glyph != null) {
+                                    HacIcon(
+                                        glyph = action.glyph,
+                                        size = 18.dp,
+                                        tint = fg.copy(alpha = if (action.destructive || action.selected) 1f else 0.82f),
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                }
+                                Text(
+                                    text = action.title,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = 14.sp,
+                                        fontWeight = if (action.selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    ),
+                                    color = fg,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (action.selected) {
+                                Spacer(Modifier.width(12.dp))
+                                HacIcon(
+                                    glyph = HacGlyph.Check,
+                                    size = 15.dp,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                        if (idx < actions.lastIndex && !action.selected && !actions[idx + 1].selected) {
+                            PrismHairlineDivider(startIndent = 12.dp, endIndent = 12.dp)
+                        }
+                    }
+                }
+
+                // Dynamic ColorOS top & bottom fading edge masks
+                if (topFadeAlpha > 0.01f) {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .graphicsLayer {
-                                alpha = rp.coerceIn(0f, 1f)
-                                translationY = (-6f * (1f - rp)) * density
-                                val s = 0.96f + 0.04f * rp
-                                scaleX = s
-                                scaleY = s
-                            }
-                            .prismRowClickable {
-                                if (action.immediate) {
-                                    onDismissRequest()
-                                    action.onClick()
-                                } else {
-                                    dismissWithMorph(after = action.onClick)
-                                }
-                            }
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (action.glyph != null) {
-                                HacIcon(
-                                    glyph = action.glyph,
-                                    size = 18.dp,
-                                    tint = fg.copy(alpha = if (action.destructive || action.selected) 1f else 0.82f),
-                                )
-                                Spacer(Modifier.width(10.dp))
-                            }
-                            Text(
-                                text = action.title,
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = if (action.selected) FontWeight.SemiBold else FontWeight.Normal,
+                            .height(22.dp)
+                            .align(Alignment.TopCenter)
+                            .graphicsLayer { alpha = topFadeAlpha }
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(surfaceColor, surfaceColor.copy(alpha = 0f)),
                                 ),
-                                color = fg,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (action.selected) {
-                            Spacer(Modifier.width(12.dp))
-                            HacIcon(
-                                glyph = HacGlyph.Check,
-                                size = 15.dp,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                    if (idx < actions.lastIndex) {
-                        PrismHairlineDivider(startIndent = 14.dp, endIndent = 14.dp)
-                    }
+                            ),
+                    )
+                }
+                if (bottomFadeAlpha > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(22.dp)
+                            .align(Alignment.BottomCenter)
+                            .graphicsLayer { alpha = bottomFadeAlpha }
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(surfaceColor.copy(alpha = 0f), surfaceColor),
+                                ),
+                            ),
+                    )
                 }
             }
         }
