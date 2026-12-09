@@ -91,8 +91,8 @@ jobs:
       - name: Run Go shared & core unit tests
         if: steps.libcore-cache.outputs.cache-hit != 'true'
         run: |
-          (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" ./...)
-          (cd libcore && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" ./...)
+          (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn" ./...)
+          (cd libcore && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn" ./...)
 
       - name: Build 16KB-aligned libcore.aar (arm64-v8a)
         if: steps.libcore-cache.outputs.cache-hit != 'true'

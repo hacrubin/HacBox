@@ -9,7 +9,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-shared/juicityoutbound"
+	"github.com/hacrubin/hacbox/core-shared/masqueoutbound"
+	"github.com/hacrubin/hacbox/core-shared/mieruoutbound"
 	"github.com/hacrubin/hacbox/core-shared/naiveoutbound"
+	"github.com/hacrubin/hacbox/core-shared/ssroutbound"
+	"github.com/hacrubin/hacbox/core-shared/trusttunneloutbound"
 	"github.com/hacrubin/hacbox/core-shared/xhttp"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -43,12 +48,18 @@ type FallbackOutboundOptions struct {
 
 // NewOutboundRegistry returns sing-box's standard outbound registry augmented with
 // HacBox's custom "fallback" priority failover group, pure-Go XHTTP transport support
-// for VLESS/VMess/Trojan, and pure-Go NaiveProxy outbound.
+// for VLESS/VMess/Trojan, and pure-Go outbounds for NaiveProxy, ShadowsocksR, Mieru,
+// TrustTunnel, Juicity, and MASQUE.
 func NewOutboundRegistry() *outbound.Registry {
 	registry := include.OutboundRegistry()
 	RegisterFallback(registry)
 	xhttp.RegisterOutbounds(registry)
 	naiveoutbound.RegisterOutbound(registry)
+	ssroutbound.RegisterOutbound(registry)
+	mieruoutbound.RegisterOutbound(registry)
+	trusttunneloutbound.RegisterOutbound(registry)
+	juicityoutbound.RegisterOutbound(registry)
+	masqueoutbound.RegisterOutbound(registry)
 	return registry
 }
 

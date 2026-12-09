@@ -40,6 +40,12 @@ object ShareLinkParser {
                 lower.startsWith("snell://") -> parseSnell(line)
                 lower.startsWith("wireguard://") || lower.startsWith("wg://") -> parseWireGuard(line)
                 lower.startsWith("naive+https://") || lower.startsWith("naive+quic://") || lower.startsWith("naive://") -> parseNaive(line)
+                lower.startsWith("ssr://") -> parseShadowsocksR(line)
+                lower.startsWith("juicity://") -> parseJuicity(line)
+                lower.startsWith("mierus://") || lower.startsWith("mieru://") -> parseMieru(line)
+                lower.startsWith("trusttunnel://") || lower.startsWith("tt://") -> parseTrustTunnel(line)
+                lower.startsWith("masque://") -> parseMasque(line)
+                lower.startsWith("openvpn://") || lower.startsWith("ovpn://") -> parseOpenVpnLink(line)
                 lower.startsWith("socks://") || lower.startsWith("socks5://") || lower.startsWith("socks5h://") || lower.startsWith("socks4a://") || lower.startsWith("socks4://") -> parseSocks(line)
                 lower.startsWith("http://") || lower.startsWith("https://") -> parseHttp(line)
                 else -> null
@@ -641,6 +647,226 @@ object ShareLinkParser {
         )
     }
 
+    private fun parseShadowsocksR(link: String): ParsedProxy? {
+        val decoded = decodeBase64Flexible(link.substring(6).trim()) ?: return null
+        val qIdx = decoded.indexOf("/?").takeIf { it >= 0 } ?: decoded.indexOf('?')
+        val mainPart = if (qIdx >= 0) decoded.substring(0, qIdx) else decoded
+        val queryPart = if (qIdx >= 0) decoded.substring(if (decoded.startsWith("/?", qIdx)) qIdx + 2 else qIdx + 1) else ""
+
+        val parts = arrayOfNulls<String>(6)
+        var rem = mainPart
+        for (i in 5 downTo 1) {
+            val idx = rem.lastIndexOf(':')
+            if (idx < 0) return null
+            parts[i] = rem.substring(idx + 1)
+            rem = rem.substring(0, idx)
+        }
+        parts[0] = rem.trim().removePrefix("[").removeSuffix("]")
+        val server = parts[0]?.trim().orEmpty()
+        val port = parts[1]?.trim()?.toIntOrNull() ?: return null
+        if (server.isEmpty() || port !in 1..65535) return null
+        val password = decodeBase64Flexible(parts[5].orEmpty()) ?: parts[5].orEmpty()
+        val query = parseQuery(queryPart)
+        val obfsParam = query["obfsparam"]?.let { decodeBase64Flexible(it) ?: it }.orEmpty()
+        val protoParam = query["protoparam"]?.let { decodeBase64Flexible(it) ?: it }.orEmpty()
+        val remarks = query["remarks"]?.let { decodeBase64Flexible(it) ?: it }?.trim().orEmpty()
+        return ParsedProxy(
+            name = remarks.ifBlank { "SSR $server:$port" },
+            config = ProxyConfig(
+                protocol = ProxyProtocol.SHADOWSOCKSR,
+                server = server,
+                serverPort = port,
+                method = parts[3].orEmpty().ifBlank { "aes-256-cfb" },
+                password = password,
+                ssrProtocol = parts[2].orEmpty().ifBlank { "origin" },
+                ssrProtocolParam = protoParam,
+                ssrObfs = parts[4].orEmpty().ifBlank { "plain" },
+                ssrObfsParam = obfsParam,
+            ),
+        )
+    }
+
+    private fun parseJuicity(link: String): ParsedProxy? {
+        val uri = parseUri(link) ?: return null
+        val host = uri.host
+        val port = if (uri.port > 0) uri.port else 443
+        val userInfo = percentDecode(uri.rawUserInfo)
+        val uuid = userInfo.substringBefore(":").trim()
+        val pass = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
+        if (uuid.isEmpty()) return null
+        val q = parseQuery(uri.rawQuery)
+        val name = uri.fragment.ifBlank { "Juicity $host:$port" }
+        return ParsedProxy(
+            name = name,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.JUICITY,
+                server = host,
+                serverPort = port,
+                uuid = uuid,
+                password = pass,
+                congestionControl = q["congestion_control"]?.ifBlank { null } ?: q["cc"]?.ifBlank { null } ?: "bbr",
+                juicityPinnedCertSha256 = q["pinned_certchain_sha256"]?.ifBlank { null } ?: q["pin"].orEmpty(),
+                tlsEnabled = true,
+                sni = q["sni"]?.ifBlank { null } ?: host,
+                alpn = splitCsv(q["alpn"]),
+                allowInsecure = resolveAllowInsecure(q["allowInsecure"], q["insecure"], q["allow_insecure"], q["skip-cert-verify"]),
+            ),
+        )
+    }
+
+    private fun parseMieru(link: String): ParsedProxy? {
+        val uri = parseUri(link) ?: return null
+        val host = uri.host
+        val userInfo = percentDecode(uri.rawUserInfo)
+        val user = userInfo.substringBefore(":").trim()
+        val pass = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
+        if (user.isEmpty() || pass.isEmpty()) return null
+        val q = parseQuery(uri.rawQuery)
+        val rawPort = q["port"]?.ifBlank { null } ?: if (uri.port > 0) uri.port.toString() else ""
+        var portRange = q["port-range"]?.ifBlank { null } ?: q["port_range"].orEmpty()
+        if (portRange.isBlank() && rawPort.contains("-")) portRange = rawPort.trim()
+        val port = if (portRange.isNotBlank()) {
+            portRange.substringBefore("-").trim().toIntOrNull() ?: return null
+        } else {
+            rawPort.trim().toIntOrNull() ?: return null
+        }
+        if (port !in 1..65535) return null
+        val tr = (q["protocol"]?.ifBlank { null } ?: q["transport"]?.ifBlank { null } ?: "TCP").uppercase().let { if (it == "UDP") "UDP" else "TCP" }
+        val name = uri.fragment.ifBlank { q["profile"].orEmpty() }.ifBlank { "Mieru $host:$port" }
+        return ParsedProxy(
+            name = name,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.MIERU,
+                server = host,
+                serverPort = port,
+                username = user,
+                password = pass,
+                mieruPortRange = portRange,
+                mieruTransport = tr,
+                mieruMultiplexing = q["multiplexing"]?.ifBlank { null } ?: q["mux"].orEmpty(),
+                mieruHandshakeMode = q["handshake-mode"]?.ifBlank { null } ?: q["handshake_mode"].orEmpty(),
+                mieruTrafficPattern = q["traffic-pattern"]?.ifBlank { null } ?: q["traffic_pattern"].orEmpty(),
+                mieruMtu = q["mtu"]?.toIntOrNull()?.takeIf { it >= 576 } ?: 0,
+            ),
+        )
+    }
+
+    private fun parseTrustTunnel(link: String): ParsedProxy? {
+        val uri = parseUri(link) ?: return null
+        val host = uri.host
+        val port = if (uri.port > 0) uri.port else 443
+        val userInfo = percentDecode(uri.rawUserInfo)
+        val user = if (userInfo.contains(":")) userInfo.substringBefore(":") else userInfo
+        val pass = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
+        val q = parseQuery(uri.rawQuery)
+        val proto = q["protocol"]?.lowercase().orEmpty()
+        val isQuic = isTruthy(q["quic"]) || proto == "http3" || proto == "h3"
+        val ech = q["ech"]?.trim().orEmpty()
+        val name = uri.fragment.ifBlank { "TrustTunnel $host:$port" }
+        return ParsedProxy(
+            name = name,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.TRUSTTUNNEL,
+                server = host,
+                serverPort = port,
+                username = user,
+                password = pass,
+                trustTunnelQuic = isQuic,
+                trustTunnelHealthCheck = isTruthy(q["health_check"]) || isTruthy(q["health-check"]),
+                congestionControl = q["congestion_control"]?.ifBlank { null } ?: q["cc"]?.ifBlank { null } ?: "bbr",
+                tlsEnabled = true,
+                sni = q["sni"]?.ifBlank { null } ?: host,
+                alpn = splitCsv(q["alpn"]),
+                utlsFingerprint = q["fp"]?.ifBlank { null } ?: q["fingerprint"].orEmpty(),
+                allowInsecure = resolveAllowInsecure(q["allowInsecure"], q["insecure"], q["allow_insecure"], q["skip-cert-verify"]),
+                echEnabled = ech.isNotEmpty(),
+                echConfig = ech,
+            ),
+        )
+    }
+
+    private fun parseMasque(link: String): ParsedProxy? {
+        val uri = parseUri(link) ?: return null
+        val host = uri.host
+        val port = if (uri.port > 0) uri.port else 2408
+        val q = parseQuery(uri.rawQuery)
+        val priv = q["private_key"]?.ifBlank { null }
+            ?: q["private-key"]?.ifBlank { null }
+            ?: percentDecode(uri.rawUserInfo)
+        val pub = q["public_key"]?.ifBlank { null } ?: q["public-key"].orEmpty()
+        val addrs = splitCsv(q["address"]?.ifBlank { null } ?: q["local_address"])
+            .ifEmpty { listOf("172.16.0.2/32") }
+        val name = uri.fragment.ifBlank { "MASQUE $host:$port" }
+        return ParsedProxy(
+            name = name,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.MASQUE,
+                server = host,
+                serverPort = port,
+                masquePrivateKey = priv,
+                masquePublicKey = pub,
+                masqueLocalAddresses = addrs,
+                masqueUri = q["uri"]?.ifBlank { null } ?: "https://cloudflareaccess.com",
+                masqueMtu = q["mtu"]?.toIntOrNull()?.takeIf { it >= 1200 } ?: 1280,
+                congestionControl = q["congestion_control"]?.ifBlank { null } ?: q["cc"]?.ifBlank { null } ?: "bbr",
+                tlsEnabled = true,
+                sni = q["sni"]?.ifBlank { null } ?: host,
+                allowInsecure = resolveAllowInsecure(q["allowInsecure"], q["insecure"], q["allow_insecure"], q["skip-cert-verify"]),
+            ),
+        )
+    }
+
+    private fun parseOpenVpnLink(link: String): ParsedProxy? {
+        val uri = parseUri(link) ?: return null
+        val host = uri.host
+        val port = if (uri.port > 0) uri.port else 1194
+        val userInfo = percentDecode(uri.rawUserInfo)
+        val user = if (userInfo.contains(":")) userInfo.substringBefore(":") else userInfo
+        val pass = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
+        val q = parseQuery(uri.rawQuery)
+        fun decPem(v: String?): String {
+            val t = v?.trim().orEmpty()
+            if (t.isEmpty()) return ""
+            if (t.contains("-----BEGIN")) return t
+            return decodeBase64Flexible(t)?.takeIf { it.isNotBlank() } ?: t
+        }
+        val wrapKey = decPem(q["tls_crypt"]?.ifBlank { null } ?: q["tls_auth"])
+        val wrapType = q["tls_crypt_type"]?.ifBlank { null }
+            ?: q["wrap_type"]?.ifBlank { null }
+            ?: if (wrapKey.isNotEmpty()) {
+                if (!q["tls_auth"].isNullOrBlank()) "tls_auth" else "tls_crypt"
+            } else {
+                ""
+            }
+        val name = uri.fragment.ifBlank { "OpenVPN $host:$port" }
+        return ParsedProxy(
+            name = name,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.OPENVPN,
+                server = host,
+                serverPort = port,
+                username = user,
+                password = pass,
+                ovpnMode = q["mode"]?.ifBlank { null } ?: "tls",
+                ovpnNetwork = q["network"]?.ifBlank { null } ?: q["proto"]?.ifBlank { null } ?: "udp",
+                sni = q["sni"].orEmpty(),
+                allowInsecure = resolveAllowInsecure(q["allowInsecure"], q["insecure"], q["allow_insecure"], q["skip-cert-verify"]),
+                ovpnCaCert = decPem(q["ca"]),
+                ovpnClientCert = decPem(q["cert"]),
+                ovpnClientKey = decPem(q["key"]),
+                ovpnStaticKey = decPem(q["static_key"]),
+                ovpnTlsCryptType = wrapType,
+                ovpnTlsCryptKey = wrapKey,
+                ovpnKeyDirection = q["key_direction"].orEmpty(),
+                ovpnCipher = q["cipher"].orEmpty(),
+                ovpnDataCiphers = splitCsv(q["data_ciphers"]),
+                ovpnAuth = q["auth"].orEmpty(),
+                ovpnLocalAddresses = splitCsv(q["address"]),
+                ovpnMtu = q["mtu"]?.toIntOrNull()?.takeIf { it >= 576 } ?: 0,
+            ),
+        )
+    }
+
     fun exportLink(name: String, config: ProxyConfig): String {
         val frag = encodeUrl(name)
         val host = if (config.server.contains(":")) "[${config.server}]" else config.server
@@ -855,6 +1081,98 @@ object ShareLinkParser {
                 if (config.echEnabled && config.echConfig.isNotBlank()) params["ech"] = config.echConfig
                 val qs = buildQuery(params).let { if (it.isNotEmpty()) "?$it" else "" }
                 "$scheme://$auth$host:${config.serverPort}$qs#$frag"
+            }
+            ProxyProtocol.SHADOWSOCKSR -> {
+                fun b64u(s: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray(Charsets.UTF_8))
+                val core = buildString {
+                    append("${config.server}:${config.serverPort}:")
+                    append("${config.ssrProtocol.ifBlank { "origin" }}:")
+                    append("${config.method.ifBlank { "aes-256-cfb" }}:")
+                    append("${config.ssrObfs.ifBlank { "plain" }}:")
+                    append(b64u(config.password))
+                    val qp = mutableListOf<String>()
+                    if (config.ssrObfsParam.isNotBlank()) qp += "obfsparam=${b64u(config.ssrObfsParam)}"
+                    if (config.ssrProtocolParam.isNotBlank()) qp += "protoparam=${b64u(config.ssrProtocolParam)}"
+                    if (name.isNotBlank()) qp += "remarks=${b64u(name)}"
+                    if (qp.isNotEmpty()) append("/?${qp.joinToString("&")}")
+                }
+                "ssr://${b64u(core)}"
+            }
+            ProxyProtocol.JUICITY -> {
+                val params = linkedMapOf<String, String>()
+                if (config.congestionControl.isNotBlank()) params["congestion_control"] = config.congestionControl
+                if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
+                if (config.allowInsecure) params["allow_insecure"] = "1"
+                if (config.juicityPinnedCertSha256.isNotBlank()) params["pinned_certchain_sha256"] = config.juicityPinnedCertSha256
+                val qs = buildQuery(params).let { if (it.isNotEmpty()) "?$it" else "" }
+                "juicity://${encodeUrl(config.uuid)}:${encodeUrl(config.password)}@$host:${config.serverPort}$qs#$frag"
+            }
+            ProxyProtocol.MIERU -> {
+                val params = linkedMapOf<String, String>()
+                params["port"] = config.mieruPortRange.ifBlank { config.serverPort.toString() }
+                params["protocol"] = config.mieruTransport.ifBlank { "TCP" }.uppercase()
+                if (config.mieruMultiplexing.isNotBlank()) params["multiplexing"] = config.mieruMultiplexing
+                if (config.mieruHandshakeMode.isNotBlank()) params["handshake-mode"] = config.mieruHandshakeMode
+                if (config.mieruTrafficPattern.isNotBlank()) params["traffic-pattern"] = config.mieruTrafficPattern
+                if (config.mieruMtu > 0) params["mtu"] = config.mieruMtu.toString()
+                "mierus://${encodeUrl(config.username)}:${encodeUrl(config.password)}@$host?${buildQuery(params)}#$frag"
+            }
+            ProxyProtocol.TRUSTTUNNEL -> {
+                val auth = if (config.username.isNotBlank() || config.password.isNotBlank()) {
+                    "${encodeUrl(config.username)}:${encodeUrl(config.password)}@"
+                } else {
+                    ""
+                }
+                val params = linkedMapOf<String, String>()
+                if (config.trustTunnelQuic) {
+                    params["quic"] = "1"
+                    if (config.congestionControl.isNotBlank()) params["cc"] = config.congestionControl
+                }
+                if (config.trustTunnelHealthCheck) params["health_check"] = "1"
+                if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
+                if (config.utlsFingerprint.isNotBlank()) params["fp"] = config.utlsFingerprint
+                if (config.allowInsecure) params["insecure"] = "1"
+                if (config.echEnabled && config.echConfig.isNotBlank()) params["ech"] = config.echConfig
+                val qs = buildQuery(params).let { if (it.isNotEmpty()) "?$it" else "" }
+                "trusttunnel://$auth$host:${config.serverPort}$qs#$frag"
+            }
+            ProxyProtocol.MASQUE -> {
+                val params = linkedMapOf<String, String>()
+                if (config.masquePrivateKey.isNotBlank()) params["private_key"] = config.masquePrivateKey
+                if (config.masquePublicKey.isNotBlank()) params["public_key"] = config.masquePublicKey
+                if (config.masqueLocalAddresses.isNotEmpty()) params["address"] = config.masqueLocalAddresses.joinToString(",")
+                if (config.masqueUri.isNotBlank()) params["uri"] = config.masqueUri
+                if (config.masqueMtu > 0) params["mtu"] = config.masqueMtu.toString()
+                if (config.congestionControl.isNotBlank()) params["cc"] = config.congestionControl
+                if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
+                if (config.allowInsecure) params["insecure"] = "1"
+                "masque://$host:${config.serverPort}?${buildQuery(params)}#$frag"
+            }
+            ProxyProtocol.OPENVPN -> {
+                fun b64u(s: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray(Charsets.UTF_8))
+                val auth = if (config.username.isNotBlank() || config.password.isNotBlank()) {
+                    "${encodeUrl(config.username)}:${encodeUrl(config.password)}@"
+                } else {
+                    ""
+                }
+                val params = linkedMapOf<String, String>()
+                if (config.ovpnMode.isNotBlank()) params["mode"] = config.ovpnMode
+                if (config.ovpnNetwork.isNotBlank()) params["network"] = config.ovpnNetwork
+                if (config.sni.isNotBlank()) params["sni"] = config.sni
+                if (config.allowInsecure) params["insecure"] = "1"
+                if (config.ovpnCaCert.isNotBlank()) params["ca"] = b64u(config.ovpnCaCert)
+                if (config.ovpnClientCert.isNotBlank()) params["cert"] = b64u(config.ovpnClientCert)
+                if (config.ovpnClientKey.isNotBlank()) params["key"] = b64u(config.ovpnClientKey)
+                if (config.ovpnStaticKey.isNotBlank()) params["static_key"] = b64u(config.ovpnStaticKey)
+                if (config.ovpnTlsCryptType.isNotBlank()) params["tls_crypt_type"] = config.ovpnTlsCryptType
+                if (config.ovpnTlsCryptKey.isNotBlank()) params["tls_crypt"] = b64u(config.ovpnTlsCryptKey)
+                if (config.ovpnKeyDirection.isNotBlank()) params["key_direction"] = config.ovpnKeyDirection
+                if (config.ovpnCipher.isNotBlank()) params["cipher"] = config.ovpnCipher
+                if (config.ovpnDataCiphers.isNotEmpty()) params["data_ciphers"] = config.ovpnDataCiphers.joinToString(",")
+                if (config.ovpnAuth.isNotBlank()) params["auth"] = config.ovpnAuth
+                if (config.ovpnLocalAddresses.isNotEmpty()) params["address"] = config.ovpnLocalAddresses.joinToString(",")
+                if (config.ovpnMtu > 0) params["mtu"] = config.ovpnMtu.toString()
+                "openvpn://$auth$host:${config.serverPort}?${buildQuery(params)}#$frag"
             }
             ProxyProtocol.SOCKS5 -> {
                 val ver = config.socksVersion.trim().lowercase().takeIf { it in listOf("4", "4a", "5") } ?: "5"

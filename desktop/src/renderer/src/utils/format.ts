@@ -71,6 +71,18 @@ export function protocolShortTag(protocol: string): string {
       return 'WG'
     case 'NAIVE':
       return 'Naive'
+    case 'SHADOWSOCKSR':
+      return 'SSR'
+    case 'JUICITY':
+      return 'Juicity'
+    case 'MIERU':
+      return 'Mieru'
+    case 'TRUSTTUNNEL':
+      return 'TT'
+    case 'MASQUE':
+      return 'MASQUE'
+    case 'OPENVPN':
+      return 'OVPN'
     case 'SOCKS5':
       return 'SOCKS'
     case 'HTTP':

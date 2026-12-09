@@ -12,6 +12,12 @@ export type ProxyProtocol =
   | 'SNELL'
   | 'WIREGUARD'
   | 'NAIVE'
+  | 'SHADOWSOCKSR'
+  | 'JUICITY'
+  | 'MIERU'
+  | 'TRUSTTUNNEL'
+  | 'MASQUE'
+  | 'OPENVPN'
   | 'SOCKS5'
   | 'HTTP'
   | 'CHAIN'
@@ -84,6 +90,38 @@ export interface ProxyConfig {
   wgLocalAddresses?: string[]
   wgReserved?: number[]
   wgMtu?: number
+  ssrProtocol?: string
+  ssrProtocolParam?: string
+  ssrObfs?: string
+  ssrObfsParam?: string
+  juicityPinnedCertSha256?: string
+  mieruPortRange?: string
+  mieruTransport?: string
+  mieruMultiplexing?: string
+  mieruHandshakeMode?: string
+  mieruTrafficPattern?: string
+  mieruMtu?: number
+  trustTunnelQuic?: boolean
+  trustTunnelHealthCheck?: boolean
+  masquePrivateKey?: string
+  masquePublicKey?: string
+  masqueLocalAddresses?: string[]
+  masqueUri?: string
+  masqueMtu?: number
+  ovpnMode?: string
+  ovpnNetwork?: string
+  ovpnCaCert?: string
+  ovpnClientCert?: string
+  ovpnClientKey?: string
+  ovpnStaticKey?: string
+  ovpnTlsCryptType?: string
+  ovpnTlsCryptKey?: string
+  ovpnKeyDirection?: string
+  ovpnCipher?: string
+  ovpnDataCiphers?: string[]
+  ovpnAuth?: string
+  ovpnLocalAddresses?: string[]
+  ovpnMtu?: number
   serverDns?: string
   rawSingBoxJson?: string
   detourRef?: string

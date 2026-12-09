@@ -93,6 +93,44 @@ type ProxyConfig struct {
 	WgLocalAddresses  []string `json:"wgLocalAddresses,omitempty"`
 	WgReserved        []int    `json:"wgReserved,omitempty"`
 	WgMtu             int      `json:"wgMtu,omitempty"`
+	// ShadowsocksR (SSR)
+	SsrProtocol      string `json:"ssrProtocol,omitempty"`
+	SsrProtocolParam string `json:"ssrProtocolParam,omitempty"`
+	SsrObfs          string `json:"ssrObfs,omitempty"`
+	SsrObfsParam     string `json:"ssrObfsParam,omitempty"`
+	// Juicity
+	JuicityPinnedCertSha256 string `json:"juicityPinnedCertSha256,omitempty"`
+	// Mieru
+	MieruPortRange      string `json:"mieruPortRange,omitempty"`
+	MieruTransport      string `json:"mieruTransport,omitempty"`
+	MieruMultiplexing   string `json:"mieruMultiplexing,omitempty"`
+	MieruHandshakeMode  string `json:"mieruHandshakeMode,omitempty"`
+	MieruTrafficPattern string `json:"mieruTrafficPattern,omitempty"`
+	MieruMtu            int    `json:"mieruMtu,omitempty"`
+	// TrustTunnel
+	TrustTunnelQuic        bool `json:"trustTunnelQuic,omitempty"`
+	TrustTunnelHealthCheck bool `json:"trustTunnelHealthCheck,omitempty"`
+	// MASQUE (RFC 9484 CONNECT-IP)
+	MasquePrivateKey     string   `json:"masquePrivateKey,omitempty"`
+	MasquePublicKey      string   `json:"masquePublicKey,omitempty"`
+	MasqueLocalAddresses []string `json:"masqueLocalAddresses,omitempty"`
+	MasqueUri            string   `json:"masqueUri,omitempty"`
+	MasqueMtu            int      `json:"masqueMtu,omitempty"`
+	// OpenVPN (pure-Go openvpn-client endpoint)
+	OvpnMode           string   `json:"ovpnMode,omitempty"`
+	OvpnNetwork        string   `json:"ovpnNetwork,omitempty"`
+	OvpnCaCert         string   `json:"ovpnCaCert,omitempty"`
+	OvpnClientCert     string   `json:"ovpnClientCert,omitempty"`
+	OvpnClientKey      string   `json:"ovpnClientKey,omitempty"`
+	OvpnStaticKey      string   `json:"ovpnStaticKey,omitempty"`
+	OvpnTlsCryptType   string   `json:"ovpnTlsCryptType,omitempty"`
+	OvpnTlsCryptKey    string   `json:"ovpnTlsCryptKey,omitempty"`
+	OvpnKeyDirection   string   `json:"ovpnKeyDirection,omitempty"`
+	OvpnCipher         string   `json:"ovpnCipher,omitempty"`
+	OvpnDataCiphers    []string `json:"ovpnDataCiphers,omitempty"`
+	OvpnAuth           string   `json:"ovpnAuth,omitempty"`
+	OvpnLocalAddresses []string `json:"ovpnLocalAddresses,omitempty"`
+	OvpnMtu            int      `json:"ovpnMtu,omitempty"`
 	ServerDns         string   `json:"serverDns,omitempty"`
 	RawSingBoxJson    string   `json:"rawSingBoxJson,omitempty"`
 	// Phase 1: Per-node upstream proxy (Clash dialer-proxy compatible) and multi-hop CHAIN profiles.
@@ -337,7 +375,7 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 		res.TagToProfileID = st.tagToProfileID
 		res.NeedsBlock = st.needsBlock
 		res.Warnings = st.warnings
-		if isWireGuardProtocol(active) && len(st.nodeDnsServers) > 0 {
+		if isEndpointProtocol(active) && len(st.nodeDnsServers) > 0 {
 			for k := range st.nodeDnsServers {
 				res.DefaultResolverServer = k
 				break
@@ -463,7 +501,7 @@ func CompileForUrlTest(req CompileRequest, profileID int64, targetTag string) (*
 		NeedsBlock:            st.needsBlock,
 		Warnings:              st.warnings,
 	}
-	if isWireGuardProtocol(p) && len(st.nodeDnsServers) > 0 {
+	if isEndpointProtocol(p) && len(st.nodeDnsServers) > 0 {
 		for k := range st.nodeDnsServers {
 			res.DefaultResolverServer = k
 			break
@@ -865,8 +903,13 @@ func (st *compilerState) compileProfileAsTag(
 	}
 
 	dnsTag := st.registerNodeDns(p.Config)
-	if proto == "WIREGUARD" {
-		ep := BuildWireGuardEndpoint(p.Config, outTag, detourTag)
+	if proto == "WIREGUARD" || proto == "OPENVPN" {
+		var ep map[string]any
+		if proto == "WIREGUARD" {
+			ep = BuildWireGuardEndpoint(p.Config, outTag, detourTag)
+		} else {
+			ep = BuildOpenVPNEndpoint(p.Config, outTag, detourTag)
+		}
 		if dnsTag != "" && detourTag == "" {
 			if st.req.ServerDomainStrategy != "" {
 				ep["domain_resolver"] = map[string]any{
@@ -1023,6 +1066,95 @@ func BuildWireGuardEndpoint(c ProxyConfig, tag, detourTag string) map[string]any
 		"address":     addrs,
 		"private_key": c.WgPrivateKey,
 		"peers":       []any{peer},
+	}
+	if detourTag != "" && !strings.EqualFold(detourTag, "direct") {
+		ep["detour"] = detourTag
+	}
+	return ep
+}
+
+// BuildOpenVPNEndpoint constructs a sing-box v1.14+ openvpn-client endpoint object with optional detour.
+func BuildOpenVPNEndpoint(c ProxyConfig, tag, detourTag string) map[string]any {
+	mode := strings.ToLower(strings.TrimSpace(c.OvpnMode))
+	if mode != "static_key" {
+		mode = "tls"
+	}
+	network := strings.ToLower(strings.TrimSpace(c.OvpnNetwork))
+	if network == "" {
+		network = "udp"
+	}
+	port := c.ServerPort
+	if port <= 0 {
+		port = 1194
+	}
+	ep := map[string]any{
+		"type":        "openvpn-client",
+		"tag":         tag,
+		"server":      c.Server,
+		"server_port": port,
+		"mode":        mode,
+		"network":     network,
+	}
+	if c.OvpnMtu > 0 {
+		ep["mtu"] = clampInt(c.OvpnMtu, 576, 9000)
+	}
+	if addrs := compactStrings(c.OvpnLocalAddresses); len(addrs) > 0 {
+		ep["address"] = addrs
+	}
+	if c.Username != "" {
+		ep["username"] = c.Username
+	}
+	if c.Password != "" {
+		ep["password"] = c.Password
+	}
+	if cipher := strings.TrimSpace(c.OvpnCipher); cipher != "" {
+		ep["cipher"] = cipher
+	}
+	if dcs := compactStrings(c.OvpnDataCiphers); len(dcs) > 0 {
+		ep["data_ciphers"] = dcs
+	}
+	if auth := strings.TrimSpace(c.OvpnAuth); auth != "" {
+		ep["auth"] = auth
+	}
+	if mode == "static_key" {
+		if sk := strings.TrimSpace(c.OvpnStaticKey); sk != "" {
+			ep["static_key"] = []string{sk}
+		}
+		if kd := strings.ToLower(strings.TrimSpace(c.OvpnKeyDirection)); kd == "server" || kd == "client" {
+			ep["key_direction"] = kd
+		}
+	} else {
+		tlsObj := map[string]any{}
+		if sni := strings.TrimSpace(c.Sni); sni != "" {
+			tlsObj["server_name"] = sni
+		}
+		if ca := strings.TrimSpace(c.OvpnCaCert); ca != "" {
+			tlsObj["certificate"] = []string{ca}
+		}
+		if cc := strings.TrimSpace(c.OvpnClientCert); cc != "" {
+			tlsObj["client_certificate"] = []string{cc}
+		}
+		if ck := strings.TrimSpace(c.OvpnClientKey); ck != "" {
+			tlsObj["client_key"] = []string{ck}
+		}
+		if c.AllowInsecure {
+			tlsObj["certificate_profile"] = "insecure"
+		}
+		if wrapKey := strings.TrimSpace(c.OvpnTlsCryptKey); wrapKey != "" {
+			wrapType := strings.ToLower(strings.TrimSpace(c.OvpnTlsCryptType))
+			if wrapType == "" {
+				wrapType = "tls_crypt"
+			}
+			cw := map[string]any{
+				"type": wrapType,
+				"key":  []string{wrapKey},
+			}
+			if kd := strings.ToLower(strings.TrimSpace(c.OvpnKeyDirection)); kd == "server" || kd == "client" {
+				cw["direction"] = kd
+			}
+			tlsObj["control_wrap"] = cw
+		}
+		ep["tls"] = tlsObj
 	}
 	if detourTag != "" && !strings.EqualFold(detourTag, "direct") {
 		ep["detour"] = detourTag
@@ -1287,6 +1419,121 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 			ob["udp_over_tcp"] = map[string]any{"enabled": true}
 		}
 		putTlsIfEnabled(ob, c, true)
+	case "SHADOWSOCKSR":
+		ob["type"] = "shadowsocksr"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		method := strings.TrimSpace(c.Method)
+		if method == "" {
+			method = "aes-256-cfb"
+		}
+		ob["method"] = method
+		ob["password"] = c.Password
+		protoName := strings.TrimSpace(c.SsrProtocol)
+		if protoName == "" {
+			protoName = "origin"
+		}
+		ob["protocol"] = protoName
+		if pp := strings.TrimSpace(c.SsrProtocolParam); pp != "" {
+			ob["protocol_param"] = pp
+		}
+		obfsName := strings.TrimSpace(c.SsrObfs)
+		if obfsName == "" {
+			obfsName = "plain"
+		}
+		ob["obfs"] = obfsName
+		if op := strings.TrimSpace(c.SsrObfsParam); op != "" {
+			ob["obfs_param"] = op
+		}
+	case "JUICITY":
+		ob["type"] = "juicity"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		ob["uuid"] = c.UUID
+		ob["password"] = c.Password
+		cc := strings.TrimSpace(c.CongestionControl)
+		if cc == "" {
+			cc = "bbr"
+		}
+		ob["congestion_control"] = cc
+		if pin := strings.TrimSpace(c.JuicityPinnedCertSha256); pin != "" {
+			ob["pinned_certchain_sha256"] = pin
+		}
+		putTlsIfEnabled(ob, c, true)
+	case "MIERU":
+		ob["type"] = "mieru"
+		ob["server"] = c.Server
+		if pr := strings.TrimSpace(c.MieruPortRange); pr != "" {
+			ob["port_range"] = pr
+		} else {
+			ob["server_port"] = c.ServerPort
+		}
+		tr := strings.ToUpper(strings.TrimSpace(c.MieruTransport))
+		if tr != "UDP" {
+			tr = "TCP"
+		}
+		ob["transport"] = tr
+		ob["username"] = c.Username
+		ob["password"] = c.Password
+		if mux := strings.TrimSpace(c.MieruMultiplexing); mux != "" {
+			ob["multiplexing"] = mux
+		}
+		if hs := strings.TrimSpace(c.MieruHandshakeMode); hs != "" {
+			ob["handshake_mode"] = hs
+		}
+		if tp := strings.TrimSpace(c.MieruTrafficPattern); tp != "" {
+			ob["traffic_pattern"] = tp
+		}
+		if c.MieruMtu > 0 {
+			ob["mtu"] = clampInt(c.MieruMtu, 576, 1500)
+		}
+	case "TRUSTTUNNEL":
+		ob["type"] = "trusttunnel"
+		ob["server"] = c.Server
+		ob["server_port"] = c.ServerPort
+		if c.Username != "" {
+			ob["username"] = c.Username
+		}
+		if c.Password != "" {
+			ob["password"] = c.Password
+		}
+		if c.TrustTunnelQuic {
+			ob["quic"] = true
+			if cc := strings.TrimSpace(c.CongestionControl); cc != "" {
+				ob["congestion_control"] = cc
+			}
+		}
+		if c.TrustTunnelHealthCheck {
+			ob["health_check"] = true
+		}
+		putTlsIfEnabled(ob, c, true)
+	case "MASQUE":
+		ob["type"] = "masque"
+		ob["server"] = c.Server
+		port := c.ServerPort
+		if port <= 0 {
+			port = 2408
+		}
+		ob["server_port"] = port
+		if pk := strings.TrimSpace(c.MasquePrivateKey); pk != "" {
+			ob["private_key"] = pk
+		}
+		if pub := strings.TrimSpace(c.MasquePublicKey); pub != "" {
+			ob["public_key"] = pub
+		}
+		if addrs := compactStrings(c.MasqueLocalAddresses); len(addrs) > 0 {
+			ob["local_address"] = addrs
+		}
+		if u := strings.TrimSpace(c.MasqueUri); u != "" {
+			ob["uri"] = u
+		}
+		if c.MasqueMtu > 0 {
+			ob["mtu"] = clampInt(c.MasqueMtu, 1200, 1500)
+		}
+		if cc := strings.TrimSpace(c.CongestionControl); cc != "" {
+			ob["congestion_control"] = cc
+		}
+		putTlsIfEnabled(ob, c, true)
 	case "SOCKS5":
 		ob["type"] = "socks"
 		ob["server"] = c.Server
@@ -1469,8 +1716,9 @@ func isCustomProtocol(p ProfileInput) bool {
 	return effectiveProtocol(p) == "CUSTOM"
 }
 
-func isWireGuardProtocol(p ProfileInput) bool {
-	return effectiveProtocol(p) == "WIREGUARD"
+func isEndpointProtocol(p ProfileInput) bool {
+	pr := effectiveProtocol(p)
+	return pr == "WIREGUARD" || pr == "OPENVPN"
 }
 
 func parseNodeRef(ref string) (int64, bool) {

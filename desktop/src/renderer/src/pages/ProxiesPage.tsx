@@ -40,6 +40,12 @@ const PROTOCOLS: ProxyProtocol[] = [
   'SNELL',
   'WIREGUARD',
   'NAIVE',
+  'SHADOWSOCKSR',
+  'JUICITY',
+  'MIERU',
+  'TRUSTTUNNEL',
+  'MASQUE',
+  'OPENVPN',
   'SOCKS5',
   'HTTP',
   'CUSTOM'
@@ -770,6 +776,9 @@ const NodeEditorForm: React.FC<{
     cfg.protocol === 'ANYTLS' ||
     cfg.protocol === 'SHADOWTLS' ||
     cfg.protocol === 'NAIVE' ||
+    cfg.protocol === 'JUICITY' ||
+    cfg.protocol === 'TRUSTTUNNEL' ||
+    cfg.protocol === 'MASQUE' ||
     cfg.protocol === 'HTTP'
 
   const supportsTransport = cfg.protocol === 'VLESS' || cfg.protocol === 'VMESS' || cfg.protocol === 'TROJAN'
@@ -822,7 +831,33 @@ const NodeEditorForm: React.FC<{
               } else if (next === 'NAIVE') {
                 extra.tlsEnabled = true
                 if (cfg.naiveUot === undefined) extra.naiveUot = true
-              } else if (next === 'ANYTLS' || next === 'HYSTERIA' || next === 'HYSTERIA2' || next === 'TUIC' || next === 'TROJAN') {
+              } else if (next === 'SHADOWSOCKSR') {
+                if (!cfg.method || cfg.method === 'aes-256-gcm') extra.method = 'aes-256-cfb'
+                if (!cfg.ssrProtocol) extra.ssrProtocol = 'origin'
+                if (!cfg.ssrObfs) extra.ssrObfs = 'plain'
+              } else if (next === 'MIERU') {
+                if (!cfg.mieruTransport) extra.mieruTransport = 'TCP'
+              } else if (next === 'MASQUE') {
+                extra.tlsEnabled = true
+                if (!cfg.serverPort || cfg.serverPort === 443) extra.serverPort = 2408
+                if (!cfg.masqueUri) extra.masqueUri = 'https://cloudflareaccess.com'
+                if (!cfg.masqueMtu) extra.masqueMtu = 1280
+                if (!cfg.masqueLocalAddresses || cfg.masqueLocalAddresses.length === 0) {
+                  extra.masqueLocalAddresses = ['172.16.0.2/32']
+                }
+              } else if (next === 'OPENVPN') {
+                if (!cfg.serverPort || cfg.serverPort === 443) extra.serverPort = 1194
+                if (!cfg.ovpnMode) extra.ovpnMode = 'tls'
+                if (!cfg.ovpnNetwork) extra.ovpnNetwork = 'udp'
+              } else if (
+                next === 'ANYTLS' ||
+                next === 'HYSTERIA' ||
+                next === 'HYSTERIA2' ||
+                next === 'TUIC' ||
+                next === 'TROJAN' ||
+                next === 'JUICITY' ||
+                next === 'TRUSTTUNNEL'
+              ) {
                 extra.tlsEnabled = true
               }
               patch(extra)
@@ -862,7 +897,7 @@ const NodeEditorForm: React.FC<{
             />
           </div>
 
-          {(cfg.protocol === 'VLESS' || cfg.protocol === 'VMESS' || cfg.protocol === 'TUIC') && (
+          {(cfg.protocol === 'VLESS' || cfg.protocol === 'VMESS' || cfg.protocol === 'TUIC' || cfg.protocol === 'JUICITY') && (
             <div className="grid grid-cols-2 gap-3">
               <PrismTextField
                 className={cfg.protocol === 'VLESS' ? '' : 'col-span-2'}
@@ -884,24 +919,32 @@ const NodeEditorForm: React.FC<{
           )}
 
           {(cfg.protocol === 'SHADOWSOCKS' ||
+            cfg.protocol === 'SHADOWSOCKSR' ||
             cfg.protocol === 'TROJAN' ||
             cfg.protocol === 'HYSTERIA2' ||
             cfg.protocol === 'HYSTERIA' ||
             cfg.protocol === 'ANYTLS' ||
             cfg.protocol === 'TUIC' ||
+            cfg.protocol === 'JUICITY' ||
+            cfg.protocol === 'MIERU' ||
+            cfg.protocol === 'TRUSTTUNNEL' ||
             cfg.protocol === 'NAIVE' ||
             cfg.protocol === 'SOCKS5' ||
             cfg.protocol === 'HTTP') && (
             <div className="grid grid-cols-2 gap-3">
-              {cfg.protocol === 'SHADOWSOCKS' && (
+              {(cfg.protocol === 'SHADOWSOCKS' || cfg.protocol === 'SHADOWSOCKSR') && (
                 <PrismTextField
                   mono
                   label={strings.nodeCipherLabel}
-                  value={cfg.method || 'aes-256-gcm'}
+                  value={cfg.method || (cfg.protocol === 'SHADOWSOCKSR' ? 'aes-256-cfb' : 'aes-256-gcm')}
                   onChange={(v) => patch({ method: v })}
                 />
               )}
-              {(cfg.protocol === 'NAIVE' || cfg.protocol === 'SOCKS5' || cfg.protocol === 'HTTP') && (
+              {(cfg.protocol === 'NAIVE' ||
+                cfg.protocol === 'MIERU' ||
+                cfg.protocol === 'TRUSTTUNNEL' ||
+                cfg.protocol === 'SOCKS5' ||
+                cfg.protocol === 'HTTP') && (
                 <PrismTextField
                   label={strings.nodeUsernameLabel}
                   value={cfg.username || ''}
@@ -914,7 +957,8 @@ const NodeEditorForm: React.FC<{
                   cfg.protocol === 'HYSTERIA2' ||
                   cfg.protocol === 'HYSTERIA' ||
                   cfg.protocol === 'ANYTLS' ||
-                  cfg.protocol === 'TUIC'
+                  cfg.protocol === 'TUIC' ||
+                  cfg.protocol === 'JUICITY'
                     ? 'col-span-2'
                     : ''
                 }
@@ -922,6 +966,351 @@ const NodeEditorForm: React.FC<{
                 label={cfg.protocol === 'HYSTERIA' ? 'Auth' : strings.nodePasswordLabel}
                 value={cfg.password || ''}
                 onChange={(v) => patch({ password: v })}
+              />
+            </div>
+          )}
+
+          {cfg.protocol === 'SHADOWSOCKSR' && (
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                ShadowsocksR
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Protocol"
+                  value={cfg.ssrProtocol || 'origin'}
+                  onChange={(v) => patch({ ssrProtocol: v })}
+                  placeholder="origin / auth_aes128_md5 / auth_chain_a"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Protocol Param"
+                  value={cfg.ssrProtocolParam || ''}
+                  onChange={(v) => patch({ ssrProtocolParam: v })}
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Obfs"
+                  value={cfg.ssrObfs || 'plain'}
+                  onChange={(v) => patch({ ssrObfs: v })}
+                  placeholder="plain / http_simple / tls1.2_ticket_auth"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Obfs Param"
+                  value={cfg.ssrObfsParam || ''}
+                  onChange={(v) => patch({ ssrObfsParam: v })}
+                />
+              </div>
+            </div>
+          )}
+
+          {cfg.protocol === 'JUICITY' && (
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                Juicity
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label={isEnglish ? 'Congestion Control' : '拥塞控制'}
+                  value={cfg.congestionControl || 'bbr'}
+                  onChange={(v) => patch({ congestionControl: v })}
+                  placeholder="bbr / cubic / new_reno"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Pinned Cert Chain SHA256"
+                  value={cfg.juicityPinnedCertSha256 || ''}
+                  onChange={(v) => patch({ juicityPinnedCertSha256: v })}
+                  placeholder="optional hex or base64"
+                />
+              </div>
+            </div>
+          )}
+
+          {cfg.protocol === 'MIERU' && (
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                Mieru
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                    Transport
+                  </label>
+                  <PrismSelect
+                    size="field"
+                    className="w-full"
+                    value={(cfg.mieruTransport || 'TCP').toUpperCase()}
+                    options={[
+                      { value: 'TCP', label: 'TCP' },
+                      { value: 'UDP', label: 'UDP' }
+                    ]}
+                    onChange={(v) => patch({ mieruTransport: v })}
+                  />
+                </div>
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label={isEnglish ? 'Port Range (optional)' : '端口范围（可选）'}
+                  value={cfg.mieruPortRange || ''}
+                  onChange={(v) => patch({ mieruPortRange: v })}
+                  placeholder="2012-2022"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Multiplexing"
+                  value={cfg.mieruMultiplexing || ''}
+                  onChange={(v) => patch({ mieruMultiplexing: v })}
+                  placeholder="MULTIPLEXING_LOW / MIDDLE / HIGH"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Handshake Mode"
+                  value={cfg.mieruHandshakeMode || ''}
+                  onChange={(v) => patch({ mieruHandshakeMode: v })}
+                  placeholder="HANDSHAKE_STANDARD / NO_WAIT"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  type="number"
+                  label="MTU"
+                  value={String(cfg.mieruMtu || '')}
+                  onChange={(v) => patch({ mieruMtu: Math.max(0, Number(v) || 0) })}
+                  placeholder="1400"
+                />
+              </div>
+            </div>
+          )}
+
+          {cfg.protocol === 'TRUSTTUNNEL' && (
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                TrustTunnel
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div
+                  className="flex items-center justify-between gap-2 rounded-[14px] px-3.5 py-2.5 cursor-pointer"
+                  style={{ backgroundColor: 'var(--hb-card)', border: '1px solid var(--hb-divider)' }}
+                  onClick={() => patch({ trustTunnelQuic: !cfg.trustTunnelQuic })}
+                >
+                  <span className="text-[13px] font-medium">
+                    {isEnglish ? 'HTTP/3 (QUIC)' : '使用 QUIC (HTTP/3)'}
+                  </span>
+                  <PrismSwitch checked={Boolean(cfg.trustTunnelQuic)} onChange={(v) => patch({ trustTunnelQuic: v })} />
+                </div>
+                <div
+                  className="flex items-center justify-between gap-2 rounded-[14px] px-3.5 py-2.5 cursor-pointer"
+                  style={{ backgroundColor: 'var(--hb-card)', border: '1px solid var(--hb-divider)' }}
+                  onClick={() => patch({ trustTunnelHealthCheck: !cfg.trustTunnelHealthCheck })}
+                >
+                  <span className="text-[13px] font-medium">
+                    {isEnglish ? 'Health Check' : '健康检查'}
+                  </span>
+                  <PrismSwitch checked={Boolean(cfg.trustTunnelHealthCheck)} onChange={(v) => patch({ trustTunnelHealthCheck: v })} />
+                </div>
+              </div>
+              {cfg.trustTunnelQuic && (
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label={isEnglish ? 'Congestion Control' : '拥塞控制'}
+                  value={cfg.congestionControl || 'bbr'}
+                  onChange={(v) => patch({ congestionControl: v })}
+                  placeholder="bbr / cubic / new_reno"
+                />
+              )}
+            </div>
+          )}
+
+          {cfg.protocol === 'MASQUE' && (
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                MASQUE (RFC 9484 CONNECT-IP)
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Private Key"
+                  value={cfg.masquePrivateKey || ''}
+                  onChange={(v) => patch({ masquePrivateKey: v })}
+                  placeholder="ECDSA Base64 / PEM"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Public Key"
+                  value={cfg.masquePublicKey || ''}
+                  onChange={(v) => patch({ masquePublicKey: v })}
+                  placeholder="Peer ECDSA Base64 / PEM"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Local Addresses"
+                  value={(cfg.masqueLocalAddresses || ['172.16.0.2/32']).join(', ')}
+                  onChange={(v) =>
+                    patch({
+                      masqueLocalAddresses: v
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean)
+                    })
+                  }
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="CONNECT-IP URI"
+                  value={cfg.masqueUri || 'https://cloudflareaccess.com'}
+                  onChange={(v) => patch({ masqueUri: v })}
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  type="number"
+                  label="MTU"
+                  value={String(cfg.masqueMtu || 1280)}
+                  onChange={(v) => patch({ masqueMtu: Math.max(1200, Number(v) || 1280) })}
+                />
+              </div>
+            </div>
+          )}
+
+          {cfg.protocol === 'OPENVPN' && (
+            <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
+                OpenVPN
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                    Network
+                  </label>
+                  <PrismSelect
+                    size="field"
+                    className="w-full"
+                    value={cfg.ovpnNetwork || 'udp'}
+                    options={[
+                      { value: 'udp', label: 'UDP' },
+                      { value: 'tcp', label: 'TCP' }
+                    ]}
+                    onChange={(v) => patch({ ovpnNetwork: v })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                    Mode
+                  </label>
+                  <PrismSelect
+                    size="field"
+                    className="w-full"
+                    value={cfg.ovpnMode || 'tls'}
+                    options={[
+                      { value: 'tls', label: 'TLS' },
+                      { value: 'static_key', label: 'Static Key' }
+                    ]}
+                    onChange={(v) => patch({ ovpnMode: v })}
+                  />
+                </div>
+                <PrismTextField
+                  surface="card"
+                  label={strings.nodeUsernameLabel}
+                  value={cfg.username || ''}
+                  onChange={(v) => patch({ username: v })}
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label={strings.nodePasswordLabel}
+                  value={cfg.password || ''}
+                  onChange={(v) => patch({ password: v })}
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="SNI / verify-x509-name"
+                  value={cfg.sni || ''}
+                  onChange={(v) => patch({ sni: v })}
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Cipher / Auth"
+                  value={cfg.ovpnCipher || ''}
+                  onChange={(v) => patch({ ovpnCipher: v })}
+                  placeholder="AES-256-GCM"
+                />
+              </div>
+              <PrismTextField
+                surface="card"
+                mono
+                multiline
+                rows={3}
+                label="CA Certificate (PEM)"
+                value={cfg.ovpnCaCert || ''}
+                onChange={(v) => patch({ ovpnCaCert: v })}
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <PrismTextField
+                  surface="card"
+                  mono
+                  multiline
+                  rows={3}
+                  label="Client Certificate (PEM)"
+                  value={cfg.ovpnClientCert || ''}
+                  onChange={(v) => patch({ ovpnClientCert: v })}
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  multiline
+                  rows={3}
+                  label="Client Key (PEM)"
+                  value={cfg.ovpnClientKey || ''}
+                  onChange={(v) => patch({ ovpnClientKey: v })}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Control Wrap Type"
+                  value={cfg.ovpnTlsCryptType || ''}
+                  onChange={(v) => patch({ ovpnTlsCryptType: v })}
+                  placeholder="tls_crypt / tls_auth / tls_crypt_v2"
+                />
+                <PrismTextField
+                  surface="card"
+                  mono
+                  label="Key Direction"
+                  value={cfg.ovpnKeyDirection || ''}
+                  onChange={(v) => patch({ ovpnKeyDirection: v })}
+                  placeholder="client / server"
+                />
+              </div>
+              <PrismTextField
+                surface="card"
+                mono
+                multiline
+                rows={2}
+                label="Control Wrap / Static Key"
+                value={cfg.ovpnTlsCryptKey || cfg.ovpnStaticKey || ''}
+                onChange={(v) =>
+                  cfg.ovpnMode === 'static_key' ? patch({ ovpnStaticKey: v }) : patch({ ovpnTlsCryptKey: v })
+                }
               />
             </div>
           )}

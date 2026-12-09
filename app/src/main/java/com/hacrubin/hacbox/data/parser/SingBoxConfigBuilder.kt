@@ -87,6 +87,8 @@ object SingBoxConfigBuilder {
         }
 
         val isWireGuard = !isDirectOnly && config.protocol == ProxyProtocol.WIREGUARD
+        val isOpenVpn = !isDirectOnly && config.protocol == ProxyProtocol.OPENVPN
+        val isEndpoint = isWireGuard || isOpenVpn
         val useFakeIp = settings.enableFakeDns &&
             settings.serviceMode == ServiceMode.VPN &&
             !isDirectOnly
@@ -168,10 +170,14 @@ object SingBoxConfigBuilder {
                 putJsonArray("endpoints") {
                     add(buildWireGuardEndpoint(config, "proxy"))
                 }
+            } else if (isOpenVpn) {
+                putJsonArray("endpoints") {
+                    add(buildOpenVpnEndpoint(config, "proxy"))
+                }
             }
 
             putJsonArray("outbounds") {
-                if (!isDirectOnly && !isWireGuard) {
+                if (!isDirectOnly && !isEndpoint) {
                     add(
                         buildProxyOutbound(
                             c = config,
@@ -192,7 +198,7 @@ object SingBoxConfigBuilder {
 
             putJsonObject("route") {
                 put("auto_detect_interface", true)
-                val defaultResolverServer = if (isWireGuard && nodeDnsMap.isNotEmpty()) "dns-node" else "dns-direct"
+                val defaultResolverServer = if (isEndpoint && nodeDnsMap.isNotEmpty()) "dns-node" else "dns-direct"
                 putDomainResolver("default_domain_resolver", defaultResolverServer, serverStrat)
                 put("final", if (settings.outboundMode == OutboundMode.DIRECT) "direct" else "proxy")
                 if (activeRuleSetTags.isNotEmpty()) {
@@ -276,6 +282,8 @@ object SingBoxConfigBuilder {
         }
         val serverStrat = settings.serverDomainStrategy.singBoxValue
         val isWireGuard = config.protocol == ProxyProtocol.WIREGUARD
+        val isOpenVpn = config.protocol == ProxyProtocol.OPENVPN
+        val isEndpoint = isWireGuard || isOpenVpn
         val nodeDnsMap = if (config.serverDns.isNotBlank() && !isIpLiteral(config.server)) {
             mapOf("dns-node" to config.serverDns)
         } else {
@@ -298,9 +306,13 @@ object SingBoxConfigBuilder {
                 putJsonArray("endpoints") {
                     add(buildWireGuardEndpoint(config, "proxy"))
                 }
+            } else if (isOpenVpn) {
+                putJsonArray("endpoints") {
+                    add(buildOpenVpnEndpoint(config, "proxy"))
+                }
             }
             putJsonArray("outbounds") {
-                if (!isWireGuard) {
+                if (!isEndpoint) {
                     add(
                         buildProxyOutbound(
                             c = config,
@@ -317,7 +329,7 @@ object SingBoxConfigBuilder {
             }
             putJsonObject("route") {
                 put("auto_detect_interface", true)
-                val defaultResolver = if (isWireGuard && nodeDnsMap.isNotEmpty()) "dns-node" else "dns-direct"
+                val defaultResolver = if (isEndpoint && nodeDnsMap.isNotEmpty()) "dns-node" else "dns-direct"
                 putDomainResolver("default_domain_resolver", defaultResolver, serverStrat)
                 put("final", "proxy")
             }
@@ -333,8 +345,8 @@ object SingBoxConfigBuilder {
         settings: AppSettings,
     ): String {
         val serverStrat = settings.serverDomainStrategy.singBoxValue
-        val wgEntries = entries.filter { it.second.protocol == ProxyProtocol.WIREGUARD }
-        val outboundEntries = entries.filter { it.second.protocol != ProxyProtocol.WIREGUARD }
+        val endpointEntries = entries.filter { it.second.protocol == ProxyProtocol.WIREGUARD || it.second.protocol == ProxyProtocol.OPENVPN }
+        val outboundEntries = entries.filter { it.second.protocol != ProxyProtocol.WIREGUARD && it.second.protocol != ProxyProtocol.OPENVPN }
 
         val dnsUrlToTag = linkedMapOf<String, String>()
         entries.forEach { (_, cfg) ->
@@ -359,10 +371,14 @@ object SingBoxConfigBuilder {
                     extraNodeDnsServers = extraNodeDns,
                 ),
             )
-            if (wgEntries.isNotEmpty()) {
+            if (endpointEntries.isNotEmpty()) {
                 putJsonArray("endpoints") {
-                    wgEntries.forEach { (tag, cfg) ->
-                        add(buildWireGuardEndpoint(cfg, tag, nodeDnsTag(cfg), serverStrat))
+                    endpointEntries.forEach { (tag, cfg) ->
+                        if (cfg.protocol == ProxyProtocol.OPENVPN) {
+                            add(buildOpenVpnEndpoint(cfg, tag, nodeDnsTag(cfg), serverStrat))
+                        } else {
+                            add(buildWireGuardEndpoint(cfg, tag, nodeDnsTag(cfg), serverStrat))
+                        }
                     }
                 }
             }
@@ -849,6 +865,70 @@ object SingBoxConfigBuilder {
         }
     }
 
+    private fun buildOpenVpnEndpoint(
+        c: ProxyConfig,
+        tag: String,
+        domainResolverTag: String? = null,
+        domainResolverStrategy: String = "",
+    ): JsonObject = buildJsonObject {
+        val mode = c.ovpnMode.trim().lowercase().takeIf { it == "static_key" } ?: "tls"
+        val network = c.ovpnNetwork.trim().lowercase().ifBlank { "udp" }
+        val port = if (c.serverPort > 0) c.serverPort else 1194
+        put("type", "openvpn-client")
+        put("tag", tag)
+        if (!domainResolverTag.isNullOrBlank()) {
+            putDomainResolver("domain_resolver", domainResolverTag, domainResolverStrategy)
+        }
+        put("server", c.server)
+        put("server_port", port)
+        put("mode", mode)
+        put("network", network)
+        if (c.ovpnMtu > 0) put("mtu", c.ovpnMtu.coerceIn(576, 9000))
+        val addrs = c.ovpnLocalAddresses.map { it.trim() }.filter { it.isNotEmpty() }
+        if (addrs.isNotEmpty()) {
+            putJsonArray("address") { addrs.forEach { add(it) } }
+        }
+        if (c.username.isNotBlank()) put("username", c.username)
+        if (c.password.isNotBlank()) put("password", c.password)
+        if (c.ovpnCipher.isNotBlank()) put("cipher", c.ovpnCipher.trim())
+        val dcs = c.ovpnDataCiphers.map { it.trim() }.filter { it.isNotEmpty() }
+        if (dcs.isNotEmpty()) {
+            putJsonArray("data_ciphers") { dcs.forEach { add(it) } }
+        }
+        if (c.ovpnAuth.isNotBlank()) put("auth", c.ovpnAuth.trim())
+        if (mode == "static_key") {
+            if (c.ovpnStaticKey.isNotBlank()) {
+                putJsonArray("static_key") { add(c.ovpnStaticKey.trim()) }
+            }
+            val kd = c.ovpnKeyDirection.trim().lowercase()
+            if (kd == "server" || kd == "client") put("key_direction", kd)
+        } else {
+            putJsonObject("tls") {
+                if (c.sni.isNotBlank()) put("server_name", c.sni.trim())
+                if (c.ovpnCaCert.isNotBlank()) {
+                    putJsonArray("certificate") { add(c.ovpnCaCert.trim()) }
+                }
+                if (c.ovpnClientCert.isNotBlank()) {
+                    putJsonArray("client_certificate") { add(c.ovpnClientCert.trim()) }
+                }
+                if (c.ovpnClientKey.isNotBlank()) {
+                    putJsonArray("client_key") { add(c.ovpnClientKey.trim()) }
+                }
+                if (c.allowInsecure) {
+                    put("certificate_profile", "insecure")
+                }
+                if (c.ovpnTlsCryptKey.isNotBlank()) {
+                    putJsonObject("control_wrap") {
+                        put("type", c.ovpnTlsCryptType.trim().lowercase().ifBlank { "tls_crypt" })
+                        putJsonArray("key") { add(c.ovpnTlsCryptKey.trim()) }
+                        val kd = c.ovpnKeyDirection.trim().lowercase()
+                        if (kd == "server" || kd == "client") put("direction", kd)
+                    }
+                }
+            }
+        }
+    }
+
     private fun buildProxyOutbound(
         c: ProxyConfig,
         tag: String,
@@ -1017,6 +1097,74 @@ object SingBoxConfigBuilder {
                         put("enabled", true)
                     }
                 }
+                putTlsIfEnabled(c, forceTls = true)
+            }
+            ProxyProtocol.SHADOWSOCKSR -> {
+                put("type", "shadowsocksr")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("method", c.method.ifBlank { "aes-256-cfb" })
+                put("password", c.password)
+                put("protocol", c.ssrProtocol.ifBlank { "origin" })
+                if (c.ssrProtocolParam.isNotBlank()) put("protocol_param", c.ssrProtocolParam.trim())
+                put("obfs", c.ssrObfs.ifBlank { "plain" })
+                if (c.ssrObfsParam.isNotBlank()) put("obfs_param", c.ssrObfsParam.trim())
+            }
+            ProxyProtocol.JUICITY -> {
+                put("type", "juicity")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                put("uuid", c.uuid)
+                put("password", c.password)
+                put("congestion_control", c.congestionControl.ifBlank { "bbr" })
+                if (c.juicityPinnedCertSha256.isNotBlank()) {
+                    put("pinned_certchain_sha256", c.juicityPinnedCertSha256.trim())
+                }
+                putTlsIfEnabled(c, forceTls = true)
+            }
+            ProxyProtocol.MIERU -> {
+                put("type", "mieru")
+                put("server", c.server)
+                if (c.mieruPortRange.isNotBlank()) {
+                    put("port_range", c.mieruPortRange.trim())
+                } else {
+                    put("server_port", c.serverPort)
+                }
+                val tr = c.mieruTransport.trim().uppercase().takeIf { it == "UDP" } ?: "TCP"
+                put("transport", tr)
+                put("username", c.username)
+                put("password", c.password)
+                if (c.mieruMultiplexing.isNotBlank()) put("multiplexing", c.mieruMultiplexing.trim())
+                if (c.mieruHandshakeMode.isNotBlank()) put("handshake_mode", c.mieruHandshakeMode.trim())
+                if (c.mieruTrafficPattern.isNotBlank()) put("traffic_pattern", c.mieruTrafficPattern.trim())
+                if (c.mieruMtu > 0) put("mtu", c.mieruMtu.coerceIn(576, 1500))
+            }
+            ProxyProtocol.TRUSTTUNNEL -> {
+                put("type", "trusttunnel")
+                put("server", c.server)
+                put("server_port", c.serverPort)
+                if (c.username.isNotBlank()) put("username", c.username)
+                if (c.password.isNotBlank()) put("password", c.password)
+                if (c.trustTunnelQuic) {
+                    put("quic", true)
+                    if (c.congestionControl.isNotBlank()) put("congestion_control", c.congestionControl.trim())
+                }
+                if (c.trustTunnelHealthCheck) put("health_check", true)
+                putTlsIfEnabled(c, forceTls = true)
+            }
+            ProxyProtocol.MASQUE -> {
+                put("type", "masque")
+                put("server", c.server)
+                put("server_port", if (c.serverPort > 0) c.serverPort else 2408)
+                if (c.masquePrivateKey.isNotBlank()) put("private_key", c.masquePrivateKey.trim())
+                if (c.masquePublicKey.isNotBlank()) put("public_key", c.masquePublicKey.trim())
+                val addrs = c.masqueLocalAddresses.map { it.trim() }.filter { it.isNotEmpty() }
+                if (addrs.isNotEmpty()) {
+                    putJsonArray("local_address") { addrs.forEach { add(it) } }
+                }
+                if (c.masqueUri.isNotBlank()) put("uri", c.masqueUri.trim())
+                if (c.masqueMtu > 0) put("mtu", c.masqueMtu.coerceIn(1200, 1500))
+                if (c.congestionControl.isNotBlank()) put("congestion_control", c.congestionControl.trim())
                 putTlsIfEnabled(c, forceTls = true)
             }
             ProxyProtocol.SOCKS5 -> {

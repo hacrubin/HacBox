@@ -741,8 +741,14 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		if !ok {
 			continue
 		}
-		if strings.EqualFold(strVal(m["type"]), "wireguard") {
+		epType := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
+		switch epType {
+		case "wireguard":
 			if p, ok := parseSingBoxWireGuardEndpoint(m); ok {
+				bundle.Proxies = append(bundle.Proxies, p)
+			}
+		case "openvpn-client":
+			if p, ok := parseSingBoxOpenVPNEndpoint(m); ok {
 				bundle.Proxies = append(bundle.Proxies, p)
 			}
 		}
@@ -855,7 +861,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, b
 	server := strings.TrimSpace(strVal(m["server"]))
 	port := intVal(m["port"], 0)
 	if port <= 0 {
-		port = parseFirstPort(strVal(m["ports"]))
+		port = parseFirstPort(firstNonEmpty(strVal(m["ports"]), strVal(m["port-range"])))
 	}
 	if name == "" || server == "" || port <= 0 {
 		return ParsedProxy{}, false
@@ -1065,6 +1071,69 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, b
 		cfg.NaiveUot = boolVal(m["udp"]) || boolVal(m["udp-over-tcp"])
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+	case "ssr", "shadowsocksr":
+		cfg.Protocol = "SHADOWSOCKSR"
+		cfg.Method = firstNonEmpty(strVal(m["cipher"]), strVal(m["method"]), "aes-256-cfb")
+		cfg.Password = strVal(m["password"])
+		cfg.SsrProtocol = firstNonEmpty(strVal(m["protocol"]), "origin")
+		cfg.SsrProtocolParam = strVal(m["protocol-param"])
+		cfg.SsrObfs = firstNonEmpty(strVal(m["obfs"]), "plain")
+		cfg.SsrObfsParam = strVal(m["obfs-param"])
+	case "juicity":
+		cfg.Protocol = "JUICITY"
+		cfg.UUID = strVal(m["uuid"])
+		cfg.Password = strVal(m["password"])
+		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-control"]), "bbr")
+		cfg.JuicityPinnedCertSha256 = strVal(m["pinned-certchain-sha256"])
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+	case "mieru":
+		cfg.Protocol = "MIERU"
+		cfg.MieruPortRange = strVal(m["port-range"])
+		cfg.MieruTransport = firstNonEmpty(strings.ToUpper(strVal(m["transport"])), "TCP")
+		cfg.Username = strVal(m["username"])
+		cfg.Password = strVal(m["password"])
+		cfg.MieruMultiplexing = strVal(m["multiplexing"])
+		cfg.MieruHandshakeMode = strVal(m["handshake-mode"])
+		cfg.MieruTrafficPattern = strVal(m["traffic-pattern"])
+		cfg.MieruMtu = intVal(m["mtu"], 0)
+	case "trusttunnel":
+		cfg.Protocol = "TRUSTTUNNEL"
+		cfg.Username = strVal(m["username"])
+		cfg.Password = strVal(m["password"])
+		cfg.TrustTunnelQuic = boolVal(m["quic"])
+		cfg.TrustTunnelHealthCheck = boolVal(m["health-check"])
+		cfg.CongestionControl = firstNonEmpty(strVal(m["quic-congestion-controller"]), strVal(m["congestion-control"]), "bbr")
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+	case "masque":
+		cfg.Protocol = "MASQUE"
+		cfg.MasquePrivateKey = firstNonEmpty(strVal(m["private-key"]), strVal(m["private_key"]))
+		cfg.MasquePublicKey = firstNonEmpty(strVal(m["public-key"]), strVal(m["public_key"]))
+		cfg.MasqueUri = firstNonEmpty(strVal(m["uri"]), "https://cloudflareaccess.com")
+		cfg.MasqueMtu = intVal(m["mtu"], 1280)
+		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-control"]), "bbr")
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+		var addrs []string
+		if ip := strVal(m["ip"]); ip != "" {
+			if !strings.Contains(ip, "/") {
+				ip += "/32"
+			}
+			addrs = append(addrs, ip)
+		}
+		if ipv6 := strVal(m["ipv6"]); ipv6 != "" {
+			if !strings.Contains(ipv6, "/") {
+				ipv6 += "/128"
+			}
+			addrs = append(addrs, ipv6)
+		}
+		if la := anyToStringSlice(m["local-address"]); len(la) > 0 {
+			addrs = append(addrs, la...)
+		}
+		if len(addrs) > 0 {
+			cfg.MasqueLocalAddresses = addrs
+		}
 	case "socks5", "socks4", "socks4a", "socks":
 		cfg.Protocol = "SOCKS5"
 		switch t {
@@ -1146,13 +1215,72 @@ func parseSingBoxWireGuardEndpoint(ep map[string]any) (ParsedProxy, bool) {
 	}, true
 }
 
+func parseSingBoxOpenVPNEndpoint(ep map[string]any) (ParsedProxy, bool) {
+	server := strings.TrimSpace(strVal(ep["server"]))
+	port := intVal(ep["server_port"], 1194)
+	if server == "" {
+		if servers, ok := ep["servers"].([]any); ok && len(servers) > 0 {
+			if first, ok := servers[0].(map[string]any); ok {
+				server = strings.TrimSpace(strVal(first["server"]))
+				port = intVal(first["server_port"], 1194)
+			}
+		}
+	}
+	if server == "" {
+		return ParsedProxy{}, false
+	}
+	tag := firstNonEmpty(strVal(ep["tag"]), fmt.Sprintf("OpenVPN %s:%d", server, port))
+	cfg := topology.ProxyConfig{
+		Protocol:           "OPENVPN",
+		Server:             server,
+		ServerPort:         port,
+		OvpnMode:           firstNonEmpty(strVal(ep["mode"]), "tls"),
+		OvpnNetwork:        firstNonEmpty(strVal(ep["network"]), "udp"),
+		Username:           strVal(ep["username"]),
+		Password:           strVal(ep["password"]),
+		OvpnStaticKey:      strings.Join(anyToStringSlice(ep["static_key"]), "\n"),
+		OvpnKeyDirection:   strVal(ep["key_direction"]),
+		OvpnCipher:         strVal(ep["cipher"]),
+		OvpnDataCiphers:    anyToStringSlice(ep["data_ciphers"]),
+		OvpnAuth:           strVal(ep["auth"]),
+		OvpnLocalAddresses: anyToStringSlice(ep["address"]),
+		OvpnMtu:            intVal(ep["mtu"], 0),
+	}
+	if tlsMap, ok := ep["tls"].(map[string]any); ok {
+		cfg.Sni = strVal(tlsMap["server_name"])
+		cfg.OvpnCaCert = strings.Join(anyToStringSlice(tlsMap["certificate"]), "\n")
+		cfg.OvpnClientCert = strings.Join(anyToStringSlice(tlsMap["client_certificate"]), "\n")
+		cfg.OvpnClientKey = strings.Join(anyToStringSlice(tlsMap["client_key"]), "\n")
+		if strings.EqualFold(strVal(tlsMap["certificate_profile"]), "insecure") {
+			cfg.AllowInsecure = true
+		}
+		if cw, ok := tlsMap["control_wrap"].(map[string]any); ok {
+			cfg.OvpnTlsCryptType = strVal(cw["type"])
+			cfg.OvpnTlsCryptKey = strings.Join(anyToStringSlice(cw["key"]), "\n")
+			if dir := strVal(cw["direction"]); dir != "" {
+				cfg.OvpnKeyDirection = dir
+			}
+		}
+	}
+	return ParsedProxy{
+		Name:            tag,
+		DialerProxyName: strings.TrimSpace(strVal(ep["detour"])),
+		Config:          cfg,
+	}, true
+}
+
 func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	t := strings.ToLower(strings.TrimSpace(strVal(ob["type"])))
 	server := strings.TrimSpace(strVal(ob["server"]))
 	port := intVal(ob["server_port"], 0)
+	if port <= 0 && t == "mieru" {
+		port = parseFirstPort(strVal(ob["port_range"]))
+	}
 	if server == "" || port <= 0 {
 		if t == "ssh" && server != "" {
 			port = 22
+		} else if t == "masque" && server != "" {
+			port = 2408
 		} else {
 			return ParsedProxy{}, false
 		}
@@ -1277,6 +1405,48 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		} else if boolVal(ob["udp_over_tcp"]) {
 			cfg.NaiveUot = true
 		}
+		cfg.TlsEnabled = true
+	case "shadowsocksr", "ssr":
+		cfg.Protocol = "SHADOWSOCKSR"
+		cfg.Method = firstNonEmpty(strVal(ob["method"]), "aes-256-cfb")
+		cfg.Password = strVal(ob["password"])
+		cfg.SsrProtocol = firstNonEmpty(strVal(ob["protocol"]), "origin")
+		cfg.SsrProtocolParam = strVal(ob["protocol_param"])
+		cfg.SsrObfs = firstNonEmpty(strVal(ob["obfs"]), "plain")
+		cfg.SsrObfsParam = strVal(ob["obfs_param"])
+	case "juicity":
+		cfg.Protocol = "JUICITY"
+		cfg.UUID = strVal(ob["uuid"])
+		cfg.Password = strVal(ob["password"])
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
+		cfg.JuicityPinnedCertSha256 = strVal(ob["pinned_certchain_sha256"])
+		cfg.TlsEnabled = true
+	case "mieru":
+		cfg.Protocol = "MIERU"
+		cfg.MieruPortRange = strVal(ob["port_range"])
+		cfg.MieruTransport = firstNonEmpty(strings.ToUpper(strVal(ob["transport"])), "TCP")
+		cfg.Username = strVal(ob["username"])
+		cfg.Password = strVal(ob["password"])
+		cfg.MieruMultiplexing = strVal(ob["multiplexing"])
+		cfg.MieruHandshakeMode = strVal(ob["handshake_mode"])
+		cfg.MieruTrafficPattern = strVal(ob["traffic_pattern"])
+		cfg.MieruMtu = intVal(ob["mtu"], 0)
+	case "trusttunnel":
+		cfg.Protocol = "TRUSTTUNNEL"
+		cfg.Username = strVal(ob["username"])
+		cfg.Password = strVal(ob["password"])
+		cfg.TrustTunnelQuic = boolVal(ob["quic"])
+		cfg.TrustTunnelHealthCheck = boolVal(ob["health_check"])
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
+		cfg.TlsEnabled = true
+	case "masque":
+		cfg.Protocol = "MASQUE"
+		cfg.MasquePrivateKey = strVal(ob["private_key"])
+		cfg.MasquePublicKey = strVal(ob["public_key"])
+		cfg.MasqueLocalAddresses = anyToStringSlice(ob["local_address"])
+		cfg.MasqueUri = firstNonEmpty(strVal(ob["uri"]), "https://cloudflareaccess.com")
+		cfg.MasqueMtu = intVal(ob["mtu"], 1280)
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
 		cfg.TlsEnabled = true
 	case "socks":
 		cfg.Protocol = "SOCKS5"

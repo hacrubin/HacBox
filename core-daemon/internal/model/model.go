@@ -16,9 +16,15 @@ const (
 	ProtocolShadowTLS   ProxyProtocol = "SHADOWTLS"
 	ProtocolSSH         ProxyProtocol = "SSH"
 	ProtocolSnell       ProxyProtocol = "SNELL"
-	ProtocolWireGuard   ProxyProtocol = "WIREGUARD"
-	ProtocolNaive       ProxyProtocol = "NAIVE"
-	ProtocolSOCKS5      ProxyProtocol = "SOCKS5"
+	ProtocolWireGuard    ProxyProtocol = "WIREGUARD"
+	ProtocolNaive        ProxyProtocol = "NAIVE"
+	ProtocolShadowsocksR ProxyProtocol = "SHADOWSOCKSR"
+	ProtocolJuicity      ProxyProtocol = "JUICITY"
+	ProtocolMieru        ProxyProtocol = "MIERU"
+	ProtocolTrustTunnel  ProxyProtocol = "TRUSTTUNNEL"
+	ProtocolMasque       ProxyProtocol = "MASQUE"
+	ProtocolOpenVPN      ProxyProtocol = "OPENVPN"
+	ProtocolSOCKS5       ProxyProtocol = "SOCKS5"
 	ProtocolHTTP        ProxyProtocol = "HTTP"
 	ProtocolChain       ProxyProtocol = "CHAIN"
 	ProtocolCustom      ProxyProtocol = "CUSTOM"
@@ -91,6 +97,38 @@ type ProxyConfig struct {
 	WgLocalAddresses  []string      `json:"wgLocalAddresses,omitempty"`
 	WgReserved        []int         `json:"wgReserved,omitempty"`
 	WgMtu             int           `json:"wgMtu,omitempty"`
+	SsrProtocol             string   `json:"ssrProtocol,omitempty"`
+	SsrProtocolParam        string   `json:"ssrProtocolParam,omitempty"`
+	SsrObfs                 string   `json:"ssrObfs,omitempty"`
+	SsrObfsParam            string   `json:"ssrObfsParam,omitempty"`
+	JuicityPinnedCertSha256 string   `json:"juicityPinnedCertSha256,omitempty"`
+	MieruPortRange          string   `json:"mieruPortRange,omitempty"`
+	MieruTransport          string   `json:"mieruTransport,omitempty"`
+	MieruMultiplexing       string   `json:"mieruMultiplexing,omitempty"`
+	MieruHandshakeMode      string   `json:"mieruHandshakeMode,omitempty"`
+	MieruTrafficPattern     string   `json:"mieruTrafficPattern,omitempty"`
+	MieruMtu                int      `json:"mieruMtu,omitempty"`
+	TrustTunnelQuic         bool     `json:"trustTunnelQuic,omitempty"`
+	TrustTunnelHealthCheck  bool     `json:"trustTunnelHealthCheck,omitempty"`
+	MasquePrivateKey        string   `json:"masquePrivateKey,omitempty"`
+	MasquePublicKey         string   `json:"masquePublicKey,omitempty"`
+	MasqueLocalAddresses    []string `json:"masqueLocalAddresses,omitempty"`
+	MasqueUri               string   `json:"masqueUri,omitempty"`
+	MasqueMtu               int      `json:"masqueMtu,omitempty"`
+	OvpnMode                string   `json:"ovpnMode,omitempty"`
+	OvpnNetwork             string   `json:"ovpnNetwork,omitempty"`
+	OvpnCaCert              string   `json:"ovpnCaCert,omitempty"`
+	OvpnClientCert          string   `json:"ovpnClientCert,omitempty"`
+	OvpnClientKey           string   `json:"ovpnClientKey,omitempty"`
+	OvpnStaticKey           string   `json:"ovpnStaticKey,omitempty"`
+	OvpnTlsCryptType        string   `json:"ovpnTlsCryptType,omitempty"`
+	OvpnTlsCryptKey         string   `json:"ovpnTlsCryptKey,omitempty"`
+	OvpnKeyDirection        string   `json:"ovpnKeyDirection,omitempty"`
+	OvpnCipher              string   `json:"ovpnCipher,omitempty"`
+	OvpnDataCiphers         []string `json:"ovpnDataCiphers,omitempty"`
+	OvpnAuth                string   `json:"ovpnAuth,omitempty"`
+	OvpnLocalAddresses      []string `json:"ovpnLocalAddresses,omitempty"`
+	OvpnMtu                 int      `json:"ovpnMtu,omitempty"`
 	ServerDns         string        `json:"serverDns,omitempty"`
 	RawSingBoxJson    string        `json:"rawSingBoxJson,omitempty"`
 	DetourRef         string        `json:"detourRef,omitempty"`

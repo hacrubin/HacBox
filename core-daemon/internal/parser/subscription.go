@@ -252,6 +252,13 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 		}
 	}
 
+	// 2b. OpenVPN .ovpn config
+	if looksLikeOpenVPNConf(trimmed) {
+		if ovpn, ok := parseOpenVPNConf(trimmed); ok {
+			return []ParsedProxy{*ovpn}
+		}
+	}
+
 	// 3. Clash / Mihomo YAML
 	if strings.Contains(trimmed, "proxies:") {
 		if res := parseClashYAML(trimmed); len(res) > 0 {
@@ -300,11 +307,18 @@ func extractOutboundsFromJSONDoc(doc map[string]any) []ParsedProxy {
 	if eps, ok := doc["endpoints"].([]any); ok {
 		for _, epRaw := range eps {
 			ep, ok := epRaw.(map[string]any)
-			if !ok || !strings.EqualFold(strVal(ep["type"]), "wireguard") {
+			if !ok {
 				continue
 			}
-			if p, ok := parseSingBoxWireGuard(ep); ok {
-				out = append(out, *p)
+			switch strings.ToLower(strings.TrimSpace(strVal(ep["type"]))) {
+			case "wireguard":
+				if p, ok := parseSingBoxWireGuard(ep); ok {
+					out = append(out, *p)
+				}
+			case "openvpn-client":
+				if p, ok := parseSingBoxOpenVPN(ep); ok {
+					out = append(out, *p)
+				}
 			}
 		}
 	}
@@ -657,6 +671,55 @@ func parseSingBoxWireGuard(ep map[string]any) (*ParsedProxy, bool) {
 	return &ParsedProxy{Name: name, Config: cfg}, true
 }
 
+func parseSingBoxOpenVPN(ep map[string]any) (*ParsedProxy, bool) {
+	server := strings.TrimSpace(strVal(ep["server"]))
+	port := intVal(ep["server_port"], 1194)
+	if server == "" {
+		if servers, ok := ep["servers"].([]any); ok && len(servers) > 0 {
+			if first, ok := servers[0].(map[string]any); ok {
+				server = strings.TrimSpace(strVal(first["server"]))
+				port = intVal(first["server_port"], 1194)
+			}
+		}
+	}
+	if server == "" {
+		return nil, false
+	}
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolOpenVPN
+	cfg.Server = server
+	cfg.ServerPort = port
+	cfg.OvpnMode = firstNonEmpty(strVal(ep["mode"]), "tls")
+	cfg.OvpnNetwork = firstNonEmpty(strVal(ep["network"]), "udp")
+	cfg.Username = strVal(ep["username"])
+	cfg.Password = strVal(ep["password"])
+	cfg.OvpnStaticKey = strings.Join(anyToStringSlice(ep["static_key"]), "\n")
+	cfg.OvpnKeyDirection = strVal(ep["key_direction"])
+	cfg.OvpnCipher = strVal(ep["cipher"])
+	cfg.OvpnDataCiphers = anyToStringSlice(ep["data_ciphers"])
+	cfg.OvpnAuth = strVal(ep["auth"])
+	cfg.OvpnLocalAddresses = anyToStringSlice(ep["address"])
+	cfg.OvpnMtu = intVal(ep["mtu"], 0)
+	if tlsMap, ok := ep["tls"].(map[string]any); ok {
+		cfg.Sni = strVal(tlsMap["server_name"])
+		cfg.OvpnCaCert = strings.Join(anyToStringSlice(tlsMap["certificate"]), "\n")
+		cfg.OvpnClientCert = strings.Join(anyToStringSlice(tlsMap["client_certificate"]), "\n")
+		cfg.OvpnClientKey = strings.Join(anyToStringSlice(tlsMap["client_key"]), "\n")
+		if strings.EqualFold(strVal(tlsMap["certificate_profile"]), "insecure") {
+			cfg.AllowInsecure = true
+		}
+		if cw, ok := tlsMap["control_wrap"].(map[string]any); ok {
+			cfg.OvpnTlsCryptType = strVal(cw["type"])
+			cfg.OvpnTlsCryptKey = strings.Join(anyToStringSlice(cw["key"]), "\n")
+			if dir := strVal(cw["direction"]); dir != "" {
+				cfg.OvpnKeyDirection = dir
+			}
+		}
+	}
+	name := firstNonEmpty(strVal(ep["tag"]), fmt.Sprintf("OpenVPN %s:%d", server, port))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
 func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	t := strings.ToLower(strVal(ob["type"]))
 	switch t {
@@ -664,7 +727,17 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		return nil, false
 	}
 	server := strVal(ob["server"])
-	port := intVal(ob["server_port"], 443)
+	port := intVal(ob["server_port"], 0)
+	if port <= 0 && t == "mieru" {
+		port = parseFirstPortFromPortsSpec(strVal(ob["port_range"]))
+	}
+	if port <= 0 {
+		if t == "masque" {
+			port = 2408
+		} else {
+			port = 443
+		}
+	}
 	if server == "" {
 		return nil, false
 	}
@@ -780,6 +853,48 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 			cfg.NaiveUot = true
 		}
 		cfg.TlsEnabled = true
+	case "shadowsocksr", "ssr":
+		cfg.Protocol = model.ProtocolShadowsocksR
+		cfg.Method = firstNonEmpty(strVal(ob["method"]), "aes-256-cfb")
+		cfg.Password = strVal(ob["password"])
+		cfg.SsrProtocol = firstNonEmpty(strVal(ob["protocol"]), "origin")
+		cfg.SsrProtocolParam = strVal(ob["protocol_param"])
+		cfg.SsrObfs = firstNonEmpty(strVal(ob["obfs"]), "plain")
+		cfg.SsrObfsParam = strVal(ob["obfs_param"])
+	case "juicity":
+		cfg.Protocol = model.ProtocolJuicity
+		cfg.UUID = strVal(ob["uuid"])
+		cfg.Password = strVal(ob["password"])
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
+		cfg.JuicityPinnedCertSha256 = strVal(ob["pinned_certchain_sha256"])
+		cfg.TlsEnabled = true
+	case "mieru":
+		cfg.Protocol = model.ProtocolMieru
+		cfg.MieruPortRange = strVal(ob["port_range"])
+		cfg.MieruTransport = firstNonEmpty(strings.ToUpper(strVal(ob["transport"])), "TCP")
+		cfg.Username = strVal(ob["username"])
+		cfg.Password = strVal(ob["password"])
+		cfg.MieruMultiplexing = strVal(ob["multiplexing"])
+		cfg.MieruHandshakeMode = strVal(ob["handshake_mode"])
+		cfg.MieruTrafficPattern = strVal(ob["traffic_pattern"])
+		cfg.MieruMtu = intVal(ob["mtu"], 0)
+	case "trusttunnel":
+		cfg.Protocol = model.ProtocolTrustTunnel
+		cfg.Username = strVal(ob["username"])
+		cfg.Password = strVal(ob["password"])
+		cfg.TrustTunnelQuic = boolVal(ob["quic"])
+		cfg.TrustTunnelHealthCheck = boolVal(ob["health_check"])
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
+		cfg.TlsEnabled = true
+	case "masque":
+		cfg.Protocol = model.ProtocolMasque
+		cfg.MasquePrivateKey = strVal(ob["private_key"])
+		cfg.MasquePublicKey = strVal(ob["public_key"])
+		cfg.MasqueLocalAddresses = anyToStringSlice(ob["local_address"])
+		cfg.MasqueUri = firstNonEmpty(strVal(ob["uri"]), "https://cloudflareaccess.com")
+		cfg.MasqueMtu = intVal(ob["mtu"], 1280)
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
+		cfg.TlsEnabled = true
 	case "socks":
 		cfg.Protocol = model.ProtocolSOCKS5
 		cfg.SocksVersion = firstNonEmpty(strVal(ob["version"]), "5")
@@ -888,6 +1003,172 @@ func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
 		return nil, false
 	}
 	return &ParsedProxy{Name: fmt.Sprintf("WG %s:%d", cfg.Server, cfg.ServerPort), Config: cfg}, true
+}
+
+func looksLikeOpenVPNConf(raw string) bool {
+	hasRemote := false
+	hasOvpnMarker := false
+	for _, line := range strings.Split(raw, "\n") {
+		t := strings.TrimSpace(line)
+		lower := strings.ToLower(t)
+		if strings.HasPrefix(lower, "remote ") {
+			hasRemote = true
+		}
+		if lower == "client" || strings.HasPrefix(lower, "dev ") || strings.HasPrefix(lower, "proto ") ||
+			strings.HasPrefix(lower, "<ca>") || strings.HasPrefix(lower, "<secret>") || strings.HasPrefix(lower, "<tls-crypt>") {
+			hasOvpnMarker = true
+		}
+	}
+	return hasRemote && hasOvpnMarker
+}
+
+func parseOpenVPNConf(raw string) (*ParsedProxy, bool) {
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolOpenVPN
+	cfg.OvpnMode = "tls"
+	cfg.OvpnNetwork = "udp"
+	cfg.ServerPort = 1194
+
+	extractBlock := func(tag string) string {
+		openTag := "<" + tag + ">"
+		closeTag := "</" + tag + ">"
+		lower := strings.ToLower(raw)
+		start := strings.Index(lower, openTag)
+		if start < 0 {
+			return ""
+		}
+		end := strings.Index(lower[start+len(openTag):], closeTag)
+		if end < 0 {
+			return ""
+		}
+		return strings.TrimSpace(raw[start+len(openTag) : start+len(openTag)+end])
+	}
+
+	cfg.OvpnCaCert = extractBlock("ca")
+	cfg.OvpnClientCert = extractBlock("cert")
+	cfg.OvpnClientKey = extractBlock("key")
+	cfg.OvpnStaticKey = extractBlock("secret")
+	if tc2 := extractBlock("tls-crypt-v2"); tc2 != "" {
+		cfg.OvpnTlsCryptType = "tls_crypt_v2"
+		cfg.OvpnTlsCryptKey = tc2
+	} else if tc := extractBlock("tls-crypt"); tc != "" {
+		cfg.OvpnTlsCryptType = "tls_crypt"
+		cfg.OvpnTlsCryptKey = tc
+	} else if ta := extractBlock("tls-auth"); ta != "" {
+		cfg.OvpnTlsCryptType = "tls_auth"
+		cfg.OvpnTlsCryptKey = ta
+	}
+	if cfg.OvpnStaticKey != "" && cfg.OvpnCaCert == "" {
+		cfg.OvpnMode = "static_key"
+	}
+
+	inBlock := false
+	for _, line := range strings.Split(raw, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") {
+			continue
+		}
+		if strings.HasPrefix(t, "<") && strings.HasSuffix(t, ">") {
+			inBlock = !strings.HasPrefix(t, "</")
+			continue
+		}
+		if inBlock {
+			continue
+		}
+		fields := strings.Fields(t)
+		if len(fields) == 0 {
+			continue
+		}
+		cmd := strings.ToLower(fields[0])
+		switch cmd {
+		case "remote":
+			if len(fields) >= 2 && cfg.Server == "" {
+				cfg.Server = fields[1]
+				if len(fields) >= 3 {
+					cfg.ServerPort = parsePortOrDefault(fields[2], cfg.ServerPort)
+				}
+				if len(fields) >= 4 {
+					cfg.OvpnNetwork = normalizeOvpnProto(fields[3])
+				}
+			}
+		case "port":
+			if len(fields) >= 2 {
+				cfg.ServerPort = parsePortOrDefault(fields[1], cfg.ServerPort)
+			}
+		case "proto":
+			if len(fields) >= 2 {
+				cfg.OvpnNetwork = normalizeOvpnProto(fields[1])
+			}
+		case "cipher":
+			if len(fields) >= 2 {
+				cfg.OvpnCipher = fields[1]
+			}
+		case "data-ciphers", "ncp-ciphers":
+			if len(fields) >= 2 {
+				var list []string
+				for _, c := range strings.Split(fields[1], ":") {
+					if s := strings.TrimSpace(c); s != "" {
+						list = append(list, s)
+					}
+				}
+				if len(list) > 0 {
+					cfg.OvpnDataCiphers = list
+				}
+			}
+		case "auth":
+			if len(fields) >= 2 {
+				cfg.OvpnAuth = fields[1]
+			}
+		case "key-direction":
+			if len(fields) >= 2 {
+				switch strings.ToLower(fields[1]) {
+				case "0", "server":
+					cfg.OvpnKeyDirection = "server"
+				case "1", "client":
+					cfg.OvpnKeyDirection = "client"
+				}
+			}
+		case "verify-x509-name":
+			if len(fields) >= 2 {
+				cfg.Sni = strings.Trim(fields[1], "\"'")
+			}
+		case "tun-mtu":
+			if len(fields) >= 2 {
+				if m, err := strconv.Atoi(fields[1]); err == nil && m >= 576 {
+					cfg.OvpnMtu = m
+				}
+			}
+		case "ifconfig":
+			if len(fields) >= 2 {
+				ip := fields[1]
+				if !strings.Contains(ip, "/") {
+					ip += "/32"
+				}
+				cfg.OvpnLocalAddresses = []string{ip}
+			}
+		}
+	}
+	if cfg.Server == "" {
+		return nil, false
+	}
+	return &ParsedProxy{Name: fmt.Sprintf("OpenVPN %s:%d", cfg.Server, cfg.ServerPort), Config: cfg}, true
+}
+
+func normalizeOvpnProto(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tcp", "tcp-client", "tcp-server":
+		return "tcp"
+	case "tcp4", "tcp4-client":
+		return "tcp4"
+	case "tcp6", "tcp6-client":
+		return "tcp6"
+	case "udp4", "udp4-client":
+		return "udp4"
+	case "udp6", "udp6-client":
+		return "udp6"
+	default:
+		return "udp"
+	}
 }
 
 type clashDoc struct {
@@ -1049,7 +1330,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (*ParsedProxy, 
 	server := strVal(m["server"])
 	port := intVal(m["port"], 0)
 	if port <= 0 {
-		port = parseFirstPortFromPortsSpec(strVal(m["ports"]))
+		port = parseFirstPortFromPortsSpec(firstNonEmpty(strVal(m["ports"]), strVal(m["port-range"])))
 	}
 	if server == "" || port <= 0 {
 		return nil, false
@@ -1220,6 +1501,69 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (*ParsedProxy, 
 		cfg.NaiveInsecureConcurrency = intVal(m["insecure-concurrency"], 0)
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+	case "ssr", "shadowsocksr":
+		cfg.Protocol = model.ProtocolShadowsocksR
+		cfg.Method = firstNonEmpty(strVal(m["cipher"]), strVal(m["method"]), "aes-256-cfb")
+		cfg.Password = strVal(m["password"])
+		cfg.SsrProtocol = firstNonEmpty(strVal(m["protocol"]), "origin")
+		cfg.SsrProtocolParam = strVal(m["protocol-param"])
+		cfg.SsrObfs = firstNonEmpty(strVal(m["obfs"]), "plain")
+		cfg.SsrObfsParam = strVal(m["obfs-param"])
+	case "juicity":
+		cfg.Protocol = model.ProtocolJuicity
+		cfg.UUID = strVal(m["uuid"])
+		cfg.Password = strVal(m["password"])
+		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-control"]), "bbr")
+		cfg.JuicityPinnedCertSha256 = strVal(m["pinned-certchain-sha256"])
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+	case "mieru":
+		cfg.Protocol = model.ProtocolMieru
+		cfg.MieruPortRange = strVal(m["port-range"])
+		cfg.MieruTransport = firstNonEmpty(strings.ToUpper(strVal(m["transport"])), "TCP")
+		cfg.Username = strVal(m["username"])
+		cfg.Password = strVal(m["password"])
+		cfg.MieruMultiplexing = strVal(m["multiplexing"])
+		cfg.MieruHandshakeMode = strVal(m["handshake-mode"])
+		cfg.MieruTrafficPattern = strVal(m["traffic-pattern"])
+		cfg.MieruMtu = intVal(m["mtu"], 0)
+	case "trusttunnel":
+		cfg.Protocol = model.ProtocolTrustTunnel
+		cfg.Username = strVal(m["username"])
+		cfg.Password = strVal(m["password"])
+		cfg.TrustTunnelQuic = boolVal(m["quic"])
+		cfg.TrustTunnelHealthCheck = boolVal(m["health-check"])
+		cfg.CongestionControl = firstNonEmpty(strVal(m["quic-congestion-controller"]), strVal(m["congestion-control"]), "bbr")
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+	case "masque":
+		cfg.Protocol = model.ProtocolMasque
+		cfg.MasquePrivateKey = firstNonEmpty(strVal(m["private-key"]), strVal(m["private_key"]))
+		cfg.MasquePublicKey = firstNonEmpty(strVal(m["public-key"]), strVal(m["public_key"]))
+		cfg.MasqueUri = firstNonEmpty(strVal(m["uri"]), "https://cloudflareaccess.com")
+		cfg.MasqueMtu = intVal(m["mtu"], 1280)
+		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-control"]), "bbr")
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
+		var addrs []string
+		if ip := strVal(m["ip"]); ip != "" {
+			if !strings.Contains(ip, "/") {
+				ip += "/32"
+			}
+			addrs = append(addrs, ip)
+		}
+		if ipv6 := strVal(m["ipv6"]); ipv6 != "" {
+			if !strings.Contains(ipv6, "/") {
+				ipv6 += "/128"
+			}
+			addrs = append(addrs, ipv6)
+		}
+		if la := anyToStringSlice(m["local-address"]); len(la) > 0 {
+			addrs = append(addrs, la...)
+		}
+		if len(addrs) > 0 {
+			cfg.MasqueLocalAddresses = addrs
+		}
 	case "socks5", "socks4", "socks4a", "socks":
 		cfg.Protocol = model.ProtocolSOCKS5
 		switch t {

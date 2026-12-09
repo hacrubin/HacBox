@@ -59,6 +59,8 @@ func BuildRuntimeConfig(
 	}
 
 	isWireGuard := !isDirectOnly && cfg.Protocol == model.ProtocolWireGuard
+	isOpenVPN := !isDirectOnly && cfg.Protocol == model.ProtocolOpenVPN
+	isEndpoint := isWireGuard || isOpenVPN
 	useFakeIp := settings.EnableFakeDns && settings.TunEnabled && !isDirectOnly
 	hostIPv6 := HasHostGlobalIPv6()
 	tunIPv6 := EffectiveTunIPv6(settings.Ipv6Mode, hostIPv6)
@@ -167,10 +169,12 @@ func BuildRuntimeConfig(
 
 	if isWireGuard {
 		root["endpoints"] = []any{buildWireGuardEndpoint(cfg, "proxy")}
+	} else if isOpenVPN {
+		root["endpoints"] = []any{buildOpenVPNEndpoint(cfg, "proxy")}
 	}
 
 	outbounds := []any{}
-	if !isDirectOnly && !isWireGuard {
+	if !isDirectOnly && !isEndpoint {
 		var nodeDnsTag string
 		for k := range nodeDnsMap {
 			nodeDnsTag = k
@@ -198,7 +202,7 @@ func BuildRuntimeConfig(
 	root["outbounds"] = outbounds
 
 	defaultResolverServer := "dns-direct"
-	if isWireGuard && len(nodeDnsMap) > 0 {
+	if isEndpoint && len(nodeDnsMap) > 0 {
 		defaultResolverServer = "dns-node"
 	}
 	var defaultResolver any = defaultResolverServer
@@ -508,8 +512,13 @@ func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSe
 				extraNodeDns[nodeDnsTag] = c.ServerDns
 			}
 		}
-		if c.Protocol == model.ProtocolWireGuard {
-			ep := buildWireGuardEndpoint(c, tag)
+		if c.Protocol == model.ProtocolWireGuard || c.Protocol == model.ProtocolOpenVPN {
+			var ep map[string]any
+			if c.Protocol == model.ProtocolWireGuard {
+				ep = buildWireGuardEndpoint(c, tag)
+			} else {
+				ep = buildOpenVPNEndpoint(c, tag)
+			}
 			if nodeDnsTag != "" {
 				if serverStrat != "" {
 					ep["domain_resolver"] = map[string]any{
@@ -1134,6 +1143,10 @@ func buildWireGuardEndpoint(c model.ProxyConfig, tag string) map[string]any {
 		"private_key": c.WgPrivateKey,
 		"peers":       []any{peer},
 	}
+}
+
+func buildOpenVPNEndpoint(c model.ProxyConfig, tag string) map[string]any {
+	return topology.BuildOpenVPNEndpoint(toTopologyConfig(c), tag, "")
 }
 
 func buildProxyOutbound(c model.ProxyConfig, tag, domainResolverTag, domainResolverStrategy string) map[string]any {

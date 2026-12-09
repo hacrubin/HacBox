@@ -39,7 +39,7 @@ mkdir -p "${OUT_DIR}"
 SING_BOX_VER="${SING_BOX_VERSION:-$(awk '/github.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' "${LIBCORE_DIR}/go.mod")}"
 SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
 
-TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0"
+TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,badlinkname,tfogo_checklinkname0"
 LDFLAGS="-X github.com/sagernet/sing-box/constant.Version=${SING_BOX_VER} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsmlkem=0 -checklinkname=0 -s -w -buildid="
 
 # Android 15+/17 16 KB ELF LOAD segment alignment

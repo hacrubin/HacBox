@@ -164,6 +164,34 @@ fun ProfileEditorScreen(
     var wgPrivateKey by remember { mutableStateOf(initialConfig.wgPrivateKey) }
     var wgPeerPublicKey by remember { mutableStateOf(initialConfig.wgPeerPublicKey) }
     var wgLocalAddresses by remember { mutableStateOf(initialConfig.wgLocalAddresses.joinToString(", ")) }
+    var ssrProtocol by remember { mutableStateOf(initialConfig.ssrProtocol.ifBlank { "origin" }) }
+    var ssrProtocolParam by remember { mutableStateOf(initialConfig.ssrProtocolParam) }
+    var ssrObfs by remember { mutableStateOf(initialConfig.ssrObfs.ifBlank { "plain" }) }
+    var ssrObfsParam by remember { mutableStateOf(initialConfig.ssrObfsParam) }
+    var juicityPinnedCertSha256 by remember { mutableStateOf(initialConfig.juicityPinnedCertSha256) }
+    var congestionControl by remember { mutableStateOf(initialConfig.congestionControl.ifBlank { "bbr" }) }
+    var mieruPortRange by remember { mutableStateOf(initialConfig.mieruPortRange) }
+    var mieruTransport by remember { mutableStateOf(initialConfig.mieruTransport.ifBlank { "TCP" }) }
+    var mieruMultiplexing by remember { mutableStateOf(initialConfig.mieruMultiplexing) }
+    var mieruHandshakeMode by remember { mutableStateOf(initialConfig.mieruHandshakeMode) }
+    var mieruMtu by remember { mutableStateOf(if (initialConfig.mieruMtu > 0) initialConfig.mieruMtu.toString() else "") }
+    var trustTunnelQuic by remember { mutableStateOf(initialConfig.trustTunnelQuic) }
+    var trustTunnelHealthCheck by remember { mutableStateOf(initialConfig.trustTunnelHealthCheck) }
+    var masquePrivateKey by remember { mutableStateOf(initialConfig.masquePrivateKey) }
+    var masquePublicKey by remember { mutableStateOf(initialConfig.masquePublicKey) }
+    var masqueLocalAddresses by remember { mutableStateOf(initialConfig.masqueLocalAddresses.ifEmpty { listOf("172.16.0.2/32") }.joinToString(", ")) }
+    var masqueUri by remember { mutableStateOf(initialConfig.masqueUri.ifBlank { "https://cloudflareaccess.com" }) }
+    var masqueMtu by remember { mutableStateOf(if (initialConfig.masqueMtu > 0) initialConfig.masqueMtu.toString() else "1280") }
+    var ovpnMode by remember { mutableStateOf(initialConfig.ovpnMode.ifBlank { "tls" }) }
+    var ovpnNetwork by remember { mutableStateOf(initialConfig.ovpnNetwork.ifBlank { "udp" }) }
+    var ovpnCaCert by remember { mutableStateOf(initialConfig.ovpnCaCert) }
+    var ovpnClientCert by remember { mutableStateOf(initialConfig.ovpnClientCert) }
+    var ovpnClientKey by remember { mutableStateOf(initialConfig.ovpnClientKey) }
+    var ovpnStaticKey by remember { mutableStateOf(initialConfig.ovpnStaticKey) }
+    var ovpnTlsCryptType by remember { mutableStateOf(initialConfig.ovpnTlsCryptType) }
+    var ovpnTlsCryptKey by remember { mutableStateOf(initialConfig.ovpnTlsCryptKey) }
+    var ovpnCipher by remember { mutableStateOf(initialConfig.ovpnCipher) }
+    var ovpnAuth by remember { mutableStateOf(initialConfig.ovpnAuth) }
     var rawJson by remember { mutableStateOf(initialConfig.rawSingBoxJson) }
     var detourRef by remember { mutableStateOf(initialConfig.detourRef) }
 
@@ -217,7 +245,12 @@ fun ProfileEditorScreen(
         grpcServiceName = grpcServiceName.trim(),
         xhttpMode = if (transport.equals("xhttp", true) || transport.equals("splithttp", true)) xhttpMode.trim() else "",
         xhttpExtra = if (transport.equals("xhttp", true) || transport.equals("splithttp", true)) xhttpExtra.trim() else "",
-        tlsEnabled = tlsEnabled || realityEnabled || protocol == ProxyProtocol.NAIVE,
+        tlsEnabled = tlsEnabled || realityEnabled || protocol in listOf(
+            ProxyProtocol.NAIVE,
+            ProxyProtocol.JUICITY,
+            ProxyProtocol.TRUSTTUNNEL,
+            ProxyProtocol.MASQUE,
+        ),
         sni = sni.trim(),
         alpn = alpnText.split(",").map { it.trim() }.filter { it.isNotEmpty() },
         allowInsecure = allowInsecure,
@@ -259,6 +292,35 @@ fun ProfileEditorScreen(
         wgPeerPublicKey = wgPeerPublicKey.trim(),
         wgLocalAddresses = wgLocalAddresses.split(",").map { it.trim() }.filter { it.isNotEmpty() }
             .ifEmpty { listOf("10.0.0.2/32") },
+        congestionControl = congestionControl.trim().ifBlank { "bbr" },
+        ssrProtocol = ssrProtocol.trim(),
+        ssrProtocolParam = ssrProtocolParam.trim(),
+        ssrObfs = ssrObfs.trim(),
+        ssrObfsParam = ssrObfsParam.trim(),
+        juicityPinnedCertSha256 = juicityPinnedCertSha256.trim(),
+        mieruPortRange = mieruPortRange.trim(),
+        mieruTransport = mieruTransport.trim().uppercase().ifBlank { "TCP" },
+        mieruMultiplexing = mieruMultiplexing.trim(),
+        mieruHandshakeMode = mieruHandshakeMode.trim(),
+        mieruMtu = mieruMtu.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+        trustTunnelQuic = trustTunnelQuic,
+        trustTunnelHealthCheck = trustTunnelHealthCheck,
+        masquePrivateKey = masquePrivateKey.trim(),
+        masquePublicKey = masquePublicKey.trim(),
+        masqueLocalAddresses = masqueLocalAddresses.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            .ifEmpty { listOf("172.16.0.2/32") },
+        masqueUri = masqueUri.trim(),
+        masqueMtu = masqueMtu.toIntOrNull()?.coerceAtLeast(0) ?: 1280,
+        ovpnMode = ovpnMode.trim().ifBlank { "tls" },
+        ovpnNetwork = ovpnNetwork.trim().ifBlank { "udp" },
+        ovpnCaCert = ovpnCaCert.trim(),
+        ovpnClientCert = ovpnClientCert.trim(),
+        ovpnClientKey = ovpnClientKey.trim(),
+        ovpnStaticKey = ovpnStaticKey.trim(),
+        ovpnTlsCryptType = ovpnTlsCryptType.trim(),
+        ovpnTlsCryptKey = ovpnTlsCryptKey.trim(),
+        ovpnCipher = ovpnCipher.trim(),
+        ovpnAuth = ovpnAuth.trim(),
         rawSingBoxJson = rawJson,
         detourRef = if (protocol == ProxyProtocol.CUSTOM) "" else detourRef.trim(),
         chainHops = emptyList(),
@@ -318,8 +380,17 @@ fun ProfileEditorScreen(
                                                 if (serverPort == "443" || serverPort.isBlank()) serverPort = "22"
                                                 if (username.isBlank()) username = "root"
                                             }
-                                            ProxyProtocol.ANYTLS, ProxyProtocol.HYSTERIA, ProxyProtocol.HYSTERIA2, ProxyProtocol.TUIC, ProxyProtocol.TROJAN, ProxyProtocol.NAIVE -> {
+                                            ProxyProtocol.ANYTLS, ProxyProtocol.HYSTERIA, ProxyProtocol.HYSTERIA2, ProxyProtocol.TUIC, ProxyProtocol.TROJAN, ProxyProtocol.NAIVE, ProxyProtocol.JUICITY, ProxyProtocol.TRUSTTUNNEL, ProxyProtocol.MASQUE -> {
                                                 tlsEnabled = true
+                                                if (p == ProxyProtocol.MASQUE && (serverPort == "443" || serverPort.isBlank())) {
+                                                    serverPort = "2408"
+                                                }
+                                            }
+                                            ProxyProtocol.OPENVPN -> {
+                                                if (serverPort == "443" || serverPort.isBlank()) serverPort = "1194"
+                                            }
+                                            ProxyProtocol.SHADOWSOCKSR -> {
+                                                if (method.isBlank() || method == "aes-256-gcm") method = "aes-256-cfb"
                                             }
                                             else -> Unit
                                         }
@@ -559,6 +630,89 @@ fun ProfileEditorScreen(
                                     PrismSwitchRow(if (isEnglish) "QUIC (HTTP/3)" else "QUIC (HTTP/3)", naiveQuic, { naiveQuic = it })
                                     PrismSwitchRow(if (isEnglish) "UDP over TCP (UoT)" else "UDP over TCP (UoT)", naiveUot, { naiveUot = it })
                                 }
+                                ProxyProtocol.SHADOWSOCKSR -> {
+                                    PrismTextField(method, { method = it }, "aes-256-cfb / chacha20-ietf / rc4-md5", label = "Method")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ssrProtocol, { ssrProtocol = it }, "origin / auth_aes128_md5 / auth_chain_a", label = "Protocol")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ssrProtocolParam, { ssrProtocolParam = it }, "Protocol Param (optional)", label = "Protocol Param")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ssrObfs, { ssrObfs = it }, "plain / http_simple / tls1.2_ticket_auth", label = "Obfs")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ssrObfsParam, { ssrObfsParam = it }, "Obfs Param (optional)", label = "Obfs Param")
+                                }
+                                ProxyProtocol.JUICITY -> {
+                                    PrismTextField(uuid, { uuid = it }, "UUID", label = "UUID")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(congestionControl, { congestionControl = it }, "bbr / cubic / new_reno", label = "Congestion Control")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(juicityPinnedCertSha256, { juicityPinnedCertSha256 = it }, "Pinned Cert Chain SHA256 (optional)", label = "Pinned Cert SHA256")
+                                }
+                                ProxyProtocol.MIERU -> {
+                                    PrismTextField(username, { username = it }, "Username", label = "Username")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(mieruTransport, { mieruTransport = it }, "TCP / UDP", label = "Transport")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(mieruPortRange, { mieruPortRange = it }, "e.g. 2012-2022 (optional)", label = "Port Range")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(mieruMultiplexing, { mieruMultiplexing = it }, "MULTIPLEXING_LOW / MIDDLE / HIGH", label = "Multiplexing")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(mieruHandshakeMode, { mieruHandshakeMode = it }, "HANDSHAKE_STANDARD / NO_WAIT", label = "Handshake Mode")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(mieruMtu, { mieruMtu = it }, "1400", label = "MTU")
+                                }
+                                ProxyProtocol.TRUSTTUNNEL -> {
+                                    PrismTextField(username, { username = it }, "Username", label = "Username")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    Spacer(Modifier.height(6.dp))
+                                    PrismSwitchRow(if (isEnglish) "QUIC (HTTP/3)" else "QUIC (HTTP/3)", trustTunnelQuic, { trustTunnelQuic = it })
+                                    PrismSwitchRow(if (isEnglish) "Health Check" else "健康检查", trustTunnelHealthCheck, { trustTunnelHealthCheck = it })
+                                    if (trustTunnelQuic) {
+                                        Spacer(Modifier.height(10.dp))
+                                        PrismTextField(congestionControl, { congestionControl = it }, "bbr / cubic / new_reno", label = "Congestion Control")
+                                    }
+                                }
+                                ProxyProtocol.MASQUE -> {
+                                    PrismTextField(masquePrivateKey, { masquePrivateKey = it }, "ECDSA Private Key (Base64/PEM)", label = "Private Key")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(masquePublicKey, { masquePublicKey = it }, "Peer Public Key (Base64/PEM)", label = "Public Key")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(masqueLocalAddresses, { masqueLocalAddresses = it }, "172.16.0.2/32, 2606:4700:110::2/128", label = "Local Addresses")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(masqueUri, { masqueUri = it }, "https://cloudflareaccess.com", label = "CONNECT-IP URI")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(masqueMtu, { masqueMtu = it }, "1280", label = "MTU")
+                                }
+                                ProxyProtocol.OPENVPN -> {
+                                    PrismTextField(ovpnNetwork, { ovpnNetwork = it }, "udp / tcp", label = "Network (udp / tcp)")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ovpnMode, { ovpnMode = it }, "tls / static_key", label = "Mode")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(username, { username = it }, "Username (optional)", label = "Username")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "Password (optional)", label = "Password")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ovpnCaCert, { ovpnCaCert = it }, "-----BEGIN CERTIFICATE-----", label = "CA Certificate (PEM)", singleLine = false, minLines = 3, maxLines = 6)
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ovpnClientCert, { ovpnClientCert = it }, "-----BEGIN CERTIFICATE-----", label = "Client Certificate (PEM)", singleLine = false, minLines = 3, maxLines = 6)
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ovpnClientKey, { ovpnClientKey = it }, "-----BEGIN PRIVATE KEY-----", label = "Client Key (PEM)", singleLine = false, minLines = 3, maxLines = 6)
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ovpnTlsCryptType, { ovpnTlsCryptType = it }, "tls_crypt / tls_auth / tls_crypt_v2", label = "Control Wrap Type")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ovpnTlsCryptKey, { ovpnTlsCryptKey = it }, "Static Key (optional)", label = "Control Wrap Key", singleLine = false, minLines = 2, maxLines = 5)
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ovpnCipher, { ovpnCipher = it }, "AES-256-GCM (optional)", label = "Cipher")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ovpnAuth, { ovpnAuth = it }, "SHA256 (optional)", label = "Auth Digest")
+                                }
                                 ProxyProtocol.SOCKS5 -> {
                                     val activeSocksVer = socksVersion.lowercase().takeIf { it in SOCKS_VERSION_OPTIONS } ?: "5"
                                     PrismDropdownRow(
@@ -673,7 +827,16 @@ fun ProfileEditorScreen(
                     }
                 }
 
-                if (protocol !in listOf(ProxyProtocol.SHADOWSOCKS, ProxyProtocol.WIREGUARD, ProxyProtocol.SOCKS5, ProxyProtocol.SSH, ProxyProtocol.SNELL)) {
+                if (protocol !in listOf(
+                        ProxyProtocol.SHADOWSOCKS,
+                        ProxyProtocol.SHADOWSOCKSR,
+                        ProxyProtocol.MIERU,
+                        ProxyProtocol.WIREGUARD,
+                        ProxyProtocol.SOCKS5,
+                        ProxyProtocol.SSH,
+                        ProxyProtocol.SNELL,
+                    )
+                ) {
                     item(key = "tls_reality") {
                         Column {
                             PrismGroupLabel(strings.tlsRealityTitle)

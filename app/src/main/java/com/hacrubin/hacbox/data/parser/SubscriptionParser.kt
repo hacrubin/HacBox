@@ -4,6 +4,7 @@ import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -187,6 +188,11 @@ object SubscriptionParser {
             parseWireGuardConf(trimmed, fallbackName).takeIf { it.isNotEmpty() }?.let { return it }
         }
 
+        // 3b. Check OpenVPN .ovpn config
+        if (looksLikeOpenVpnConf(trimmed)) {
+            parseOpenVpnConf(trimmed, fallbackName)?.let { return listOf(it) }
+        }
+
         // 4. Direct share links
         val directLinks = trimmed.lines().mapNotNull { ShareLinkParser.parseLine(it) }
         if (directLinks.isNotEmpty()) return directLinks
@@ -332,8 +338,9 @@ object SubscriptionParser {
         val endpoints = root["endpoints"] as? JsonArray
         endpoints?.forEach { elem ->
             val ep = elem as? JsonObject ?: return@forEach
-            if ((ep["type"] as? JsonPrimitive)?.contentOrNull?.equals("wireguard", true) == true) {
-                runCatching { parseSingBoxWireGuardEndpoint(ep) }.getOrNull()?.let { out.add(it) }
+            when ((ep["type"] as? JsonPrimitive)?.contentOrNull?.lowercase()) {
+                "wireguard" -> runCatching { parseSingBoxWireGuardEndpoint(ep) }.getOrNull()?.let { out.add(it) }
+                "openvpn-client" -> runCatching { parseSingBoxOpenVpnEndpoint(ep) }.getOrNull()?.let { out.add(it) }
             }
         }
         val outbounds = root["outbounds"] as? JsonArray
@@ -590,13 +597,62 @@ object SubscriptionParser {
         )
     }
 
+    private fun parseSingBoxOpenVpnEndpoint(ep: JsonObject): ParsedProxy? {
+        fun strList(el: JsonElement?): List<String> = when (el) {
+            is JsonArray -> el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.filter { it.isNotBlank() }
+            is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+            else -> emptyList()
+        }
+        var server = (ep["server"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        var port = (ep["server_port"] as? JsonPrimitive)?.intOrNull ?: 1194
+        if (server.isEmpty()) {
+            val first = (ep["servers"] as? JsonArray)?.firstOrNull() as? JsonObject
+            server = (first?.get("server") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            port = (first?.get("server_port") as? JsonPrimitive)?.intOrNull ?: 1194
+        }
+        if (server.isEmpty()) return null
+        val tlsObj = ep["tls"] as? JsonObject
+        val cwObj = tlsObj?.get("control_wrap") as? JsonObject
+        val tag = (ep["tag"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: "OpenVPN $server:$port"
+        return ParsedProxy(
+            name = tag,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.OPENVPN,
+                server = server,
+                serverPort = port,
+                ovpnMode = (ep["mode"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "tls" } ?: "tls",
+                ovpnNetwork = (ep["network"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "udp" } ?: "udp",
+                username = (ep["username"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                password = (ep["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                sni = (tlsObj?.get("server_name") as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                allowInsecure = (tlsObj?.get("certificate_profile") as? JsonPrimitive)?.contentOrNull.equals("insecure", true),
+                ovpnCaCert = strList(tlsObj?.get("certificate")).joinToString("\n"),
+                ovpnClientCert = strList(tlsObj?.get("client_certificate")).joinToString("\n"),
+                ovpnClientKey = strList(tlsObj?.get("client_key")).joinToString("\n"),
+                ovpnStaticKey = strList(ep["static_key"]).joinToString("\n"),
+                ovpnTlsCryptType = (cwObj?.get("type") as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                ovpnTlsCryptKey = strList(cwObj?.get("key")).joinToString("\n"),
+                ovpnKeyDirection = (cwObj?.get("direction") as? JsonPrimitive)?.contentOrNull
+                    ?: (ep["key_direction"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                ovpnCipher = (ep["cipher"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                ovpnDataCiphers = strList(ep["data_ciphers"]),
+                ovpnAuth = (ep["auth"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                ovpnLocalAddresses = strList(ep["address"]),
+                ovpnMtu = (ep["mtu"] as? JsonPrimitive)?.intOrNull ?: 0,
+            ),
+        )
+    }
+
     private fun parseSingBoxOutbound(ob: JsonObject): ParsedProxy? {
         val type = ob["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: return null
         if (type in routingOutboundTypes) return null
 
         val server = ob["server"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        val port = ob["server_port"]?.jsonPrimitive?.intOrNull
+        val portRange = (ob["port_range"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val port: Int = ob["server_port"]?.jsonPrimitive?.intOrNull
             ?: ob["server_port"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            ?: (if (type == "mieru" && portRange.isNotEmpty()) portRange.substringBefore("-").trim().toIntOrNull() else null)
+            ?: (if (type == "masque") 2408 else null)
             ?: return null
         val tag = ob["tag"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() } ?: "$server:$port"
 
@@ -925,6 +981,80 @@ object SubscriptionParser {
                     echQueryServerName = echQueryServerName,
                 )
             }
+            "shadowsocksr", "ssr" -> ProxyConfig(
+                protocol = ProxyProtocol.SHADOWSOCKSR,
+                server = server,
+                serverPort = port,
+                method = (ob["method"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "aes-256-cfb" } ?: "aes-256-cfb",
+                password = (ob["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                ssrProtocol = (ob["protocol"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "origin" } ?: "origin",
+                ssrProtocolParam = (ob["protocol_param"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                ssrObfs = (ob["obfs"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "plain" } ?: "plain",
+                ssrObfsParam = (ob["obfs_param"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+            )
+            "juicity" -> ProxyConfig(
+                protocol = ProxyProtocol.JUICITY,
+                server = server,
+                serverPort = port,
+                uuid = (ob["uuid"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                password = (ob["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                congestionControl = (ob["congestion_control"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "bbr" } ?: "bbr",
+                juicityPinnedCertSha256 = (ob["pinned_certchain_sha256"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                tlsEnabled = true,
+                sni = sni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+            )
+            "mieru" -> ProxyConfig(
+                protocol = ProxyProtocol.MIERU,
+                server = server,
+                serverPort = port,
+                mieruPortRange = portRange,
+                mieruTransport = (ob["transport"] as? JsonPrimitive)?.contentOrNull?.uppercase()?.ifBlank { "TCP" } ?: "TCP",
+                username = (ob["username"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                password = (ob["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                mieruMultiplexing = (ob["multiplexing"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                mieruHandshakeMode = (ob["handshake_mode"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                mieruTrafficPattern = (ob["traffic_pattern"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                mieruMtu = (ob["mtu"] as? JsonPrimitive)?.intOrNull ?: 0,
+            )
+            "trusttunnel" -> ProxyConfig(
+                protocol = ProxyProtocol.TRUSTTUNNEL,
+                server = server,
+                serverPort = port,
+                username = (ob["username"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                password = (ob["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                trustTunnelQuic = (ob["quic"] as? JsonPrimitive)?.booleanOrNull == true,
+                trustTunnelHealthCheck = (ob["health_check"] as? JsonPrimitive)?.booleanOrNull == true,
+                congestionControl = (ob["congestion_control"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "bbr" } ?: "bbr",
+                tlsEnabled = true,
+                sni = sni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = fp,
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+            )
+            "masque" -> {
+                val addrs = (ob["local_address"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                    ?.filter { it.isNotBlank() }
+                    ?: listOf("172.16.0.2/32")
+                ProxyConfig(
+                    protocol = ProxyProtocol.MASQUE,
+                    server = server,
+                    serverPort = port,
+                    masquePrivateKey = (ob["private_key"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    masquePublicKey = (ob["public_key"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    masqueLocalAddresses = addrs,
+                    masqueUri = (ob["uri"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "https://cloudflareaccess.com" } ?: "https://cloudflareaccess.com",
+                    masqueMtu = (ob["mtu"] as? JsonPrimitive)?.intOrNull ?: 1280,
+                    congestionControl = (ob["congestion_control"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "bbr" } ?: "bbr",
+                    tlsEnabled = true,
+                    sni = sni.ifBlank { server },
+                    allowInsecure = insecure,
+                )
+            }
             "socks" -> ProxyConfig(
                 protocol = ProxyProtocol.SOCKS5,
                 socksVersion = ob["version"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "5" },
@@ -1026,6 +1156,129 @@ object SubscriptionParser {
                 ),
             )
         }
+    }
+
+    private fun looksLikeOpenVpnConf(raw: String): Boolean {
+        var hasRemote = false
+        var hasMarker = false
+        for (line in raw.lines()) {
+            val l = line.trim().lowercase()
+            if (l.startsWith("remote ")) hasRemote = true
+            if (l == "client" || l.startsWith("dev ") || l.startsWith("proto ") ||
+                l.startsWith("<ca>") || l.startsWith("<secret>") || l.startsWith("<tls-crypt>")
+            ) {
+                hasMarker = true
+            }
+        }
+        return hasRemote && hasMarker
+    }
+
+    private fun parseOpenVpnConf(raw: String, fallbackName: String): ParsedProxy? {
+        fun extractBlock(tag: String): String {
+            val lower = raw.lowercase()
+            val open = "<$tag>"
+            val close = "</$tag>"
+            val start = lower.indexOf(open)
+            if (start < 0) return ""
+            val end = lower.indexOf(close, start + open.length)
+            if (end < 0) return ""
+            return raw.substring(start + open.length, end).trim()
+        }
+        fun normProto(p: String): String = when (p.trim().lowercase()) {
+            "tcp", "tcp-client", "tcp-server" -> "tcp"
+            "tcp4", "tcp4-client" -> "tcp4"
+            "tcp6", "tcp6-client" -> "tcp6"
+            "udp4", "udp4-client" -> "udp4"
+            "udp6", "udp6-client" -> "udp6"
+            else -> "udp"
+        }
+
+        val ca = extractBlock("ca")
+        val cert = extractBlock("cert")
+        val key = extractBlock("key")
+        val secret = extractBlock("secret")
+        val (wrapType, wrapKey) = when {
+            extractBlock("tls-crypt-v2").isNotEmpty() -> "tls_crypt_v2" to extractBlock("tls-crypt-v2")
+            extractBlock("tls-crypt").isNotEmpty() -> "tls_crypt" to extractBlock("tls-crypt")
+            extractBlock("tls-auth").isNotEmpty() -> "tls_auth" to extractBlock("tls-auth")
+            else -> "" to ""
+        }
+        val mode = if (secret.isNotEmpty() && ca.isEmpty()) "static_key" else "tls"
+
+        var server = ""
+        var port = 1194
+        var network = "udp"
+        var cipher = ""
+        var dataCiphers = emptyList<String>()
+        var auth = ""
+        var keyDir = ""
+        var sni = ""
+        var mtu = 0
+        var addrs = emptyList<String>()
+
+        var inBlock = false
+        for (line in raw.lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#") || t.startsWith(";")) continue
+            if (t.startsWith("<") && t.endsWith(">")) {
+                inBlock = !t.startsWith("</")
+                continue
+            }
+            if (inBlock) continue
+            val fields = t.split(Regex("\\s+"))
+            if (fields.isEmpty()) continue
+            when (fields[0].lowercase()) {
+                "remote" -> if (fields.size >= 2 && server.isEmpty()) {
+                    server = fields[1]
+                    if (fields.size >= 3) fields[2].toIntOrNull()?.takeIf { it in 1..65535 }?.let { port = it }
+                    if (fields.size >= 4) network = normProto(fields[3])
+                }
+                "port" -> if (fields.size >= 2) fields[1].toIntOrNull()?.takeIf { it in 1..65535 }?.let { port = it }
+                "proto" -> if (fields.size >= 2) network = normProto(fields[1])
+                "cipher" -> if (fields.size >= 2) cipher = fields[1]
+                "data-ciphers", "ncp-ciphers" -> if (fields.size >= 2) {
+                    dataCiphers = fields[1].split(":").map { it.trim() }.filter { it.isNotEmpty() }
+                }
+                "auth" -> if (fields.size >= 2) auth = fields[1]
+                "key-direction" -> if (fields.size >= 2) {
+                    keyDir = when (fields[1].lowercase()) {
+                        "0", "server" -> "server"
+                        "1", "client" -> "client"
+                        else -> keyDir
+                    }
+                }
+                "verify-x509-name" -> if (fields.size >= 2) sni = fields[1].trim('"', '\'')
+                "tun-mtu" -> if (fields.size >= 2) fields[1].toIntOrNull()?.takeIf { it >= 576 }?.let { mtu = it }
+                "ifconfig" -> if (fields.size >= 2) {
+                    val ip = fields[1]
+                    addrs = listOf(if (ip.contains("/")) ip else "$ip/32")
+                }
+            }
+        }
+        if (server.isEmpty()) return null
+        return ParsedProxy(
+            name = fallbackName.ifBlank { "OpenVPN $server:$port" },
+            config = ProxyConfig(
+                protocol = ProxyProtocol.OPENVPN,
+                server = server,
+                serverPort = port,
+                ovpnMode = mode,
+                ovpnNetwork = network,
+                sni = sni,
+                ovpnCaCert = ca,
+                ovpnClientCert = cert,
+                ovpnClientKey = key,
+                ovpnStaticKey = secret,
+                ovpnTlsCryptType = wrapType,
+                ovpnTlsCryptKey = wrapKey,
+                ovpnKeyDirection = keyDir,
+                ovpnCipher = cipher,
+                ovpnDataCiphers = dataCiphers,
+                ovpnAuth = auth,
+                ovpnLocalAddresses = addrs,
+                ovpnMtu = mtu,
+            ),
+        )
     }
 
     private fun parseSip008Array(arr: JsonArray): List<ParsedProxy> = arr.mapNotNull { item ->
@@ -1552,7 +1805,10 @@ object SubscriptionParser {
         }
         val name = (m["name"]?.toString())?.trim()?.ifBlank { null } ?: "Unnamed"
         val server = (m["server"]?.toString())?.trim()?.ifBlank { null } ?: return null
-        val port = asInt(m["port"]) ?: parseFirstPortFromPortsSpec(m["ports"]) ?: return null
+        val port = asInt(m["port"])
+            ?: parseFirstPortFromPortsSpec(m["ports"])
+            ?: parseFirstPortFromPortsSpec(m["port-range"])
+            ?: return null
 
         val explicitNetwork = (m["network"]?.toString())?.trim()?.lowercase().orEmpty()
         val wsOpts = m["ws-opts"] as? Map<String, Any?>
@@ -1899,6 +2155,84 @@ object SubscriptionParser {
                 echConfig = echConfig,
                 echQueryServerName = echQueryServerName,
             )
+            "ssr", "shadowsocksr" -> ProxyConfig(
+                protocol = ProxyProtocol.SHADOWSOCKSR,
+                server = server,
+                serverPort = port,
+                method = (m["cipher"] ?: m["method"])?.toString()?.trim()?.ifBlank { "aes-256-cfb" } ?: "aes-256-cfb",
+                password = m["password"]?.toString() ?: "",
+                ssrProtocol = m["protocol"]?.toString()?.trim()?.ifBlank { "origin" } ?: "origin",
+                ssrProtocolParam = m["protocol-param"]?.toString()?.trim().orEmpty(),
+                ssrObfs = m["obfs"]?.toString()?.trim()?.ifBlank { "plain" } ?: "plain",
+                ssrObfsParam = m["obfs-param"]?.toString()?.trim().orEmpty(),
+            )
+            "juicity" -> ProxyConfig(
+                protocol = ProxyProtocol.JUICITY,
+                server = server,
+                serverPort = port,
+                uuid = m["uuid"]?.toString()?.trim().orEmpty(),
+                password = m["password"]?.toString() ?: "",
+                congestionControl = m["congestion-control"]?.toString()?.trim()?.ifBlank { "bbr" } ?: "bbr",
+                juicityPinnedCertSha256 = m["pinned-certchain-sha256"]?.toString()?.trim().orEmpty(),
+                tlsEnabled = true,
+                sni = resolvedSni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+            )
+            "mieru" -> ProxyConfig(
+                protocol = ProxyProtocol.MIERU,
+                server = server,
+                serverPort = port,
+                mieruPortRange = m["port-range"]?.toString()?.trim().orEmpty(),
+                mieruTransport = m["transport"]?.toString()?.trim()?.uppercase()?.ifBlank { "TCP" } ?: "TCP",
+                username = m["username"]?.toString() ?: "",
+                password = m["password"]?.toString() ?: "",
+                mieruMultiplexing = m["multiplexing"]?.toString()?.trim().orEmpty(),
+                mieruHandshakeMode = m["handshake-mode"]?.toString()?.trim().orEmpty(),
+                mieruTrafficPattern = m["traffic-pattern"]?.toString()?.trim().orEmpty(),
+                mieruMtu = asInt(m["mtu"]) ?: 0,
+            )
+            "trusttunnel" -> ProxyConfig(
+                protocol = ProxyProtocol.TRUSTTUNNEL,
+                server = server,
+                serverPort = port,
+                username = m["username"]?.toString() ?: "",
+                password = m["password"]?.toString() ?: "",
+                trustTunnelQuic = asBool(m["quic"], false),
+                trustTunnelHealthCheck = asBool(m["health-check"], false),
+                congestionControl = (m["quic-congestion-controller"] ?: m["congestion-control"])?.toString()?.trim()?.ifBlank { "bbr" } ?: "bbr",
+                tlsEnabled = true,
+                sni = resolvedSni.ifBlank { server },
+                alpn = alpn,
+                allowInsecure = insecure,
+                utlsFingerprint = resolvedFp,
+                echEnabled = echEnabled,
+                echConfig = echConfig,
+                echQueryServerName = echQueryServerName,
+            )
+            "masque" -> {
+                val ip = m["ip"]?.toString()?.trim()
+                val ipv6 = m["ipv6"]?.toString()?.trim()
+                val addrs = buildList {
+                    if (!ip.isNullOrBlank()) add(if (ip.contains("/")) ip else "$ip/32")
+                    if (!ipv6.isNullOrBlank()) add(if (ipv6.contains("/")) ipv6 else "$ipv6/128")
+                    addAll(asStringList(m["local-address"]))
+                }.ifEmpty { listOf("172.16.0.2/32") }
+                ProxyConfig(
+                    protocol = ProxyProtocol.MASQUE,
+                    server = server,
+                    serverPort = port,
+                    masquePrivateKey = (m["private-key"] ?: m["private_key"])?.toString()?.trim().orEmpty(),
+                    masquePublicKey = (m["public-key"] ?: m["public_key"])?.toString()?.trim().orEmpty(),
+                    masqueLocalAddresses = addrs,
+                    masqueUri = m["uri"]?.toString()?.trim()?.ifBlank { "https://cloudflareaccess.com" } ?: "https://cloudflareaccess.com",
+                    masqueMtu = asInt(m["mtu"]) ?: 1280,
+                    congestionControl = m["congestion-control"]?.toString()?.trim()?.ifBlank { "bbr" } ?: "bbr",
+                    tlsEnabled = true,
+                    sni = resolvedSni.ifBlank { server },
+                    allowInsecure = insecure,
+                )
+            }
             "socks5", "socks4", "socks4a", "socks" -> ProxyConfig(
                 protocol = ProxyProtocol.SOCKS5,
                 socksVersion = when (type) {
