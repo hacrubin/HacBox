@@ -48,6 +48,7 @@ var (
 	mainCtx              context.Context
 	mainCancel           context.CancelFunc
 	mainTracker          *trafficTracker
+	mainDirectIPv6Pool   *directIPv6SocketPool
 	mainPause            pause.Manager
 	mainTrimTimer        *time.Timer
 	mainPlatform         AndroidPlatform
@@ -112,6 +113,16 @@ func SetPlatform(platform AndroidPlatform) {
 }
 
 func newBaseContext() context.Context {
+	ctx, _ := newContextWithDirectIPv6Gate(false)
+	return ctx
+}
+
+func newRuntimeContext() context.Context {
+	ctx, _ := newContextWithDirectIPv6Gate(true)
+	return ctx
+}
+
+func newContextWithDirectIPv6Gate(enableAdaptiveDirectIPv6 bool) (context.Context, *directIPv6SocketPool) {
 	ctx := service.ContextWithDefaultRegistry(context.Background())
 	wd := workingDir
 	td := tempDir
@@ -124,15 +135,26 @@ func newBaseContext() context.Context {
 	ctx = filemanager.WithDefault(ctx, wd, td, os.Getuid(), os.Getgid())
 	ctx = pause.WithDefaultManager(ctx)
 	ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
+	var dnsRegistry adapter.DNSTransportRegistry = registerPhysicalDNS(coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry()))
+	var outboundRegistry adapter.OutboundRegistry = outboundgroup.NewOutboundRegistry()
+	var directV6Pool *directIPv6SocketPool
+	if enableAdaptiveDirectIPv6 {
+		dnsRegistry = newAdaptiveDirectIPv6Registry(dnsRegistry)
+		directV6Pool = newDirectIPv6SocketPool()
+		outboundRegistry = &trackingDirectOutboundRegistry{
+			OutboundRegistry: outboundRegistry,
+			pool:             directV6Pool,
+		}
+	}
 	return box.Context(
 		ctx,
 		tunInboundRegistry{include.InboundRegistry()},
-		outboundgroup.NewOutboundRegistry(),
+		outboundRegistry,
 		include.EndpointRegistry(),
-		registerPhysicalDNS(coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry())),
+		dnsRegistry,
 		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),
-	)
+	), directV6Pool
 }
 
 func parseSingBoxOptions(ctx context.Context, configJson string) (option.Options, error) {
@@ -145,7 +167,7 @@ func parseSingBoxOptions(ctx context.Context, configJson string) (option.Options
 
 // CheckConfig validates a sing-box v1.14+ JSON configuration without starting any listeners.
 func CheckConfig(configJson string) error {
-	ctx, cancel := context.WithCancel(newBaseContext())
+	ctx, cancel := context.WithCancel(newRuntimeContext())
 	defer cancel()
 
 	opts, err := parseSingBoxOptions(ctx, configJson)
@@ -171,7 +193,8 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 	defer coreMu.Unlock()
 
 	if mainBox != nil {
-		stopLocked()
+		// Preserve caller-configured directIPv6Enabled across in-place Start() reloads.
+		stopLocked(false)
 	}
 	droppedTunSubnetUDP.Store(0)
 
@@ -181,7 +204,8 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 	}
 	activePlatform := getCurrentPlatform()
 
-	ctx, cancel := context.WithCancel(newBaseContext())
+	baseCtx, directV6Pool := newContextWithDirectIPv6Gate(true)
+	ctx, cancel := context.WithCancel(baseCtx)
 	opts, err := parseSingBoxOptions(ctx, configJson)
 	if err != nil {
 		cancel()
@@ -239,6 +263,7 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 	mainCtx = ctx
 	mainCancel = cancel
 	mainTracker = tracker
+	mainDirectIPv6Pool = directV6Pool
 	mainPause = service.FromContext[pause.Manager](ctx)
 	mainTrimTimer = time.AfterFunc(10*time.Second, func() {
 		if ctx.Err() == nil {
@@ -254,10 +279,10 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 func Stop() error {
 	coreMu.Lock()
 	defer coreMu.Unlock()
-	return stopLocked()
+	return stopLocked(true)
 }
 
-func stopLocked() error {
+func stopLocked(resetDirectIPv6 bool) error {
 	var firstErr error
 	coreRunning.Store(false)
 	// Cancel context before acquiring instanceMu.Lock so any concurrent ResetNetwork exits promptly.
@@ -267,6 +292,9 @@ func stopLocked() error {
 	instanceMu.Lock()
 	if mainTracker != nil {
 		mainTracker.CloseAll()
+	}
+	if mainDirectIPv6Pool != nil {
+		mainDirectIPv6Pool.CloseAll()
 	}
 	if mainBox != nil {
 		if err := mainBox.Close(); err != nil {
@@ -281,7 +309,11 @@ func stopLocked() error {
 	}
 	mainCtx = nil
 	mainTracker = nil
+	mainDirectIPv6Pool = nil
 	mainPause = nil
+	if resetDirectIPv6 {
+		directIPv6Enabled.Store(true)
+	}
 	instanceMu.Unlock()
 	runtime.GC()
 	debug.FreeOSMemory()
@@ -295,7 +327,9 @@ func IsRunning() bool {
 }
 
 // ResetNetwork notifies sing-box that the underlying Android network changed, closing stale
-// connections bound to the dead network and notifying endpoints/inbounds/outbounds/DNS transports.
+// connections bound to the dead network, notifying endpoints/inbounds/outbounds/DNS transports,
+// and clearing the RAM DNS cache (preserving FakeIP mappings) so optimistic DNS entries from the
+// previous network (e.g. ISP-locked CDNs or IPv6 AAAA records) are never reused on the new network.
 func ResetNetwork() {
 	instanceMu.RLock()
 	defer instanceMu.RUnlock()
@@ -316,6 +350,9 @@ func ResetNetwork() {
 		nm.ResetNetwork(resetCtx)
 	} else if r := instance.Router(); r != nil {
 		r.ResetNetwork()
+	}
+	if dnsRouter := service.FromContext[adapter.DNSRouter](ctx); dnsRouter != nil {
+		dnsRouter.ClearCache()
 	}
 	instance.CloseIdleConnections()
 }
@@ -689,6 +726,24 @@ func CloseAllConnections() {
 	if tracker != nil {
 		tracker.CloseAll()
 	}
+}
+
+// CloseDirectIpv6Connections closes only active direct-outbound connections targeting IPv6
+// addresses (leaving healthy IPv4 and proxied connections untouched when IPv6 disappears
+// in-place on the same physical network).
+func CloseDirectIpv6Connections() int32 {
+	instanceMu.RLock()
+	tracker := mainTracker
+	pool := mainDirectIPv6Pool
+	instanceMu.RUnlock()
+	closed := 0
+	if tracker != nil {
+		closed += tracker.CloseDirectIPv6()
+	}
+	if pool != nil {
+		closed += pool.CloseAll()
+	}
+	return int32(closed)
 }
 
 // GetRecentLogsJson returns buffered log entries as a JSON array.

@@ -424,11 +424,22 @@ object SingBoxConfigBuilder {
             emptyList()
         }
 
+        val isRuleModeRouting = includeRemote && settings.enableDnsRouting && settings.outboundMode == OutboundMode.RULE
+        val hasGeoIpCnForEval = "geoip-cn" in availableRuleSets
+        val matchPrivateForEval = settings.bypassLanInCore
+        val useDirectEvalAlias = isRuleModeRouting && directIpv6Enabled && (hasGeoIpCnForEval || matchPrivateForEval)
+
         putJsonArray("servers") {
             if (includeRemote) {
                 add(parseDnsServer(settings.remoteDns, "dns-remote", detour = remoteDetourTag.ifBlank { "proxy" }))
             }
             add(parseDnsServer(settings.directDns, "dns-direct", detour = null))
+            if (useDirectEvalAlias) {
+                // Separate alias tag for unlisted-domain `evaluate` rules (shared pool in libcore)
+                // so IPv4-only dynamic gating never truncates unlisted IPv6-only overseas domains
+                // before they reach `dns-fakeip` / `dns-remote`.
+                add(parseDnsServer(settings.directDns, "dns-direct-eval", detour = null))
+            }
             extraNodeDnsServers.forEach { (tag, serverUrl) ->
                 add(parseDnsServer(serverUrl, tag, detour = null, bootstrapResolver = "dns-direct"))
             }
@@ -632,7 +643,7 @@ object SingBoxConfigBuilder {
                     dnsRuleObjects += buildJsonObject {
                         put("query_type", buildQueryTypeArray(directIpv6Enabled))
                         put("action", "evaluate")
-                        put("server", "dns-direct")
+                        put("server", if (useDirectEvalAlias) "dns-direct-eval" else "dns-direct")
                         put("timeout", "2s")
                     }
                     if (matchPrivate) {

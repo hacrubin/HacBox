@@ -3,6 +3,7 @@ package libcore
 import (
 	"context"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1227,6 +1228,1078 @@ func TestTunSubnetUDPPreMatch(t *testing.T) {
 		if got := router.PreMatch(metadata, nil).Action; got != tc.want {
 			t.Errorf("%s %s = %v, want %v", tc.network, tc.target, got, tc.want)
 		}
+	}
+}
+
+func TestResetNetworkClearsOptimisticDNSCacheAndPreservesFakeIP(t *testing.T) {
+	_ = setupTempDirs(t)
+
+	var answerOctet atomic.Int32
+	answerOctet.Store(1)
+	var queryCount atomic.Int32
+
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	server := &mDNS.Server{
+		PacketConn:        listener,
+		NotifyStartedFunc: func() { close(ready) },
+		Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, query *mDNS.Msg) {
+			queryCount.Add(1)
+			response := new(mDNS.Msg).SetReply(query)
+			if len(query.Question) > 0 && query.Question[0].Qtype == mDNS.TypeA {
+				response.Answer = []mDNS.RR{&mDNS.A{
+					Hdr: mDNS.RR_Header{Name: query.Question[0].Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 300},
+					A:   net.IPv4(198, 51, 100, byte(answerOctet.Load())),
+				}}
+			}
+			_ = w.WriteMsg(response)
+		}),
+	}
+	go server.ActivateAndServe()
+	<-ready
+	t.Cleanup(func() { _ = server.Shutdown() })
+
+	udpAddr := listener.LocalAddr().(*net.UDPAddr)
+	cfg := fmt.Sprintf(`{
+		"log": {"level": "error"},
+		"dns": {
+			"servers": [
+				{"type": "udp", "tag": "dns-direct", "server": "127.0.0.1", "server_port": %d},
+				{"type": "fakeip", "tag": "dns-fakeip", "inet4_range": "198.18.0.0/15"}
+			],
+			"rules": [
+				{"domain_suffix": ["domestic.example"], "server": "dns-direct"},
+				{"query_type": ["A"], "server": "dns-fakeip"}
+			],
+			"final": "dns-direct",
+			"strategy": "ipv4_only",
+			"optimistic": true
+		},
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct"},
+		"experimental": {
+			"cache_file": {"enabled": true, "store_fakeip": true}
+		}
+	}`, udpAddr.Port)
+
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = Stop() })
+
+	router := service.FromContext[adapter.DNSRouter](mainCtx)
+	if router == nil {
+		t.Fatal("DNSRouter missing from mainCtx")
+	}
+
+	exchangeA := func(domain string) netip.Addr {
+		t.Helper()
+		q := new(mDNS.Msg)
+		q.SetQuestion(mDNS.Fqdn(domain), mDNS.TypeA)
+		resp, err := router.Exchange(context.Background(), q, adapter.DNSQueryOptions{})
+		if err != nil {
+			t.Fatalf("Exchange(%s): %v", domain, err)
+		}
+		for _, rr := range resp.Answer {
+			if a, ok := rr.(*mDNS.A); ok {
+				if addr, ok := netip.AddrFromSlice(a.A.To4()); ok {
+					return addr
+				}
+			}
+		}
+		t.Fatalf("Exchange(%s) returned no A record: %v", domain, resp.Answer)
+		return netip.Addr{}
+	}
+
+	// 1. First domestic query caches 198.51.100.1 (TTL=300s, optimistic=true).
+	if got := exchangeA("api.domestic.example"); got.String() != "198.51.100.1" {
+		t.Fatalf("first domestic lookup = %s; want 198.51.100.1", got)
+	}
+	if got := queryCount.Load(); got != 1 {
+		t.Fatalf("queryCount after first lookup = %d, want 1", got)
+	}
+
+	// Also allocate a FakeIP mapping for an overseas domain before ResetNetwork.
+	fake1 := exchangeA("overseas.example")
+	if !netip.MustParsePrefix("198.18.0.0/15").Contains(fake1) {
+		t.Fatalf("first fakeip lookup = %s; want 198.18.0.0/15", fake1)
+	}
+
+	// 2. Upstream changes answer (simulating ISP/CDN change after Wi-Fi -> 5G switch).
+	// Before ResetNetwork(), optimistic RAM cache still serves 198.51.100.1 without hitting server.
+	answerOctet.Store(2)
+	if got := exchangeA("api.domestic.example"); got.String() != "198.51.100.1" {
+		t.Fatalf("cached lookup before ResetNetwork = %s; want 198.51.100.1", got)
+	}
+	if got := queryCount.Load(); got != 1 {
+		t.Fatalf("queryCount while cached = %d, want 1", got)
+	}
+
+	// 3. ResetNetwork() must clear RAM DNS cache so domestic lookup refreshes to 198.51.100.2,
+	// while preserving the FakeIP bbolt mapping for overseas.example!
+	ResetNetwork()
+
+	if got := exchangeA("api.domestic.example"); got.String() != "198.51.100.2" {
+		t.Fatalf("post-ResetNetwork domestic lookup = %s; want 198.51.100.2", got)
+	}
+	if got := queryCount.Load(); got < 2 {
+		t.Fatalf("queryCount after ResetNetwork = %d, want >= 2", got)
+	}
+
+	if fake2 := exchangeA("overseas.example"); fake2 != fake1 {
+		t.Fatalf("post-ResetNetwork fakeip lookup = %s; want preserved %s", fake2, fake1)
+	}
+}
+
+func TestDynamicDirectIPv6HotSwitchWithoutRestart(t *testing.T) {
+	_ = setupTempDirs(t)
+	SetDirectIpv6Enabled(true)
+	t.Cleanup(func() { SetDirectIpv6Enabled(true) })
+
+	var aaaaHits atomic.Int32
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	server := &mDNS.Server{
+		PacketConn:        listener,
+		NotifyStartedFunc: func() { close(ready) },
+		Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, query *mDNS.Msg) {
+			resp := new(mDNS.Msg).SetReply(query)
+			if len(query.Question) > 0 {
+				q := query.Question[0]
+				switch q.Qtype {
+				case mDNS.TypeA:
+					resp.Answer = []mDNS.RR{&mDNS.A{
+						Hdr: mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 300},
+						A:   net.IPv4(198, 51, 100, 10),
+					}}
+				case mDNS.TypeAAAA:
+					aaaaHits.Add(1)
+					resp.Answer = []mDNS.RR{&mDNS.AAAA{
+						Hdr:  mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 300},
+						AAAA: net.ParseIP("2001:db8::10"),
+					}}
+				case mDNS.TypeHTTPS:
+					resp.Answer = []mDNS.RR{&mDNS.HTTPS{
+						SVCB: mDNS.SVCB{
+							Hdr:      mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeHTTPS, Class: mDNS.ClassINET, Ttl: 300},
+							Priority: 1,
+							Target:   ".",
+							Value: []mDNS.SVCBKeyValue{
+								&mDNS.SVCBIPv6Hint{Hint: []net.IP{net.ParseIP("2001:db8::10")}},
+							},
+						},
+					}}
+				}
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go server.ActivateAndServe()
+	<-ready
+	t.Cleanup(func() { _ = server.Shutdown() })
+
+	udpAddr := listener.LocalAddr().(*net.UDPAddr)
+	cfg := fmt.Sprintf(`{
+		"log": {"level": "error"},
+		"dns": {
+			"servers": [
+				{"type": "udp", "tag": "dns-direct", "server": "127.0.0.1", "server_port": %d},
+				{"type": "udp", "tag": "dns-remote", "server": "127.0.0.1", "server_port": %d}
+			],
+			"rules": [
+				{"domain_suffix": ["domestic.example"], "server": "dns-direct"},
+				{"domain_suffix": ["overseas.example"], "server": "dns-remote"}
+			],
+			"final": "dns-direct",
+			"optimistic": true
+		},
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct"}
+	}`, udpAddr.Port, udpAddr.Port)
+
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = Stop() })
+
+	router := service.FromContext[adapter.DNSRouter](mainCtx)
+	exchange := func(domain string, qtype uint16) *mDNS.Msg {
+		t.Helper()
+		q := new(mDNS.Msg)
+		q.SetQuestion(mDNS.Fqdn(domain), qtype)
+		resp, err := router.Exchange(context.Background(), q, adapter.DNSQueryOptions{})
+		if err != nil {
+			t.Fatalf("Exchange(%s, %d): %v", domain, qtype, err)
+		}
+		return resp
+	}
+
+	// 1. Dual-stack Wi-Fi (directIPv6=true): domestic A, AAAA, and HTTPS all resolve.
+	if resp := exchange("app.domestic.example", mDNS.TypeAAAA); len(resp.Answer) != 1 {
+		t.Fatalf("directIPv6=true AAAA answers = %d, want 1", len(resp.Answer))
+	}
+	if resp := exchange("app.domestic.example", mDNS.TypeHTTPS); len(resp.Answer) != 1 {
+		t.Fatalf("directIPv6=true HTTPS answers = %d, want 1", len(resp.Answer))
+	}
+	hitsAfterEnable := aaaaHits.Load()
+
+	// 2. Seamless switch to IPv4-only 5G (directIPv6=false, NO restart!):
+	// domestic AAAA returns 0ms empty NOERROR without querying upstream;
+	// domestic HTTPS preserves service discovery while stripping ipv6hint;
+	// domestic A & remote AAAA still work.
+	SetDirectIpv6Enabled(false)
+	if resp := exchange("app.domestic.example", mDNS.TypeAAAA); resp.Rcode != mDNS.RcodeSuccess || len(resp.Answer) != 0 {
+		t.Fatalf("directIPv6=false domestic AAAA = rcode %d answers %d, want NOERROR with 0 answers", resp.Rcode, len(resp.Answer))
+	}
+	httpsResp := exchange("app.domestic.example", mDNS.TypeHTTPS)
+	if httpsResp.Rcode != mDNS.RcodeSuccess || len(httpsResp.Answer) != 1 {
+		t.Fatalf("directIPv6=false domestic HTTPS = rcode %d answers %d, want NOERROR with 1 sanitized HTTPS RR", httpsResp.Rcode, len(httpsResp.Answer))
+	}
+	if hrr, ok := httpsResp.Answer[0].(*mDNS.HTTPS); !ok {
+		t.Fatalf("directIPv6=false domestic HTTPS answer type = %T, want *dns.HTTPS", httpsResp.Answer[0])
+	} else {
+		for _, kv := range hrr.Value {
+			if _, isV6Hint := kv.(*mDNS.SVCBIPv6Hint); isV6Hint {
+				t.Fatalf("directIPv6=false domestic HTTPS still contained ipv6hint: %v", hrr)
+			}
+		}
+	}
+	if aaaaHits.Load() != hitsAfterEnable {
+		t.Fatalf("upstream AAAA hit while directIPv6=false: got %d, want %d", aaaaHits.Load(), hitsAfterEnable)
+	}
+	if resp := exchange("app.domestic.example", mDNS.TypeA); len(resp.Answer) != 1 {
+		t.Fatalf("directIPv6=false domestic A answers = %d, want 1", len(resp.Answer))
+	}
+	if resp := exchange("app.overseas.example", mDNS.TypeAAAA); len(resp.Answer) != 1 {
+		t.Fatalf("directIPv6=false remote AAAA answers = %d, want 1 (remote must stay unaffected)", len(resp.Answer))
+	}
+
+	// 3. Seamless switch back to dual-stack Wi-Fi (directIPv6=true, NO restart!):
+	// domestic AAAA immediately resolves again, and HTTPS ipv6hint is restored.
+	SetDirectIpv6Enabled(true)
+	if resp := exchange("app.domestic.example", mDNS.TypeAAAA); len(resp.Answer) != 1 {
+		t.Fatalf("re-enabled directIPv6=true AAAA answers = %d, want 1", len(resp.Answer))
+	}
+	if reHttps := exchange("app.domestic.example", mDNS.TypeHTTPS); len(reHttps.Answer) != 1 {
+		t.Fatalf("re-enabled directIPv6=true HTTPS answers = %d, want 1", len(reHttps.Answer))
+	} else if hrr, ok := reHttps.Answer[0].(*mDNS.HTTPS); !ok || len(hrr.Value) != 1 {
+		t.Fatalf("re-enabled directIPv6=true HTTPS did not restore ipv6hint: %v", reHttps.Answer[0])
+	}
+}
+
+func TestAdaptiveDirectIPv6EvalFallbackAndProbeIsolation(t *testing.T) {
+	_ = setupTempDirs(t)
+	SetDirectIpv6Enabled(true)
+	t.Cleanup(func() { SetDirectIpv6Enabled(true) })
+
+	// Direct mock DNS: domestic A/AAAA, empty NOERROR for unlisted IPv4-only CN, and unreachable AAAA for unlisted overseas.
+	directLn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	directReady := make(chan struct{})
+	directSrv := &mDNS.Server{
+		PacketConn:        directLn,
+		NotifyStartedFunc: func() { close(directReady) },
+		Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, query *mDNS.Msg) {
+			resp := new(mDNS.Msg).SetReply(query)
+			if len(query.Question) > 0 {
+				q := query.Question[0]
+				switch q.Qtype {
+				case mDNS.TypeA:
+					resp.Answer = []mDNS.RR{&mDNS.A{
+						Hdr: mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 300},
+						A:   net.IPv4(198, 51, 100, 20),
+					}}
+				case mDNS.TypeAAAA:
+					if q.Name != "ipv4only-cn.unlisted.example." {
+						resp.Answer = []mDNS.RR{&mDNS.AAAA{
+							Hdr:  mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 300},
+							AAAA: net.ParseIP("2001:db8:1::20"),
+						}}
+					}
+				}
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go directSrv.ActivateAndServe()
+	<-directReady
+	t.Cleanup(func() { _ = directSrv.Shutdown() })
+
+	// Remote mock DNS: returns proxied IPv6 record 2001:db8:99::99 for unlisted overseas AAAA.
+	remoteLn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteReady := make(chan struct{})
+	remoteSrv := &mDNS.Server{
+		PacketConn:        remoteLn,
+		NotifyStartedFunc: func() { close(remoteReady) },
+		Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, query *mDNS.Msg) {
+			resp := new(mDNS.Msg).SetReply(query)
+			if len(query.Question) > 0 && query.Question[0].Qtype == mDNS.TypeAAAA {
+				resp.Answer = []mDNS.RR{&mDNS.AAAA{
+					Hdr:  mDNS.RR_Header{Name: query.Question[0].Name, Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 300},
+					AAAA: net.ParseIP("2001:db8:99::99"),
+				}}
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go remoteSrv.ActivateAndServe()
+	<-remoteReady
+	t.Cleanup(func() { _ = remoteSrv.Shutdown() })
+
+	directPort := directLn.LocalAddr().(*net.UDPAddr).Port
+	remotePort := remoteLn.LocalAddr().(*net.UDPAddr).Port
+	cfg := fmt.Sprintf(`{
+		"log": {"level": "error"},
+		"dns": {
+			"servers": [
+				{"type": "udp", "tag": "dns-direct", "server": "127.0.0.1", "server_port": %d},
+				{"type": "udp", "tag": "dns-direct-eval", "server": "127.0.0.1", "server_port": %d},
+				{"type": "udp", "tag": "dns-remote", "server": "127.0.0.1", "server_port": %d}
+			],
+			"rules": [
+				{"domain_suffix": ["domestic.example"], "server": "dns-direct"},
+				{"query_type": ["A", "AAAA"], "action": "evaluate", "server": "dns-direct-eval", "timeout": "2s"},
+				{"match_response": true, "ip_is_private": true, "action": "respond"},
+				{
+					"type": "logical",
+					"mode": "and",
+					"rules": [
+						{"query_type": ["AAAA"]},
+						{"match_response": true, "response_rcode": "NOERROR"},
+						{"match_response": true, "ip_accept_any": true, "invert": true}
+					],
+					"action": "respond"
+				}
+			],
+			"final": "dns-remote",
+			"optimistic": true
+		},
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct"}
+	}`, directPort, directPort, remotePort)
+
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	router := service.FromContext[adapter.DNSRouter](mainCtx)
+
+	exchangeAAAA := func(domain string) *mDNS.Msg {
+		t.Helper()
+		q := new(mDNS.Msg)
+		q.SetQuestion(mDNS.Fqdn(domain), mDNS.TypeAAAA)
+		resp, err := router.Exchange(context.Background(), q, adapter.DNSQueryOptions{})
+		if err != nil {
+			t.Fatalf("Exchange(%s): %v", domain, err)
+		}
+		return resp
+	}
+
+	// On IPv4-only physical network (directIPv6=false):
+	// 1. Known domestic AAAA is fast-suppressed with empty NOERROR.
+	// 2. Unlisted overseas domain AAAA MUST NOT be swallowed by the empty-NOERROR evaluate guard;
+	//    it must fall through dns-direct-eval (REFUSED) to dns-remote and receive 2001:db8:99::99!
+	SetDirectIpv6Enabled(false)
+	domResp := exchangeAAAA("cdn.domestic.example")
+	if domResp.Rcode != mDNS.RcodeSuccess || len(domResp.Answer) != 0 {
+		t.Fatalf("domestic AAAA while directIPv6=false = rcode %d answers %d, want NOERROR/0", domResp.Rcode, len(domResp.Answer))
+	}
+	overseasResp := exchangeAAAA("ipv6only.unlisted.example")
+	if overseasResp.Rcode != mDNS.RcodeSuccess || len(overseasResp.Answer) != 1 {
+		t.Fatalf("unlisted overseas AAAA while directIPv6=false = rcode %d answers %d, want NOERROR/1 from dns-remote", overseasResp.Rcode, len(overseasResp.Answer))
+	}
+	if aaaa, ok := overseasResp.Answer[0].(*mDNS.AAAA); !ok || aaaa.AAAA.String() != "2001:db8:99::99" {
+		t.Fatalf("unlisted overseas AAAA = %v, want 2001:db8:99::99", overseasResp.Answer[0])
+	}
+
+	// 3. Offline/probe UrlTest uses newBaseContext() (adaptive direct IPv6 registry disabled) so it
+	//    must NOT inherit directIPv6Enabled=false even while VPN is paused or stopped!
+	probeCtx := newBaseContext()
+	probeReg := service.FromContext[adapter.DNSTransportRegistry](probeCtx)
+	if _, wrapped := probeReg.(*adaptiveDirectIPv6Registry); wrapped {
+		t.Fatal("newBaseContext() must not wrap DNSTransportRegistry with adaptiveDirectIPv6Registry")
+	}
+
+	// 4. Stop() must reset directIPv6Enabled back to true so future state starts clean.
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !IsDirectIpv6Enabled() {
+		t.Fatal("Stop() must reset directIPv6Enabled to true")
+	}
+}
+
+type stubCloser struct {
+	closed atomic.Bool
+}
+
+func (s *stubCloser) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func TestCloseDirectIpv6ConnectionsLeavesIpv4AndProxyIntact(t *testing.T) {
+	tr := newTrafficTracker(nil)
+
+	directV4Closer := &stubCloser{}
+	directV6Closer := &stubCloser{}
+	directDomainV6Closer := &stubCloser{}
+	proxyV6Closer := &stubCloser{}
+
+	directV4 := &trackedConnection{
+		id:          "dv4",
+		network:     "tcp",
+		outbound:    "direct",
+		isDirect:    true,
+		srcAddr:     netip.MustParseAddrPort("172.19.0.1:40001"),
+		origDstAddr: netip.MustParseAddrPort("198.51.100.1:443"),
+		destination: "198.51.100.1:443",
+		upload:      new(atomic.Int64),
+		download:    new(atomic.Int64),
+		closer:      directV4Closer,
+	}
+	directV6 := &trackedConnection{
+		id:          "dv6",
+		network:     "tcp",
+		outbound:    "direct",
+		isDirect:    true,
+		srcAddr:     netip.MustParseAddrPort("[fdfe:dcba:9876::1]:40002"),
+		origDstAddr: netip.MustParseAddrPort("[2001:db8::1]:443"),
+		destination: "[2001:db8::1]:443",
+		upload:      new(atomic.Int64),
+		download:    new(atomic.Int64),
+		closer:      directV6Closer,
+	}
+	directV4FromV6InboundCloser := &stubCloser{}
+	directV4FromV6Inbound := &trackedConnection{
+		id:          "dv4v6in",
+		network:     "tcp",
+		outbound:    "direct",
+		isDirect:    true,
+		srcAddr:     netip.MustParseAddrPort("[::1]:40005"),
+		origDstAddr: netip.MustParseAddrPort("198.51.100.2:443"),
+		destination: "198.51.100.2:443",
+		upload:      new(atomic.Int64),
+		download:    new(atomic.Int64),
+		closer:      directV4FromV6InboundCloser,
+	}
+	directV4FromV6Inbound.remoteFamily.Store(4)
+	directDomainV6 := &trackedConnection{
+		id:          "ddv6",
+		network:     "tcp",
+		outbound:    "direct",
+		isDirect:    true,
+		srcAddr:     netip.MustParseAddrPort("127.0.0.1:40003"),
+		destination: "example.cn:443",
+		upload:      new(atomic.Int64),
+		download:    new(atomic.Int64),
+		closer:      directDomainV6Closer,
+	}
+	directDomainV6.remoteFamily.Store(6)
+	proxyV6 := &trackedConnection{
+		id:          "pv6",
+		network:     "tcp",
+		outbound:    "proxy",
+		isDirect:    false,
+		srcAddr:     netip.MustParseAddrPort("[fdfe:dcba:9876::1]:40004"),
+		origDstAddr: netip.MustParseAddrPort("[2001:db8::3]:443"),
+		destination: "[2001:db8::3]:443",
+		upload:      new(atomic.Int64),
+		download:    new(atomic.Int64),
+		closer:      proxyV6Closer,
+	}
+	tr.addEntry(directV4)
+	tr.addEntry(directV4FromV6Inbound)
+	tr.addEntry(directV6)
+	tr.addEntry(directDomainV6)
+	tr.addEntry(proxyV6)
+
+	closed := tr.CloseDirectIPv6()
+	if closed != 2 {
+		t.Fatalf("CloseDirectIPv6 closed = %d, want 2", closed)
+	}
+	if !directV6Closer.closed.Load() || !directDomainV6Closer.closed.Load() {
+		t.Fatal("expected both direct IPv6 connections to be closed")
+	}
+	if directV4Closer.closed.Load() || directV4FromV6InboundCloser.closed.Load() {
+		t.Fatal("healthy direct IPv4 connections (including from [::1] inbound) must NOT be closed when IPv6 drops")
+	}
+	if proxyV6Closer.closed.Load() {
+		t.Fatal("proxied IPv6 connection must NOT be closed when direct IPv6 drops")
+	}
+	if tr.Count() != 3 {
+		t.Fatalf("remaining tracked connections = %d, want 3", tr.Count())
+	}
+}
+
+func startTCPEchoServer(t *testing.T, network, addr string) (int, func()) {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		t.Skipf("loopback listener %s/%s unavailable: %v", network, addr, err)
+	}
+	var wg sync.WaitGroup
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port, func() {
+		_ = ln.Close()
+		wg.Wait()
+	}
+}
+
+func dialSocks5Target(t *testing.T, proxyAddr string, dstHost string, dstPort int) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial mixed proxy %s: %v", proxyAddr, err)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		_ = c.Close()
+		t.Fatalf("socks5 greeting write: %v", err)
+	}
+	var greetResp [2]byte
+	if _, err := io.ReadFull(c, greetResp[:]); err != nil || greetResp[0] != 0x05 || greetResp[1] != 0x00 {
+		_ = c.Close()
+		t.Fatalf("socks5 greeting resp=%v err=%v", greetResp, err)
+	}
+	req := []byte{0x05, 0x01, 0x00}
+	if ip := net.ParseIP(dstHost); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			req = append(req, 0x01)
+			req = append(req, ip4...)
+		} else {
+			req = append(req, 0x04)
+			req = append(req, ip.To16()...)
+		}
+	} else {
+		req = append(req, 0x03, byte(len(dstHost)))
+		req = append(req, []byte(dstHost)...)
+	}
+	var portBuf [2]byte
+	binary.BigEndian.PutUint16(portBuf[:], uint16(dstPort))
+	req = append(req, portBuf[:]...)
+	if _, err := c.Write(req); err != nil {
+		_ = c.Close()
+		t.Fatalf("socks5 connect write: %v", err)
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil || hdr[1] != 0x00 {
+		_ = c.Close()
+		t.Fatalf("socks5 connect hdr=%v err=%v", hdr, err)
+	}
+	switch hdr[3] {
+	case 0x01:
+		var discard [6]byte
+		_, _ = io.ReadFull(c, discard[:])
+	case 0x04:
+		var discard [18]byte
+		_, _ = io.ReadFull(c, discard[:])
+	case 0x03:
+		var l [1]byte
+		_, _ = io.ReadFull(c, l[:])
+		discard := make([]byte, int(l[0])+2)
+		_, _ = io.ReadFull(c, discard)
+	}
+	_ = c.SetDeadline(time.Time{})
+	return c
+}
+
+func TestCloseDirectIpv6RealDualStackLoopback(t *testing.T) {
+	_ = setupTempDirs(t)
+	t.Cleanup(func() {
+		_ = Stop()
+		SetDirectIpv6Enabled(true)
+	})
+
+	v4Port, stopV4 := startTCPEchoServer(t, "tcp4", "127.0.0.1:0")
+	defer stopV4()
+	v6Port, stopV6 := startTCPEchoServer(t, "tcp6", "[::1]:0")
+	defer stopV6()
+
+	// Find a dual-stack free TCP port for mixed inbound on "::".
+	probeLn, err := net.Listen("tcp", "[::]:0")
+	if err != nil {
+		t.Skipf("dual-stack [::] listen unavailable: %v", err)
+	}
+	mixedPort := probeLn.Addr().(*net.TCPAddr).Port
+	_ = probeLn.Close()
+
+	// Local mock DNS mapping v6only.direct.test -> ::1 so FQDN outbound resolves to IPv6.
+	dnsLn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsReady := make(chan struct{})
+	dnsSrv := &mDNS.Server{
+		PacketConn:        dnsLn,
+		NotifyStartedFunc: func() { close(dnsReady) },
+		Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, query *mDNS.Msg) {
+			resp := new(mDNS.Msg).SetReply(query)
+			if len(query.Question) > 0 && query.Question[0].Qtype == mDNS.TypeAAAA &&
+				query.Question[0].Name == "v6only.direct.test." {
+				resp.Answer = []mDNS.RR{&mDNS.AAAA{
+					Hdr:  mDNS.RR_Header{Name: query.Question[0].Name, Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 60},
+					AAAA: net.ParseIP("::1"),
+				}}
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go dnsSrv.ActivateAndServe()
+	<-dnsReady
+	t.Cleanup(func() { _ = dnsSrv.Shutdown() })
+
+	cfg := fmt.Sprintf(`{
+		"log": {"level": "error"},
+		"dns": {
+			"servers": [{"type": "udp", "tag": "dns-direct", "server": "127.0.0.1", "server_port": %d}],
+			"final": "dns-direct"
+		},
+		"inbounds": [
+			{"type": "mixed", "tag": "mixed-in", "listen": "::", "listen_port": %d}
+		],
+		"outbounds": [
+			{"type": "direct", "tag": "direct"}
+		],
+		"route": {
+			"default_domain_resolver": "dns-direct",
+			"final": "direct"
+		}
+	}`, dnsLn.LocalAddr().(*net.UDPAddr).Port, mixedPort)
+
+	SetDirectIpv6Enabled(true)
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Stream A: client enters via IPv6 inbound ([::1]) -> dials real IPv4 outbound (127.0.0.1:v4Port).
+	streamV4FromV6In := dialSocks5Target(t, fmt.Sprintf("[::1]:%d", mixedPort), "127.0.0.1", v4Port)
+	defer streamV4FromV6In.Close()
+	// Stream B: client enters via IPv4 inbound (127.0.0.1) -> dials FQDN resolving to IPv6 outbound ([::1]:v6Port).
+	streamV6FromV4In := dialSocks5Target(t, fmt.Sprintf("127.0.0.1:%d", mixedPort), "v6only.direct.test", v6Port)
+	defer streamV6FromV4In.Close()
+
+	assertEcho := func(c net.Conn, payload string) error {
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		defer c.SetDeadline(time.Time{})
+		if _, err := c.Write([]byte(payload)); err != nil {
+			return err
+		}
+		buf := make([]byte, len(payload))
+		_, err := io.ReadFull(c, buf)
+		if err != nil {
+			return err
+		}
+		if string(buf) != payload {
+			return fmt.Errorf("got %q, want %q", string(buf), payload)
+		}
+		return nil
+	}
+
+	if err := assertEcho(streamV4FromV6In, "ping-v4"); err != nil {
+		t.Fatalf("initial echo on IPv6-in -> IPv4-out failed: %v", err)
+	}
+	if err := assertEcho(streamV6FromV4In, "ping-v6"); err != nil {
+		t.Fatalf("initial echo on IPv4-in -> FQDN-IPv6-out failed: %v", err)
+	}
+
+	// Drop direct IPv6 connections only.
+	CloseDirectIpv6Connections()
+
+	// Stream B (real outbound IPv6 via domain) MUST be closed immediately.
+	_ = streamV6FromV4In.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var probeBuf [16]byte
+	if n, err := streamV6FromV4In.Read(probeBuf[:]); err == nil {
+		t.Fatalf("expected IPv4-in -> FQDN-IPv6-out stream to close, but Read returned %d bytes with nil error", n)
+	}
+
+	// Stream A (real outbound IPv4 from [::1] inbound) MUST remain completely alive!
+	if err := assertEcho(streamV4FromV6In, "still-alive-v4"); err != nil {
+		t.Fatalf("IPv6-in -> IPv4-out stream was falsely killed by CloseDirectIpv6Connections: %v", err)
+	}
+
+	// Reloading via Start() must preserve directIPv6Enabled=false; only Stop() resets to true.
+	SetDirectIpv6Enabled(false)
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("reload Start: %v", err)
+	}
+	if IsDirectIpv6Enabled() {
+		t.Fatal("Start() reload must preserve directIPv6Enabled=false")
+	}
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !IsDirectIpv6Enabled() {
+		t.Fatal("Stop() must reset directIPv6Enabled=true")
+	}
+}
+
+func TestAdaptiveDirectIPv6PreservesHTTPSServiceDiscoveryOnPhysicalAndDirectDNS(t *testing.T) {
+	_ = setupTempDirs(t)
+	t.Cleanup(func() {
+		_ = Stop()
+		SetDirectIpv6Enabled(true)
+	})
+
+	dnsLn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsReady := make(chan struct{})
+	dnsSrv := &mDNS.Server{
+		PacketConn:        dnsLn,
+		NotifyStartedFunc: func() { close(dnsReady) },
+		Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, query *mDNS.Msg) {
+			resp := new(mDNS.Msg).SetReply(query)
+			if len(query.Question) > 0 {
+				q := query.Question[0]
+				switch q.Qtype {
+				case mDNS.TypeHTTPS:
+					resp.AuthenticatedData = true
+					resp.Answer = []mDNS.RR{
+						&mDNS.HTTPS{
+							SVCB: mDNS.SVCB{
+								Hdr:      mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeHTTPS, Class: mDNS.ClassINET, Ttl: 300},
+								Priority: 1,
+								Target:   ".",
+								Value: []mDNS.SVCBKeyValue{
+									&mDNS.SVCBMandatory{Code: []mDNS.SVCBKey{mDNS.SVCB_ALPN, mDNS.SVCB_IPV6HINT}},
+									&mDNS.SVCBAlpn{Alpn: []string{"h3", "h2"}},
+									&mDNS.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("198.51.100.10")}},
+									&mDNS.SVCBIPv6Hint{Hint: []net.IP{net.ParseIP("2001:db8::10")}},
+								},
+							},
+						},
+						&mDNS.RRSIG{
+							Hdr:         mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeRRSIG, Class: mDNS.ClassINET, Ttl: 300},
+							TypeCovered: mDNS.TypeHTTPS,
+							Algorithm:   13,
+							Labels:      3,
+							OrigTtl:     300,
+							Expiration:  2000000000,
+							Inception:   1700000000,
+							KeyTag:      12345,
+							SignerName:  "example.",
+							Signature:   "AAAA",
+						},
+					}
+					resp.Extra = []mDNS.RR{
+						&mDNS.A{
+							Hdr: mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 300},
+							A:   net.ParseIP("198.51.100.10"),
+						},
+						&mDNS.RRSIG{
+							Hdr:         mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeRRSIG, Class: mDNS.ClassINET, Ttl: 300},
+							TypeCovered: mDNS.TypeA,
+							Algorithm:   13,
+							Labels:      3,
+							OrigTtl:     300,
+							Expiration:  2000000000,
+							Inception:   1700000000,
+							KeyTag:      12345,
+							SignerName:  "example.",
+							Signature:   "BBBB",
+						},
+						&mDNS.AAAA{
+							Hdr:  mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 300},
+							AAAA: net.ParseIP("2001:db8::10"),
+						},
+						&mDNS.RRSIG{
+							Hdr:         mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeRRSIG, Class: mDNS.ClassINET, Ttl: 300},
+							TypeCovered: mDNS.TypeAAAA,
+							Algorithm:   13,
+							Labels:      3,
+							OrigTtl:     300,
+							Expiration:  2000000000,
+							Inception:   1700000000,
+							KeyTag:      12345,
+							SignerName:  "example.",
+							Signature:   "CCCC",
+						},
+					}
+				case mDNS.TypeAAAA:
+					resp.Answer = []mDNS.RR{&mDNS.AAAA{
+						Hdr:  mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 300},
+						AAAA: net.ParseIP("2001:db8::10"),
+					}}
+				}
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go dnsSrv.ActivateAndServe()
+	<-dnsReady
+	t.Cleanup(func() { _ = dnsSrv.Shutdown() })
+
+	dnsPort := dnsLn.LocalAddr().(*net.UDPAddr).Port
+	cfg := fmt.Sprintf(`{
+		"log": {"level": "error"},
+		"dns": {
+			"servers": [
+				{"type": "udp", "tag": "dns-physical", "server": "127.0.0.1", "server_port": %d},
+				{"type": "udp", "tag": "dns-direct", "server": "127.0.0.1", "server_port": %d}
+			],
+			"rules": [
+				{"domain_suffix": ["phys.example"], "server": "dns-physical"},
+				{"domain_suffix": ["direct.example"], "server": "dns-direct"}
+			],
+			"final": "dns-direct"
+		},
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct"}
+	}`, dnsPort, dnsPort)
+
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	router := service.FromContext[adapter.DNSRouter](mainCtx)
+	SetDirectIpv6Enabled(false)
+
+	for _, domain := range []string{"app.phys.example", "app.direct.example"} {
+		// HTTPS must still be returned with alpn + ipv4hint intact and ONLY ipv6hint / Extra AAAA stripped.
+		q := new(mDNS.Msg)
+		q.SetQuestion(mDNS.Fqdn(domain), mDNS.TypeHTTPS)
+		resp, err := router.Exchange(context.Background(), q, adapter.DNSQueryOptions{})
+		if err != nil {
+			t.Fatalf("HTTPS Exchange(%s): %v", domain, err)
+		}
+		if resp.AuthenticatedData {
+			t.Fatalf("HTTPS(%s) still had AD=true after ipv6hint rewrite", domain)
+		}
+		if resp.Rcode != mDNS.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("HTTPS(%s) = rcode %d answers %d, want NOERROR/1 (RRSIG over modified HTTPS must be stripped)", domain, resp.Rcode, len(resp.Answer))
+		}
+		httpsRR, ok := resp.Answer[0].(*mDNS.HTTPS)
+		if !ok {
+			t.Fatalf("HTTPS(%s) answer type = %T, want *dns.HTTPS", domain, resp.Answer[0])
+		}
+		var sawAlpn, sawV4Hint, sawV6Hint, sawMandAlpn, sawMandV6 bool
+		for _, kv := range httpsRR.Value {
+			switch v := kv.(type) {
+			case *mDNS.SVCBAlpn:
+				sawAlpn = len(v.Alpn) == 2 && v.Alpn[0] == "h3" && v.Alpn[1] == "h2"
+			case *mDNS.SVCBIPv4Hint:
+				sawV4Hint = len(v.Hint) == 1 && v.Hint[0].String() == "198.51.100.10"
+			case *mDNS.SVCBIPv6Hint:
+				sawV6Hint = true
+			case *mDNS.SVCBMandatory:
+				for _, code := range v.Code {
+					if code == mDNS.SVCB_ALPN {
+						sawMandAlpn = true
+					}
+					if code == mDNS.SVCB_IPV6HINT {
+						sawMandV6 = true
+					}
+				}
+			}
+		}
+		if !sawAlpn || !sawV4Hint || sawV6Hint || !sawMandAlpn || sawMandV6 {
+			t.Fatalf("HTTPS(%s) sanitization mismatch: alpn=%v v4hint=%v v6hint=%v mandAlpn=%v mandV6=%v",
+				domain, sawAlpn, sawV4Hint, sawV6Hint, sawMandAlpn, sawMandV6)
+		}
+		var sawExtraARRSIG bool
+		for _, rr := range resp.Extra {
+			if _, isAAAA := rr.(*mDNS.AAAA); isAAAA {
+				t.Fatalf("HTTPS(%s) Extra still contained AAAA glue: %v", domain, rr)
+			}
+			if sig, isSig := rr.(*mDNS.RRSIG); isSig {
+				if sig.TypeCovered == mDNS.TypeAAAA || sig.TypeCovered == mDNS.TypeHTTPS {
+					t.Fatalf("HTTPS(%s) Extra still contained RRSIG over modified RRset type=%d", domain, sig.TypeCovered)
+				}
+				if sig.TypeCovered == mDNS.TypeA {
+					sawExtraARRSIG = true
+				}
+			}
+		}
+		if !sawExtraARRSIG {
+			t.Fatalf("HTTPS(%s) Extra unexpectedly dropped RRSIG over unmodified A record", domain)
+		}
+
+		// Plain AAAA on both dns-physical and dns-direct must still return empty NOERROR.
+		q6 := new(mDNS.Msg)
+		q6.SetQuestion(mDNS.Fqdn(domain), mDNS.TypeAAAA)
+		r6, err := router.Exchange(context.Background(), q6, adapter.DNSQueryOptions{})
+		if err != nil {
+			t.Fatalf("AAAA Exchange(%s): %v", domain, err)
+		}
+		if r6.Rcode != mDNS.RcodeSuccess || len(r6.Answer) != 0 {
+			t.Fatalf("AAAA(%s) while directIPv6=false = rcode %d answers %d, want NOERROR/0", domain, r6.Rcode, len(r6.Answer))
+		}
+	}
+}
+
+func TestStripIPv6HintsPreservesUnmodifiedOwnerRRSIG(t *testing.T) {
+	// Alias-mode HTTPS in Answer is untouched; target-mode HTTPS + AAAA in Extra have IPv6 stripped.
+	msg := new(mDNS.Msg)
+	msg.SetQuestion("alias.direct.example.", mDNS.TypeHTTPS)
+	msg.Response = true
+	msg.AuthenticatedData = true
+	msg.Answer = []mDNS.RR{
+		&mDNS.HTTPS{
+			SVCB: mDNS.SVCB{
+				Hdr:      mDNS.RR_Header{Name: "alias.direct.example.", Rrtype: mDNS.TypeHTTPS, Class: mDNS.ClassINET, Ttl: 300},
+				Priority: 0,
+				Target:   "target.direct.example.",
+			},
+		},
+		&mDNS.RRSIG{
+			Hdr:         mDNS.RR_Header{Name: "alias.direct.example.", Rrtype: mDNS.TypeRRSIG, Class: mDNS.ClassINET, Ttl: 300},
+			TypeCovered: mDNS.TypeHTTPS,
+			Algorithm:   13,
+			Labels:      3,
+			OrigTtl:     300,
+			Expiration:  2000000000,
+			Inception:   1700000000,
+			KeyTag:      11111,
+			SignerName:  "example.",
+			Signature:   "ALIASHTTPS",
+		},
+	}
+	msg.Extra = []mDNS.RR{
+		&mDNS.HTTPS{
+			SVCB: mDNS.SVCB{
+				Hdr:      mDNS.RR_Header{Name: "target.direct.example.", Rrtype: mDNS.TypeHTTPS, Class: mDNS.ClassINET, Ttl: 300},
+				Priority: 1,
+				Target:   ".",
+				Value: []mDNS.SVCBKeyValue{
+					&mDNS.SVCBMandatory{Code: []mDNS.SVCBKey{mDNS.SVCB_ALPN, mDNS.SVCB_IPV6HINT}},
+					&mDNS.SVCBAlpn{Alpn: []string{"h3", "h2"}},
+					&mDNS.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("198.51.100.20")}},
+					&mDNS.SVCBIPv6Hint{Hint: []net.IP{net.ParseIP("2001:db8::20")}},
+				},
+			},
+		},
+		&mDNS.RRSIG{
+			// Mixed-case owner name ensures canonical case-insensitive RRset matching.
+			Hdr:         mDNS.RR_Header{Name: "Target.Direct.Example.", Rrtype: mDNS.TypeRRSIG, Class: mDNS.ClassINET, Ttl: 300},
+			TypeCovered: mDNS.TypeHTTPS,
+			Algorithm:   13,
+			Labels:      3,
+			OrigTtl:     300,
+			Expiration:  2000000000,
+			Inception:   1700000000,
+			KeyTag:      22222,
+			SignerName:  "example.",
+			Signature:   "TARGETHTTPS",
+		},
+		&mDNS.A{
+			Hdr: mDNS.RR_Header{Name: "target.direct.example.", Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 300},
+			A:   net.ParseIP("198.51.100.20"),
+		},
+		&mDNS.RRSIG{
+			Hdr:         mDNS.RR_Header{Name: "target.direct.example.", Rrtype: mDNS.TypeRRSIG, Class: mDNS.ClassINET, Ttl: 300},
+			TypeCovered: mDNS.TypeA,
+			Algorithm:   13,
+			Labels:      3,
+			OrigTtl:     300,
+			Expiration:  2000000000,
+			Inception:   1700000000,
+			KeyTag:      33333,
+			SignerName:  "example.",
+			Signature:   "TARGETA",
+		},
+		&mDNS.AAAA{
+			Hdr:  mDNS.RR_Header{Name: "target.direct.example.", Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 300},
+			AAAA: net.ParseIP("2001:db8::20"),
+		},
+		&mDNS.RRSIG{
+			Hdr:         mDNS.RR_Header{Name: "target.direct.example.", Rrtype: mDNS.TypeRRSIG, Class: mDNS.ClassINET, Ttl: 300},
+			TypeCovered: mDNS.TypeAAAA,
+			Algorithm:   13,
+			Labels:      3,
+			OrigTtl:     300,
+			Expiration:  2000000000,
+			Inception:   1700000000,
+			KeyTag:      44444,
+			SignerName:  "example.",
+			Signature:   "TARGETAAAA",
+		},
+	}
+
+	got := stripIPv6HintsFromDNSMessage(msg)
+	if got.AuthenticatedData {
+		t.Fatalf("expected AD=false when target Extra RRsets were modified")
+	}
+	if len(got.Answer) != 2 {
+		t.Fatalf("Answer count = %d, want 2 (alias HTTPS + its untouched RRSIG)", len(got.Answer))
+	}
+	aliasSig, ok := got.Answer[1].(*mDNS.RRSIG)
+	if !ok || aliasSig.TypeCovered != mDNS.TypeHTTPS || aliasSig.KeyTag != 11111 {
+		t.Fatalf("Answer[1] = %#v, want preserved alias HTTPS RRSIG (keyTag=11111)", got.Answer[1])
+	}
+
+	var sawTargetHTTPS, sawTargetA, sawTargetARRSIG bool
+	for _, rr := range got.Extra {
+		switch v := rr.(type) {
+		case *mDNS.HTTPS:
+			sawTargetHTTPS = true
+			if hasIPv6HintInSVCBValues(v.Value) {
+				t.Fatalf("Extra target HTTPS still contained ipv6hint: %v", v)
+			}
+		case *mDNS.A:
+			sawTargetA = true
+		case *mDNS.AAAA:
+			t.Fatalf("Extra still contained AAAA: %v", v)
+		case *mDNS.RRSIG:
+			if v.TypeCovered == mDNS.TypeHTTPS || v.TypeCovered == mDNS.TypeAAAA {
+				t.Fatalf("Extra still contained invalidated RRSIG for modified target RRset: %v", v)
+			}
+			if v.TypeCovered == mDNS.TypeA && v.KeyTag == 33333 {
+				sawTargetARRSIG = true
+			}
+		}
+	}
+	if !sawTargetHTTPS || !sawTargetA || !sawTargetARRSIG {
+		t.Fatalf("Extra missing preserved records: targetHTTPS=%v targetA=%v targetARRSIG=%v",
+			sawTargetHTTPS, sawTargetA, sawTargetARRSIG)
+	}
+
+	// Unmodified response must preserve AD=true and all RRSIGs without alteration.
+	clean := new(mDNS.Msg)
+	clean.SetQuestion("v4only.direct.example.", mDNS.TypeHTTPS)
+	clean.Response = true
+	clean.AuthenticatedData = true
+	clean.Answer = []mDNS.RR{
+		&mDNS.HTTPS{
+			SVCB: mDNS.SVCB{
+				Hdr:      mDNS.RR_Header{Name: "v4only.direct.example.", Rrtype: mDNS.TypeHTTPS, Class: mDNS.ClassINET, Ttl: 300},
+				Priority: 1,
+				Target:   ".",
+				Value:    []mDNS.SVCBKeyValue{&mDNS.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("198.51.100.30")}}},
+			},
+		},
+		&mDNS.RRSIG{
+			Hdr:         mDNS.RR_Header{Name: "v4only.direct.example.", Rrtype: mDNS.TypeRRSIG, Class: mDNS.ClassINET, Ttl: 300},
+			TypeCovered: mDNS.TypeHTTPS,
+			KeyTag:      55555,
+		},
+	}
+	gotClean := stripIPv6HintsFromDNSMessage(clean)
+	if !gotClean.AuthenticatedData || len(gotClean.Answer) != 2 {
+		t.Fatalf("unmodified HTTPS response was altered: AD=%v answers=%d", gotClean.AuthenticatedData, len(gotClean.Answer))
 	}
 }
 

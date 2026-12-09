@@ -17,6 +17,7 @@ import (
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	"github.com/sagernet/sing-box/adapter"
 	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -36,6 +37,9 @@ type trackedConnection struct {
 	process      string
 	srcAddr      netip.AddrPort
 	origDstAddr  netip.AddrPort
+	remoteFamily atomic.Int32 // 0=unknown, 4=IPv4, 6=IPv6 (set from actual outbound socket)
+	remoteMu     sync.Mutex
+	remoteCloser io.Closer
 	ownerChecked bool
 	startTimeMs  int64
 	upload       *atomic.Int64
@@ -356,11 +360,124 @@ func (t *trafficTracker) CloseAll() {
 	}
 }
 
+func parseNetAddrIP(addr net.Addr) (netip.Addr, bool) {
+	if addr == nil {
+		return netip.Addr{}, false
+	}
+	switch v := addr.(type) {
+	case *net.TCPAddr:
+		if parsed, ok := netip.AddrFromSlice(v.IP); ok {
+			u := parsed.Unmap()
+			return u, !u.IsUnspecified()
+		}
+	case *net.UDPAddr:
+		if parsed, ok := netip.AddrFromSlice(v.IP); ok {
+			u := parsed.Unmap()
+			return u, !u.IsUnspecified()
+		}
+	default:
+		if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+			if parsed, err := netip.ParseAddr(host); err == nil {
+				u := parsed.Unmap()
+				return u, !u.IsUnspecified()
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
+func isNetAddrIPv6(addr net.Addr) bool {
+	ip, ok := parseNetAddrIP(addr)
+	return ok && ip.Is6()
+}
+
+func (e *trackedConnection) recordRemoteAddr(addr net.Addr, closer io.Closer) {
+	if ip, ok := parseNetAddrIP(addr); ok {
+		if ip.Is6() {
+			e.remoteFamily.Store(6)
+		} else if ip.Is4() {
+			e.remoteFamily.Store(4)
+		}
+	}
+	if closer != nil {
+		e.setRemoteCloser(closer)
+	}
+}
+
+func (e *trackedConnection) setRemoteCloser(closer io.Closer) {
+	e.remoteMu.Lock()
+	e.remoteCloser = closer
+	e.remoteMu.Unlock()
+}
+
+func (e *trackedConnection) takeRemoteCloser() io.Closer {
+	e.remoteMu.Lock()
+	c := e.remoteCloser
+	e.remoteCloser = nil
+	e.remoteMu.Unlock()
+	return c
+}
+
+func isTrackedEntryIPv6(entry *trackedConnection) bool {
+	switch entry.remoteFamily.Load() {
+	case 6:
+		return true
+	case 4:
+		// Outbound socket was definitively established over IPv4; never mis-classify
+		// regardless of inbound client address family (e.g., [::1] mixed/SOCKS5 inbound).
+		return false
+	}
+	// Fallback before outbound handshake (or for L3 TUN zero-copy flows where destination is concrete):
+	// inspect ONLY destination IP, NEVER inbound srcAddr.
+	if entry.origDstAddr.IsValid() && !entry.origDstAddr.Addr().IsUnspecified() {
+		return entry.origDstAddr.Addr().Unmap().Is6()
+	}
+	if host, _, err := net.SplitHostPort(entry.destination); err == nil {
+		if addr, err := netip.ParseAddr(host); err == nil && !addr.IsUnspecified() {
+			return addr.Unmap().Is6()
+		}
+	}
+	return false
+}
+
+func (t *trafficTracker) CloseDirectIPv6() int {
+	t.mu.RLock()
+	var victims []*trackedConnection
+	for _, entry := range t.active {
+		if (entry.isDirect || isDirectOutbound(entry.outbound)) && isTrackedEntryIPv6(entry) {
+			victims = append(victims, entry)
+		}
+	}
+	t.mu.RUnlock()
+	for _, entry := range victims {
+		if rc := entry.takeRemoteCloser(); rc != nil {
+			_ = rc.Close()
+		}
+		if entry.closer != nil {
+			_ = entry.closer.Close()
+		}
+		t.removeEntry(entry)
+	}
+	return len(victims)
+}
+
+var (
+	_ N.ConnHandshakeSuccess       = (*trackedConn)(nil)
+	_ N.PacketConnHandshakeSuccess = (*trackedPacketConn)(nil)
+)
+
 type trackedConn struct {
 	N.ExtendedConn
 	tracker *trafficTracker
 	entry   *trackedConnection
 	once    sync.Once
+}
+
+func (c *trackedConn) ConnHandshakeSuccess(remoteConn net.Conn) error {
+	if remoteConn != nil {
+		c.entry.recordRemoteAddr(remoteConn.RemoteAddr(), remoteConn)
+	}
+	return N.ReportConnHandshakeSuccess(c.ExtendedConn, remoteConn)
 }
 
 func (c *trackedConn) Close() error {
@@ -379,6 +496,17 @@ type trackedPacketConn struct {
 	tracker *trafficTracker
 	entry   *trackedConnection
 	once    sync.Once
+}
+
+func (c *trackedPacketConn) PacketConnHandshakeSuccess(remotePacketConn net.PacketConn) error {
+	if remotePacketConn != nil {
+		if remoteConn, ok := common.Cast[net.Conn](remotePacketConn); ok {
+			c.entry.recordRemoteAddr(remoteConn.RemoteAddr(), remotePacketConn)
+		} else {
+			c.entry.setRemoteCloser(remotePacketConn)
+		}
+	}
+	return N.ReportPacketConnHandshakeSuccess(c.PacketConn, remotePacketConn)
 }
 
 func (c *trackedPacketConn) Close() error {

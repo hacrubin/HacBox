@@ -142,6 +142,8 @@ class CoreController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val settingsWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val egressScheduler = Dispatchers.IO.limitedParallelism(1)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val networkEventDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val settingsWriteMutex = Mutex()
 
     private val _coreState = MutableStateFlow(CoreState.STOPPED)
@@ -237,6 +239,9 @@ class CoreController(
     @Volatile
     private var lastNetworkSignature: String? = null
 
+    @Volatile
+    private var physicalNetworkMonitor: PhysicalNetworkMonitor? = null
+
     private val egressProbeSeq = AtomicLong(0L)
     private val coreEpoch = AtomicLong(0L)
     private val hostEpoch = AtomicLong(0L)
@@ -254,45 +259,49 @@ class CoreController(
     fun bindNetworkMonitor(context: Context) {
         if (!networkMonitorBound.compareAndSet(false, true)) return
         val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                val caps = cm.getNetworkCapabilities(network)
-                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
-                val sig = buildNetworkSignature(network, caps, cm.getLinkProperties(network))
+        val monitor = PhysicalNetworkMonitor(
+            cm = cm,
+            dispatch = { block ->
+                scope.launch(networkEventDispatcher) { block() }
+            },
+            probeKernelDefaultLocalAddr = { PhysicalNetworkMonitor.probeDefaultPhysicalLocalAddress() },
+            onBestNetworkChanged = { network, knownLp, source ->
+                val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                if (!PhysicalNetworkMonitor.isPhysicalInternetCapabilities(caps)) return@PhysicalNetworkMonitor
+                val lp = knownLp ?: runCatching { cm.getLinkProperties(network) }.getOrNull()
+                val sig = buildNetworkSignature(network, caps, lp)
                 val prev = lastNetworkSignature
                 lastNetworkSignature = sig
                 val hadBaseline = networkBaselineSeen.getAndSet(true)
                 if (hadBaseline && prev != sig) {
-                    onHostNetworkChanged("available")
-                }
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                val caps = cm.getNetworkCapabilities(network)
-                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
-                val sig = buildNetworkSignature(network, caps, linkProperties)
-                val prev = lastNetworkSignature
-                lastNetworkSignature = sig
-                val hadBaseline = networkBaselineSeen.getAndSet(true)
-                if (hadBaseline && prev != sig) {
-                    // Debounce transient 5G/IPv6 RA link-property bursts before probing external IP endpoints
-                    linkChangeDebounceJob?.cancel()
-                    linkChangeDebounceJob = scope.launch {
-                        delay(LINK_CHANGE_DEBOUNCE_MS)
-                        onHostNetworkChanged("link-changed")
+                    if (source.endsWith("link-properties")) {
+                        // Debounce transient 5G/IPv6 RA link-property bursts before probing external IP endpoints
+                        linkChangeDebounceJob?.cancel()
+                        linkChangeDebounceJob = scope.launch {
+                            delay(LINK_CHANGE_DEBOUNCE_MS)
+                            onHostNetworkChanged("link-changed")
+                        }
+                    } else {
+                        linkChangeDebounceJob?.cancel()
+                        linkChangeDebounceJob = null
+                        onHostNetworkChanged(source)
                     }
                 }
-            }
-
-            override fun onLost(network: Network) {
-                val prev = lastNetworkSignature ?: return
+            },
+            onBestNetworkLost = { network ->
+                val prev = lastNetworkSignature ?: return@PhysicalNetworkMonitor
                 if (prev.startsWith("${network.networkHandle}:")) {
                     lastNetworkSignature = null
                     onHostNetworkChanged("lost")
                 }
-            }
+            },
+        )
+        val initialNet = monitor.resolveBestPhysicalNetwork()
+        if (monitor.register(initialNet)) {
+            physicalNetworkMonitor = monitor
+        } else {
+            networkMonitorBound.set(false)
         }
-        runCatching { cm.registerDefaultNetworkCallback(cb) }
     }
 
     private fun buildNetworkSignature(

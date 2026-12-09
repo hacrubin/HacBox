@@ -14,6 +14,7 @@ import (
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
@@ -374,11 +375,28 @@ func (e *Engine) DeviceWake() {
 func (e *Engine) ResetNetwork() {
 	e.mu.Lock()
 	inst := e.box
+	ctx := e.ctx
 	e.mu.Unlock()
-	if inst != nil {
-		inst.Router().ResetNetwork()
-		inst.CloseIdleConnections()
+	if inst == nil {
+		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	resetCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if nm := inst.Network(); nm != nil {
+		nm.ResetNetwork(resetCtx)
+	} else if r := inst.Router(); r != nil {
+		r.ResetNetwork()
+	}
+	if dnsRouter := service.FromContext[adapter.DNSRouter](ctx); dnsRouter != nil {
+		dnsRouter.ClearCache()
+	}
+	inst.CloseIdleConnections()
 }
 
 func (e *Engine) Stats() model.CoreStatsSnapshot {

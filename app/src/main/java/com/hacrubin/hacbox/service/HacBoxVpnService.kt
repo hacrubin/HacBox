@@ -60,8 +60,8 @@ import java.io.FileDescriptor
 import java.io.PrintWriter
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 class HacBoxVpnService : VpnService(), AndroidPlatform {
 
@@ -78,7 +78,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         private const val SCREEN_OFF_TRIM_DELAY_MS = 30_000L
         private const val TRAFFIC_DB_FLUSH_INTERVAL_MS = 60_000L
         private const val TRAFFIC_DB_FLUSH_BYTES = 1_048_576L
-        private const val IPV6_ADAPT_DEBOUNCE_MS = 700L
+        private const val NETWORK_RECONCILE_INTERVAL_MS = 15_000L
 
         internal fun isGlobalUnicastIpv6(addr: InetAddress?): Boolean {
             if (addr !is Inet6Address) return false
@@ -175,11 +175,14 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private val networkStateMachine = UnderlyingNetworkStateMachine()
     private val coreOpMutex = Mutex()
     private val monitorWakeSignal = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
     private var tunPfd: ParcelFileDescriptor? = null
     private var monitorJob: Job? = null
-    private val ipv6ReloadJobRef = AtomicReference<Job?>(null)
+    private val isCoreDevicePaused = AtomicBoolean(false)
+    @Volatile
+    private var networkMonitoringActive: Boolean = false
     private var screenOffTrimJob: Job? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var physicalNetworkMonitor: PhysicalNetworkMonitor? = null
     private var powerReceiver: BroadcastReceiver? = null
     private var cachedConnectivityManager: ConnectivityManager? = null
     private var cachedNotificationManager: NotificationManager? = null
@@ -227,6 +230,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         registerPowerReceiver()
         app.coreController.setMonitorWakeCallback {
             monitorWakeSignal.trySend(Unit)
+            if (app.coreController.isAppForeground()) {
+                syncPowerStateFromManager("app-foreground")
+                scheduleUnderlyingNetworkReconcile("app-foreground")
+            }
         }
     }
 
@@ -264,7 +271,6 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         app.coreController.setMonitorWakeCallback(null)
         unregisterPowerReceiver()
         unregisterNetworkCallback()
-        cancelIpv6ReloadJob()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
         monitorJob?.cancel()
@@ -288,7 +294,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         screenOffTrimJob?.cancel()
                         screenOffTrimJob = serviceScope.launch {
                             delay(SCREEN_OFF_TRIM_DELAY_MS)
-                            if (!isScreenInteractive && CoreBridge.isRunning()) {
+                            val stillScreenOff = cachedPowerManager?.isInteractive == false
+                            if (stillScreenOff && CoreBridge.isRunning()) {
                                 CoreBridge.trimMemory()
                             }
                         }
@@ -298,14 +305,18 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         screenOffTrimJob?.cancel()
                         screenOffTrimJob = null
                         monitorWakeSignal.trySend(Unit)
+                        syncPowerStateFromManager("screen-on")
                         scheduleUnderlyingNetworkReconcile("screen-on")
                     }
                     PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                         val idle = cachedPowerManager?.isDeviceIdleMode == true
                         serviceScope.launch {
                             if (idle) {
-                                CoreBridge.devicePause()
+                                if (isCoreDevicePaused.compareAndSet(false, true)) {
+                                    CoreBridge.devicePause()
+                                }
                             } else {
+                                isCoreDevicePaused.set(false)
                                 CoreBridge.deviceWake()
                                 monitorWakeSignal.trySend(Unit)
                                 scheduleUnderlyingNetworkReconcile("doze-exit")
@@ -332,6 +343,25 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val receiver = powerReceiver ?: return
         runCatching { unregisterReceiver(receiver) }
         powerReceiver = null
+    }
+
+    /**
+     * OEM ROMs (ColorOS, MIUI/HyperOS, EMUI/HarmonyOS, etc.) may defer or skip
+     * `ACTION_DEVICE_IDLE_MODE_CHANGED` broadcasts when exiting Doze. Poll `PowerManager`
+     * directly so sing-box is never stranded in `DevicePause()` after wake.
+     */
+    private fun syncPowerStateFromManager(reason: String) {
+        val pm = cachedPowerManager ?: return
+        val actualIdle = runCatching { pm.isDeviceIdleMode }.getOrDefault(false)
+        if (!actualIdle && isCoreDevicePaused.compareAndSet(true, false)) {
+            serviceScope.launch {
+                if (CoreBridge.isRunning()) {
+                    CoreBridge.appendLog(4, "[Power] Recovered missed Doze exit via $reason")
+                    CoreBridge.deviceWake()
+                    scheduleUnderlyingNetworkReconcile("$reason-doze-wake")
+                }
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -383,11 +413,17 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val lp = knownLinkProperties ?: runCatching { cm?.getLinkProperties(network) }.getOrNull()
         val ifName = lp?.interfaceName?.trim().orEmpty()
         val dnsServers = if (lp != null) extractPhysicalDnsServers(lp, allowIpv6) else emptyList()
+        val (ipv4Addresses, globalIpv6Addresses) = extractUsablePhysicalAddresses(
+            addresses = lp?.linkAddresses?.mapNotNull { it.address }.orEmpty(),
+            isGlobalIpv6 = ::isGlobalUnicastIpv6,
+        )
         return UnderlyingNetworkSnapshot(
             handle = network.networkHandle,
             interfaceName = ifName,
             dnsServers = dnsServers,
             hasLinkProperties = lp != null,
+            ipv4Addresses = ipv4Addresses,
+            globalIpv6Addresses = globalIpv6Addresses,
         ) to lp
     }
 
@@ -405,9 +441,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
         // Clean up any previous run
         unregisterNetworkCallback()
-        cancelIpv6ReloadJob()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
+        isCoreDevicePaused.set(false)
         monitorJob?.cancel()
         CoreBridge.stop()
         runCatching { tunPfd?.close() }
@@ -488,7 +524,16 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val underlyingIpv6Available = probeUnderlyingIpv6(cm, initialUnderlyingNet, initialLinkProperties)
         lastUnderlyingIpv6 = underlyingIpv6Available
         activeCoreIpv6Mode = effectiveSettings.ipv6Mode
+        // Keep TUN dual-stack for the entire session in ENABLE/PREFER/ONLY modes (only DISABLE omits
+        // TUN IPv6) and gate direct/physical AAAA+HTTPS+SVCB dynamically in libcore via
+        // CoreBridge.setDirectIpv6Enabled() so Wi-Fi <-> 5G transitions never tear down TUN,
+        // never reconnect the VPN, and never reset the session timer.
+        val configUnderlyingIpv6 = effectiveSettings.ipv6Mode != Ipv6Mode.DISABLE
         val tunIpv6Enabled = SingBoxConfigBuilder.effectiveTunIpv6Enabled(
+            effectiveSettings.ipv6Mode,
+            configUnderlyingIpv6,
+        )
+        val initialDirectIpv6 = SingBoxConfigBuilder.effectiveDirectIpv6Enabled(
             effectiveSettings.ipv6Mode,
             underlyingIpv6Available,
         )
@@ -536,7 +581,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 effectiveSettings,
                 rules,
                 ruleSetPaths,
-                underlyingIpv6Available = underlyingIpv6Available,
+                underlyingIpv6Available = configUnderlyingIpv6,
             )
         } else {
             SingBoxConfigBuilder.buildRuntimeConfig(
@@ -544,7 +589,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 effectiveSettings,
                 rules,
                 ruleSetPaths,
-                underlyingIpv6Available = underlyingIpv6Available,
+                underlyingIpv6Available = configUnderlyingIpv6,
             )
         }
 
@@ -591,6 +636,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             buildUnderlyingSnapshot(cm, it, initialLinkProperties, underlyingIpv6Available).first
         }
         syncDefaultInterfaceToCore(cm, initialUnderlyingNet, initialLinkProperties)
+        CoreBridge.setDirectIpv6Enabled(initialDirectIpv6)
         CoreBridge.setPhysicalDnsServers(
             initialSnapshot?.handle ?: 0L,
             initialSnapshot?.dnsServers?.joinToString(",").orEmpty(),
@@ -598,7 +644,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         CoreBridge.appendLog(
             4,
             "network: underlying IPv6=$underlyingIpv6Available (mode=${effectiveSettings.ipv6Mode}, " +
-                "tunV6=$tunIpv6Enabled, handle=${initialSnapshot?.handle ?: "none"}, " +
+                "tunV6=$tunIpv6Enabled, directV6=$initialDirectIpv6, handle=${initialSnapshot?.handle ?: "none"}, " +
                 "iface=${initialSnapshot?.interfaceName?.ifEmpty { "?" } ?: "none"}, " +
                 "physDns=${initialSnapshot?.dnsServers?.size ?: 0})",
         )
@@ -610,6 +656,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             stopCoreAndSelfLocked()
             return
         }
+        CoreBridge.setDirectIpv6Enabled(initialDirectIpv6)
         controller.applyStartupSelections(desiredSelections)
 
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
@@ -723,10 +770,13 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             var lastNotifProxyLine: String? = null
             var lastNotifDirectLine: String? = null
             var lastNotifTotalSub: String? = null
-            var wasScreenInteractive = isScreenInteractive
+            var lastReconcileMs = lastTickMs
+            var wasScreenInteractive = cachedPowerManager?.isInteractive ?: isScreenInteractive
+            isScreenInteractive = wasScreenInteractive
             try {
                 while (isActive) {
-                    val interactive = isScreenInteractive
+                    val interactive = cachedPowerManager?.isInteractive ?: isScreenInteractive
+                    isScreenInteractive = interactive
                     if (!interactive) {
                         // Screen is off: flush any pending DB traffic once, then sleep without
                         // polling stats or posting NotificationManager Binder IPCs until wake.
@@ -743,13 +793,24 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         if (!CoreBridge.isRunning()) {
                             break
                         }
+                        val postInteractive = cachedPowerManager?.isInteractive ?: isScreenInteractive
+                        isScreenInteractive = postInteractive
+                        syncPowerStateFromManager(if (postInteractive) "screen-wake-poll" else "heartbeat")
+                        if (!postInteractive) {
+                            scheduleUnderlyingNetworkReconcile("heartbeat")
+                        }
                         continue
                     }
 
                     if (!wasScreenInteractive) {
-                        // Screen just woke up: reset dt baseline to avoid averaging screen-off traffic
-                        // into a fake speed spike, and refresh UI + notification immediately.
+                        // Screen just woke up (via broadcast or PowerManager polling when OEM skips
+                        // ACTION_SCREEN_ON): reset dt baseline, recover Doze/network state, and refresh UI.
                         wasScreenInteractive = true
+                        screenOffTrimJob?.cancel()
+                        screenOffTrimJob = null
+                        syncPowerStateFromManager("interactive-poll")
+                        scheduleUnderlyingNetworkReconcile("interactive-poll")
+                        lastReconcileMs = SystemClock.elapsedRealtime()
                         val wakeStats = CoreBridge.getStats()
                         if (wakeStats.running) {
                             val offProxyUp = (wakeStats.proxyUplinkTotal - lastProxyUp).coerceAtLeast(0L)
@@ -800,11 +861,19 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                             monitorWakeSignal.receive()
                         }
                     }
-                    if (!isScreenInteractive) {
+                    val stillInteractive = cachedPowerManager?.isInteractive ?: isScreenInteractive
+                    isScreenInteractive = stillInteractive
+                    if (!stillInteractive) {
                         continue
                     }
                     if (!CoreBridge.isRunning()) {
                         break
+                    }
+                    syncPowerStateFromManager("monitor")
+                    val nowReconcileMs = SystemClock.elapsedRealtime()
+                    if (nowReconcileMs - lastReconcileMs >= NETWORK_RECONCILE_INTERVAL_MS) {
+                        lastReconcileMs = nowReconcileMs
+                        scheduleUnderlyingNetworkReconcile("periodic-reconcile")
                     }
                     val stats = CoreBridge.getStats()
                     // Guard against transient empty/default snapshots so last* counters never reset to 0 and spike.
@@ -896,9 +965,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
     private fun stopCoreAndSelfLocked() {
         unregisterNetworkCallback()
-        cancelIpv6ReloadJob()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
+        isCoreDevicePaused.set(false)
         monitorJob?.cancel()
         monitorJob = null
         CoreBridge.stop()
@@ -911,42 +980,45 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         stopSelf()
     }
 
-    private fun isPhysicalInternetCapabilities(caps: NetworkCapabilities?): Boolean {
-        if (caps == null) return false
-        return !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
-    }
+    private fun isPhysicalInternetCapabilities(caps: NetworkCapabilities?): Boolean =
+        PhysicalNetworkMonitor.isPhysicalInternetCapabilities(caps)
 
-    private fun isPhysicalInternetNetwork(cm: ConnectivityManager?, network: Network?): Boolean {
-        if (cm == null || network == null) return false
-        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-        return isPhysicalInternetCapabilities(caps)
-    }
+    private fun isPhysicalInternetNetwork(cm: ConnectivityManager?, network: Network?): Boolean =
+        PhysicalNetworkMonitor.isPhysicalInternetNetwork(cm, network)
+
+    private fun probeDefaultPhysicalLocalAddr(): String? =
+        PhysicalNetworkMonitor.probeDefaultPhysicalLocalAddress(
+            protectSocket = { sock ->
+                val pfd = tunPfd
+                pfd == null || protect(sock)
+            },
+        )
 
     /**
      * Resolves Android's current system physical default network without preferring stale cached
-     * state when reconciling after a missed switch during Doze.
+     * state, using [PhysicalNetworkMonitor] + zero-packet kernel FIB disambiguation when multiple
+     * physical networks (e.g. Wi-Fi + Cellular keep-alive) coexist.
      */
-    @Suppress("DEPRECATION")
-    private fun resolvePhysicalInternetNetwork(cm: ConnectivityManager?): Network? {
+    private fun resolvePhysicalInternetNetwork(
+        cm: ConnectivityManager?,
+        excludeHandle: Long? = null,
+    ): Network? {
         if (cm == null) return null
-        cm.activeNetwork?.takeIf { isPhysicalInternetNetwork(cm, it) }?.let { return it }
-        val candidates = runCatching { cm.allNetworks.filter { isPhysicalInternetNetwork(cm, it) } }
-            .getOrDefault(emptyList())
-        if (candidates.isEmpty()) {
-            return activeUnderlyingNetwork?.takeIf { isPhysicalInternetNetwork(cm, it) }
+        val preferredHandle = synchronized(networkStateLock) { networkStateMachine.currentHandle() }
+        val monitor = physicalNetworkMonitor
+        if (monitor != null) {
+            return monitor.resolveBestPhysicalNetwork(
+                excludeHandle = excludeHandle,
+                preferredHandle = preferredHandle,
+            )
         }
-        fun score(net: Network): Int {
-            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return 0
-            var s = 0
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) s += 100
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) s += 30
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) s += 20
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) s += 10
-            return s
-        }
-        return candidates.maxByOrNull { score(it) }
+        return PhysicalNetworkMonitor.resolvePhysicalNetwork(
+            cm = cm,
+            activeBestNetwork = activeUnderlyingNetwork,
+            excludeHandle = excludeHandle,
+            preferredHandle = preferredHandle,
+            probeKernelDefaultLocalAddr = ::probeDefaultPhysicalLocalAddr,
+        )
     }
 
     /**
@@ -984,48 +1056,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         return canRouteProtectedIpv6(vpnActive = tunPfd != null)
     }
 
-    private fun cancelIpv6ReloadJob() {
-        ipv6ReloadJobRef.getAndSet(null)?.cancel()
-    }
-
-    private fun scheduleIpv6AdaptationIfNeeded(
-        cm: ConnectivityManager,
-        network: Network,
-        knownLinkProperties: LinkProperties? = null,
-    ) {
-        val mode = activeCoreIpv6Mode
-        if (mode != Ipv6Mode.ENABLE && mode != Ipv6Mode.PREFER) return
-        val probed = probeUnderlyingIpv6(cm, network, knownLinkProperties)
-        if (probed == lastUnderlyingIpv6) {
-            cancelIpv6ReloadJob()
-            return
-        }
-        val newJob = serviceScope.launch {
-            delay(IPV6_ADAPT_DEBOUNCE_MS)
-            if (!isActive || !CoreBridge.isRunning()) return@launch
-            val latestNet = resolvePhysicalInternetNetwork(cm)
-            val confirmed = probeUnderlyingIpv6(cm, latestNet)
-            if (confirmed != lastUnderlyingIpv6) {
-                CoreBridge.appendLog(
-                    4,
-                    "network: underlying IPv6 changed $lastUnderlyingIpv6 -> $confirmed, adapting TUN/DNS",
-                )
-                // Launch on a detached coroutine so unregisterNetworkCallback()/cancelIpv6ReloadJob()
-                // inside startOrReloadCore() never cancels the active IPv6 adaptation reload.
-                ipv6ReloadJobRef.compareAndSet(coroutineContext[Job], null)
-                serviceScope.launch {
-                    startOrReloadCore(isReloadOnly = true)
-                }
-            }
-        }
-        ipv6ReloadJobRef.getAndSet(newJob)?.cancel()
-    }
-
     private fun scheduleUnderlyingNetworkReconcile(reason: String) {
         val gen = networkCallbackGeneration.get()
-        if (gen == 0L || networkCallback == null) return
+        if (!networkMonitoringActive || gen == 0L) return
         serviceScope.launch(networkEventDispatcher) {
-            if (networkCallbackGeneration.get() != gen || !CoreBridge.isRunning()) return@launch
+            if (!networkMonitoringActive || networkCallbackGeneration.get() != gen || !CoreBridge.isRunning()) return@launch
             val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java) ?: return@launch
             val latest = resolvePhysicalInternetNetwork(cm)
             if (latest == null) {
@@ -1044,18 +1079,45 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         knownLinkProperties: LinkProperties?,
         source: String,
     ) {
-        val (snapshot, lp) = buildUnderlyingSnapshot(cm, network, knownLinkProperties)
+        val resolvedLp = knownLinkProperties ?: runCatching { cm.getLinkProperties(network) }.getOrNull()
+        val mode = activeCoreIpv6Mode
+        val adaptiveIpv6 = mode == Ipv6Mode.ENABLE || mode == Ipv6Mode.PREFER
+        val handleChanged = synchronized(networkStateLock) {
+            networkStateMachine.currentHandle() != network.networkHandle
+        }
+        val prevIpv6 = lastUnderlyingIpv6
+        val probedIpv6 = if (adaptiveIpv6 && (handleChanged || !source.endsWith("capabilities"))) {
+            probeUnderlyingIpv6(cm, network, resolvedLp)
+        } else {
+            prevIpv6
+        }
+        val directIpv6Changed = adaptiveIpv6 && probedIpv6 != prevIpv6
+        if (directIpv6Changed) {
+            lastUnderlyingIpv6 = probedIpv6
+            val effectiveDirectIpv6 = SingBoxConfigBuilder.effectiveDirectIpv6Enabled(mode, probedIpv6)
+            CoreBridge.setDirectIpv6Enabled(effectiveDirectIpv6)
+            CoreBridge.appendLog(
+                4,
+                "network: underlying IPv6 changed $prevIpv6 -> $probedIpv6, hot-switched directV6=$effectiveDirectIpv6 (seamless)",
+            )
+        }
+
+        val (snapshot, lp) = buildUnderlyingSnapshot(
+            cm = cm,
+            network = network,
+            knownLinkProperties = resolvedLp,
+            allowIpv6 = probedIpv6,
+        )
         val decision = synchronized(networkStateLock) {
             networkStateMachine.onPhysicalNetworkUpdate(snapshot, source)
         }
         applyUnderlyingDecision(cm, network, lp, snapshot, decision)
-        if (decision.adoptNetwork ||
-            decision.syncInterfaceAndDns ||
-            source == "link-properties" ||
-            source == "screen-on" ||
-            source == "doze-exit"
-        ) {
-            scheduleIpv6AdaptationIfNeeded(cm, network, lp)
+
+        // If IPv6 disappeared in-place on the same network handle (without triggering a switch
+        // reset), close only active direct-IPv6 connections so healthy IPv4 and proxied flows
+        // remain completely undisturbed.
+        if (directIpv6Changed && !probedIpv6 && !decision.shouldResetCore) {
+            CoreBridge.closeDirectIpv6Connections()
         }
     }
 
@@ -1068,7 +1130,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
         // If Android already switched to a live replacement physical network before delivering
         // the old network's onLost callback, adopt the replacement directly instead of pausing.
-        val replacement = resolvePhysicalInternetNetwork(cm)
+        val replacement = resolvePhysicalInternetNetwork(cm, excludeHandle = lostHandle)
             ?.takeIf { it.networkHandle != lostHandle }
         if (replacement != null) {
             handlePhysicalNetworkCandidate(cm, replacement, knownLinkProperties = null, source = "lost-replacement")
@@ -1138,58 +1200,41 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             networkStateMachine.seedInitial(initialSnapshot)
         }
         activeUnderlyingNetwork = initialNetwork
+        networkMonitoringActive = true
 
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
+        val monitor = PhysicalNetworkMonitor(
+            cm = cm,
+            dispatch = { block ->
                 serviceScope.launch(networkEventDispatcher) {
-                    if (networkCallbackGeneration.get() != gen) return@launch
-                    // Do not drop the network permanently if capabilities are not yet populated:
-                    // Android delivers onCapabilitiesChanged / onLinkPropertiesChanged immediately after.
-                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-                    if (!isPhysicalInternetCapabilities(caps)) return@launch
-                    handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = null, source = "available")
+                    if (!networkMonitoringActive || networkCallbackGeneration.get() != gen || !CoreBridge.isRunning()) {
+                        return@launch
+                    }
+                    block()
                 }
-            }
-
-            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                if (!isPhysicalInternetCapabilities(networkCapabilities)) return
-                serviceScope.launch(networkEventDispatcher) {
-                    if (networkCallbackGeneration.get() != gen) return@launch
-                    handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = null, source = "capabilities")
-                }
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                serviceScope.launch(networkEventDispatcher) {
-                    if (networkCallbackGeneration.get() != gen) return@launch
-                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-                    if (!isPhysicalInternetCapabilities(caps)) return@launch
-                    handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = linkProperties, source = "link-properties")
-                }
-            }
-
-            override fun onLost(network: Network) {
-                serviceScope.launch(networkEventDispatcher) {
-                    if (networkCallbackGeneration.get() != gen) return@launch
-                    handlePhysicalNetworkLost(cm, network)
-                }
-            }
-        }
-        runCatching {
-            cm.registerDefaultNetworkCallback(cb)
-            networkCallback = cb
+            },
+            probeKernelDefaultLocalAddr = ::probeDefaultPhysicalLocalAddr,
+            onBestNetworkChanged = { network, knownLp, source ->
+                handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = knownLp, source = source)
+            },
+            onBestNetworkLost = { lostNetwork ->
+                handlePhysicalNetworkLost(cm, lostNetwork)
+            },
+        )
+        if (monitor.register(initialNetwork)) {
+            physicalNetworkMonitor = monitor
+            val mode = if (monitor.isUsingBestMatchingCallback()) "best-matching" else "listen-all"
+            CoreBridge.appendLog(4, "[UnderlyingNW] Monitor registered (mode=$mode)")
+        } else {
+            CoreBridge.appendLog(3, "[UnderlyingNW] Failed to register physical network monitor; relying on reconcile fallback")
         }
     }
 
     private fun unregisterNetworkCallback(clearPhysicalDns: Boolean = true) {
+        networkMonitoringActive = false
         networkCallbackGeneration.incrementAndGet()
-        cancelIpv6ReloadJob()
-        val cb = networkCallback
-        networkCallback = null
-        if (cb != null) {
-            val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java)
-            runCatching { cm?.unregisterNetworkCallback(cb) }
-        }
+        val monitor = physicalNetworkMonitor
+        physicalNetworkMonitor = null
+        monitor?.unregister()
         synchronized(networkStateLock) {
             networkStateMachine.reset()
         }
@@ -1369,6 +1414,18 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 "droppedTunSubnetUdp=${CoreBridge.droppedTunSubnetUdpCount()} " +
                 "proxyUp=${stats.proxyUplinkTotal} proxyDown=${stats.proxyDownlinkTotal} " +
                 "directUp=${stats.directUplinkTotal} directDown=${stats.directDownlinkTotal}",
+        )
+        val monitorMode = when {
+            physicalNetworkMonitor == null -> "none"
+            physicalNetworkMonitor?.isUsingBestMatchingCallback() == true -> "best-matching"
+            else -> "listen-all"
+        }
+        val underlyingHandle = synchronized(networkStateLock) { networkStateMachine.currentHandle() }
+        val effectiveDirectV6 = SingBoxConfigBuilder.effectiveDirectIpv6Enabled(activeCoreIpv6Mode, lastUnderlyingIpv6)
+        writer.println(
+            "network: monitor=$monitorMode underlyingHandle=$underlyingHandle " +
+                "lastUnderlyingIpv6=$lastUnderlyingIpv6 directV6=$effectiveDirectV6 " +
+                "interactive=$isScreenInteractive devicePaused=${isCoreDevicePaused.get()}",
         )
         writer.println("runtimeGroups(${groups.size}): " + groups.joinToString { "${it.tag}[${it.type}:${it.all.size}->${it.resolved}]" })
         writer.println("--- Connections by network/outbound/rule (top 20) ---")

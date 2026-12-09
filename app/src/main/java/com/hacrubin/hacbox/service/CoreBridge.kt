@@ -73,6 +73,14 @@ object CoreBridge {
         runCatching { Libcore.setPhysicalDnsServers(handle, serversCsv) }
     }
 
+    fun setDirectIpv6Enabled(enabled: Boolean) {
+        runCatching { Libcore.setDirectIpv6Enabled(enabled) }
+    }
+
+    fun closeDirectIpv6Connections(): Int = runCatching {
+        Libcore.closeDirectIpv6Connections()
+    }.getOrDefault(0)
+
     fun droppedTunSubnetUdpCount(): Long = runCatching {
         Libcore.droppedTunSubnetUdpCount()
     }.getOrDefault(0L)
