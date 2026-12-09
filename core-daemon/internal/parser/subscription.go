@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/topology"
 	"gopkg.in/yaml.v3"
 )
 
@@ -388,6 +390,10 @@ func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
 					out = append(out, extractOutboundsFromJSONDoc(item)...)
 					continue
 				}
+				if ttNode, ok := parseTrustTunnelSubscriptionJSON(item); ok {
+					out = append(out, *ttNode)
+					continue
+				}
 				server := strVal(item["server"])
 				port := intVal(item["server_port"], 0)
 				method := strVal(item["method"])
@@ -417,6 +423,9 @@ func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
 	out := extractOutboundsFromJSONDoc(doc)
 	if len(out) > 0 {
 		return out
+	}
+	if ttNode, ok := parseTrustTunnelSubscriptionJSON(doc); ok {
+		return []ParsedProxy{*ttNode}
 	}
 	if isIncompatibleV2RayJSON(doc) {
 		return nil
@@ -642,6 +651,142 @@ func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
 	return out
 }
 
+func parseTrustTunnelSubscriptionJSON(doc map[string]any) (*ParsedProxy, bool) {
+	if doc == nil {
+		return nil, false
+	}
+	if doc["outbounds"] != nil || doc["inbounds"] != nil || doc["endpoints"] != nil || doc["servers"] != nil {
+		return nil, false
+	}
+	hasMarker := false
+	for _, k := range []string{
+		"upstream_protocol", "skip_verification", "has_ipv6", "custom_sni",
+		"tls_profile", "anti_dpi", "version", "dns_upstreams",
+		"client_random_prefix", "client_random_auth_key",
+	} {
+		if _, ok := doc[k]; ok {
+			hasMarker = true
+			break
+		}
+	}
+	if !hasMarker {
+		return nil, false
+	}
+	if verRaw, exists := doc["version"]; exists && verRaw != nil {
+		switch v := verRaw.(type) {
+		case float64:
+			if v < 0 || v != float64(int(v)) {
+				return nil, false
+			}
+		case int:
+			if v < 0 {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+	}
+
+	hostname := strings.TrimSpace(strVal(doc["hostname"]))
+	username, userOK := doc["username"].(string)
+	password, passOK := doc["password"].(string)
+	rawAddr := strings.TrimSpace(strVal(doc["address"]))
+	if rawAddr == "" {
+		if addrs := anyToStringSlice(doc["addresses"]); len(addrs) > 0 {
+			rawAddr = strings.TrimSpace(addrs[0])
+		}
+	}
+	if !userOK || !passOK || hostname == "" || rawAddr == "" || username == "" || password == "" {
+		return nil, false
+	}
+
+	server := hostname
+	port := 443
+	if h, pStr, err := net.SplitHostPort(rawAddr); err == nil {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			return nil, false
+		}
+		p, pErr := strconv.Atoi(strings.TrimSpace(pStr))
+		if pErr != nil || p < 1 || p > 65535 {
+			return nil, false
+		}
+		server = h
+		port = p
+	} else if strings.HasPrefix(rawAddr, "[") && strings.HasSuffix(rawAddr, "]") && len(rawAddr) > 2 {
+		server = strings.TrimSpace(rawAddr[1 : len(rawAddr)-1])
+		if server == "" {
+			return nil, false
+		}
+	} else {
+		if strings.Contains(rawAddr, ":") {
+			return nil, false
+		}
+		server = rawAddr
+	}
+
+	upstreamQuic := false
+	switch strings.ToLower(strings.TrimSpace(strVal(doc["upstream_protocol"]))) {
+	case "", "http2", "h2":
+		upstreamQuic = false
+	case "http3", "h3":
+		upstreamQuic = true
+	default:
+		return nil, false
+	}
+
+	tlsFp := ""
+	switch strings.ToLower(strings.TrimSpace(strVal(doc["tls_profile"]))) {
+	case "":
+		tlsFp = ""
+	case "chrome", "chrome_canary":
+		tlsFp = "chrome"
+	case "safari":
+		tlsFp = "safari"
+	case "firefox":
+		tlsFp = "firefox"
+	case "okhttp":
+		tlsFp = "android"
+	case "openssl", "boringssl":
+		tlsFp = ""
+	default:
+		return nil, false
+	}
+
+	tlsCertPEM := ""
+	if certRaw, exists := doc["certificate"]; exists && certRaw != nil {
+		rawCertStr, isStr := certRaw.(string)
+		if !isStr {
+			return nil, false
+		}
+		if rawCert := strings.TrimSpace(rawCertStr); rawCert != "" {
+			pemChain, ok := parseStrictCertPEMOrDER(rawCert)
+			if !ok {
+				return nil, false
+			}
+			tlsCertPEM = pemChain
+		}
+	}
+
+	customSni := strings.TrimSpace(strVal(doc["custom_sni"]))
+	displayName := strings.TrimSpace(strVal(doc["name"]))
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolTrustTunnel
+	cfg.Server = server
+	cfg.ServerPort = port
+	cfg.Username = username
+	cfg.Password = password
+	cfg.TrustTunnelQuic = upstreamQuic
+	cfg.CongestionControl = "bbr"
+	cfg.TlsEnabled = true
+	cfg.Sni = firstNonEmpty(customSni, hostname, server)
+	cfg.TlsCertificate = tlsCertPEM
+	cfg.UtlsFingerprint = tlsFp
+	cfg.AllowInsecure = boolVal(doc["skip_verification"])
+	name := firstNonEmpty(displayName, hostname, fmt.Sprintf("TrustTunnel %s:%d", server, port))
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
 func parseSingBoxWireGuard(ep map[string]any) (*ParsedProxy, bool) {
 	peers, _ := ep["peers"].([]any)
 	if len(peers) == 0 {
@@ -703,6 +848,7 @@ func parseSingBoxOpenVPN(ep map[string]any) (*ParsedProxy, bool) {
 	if tlsMap, ok := ep["tls"].(map[string]any); ok {
 		cfg.Sni = strVal(tlsMap["server_name"])
 		cfg.OvpnCaCert = strings.Join(anyToStringSlice(tlsMap["certificate"]), "\n")
+		cfg.OvpnPeerFingerprints = topology.NormalizeOpenVPNPeerFingerprints(anyToStringSlice(tlsMap["peer_fingerprint"]))
 		cfg.OvpnClientCert = strings.Join(anyToStringSlice(tlsMap["client_certificate"]), "\n")
 		cfg.OvpnClientKey = strings.Join(anyToStringSlice(tlsMap["client_key"]), "\n")
 		if strings.EqualFold(strVal(tlsMap["certificate_profile"]), "insecure") {
@@ -878,6 +1024,14 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.MieruHandshakeMode = strVal(ob["handshake_mode"])
 		cfg.MieruTrafficPattern = strVal(ob["traffic_pattern"])
 		cfg.MieruMtu = intVal(ob["mtu"], 0)
+		if dMap, ok := ob["dialer"].(map[string]any); ok {
+			cfg.MieruDialerProtocol = strings.ToLower(strings.TrimSpace(strVal(dMap["protocol"])))
+			cfg.MieruDialerHost = strings.TrimSpace(strVal(dMap["host"]))
+			cfg.MieruDialerPort = intVal(dMap["port"], 0)
+			cfg.MieruDialerUdpAssociate = boolVal(dMap["socks5_udp_associate"])
+			cfg.MieruDialerUsername = strVal(dMap["username"])
+			cfg.MieruDialerPassword = strVal(dMap["password"])
+		}
 	case "trusttunnel":
 		cfg.Protocol = model.ProtocolTrustTunnel
 		cfg.Username = strVal(ob["username"])
@@ -912,6 +1066,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.TlsEnabled = true
 		cfg.Sni = strVal(tlsMap["server_name"])
 		cfg.AllowInsecure = boolVal(tlsMap["insecure"])
+		cfg.TlsCertificate = strings.Join(anyToStringSlice(tlsMap["certificate"]), "\n")
 		cfg.Alpn = anyToStringSlice(tlsMap["alpn"])
 		if utlsMap, ok := tlsMap["utls"].(map[string]any); ok && boolVal(utlsMap["enabled"]) {
 			cfg.UtlsFingerprint = strVal(utlsMap["fingerprint"])
@@ -1014,8 +1169,11 @@ func looksLikeOpenVPNConf(raw string) bool {
 		if strings.HasPrefix(lower, "remote ") {
 			hasRemote = true
 		}
-		if lower == "client" || strings.HasPrefix(lower, "dev ") || strings.HasPrefix(lower, "proto ") ||
-			strings.HasPrefix(lower, "<ca>") || strings.HasPrefix(lower, "<secret>") || strings.HasPrefix(lower, "<tls-crypt>") {
+		if lower == "client" || lower == "tls-client" || strings.HasPrefix(lower, "dev ") || strings.HasPrefix(lower, "proto ") ||
+			strings.HasPrefix(lower, "peer-fingerprint ") || strings.HasPrefix(lower, "<peer-fingerprint>") ||
+			strings.HasPrefix(lower, "<ca>") || strings.HasPrefix(lower, "<secret>") ||
+			strings.HasPrefix(lower, "<tls-crypt>") || strings.HasPrefix(lower, "<tls-crypt-v2>") ||
+			strings.HasPrefix(lower, "<tls-auth>") || strings.HasPrefix(lower, "<auth-user-pass>") {
 			hasOvpnMarker = true
 		}
 	}
@@ -1029,7 +1187,7 @@ func parseOpenVPNConf(raw string) (*ParsedProxy, bool) {
 	cfg.OvpnNetwork = "udp"
 	cfg.ServerPort = 1194
 
-	extractBlock := func(tag string) string {
+	extractBlockRaw := func(tag string) string {
 		openTag := "<" + tag + ">"
 		closeTag := "</" + tag + ">"
 		lower := strings.ToLower(raw)
@@ -1041,13 +1199,36 @@ func parseOpenVPNConf(raw string) (*ParsedProxy, bool) {
 		if end < 0 {
 			return ""
 		}
-		return strings.TrimSpace(raw[start+len(openTag) : start+len(openTag)+end])
+		return raw[start+len(openTag) : start+len(openTag)+end]
+	}
+	extractBlock := func(tag string) string {
+		return strings.TrimSpace(extractBlockRaw(tag))
 	}
 
 	cfg.OvpnCaCert = extractBlock("ca")
 	cfg.OvpnClientCert = extractBlock("cert")
 	cfg.OvpnClientKey = extractBlock("key")
 	cfg.OvpnStaticKey = extractBlock("secret")
+	if authBlock := strings.Trim(extractBlockRaw("auth-user-pass"), "\r\n"); authBlock != "" {
+		lines := strings.Split(strings.ReplaceAll(authBlock, "\r\n", "\n"), "\n")
+		if len(lines) >= 1 && strings.TrimSpace(lines[0]) != "" {
+			cfg.Username = strings.TrimSpace(lines[0])
+		}
+		if len(lines) >= 2 {
+			cfg.Password = strings.TrimRight(lines[1], "\r")
+		}
+	}
+	if fpBlock := extractBlock("peer-fingerprint"); fpBlock != "" {
+		for _, fpLine := range strings.Split(strings.ReplaceAll(fpBlock, "\r\n", "\n"), "\n") {
+			fp := strings.TrimSpace(fpLine)
+			if fp == "" || strings.HasPrefix(fp, "#") || strings.HasPrefix(fp, ";") {
+				continue
+			}
+			if norm := topology.NormalizeOpenVPNPeerFingerprint(fp); norm != "" {
+				cfg.OvpnPeerFingerprints = append(cfg.OvpnPeerFingerprints, norm)
+			}
+		}
+	}
 	if tc2 := extractBlock("tls-crypt-v2"); tc2 != "" {
 		cfg.OvpnTlsCryptType = "tls_crypt_v2"
 		cfg.OvpnTlsCryptKey = tc2
@@ -1058,7 +1239,7 @@ func parseOpenVPNConf(raw string) (*ParsedProxy, bool) {
 		cfg.OvpnTlsCryptType = "tls_auth"
 		cfg.OvpnTlsCryptKey = ta
 	}
-	if cfg.OvpnStaticKey != "" && cfg.OvpnCaCert == "" {
+	if cfg.OvpnStaticKey != "" && cfg.OvpnCaCert == "" && len(cfg.OvpnPeerFingerprints) == 0 {
 		cfg.OvpnMode = "static_key"
 	}
 
@@ -1132,6 +1313,15 @@ func parseOpenVPNConf(raw string) (*ParsedProxy, bool) {
 			if len(fields) >= 2 {
 				cfg.Sni = strings.Trim(fields[1], "\"'")
 			}
+		case "peer-fingerprint":
+			for _, fp := range fields[1:] {
+				if strings.HasPrefix(fp, "#") || strings.HasPrefix(fp, ";") {
+					break
+				}
+				if norm := topology.NormalizeOpenVPNPeerFingerprint(fp); norm != "" {
+					cfg.OvpnPeerFingerprints = append(cfg.OvpnPeerFingerprints, norm)
+				}
+			}
 		case "tun-mtu":
 			if len(fields) >= 2 {
 				if m, err := strconv.Atoi(fields[1]); err == nil && m >= 576 {
@@ -1147,6 +1337,12 @@ func parseOpenVPNConf(raw string) (*ParsedProxy, bool) {
 				cfg.OvpnLocalAddresses = []string{ip}
 			}
 		}
+	}
+	cfg.OvpnPeerFingerprints = topology.NormalizeOpenVPNPeerFingerprints(cfg.OvpnPeerFingerprints)
+	if cfg.OvpnStaticKey != "" && cfg.OvpnCaCert == "" && len(cfg.OvpnPeerFingerprints) == 0 {
+		cfg.OvpnMode = "static_key"
+	} else {
+		cfg.OvpnMode = "tls"
 	}
 	if cfg.Server == "" {
 		return nil, false

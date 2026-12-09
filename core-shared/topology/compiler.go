@@ -45,6 +45,7 @@ type ProxyConfig struct {
 	Sni               string   `json:"sni,omitempty"`
 	Alpn              []string `json:"alpn,omitempty"`
 	AllowInsecure     bool     `json:"allowInsecure,omitempty"`
+	TlsCertificate    string   `json:"tlsCertificate,omitempty"`
 	UtlsFingerprint   string   `json:"utlsFingerprint,omitempty"`
 	RealityEnabled    bool     `json:"realityEnabled,omitempty"`
 	RealityPublicKey  string   `json:"realityPublicKey,omitempty"`
@@ -101,12 +102,18 @@ type ProxyConfig struct {
 	// Juicity
 	JuicityPinnedCertSha256 string `json:"juicityPinnedCertSha256,omitempty"`
 	// Mieru
-	MieruPortRange      string `json:"mieruPortRange,omitempty"`
-	MieruTransport      string `json:"mieruTransport,omitempty"`
-	MieruMultiplexing   string `json:"mieruMultiplexing,omitempty"`
-	MieruHandshakeMode  string `json:"mieruHandshakeMode,omitempty"`
-	MieruTrafficPattern string `json:"mieruTrafficPattern,omitempty"`
-	MieruMtu            int    `json:"mieruMtu,omitempty"`
+	MieruPortRange          string `json:"mieruPortRange,omitempty"`
+	MieruTransport          string `json:"mieruTransport,omitempty"`
+	MieruMultiplexing       string `json:"mieruMultiplexing,omitempty"`
+	MieruHandshakeMode      string `json:"mieruHandshakeMode,omitempty"`
+	MieruTrafficPattern     string `json:"mieruTrafficPattern,omitempty"`
+	MieruMtu                int    `json:"mieruMtu,omitempty"`
+	MieruDialerProtocol     string `json:"mieruDialerProtocol,omitempty"`
+	MieruDialerHost         string `json:"mieruDialerHost,omitempty"`
+	MieruDialerPort         int    `json:"mieruDialerPort,omitempty"`
+	MieruDialerUdpAssociate bool   `json:"mieruDialerUdpAssociate,omitempty"`
+	MieruDialerUsername     string `json:"mieruDialerUsername,omitempty"`
+	MieruDialerPassword     string `json:"mieruDialerPassword,omitempty"`
 	// TrustTunnel
 	TrustTunnelQuic        bool `json:"trustTunnelQuic,omitempty"`
 	TrustTunnelHealthCheck bool `json:"trustTunnelHealthCheck,omitempty"`
@@ -119,8 +126,9 @@ type ProxyConfig struct {
 	// OpenVPN (pure-Go openvpn-client endpoint)
 	OvpnMode           string   `json:"ovpnMode,omitempty"`
 	OvpnNetwork        string   `json:"ovpnNetwork,omitempty"`
-	OvpnCaCert         string   `json:"ovpnCaCert,omitempty"`
-	OvpnClientCert     string   `json:"ovpnClientCert,omitempty"`
+	OvpnCaCert           string   `json:"ovpnCaCert,omitempty"`
+	OvpnPeerFingerprints []string `json:"ovpnPeerFingerprints,omitempty"`
+	OvpnClientCert       string   `json:"ovpnClientCert,omitempty"`
 	OvpnClientKey      string   `json:"ovpnClientKey,omitempty"`
 	OvpnStaticKey      string   `json:"ovpnStaticKey,omitempty"`
 	OvpnTlsCryptType   string   `json:"ovpnTlsCryptType,omitempty"`
@@ -1131,6 +1139,9 @@ func BuildOpenVPNEndpoint(c ProxyConfig, tag, detourTag string) map[string]any {
 		if ca := strings.TrimSpace(c.OvpnCaCert); ca != "" {
 			tlsObj["certificate"] = []string{ca}
 		}
+		if fps := NormalizeOpenVPNPeerFingerprints(c.OvpnPeerFingerprints); len(fps) > 0 {
+			tlsObj["peer_fingerprint"] = fps
+		}
 		if cc := strings.TrimSpace(c.OvpnClientCert); cc != "" {
 			tlsObj["client_certificate"] = []string{cc}
 		}
@@ -1459,7 +1470,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if pin := strings.TrimSpace(c.JuicityPinnedCertSha256); pin != "" {
 			ob["pinned_certchain_sha256"] = pin
 		}
-		putTlsIfEnabled(ob, c, true)
+		putTlsIfEnabled(ob, c, true, true)
 	case "MIERU":
 		ob["type"] = "mieru"
 		ob["server"] = c.Server
@@ -1487,6 +1498,23 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if c.MieruMtu > 0 {
 			ob["mtu"] = clampInt(c.MieruMtu, 576, 1500)
 		}
+		if strings.TrimSpace(c.MieruDialerProtocol) != "" || strings.TrimSpace(c.MieruDialerHost) != "" || c.MieruDialerPort > 0 {
+			dialerObj := map[string]any{
+				"protocol": strings.ToLower(strings.TrimSpace(c.MieruDialerProtocol)),
+				"host":     strings.TrimSpace(c.MieruDialerHost),
+				"port":     c.MieruDialerPort,
+			}
+			if c.MieruDialerUdpAssociate {
+				dialerObj["socks5_udp_associate"] = true
+			}
+			if c.MieruDialerUsername != "" {
+				dialerObj["username"] = c.MieruDialerUsername
+			}
+			if c.MieruDialerPassword != "" {
+				dialerObj["password"] = c.MieruDialerPassword
+			}
+			ob["dialer"] = dialerObj
+		}
 	case "TRUSTTUNNEL":
 		ob["type"] = "trusttunnel"
 		ob["server"] = c.Server
@@ -1506,7 +1534,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if c.TrustTunnelHealthCheck {
 			ob["health_check"] = true
 		}
-		putTlsIfEnabled(ob, c, true)
+		putTlsIfEnabled(ob, c, true, c.TrustTunnelQuic)
 	case "MASQUE":
 		ob["type"] = "masque"
 		ob["server"] = c.Server
@@ -1533,7 +1561,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if cc := strings.TrimSpace(c.CongestionControl); cc != "" {
 			ob["congestion_control"] = cc
 		}
-		putTlsIfEnabled(ob, c, true)
+		putTlsIfEnabled(ob, c, true, true)
 	case "SOCKS5":
 		ob["type"] = "socks"
 		ob["server"] = c.Server
@@ -1566,10 +1594,11 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 	return ob
 }
 
-func putTlsIfEnabled(ob map[string]any, c ProxyConfig, forceTls bool) {
+func putTlsIfEnabled(ob map[string]any, c ProxyConfig, forceTls bool, disableUtls ...bool) {
 	if !forceTls && !c.TlsEnabled && !c.RealityEnabled {
 		return
 	}
+	noUtls := len(disableUtls) > 0 && disableUtls[0]
 	tlsObj := map[string]any{"enabled": true}
 	sni := strings.TrimSpace(c.Sni)
 	if sni == "" {
@@ -1581,17 +1610,22 @@ func putTlsIfEnabled(ob map[string]any, c ProxyConfig, forceTls bool) {
 	if c.AllowInsecure {
 		tlsObj["insecure"] = true
 	}
+	if cert := strings.TrimSpace(c.TlsCertificate); cert != "" {
+		tlsObj["certificate"] = []string{cert}
+	}
 	if len(c.Alpn) > 0 {
 		tlsObj["alpn"] = c.Alpn
 	}
-	fp := strings.TrimSpace(c.UtlsFingerprint)
-	if fp == "" && c.RealityEnabled {
-		fp = "chrome"
-	}
-	if fp != "" {
-		tlsObj["utls"] = map[string]any{
-			"enabled":     true,
-			"fingerprint": fp,
+	if !noUtls {
+		fp := strings.TrimSpace(c.UtlsFingerprint)
+		if fp == "" && c.RealityEnabled {
+			fp = "chrome"
+		}
+		if fp != "" {
+			tlsObj["utls"] = map[string]any{
+				"enabled":     true,
+				"fingerprint": fp,
+			}
 		}
 	}
 	if c.RealityEnabled && c.RealityPublicKey != "" {
@@ -1615,6 +1649,53 @@ func putTlsIfEnabled(ob map[string]any, c ProxyConfig, forceTls bool) {
 		tlsObj["ech"] = echObj
 	}
 	ob["tls"] = tlsObj
+}
+
+func NormalizeOpenVPNPeerFingerprint(raw string) string {
+	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), "\"'"))
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{"sha256:", "sha-256:", "sha256=", "sha-256="} {
+		if strings.HasPrefix(lower, prefix) {
+			s = strings.TrimSpace(s[len(prefix):])
+			break
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == ':' || ch == '-' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			continue
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func NormalizeOpenVPNPeerFingerprints(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		norm := NormalizeOpenVPNPeerFingerprint(item)
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 func putMultiplexIfEnabled(ob map[string]any, c ProxyConfig) {

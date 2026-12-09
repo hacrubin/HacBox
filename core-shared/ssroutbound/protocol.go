@@ -18,6 +18,7 @@ import (
 	"math"
 	mathrand "math/rand/v2"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,10 +75,10 @@ func pickProtocol(name string, base protoBase) (ssrProtocol, error) {
 		return newAuthAES128Proto(base, "auth_aes128_sha1", hmacSHA1, sha1Sum), nil
 	case "auth_chain_a":
 		base.overhead += 4
-		return newAuthChainAProto(base, "auth_chain_a"), nil
+		return newAuthChainAProto(base, "auth_chain_a", false), nil
 	case "auth_chain_b":
 		base.overhead += 4
-		return newAuthChainAProto(base, "auth_chain_b"), nil
+		return newAuthChainAProto(base, "auth_chain_b", true), nil
 	default:
 		return nil, E.New("ssr: unsupported protocol: ", name)
 	}
@@ -635,15 +636,17 @@ func (r *xorShift128Plus) initFromBinAndLength(bin []byte, length int) {
 type authChainAProto struct {
 	protoBase
 	salt    string
+	isChainB bool
 	state   *authState
 	userID  [4]byte
 	userKey []byte
 }
 
-func newAuthChainAProto(base protoBase, salt string) *authChainAProto {
+func newAuthChainAProto(base protoBase, salt string, isChainB bool) *authChainAProto {
 	p := &authChainAProto{
 		protoBase: base,
 		salt:      salt,
+		isChainB:  isChainB,
 		state:     &authState{},
 	}
 	if parts := strings.SplitN(base.param, ":", 2); len(parts) == 2 {
@@ -670,6 +673,9 @@ func (p *authChainAProto) wrapStream(c net.Conn, iv []byte) net.Conn {
 		connectionID: connID,
 		packID:       1,
 		recvID:       1,
+	}
+	if p.isChainB {
+		sess.initDataSizeB()
 	}
 	return &framedProtoConn{
 		Conn:     c,
@@ -738,11 +744,61 @@ type authChainASession struct {
 	decrypter      cipher.Stream
 	randomClient   xorShift128Plus
 	randomServer   xorShift128Plus
+	dataSizeList   []int
+	dataSizeList2  []int
 	packID         uint32
 	recvID         uint32
 }
 
+func (s *authChainASession) initDataSizeB() {
+	s.dataSizeList = s.dataSizeList[:0]
+	s.dataSizeList2 = s.dataSizeList2[:0]
+
+	s.randomServer.initFromBin(s.proto.key)
+	n := s.randomServer.next()%8 + 4
+	for ; n > 0; n-- {
+		s.dataSizeList = append(s.dataSizeList, int(s.randomServer.next()%2340%2040%1440))
+	}
+	sort.Ints(s.dataSizeList)
+
+	n = s.randomServer.next()%16 + 8
+	for ; n > 0; n-- {
+		s.dataSizeList2 = append(s.dataSizeList2, int(s.randomServer.next()%2340%2040%1440))
+	}
+	sort.Ints(s.dataSizeList2)
+}
+
 func (s *authChainASession) randLen(dataLen int, lastHash []byte, rng *xorShift128Plus) int {
+	if s.proto.isChainB {
+		if dataLen >= 1440 {
+			return 0
+		}
+		rng.initFromBinAndLength(lastHash, dataLen)
+		overhead := s.proto.protoBase.overhead
+		pos := sort.Search(len(s.dataSizeList), func(i int) bool { return s.dataSizeList[i] >= dataLen+overhead })
+		finalPos := pos + int(rng.next()%uint64(len(s.dataSizeList)))
+		if finalPos < len(s.dataSizeList) {
+			return s.dataSizeList[finalPos] - dataLen - overhead
+		}
+		pos = sort.Search(len(s.dataSizeList2), func(i int) bool { return s.dataSizeList2[i] >= dataLen+overhead })
+		finalPos = pos + int(rng.next()%uint64(len(s.dataSizeList2)))
+		if finalPos < len(s.dataSizeList2) {
+			return s.dataSizeList2[finalPos] - dataLen - overhead
+		}
+		if finalPos < pos+len(s.dataSizeList2)-1 {
+			return 0
+		}
+		if dataLen > 1300 {
+			return int(rng.next() % 31)
+		}
+		if dataLen > 900 {
+			return int(rng.next() % 127)
+		}
+		if dataLen > 400 {
+			return int(rng.next() % 521)
+		}
+		return int(rng.next() % 1021)
+	}
 	if dataLen > 1440 {
 		return 0
 	}
@@ -795,7 +851,7 @@ func (s *authChainASession) packAuth(dst *bytes.Buffer, data []byte) {
 	binary.LittleEndian.PutUint32(plain[0:4], uint32(time.Now().Unix()))
 	copy(plain[4:8], s.clientID[:])
 	binary.LittleEndian.PutUint32(plain[8:12], s.connectionID)
-	binary.LittleEndian.PutUint16(plain[12:14], uint16(s.proto.protoBase.overhead+s.proto.overhead()))
+	binary.LittleEndian.PutUint16(plain[12:14], uint16(s.proto.protoBase.overhead))
 	binary.LittleEndian.PutUint16(plain[14:16], 0)
 	cipherKey := kdf(base64.StdEncoding.EncodeToString(s.proto.userKey)+s.proto.salt, 16)
 	blk, _ := aes.NewCipher(cipherKey)
@@ -869,7 +925,17 @@ func (s *authChainASession) decode(dst, src *bytes.Buffer) error {
 		}
 		plain := make([]byte, dataLen)
 		s.decrypter.XORKeyStream(plain, b[pos:pos+dataLen])
-		dst.Write(plain)
+		if s.recvID == 1 {
+			// The first server frame in auth_chain_a/b prefixes the payload with a 2-byte
+			// little-endian server_tcp_mss header that must be consumed before returning data.
+			if len(plain) < 2 {
+				src.Reset()
+				return E.New("ssr auth_chain: first server frame shorter than 2-byte MSS header")
+			}
+			dst.Write(plain[2:])
+		} else {
+			dst.Write(plain)
+		}
 		s.lastServerHash = serverHash
 		s.recvID++
 		src.Next(4 + totalPayload)

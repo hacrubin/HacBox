@@ -135,6 +135,8 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		cp.Enabled = true
 		tlsOpts = &cp
 	}
+	// Juicity always uses QUIC (quic-go via sing-quic), which requires stdlib *tls.Config and rejects uTLS.
+	tlsOpts.UTLS = nil
 	if len(tlsOpts.ALPN) == 0 {
 		tlsOpts.ALPN = []string{"h3"}
 	}
@@ -384,6 +386,12 @@ func (h *Outbound) openStream(ctx context.Context) (*quic.Stream, func(), error)
 		stream, err := sess.quicConn.OpenStreamSync(ctx)
 		if err == nil {
 			return stream, func() { h.releaseStream(keepSession) }, nil
+		}
+		// If only the caller's request context was canceled/timed out while the shared QUIC
+		// session is still healthy, DO NOT tear down the session and break sibling streams.
+		if ctx.Err() != nil && sess.quicConn.Context().Err() == nil {
+			h.releaseStream(keepSession)
+			return nil, nil, ctx.Err()
 		}
 		sess.close()
 		h.connMu.Lock()

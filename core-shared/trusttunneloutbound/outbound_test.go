@@ -334,3 +334,243 @@ func TestTrustTunnelH2AndH3TCPAndUDP(t *testing.T) {
 		t.Fatal("expected bad-auth CONNECT to fail, but succeeded")
 	}
 }
+
+func TestTrustTunnelNoSystemDNSFallbackOnRouterFailure(t *testing.T) {
+	// Local UDP DNS responder returning RFC 1035 SERVFAIL for all queries.
+	dnsConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dnsConn.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := dnsConn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			idx := 12
+			for idx < n && buf[idx] != 0 {
+				idx += 1 + int(buf[idx])
+			}
+			if idx+5 > n {
+				continue
+			}
+			resp := make([]byte, idx+5)
+			copy(resp, buf[:idx+5])
+			resp[2] = 0x80 | (buf[2] & 0x01)
+			resp[3] = 0x82
+			resp[6], resp[7], resp[8], resp[9], resp[10], resp[11] = 0, 0, 0, 0, 0, 0
+			_, _ = dnsConn.WriteTo(resp, addr)
+		}
+	}()
+	dnsPort := dnsConn.LocalAddr().(*net.UDPAddr).Port
+
+	// Spin up a real H2 server on 127.0.0.1: if TrustTunnel fell back to OS DNS for "localhost",
+	// it WOULD connect and echo! Because DNSRouter returns SERVFAIL, DialContext MUST fail.
+	tlsCert, _ := generateCert(t)
+	expectedAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("bob:tt-secret"))
+	handler := makeTrustTunnelHandler(expectedAuth)
+	h2Ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		NextProtos:   []string{"h2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2Ln.Close()
+	h2Base := &http.Server{Handler: handler}
+	h2Srv := &http2.Server{}
+	_ = http2.ConfigureServer(h2Base, h2Srv)
+	go func() {
+		for {
+			c, err := h2Ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				if tc, ok := conn.(*tls.Conn); ok {
+					if err := tc.Handshake(); err != nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				h2Srv.ServeConn(conn, &http2.ServeConnOpts{BaseConfig: h2Base, Handler: handler})
+			}(c)
+		}
+	}()
+
+	clientBox := newTestBox(t, map[string]any{
+		"log": map[string]any{"disabled": true},
+		"dns": map[string]any{
+			"servers": []any{
+				map[string]any{
+					"type":        "udp",
+					"tag":         "dns-fail",
+					"server":      "127.0.0.1",
+					"server_port": dnsPort,
+				},
+			},
+			"final": "dns-fail",
+		},
+		"outbounds": []any{
+			map[string]any{
+				"type":        "trusttunnel",
+				"tag":         "tt-localhost",
+				"server":      "localhost",
+				"server_port": h2Ln.Addr().(*net.TCPAddr).Port,
+				"username":    "bob",
+				"password":    "tt-secret",
+				"quic":        false,
+				"tls": map[string]any{
+					"enabled":     true,
+					"server_name": "tt.example",
+					"insecure":    true,
+				},
+			},
+		},
+	})
+
+	out, ok := clientBox.Outbound().Outbound("tt-localhost")
+	if !ok {
+		t.Fatal("missing tt-localhost")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if c, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("example.com", 443)); err == nil {
+		_ = c.Close()
+		t.Fatal("expected TrustTunnel to fail when sing-box DNSRouter fails instead of falling back to system DNS")
+	}
+}
+
+func TestTrustTunnelCustomCertPinningAndQuicIgnoresUTLS(t *testing.T) {
+	goodCert, goodPEM := generateCert(t)
+	_, wrongPEM := generateCert(t)
+	expectedAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("bob:tt-secret"))
+	handler := makeTrustTunnelHandler(expectedAuth)
+
+	// HTTP/2 server with self-signed cert
+	h2Ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{goodCert},
+		NextProtos:   []string{"h2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2Ln.Close()
+	h2Base := &http.Server{Handler: handler}
+	h2Srv := &http2.Server{}
+	_ = http2.ConfigureServer(h2Base, h2Srv)
+	go func() {
+		for {
+			c, err := h2Ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				if tc, ok := conn.(*tls.Conn); ok {
+					if err := tc.Handshake(); err != nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				h2Srv.ServeConn(conn, &http2.ServeConnOpts{BaseConfig: h2Base, Handler: handler})
+			}(c)
+		}
+	}()
+	h2Port := h2Ln.Addr().(*net.TCPAddr).Port
+
+	// HTTP/3 QUIC server with same self-signed cert
+	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	h3Srv := &http3.Server{
+		Handler: handler,
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{goodCert},
+			NextProtos:   []string{"h3"},
+		},
+	}
+	go func() { _ = h3Srv.Serve(udpConn) }()
+	defer h3Srv.Close()
+	h3Port := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+	makeOutbound := func(tag string, port int, quic bool, pemCert string) map[string]any {
+		return map[string]any{
+			"type":        "trusttunnel",
+			"tag":         tag,
+			"server":      "127.0.0.1",
+			"server_port": port,
+			"username":    "bob",
+			"password":    "tt-secret",
+			"quic":        quic,
+			"tls": map[string]any{
+				"enabled":     true,
+				"server_name": "tt.example",
+				"insecure":    false,
+				"certificate": []string{pemCert},
+				"utls": map[string]any{
+					"enabled":     true,
+					"fingerprint": "firefox",
+				},
+			},
+		}
+	}
+
+	clientBox := newTestBox(t, map[string]any{
+		"log": map[string]any{"disabled": true},
+		"outbounds": []any{
+			makeOutbound("tt-h2-good", h2Port, false, goodPEM),
+			makeOutbound("tt-h3-good", h3Port, true, goodPEM),
+			makeOutbound("tt-h2-wrong", h2Port, false, wrongPEM),
+			makeOutbound("tt-h3-wrong", h3Port, true, wrongPEM),
+		},
+	})
+
+	for _, tag := range []string{"tt-h2-good", "tt-h3-good"} {
+		t.Run(tag, func(t *testing.T) {
+			out, ok := clientBox.Outbound().Outbound(tag)
+			if !ok {
+				t.Fatalf("missing outbound %s", tag)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.1", 80))
+			if err != nil {
+				t.Fatalf("%s dial failed: %v", tag, err)
+			}
+			defer c.Close()
+			msg := []byte("pinned-cert-" + tag)
+			if _, err := c.Write(msg); err != nil {
+				t.Fatalf("%s write failed: %v", tag, err)
+			}
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(c, got); err != nil {
+				t.Fatalf("%s read failed: %v", tag, err)
+			}
+			if !bytes.Equal(got, msg) {
+				t.Fatalf("%s echo = %q, want %q", tag, got, msg)
+			}
+		})
+	}
+
+	for _, tag := range []string{"tt-h2-wrong", "tt-h3-wrong"} {
+		t.Run(tag, func(t *testing.T) {
+			out, ok := clientBox.Outbound().Outbound(tag)
+			if !ok {
+				t.Fatalf("missing outbound %s", tag)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if c, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.1", 80)); err == nil {
+				_ = c.Close()
+				t.Fatalf("%s unexpectedly succeeded with mismatched pinned certificate", tag)
+			}
+		})
+	}
+}

@@ -185,6 +185,10 @@ func newSSRCipher(method, password string) (*ssrCipher, error) {
 	var key []byte
 	if spec.keyLen > 0 {
 		key = kdf(password, spec.keyLen)
+	} else if m == "none" {
+		// SSR "none" disables the outer stream cipher (ivLen=0), while protocol and obfs
+		// layers still derive a 16-byte KDF key from password (matching official SSR / mihomo).
+		key = kdf(password, 16)
 	}
 	return &ssrCipher{name: m, spec: spec, key: key}, nil
 }

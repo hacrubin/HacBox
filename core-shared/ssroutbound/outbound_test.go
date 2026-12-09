@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"sort"
 	"testing"
 	"time"
 
@@ -378,20 +379,24 @@ func TestSSRAuthAES128AndHTTPObfs(t *testing.T) {
 				var allPayload bytes.Buffer
 				allPayload.Write(inner[7:])
 
-				// Read follow-up auth_aes128_md5 data frame (if client split initial write).
-				var hdr2 [4]byte
-				if _, err := io.ReadFull(combined, hdr2[:]); err == nil {
+				// Read follow-up auth_aes128_md5 data frame ONLY if client split the initial write.
+				for allPayload.Len() < len("hello-auth-aes128-http-simple") {
+					var hdr2 [4]byte
+					if _, err := io.ReadFull(combined, hdr2[:]); err != nil {
+						return
+					}
 					fLen := int(binary.LittleEndian.Uint16(hdr2[:2]))
 					if fLen >= 9 && fLen < 8192 {
 						fRest := make([]byte, fLen-4)
-						if _, err := io.ReadFull(combined, fRest); err == nil {
-							pos := int(fRest[0])
-							if pos == 255 {
-								pos = int(binary.LittleEndian.Uint16(fRest[1:3]))
-							}
-							if pos <= len(fRest)-4 {
-								allPayload.Write(fRest[pos : len(fRest)-4])
-							}
+						if _, err := io.ReadFull(combined, fRest); err != nil {
+							return
+						}
+						pos := int(fRest[0])
+						if pos == 255 {
+							pos = int(binary.LittleEndian.Uint16(fRest[1:3]))
+						}
+						if pos <= len(fRest)-4 {
+							allPayload.Write(fRest[pos : len(fRest)-4])
 						}
 					}
 				}
@@ -467,5 +472,327 @@ func fromHex(c byte) byte {
 		return c - 'A' + 10
 	default:
 		return 0
+	}
+}
+
+type testXorShift128Plus struct {
+	v0, v1 uint64
+}
+
+func (x *testXorShift128Plus) next() uint64 {
+	a := x.v0
+	b := x.v1
+	x.v0 = b
+	a ^= a << 23
+	a ^= b ^ (a >> 17) ^ (b >> 26)
+	x.v1 = a
+	return a + b
+}
+
+func (x *testXorShift128Plus) initFromBin(bin []byte) {
+	var buf [16]byte
+	copy(buf[:], bin)
+	x.v0 = binary.LittleEndian.Uint64(buf[:8])
+	x.v1 = binary.LittleEndian.Uint64(buf[8:16])
+}
+
+func (x *testXorShift128Plus) initFromBinAndLength(bin []byte, length int) {
+	var buf [16]byte
+	copy(buf[:], bin)
+	binary.LittleEndian.PutUint16(buf[:2], uint16(length))
+	x.v0 = binary.LittleEndian.Uint64(buf[:8])
+	x.v1 = binary.LittleEndian.Uint64(buf[8:16])
+	for i := 0; i < 4; i++ {
+		x.next()
+	}
+}
+
+// TestSSRAuthChainAAndBWithNoneKeyAndFirstResponseMSS verifies:
+// 1. SSR `none` cipher derives a 16-byte kdf(password, 16) key (not empty) for auth_chain_a/b HMACs.
+// 2. auth_chain_a/b client reports single overhead=4 (not double-counted 8) and strips the 2-byte
+//    little-endian server_tcp_mss prefix ONLY on the first server response frame (recvID == 1).
+// 3. auth_chain_b uses the Mihomo dataSizeList/dataSizeList2 padding table instead of auth_chain_a's.
+func TestSSRAuthChainAAndBWithNoneKeyAndFirstResponseMSS(t *testing.T) {
+	hmacMD5 := func(k, d []byte) []byte {
+		m := hmac.New(md5.New, k)
+		m.Write(d)
+		return m.Sum(nil)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		isChainB bool
+	}{
+		{"auth_chain_a_none", "auth_chain_a", false},
+		{"auth_chain_b_none", "auth_chain_b", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			password := "ssr-chain-none-pass"
+			// Mihomo `none` cipher derives 16-byte EVP_BytesToKey(password, 16).
+			// In auth_chain_a/b, userKey is raw []byte(params[1]) (unlike auth_aes128_* which hashes it).
+			masterKey := evpBytesToKey(password, 16)
+			userKey := []byte("chainpass")
+
+			var dataSizeList, dataSizeList2 []int
+			if tc.isChainB {
+				var rng testXorShift128Plus
+				rng.initFromBin(masterKey)
+				for n := rng.next()%8 + 4; n > 0; n-- {
+					dataSizeList = append(dataSizeList, int(rng.next()%2340%2040%1440))
+				}
+				sort.Ints(dataSizeList)
+				for n := rng.next()%16 + 8; n > 0; n-- {
+					dataSizeList2 = append(dataSizeList2, int(rng.next()%2340%2040%1440))
+				}
+				sort.Ints(dataSizeList2)
+			}
+			randLen := func(dataLen int, lastHash []byte, rng *testXorShift128Plus, overhead int) int {
+				if tc.isChainB {
+					if dataLen >= 1440 {
+						return 0
+					}
+					rng.initFromBinAndLength(lastHash, dataLen)
+					pos := sort.Search(len(dataSizeList), func(i int) bool { return dataSizeList[i] >= dataLen+overhead })
+					finalPos := pos + int(rng.next()%uint64(len(dataSizeList)))
+					if finalPos < len(dataSizeList) {
+						return dataSizeList[finalPos] - dataLen - overhead
+					}
+					pos = sort.Search(len(dataSizeList2), func(i int) bool { return dataSizeList2[i] >= dataLen+overhead })
+					finalPos = pos + int(rng.next()%uint64(len(dataSizeList2)))
+					if finalPos < len(dataSizeList2) {
+						return dataSizeList2[finalPos] - dataLen - overhead
+					}
+					if finalPos < pos+len(dataSizeList2)-1 {
+						return 0
+					}
+				} else if dataLen > 1440 {
+					return 0
+				} else {
+					rng.initFromBinAndLength(lastHash, dataLen)
+				}
+				switch {
+				case dataLen > 1300:
+					return int(rng.next() % 31)
+				case dataLen > 900:
+					return int(rng.next() % 127)
+				case dataLen > 400:
+					return int(rng.next() % 521)
+				default:
+					return int(rng.next() % 1021)
+				}
+			}
+
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			serverErr := make(chan error, 1)
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+
+				// 1. Read 36-byte auth_chain header: 4B rand + 8B hmac + 4B uid + 16B aes + 4B hmac.
+				var head [36]byte
+				if _, err := io.ReadFull(c, head[:]); err != nil {
+					serverErr <- err
+					return
+				}
+				// Verify HMAC-MD5(iv + masterKey, head[:4]) where iv is empty for `none` cipher.
+				lastClientHash := hmacMD5(masterKey, head[:4])
+				if !bytes.Equal(head[4:12], lastClientHash[:8]) {
+					serverErr <- io.ErrUnexpectedEOF
+					return
+				}
+				lastServerHash := hmacMD5(userKey[:], head[12:32])
+				if !bytes.Equal(head[32:36], lastServerHash[:4]) {
+					serverErr <- io.ErrUnexpectedEOF
+					return
+				}
+				// Decrypt 16-byte AES-128-CBC block at head[16:32] (after 4B rand + 8B hmac + 4B uid) and check overhead == 4.
+				aesKey := evpBytesToKey(base64.StdEncoding.EncodeToString(userKey[:])+tc.protocol, 16)
+				blk, _ := aes.NewCipher(aesKey)
+				var plainHead [16]byte
+				cipher.NewCBCDecrypter(blk, make([]byte, 16)).CryptBlocks(plainHead[:], head[16:32])
+				clientOverhead := int(binary.LittleEndian.Uint16(plainHead[12:14]))
+				if clientOverhead != 4 {
+					t.Errorf("%s: client overhead = %d, want 4", tc.protocol, clientOverhead)
+					return
+				}
+
+				rc4Key := evpBytesToKey(
+					base64.StdEncoding.EncodeToString(userKey[:])+base64.StdEncoding.EncodeToString(lastClientHash),
+					16,
+				)
+				srvDec, _ := rc4.NewCipher(rc4Key)
+				srvEnc, _ := rc4.NewCipher(rc4Key)
+
+				var rngClient, rngServer testXorShift128Plus
+				var clientPackID uint32 = 1
+				var serverPackID uint32 = 1
+
+				readClientFrame := func() ([]byte, error) {
+					var lenBytes [2]byte
+					if _, err := io.ReadFull(c, lenBytes[:]); err != nil {
+						return nil, err
+					}
+					dLen := int(binary.LittleEndian.Uint16(lenBytes[:]) ^ binary.LittleEndian.Uint16(lastClientHash[14:16]))
+					rLen := randLen(dLen, lastClientHash, &rngClient, clientOverhead)
+					body := make([]byte, dLen+rLen+2)
+					if _, err := io.ReadFull(c, body); err != nil {
+						return nil, err
+					}
+					mk := make([]byte, len(userKey)+4)
+					copy(mk, userKey[:])
+					binary.LittleEndian.PutUint32(mk[len(userKey):], clientPackID)
+					clientPackID++
+					frame := append(lenBytes[:], body[:dLen+rLen]...)
+					nextHash := hmacMD5(mk, frame)
+					if !bytes.Equal(nextHash[:2], body[dLen+rLen:]) {
+						return nil, io.ErrUnexpectedEOF
+					}
+					pos := 0
+					if rLen > 0 && dLen > 0 {
+						pos = int(int64(rngClient.next()%8589934609) % int64(rLen))
+					}
+					plain := make([]byte, dLen)
+					srvDec.XORKeyStream(plain, body[pos:pos+dLen])
+					lastClientHash = nextHash
+					return plain, nil
+				}
+
+				writeServerFrame := func(payload []byte) error {
+					var raw []byte
+					if serverPackID == 1 {
+						// Standard SSR auth_chain_a/b server prepends 2-byte little-endian TCP MSS on first frame.
+						raw = make([]byte, 2+len(payload))
+						binary.LittleEndian.PutUint16(raw[:2], 1460)
+						copy(raw[2:], payload)
+					} else {
+						raw = payload
+					}
+					rLen := randLen(len(raw), lastServerHash, &rngServer, clientOverhead)
+					outLen := uint16(len(raw)) ^ binary.LittleEndian.Uint16(lastServerHash[14:16])
+					enc := make([]byte, len(raw))
+					srvEnc.XORKeyStream(enc, raw)
+					var buf bytes.Buffer
+					_ = binary.Write(&buf, binary.LittleEndian, outLen)
+					if rLen > 0 {
+						pos := 0
+						if len(raw) > 0 {
+							pos = int(int64(rngServer.next()%8589934609) % int64(rLen))
+						}
+						buf.Write(make([]byte, pos))
+						buf.Write(enc)
+						buf.Write(make([]byte, rLen-pos))
+					} else {
+						buf.Write(enc)
+					}
+					mk := make([]byte, len(userKey)+4)
+					copy(mk, userKey[:])
+					binary.LittleEndian.PutUint32(mk[len(userKey):], serverPackID)
+					serverPackID++
+					lastServerHash = hmacMD5(mk, buf.Bytes())
+					buf.Write(lastServerHash[:2])
+					_, err := c.Write(buf.Bytes())
+					return err
+				}
+
+				// First client frame carries SS target address (127.0.0.1:8080 -> 7 bytes) + optional initial payload
+				// (getInitialDataLen splits the first write at random offset 7+rand(0..31)).
+				first, err := readClientFrame()
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				if len(first) < 7 {
+					serverErr <- io.ErrUnexpectedEOF
+					return
+				}
+				if len(first) > 7 {
+					if err := writeServerFrame(first[7:]); err != nil {
+						serverErr <- err
+						return
+					}
+				}
+				// Echo all subsequent client frames cleanly until client closes the connection.
+				for {
+					frame, err := readClientFrame()
+					if err != nil {
+						return
+					}
+					if err := writeServerFrame(frame); err != nil {
+						serverErr <- err
+						return
+					}
+				}
+			}()
+
+			port := ln.Addr().(*net.TCPAddr).Port
+			clientBox := newTestBox(t, map[string]any{
+				"log": map[string]any{"disabled": true},
+				"outbounds": []any{
+					map[string]any{
+						"type":           "shadowsocksr",
+						"tag":            "ssr-chain",
+						"server":         "127.0.0.1",
+						"server_port":    port,
+						"method":         "none",
+						"password":       password,
+						"protocol":       tc.protocol,
+						"protocol_param": "99:chainpass",
+						"obfs":           "plain",
+					},
+				},
+			})
+
+			out, ok := clientBox.Outbound().Outbound("ssr-chain")
+			if !ok {
+				t.Fatal("missing ssr-chain")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("127.0.0.1", 8080))
+			if err != nil {
+				t.Fatalf("DialContext: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			msg1 := []byte("first-frame-no-mss-leak")
+			if _, err := conn.Write(msg1); err != nil {
+				t.Fatalf("Write msg1: %v", err)
+			}
+			got1 := make([]byte, len(msg1))
+			if _, err := io.ReadFull(conn, got1); err != nil {
+				t.Fatalf("ReadFull msg1: %v", err)
+			}
+			if !bytes.Equal(got1, msg1) {
+				t.Fatalf("msg1 mismatch: got %q (%x) want %q", got1, got1, msg1)
+			}
+
+			msg2 := []byte("second-frame-keeps-first-two-bytes")
+			if _, err := conn.Write(msg2); err != nil {
+				t.Fatalf("Write msg2: %v", err)
+			}
+			got2 := make([]byte, len(msg2))
+			if _, err := io.ReadFull(conn, got2); err != nil {
+				t.Fatalf("ReadFull msg2: %v", err)
+			}
+			if !bytes.Equal(got2, msg2) {
+				t.Fatalf("msg2 mismatch: got %q (%x) want %q", got2, got2, msg2)
+			}
+
+			select {
+			case err := <-serverErr:
+				t.Fatalf("server error: %v", err)
+			default:
+			}
+		})
 	}
 }

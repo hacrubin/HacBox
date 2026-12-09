@@ -47,6 +47,7 @@ export interface ProxyConfig {
   sni?: string
   alpn?: string[]
   allowInsecure?: boolean
+  tlsCertificate?: string
   utlsFingerprint?: string
   realityEnabled?: boolean
   realityPublicKey?: string
@@ -101,6 +102,12 @@ export interface ProxyConfig {
   mieruHandshakeMode?: string
   mieruTrafficPattern?: string
   mieruMtu?: number
+  mieruDialerProtocol?: string
+  mieruDialerHost?: string
+  mieruDialerPort?: number
+  mieruDialerUdpAssociate?: boolean
+  mieruDialerUsername?: string
+  mieruDialerPassword?: string
   trustTunnelQuic?: boolean
   trustTunnelHealthCheck?: boolean
   masquePrivateKey?: string
@@ -111,6 +118,7 @@ export interface ProxyConfig {
   ovpnMode?: string
   ovpnNetwork?: string
   ovpnCaCert?: string
+  ovpnPeerFingerprints?: string[]
   ovpnClientCert?: string
   ovpnClientKey?: string
   ovpnStaticKey?: string

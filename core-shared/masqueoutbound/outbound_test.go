@@ -418,3 +418,125 @@ func TestMasqueOutboundDatagramAndCapsuleModes(t *testing.T) {
 		})
 	}
 }
+
+func startServfailDNSServer(t *testing.T) int {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			// Walk first question so we emit a valid RFC 1035 SERVFAIL with 0 answers/additionals.
+			idx := 12
+			for idx < n && buf[idx] != 0 {
+				idx += 1 + int(buf[idx])
+			}
+			if idx+5 > n {
+				continue
+			}
+			resp := make([]byte, idx+5)
+			copy(resp, buf[:idx+5])
+			resp[2] = 0x80 | (buf[2] & 0x01)
+			resp[3] = 0x82 // RA=1, RCODE=SERVFAIL
+			resp[6], resp[7], resp[8], resp[9], resp[10], resp[11] = 0, 0, 0, 0, 0, 0
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr).Port
+}
+
+func TestMasqueRejectsMITMLeafWithPinnedIntermediateAndNoSystemDNSFallback(t *testing.T) {
+	clientPriv, _, _ := generateECDSAPair(t)
+	_, pinnedPub, pinnedCert := generateECDSAPair(t)
+	_, _, attackerCert := generateECDSAPair(t)
+
+	// MITM presents its own attacker leaf cert + appends the real pinned cert as PeerCertificates[1].
+	// Leaf-only pinning MUST reject this handshake!
+	mitmChain := tls.Certificate{
+		Certificate: [][]byte{attackerCert.Certificate[0], pinnedCert.Certificate[0]},
+		PrivateKey:  attackerCert.PrivateKey,
+	}
+	mitmPort := startMasqueEchoServer(t, mitmChain, true)
+
+	// Also start a legitimate server + failing DNS router to confirm resolveDest NEVER falls back to OS DNS.
+	okPort := startMasqueEchoServer(t, pinnedCert, true)
+	servfailPort := startServfailDNSServer(t)
+
+	clientBox := newTestBox(t, map[string]any{
+		"log": map[string]any{"disabled": true},
+		"dns": map[string]any{
+			"servers": []any{
+				map[string]any{
+					"type":        "udp",
+					"tag":         "dns-fail",
+					"server":      "127.0.0.1",
+					"server_port": servfailPort,
+				},
+			},
+			"final": "dns-fail",
+		},
+		"outbounds": []any{
+			map[string]any{
+				"type":          "masque",
+				"tag":           "masque-mitm-check",
+				"server":        "127.0.0.1",
+				"server_port":   mitmPort,
+				"private_key":   clientPriv,
+				"public_key":    pinnedPub,
+				"local_address": []string{"172.16.0.2/32"},
+				"uri":           "https://masque.example/",
+				"tls": map[string]any{
+					"enabled":     true,
+					"server_name": "masque.example",
+				},
+			},
+			map[string]any{
+				"type":          "masque",
+				"tag":           "masque-dns-check",
+				"server":        "127.0.0.1",
+				"server_port":   okPort,
+				"private_key":   clientPriv,
+				"public_key":    pinnedPub,
+				"local_address": []string{"172.16.0.2/32"},
+				"uri":           "https://masque.example/",
+				"tls": map[string]any{
+					"enabled":     true,
+					"server_name": "masque.example",
+				},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	// 1. MITM leaf + pinned intermediate in chain[1] MUST fail verification.
+	mitmOut, ok := clientBox.Outbound().Outbound("masque-mitm-check")
+	if !ok {
+		t.Fatal("missing masque-mitm-check")
+	}
+	if c, err := mitmOut.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.10", 8080)); err == nil {
+		_ = c.Close()
+		t.Fatal("expected MITM leaf with pinned cert at PeerCertificates[1] to fail verification")
+	}
+
+	// 2. Failing sing-box DNS router MUST fail resolution of "localhost" instead of falling back to OS DNS.
+	dnsOut, ok := clientBox.Outbound().Outbound("masque-dns-check")
+	if !ok {
+		t.Fatal("missing masque-dns-check")
+	}
+	if c, err := dnsOut.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("localhost", 80)); err == nil {
+		_ = c.Close()
+		t.Fatal("expected MASQUE resolveDest to fail when sing-box DNSRouter returns SERVFAIL instead of falling back to system DNS")
+	}
+}

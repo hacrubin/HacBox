@@ -17,30 +17,43 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/protocol/socks"
 	"github.com/sagernet/sing/service"
 	"google.golang.org/protobuf/proto"
 )
 
 const TypeMieru = "mieru"
 
+// MieruDialerOptions configures an optional front-proxy dialer (matching Mieru protobuf ClientDialer).
+type MieruDialerOptions struct {
+	Protocol           string `json:"protocol,omitempty"`             // "socks5"
+	Host               string `json:"host,omitempty"`
+	Port               uint16 `json:"port,omitempty"`
+	Socks5UDPAssociate bool   `json:"socks5_udp_associate,omitempty"`
+	Username           string `json:"username,omitempty"`
+	Password           string `json:"password,omitempty"`
+}
+
 // OutboundOptions configures a Mieru proxy outbound compatible with Mihomo/Mita servers.
 type OutboundOptions struct {
 	option.DialerOptions
 	option.ServerOptions
-	PortRange      string `json:"port_range,omitempty"`
-	Transport      string `json:"transport,omitempty"`       // "TCP" | "UDP"
-	Username       string `json:"username,omitempty"`
-	Password       string `json:"password,omitempty"`
-	Multiplexing   string `json:"multiplexing,omitempty"`    // MULTIPLEXING_OFF | LOW | MIDDLE | HIGH
-	HandshakeMode  string `json:"handshake_mode,omitempty"`  // HANDSHAKE_STANDARD | HANDSHAKE_NO_WAIT
-	TrafficPattern string `json:"traffic_pattern,omitempty"` // base64 protobuf
-	MTU            int    `json:"mtu,omitempty"`
+	PortRange      string              `json:"port_range,omitempty"`
+	Transport      string              `json:"transport,omitempty"`       // "TCP" | "UDP"
+	Username       string              `json:"username,omitempty"`
+	Password       string              `json:"password,omitempty"`
+	Multiplexing   string              `json:"multiplexing,omitempty"`    // MULTIPLEXING_OFF | LOW | MIDDLE | HIGH
+	HandshakeMode  string              `json:"handshake_mode,omitempty"`  // HANDSHAKE_STANDARD | HANDSHAKE_NO_WAIT
+	TrafficPattern string              `json:"traffic_pattern,omitempty"` // base64 protobuf
+	MTU            int                 `json:"mtu,omitempty"`
+	Dialer         *MieruDialerOptions `json:"dialer,omitempty"`
 }
 
 // RegisterOutbound registers the "mieru" outbound type on sing-box's outbound registry.
@@ -139,10 +152,33 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		profile.TrafficPattern = trafficPat
 	}
 
+	var (
+		frontDialerHost string
+		remoteIsDomain  = options.ServerIsDomain()
+	)
+	if d := options.Dialer; d != nil {
+		if !strings.EqualFold(strings.TrimSpace(d.Protocol), "socks5") {
+			return nil, E.New("mieru: unsupported dialer protocol: ", d.Protocol)
+		}
+		frontDialerHost = strings.TrimSpace(d.Host)
+		if frontDialerHost == "" {
+			return nil, E.New("mieru: dialer host is empty")
+		}
+		if d.Port == 0 {
+			return nil, E.New("mieru: dialer port is invalid")
+		}
+		if (d.Username != "") != (d.Password != "") {
+			return nil, E.New("mieru: dialer socks5 username and password must both be set")
+		}
+		if !M.ParseAddr(frontDialerHost).IsValid() {
+			remoteIsDomain = true
+		}
+	}
+
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:          ctx,
 		Options:          options.DialerOptions,
-		RemoteIsDomain:   options.ServerIsDomain(),
+		RemoteIsDomain:   remoteIsDomain,
 		ResolverOnDetour: true,
 	})
 	if err != nil {
@@ -155,10 +191,28 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		queryOpts = rd.QueryOptions()
 	}
 
+	var (
+		streamDialer mierucommon.Dialer       = &singDialerAdapter{dialer: outboundDialer}
+		packetDialer mierucommon.PacketDialer = &singPacketDialerAdapter{dialer: outboundDialer}
+	)
+	if d := options.Dialer; d != nil {
+		socksAddr := M.ParseSocksaddrHostPort(frontDialerHost, d.Port)
+		baseDialer := &socksBindFallbackDialer{Dialer: outboundDialer, proxyServer: socksAddr}
+		socksClient := socks.NewClient(baseDialer, socksAddr, socks.Version5, d.Username, d.Password)
+		socksClient.SetHandshakeTimeout(C.TCPTimeout)
+		streamDialer = &singDialerAdapter{dialer: socksClient}
+		if d.Socks5UDPAssociate {
+			packetDialer = &singPacketDialerAdapter{dialer: socksClient}
+		} else {
+			// Never silently fall back to direct UDP when a front-proxy dialer is configured.
+			packetDialer = &disabledPacketDialerAdapter{reason: "mieru: dialer socks5_udp_associate is disabled"}
+		}
+	}
+
 	clientCfg := &mieruclient.ClientConfig{
 		Profile:      profile,
-		Dialer:       &singDialerAdapter{dialer: outboundDialer},
-		PacketDialer: &singPacketDialerAdapter{dialer: outboundDialer},
+		Dialer:       streamDialer,
+		PacketDialer: packetDialer,
 		Resolver:     &singResolverAdapter{dnsRouter: dnsRouter, queryOpts: queryOpts},
 		DNSConfig:    &mierucommon.ClientDNSConfig{BypassDialerDNS: true},
 	}
@@ -359,6 +413,28 @@ func (d *singPacketDialerAdapter) ListenPacket(ctx context.Context, _, _, raddr 
 	return d.dialer.ListenPacket(ctx, dst)
 }
 
+type disabledPacketDialerAdapter struct {
+	reason string
+}
+
+func (d *disabledPacketDialerAdapter) ListenPacket(_ context.Context, _, _, _ string) (net.PacketConn, error) {
+	return nil, E.New(d.reason)
+}
+
+type socksBindFallbackDialer struct {
+	N.Dialer
+	proxyServer M.Socksaddr
+}
+
+func (d *socksBindFallbackDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if N.NetworkName(network) == N.NetworkUDP && destination.IsIP() && destination.Addr.IsUnspecified() {
+		fallback := d.proxyServer
+		fallback.Port = destination.Port
+		destination = fallback
+	}
+	return d.Dialer.DialContext(ctx, network, destination)
+}
+
 type singResolverAdapter struct {
 	dnsRouter adapter.DNSRouter
 	queryOpts adapter.DNSQueryOptions
@@ -384,9 +460,10 @@ func (r *singResolverAdapter) LookupIP(ctx context.Context, network, host string
 			}
 			out = append(out, net.IP(a.AsSlice()))
 		}
-		if len(out) > 0 {
-			return out, nil
+		if len(out) == 0 {
+			return nil, fmt.Errorf("mieru: no %s IP found for %s", network, host)
 		}
+		return out, nil
 	}
 	ipAddrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {

@@ -1807,6 +1807,9 @@ func (s *Server) importSubscriptionURLWithOptions(
 	autoUpdate bool,
 	autoUpdateIntervalHr int,
 ) (any, error) {
+	if unwrapped, ok := parser.ExtractSubscriptionURL(rawURL); ok {
+		rawURL = unwrapped
+	}
 	settings := s.store.Settings()
 	proxyPort := 0
 	if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {

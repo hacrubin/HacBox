@@ -20,6 +20,7 @@ import (
 	"time"
 
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
+	"github.com/hacrubin/hacbox/core-shared/topology"
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
@@ -1226,5 +1227,32 @@ func TestTunSubnetUDPPreMatch(t *testing.T) {
 		if got := router.PreMatch(metadata, nil).Action; got != tc.want {
 			t.Errorf("%s %s = %v, want %v", tc.network, tc.target, got, tc.want)
 		}
+	}
+}
+
+func TestCheckConfigAcceptsNormalizedOpenVPNPeerFingerprint(t *testing.T) {
+	ep := topology.BuildOpenVPNEndpoint(topology.ProxyConfig{
+		Protocol:    "OPENVPN",
+		Server:      "198.51.100.40",
+		ServerPort:  1194,
+		OvpnMode:    "tls",
+		OvpnNetwork: "udp",
+		OvpnPeerFingerprints: []string{
+			"AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+			"sha256:11-22-33-44-55-66-77-88-99-00-AA-BB-CC-DD-EE-FF-11-22-33-44-55-66-77-88-99-00-AA-BB-CC-DD-EE-FF",
+		},
+	}, "proxy", "")
+	doc := map[string]any{
+		"log":       map[string]any{"disabled": true},
+		"endpoints": []any{ep},
+		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+		"route":     map[string]any{"final": "proxy"},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckConfig(string(raw)); err != nil {
+		t.Fatalf("CheckConfig rejected OpenVPN endpoint built from colon/sha256 peer_fingerprint: %v\nconfig=%s", err, string(raw))
 	}
 }

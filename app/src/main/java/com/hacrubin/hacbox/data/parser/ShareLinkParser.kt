@@ -9,8 +9,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.net.URI
 import java.net.URLEncoder
+import java.security.cert.CertificateFactory
 import java.util.Base64
 
 data class ParsedProxy(
@@ -714,25 +717,523 @@ object ShareLinkParser {
         )
     }
 
-    private fun parseMieru(link: String): ParsedProxy? {
-        val uri = parseUri(link) ?: return null
-        val host = uri.host
-        val userInfo = percentDecode(uri.rawUserInfo)
-        val user = userInfo.substringBefore(":").trim()
-        val pass = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
-        if (user.isEmpty() || pass.isEmpty()) return null
-        val q = parseQuery(uri.rawQuery)
-        val rawPort = q["port"]?.ifBlank { null } ?: if (uri.port > 0) uri.port.toString() else ""
-        var portRange = q["port-range"]?.ifBlank { null } ?: q["port_range"].orEmpty()
-        if (portRange.isBlank() && rawPort.contains("-")) portRange = rawPort.trim()
+    private fun decodeBase64BytesFlexible(raw: String): ByteArray? {
+        val cleaned = raw.trim().substringBefore('#').trim()
+        if (cleaned.isEmpty()) return null
+        val padded = when (cleaned.length % 4) {
+            2 -> "$cleaned=="
+            3 -> "$cleaned="
+            else -> cleaned
+        }
+        return runCatching { Base64.getUrlDecoder().decode(padded) }.getOrNull()
+            ?: runCatching { Base64.getDecoder().decode(padded) }.getOrNull()
+    }
+
+    private fun readProtoVarint(b: ByteArray, start: Int): Pair<Long, Int>? {
+        var v = 0L
+        var shift = 0
+        var pos = start
+        while (pos < b.size && shift < 64) {
+            val c = b[pos++].toInt() and 0xFF
+            v = v or ((c and 0x7F).toLong() shl shift)
+            if ((c and 0x80) == 0) return v to pos
+            shift += 7
+        }
+        return null
+    }
+
+    private fun skipProtoField(b: ByteArray, pos: Int, wireType: Int): Int? = when (wireType) {
+        0 -> readProtoVarint(b, pos)?.second
+        1 -> if (pos + 8 <= b.size) pos + 8 else null
+        2 -> {
+            val (l, next) = readProtoVarint(b, pos) ?: return null
+            if (l < 0 || l > (b.size - next).toLong()) null else next + l.toInt()
+        }
+        5 -> if (pos + 4 <= b.size) pos + 4 else null
+        else -> null
+    }
+
+    private fun parseMieruProtobuf(rawPayload: String): ParsedProxy? {
+        val hashIdx = rawPayload.indexOf('#')
+        val fragName = if (hashIdx >= 0) percentDecode(rawPayload.substring(hashIdx + 1)).trim() else ""
+        val cleanPayload = if (hashIdx >= 0) rawPayload.substring(0, hashIdx) else rawPayload
+        val data = decodeBase64BytesFlexible(cleanPayload) ?: return null
+        if (data.isEmpty()) return null
+        data class PbBinding(var port: Int = 0, var protocol: String = "", var portRange: String = "")
+        data class PbServer(var ip: String = "", var domain: String = "", val bindings: MutableList<PbBinding> = mutableListOf())
+        data class PbDialer(
+            var set: Boolean = false,
+            var protocol: String = "",
+            var host: String = "",
+            var port: Int = 0,
+            var udpAssociate: Boolean = false,
+            var username: String = "",
+            var password: String = "",
+        )
+        data class PbProfile(
+            var name: String = "",
+            var user: String = "",
+            var pass: String = "",
+            val servers: MutableList<PbServer> = mutableListOf(),
+            var mtu: Int = 0,
+            var multiplexing: String = "",
+            var handshakeMode: String = "",
+            var trafficPattern: String = "",
+            var dialer: PbDialer = PbDialer(),
+        )
+
+        fun parseDialer(b: ByteArray): PbDialer? {
+            val res = PbDialer(set = true)
+            var hasAuth = false
+            var pos = 0
+            while (pos < b.size) {
+                val (key, next) = readProtoVarint(b, pos) ?: return null
+                pos = next
+                val fn = (key ushr 3).toInt()
+                val wt = (key and 0x07).toInt()
+                when {
+                    fn == 1 && wt == 0 -> {
+                        val (v, n2) = readProtoVarint(b, pos) ?: return null
+                        if (v != 1L) return null // Only SOCKS5_PROXY_PROTOCOL (1) is supported.
+                        res.protocol = "socks5"
+                        pos = n2
+                    }
+                    fn == 2 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        res.host = String(b, n2, l.toInt(), Charsets.UTF_8).trim()
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 3 && wt == 0 -> {
+                        val (v, n2) = readProtoVarint(b, pos) ?: return null
+                        if (v !in 1L..65535L) return null
+                        res.port = v.toInt()
+                        pos = n2
+                    }
+                    fn == 4 && wt == 0 -> {
+                        val (v, n2) = readProtoVarint(b, pos) ?: return null
+                        if (v != 0L && v != 1L) return null
+                        res.udpAssociate = v == 1L
+                        pos = n2
+                    }
+                    fn == 5 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        hasAuth = true
+                        val ab = b.copyOfRange(n2, n2 + l.toInt())
+                        var ap = 0
+                        while (ap < ab.size) {
+                            val (ak, an) = readProtoVarint(ab, ap) ?: return null
+                            ap = an
+                            val afn = (ak ushr 3).toInt()
+                            val awt = (ak and 0x07).toInt()
+                            if ((afn == 1 || afn == 2) && awt == 2) {
+                                val (al, an2) = readProtoVarint(ab, ap) ?: return null
+                                if (al < 0 || al > (ab.size - an2).toLong()) return null
+                                val sv = String(ab, an2, al.toInt(), Charsets.UTF_8)
+                                if (afn == 1) res.username = sv else res.password = sv
+                                ap = an2 + al.toInt()
+                            } else {
+                                return null
+                            }
+                        }
+                        pos = n2 + l.toInt()
+                    }
+                    else -> return null // Fail closed on unknown ClientDialer fields.
+                }
+            }
+            if (res.protocol != "socks5" || res.host.isEmpty() || res.port !in 1..65535) return null
+            if (hasAuth && (res.username.isEmpty() || res.password.isEmpty())) return null
+            return res
+        }
+
+        fun parseBinding(b: ByteArray): PbBinding? {
+            val res = PbBinding()
+            var pos = 0
+            while (pos < b.size) {
+                val (key, next) = readProtoVarint(b, pos) ?: return null
+                pos = next
+                val fn = (key ushr 3).toInt()
+                val wt = (key and 0x07).toInt()
+                when {
+                    fn == 1 && wt == 0 -> {
+                        val (v, n2) = readProtoVarint(b, pos) ?: return null
+                        res.port = v.toInt()
+                        pos = n2
+                    }
+                    fn == 2 && wt == 0 -> {
+                        val (v, n2) = readProtoVarint(b, pos) ?: return null
+                        res.protocol = when (v) {
+                            1L -> "UDP"
+                            2L -> "TCP"
+                            else -> res.protocol
+                        }
+                        pos = n2
+                    }
+                    fn == 3 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        res.portRange = String(b, n2, l.toInt(), Charsets.UTF_8).trim()
+                        pos = n2 + l.toInt()
+                    }
+                    else -> pos = skipProtoField(b, pos, wt) ?: return null
+                }
+            }
+            return res
+        }
+
+        fun parseServer(b: ByteArray): PbServer? {
+            val srv = PbServer()
+            var pos = 0
+            while (pos < b.size) {
+                val (key, next) = readProtoVarint(b, pos) ?: return null
+                pos = next
+                val fn = (key ushr 3).toInt()
+                val wt = (key and 0x07).toInt()
+                when {
+                    fn == 1 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        srv.ip = String(b, n2, l.toInt(), Charsets.UTF_8).trim()
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 2 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        srv.domain = String(b, n2, l.toInt(), Charsets.UTF_8).trim()
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 3 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        val binding = parseBinding(b.copyOfRange(n2, n2 + l.toInt())) ?: return null
+                        srv.bindings += binding
+                        pos = n2 + l.toInt()
+                    }
+                    else -> pos = skipProtoField(b, pos, wt) ?: return null
+                }
+            }
+            return srv
+        }
+
+        fun parseProfile(b: ByteArray): PbProfile? {
+            val p = PbProfile()
+            var pos = 0
+            while (pos < b.size) {
+                val (key, next) = readProtoVarint(b, pos) ?: return null
+                pos = next
+                val fn = (key ushr 3).toInt()
+                val wt = (key and 0x07).toInt()
+                when {
+                    fn == 1 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        p.name = String(b, n2, l.toInt(), Charsets.UTF_8).trim()
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 2 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        val ub = b.copyOfRange(n2, n2 + l.toInt())
+                        var up = 0
+                        while (up < ub.size) {
+                            val (uk, un) = readProtoVarint(ub, up) ?: return null
+                            up = un
+                            val ufn = (uk ushr 3).toInt()
+                            val uwt = (uk and 0x07).toInt()
+                            if ((ufn == 1 || ufn == 2) && uwt == 2) {
+                                val (ul, un2) = readProtoVarint(ub, up) ?: return null
+                                if (ul < 0 || ul > (ub.size - un2).toLong()) return null
+                                val sv = String(ub, un2, ul.toInt(), Charsets.UTF_8)
+                                if (ufn == 1) p.user = sv else p.pass = sv
+                                up = un2 + ul.toInt()
+                            } else {
+                                up = skipProtoField(ub, up, uwt) ?: return null
+                            }
+                        }
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 3 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        val srv = parseServer(b.copyOfRange(n2, n2 + l.toInt())) ?: return null
+                        p.servers += srv
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 4 && wt == 0 -> {
+                        val (v, n2) = readProtoVarint(b, pos) ?: return null
+                        p.mtu = v.toInt()
+                        pos = n2
+                    }
+                    fn == 5 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        val mb = b.copyOfRange(n2, n2 + l.toInt())
+                        var mp = 0
+                        while (mp < mb.size) {
+                            val (mk, mn) = readProtoVarint(mb, mp) ?: return null
+                            mp = mn
+                            val mfn = (mk ushr 3).toInt()
+                            val mwt = (mk and 0x07).toInt()
+                            if (mfn == 1 && mwt == 0) {
+                                val (mv, mn2) = readProtoVarint(mb, mp) ?: return null
+                                p.multiplexing = when (mv) {
+                                    1L -> "MULTIPLEXING_OFF"
+                                    2L -> "MULTIPLEXING_LOW"
+                                    3L -> "MULTIPLEXING_MIDDLE"
+                                    4L -> "MULTIPLEXING_HIGH"
+                                    else -> p.multiplexing
+                                }
+                                mp = mn2
+                            } else {
+                                mp = skipProtoField(mb, mp, mwt) ?: return null
+                            }
+                        }
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 6 && wt == 0 -> {
+                        val (v, n2) = readProtoVarint(b, pos) ?: return null
+                        p.handshakeMode = when (v) {
+                            1L -> "HANDSHAKE_STANDARD"
+                            2L -> "HANDSHAKE_NO_WAIT"
+                            else -> p.handshakeMode
+                        }
+                        pos = n2
+                    }
+                    fn == 7 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        if (l > 0) {
+                            p.trafficPattern = Base64.getEncoder().encodeToString(b.copyOfRange(n2, n2 + l.toInt()))
+                        }
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 8 && wt == 2 -> {
+                        val (l, n2) = readProtoVarint(b, pos) ?: return null
+                        if (l < 0 || l > (b.size - n2).toLong()) return null
+                        p.dialer = parseDialer(b.copyOfRange(n2, n2 + l.toInt())) ?: return null
+                        pos = n2 + l.toInt()
+                    }
+                    fn == 8 -> return null
+                    else -> pos = skipProtoField(b, pos, wt) ?: return null
+                }
+            }
+            return p
+        }
+
+        val profiles = mutableListOf<PbProfile>()
+        var activeName = ""
+        var pos = 0
+        while (pos < data.size) {
+            val (key, next) = readProtoVarint(data, pos) ?: return null
+            pos = next
+            val fn = (key ushr 3).toInt()
+            val wt = (key and 0x07).toInt()
+            when {
+                fn == 1 && wt == 2 -> {
+                    val (l, n2) = readProtoVarint(data, pos) ?: return null
+                    if (l < 0 || l > (data.size - n2).toLong()) return null
+                    val p = parseProfile(data.copyOfRange(n2, n2 + l.toInt())) ?: return null
+                    profiles += p
+                    pos = n2 + l.toInt()
+                }
+                fn == 2 && wt == 2 -> {
+                    val (l, n2) = readProtoVarint(data, pos) ?: return null
+                    if (l < 0 || l > (data.size - n2).toLong()) return null
+                    activeName = String(data, n2, l.toInt(), Charsets.UTF_8).trim()
+                    pos = n2 + l.toInt()
+                }
+                else -> pos = skipProtoField(data, pos, wt) ?: return null
+            }
+        }
+        val chosen = if (activeName.isNotEmpty()) {
+            profiles.firstOrNull { it.name == activeName } ?: return null
+        } else {
+            profiles.firstOrNull() ?: return null
+        }
+        if (chosen.user.isEmpty() || chosen.pass.isEmpty() || chosen.servers.isEmpty()) return null
+        val srv = chosen.servers[0]
+        val host = srv.domain.ifBlank { srv.ip }
+        if (host.isEmpty() || srv.bindings.isEmpty()) return null
+        val binding = srv.bindings[0]
+        if (binding.protocol != "TCP" && binding.protocol != "UDP") return null
+        val portRange = binding.portRange
         val port = if (portRange.isNotBlank()) {
             portRange.substringBefore("-").trim().toIntOrNull() ?: return null
         } else {
-            rawPort.trim().toIntOrNull() ?: return null
+            binding.port
         }
         if (port !in 1..65535) return null
-        val tr = (q["protocol"]?.ifBlank { null } ?: q["transport"]?.ifBlank { null } ?: "TCP").uppercase().let { if (it == "UDP") "UDP" else "TCP" }
-        val name = uri.fragment.ifBlank { q["profile"].orEmpty() }.ifBlank { "Mieru $host:$port" }
+        val tr = binding.protocol
+        val name = fragName.ifBlank { chosen.name }.ifBlank { "Mieru $host:$port" }
+        return ParsedProxy(
+            name = name,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.MIERU,
+                server = host,
+                serverPort = port,
+                username = chosen.user,
+                password = chosen.pass,
+                mieruPortRange = portRange,
+                mieruTransport = tr,
+                mieruMultiplexing = chosen.multiplexing,
+                mieruHandshakeMode = chosen.handshakeMode,
+                mieruTrafficPattern = chosen.trafficPattern,
+                mieruMtu = if (chosen.mtu >= 576) chosen.mtu else 0,
+                mieruDialerProtocol = if (chosen.dialer.set) chosen.dialer.protocol else "",
+                mieruDialerHost = if (chosen.dialer.set) chosen.dialer.host else "",
+                mieruDialerPort = if (chosen.dialer.set) chosen.dialer.port else 0,
+                mieruDialerUdpAssociate = if (chosen.dialer.set) chosen.dialer.udpAssociate else false,
+                mieruDialerUsername = if (chosen.dialer.set) chosen.dialer.username else "",
+                mieruDialerPassword = if (chosen.dialer.set) chosen.dialer.password else "",
+            ),
+        )
+    }
+
+    private fun writeProtoVarint(out: ByteArrayOutputStream, value: Long) {
+        var v = value
+        while ((v and 0x7FL.inv()) != 0L) {
+            out.write(((v and 0x7FL) or 0x80L).toInt())
+            v = v ushr 7
+        }
+        out.write((v and 0x7FL).toInt())
+    }
+
+    private fun writeProtoVarintField(out: ByteArrayOutputStream, fieldNum: Int, value: Long) {
+        writeProtoVarint(out, ((fieldNum.toLong() shl 3) or 0L))
+        writeProtoVarint(out, value)
+    }
+
+    private fun writeProtoBytesField(out: ByteArrayOutputStream, fieldNum: Int, data: ByteArray) {
+        writeProtoVarint(out, ((fieldNum.toLong() shl 3) or 2L))
+        writeProtoVarint(out, data.size.toLong())
+        out.write(data)
+    }
+
+    private fun encodeMieruProtobufLink(name: String, config: ProxyConfig): String {
+        val profileName = name.trim().ifBlank { "default" }
+        val userBytes = ByteArrayOutputStream().apply {
+            writeProtoBytesField(this, 1, config.username.toByteArray(Charsets.UTF_8))
+            writeProtoBytesField(this, 2, config.password.toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+
+        val bindingBytes = ByteArrayOutputStream().apply {
+            if (config.mieruPortRange.isNotBlank()) {
+                writeProtoBytesField(this, 3, config.mieruPortRange.trim().toByteArray(Charsets.UTF_8))
+            } else {
+                writeProtoVarintField(this, 1, config.serverPort.toLong())
+            }
+            val protoVal = if (config.mieruTransport.trim().equals("UDP", ignoreCase = true)) 1L else 2L
+            writeProtoVarintField(this, 2, protoVal)
+        }.toByteArray()
+
+        val serverHost = config.server.trim()
+        val isIpLiteral = serverHost.contains(':') ||
+            serverHost.split('.').let { p -> p.size == 4 && p.all { it.toIntOrNull() in 0..255 } }
+        val serverBytes = ByteArrayOutputStream().apply {
+            writeProtoBytesField(this, if (isIpLiteral) 1 else 2, serverHost.toByteArray(Charsets.UTF_8))
+            writeProtoBytesField(this, 3, bindingBytes)
+        }.toByteArray()
+
+        val profileBytes = ByteArrayOutputStream().apply {
+            writeProtoBytesField(this, 1, profileName.toByteArray(Charsets.UTF_8))
+            writeProtoBytesField(this, 2, userBytes)
+            writeProtoBytesField(this, 3, serverBytes)
+            if (config.mieruMtu >= 576) {
+                writeProtoVarintField(this, 4, config.mieruMtu.toLong())
+            }
+            val muxLevel = when (config.mieruMultiplexing.trim().uppercase()) {
+                "MULTIPLEXING_OFF", "OFF" -> 1L
+                "MULTIPLEXING_LOW", "LOW" -> 2L
+                "MULTIPLEXING_MIDDLE", "MIDDLE", "MEDIUM" -> 3L
+                "MULTIPLEXING_HIGH", "HIGH" -> 4L
+                else -> 0L
+            }
+            if (muxLevel > 0L) {
+                val mb = ByteArrayOutputStream().apply { writeProtoVarintField(this, 1, muxLevel) }.toByteArray()
+                writeProtoBytesField(this, 5, mb)
+            }
+            val hsMode = when (config.mieruHandshakeMode.trim().uppercase()) {
+                "HANDSHAKE_STANDARD", "STANDARD" -> 1L
+                "HANDSHAKE_NO_WAIT", "NO_WAIT" -> 2L
+                else -> 0L
+            }
+            if (hsMode > 0L) {
+                writeProtoVarintField(this, 6, hsMode)
+            }
+            if (config.mieruTrafficPattern.isNotBlank()) {
+                decodeBase64BytesFlexible(config.mieruTrafficPattern)?.takeIf { it.isNotEmpty() }?.let {
+                    writeProtoBytesField(this, 7, it)
+                }
+            }
+            if (config.mieruDialerHost.isNotBlank() || config.mieruDialerProtocol.isNotBlank()) {
+                val dialerBytes = ByteArrayOutputStream().apply {
+                    if (config.mieruDialerProtocol.trim().equals("socks5", ignoreCase = true)) {
+                        writeProtoVarintField(this, 1, 1L)
+                    }
+                    if (config.mieruDialerHost.isNotBlank()) {
+                        writeProtoBytesField(this, 2, config.mieruDialerHost.trim().toByteArray(Charsets.UTF_8))
+                    }
+                    if (config.mieruDialerPort > 0) {
+                        writeProtoVarintField(this, 3, config.mieruDialerPort.toLong())
+                    }
+                    if (config.mieruDialerUdpAssociate) {
+                        writeProtoVarintField(this, 4, 1L)
+                    }
+                    if (config.mieruDialerUsername.isNotEmpty() || config.mieruDialerPassword.isNotEmpty()) {
+                        val authBytes = ByteArrayOutputStream().apply {
+                            writeProtoBytesField(this, 1, config.mieruDialerUsername.toByteArray(Charsets.UTF_8))
+                            writeProtoBytesField(this, 2, config.mieruDialerPassword.toByteArray(Charsets.UTF_8))
+                        }.toByteArray()
+                        writeProtoBytesField(this, 5, authBytes)
+                    }
+                }.toByteArray()
+                writeProtoBytesField(this, 8, dialerBytes)
+            }
+        }.toByteArray()
+
+        val cfgBytes = ByteArrayOutputStream().apply {
+            writeProtoBytesField(this, 1, profileBytes)
+            writeProtoBytesField(this, 2, profileName.toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        return "mieru://${Base64.getEncoder().encodeToString(cfgBytes)}"
+    }
+
+    private fun parseMieru(link: String): ParsedProxy? {
+        if (link.startsWith("mieru://", ignoreCase = true) && !link.contains("@")) {
+            parseMieruProtobuf(link.substring("mieru://".length))?.let { return it }
+        }
+        val uri = parseUri(link) ?: return null
+        val host = uri.host
+        val user = percentDecode(uri.rawUserInfo.substringBefore(":")).trim()
+        val pass = if (uri.rawUserInfo.contains(":")) percentDecode(uri.rawUserInfo.substringAfter(":")) else ""
+        if (user.isEmpty() || pass.isEmpty()) return null
+        val qMulti = parseQueryMulti(uri.rawQuery)
+        val ports = qMulti["port"].orEmpty()
+        val protos = qMulti["protocol"].orEmpty()
+        if (ports.isNotEmpty() && protos.isNotEmpty() && ports.size != protos.size && (ports.size > 1 || protos.size > 1)) {
+            return null
+        }
+        val firstPort = ports.firstOrNull()?.ifBlank { null } ?: if (uri.port > 0) uri.port.toString() else ""
+        var portRange = qMulti["port-range"]?.firstOrNull()?.ifBlank { null }
+            ?: qMulti["port_range"]?.firstOrNull().orEmpty()
+        if (portRange.isBlank() && firstPort.contains("-")) portRange = firstPort.trim()
+        val port = if (portRange.isNotBlank()) {
+            portRange.substringBefore("-").trim().toIntOrNull() ?: return null
+        } else {
+            firstPort.trim().toIntOrNull() ?: return null
+        }
+        if (port !in 1..65535) return null
+        val rawTransport = (protos.firstOrNull()?.ifBlank { null }
+            ?: qMulti["transport"]?.firstOrNull()?.ifBlank { null })?.trim().orEmpty()
+        val tr = if (rawTransport.isEmpty()) {
+            "TCP"
+        } else {
+            val upperTr = rawTransport.uppercase()
+            if (upperTr != "TCP" && upperTr != "UDP") return null
+            upperTr
+        }
+        val name = uri.fragment.ifBlank { qMulti["profile"]?.firstOrNull().orEmpty() }.ifBlank { "Mieru $host:$port" }
         return ParsedProxy(
             name = name,
             config = ProxyConfig(
@@ -743,25 +1244,279 @@ object ShareLinkParser {
                 password = pass,
                 mieruPortRange = portRange,
                 mieruTransport = tr,
-                mieruMultiplexing = q["multiplexing"]?.ifBlank { null } ?: q["mux"].orEmpty(),
-                mieruHandshakeMode = q["handshake-mode"]?.ifBlank { null } ?: q["handshake_mode"].orEmpty(),
-                mieruTrafficPattern = q["traffic-pattern"]?.ifBlank { null } ?: q["traffic_pattern"].orEmpty(),
-                mieruMtu = q["mtu"]?.toIntOrNull()?.takeIf { it >= 576 } ?: 0,
+                mieruMultiplexing = qMulti["multiplexing"]?.firstOrNull()?.ifBlank { null }
+                    ?: qMulti["mux"]?.firstOrNull().orEmpty(),
+                mieruHandshakeMode = qMulti["handshake-mode"]?.firstOrNull()?.ifBlank { null }
+                    ?: qMulti["handshake_mode"]?.firstOrNull().orEmpty(),
+                mieruTrafficPattern = qMulti["traffic-pattern"]?.firstOrNull()?.ifBlank { null }
+                    ?: qMulti["traffic_pattern"]?.firstOrNull().orEmpty(),
+                mieruMtu = qMulti["mtu"]?.firstOrNull()?.toIntOrNull()?.takeIf { it >= 576 } ?: 0,
             ),
         )
     }
 
+    private fun readQuicVarInt(b: ByteArray, pos: Int): Pair<Long, Int>? {
+        if (pos >= b.size) return null
+        val first = b[pos].toInt() and 0xFF
+        val size = 1 shl (first ushr 6)
+        if (pos + size > b.size) return null
+        var v = (first and 0x3F).toLong()
+        for (i in 1 until size) {
+            v = (v shl 8) or (b[pos + i].toInt() and 0xFF).toLong()
+        }
+        return v to (pos + size)
+    }
+
+    private data class TrustTunnelDeepLinkResult(
+        val proxy: ParsedProxy?,
+        val subscriptionUrl: String?,
+    )
+
+    private fun parseConcatenatedDerCertsToPem(raw: ByteArray): String? {
+        if (raw.isEmpty()) return null
+        val cf = runCatching { CertificateFactory.getInstance("X.509") }.getOrNull() ?: return null
+        val mimeEncoder = Base64.getMimeEncoder(64, byteArrayOf('\n'.code.toByte()))
+        val pems = mutableListOf<String>()
+        var pos = 0
+        while (pos < raw.size) {
+            if (pos + 2 > raw.size || (raw[pos].toInt() and 0xFF) != 0x30) return null
+            val lenByte = raw[pos + 1].toInt() and 0xFF
+            val headerLen: Int
+            var contentLen = 0
+            if (lenByte < 0x80) {
+                headerLen = 2
+                contentLen = lenByte
+            } else {
+                val numBytes = lenByte and 0x7F
+                if (numBytes == 0 || numBytes > 4 || pos + 2 + numBytes > raw.size) return null
+                // Reject non-canonical DER lengths (leading zero byte or length < 128 in long form).
+                if ((raw[pos + 2].toInt() and 0xFF) == 0) return null
+                for (i in 0 until numBytes) {
+                    contentLen = (contentLen shl 8) or (raw[pos + 2 + i].toInt() and 0xFF)
+                }
+                if (contentLen < 0x80) return null
+                headerLen = 2 + numBytes
+            }
+            if (contentLen < 0 || contentLen > raw.size - (pos + headerLen)) return null
+            val certEnd = pos + headerLen + contentLen
+            val certDer = raw.copyOfRange(pos, certEnd)
+            val parsedCert = runCatching { cf.generateCertificate(ByteArrayInputStream(certDer)) }.getOrNull() ?: return null
+            if (parsedCert.encoded.size != certDer.size) return null
+            pems += "-----BEGIN CERTIFICATE-----\n${mimeEncoder.encodeToString(certDer)}\n-----END CERTIFICATE-----"
+            pos = certEnd
+        }
+        return if (pems.isEmpty()) null else pems.joinToString("\n")
+    }
+
+    private fun parseStrictPemCerts(raw: String): String? {
+        val text = raw.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (text.isEmpty()) return null
+        val beginMarker = "-----BEGIN CERTIFICATE-----"
+        val endMarker = "-----END CERTIFICATE-----"
+        val cf = runCatching { CertificateFactory.getInstance("X.509") }.getOrNull() ?: return null
+        val mimeEncoder = Base64.getMimeEncoder(64, byteArrayOf('\n'.code.toByte()))
+        val pems = mutableListOf<String>()
+        var pos = 0
+        while (pos < text.length) {
+            while (pos < text.length && text[pos].isWhitespace()) pos++
+            if (pos >= text.length) break
+            if (!text.startsWith(beginMarker, startIndex = pos)) return null
+            val bodyStart = pos + beginMarker.length
+            val endIdx = text.indexOf(endMarker, startIndex = bodyStart)
+            if (endIdx < 0) return null
+            val bodyB64 = text.substring(bodyStart, endIdx).filterNot { it.isWhitespace() }
+            if (bodyB64.isEmpty()) return null
+            val der = runCatching { Base64.getDecoder().decode(bodyB64) }.getOrNull() ?: return null
+            if (der.isEmpty()) return null
+            val parsedCert = runCatching { cf.generateCertificate(ByteArrayInputStream(der)) }.getOrNull() ?: return null
+            if (parsedCert.encoded.size != der.size) return null
+            pems += "$beginMarker\n${mimeEncoder.encodeToString(der)}\n$endMarker"
+            pos = endIdx + endMarker.length
+        }
+        return if (pems.isEmpty()) null else pems.joinToString("\n")
+    }
+
+    internal fun parseStrictCertPemOrDer(raw: String): String? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        if (s.contains("-----BEGIN")) {
+            return parseStrictPemCerts(s)
+        }
+        val dec = decodeBase64BytesFlexible(s) ?: return null
+        if (dec.isEmpty()) return null
+        val asStr = String(dec, Charsets.UTF_8)
+        return if (asStr.contains("-----BEGIN")) {
+            parseStrictPemCerts(asStr)
+        } else {
+            parseConcatenatedDerCertsToPem(dec)
+        }
+    }
+
+    private fun parseTrustTunnelDeepLinkPayload(rawPayload: String): TrustTunnelDeepLinkResult? {
+        val cleanPayload = rawPayload.substringBefore('#')
+        val data = decodeBase64BytesFlexible(cleanPayload) ?: return null
+        if (data.isEmpty()) return null
+        var hostname = ""
+        val addresses = mutableListOf<String>()
+        var customSni = ""
+        var username = ""
+        var password = ""
+        var skipVerify = false
+        var tlsCertPem = ""
+        var upstreamQuic = false
+        var displayName = ""
+        var subUrl: String? = null
+        var tlsFp = ""
+        var pos = 0
+        while (pos < data.size) {
+            val (tag, next) = readQuicVarInt(data, pos) ?: return null
+            val (length, valStart) = readQuicVarInt(data, next) ?: return null
+            if (length < 0 || length > (data.size - valStart).toLong()) return null
+            val lenInt = length.toInt()
+            val valEnd = valStart + lenInt
+            when (tag) {
+                0x00L -> {
+                    val (ver, endPos) = readQuicVarInt(data.copyOfRange(valStart, valEnd), 0) ?: return null
+                    if (endPos != lenInt || ver > 2L) return null
+                }
+                0x01L -> hostname = String(data, valStart, lenInt, Charsets.UTF_8).trim()
+                0x02L -> {
+                    val addr = String(data, valStart, lenInt, Charsets.UTF_8).trim()
+                    if (addr.isNotEmpty()) addresses += addr
+                }
+                0x03L -> customSni = String(data, valStart, lenInt, Charsets.UTF_8).trim()
+                0x04L -> {
+                    if (lenInt != 1) return null
+                    val b = data[valStart].toInt() and 0xFF
+                    if (b != 0 && b != 1) return null
+                }
+                0x05L -> username = String(data, valStart, lenInt, Charsets.UTF_8)
+                0x06L -> password = String(data, valStart, lenInt, Charsets.UTF_8)
+                0x07L -> {
+                    if (lenInt != 1) return null
+                    val b = data[valStart].toInt() and 0xFF
+                    if (b != 0 && b != 1) return null
+                    skipVerify = b == 1
+                }
+                0x08L -> {
+                    val pemChain = parseConcatenatedDerCertsToPem(data.copyOfRange(valStart, valEnd)) ?: return null
+                    tlsCertPem = pemChain
+                }
+                0x09L -> {
+                    if (lenInt != 1) return null
+                    when (data[valStart].toInt() and 0xFF) {
+                        0x01 -> upstreamQuic = false
+                        0x02 -> upstreamQuic = true
+                        else -> return null
+                    }
+                }
+                0x0AL -> {
+                    if (lenInt != 1) return null
+                    val b = data[valStart].toInt() and 0xFF
+                    if (b != 0 && b != 1) return null
+                }
+                0x0CL -> displayName = String(data, valStart, lenInt, Charsets.UTF_8).trim()
+                0x0EL -> {
+                    val rawSub = String(data, valStart, lenInt, Charsets.UTF_8).trim()
+                    if (!rawSub.startsWith("https://", ignoreCase = true)) return null
+                    val uri = runCatching { URI(rawSub) }.getOrNull() ?: return null
+                    if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) return null
+                    subUrl = rawSub
+                }
+                0x10L -> {
+                    if (lenInt != 1) return null
+                    tlsFp = when (data[valStart].toInt() and 0xFF) {
+                        0x00, 0x01 -> "chrome"
+                        0x02 -> "safari"
+                        0x03 -> "firefox"
+                        0x04 -> "android"
+                        0x05, 0x06 -> ""
+                        else -> return null
+                    }
+                }
+                else -> Unit // Ignore unknown tags for forward compatibility per TrustTunnel DEEP_LINK.md
+            }
+            pos = valEnd
+        }
+        val hasStatic = hostname.isNotEmpty() && addresses.isNotEmpty() && username.isNotEmpty() && password.isNotEmpty()
+        if (!hasStatic && subUrl.isNullOrEmpty()) return null
+        val proxy = if (hasStatic) {
+            val firstAddr = addresses[0]
+            var server = hostname
+            var port = 443
+            if (firstAddr.startsWith("[")) {
+                val closeIdx = firstAddr.indexOf(']')
+                if (closeIdx > 1) {
+                    server = firstAddr.substring(1, closeIdx)
+                    val rest = firstAddr.substring(closeIdx + 1)
+                    if (rest.startsWith(":")) {
+                        rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 }?.let { port = it }
+                    }
+                }
+            } else {
+                val colonIdx = firstAddr.lastIndexOf(':')
+                if (colonIdx > 0) {
+                    val h = firstAddr.substring(0, colonIdx).trim()
+                    val p = firstAddr.substring(colonIdx + 1).trim().toIntOrNull()
+                    if (h.isNotEmpty()) server = h
+                    if (p != null && p in 1..65535) port = p
+                } else if (firstAddr.isNotEmpty()) {
+                    server = firstAddr
+                }
+            }
+            val name = displayName.ifBlank { hostname }.ifBlank { "TrustTunnel $server:$port" }
+            ParsedProxy(
+                name = name,
+                config = ProxyConfig(
+                    protocol = ProxyProtocol.TRUSTTUNNEL,
+                    server = server,
+                    serverPort = port,
+                    username = username,
+                    password = password,
+                    trustTunnelQuic = upstreamQuic,
+                    congestionControl = "bbr",
+                    tlsEnabled = true,
+                    sni = customSni.ifBlank { hostname }.ifBlank { server },
+                    tlsCertificate = tlsCertPem,
+                    utlsFingerprint = tlsFp,
+                    allowInsecure = skipVerify,
+                ),
+            )
+        } else {
+            null
+        }
+        return TrustTunnelDeepLinkResult(proxy = proxy, subscriptionUrl = subUrl)
+    }
+
+    fun extractTrustTunnelSubscriptionUrl(rawLink: String): String? {
+        val trimmed = rawLink.trim()
+        if (!trimmed.startsWith("tt://?", ignoreCase = true)) return null
+        return parseTrustTunnelDeepLinkPayload(trimmed.substring("tt://?".length))?.subscriptionUrl
+    }
+
+    private fun parseTrustTunnelDeepLink(rawPayload: String): ParsedProxy? {
+        return parseTrustTunnelDeepLinkPayload(rawPayload)?.proxy
+    }
+
     private fun parseTrustTunnel(link: String): ParsedProxy? {
+        if (link.startsWith("tt://?", ignoreCase = true)) {
+            return parseTrustTunnelDeepLink(link.substring("tt://?".length))
+        }
         val uri = parseUri(link) ?: return null
         val host = uri.host
         val port = if (uri.port > 0) uri.port else 443
-        val userInfo = percentDecode(uri.rawUserInfo)
-        val user = if (userInfo.contains(":")) userInfo.substringBefore(":") else userInfo
-        val pass = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
+        val user = percentDecode(uri.rawUserInfo.substringBefore(":"))
+        val pass = if (uri.rawUserInfo.contains(":")) percentDecode(uri.rawUserInfo.substringAfter(":")) else ""
         val q = parseQuery(uri.rawQuery)
         val proto = q["protocol"]?.lowercase().orEmpty()
         val isQuic = isTruthy(q["quic"]) || proto == "http3" || proto == "h3"
         val ech = q["ech"]?.trim().orEmpty()
+        val rawCert = (q["cert"]?.ifBlank { null } ?: q["certificate"])?.trim().orEmpty()
+        val tlsCert = if (rawCert.isEmpty()) {
+            ""
+        } else {
+            parseStrictCertPemOrDer(rawCert) ?: return null
+        }
         val name = uri.fragment.ifBlank { "TrustTunnel $host:$port" }
         return ParsedProxy(
             name = name,
@@ -777,6 +1532,7 @@ object ShareLinkParser {
                 tlsEnabled = true,
                 sni = q["sni"]?.ifBlank { null } ?: host,
                 alpn = splitCsv(q["alpn"]),
+                tlsCertificate = tlsCert,
                 utlsFingerprint = q["fp"]?.ifBlank { null } ?: q["fingerprint"].orEmpty(),
                 allowInsecure = resolveAllowInsecure(q["allowInsecure"], q["insecure"], q["allow_insecure"], q["skip-cert-verify"]),
                 echEnabled = ech.isNotEmpty(),
@@ -852,6 +1608,9 @@ object ShareLinkParser {
                 sni = q["sni"].orEmpty(),
                 allowInsecure = resolveAllowInsecure(q["allowInsecure"], q["insecure"], q["allow_insecure"], q["skip-cert-verify"]),
                 ovpnCaCert = decPem(q["ca"]),
+                ovpnPeerFingerprints = SingBoxConfigBuilder.normalizeOpenVpnPeerFingerprints(
+                    splitCsv(q["peer_fingerprint"]?.ifBlank { null } ?: q["fingerprint"]),
+                ),
                 ovpnClientCert = decPem(q["cert"]),
                 ovpnClientKey = decPem(q["key"]),
                 ovpnStaticKey = decPem(q["static_key"]),
@@ -1108,7 +1867,11 @@ object ShareLinkParser {
                 "juicity://${encodeUrl(config.uuid)}:${encodeUrl(config.password)}@$host:${config.serverPort}$qs#$frag"
             }
             ProxyProtocol.MIERU -> {
+                if (config.mieruDialerHost.isNotBlank() || config.mieruDialerProtocol.isNotBlank()) {
+                    return encodeMieruProtobufLink(name, config)
+                }
                 val params = linkedMapOf<String, String>()
+                params["profile"] = name.trim().ifBlank { "default" }
                 params["port"] = config.mieruPortRange.ifBlank { config.serverPort.toString() }
                 params["protocol"] = config.mieruTransport.ifBlank { "TCP" }.uppercase()
                 if (config.mieruMultiplexing.isNotBlank()) params["multiplexing"] = config.mieruMultiplexing
@@ -1132,6 +1895,10 @@ object ShareLinkParser {
                 if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
                 if (config.utlsFingerprint.isNotBlank()) params["fp"] = config.utlsFingerprint
                 if (config.allowInsecure) params["insecure"] = "1"
+                if (config.tlsCertificate.isNotBlank()) {
+                    params["cert"] = Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(config.tlsCertificate.trim().toByteArray(Charsets.UTF_8))
+                }
                 if (config.echEnabled && config.echConfig.isNotBlank()) params["ech"] = config.echConfig
                 val qs = buildQuery(params).let { if (it.isNotEmpty()) "?$it" else "" }
                 "trusttunnel://$auth$host:${config.serverPort}$qs#$frag"
@@ -1161,6 +1928,8 @@ object ShareLinkParser {
                 if (config.sni.isNotBlank()) params["sni"] = config.sni
                 if (config.allowInsecure) params["insecure"] = "1"
                 if (config.ovpnCaCert.isNotBlank()) params["ca"] = b64u(config.ovpnCaCert)
+                val normFps = SingBoxConfigBuilder.normalizeOpenVpnPeerFingerprints(config.ovpnPeerFingerprints)
+                if (normFps.isNotEmpty()) params["peer_fingerprint"] = normFps.joinToString(",")
                 if (config.ovpnClientCert.isNotBlank()) params["cert"] = b64u(config.ovpnClientCert)
                 if (config.ovpnClientKey.isNotBlank()) params["key"] = b64u(config.ovpnClientKey)
                 if (config.ovpnStaticKey.isNotBlank()) params["static_key"] = b64u(config.ovpnStaticKey)
@@ -1207,6 +1976,19 @@ object ShareLinkParser {
             if (idx <= 0) null
             else percentDecode(pair.substring(0, idx)) to percentDecode(pair.substring(idx + 1))
         }.toMap()
+    }
+
+    private fun parseQueryMulti(rawQuery: String?): Map<String, List<String>> {
+        if (rawQuery.isNullOrBlank()) return emptyMap()
+        val out = linkedMapOf<String, MutableList<String>>()
+        for (pair in rawQuery.split("&")) {
+            val idx = pair.indexOf('=')
+            if (idx <= 0) continue
+            val k = percentDecode(pair.substring(0, idx))
+            val v = percentDecode(pair.substring(idx + 1))
+            out.getOrPut(k) { mutableListOf() }.add(v)
+        }
+        return out
     }
 
     private fun buildQuery(params: Map<String, String>): String =

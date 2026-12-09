@@ -1,8 +1,11 @@
 package parser
 
 import (
+	"bytes"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/url"
@@ -10,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
 type ParsedProxy struct {
@@ -237,7 +241,9 @@ func parseShadowsocks(line string) (*ParsedProxy, bool) {
 				userPart = dec
 			}
 		} else {
-			userPart = percentDecode(userPart)
+			if dec, err := url.PathUnescape(userPart); err == nil {
+				userPart = dec
+			}
 		}
 		m, p, ok := strings.Cut(userPart, ":")
 		if !ok {
@@ -871,9 +877,8 @@ func parseJuicity(line string) (*ParsedProxy, bool) {
 	if err != nil || u.Hostname() == "" || u.User == nil {
 		return nil, false
 	}
-	uuid := percentDecode(u.User.Username())
+	uuid := u.User.Username()
 	pass, _ := u.User.Password()
-	pass = percentDecode(pass)
 	if uuid == "" {
 		return nil, false
 	}
@@ -900,35 +905,688 @@ func parseJuicity(line string) (*ParsedProxy, bool) {
 	return &ParsedProxy{Name: name, Config: cfg}, true
 }
 
+func readProtoVarint(b []byte, pos int) (uint64, int, bool) {
+	var v uint64
+	var shift uint
+	for pos < len(b) && shift < 64 {
+		c := b[pos]
+		pos++
+		v |= uint64(c&0x7f) << shift
+		if c&0x80 == 0 {
+			return v, pos, true
+		}
+		shift += 7
+	}
+	return 0, pos, false
+}
+
+func skipProtoField(b []byte, pos int, wireType uint64) (int, bool) {
+	switch wireType {
+	case 0:
+		_, next, ok := readProtoVarint(b, pos)
+		return next, ok
+	case 1:
+		if pos+8 > len(b) {
+			return 0, false
+		}
+		return pos + 8, true
+	case 2:
+		l, next, ok := readProtoVarint(b, pos)
+		if !ok || l > uint64(len(b)-next) {
+			return 0, false
+		}
+		return next + int(l), true
+	case 5:
+		if pos+4 > len(b) {
+			return 0, false
+		}
+		return pos + 4, true
+	default:
+		return 0, false
+	}
+}
+
+func parseMieruProtobuf(rawPayload string) (*ParsedProxy, bool) {
+	fragName := ""
+	if idx := strings.IndexByte(rawPayload, '#'); idx >= 0 {
+		fragName = percentDecode(rawPayload[idx+1:])
+		rawPayload = rawPayload[:idx]
+	}
+	data, err := decodeBase64BytesFlexible(rawPayload)
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	type pbBinding struct {
+		port      int
+		portRange string
+		protocol  string
+	}
+	type pbServer struct {
+		ip       string
+		domain   string
+		bindings []pbBinding
+	}
+	type pbDialer struct {
+		set          bool
+		protocol     string
+		host         string
+		port         int
+		udpAssociate bool
+		username     string
+		password     string
+	}
+	type pbProfile struct {
+		name           string
+		user           string
+		pass           string
+		servers        []pbServer
+		mtu            int
+		multiplexing   string
+		handshakeMode  string
+		trafficPattern string
+		dialer         pbDialer
+	}
+
+	parseDialer := func(b []byte) (pbDialer, bool) {
+		res := pbDialer{set: true}
+		var hasAuth bool
+		pos := 0
+		for pos < len(b) {
+			key, next, ok := readProtoVarint(b, pos)
+			if !ok {
+				return res, false
+			}
+			pos = next
+			fn, wt := key>>3, key&0x07
+			switch {
+			case fn == 1 && wt == 0:
+				v, n2, ok := readProtoVarint(b, pos)
+				if !ok {
+					return res, false
+				}
+				if v != 1 { // Only SOCKS5_PROXY_PROTOCOL (1) is defined/supported by Mieru.
+					return res, false
+				}
+				res.protocol = "socks5"
+				pos = n2
+			case fn == 2 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return res, false
+				}
+				res.host = strings.TrimSpace(string(b[n2 : n2+int(l)]))
+				pos = n2 + int(l)
+			case fn == 3 && wt == 0:
+				v, n2, ok := readProtoVarint(b, pos)
+				if !ok || v < 1 || v > 65535 {
+					return res, false
+				}
+				res.port = int(v)
+				pos = n2
+			case fn == 4 && wt == 0:
+				v, n2, ok := readProtoVarint(b, pos)
+				if !ok || (v != 0 && v != 1) {
+					return res, false
+				}
+				res.udpAssociate = v == 1
+				pos = n2
+			case fn == 5 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return res, false
+				}
+				hasAuth = true
+				ab := b[n2 : n2+int(l)]
+				ap := 0
+				for ap < len(ab) {
+					ak, an, ok := readProtoVarint(ab, ap)
+					if !ok {
+						return res, false
+					}
+					ap = an
+					afn, awt := ak>>3, ak&0x07
+					if (afn == 1 || afn == 2) && awt == 2 {
+						al, an2, ok := readProtoVarint(ab, ap)
+						if !ok || al > uint64(len(ab)-an2) {
+							return res, false
+						}
+						sv := string(ab[an2 : an2+int(al)])
+						if afn == 1 {
+							res.username = sv
+						} else {
+							res.password = sv
+						}
+						ap = an2 + int(al)
+					} else {
+						return res, false
+					}
+				}
+				pos = n2 + int(l)
+			default:
+				// Fail closed on unknown ClientDialer fields so routing/auth constraints are never silently ignored.
+				return res, false
+			}
+		}
+		if res.protocol != "socks5" || res.host == "" || res.port < 1 || res.port > 65535 {
+			return res, false
+		}
+		if hasAuth && (res.username == "" || res.password == "") {
+			return res, false
+		}
+		return res, true
+	}
+
+	parseBinding := func(b []byte) (pbBinding, bool) {
+		var res pbBinding
+		pos := 0
+		for pos < len(b) {
+			key, next, ok := readProtoVarint(b, pos)
+			if !ok {
+				return res, false
+			}
+			pos = next
+			fn, wt := key>>3, key&0x07
+			switch {
+			case fn == 1 && wt == 0:
+				v, n2, ok := readProtoVarint(b, pos)
+				if !ok {
+					return res, false
+				}
+				res.port = int(v)
+				pos = n2
+			case fn == 2 && wt == 0:
+				v, n2, ok := readProtoVarint(b, pos)
+				if !ok {
+					return res, false
+				}
+				switch v {
+				case 1:
+					res.protocol = "UDP"
+				case 2:
+					res.protocol = "TCP"
+				}
+				pos = n2
+			case fn == 3 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return res, false
+				}
+				res.portRange = strings.TrimSpace(string(b[n2 : n2+int(l)]))
+				pos = n2 + int(l)
+			default:
+				n2, ok := skipProtoField(b, pos, wt)
+				if !ok {
+					return res, false
+				}
+				pos = n2
+			}
+		}
+		return res, true
+	}
+
+	parseServer := func(b []byte) (pbServer, bool) {
+		var srv pbServer
+		pos := 0
+		for pos < len(b) {
+			key, next, ok := readProtoVarint(b, pos)
+			if !ok {
+				return srv, false
+			}
+			pos = next
+			fn, wt := key>>3, key&0x07
+			switch {
+			case fn == 1 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return srv, false
+				}
+				srv.ip = strings.TrimSpace(string(b[n2 : n2+int(l)]))
+				pos = n2 + int(l)
+			case fn == 2 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return srv, false
+				}
+				srv.domain = strings.TrimSpace(string(b[n2 : n2+int(l)]))
+				pos = n2 + int(l)
+			case fn == 3 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return srv, false
+				}
+				binding, ok := parseBinding(b[n2 : n2+int(l)])
+				if !ok {
+					return srv, false
+				}
+				srv.bindings = append(srv.bindings, binding)
+				pos = n2 + int(l)
+			default:
+				n2, ok := skipProtoField(b, pos, wt)
+				if !ok {
+					return srv, false
+				}
+				pos = n2
+			}
+		}
+		return srv, true
+	}
+
+	parseProfile := func(b []byte) (pbProfile, bool) {
+		var p pbProfile
+		pos := 0
+		for pos < len(b) {
+			key, next, ok := readProtoVarint(b, pos)
+			if !ok {
+				return p, false
+			}
+			pos = next
+			fn, wt := key>>3, key&0x07
+			switch {
+			case fn == 1 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return p, false
+				}
+				p.name = strings.TrimSpace(string(b[n2 : n2+int(l)]))
+				pos = n2 + int(l)
+			case fn == 2 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return p, false
+				}
+				ub := b[n2 : n2+int(l)]
+				up := 0
+				for up < len(ub) {
+					uk, un, ok := readProtoVarint(ub, up)
+					if !ok {
+						return p, false
+					}
+					up = un
+					ufn, uwt := uk>>3, uk&0x07
+					if (ufn == 1 || ufn == 2) && uwt == 2 {
+						ul, un2, ok := readProtoVarint(ub, up)
+						if !ok || ul > uint64(len(ub)-un2) {
+							return p, false
+						}
+						sv := string(ub[un2 : un2+int(ul)])
+						if ufn == 1 {
+							p.user = sv
+						} else {
+							p.pass = sv
+						}
+						up = un2 + int(ul)
+					} else {
+						un2, ok := skipProtoField(ub, up, uwt)
+						if !ok {
+							return p, false
+						}
+						up = un2
+					}
+				}
+				pos = n2 + int(l)
+			case fn == 3 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return p, false
+				}
+				srv, ok := parseServer(b[n2 : n2+int(l)])
+				if !ok {
+					return p, false
+				}
+				p.servers = append(p.servers, srv)
+				pos = n2 + int(l)
+			case fn == 4 && wt == 0:
+				v, n2, ok := readProtoVarint(b, pos)
+				if !ok {
+					return p, false
+				}
+				p.mtu = int(v)
+				pos = n2
+			case fn == 5 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return p, false
+				}
+				mb := b[n2 : n2+int(l)]
+				mp := 0
+				for mp < len(mb) {
+					mk, mn, ok := readProtoVarint(mb, mp)
+					if !ok {
+						return p, false
+					}
+					mp = mn
+					mfn, mwt := mk>>3, mk&0x07
+					if mfn == 1 && mwt == 0 {
+						mv, mn2, ok := readProtoVarint(mb, mp)
+						if !ok {
+							return p, false
+						}
+						switch mv {
+						case 1:
+							p.multiplexing = "MULTIPLEXING_OFF"
+						case 2:
+							p.multiplexing = "MULTIPLEXING_LOW"
+						case 3:
+							p.multiplexing = "MULTIPLEXING_MIDDLE"
+						case 4:
+							p.multiplexing = "MULTIPLEXING_HIGH"
+						}
+						mp = mn2
+					} else {
+						mn2, ok := skipProtoField(mb, mp, mwt)
+						if !ok {
+							return p, false
+						}
+						mp = mn2
+					}
+				}
+				pos = n2 + int(l)
+			case fn == 6 && wt == 0:
+				v, n2, ok := readProtoVarint(b, pos)
+				if !ok {
+					return p, false
+				}
+				switch v {
+				case 1:
+					p.handshakeMode = "HANDSHAKE_STANDARD"
+				case 2:
+					p.handshakeMode = "HANDSHAKE_NO_WAIT"
+				}
+				pos = n2
+			case fn == 7 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return p, false
+				}
+				if l > 0 {
+					p.trafficPattern = base64.StdEncoding.EncodeToString(b[n2 : n2+int(l)])
+				}
+				pos = n2 + int(l)
+			case fn == 8 && wt == 2:
+				l, n2, ok := readProtoVarint(b, pos)
+				if !ok || l > uint64(len(b)-n2) {
+					return p, false
+				}
+				d, ok := parseDialer(b[n2 : n2+int(l)])
+				if !ok {
+					return p, false
+				}
+				p.dialer = d
+				pos = n2 + int(l)
+			case fn == 8:
+				return p, false
+			default:
+				n2, ok := skipProtoField(b, pos, wt)
+				if !ok {
+					return p, false
+				}
+				pos = n2
+			}
+		}
+		return p, true
+	}
+
+	var profiles []pbProfile
+	activeName := ""
+	pos := 0
+	for pos < len(data) {
+		key, next, ok := readProtoVarint(data, pos)
+		if !ok {
+			return nil, false
+		}
+		pos = next
+		fn, wt := key>>3, key&0x07
+		switch {
+		case fn == 1 && wt == 2:
+			l, n2, ok := readProtoVarint(data, pos)
+			if !ok || l > uint64(len(data)-n2) {
+				return nil, false
+			}
+			p, ok := parseProfile(data[n2 : n2+int(l)])
+			if !ok {
+				return nil, false
+			}
+			profiles = append(profiles, p)
+			pos = n2 + int(l)
+		case fn == 2 && wt == 2:
+			l, n2, ok := readProtoVarint(data, pos)
+			if !ok || l > uint64(len(data)-n2) {
+				return nil, false
+			}
+			activeName = strings.TrimSpace(string(data[n2 : n2+int(l)]))
+			pos = n2 + int(l)
+		default:
+			n2, ok := skipProtoField(data, pos, wt)
+			if !ok {
+				return nil, false
+			}
+			pos = n2
+		}
+	}
+	if len(profiles) == 0 {
+		return nil, false
+	}
+	chosen := profiles[0]
+	if activeName != "" {
+		foundActive := false
+		for _, p := range profiles {
+			if p.name == activeName {
+				chosen = p
+				foundActive = true
+				break
+			}
+		}
+		if !foundActive {
+			return nil, false
+		}
+	}
+	if chosen.user == "" || chosen.pass == "" || len(chosen.servers) == 0 {
+		return nil, false
+	}
+	srv := chosen.servers[0]
+	host := firstNonEmpty(srv.domain, srv.ip)
+	if host == "" || len(srv.bindings) == 0 {
+		return nil, false
+	}
+	binding := srv.bindings[0]
+	if binding.protocol != "TCP" && binding.protocol != "UDP" {
+		return nil, false
+	}
+	portRange := binding.portRange
+	port := binding.port
+	if portRange != "" {
+		port = parseFirstPortFromPortsSpec(portRange)
+	}
+	if port < 1 || port > 65535 {
+		return nil, false
+	}
+	transport := binding.protocol
+	name := firstNonEmpty(fragName, chosen.name, fmt.Sprintf("Mieru %s:%d", host, port))
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolMieru
+	cfg.Server = host
+	cfg.ServerPort = port
+	cfg.MieruPortRange = portRange
+	cfg.MieruTransport = transport
+	cfg.Username = chosen.user
+	cfg.Password = chosen.pass
+	cfg.MieruMultiplexing = chosen.multiplexing
+	cfg.MieruHandshakeMode = chosen.handshakeMode
+	cfg.MieruTrafficPattern = chosen.trafficPattern
+	if chosen.mtu >= 576 {
+		cfg.MieruMtu = chosen.mtu
+	}
+	if chosen.dialer.set {
+		cfg.MieruDialerProtocol = chosen.dialer.protocol
+		cfg.MieruDialerHost = chosen.dialer.host
+		cfg.MieruDialerPort = chosen.dialer.port
+		cfg.MieruDialerUdpAssociate = chosen.dialer.udpAssociate
+		cfg.MieruDialerUsername = chosen.dialer.username
+		cfg.MieruDialerPassword = chosen.dialer.password
+	}
+	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func appendProtoVarint(buf *bytes.Buffer, v uint64) {
+	for v >= 0x80 {
+		buf.WriteByte(byte(v) | 0x80)
+		v >>= 7
+	}
+	buf.WriteByte(byte(v))
+}
+
+func appendProtoVarintField(buf *bytes.Buffer, fieldNum uint64, v uint64) {
+	appendProtoVarint(buf, (fieldNum<<3)|0)
+	appendProtoVarint(buf, v)
+}
+
+func appendProtoBytesField(buf *bytes.Buffer, fieldNum uint64, data []byte) {
+	appendProtoVarint(buf, (fieldNum<<3)|2)
+	appendProtoVarint(buf, uint64(len(data)))
+	buf.Write(data)
+}
+
+func encodeMieruProtobufLink(name string, c model.ProxyConfig) string {
+	profileName := firstNonEmpty(strings.TrimSpace(name), "default")
+	var userBuf bytes.Buffer
+	appendProtoBytesField(&userBuf, 1, []byte(c.Username))
+	appendProtoBytesField(&userBuf, 2, []byte(c.Password))
+
+	var bindingBuf bytes.Buffer
+	if pr := strings.TrimSpace(c.MieruPortRange); pr != "" {
+		appendProtoBytesField(&bindingBuf, 3, []byte(pr))
+	} else {
+		appendProtoVarintField(&bindingBuf, 1, uint64(c.ServerPort))
+	}
+	if strings.EqualFold(strings.TrimSpace(c.MieruTransport), "UDP") {
+		appendProtoVarintField(&bindingBuf, 2, 1)
+	} else {
+		appendProtoVarintField(&bindingBuf, 2, 2)
+	}
+
+	var serverBuf bytes.Buffer
+	if net.ParseIP(strings.TrimSpace(c.Server)) != nil {
+		appendProtoBytesField(&serverBuf, 1, []byte(strings.TrimSpace(c.Server)))
+	} else {
+		appendProtoBytesField(&serverBuf, 2, []byte(strings.TrimSpace(c.Server)))
+	}
+	appendProtoBytesField(&serverBuf, 3, bindingBuf.Bytes())
+
+	var profileBuf bytes.Buffer
+	appendProtoBytesField(&profileBuf, 1, []byte(profileName))
+	appendProtoBytesField(&profileBuf, 2, userBuf.Bytes())
+	appendProtoBytesField(&profileBuf, 3, serverBuf.Bytes())
+	if c.MieruMtu >= 576 {
+		appendProtoVarintField(&profileBuf, 4, uint64(c.MieruMtu))
+	}
+	switch strings.ToUpper(strings.TrimSpace(c.MieruMultiplexing)) {
+	case "MULTIPLEXING_OFF", "OFF":
+		var mb bytes.Buffer
+		appendProtoVarintField(&mb, 1, 1)
+		appendProtoBytesField(&profileBuf, 5, mb.Bytes())
+	case "MULTIPLEXING_LOW", "LOW":
+		var mb bytes.Buffer
+		appendProtoVarintField(&mb, 1, 2)
+		appendProtoBytesField(&profileBuf, 5, mb.Bytes())
+	case "MULTIPLEXING_MIDDLE", "MIDDLE", "MEDIUM":
+		var mb bytes.Buffer
+		appendProtoVarintField(&mb, 1, 3)
+		appendProtoBytesField(&profileBuf, 5, mb.Bytes())
+	case "MULTIPLEXING_HIGH", "HIGH":
+		var mb bytes.Buffer
+		appendProtoVarintField(&mb, 1, 4)
+		appendProtoBytesField(&profileBuf, 5, mb.Bytes())
+	}
+	switch strings.ToUpper(strings.TrimSpace(c.MieruHandshakeMode)) {
+	case "HANDSHAKE_STANDARD", "STANDARD":
+		appendProtoVarintField(&profileBuf, 6, 1)
+	case "HANDSHAKE_NO_WAIT", "NO_WAIT":
+		appendProtoVarintField(&profileBuf, 6, 2)
+	}
+	if tp := strings.TrimSpace(c.MieruTrafficPattern); tp != "" {
+		if tpBytes, err := decodeBase64BytesFlexible(tp); err == nil && len(tpBytes) > 0 {
+			appendProtoBytesField(&profileBuf, 7, tpBytes)
+		}
+	}
+	if strings.TrimSpace(c.MieruDialerHost) != "" || strings.TrimSpace(c.MieruDialerProtocol) != "" {
+		var dialerBuf bytes.Buffer
+		if strings.EqualFold(strings.TrimSpace(c.MieruDialerProtocol), "socks5") {
+			appendProtoVarintField(&dialerBuf, 1, 1)
+		}
+		if dh := strings.TrimSpace(c.MieruDialerHost); dh != "" {
+			appendProtoBytesField(&dialerBuf, 2, []byte(dh))
+		}
+		if c.MieruDialerPort > 0 {
+			appendProtoVarintField(&dialerBuf, 3, uint64(c.MieruDialerPort))
+		}
+		if c.MieruDialerUdpAssociate {
+			appendProtoVarintField(&dialerBuf, 4, 1)
+		}
+		if c.MieruDialerUsername != "" || c.MieruDialerPassword != "" {
+			var authBuf bytes.Buffer
+			appendProtoBytesField(&authBuf, 1, []byte(c.MieruDialerUsername))
+			appendProtoBytesField(&authBuf, 2, []byte(c.MieruDialerPassword))
+			appendProtoBytesField(&dialerBuf, 5, authBuf.Bytes())
+		}
+		appendProtoBytesField(&profileBuf, 8, dialerBuf.Bytes())
+	}
+
+	var cfgBuf bytes.Buffer
+	appendProtoBytesField(&cfgBuf, 1, profileBuf.Bytes())
+	appendProtoBytesField(&cfgBuf, 2, []byte(profileName))
+	return "mieru://" + base64.StdEncoding.EncodeToString(cfgBuf.Bytes())
+}
+
 func parseMieru(line string) (*ParsedProxy, bool) {
+	if strings.HasPrefix(strings.ToLower(line), "mieru://") && !strings.Contains(line, "@") {
+		if parsed, ok := parseMieruProtobuf(line[len("mieru://"):]); ok {
+			return parsed, true
+		}
+	}
 	u, err := url.Parse(line)
 	if err != nil || u.Hostname() == "" || u.User == nil {
 		return nil, false
 	}
-	user := percentDecode(u.User.Username())
+	user := u.User.Username()
 	pass, _ := u.User.Password()
-	pass = percentDecode(pass)
 	if user == "" || pass == "" {
 		return nil, false
 	}
 	q := u.Query()
-	portStr := firstNonEmpty(q.Get("port"), u.Port())
+	ports := q["port"]
+	protos := q["protocol"]
+	if len(ports) > 0 && len(protos) > 0 && len(ports) != len(protos) && (len(ports) > 1 || len(protos) > 1) {
+		return nil, false
+	}
+	firstPort := u.Port()
+	if len(ports) > 0 && strings.TrimSpace(ports[0]) != "" {
+		firstPort = strings.TrimSpace(ports[0])
+	}
 	port := 0
 	portRange := firstNonEmpty(q.Get("port-range"), q.Get("port_range"))
-	if portRange == "" && strings.Contains(portStr, "-") {
-		portRange = strings.TrimSpace(portStr)
+	if portRange == "" && strings.Contains(firstPort, "-") {
+		portRange = strings.TrimSpace(firstPort)
 	}
 	if portRange != "" {
 		port = parseFirstPortFromPortsSpec(portRange)
 	} else {
-		port = parsePortOrDefault(portStr, 0)
+		port = parsePortOrDefault(firstPort, 0)
 	}
-	if port <= 0 {
+	if port < 1 || port > 65535 {
 		return nil, false
 	}
-	transport := strings.ToUpper(firstNonEmpty(q.Get("protocol"), q.Get("transport"), "TCP"))
-	if transport != "UDP" {
-		transport = "TCP"
+	firstProto := ""
+	if len(protos) > 0 {
+		firstProto = strings.TrimSpace(protos[0])
+	}
+	rawTransport := firstNonEmpty(firstProto, strings.TrimSpace(q.Get("transport")))
+	transport := "TCP"
+	if rawTransport != "" {
+		upperTr := strings.ToUpper(rawTransport)
+		if upperTr != "TCP" && upperTr != "UDP" {
+			return nil, false
+		}
+		transport = upperTr
 	}
 	name := firstNonEmpty(percentDecode(u.Fragment), q.Get("profile"), fmt.Sprintf("Mieru %s:%d", u.Hostname(), port))
 	cfg := model.DefaultProxyConfig()
@@ -948,16 +1606,325 @@ func parseMieru(line string) (*ParsedProxy, bool) {
 	return &ParsedProxy{Name: name, Config: cfg}, true
 }
 
+func readQuicVarInt(b []byte, pos int) (uint64, int, bool) {
+	if pos >= len(b) {
+		return 0, pos, false
+	}
+	first := b[pos]
+	size := 1 << (first >> 6)
+	if pos+size > len(b) {
+		return 0, pos, false
+	}
+	v := uint64(first & 0x3F)
+	for i := 1; i < size; i++ {
+		v = (v << 8) | uint64(b[pos+i])
+	}
+	return v, pos + size, true
+}
+
+func parseConcatenatedDERCertsToPEM(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var pems []string
+	pos := 0
+	for pos < len(raw) {
+		if pos+2 > len(raw) || raw[pos] != 0x30 {
+			return "", false
+		}
+		var headerLen, contentLen int
+		lenByte := raw[pos+1]
+		if lenByte < 0x80 {
+			headerLen = 2
+			contentLen = int(lenByte)
+		} else {
+			numBytes := int(lenByte & 0x7F)
+			if numBytes == 0 || numBytes > 4 || pos+2+numBytes > len(raw) {
+				return "", false
+			}
+			// Reject non-canonical DER lengths (leading zero byte or length < 128 in long form).
+			if raw[pos+2] == 0 {
+				return "", false
+			}
+			for i := 0; i < numBytes; i++ {
+				contentLen = (contentLen << 8) | int(raw[pos+2+i])
+			}
+			if contentLen < 0x80 {
+				return "", false
+			}
+			headerLen = 2 + numBytes
+		}
+		if contentLen > len(raw)-(pos+headerLen) {
+			return "", false
+		}
+		certEnd := pos + headerLen + contentLen
+		certDER := raw[pos:certEnd]
+		if _, err := x509.ParseCertificate(certDER); err != nil {
+			return "", false
+		}
+		block := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+		pems = append(pems, strings.TrimSpace(string(block)))
+		pos = certEnd
+	}
+	if len(pems) == 0 {
+		return "", false
+	}
+	return strings.Join(pems, "\n"), true
+}
+
+func parseStrictPEMCerts(raw string) (string, bool) {
+	// Parse strictly block-by-block instead of calling pem.Decode, which silently skips malformed
+	// PEM blocks when a valid PEM block appears later in the same payload.
+	text := strings.TrimSpace(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(raw))
+	if text == "" {
+		return "", false
+	}
+	const beginMarker = "-----BEGIN CERTIFICATE-----"
+	const endMarker = "-----END CERTIFICATE-----"
+	var pems []string
+	pos := 0
+	for pos < len(text) {
+		for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n') {
+			pos++
+		}
+		if pos >= len(text) {
+			break
+		}
+		if !strings.HasPrefix(text[pos:], beginMarker) {
+			return "", false
+		}
+		bodyStart := pos + len(beginMarker)
+		relEnd := strings.Index(text[bodyStart:], endMarker)
+		if relEnd < 0 {
+			return "", false
+		}
+		endIdx := bodyStart + relEnd
+		rawBody := text[bodyStart:endIdx]
+		var b64 strings.Builder
+		b64.Grow(len(rawBody))
+		for i := 0; i < len(rawBody); i++ {
+			ch := rawBody[i]
+			if ch == ' ' || ch == '\t' || ch == '\n' {
+				continue
+			}
+			b64.WriteByte(ch)
+		}
+		if b64.Len() == 0 {
+			return "", false
+		}
+		der, err := base64.StdEncoding.DecodeString(b64.String())
+		if err != nil || len(der) == 0 {
+			return "", false
+		}
+		if _, err := x509.ParseCertificate(der); err != nil {
+			return "", false
+		}
+		encoded := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		pems = append(pems, strings.TrimSpace(string(encoded)))
+		pos = endIdx + len(endMarker)
+	}
+	if len(pems) == 0 {
+		return "", false
+	}
+	return strings.Join(pems, "\n"), true
+}
+
+func parseStrictCertPEMOrDER(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if strings.Contains(s, "-----BEGIN") {
+		return parseStrictPEMCerts(s)
+	}
+	dec, err := decodeBase64BytesFlexible(s)
+	if err != nil || len(dec) == 0 {
+		return "", false
+	}
+	if strings.Contains(string(dec), "-----BEGIN") {
+		return parseStrictPEMCerts(string(dec))
+	}
+	return parseConcatenatedDERCertsToPEM(dec)
+}
+
+func parseTrustTunnelDeepLinkPayload(rawPayload string) (*ParsedProxy, string, bool) {
+	if idx := strings.IndexByte(rawPayload, '#'); idx >= 0 {
+		rawPayload = rawPayload[:idx]
+	}
+	data, err := decodeBase64BytesFlexible(rawPayload)
+	if err != nil || len(data) == 0 {
+		return nil, "", false
+	}
+	var (
+		hostname     string
+		addresses    []string
+		customSni    string
+		username     string
+		password     string
+		skipVerify   bool
+		tlsCertPEM   string
+		upstreamQuic bool
+		displayName  string
+		subURL       string
+		tlsFp        string
+	)
+	pos := 0
+	for pos < len(data) {
+		tag, next, ok := readQuicVarInt(data, pos)
+		if !ok {
+			return nil, "", false
+		}
+		length, valStart, ok := readQuicVarInt(data, next)
+		if !ok || length > uint64(len(data)-valStart) {
+			return nil, "", false
+		}
+		lenInt := int(length)
+		valEnd := valStart + lenInt
+		val := data[valStart:valEnd]
+		switch tag {
+		case 0x00:
+			ver, endPos, ok := readQuicVarInt(val, 0)
+			if !ok || endPos != lenInt || ver > 2 {
+				return nil, "", false
+			}
+		case 0x01:
+			hostname = strings.TrimSpace(string(val))
+		case 0x02:
+			if addr := strings.TrimSpace(string(val)); addr != "" {
+				addresses = append(addresses, addr)
+			}
+		case 0x03:
+			customSni = strings.TrimSpace(string(val))
+		case 0x04:
+			if lenInt != 1 || (val[0] != 0 && val[0] != 1) {
+				return nil, "", false
+			}
+		case 0x05:
+			username = string(val)
+		case 0x06:
+			password = string(val)
+		case 0x07:
+			if lenInt != 1 || (val[0] != 0 && val[0] != 1) {
+				return nil, "", false
+			}
+			skipVerify = val[0] == 1
+		case 0x08:
+			pemChain, ok := parseConcatenatedDERCertsToPEM(val)
+			if !ok {
+				return nil, "", false
+			}
+			tlsCertPEM = pemChain
+		case 0x09:
+			if lenInt != 1 {
+				return nil, "", false
+			}
+			switch val[0] {
+			case 0x01:
+				upstreamQuic = false
+			case 0x02:
+				upstreamQuic = true
+			default:
+				return nil, "", false
+			}
+		case 0x0A:
+			if lenInt != 1 || (val[0] != 0 && val[0] != 1) {
+				return nil, "", false
+			}
+		case 0x0C:
+			displayName = strings.TrimSpace(string(val))
+		case 0x0E:
+			uStr := strings.TrimSpace(string(val))
+			if !strings.HasPrefix(strings.ToLower(uStr), "https://") || strings.ContainsAny(uStr, " \t\r\n") {
+				return nil, "", false
+			}
+			parsedURL, parseErr := url.Parse(uStr)
+			if parseErr != nil || !strings.EqualFold(parsedURL.Scheme, "https") || parsedURL.Hostname() == "" {
+				return nil, "", false
+			}
+			subURL = uStr
+		case 0x10:
+			if lenInt != 1 {
+				return nil, "", false
+			}
+			switch val[0] {
+			case 0x00, 0x01:
+				tlsFp = "chrome"
+			case 0x02:
+				tlsFp = "safari"
+			case 0x03:
+				tlsFp = "firefox"
+			case 0x04:
+				tlsFp = "android"
+			case 0x05, 0x06:
+				tlsFp = ""
+			default:
+				return nil, "", false
+			}
+		default:
+			// Ignore unknown tags for forward compatibility per TrustTunnel DEEP_LINK.md
+		}
+		pos = valEnd
+	}
+	hasStatic := hostname != "" && len(addresses) > 0 && username != "" && password != ""
+	if !hasStatic && subURL == "" {
+		return nil, "", false
+	}
+	var proxy *ParsedProxy
+	if hasStatic {
+		firstAddr := addresses[0]
+		server := hostname
+		port := 443
+		if h, pStr, err := net.SplitHostPort(firstAddr); err == nil {
+			if strings.TrimSpace(h) != "" {
+				server = strings.TrimSpace(h)
+			}
+			if p := parsePortOrDefault(pStr, 0); p > 0 {
+				port = p
+			}
+		} else if strings.HasPrefix(firstAddr, "[") && strings.HasSuffix(firstAddr, "]") && len(firstAddr) > 2 {
+			server = firstAddr[1 : len(firstAddr)-1]
+		} else if firstAddr != "" {
+			server = firstAddr
+		}
+		name := firstNonEmpty(displayName, hostname, fmt.Sprintf("TrustTunnel %s:%d", server, port))
+		cfg := model.DefaultProxyConfig()
+		cfg.Protocol = model.ProtocolTrustTunnel
+		cfg.Server = server
+		cfg.ServerPort = port
+		cfg.Username = username
+		cfg.Password = password
+		cfg.TrustTunnelQuic = upstreamQuic
+		cfg.CongestionControl = "bbr"
+		cfg.TlsEnabled = true
+		cfg.Sni = firstNonEmpty(customSni, hostname, server)
+		cfg.TlsCertificate = tlsCertPEM
+		cfg.UtlsFingerprint = tlsFp
+		cfg.AllowInsecure = skipVerify
+		proxy = &ParsedProxy{Name: name, Config: cfg}
+	}
+	return proxy, subURL, true
+}
+
+func parseTrustTunnelDeepLink(rawPayload string) (*ParsedProxy, bool) {
+	proxy, _, ok := parseTrustTunnelDeepLinkPayload(rawPayload)
+	if !ok || proxy == nil {
+		return nil, false
+	}
+	return proxy, true
+}
+
 func parseTrustTunnel(line string) (*ParsedProxy, bool) {
+	if strings.HasPrefix(strings.ToLower(line), "tt://?") {
+		return parseTrustTunnelDeepLink(line[len("tt://?"):])
+	}
 	u, err := url.Parse(line)
 	if err != nil || u.Hostname() == "" {
 		return nil, false
 	}
 	user, pass := "", ""
 	if u.User != nil {
-		user = percentDecode(u.User.Username())
+		user = u.User.Username()
 		pass, _ = u.User.Password()
-		pass = percentDecode(pass)
 	}
 	q := u.Query()
 	port := parsePortOrDefault(u.Port(), 443)
@@ -978,6 +1945,13 @@ func parseTrustTunnel(line string) (*ParsedProxy, bool) {
 	cfg.Sni = firstNonEmpty(q.Get("sni"), u.Hostname())
 	cfg.UtlsFingerprint = firstNonEmpty(q.Get("fp"), q.Get("fingerprint"))
 	cfg.AllowInsecure = resolveAllowInsecure(q.Get("allowInsecure"), q.Get("insecure"), q.Get("allow_insecure"), q.Get("skip-cert-verify"))
+	if rawCert := strings.TrimSpace(firstNonEmpty(q.Get("cert"), q.Get("certificate"))); rawCert != "" {
+		pemChain, ok := parseStrictCertPEMOrDER(rawCert)
+		if !ok {
+			return nil, false
+		}
+		cfg.TlsCertificate = pemChain
+	}
 	if alpn := splitCSV(q.Get("alpn")); len(alpn) > 0 {
 		cfg.Alpn = alpn
 	}
@@ -997,7 +1971,7 @@ func parseMasque(line string) (*ParsedProxy, bool) {
 	port := parsePortOrDefault(u.Port(), 2408)
 	priv := firstNonEmpty(q.Get("private_key"), q.Get("private-key"))
 	if priv == "" && u.User != nil {
-		priv = percentDecode(u.User.Username())
+		priv = u.User.Username()
 	}
 	pub := firstNonEmpty(q.Get("public_key"), q.Get("public-key"))
 	name := percentDecode(u.Fragment)
@@ -1037,9 +2011,8 @@ func parseOpenVPNLink(line string) (*ParsedProxy, bool) {
 	port := parsePortOrDefault(u.Port(), 1194)
 	user, pass := "", ""
 	if u.User != nil {
-		user = percentDecode(u.User.Username())
+		user = u.User.Username()
 		pass, _ = u.User.Password()
-		pass = percentDecode(pass)
 	}
 	decodePEM := func(raw string) string {
 		raw = strings.TrimSpace(raw)
@@ -1069,6 +2042,9 @@ func parseOpenVPNLink(line string) (*ParsedProxy, bool) {
 	cfg.Sni = q.Get("sni")
 	cfg.AllowInsecure = resolveAllowInsecure(q.Get("allowInsecure"), q.Get("insecure"), q.Get("allow_insecure"), q.Get("skip-cert-verify"))
 	cfg.OvpnCaCert = decodePEM(q.Get("ca"))
+	if fps := topology.NormalizeOpenVPNPeerFingerprints(splitCSV(firstNonEmpty(q.Get("peer_fingerprint"), q.Get("fingerprint")))); len(fps) > 0 {
+		cfg.OvpnPeerFingerprints = fps
+	}
 	cfg.OvpnClientCert = decodePEM(q.Get("cert"))
 	cfg.OvpnClientKey = decodePEM(q.Get("key"))
 	cfg.OvpnStaticKey = decodePEM(q.Get("static_key"))
@@ -1525,9 +2501,13 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		if len(q) > 0 {
 			qs = "?" + q.Encode()
 		}
-		return fmt.Sprintf("juicity://%s:%s@%s%s%s", url.PathEscape(c.UUID), url.PathEscape(c.Password), hostPort, qs, frag)
+		return fmt.Sprintf("juicity://%s@%s%s%s", url.UserPassword(c.UUID, c.Password).String(), hostPort, qs, frag)
 	case model.ProtocolMieru:
+		if strings.TrimSpace(c.MieruDialerHost) != "" || strings.TrimSpace(c.MieruDialerProtocol) != "" {
+			return encodeMieruProtobufLink(name, c)
+		}
 		q := url.Values{}
+		q.Set("profile", firstNonEmpty(strings.TrimSpace(name), "default"))
 		if c.MieruPortRange != "" {
 			q.Set("port", c.MieruPortRange)
 		} else {
@@ -1546,11 +2526,15 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		if c.MieruMtu > 0 {
 			q.Set("mtu", strconv.Itoa(c.MieruMtu))
 		}
-		return fmt.Sprintf("mierus://%s:%s@%s?%s%s", url.PathEscape(c.Username), url.PathEscape(c.Password), c.Server, q.Encode(), frag)
+		serverHost := c.Server
+		if strings.Contains(serverHost, ":") && !strings.HasPrefix(serverHost, "[") {
+			serverHost = "[" + serverHost + "]"
+		}
+		return fmt.Sprintf("mierus://%s@%s?%s%s", url.UserPassword(c.Username, c.Password).String(), serverHost, q.Encode(), frag)
 	case model.ProtocolTrustTunnel:
 		auth := ""
 		if c.Username != "" || c.Password != "" {
-			auth = url.PathEscape(c.Username) + ":" + url.PathEscape(c.Password) + "@"
+			auth = url.UserPassword(c.Username, c.Password).String() + "@"
 		}
 		q := url.Values{}
 		if c.TrustTunnelQuic {
@@ -1570,6 +2554,9 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		}
 		if c.AllowInsecure {
 			q.Set("insecure", "1")
+		}
+		if cert := strings.TrimSpace(c.TlsCertificate); cert != "" {
+			q.Set("cert", base64.RawURLEncoding.EncodeToString([]byte(cert)))
 		}
 		if c.EchEnabled && c.EchConfig != "" {
 			q.Set("ech", c.EchConfig)
@@ -1610,7 +2597,7 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		b64 := base64.RawURLEncoding.EncodeToString
 		auth := ""
 		if c.Username != "" || c.Password != "" {
-			auth = url.PathEscape(c.Username) + ":" + url.PathEscape(c.Password) + "@"
+			auth = url.UserPassword(c.Username, c.Password).String() + "@"
 		}
 		q := url.Values{}
 		if c.OvpnMode != "" {
@@ -1627,6 +2614,9 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		}
 		if c.OvpnCaCert != "" {
 			q.Set("ca", b64([]byte(c.OvpnCaCert)))
+		}
+		if fps := topology.NormalizeOpenVPNPeerFingerprints(c.OvpnPeerFingerprints); len(fps) > 0 {
+			q.Set("peer_fingerprint", strings.Join(fps, ","))
 		}
 		if c.OvpnClientCert != "" {
 			q.Set("cert", b64([]byte(c.OvpnClientCert)))
@@ -1696,6 +2686,12 @@ func ExtractSubscriptionURL(raw string) (string, bool) {
 	lower := strings.ToLower(trimmed)
 	var candidate string
 	switch {
+	case strings.HasPrefix(lower, "tt://?"):
+		_, subURL, ok := parseTrustTunnelDeepLinkPayload(trimmed[len("tt://?"):])
+		if !ok || subURL == "" {
+			return "", false
+		}
+		return subURL, true
 	case strings.HasPrefix(lower, "sub://"):
 		dec, err := decodeBase64Flexible(trimmed[len("sub://"):])
 		if err != nil {
@@ -1755,23 +2751,27 @@ func ExtractSubscriptionURL(raw string) (string, bool) {
 	return candidate, true
 }
 
-func decodeBase64Flexible(raw string) (string, error) {
+func decodeBase64BytesFlexible(raw string) ([]byte, error) {
 	s := strings.TrimSpace(raw)
 	s = strings.NewReplacer("\r", "", "\n", "", " ", "").Replace(s)
 	if m := len(s) % 4; m != 0 {
 		s += strings.Repeat("=", 4-m)
 	}
 	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return string(b), nil
+		return b, nil
 	}
 	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
-		return string(b), nil
+		return b, nil
 	}
 	sNoPad := strings.TrimRight(s, "=")
 	if b, err := base64.RawStdEncoding.DecodeString(sNoPad); err == nil {
-		return string(b), nil
+		return b, nil
 	}
-	b, err := base64.RawURLEncoding.DecodeString(sNoPad)
+	return base64.RawURLEncoding.DecodeString(sNoPad)
+}
+
+func decodeBase64Flexible(raw string) (string, error) {
+	b, err := decodeBase64BytesFlexible(raw)
 	return string(b), err
 }
 

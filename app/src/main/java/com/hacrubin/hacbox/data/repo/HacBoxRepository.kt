@@ -26,6 +26,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -530,14 +532,43 @@ class HacBoxRepository(
         ).toList()
 
         fun attemptWithClient(client: OkHttpClient): Result<FetchedSubscription> {
+            val parsedHttpUrl = url.toHttpUrlOrNull()
+            val hasBasicAuth = parsedHttpUrl != null &&
+                (parsedHttpUrl.username.isNotEmpty() || parsedHttpUrl.password.isNotEmpty())
+            val effectiveClient = if (hasBasicAuth && parsedHttpUrl != null) {
+                val origScheme = parsedHttpUrl.scheme
+                val origHost = parsedHttpUrl.host
+                val origPort = parsedHttpUrl.port
+                val authHeader = Credentials.basic(parsedHttpUrl.username, parsedHttpUrl.password, Charsets.UTF_8)
+                client.newBuilder()
+                    .addNetworkInterceptor { chain ->
+                        val r = chain.request()
+                        val sameOrigin = r.url.scheme.equals(origScheme, ignoreCase = true) &&
+                            r.url.host.equals(origHost, ignoreCase = true) &&
+                            r.url.port == origPort
+                        if (sameOrigin && r.header("Authorization") == null) {
+                            chain.proceed(r.newBuilder().header("Authorization", authHeader).build())
+                        } else {
+                            chain.proceed(r)
+                        }
+                    }
+                    .build()
+            } else {
+                client
+            }
+            val cleanWireUrl = if (hasBasicAuth && parsedHttpUrl != null) {
+                parsedHttpUrl.newBuilder().username("").password("").build().toString()
+            } else {
+                url
+            }
             var lastError: Throwable? = null
             for (ua in userAgents) {
                 try {
                     val req = Request.Builder()
-                        .url(url)
+                        .url(cleanWireUrl)
                         .header("User-Agent", ua)
                         .build()
-                    client.newCall(req).execute().use { resp ->
+                    effectiveClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) {
                             lastError = IllegalStateException("HTTP ${resp.code}: ${resp.message}")
                             return@use
@@ -625,7 +656,8 @@ class HacBoxRepository(
     ): Result<Pair<String, Int>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val cleanUrl = url.trim()
+                val rawUrl = url.trim()
+                val cleanUrl = SubscriptionParser.extractSingleSubscriptionUrl(rawUrl) ?: rawUrl
                 require(cleanUrl.isNotBlank()) { "Subscription URL is empty" }
                 val mode = normalizeImportMode(importMode)
                 val cleanUa = normalizeStoredUserAgent(userAgent)

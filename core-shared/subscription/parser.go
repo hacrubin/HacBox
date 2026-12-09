@@ -1249,6 +1249,7 @@ func parseSingBoxOpenVPNEndpoint(ep map[string]any) (ParsedProxy, bool) {
 	if tlsMap, ok := ep["tls"].(map[string]any); ok {
 		cfg.Sni = strVal(tlsMap["server_name"])
 		cfg.OvpnCaCert = strings.Join(anyToStringSlice(tlsMap["certificate"]), "\n")
+		cfg.OvpnPeerFingerprints = topology.NormalizeOpenVPNPeerFingerprints(anyToStringSlice(tlsMap["peer_fingerprint"]))
 		cfg.OvpnClientCert = strings.Join(anyToStringSlice(tlsMap["client_certificate"]), "\n")
 		cfg.OvpnClientKey = strings.Join(anyToStringSlice(tlsMap["client_key"]), "\n")
 		if strings.EqualFold(strVal(tlsMap["certificate_profile"]), "insecure") {
@@ -1431,6 +1432,14 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.MieruHandshakeMode = strVal(ob["handshake_mode"])
 		cfg.MieruTrafficPattern = strVal(ob["traffic_pattern"])
 		cfg.MieruMtu = intVal(ob["mtu"], 0)
+		if dMap, ok := ob["dialer"].(map[string]any); ok {
+			cfg.MieruDialerProtocol = strings.ToLower(strings.TrimSpace(strVal(dMap["protocol"])))
+			cfg.MieruDialerHost = strings.TrimSpace(strVal(dMap["host"]))
+			cfg.MieruDialerPort = intVal(dMap["port"], 0)
+			cfg.MieruDialerUdpAssociate = boolVal(dMap["socks5_udp_associate"])
+			cfg.MieruDialerUsername = strVal(dMap["username"])
+			cfg.MieruDialerPassword = strVal(dMap["password"])
+		}
 	case "trusttunnel":
 		cfg.Protocol = "TRUSTTUNNEL"
 		cfg.Username = strVal(ob["username"])
@@ -1465,6 +1474,7 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.TlsEnabled = true
 		cfg.Sni = strVal(tlsMap["server_name"])
 		cfg.AllowInsecure = boolVal(tlsMap["insecure"])
+		cfg.TlsCertificate = strings.Join(anyToStringSlice(tlsMap["certificate"]), "\n")
 		cfg.Alpn = anyToStringSlice(tlsMap["alpn"])
 		if utlsMap, ok := tlsMap["utls"].(map[string]any); ok && boolVal(utlsMap["enabled"]) {
 			cfg.UtlsFingerprint = strVal(utlsMap["fingerprint"])

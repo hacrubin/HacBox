@@ -360,29 +360,28 @@ func (h *Outbound) resolveDest(ctx context.Context, dst M.Socksaddr, t *masqueTu
 	if dst.IsIP() {
 		return dst, nil
 	}
+	var (
+		addrs []netip.Addr
+		err   error
+	)
 	if h.dnsRouter != nil {
-		addrs, err := h.dnsRouter.Lookup(ctx, dst.Fqdn, h.queryOpts)
-		if err == nil && len(addrs) > 0 {
-			for _, a := range addrs {
-				a = a.Unmap()
-				if a.Is4() && t.inet4Addr.IsValid() {
-					return M.Socksaddr{Addr: a, Port: dst.Port}, nil
-				}
-				if a.Is6() && t.inet6Addr.IsValid() {
-					return M.Socksaddr{Addr: a, Port: dst.Port}, nil
-				}
+		addrs, err = h.dnsRouter.Lookup(ctx, dst.Fqdn, h.queryOpts)
+		if err != nil {
+			return M.Socksaddr{}, E.Cause(err, "masque: resolve ", dst.Fqdn)
+		}
+		if len(addrs) == 0 {
+			return M.Socksaddr{}, E.Cause(errors.New("no IP records"), "masque: resolve ", dst.Fqdn)
+		}
+	} else {
+		addrs, err = net.DefaultResolver.LookupNetIP(ctx, "ip", dst.Fqdn)
+		if err != nil || len(addrs) == 0 {
+			if err == nil {
+				err = errors.New("no IP records")
 			}
-			return M.Socksaddr{Addr: addrs[0].Unmap(), Port: dst.Port}, nil
+			return M.Socksaddr{}, E.Cause(err, "masque: resolve ", dst.Fqdn)
 		}
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", dst.Fqdn)
-	if err != nil || len(ips) == 0 {
-		if err == nil {
-			err = errors.New("no IP records")
-		}
-		return M.Socksaddr{}, E.Cause(err, "masque: resolve ", dst.Fqdn)
-	}
-	for _, a := range ips {
+	for _, a := range addrs {
 		a = a.Unmap()
 		if a.Is4() && t.inet4Addr.IsValid() {
 			return M.Socksaddr{Addr: a, Port: dst.Port}, nil
@@ -391,7 +390,7 @@ func (h *Outbound) resolveDest(ctx context.Context, dst M.Socksaddr, t *masqueTu
 			return M.Socksaddr{Addr: a, Port: dst.Port}, nil
 		}
 	}
-	return M.Socksaddr{Addr: ips[0].Unmap(), Port: dst.Port}, nil
+	return M.Socksaddr{Addr: addrs[0].Unmap(), Port: dst.Port}, nil
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -762,12 +761,14 @@ func buildMasqueTLSConfig(privateKeyRaw, publicKeyRaw, sni string, insecure bool
 				if len(cs.PeerCertificates) == 0 {
 					return E.New("masque: server sent no certificate")
 				}
-				for _, cert := range cs.PeerCertificates {
-					if eq, ok := cert.PublicKey.(interface{ Equal(crypto.PublicKey) bool }); ok && eq.Equal(peerPub) {
-						return nil
-					}
+				// TLS 1.3 CertificateVerify binds key possession ONLY to the leaf certificate
+				// (PeerCertificates[0]); scanning PeerCertificates[1:] would allow a MITM to
+				// append any public certificate with the pinned key behind a self-signed leaf.
+				leaf := cs.PeerCertificates[0]
+				if eq, ok := leaf.PublicKey.(interface{ Equal(crypto.PublicKey) bool }); ok && eq.Equal(peerPub) {
+					return nil
 				}
-				return E.New("masque: server public key does not match pinned public_key")
+				return E.New("masque: server leaf public key does not match pinned public_key")
 			}
 		}
 	} else {

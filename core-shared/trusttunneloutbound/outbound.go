@@ -97,6 +97,10 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		tlsOpts = &cp
 	}
 	if options.QUIC {
+		// QUIC (quic-go via sing-quic) requires a standard *tls.Config; sing-box's UTLSClientConfig.STDConfig()
+		// returns "unsupported usage for uTLS". Strip uTLS here so QUIC/HTTP3 works even when imported configs
+		// (such as TrustTunnel deep links with 0x09=http3 + 0x10=tls_profile) include a uTLS fingerprint.
+		tlsOpts.UTLS = nil
 		if len(tlsOpts.ALPN) == 0 {
 			tlsOpts.ALPN = []string{"h3"}
 		}
@@ -495,9 +499,13 @@ func (c *ttPacketConn) resolveIP(domain string) (netip.Addr, error) {
 	defer cancel()
 	if c.dnsRouter != nil {
 		addrs, err := c.dnsRouter.Lookup(ctx, domain, c.queryOpts)
-		if err == nil && len(addrs) > 0 {
-			return addrs[0].Unmap(), nil
+		if err != nil {
+			return netip.Addr{}, err
 		}
+		if len(addrs) == 0 {
+			return netip.Addr{}, errors.New("no IP records")
+		}
+		return addrs[0].Unmap(), nil
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", domain)
 	if err != nil || len(ips) == 0 {

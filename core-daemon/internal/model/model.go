@@ -54,6 +54,7 @@ type ProxyConfig struct {
 	Sni               string        `json:"sni,omitempty"`
 	Alpn              []string      `json:"alpn,omitempty"`
 	AllowInsecure     bool          `json:"allowInsecure,omitempty"`
+	TlsCertificate    string        `json:"tlsCertificate,omitempty"`
 	UtlsFingerprint   string        `json:"utlsFingerprint,omitempty"`
 	RealityEnabled    bool          `json:"realityEnabled,omitempty"`
 	RealityPublicKey  string        `json:"realityPublicKey,omitempty"`
@@ -108,6 +109,12 @@ type ProxyConfig struct {
 	MieruHandshakeMode      string   `json:"mieruHandshakeMode,omitempty"`
 	MieruTrafficPattern     string   `json:"mieruTrafficPattern,omitempty"`
 	MieruMtu                int      `json:"mieruMtu,omitempty"`
+	MieruDialerProtocol     string   `json:"mieruDialerProtocol,omitempty"`
+	MieruDialerHost         string   `json:"mieruDialerHost,omitempty"`
+	MieruDialerPort         int      `json:"mieruDialerPort,omitempty"`
+	MieruDialerUdpAssociate bool     `json:"mieruDialerUdpAssociate,omitempty"`
+	MieruDialerUsername     string   `json:"mieruDialerUsername,omitempty"`
+	MieruDialerPassword     string   `json:"mieruDialerPassword,omitempty"`
 	TrustTunnelQuic         bool     `json:"trustTunnelQuic,omitempty"`
 	TrustTunnelHealthCheck  bool     `json:"trustTunnelHealthCheck,omitempty"`
 	MasquePrivateKey        string   `json:"masquePrivateKey,omitempty"`
@@ -118,6 +125,7 @@ type ProxyConfig struct {
 	OvpnMode                string   `json:"ovpnMode,omitempty"`
 	OvpnNetwork             string   `json:"ovpnNetwork,omitempty"`
 	OvpnCaCert              string   `json:"ovpnCaCert,omitempty"`
+	OvpnPeerFingerprints    []string `json:"ovpnPeerFingerprints,omitempty"`
 	OvpnClientCert          string   `json:"ovpnClientCert,omitempty"`
 	OvpnClientKey           string   `json:"ovpnClientKey,omitempty"`
 	OvpnStaticKey           string   `json:"ovpnStaticKey,omitempty"`

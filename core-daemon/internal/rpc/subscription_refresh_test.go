@@ -1,10 +1,19 @@
 package rpc
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -256,5 +265,95 @@ proxies:
 	afterGrp, _ := s.store.GetGroup(grp.ID)
 	if afterGrp.SubscriptionUrl != srv.URL+"/new-url" {
 		t.Fatalf("edited SubscriptionUrl was lost: %q", afterGrp.SubscriptionUrl)
+	}
+}
+
+func TestImportOfficialTrustTunnelSubscriptionJSONWithBasicAuth(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "vpn.example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		DNSNames:     []string{"vpn.example.com"},
+	}, &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "vpn.example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+	}, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+
+	var corruptCert atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "ttsubuser" || p != "ttsubpass" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="TrustTunnel"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		certVal := certPEM
+		if corruptCert.Load() {
+			certVal = "-----BEGIN CERTIFICATE-----\nCORRUPT\n-----END CERTIFICATE-----"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version":           1,
+			"hostname":          "vpn.example.com",
+			"address":           "198.51.100.30:8443",
+			"username":          "ttnodeuser",
+			"password":          "ttnodepass+1",
+			"has_ipv6":          true,
+			"upstream_protocol": "http3",
+			"anti_dpi":          false,
+			"skip_verification": false,
+			"certificate":       certVal,
+			"custom_sni":        "cdn.example.org",
+			"tls_profile":       "firefox",
+			"name":              "TT-Official-Sub",
+			"dns_upstreams":     []string{"1.1.1.1"},
+		})
+	}))
+	defer srv.Close()
+
+	authURL := strings.Replace(srv.URL, "http://", "http://ttsubuser:ttsubpass@", 1) + "/subscription"
+	s := newTestRPCServer(t)
+	if _, err := s.importSubscriptionURLWithOptions(authURL, "", "NODES_ONLY", "", false, 24); err != nil {
+		t.Fatalf("import official TrustTunnel subscription JSON failed: %v", err)
+	}
+	var subGrp model.ProxyGroup
+	for _, g := range s.store.Groups() {
+		if g.Type == model.GroupSubscription {
+			subGrp = g
+			break
+		}
+	}
+	if subGrp.ID == 0 {
+		t.Fatal("expected subscription group to be created")
+	}
+	profiles := s.groupProfiles(subGrp.ID)
+	if len(profiles) != 1 {
+		t.Fatalf("expected 1 TrustTunnel node from official subscription response, got %d", len(profiles))
+	}
+	node := profiles[0]
+	if node.Name != "TT-Official-Sub" || node.Protocol != model.ProtocolTrustTunnel ||
+		node.Config.Server != "198.51.100.30" || node.Config.ServerPort != 8443 ||
+		node.Config.Username != "ttnodeuser" || node.Config.Password != "ttnodepass+1" ||
+		node.Config.Sni != "cdn.example.org" || !node.Config.TrustTunnelQuic ||
+		node.Config.UtlsFingerprint != "firefox" || node.Config.AllowInsecure ||
+		!strings.Contains(node.Config.TlsCertificate, "-----BEGIN CERTIFICATE-----") {
+		t.Fatalf("imported TrustTunnel node mismatch: %+v", node)
+	}
+
+	// Corrupted certificate in subscription JSON MUST fail closed instead of dropping cert pinning.
+	corruptCert.Store(true)
+	if _, err := s.importSubscriptionURLWithOptions(authURL, "", "NODES_ONLY", "", false, 24); err == nil {
+		t.Fatal("expected official TrustTunnel subscription with corrupted certificate to fail closed")
 	}
 }

@@ -56,6 +56,9 @@ object SubscriptionParser {
     private fun parseSubscriptionUrlCandidate(line: String): String? {
         val trimmed = line.trim()
         val lower = trimmed.lowercase()
+        if (lower.startsWith("tt://?")) {
+            return ShareLinkParser.extractTrustTunnelSubscriptionUrl(trimmed)
+        }
         val candidate = when {
             lower.startsWith("sub://") -> {
                 val decoded = ShareLinkParser.decodeBase64Flexible(trimmed.substring(6)) ?: return null
@@ -269,6 +272,8 @@ object SubscriptionParser {
                 val obj = item as? JsonObject ?: return@forEach
                 if (obj.containsKey("outbounds") || obj.containsKey("endpoints")) {
                     fromConfigs.addAll(extractSingBoxJsonProxies(obj))
+                } else {
+                    parseTrustTunnelSubscriptionJson(obj)?.let { fromConfigs.add(it) }
                 }
             }
             if (fromConfigs.isNotEmpty()) return fromConfigs
@@ -278,6 +283,7 @@ object SubscriptionParser {
         if (obj["servers"] is JsonArray) {
             return parseSip008Array(obj["servers"]!!.jsonArray)
         }
+        parseTrustTunnelSubscriptionJson(obj)?.let { return listOf(it) }
 
         // Full sing-box or V2Ray / Xray configuration JSON: extract individual proxy outbounds & WireGuard endpoints,
         // falling back to a single CUSTOM node ONLY when the document actually uses sing-box schema (never V2Ray/Xray JSON).
@@ -306,6 +312,113 @@ object SubscriptionParser {
             )
         }
         return null
+    }
+
+    private fun parseTrustTunnelSubscriptionJson(obj: JsonObject): ParsedProxy? {
+        if (obj.containsKey("outbounds") || obj.containsKey("inbounds") ||
+            obj.containsKey("endpoints") || obj.containsKey("servers")
+        ) {
+            return null
+        }
+        val markerKeys = listOf(
+            "upstream_protocol", "skip_verification", "has_ipv6", "custom_sni",
+            "tls_profile", "anti_dpi", "version", "dns_upstreams",
+            "client_random_prefix", "client_random_auth_key",
+        )
+        if (markerKeys.none { obj.containsKey(it) }) return null
+        val verElem = obj["version"]
+        if (verElem != null && verElem !is kotlinx.serialization.json.JsonNull) {
+            val verPrim = verElem as? JsonPrimitive ?: return null
+            if (verPrim.isString) return null
+            val verVal = verPrim.intOrNull ?: return null
+            if (verVal < 0) return null
+        }
+
+        val hostname = (obj["hostname"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val userPrim = obj["username"] as? JsonPrimitive ?: return null
+        val passPrim = obj["password"] as? JsonPrimitive ?: return null
+        if (!userPrim.isString || !passPrim.isString) return null
+        val username = userPrim.content
+        val password = passPrim.content
+        val rawAddr = (obj["address"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty().ifEmpty {
+            (obj["addresses"] as? JsonArray)?.firstNotNullOfOrNull {
+                (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() }
+            }.orEmpty()
+        }
+        if (hostname.isEmpty() || rawAddr.isEmpty() || username.isEmpty() || password.isEmpty()) return null
+
+        val server: String
+        var port = 443
+        if (rawAddr.startsWith("[")) {
+            val closeIdx = rawAddr.indexOf(']')
+            if (closeIdx <= 1) return null
+            server = rawAddr.substring(1, closeIdx).trim()
+            if (server.isEmpty()) return null
+            val rest = rawAddr.substring(closeIdx + 1)
+            if (rest.isNotEmpty()) {
+                if (!rest.startsWith(":")) return null
+                port = rest.substring(1).trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            }
+        } else {
+            val firstColon = rawAddr.indexOf(':')
+            val lastColon = rawAddr.lastIndexOf(':')
+            if (firstColon >= 0) {
+                if (firstColon != lastColon) return null // unbracketed IPv6 without port ambiguity
+                server = rawAddr.substring(0, lastColon).trim()
+                port = rawAddr.substring(lastColon + 1).trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                if (server.isEmpty()) return null
+            } else {
+                server = rawAddr
+            }
+        }
+
+        val upstreamQuic = when ((obj["upstream_protocol"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty()) {
+            "", "http2", "h2" -> false
+            "http3", "h3" -> true
+            else -> return null
+        }
+
+        val tlsFp = when ((obj["tls_profile"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty()) {
+            "" -> ""
+            "chrome", "chrome_canary" -> "chrome"
+            "safari" -> "safari"
+            "firefox" -> "firefox"
+            "okhttp" -> "android"
+            "openssl", "boringssl" -> ""
+            else -> return null
+        }
+
+        val certElem = obj["certificate"]
+        val tlsCertPem = if (certElem == null || certElem is kotlinx.serialization.json.JsonNull) {
+            ""
+        } else {
+            val certPrim = certElem as? JsonPrimitive ?: return null
+            if (!certPrim.isString) return null
+            val rawCert = certPrim.content.trim()
+            if (rawCert.isEmpty()) "" else (ShareLinkParser.parseStrictCertPemOrDer(rawCert) ?: return null)
+        }
+
+        val customSni = (obj["custom_sni"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val displayName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val skipVerify = (obj["skip_verification"] as? JsonPrimitive)?.booleanOrNull == true
+        val name = displayName.ifBlank { hostname }.ifBlank { "TrustTunnel $server:$port" }
+        return ParsedProxy(
+            name = name,
+            config = ProxyConfig(
+                protocol = ProxyProtocol.TRUSTTUNNEL,
+                server = server,
+                serverPort = port,
+                username = username,
+                password = password,
+                trustTunnelQuic = upstreamQuic,
+                congestionControl = "bbr",
+                tlsEnabled = true,
+                sni = customSni.ifBlank { hostname }.ifBlank { server },
+                tlsCertificate = tlsCertPem,
+                utlsFingerprint = tlsFp,
+                allowInsecure = skipVerify,
+            ),
+        )
     }
 
     private fun hasOnlyRoutingOutbounds(root: JsonObject): Boolean {
@@ -627,6 +740,9 @@ object SubscriptionParser {
                 sni = (tlsObj?.get("server_name") as? JsonPrimitive)?.contentOrNull.orEmpty(),
                 allowInsecure = (tlsObj?.get("certificate_profile") as? JsonPrimitive)?.contentOrNull.equals("insecure", true),
                 ovpnCaCert = strList(tlsObj?.get("certificate")).joinToString("\n"),
+                ovpnPeerFingerprints = SingBoxConfigBuilder.normalizeOpenVpnPeerFingerprints(
+                    strList(tlsObj?.get("peer_fingerprint")),
+                ),
                 ovpnClientCert = strList(tlsObj?.get("client_certificate")).joinToString("\n"),
                 ovpnClientKey = strList(tlsObj?.get("client_key")).joinToString("\n"),
                 ovpnStaticKey = strList(ep["static_key"]).joinToString("\n"),
@@ -660,6 +776,11 @@ object SubscriptionParser {
         val tlsEnabled = tlsObj?.get("enabled")?.jsonPrimitive?.booleanOrNull == true
         val sni = tlsObj?.get("server_name")?.jsonPrimitive?.contentOrNull.orEmpty()
         val insecure = tlsObj?.get("insecure")?.jsonPrimitive?.booleanOrNull == true
+        val tlsCertificate = when (val certElem = tlsObj?.get("certificate")) {
+            is JsonArray -> certElem.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.joinToString("\n")
+            is JsonPrimitive -> certElem.contentOrNull.orEmpty()
+            else -> ""
+        }
         val alpn = (tlsObj?.get("alpn") as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
         val utlsObj = tlsObj?.get("utls") as? JsonObject
         val fp = if (utlsObj?.get("enabled")?.jsonPrimitive?.booleanOrNull == true) {
@@ -730,6 +851,7 @@ object SubscriptionParser {
                 sni = sni,
                 alpn = alpn,
                 allowInsecure = insecure,
+                tlsCertificate = tlsCertificate,
                 utlsFingerprint = fp,
                 realityEnabled = realityEnabled,
                 realityPublicKey = realityPbk,
@@ -761,6 +883,7 @@ object SubscriptionParser {
                 sni = sni,
                 alpn = alpn,
                 allowInsecure = insecure,
+                tlsCertificate = tlsCertificate,
                 utlsFingerprint = fp,
                 realityEnabled = realityEnabled,
                 realityPublicKey = realityPbk,
@@ -805,6 +928,7 @@ object SubscriptionParser {
                 sni = sni.ifBlank { server },
                 alpn = alpn,
                 allowInsecure = insecure,
+                tlsCertificate = tlsCertificate,
                 utlsFingerprint = fp,
                 realityEnabled = realityEnabled,
                 realityPublicKey = realityPbk,
@@ -1005,19 +1129,28 @@ object SubscriptionParser {
                 alpn = alpn,
                 allowInsecure = insecure,
             )
-            "mieru" -> ProxyConfig(
-                protocol = ProxyProtocol.MIERU,
-                server = server,
-                serverPort = port,
-                mieruPortRange = portRange,
-                mieruTransport = (ob["transport"] as? JsonPrimitive)?.contentOrNull?.uppercase()?.ifBlank { "TCP" } ?: "TCP",
-                username = (ob["username"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                password = (ob["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                mieruMultiplexing = (ob["multiplexing"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                mieruHandshakeMode = (ob["handshake_mode"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                mieruTrafficPattern = (ob["traffic_pattern"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                mieruMtu = (ob["mtu"] as? JsonPrimitive)?.intOrNull ?: 0,
-            )
+            "mieru" -> {
+                val dialerObj = ob["dialer"] as? JsonObject
+                ProxyConfig(
+                    protocol = ProxyProtocol.MIERU,
+                    server = server,
+                    serverPort = port,
+                    mieruPortRange = portRange,
+                    mieruTransport = (ob["transport"] as? JsonPrimitive)?.contentOrNull?.uppercase()?.ifBlank { "TCP" } ?: "TCP",
+                    username = (ob["username"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    password = (ob["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    mieruMultiplexing = (ob["multiplexing"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    mieruHandshakeMode = (ob["handshake_mode"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    mieruTrafficPattern = (ob["traffic_pattern"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    mieruMtu = (ob["mtu"] as? JsonPrimitive)?.intOrNull ?: 0,
+                    mieruDialerProtocol = (dialerObj?.get("protocol") as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty(),
+                    mieruDialerHost = (dialerObj?.get("host") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                    mieruDialerPort = (dialerObj?.get("port") as? JsonPrimitive)?.intOrNull ?: 0,
+                    mieruDialerUdpAssociate = (dialerObj?.get("socks5_udp_associate") as? JsonPrimitive)?.booleanOrNull == true,
+                    mieruDialerUsername = (dialerObj?.get("username") as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    mieruDialerPassword = (dialerObj?.get("password") as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                )
+            }
             "trusttunnel" -> ProxyConfig(
                 protocol = ProxyProtocol.TRUSTTUNNEL,
                 server = server,
@@ -1031,6 +1164,7 @@ object SubscriptionParser {
                 sni = sni.ifBlank { server },
                 alpn = alpn,
                 allowInsecure = insecure,
+                tlsCertificate = tlsCertificate,
                 utlsFingerprint = fp,
                 echEnabled = echEnabled,
                 echConfig = echConfig,
@@ -1164,8 +1298,11 @@ object SubscriptionParser {
         for (line in raw.lines()) {
             val l = line.trim().lowercase()
             if (l.startsWith("remote ")) hasRemote = true
-            if (l == "client" || l.startsWith("dev ") || l.startsWith("proto ") ||
-                l.startsWith("<ca>") || l.startsWith("<secret>") || l.startsWith("<tls-crypt>")
+            if (l == "client" || l == "tls-client" || l.startsWith("dev ") || l.startsWith("proto ") ||
+                l.startsWith("peer-fingerprint ") || l.startsWith("<peer-fingerprint>") ||
+                l.startsWith("<ca>") || l.startsWith("<secret>") ||
+                l.startsWith("<tls-crypt>") || l.startsWith("<tls-crypt-v2>") ||
+                l.startsWith("<tls-auth>") || l.startsWith("<auth-user-pass>")
             ) {
                 hasMarker = true
             }
@@ -1174,7 +1311,7 @@ object SubscriptionParser {
     }
 
     private fun parseOpenVpnConf(raw: String, fallbackName: String): ParsedProxy? {
-        fun extractBlock(tag: String): String {
+        fun extractBlockRaw(tag: String): String {
             val lower = raw.lowercase()
             val open = "<$tag>"
             val close = "</$tag>"
@@ -1182,8 +1319,9 @@ object SubscriptionParser {
             if (start < 0) return ""
             val end = lower.indexOf(close, start + open.length)
             if (end < 0) return ""
-            return raw.substring(start + open.length, end).trim()
+            return raw.substring(start + open.length, end)
         }
+        fun extractBlock(tag: String): String = extractBlockRaw(tag).trim()
         fun normProto(p: String): String = when (p.trim().lowercase()) {
             "tcp", "tcp-client", "tcp-server" -> "tcp"
             "tcp4", "tcp4-client" -> "tcp4"
@@ -1197,13 +1335,35 @@ object SubscriptionParser {
         val cert = extractBlock("cert")
         val key = extractBlock("key")
         val secret = extractBlock("secret")
+        var inlineUser = ""
+        var inlinePass = ""
+        val authBlock = extractBlockRaw("auth-user-pass").trim('\r', '\n')
+        if (authBlock.isNotEmpty()) {
+            val authLines = authBlock.replace("\r\n", "\n").split("\n")
+            if (authLines.isNotEmpty() && authLines[0].trim().isNotEmpty()) {
+                inlineUser = authLines[0].trim()
+            }
+            if (authLines.size >= 2) {
+                inlinePass = authLines[1].trimEnd('\r')
+            }
+        }
+        val peerFingerprints = mutableListOf<String>()
+        val fpBlock = extractBlock("peer-fingerprint")
+        if (fpBlock.isNotEmpty()) {
+            fpBlock.replace("\r\n", "\n").split("\n").forEach { line ->
+                val fp = line.trim()
+                if (fp.isNotEmpty() && !fp.startsWith("#") && !fp.startsWith(";")) {
+                    val norm = SingBoxConfigBuilder.normalizeOpenVpnPeerFingerprint(fp)
+                    if (norm.isNotEmpty()) peerFingerprints += norm
+                }
+            }
+        }
         val (wrapType, wrapKey) = when {
             extractBlock("tls-crypt-v2").isNotEmpty() -> "tls_crypt_v2" to extractBlock("tls-crypt-v2")
             extractBlock("tls-crypt").isNotEmpty() -> "tls_crypt" to extractBlock("tls-crypt")
             extractBlock("tls-auth").isNotEmpty() -> "tls_auth" to extractBlock("tls-auth")
             else -> "" to ""
         }
-        val mode = if (secret.isNotEmpty() && ca.isEmpty()) "static_key" else "tls"
 
         var server = ""
         var port = 1194
@@ -1248,6 +1408,13 @@ object SubscriptionParser {
                     }
                 }
                 "verify-x509-name" -> if (fields.size >= 2) sni = fields[1].trim('"', '\'')
+                "peer-fingerprint" -> {
+                    for (rawFp in fields.drop(1)) {
+                        if (rawFp.startsWith("#") || rawFp.startsWith(";")) break
+                        val norm = SingBoxConfigBuilder.normalizeOpenVpnPeerFingerprint(rawFp)
+                        if (norm.isNotEmpty()) peerFingerprints += norm
+                    }
+                }
                 "tun-mtu" -> if (fields.size >= 2) fields[1].toIntOrNull()?.takeIf { it >= 576 }?.let { mtu = it }
                 "ifconfig" -> if (fields.size >= 2) {
                     val ip = fields[1]
@@ -1256,6 +1423,8 @@ object SubscriptionParser {
             }
         }
         if (server.isEmpty()) return null
+        val normalizedPeerFps = SingBoxConfigBuilder.normalizeOpenVpnPeerFingerprints(peerFingerprints)
+        val mode = if (secret.isNotEmpty() && ca.isEmpty() && normalizedPeerFps.isEmpty()) "static_key" else "tls"
         return ParsedProxy(
             name = fallbackName.ifBlank { "OpenVPN $server:$port" },
             config = ProxyConfig(
@@ -1264,8 +1433,11 @@ object SubscriptionParser {
                 serverPort = port,
                 ovpnMode = mode,
                 ovpnNetwork = network,
+                username = inlineUser,
+                password = inlinePass,
                 sni = sni,
                 ovpnCaCert = ca,
+                ovpnPeerFingerprints = normalizedPeerFps,
                 ovpnClientCert = cert,
                 ovpnClientKey = key,
                 ovpnStaticKey = secret,

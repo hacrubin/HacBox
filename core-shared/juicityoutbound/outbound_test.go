@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -311,5 +312,45 @@ func TestJuicityOutboundTCPUDPAndCertPinning(t *testing.T) {
 	if c, err := badOut.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("example.com", 80)); err == nil {
 		_ = c.Close()
 		t.Fatal("expected wrong pinned_certchain_sha256 to fail, but succeeded")
+	}
+
+	// 4. Canceling a new stream open request must NOT close the shared QUIC session or break existing streams!
+	conn1, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("example.com", 443))
+	if err != nil {
+		t.Fatalf("DialContext TCP conn1: %v", err)
+	}
+	defer conn1.Close()
+	ping1 := []byte("before-cancel-ping")
+	if _, err := conn1.Write(ping1); err != nil {
+		t.Fatalf("Write conn1 before cancel: %v", err)
+	}
+	resp1 := make([]byte, len(ping1))
+	if _, err := io.ReadFull(conn1, resp1); err != nil {
+		t.Fatalf("ReadFull conn1 before cancel: %v", err)
+	}
+	if !bytes.Equal(resp1, ping1) {
+		t.Fatalf("conn1 before cancel mismatch: got %q want %q", resp1, ping1)
+	}
+
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if c, err := out.DialContext(canceledCtx, N.NetworkTCP, M.ParseSocksaddrHostPort("example.com", 443)); err == nil {
+		_ = c.Close()
+		t.Fatal("expected canceled DialContext to fail")
+	} else if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Sibling stream conn1 MUST still be healthy on the same QUIC session.
+	ping2 := []byte("after-cancel-still-alive")
+	if _, err := conn1.Write(ping2); err != nil {
+		t.Fatalf("Write conn1 after sibling cancel failed (session was torn down!): %v", err)
+	}
+	resp2 := make([]byte, len(ping2))
+	if _, err := io.ReadFull(conn1, resp2); err != nil {
+		t.Fatalf("ReadFull conn1 after sibling cancel failed (session was torn down!): %v", err)
+	}
+	if !bytes.Equal(resp2, ping2) {
+		t.Fatalf("conn1 after cancel mismatch: got %q want %q", resp2, ping2)
 	}
 }

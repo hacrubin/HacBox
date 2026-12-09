@@ -908,6 +908,10 @@ object SingBoxConfigBuilder {
                 if (c.ovpnCaCert.isNotBlank()) {
                     putJsonArray("certificate") { add(c.ovpnCaCert.trim()) }
                 }
+                val fps = normalizeOpenVpnPeerFingerprints(c.ovpnPeerFingerprints)
+                if (fps.isNotEmpty()) {
+                    putJsonArray("peer_fingerprint") { fps.forEach { add(it) } }
+                }
                 if (c.ovpnClientCert.isNotBlank()) {
                     putJsonArray("client_certificate") { add(c.ovpnClientCert.trim()) }
                 }
@@ -1120,7 +1124,7 @@ object SingBoxConfigBuilder {
                 if (c.juicityPinnedCertSha256.isNotBlank()) {
                     put("pinned_certchain_sha256", c.juicityPinnedCertSha256.trim())
                 }
-                putTlsIfEnabled(c, forceTls = true)
+                putTlsIfEnabled(c, forceTls = true, disableUtls = true)
             }
             ProxyProtocol.MIERU -> {
                 put("type", "mieru")
@@ -1138,6 +1142,16 @@ object SingBoxConfigBuilder {
                 if (c.mieruHandshakeMode.isNotBlank()) put("handshake_mode", c.mieruHandshakeMode.trim())
                 if (c.mieruTrafficPattern.isNotBlank()) put("traffic_pattern", c.mieruTrafficPattern.trim())
                 if (c.mieruMtu > 0) put("mtu", c.mieruMtu.coerceIn(576, 1500))
+                if (c.mieruDialerProtocol.isNotBlank() || c.mieruDialerHost.isNotBlank() || c.mieruDialerPort > 0) {
+                    putJsonObject("dialer") {
+                        put("protocol", c.mieruDialerProtocol.trim().lowercase())
+                        put("host", c.mieruDialerHost.trim())
+                        put("port", c.mieruDialerPort)
+                        if (c.mieruDialerUdpAssociate) put("socks5_udp_associate", true)
+                        if (c.mieruDialerUsername.isNotEmpty()) put("username", c.mieruDialerUsername)
+                        if (c.mieruDialerPassword.isNotEmpty()) put("password", c.mieruDialerPassword)
+                    }
+                }
             }
             ProxyProtocol.TRUSTTUNNEL -> {
                 put("type", "trusttunnel")
@@ -1150,7 +1164,7 @@ object SingBoxConfigBuilder {
                     if (c.congestionControl.isNotBlank()) put("congestion_control", c.congestionControl.trim())
                 }
                 if (c.trustTunnelHealthCheck) put("health_check", true)
-                putTlsIfEnabled(c, forceTls = true)
+                putTlsIfEnabled(c, forceTls = true, disableUtls = c.trustTunnelQuic)
             }
             ProxyProtocol.MASQUE -> {
                 put("type", "masque")
@@ -1165,7 +1179,7 @@ object SingBoxConfigBuilder {
                 if (c.masqueUri.isNotBlank()) put("uri", c.masqueUri.trim())
                 if (c.masqueMtu > 0) put("mtu", c.masqueMtu.coerceIn(1200, 1500))
                 if (c.congestionControl.isNotBlank()) put("congestion_control", c.congestionControl.trim())
-                putTlsIfEnabled(c, forceTls = true)
+                putTlsIfEnabled(c, forceTls = true, disableUtls = true)
             }
             ProxyProtocol.SOCKS5 -> {
                 put("type", "socks")
@@ -1212,21 +1226,58 @@ object SingBoxConfigBuilder {
         return if (n != null && n > 0) "${n}s" else s
     }
 
-    private fun JsonObjectBuilder.putTlsIfEnabled(c: ProxyConfig, forceTls: Boolean = false) {
+    internal fun normalizeOpenVpnPeerFingerprint(raw: String): String {
+        var s = raw.trim().trim('"', '\'').trim()
+        if (s.isEmpty()) return ""
+        val lower = s.lowercase()
+        for (prefix in listOf("sha256:", "sha-256:", "sha256=", "sha-256=")) {
+            if (lower.startsWith(prefix)) {
+                s = s.substring(prefix.length).trim()
+                break
+            }
+        }
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            if (ch == ':' || ch == '-' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue
+            sb.append(if (ch in 'A'..'Z') (ch.code + ('a'.code - 'A'.code)).toChar() else ch)
+        }
+        return sb.toString()
+    }
+
+    internal fun normalizeOpenVpnPeerFingerprints(raw: List<String>): List<String> {
+        if (raw.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>(raw.size)
+        for (item in raw) {
+            val norm = normalizeOpenVpnPeerFingerprint(item)
+            if (norm.isNotEmpty()) seen.add(norm)
+        }
+        return seen.toList()
+    }
+
+    private fun JsonObjectBuilder.putTlsIfEnabled(
+        c: ProxyConfig,
+        forceTls: Boolean = false,
+        disableUtls: Boolean = false,
+    ) {
         if (!forceTls && !c.tlsEnabled && !c.realityEnabled) return
         putJsonObject("tls") {
             put("enabled", true)
             val sni = c.sni.ifBlank { c.server }
             if (sni.isNotBlank()) put("server_name", sni)
             if (c.allowInsecure) put("insecure", true)
+            if (c.tlsCertificate.isNotBlank()) {
+                putJsonArray("certificate") { add(c.tlsCertificate.trim()) }
+            }
             if (c.alpn.isNotEmpty()) {
                 putJsonArray("alpn") { c.alpn.forEach { add(it) } }
             }
-            val fp = c.utlsFingerprint.ifBlank { if (c.realityEnabled) "chrome" else "" }
-            if (fp.isNotBlank()) {
-                putJsonObject("utls") {
-                    put("enabled", true)
-                    put("fingerprint", fp)
+            if (!disableUtls) {
+                val fp = c.utlsFingerprint.ifBlank { if (c.realityEnabled) "chrome" else "" }
+                if (fp.isNotBlank()) {
+                    putJsonObject("utls") {
+                        put("enabled", true)
+                        put("fingerprint", fp)
+                    }
                 }
             }
             if (c.realityEnabled && c.realityPublicKey.isNotBlank()) {
