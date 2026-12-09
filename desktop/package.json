@@ -2,6 +2,7 @@
   "name": "hacbox-desktop",
   "productName": "HacBox",
   "version": "0.2.6",
+  "displayVersion": "0.2.6.1",
   "description": "HacBox Desktop — Modern cross-platform sing-box proxy client for Windows & macOS",
   "author": "hacrubin",
   "license": "GPL-3.0-or-later",
@@ -16,11 +17,6 @@
     "dist:win": "npm run build:icons && npm run build:core && npm run build && electron-builder --win",
     "dist:mac": "npm run build:icons && npm run build:core && npm run build && electron-builder --mac"
   },
-  "dependencies": {
-    "jsqr": "^1.4.0",
-    "zod": "^3.24.2",
-    "zustand": "^5.0.3"
-  },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
     "@types/node": "^22.13.5",
@@ -30,10 +26,13 @@
     "electron": "^35.0.2",
     "electron-builder": "^25.1.8",
     "electron-vite": "^3.1.0",
+    "jsqr": "^1.4.0",
     "react": "^19.0.10",
     "react-dom": "^19.0.10",
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
-    "vite": "^6.2.0"
+    "vite": "^6.2.0",
+    "zod": "^3.24.2",
+    "zustand": "^5.0.3"
   }
 }

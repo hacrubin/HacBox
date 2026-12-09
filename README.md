@@ -28,15 +28,15 @@
 - **Multi-Language Support**: Built-in English, Simplified Chinese, Traditional Chinese, and automatic system locale detection.
 
 ### Broad Protocol & Subscription Support
-- **Wide Protocol Coverage**: Supports `VLESS`, `VMess`, `Shadowsocks`, `Trojan`, `Hysteria`, `Hysteria2`, `TUIC`, `WireGuard`, `AnyTLS`, `ShadowTLS`, `SSH`, `Snell`, `SOCKS5`, `HTTP`, custom configurations, and visual **Proxy Chains**.
-- **Flexible Subscription Import**: Import single or batch share links, Base64 subscriptions, Clash / Mihomo YAML, and sing-box JSON configs—supporting both node-only and full-configuration import modes with traffic usage, expiration info, and scheduled auto-updates.
+- **Wide Protocol Coverage**: Supports `VLESS`, `VMess`, `Shadowsocks`, `ShadowsocksR`, `Trojan`, `Hysteria`, `Hysteria2`, `TUIC`, `NaiveProxy`, `MASQUE`, `Mieru`, `TrustTunnel`, `Juicity`, `WireGuard`, `OpenVPN`, `AnyTLS`, `ShadowTLS`, `SSH`, `Snell`, `SOCKS4/4a/5`, `HTTP`, custom configurations, and visual **Proxy Chains** — with `XHTTP (SplitHTTP)`, `ECH`, and `Multiplex` support.
+- **Flexible Subscription & QR Import**: Import single or batch share links, QR codes (camera, photo library, drag-and-drop, or clipboard screenshot), Base64 subscriptions, Clash / Mihomo YAML, sing-box JSON, TrustTunnel official QR/subscriptions, and OpenVPN `.ovpn` profiles — supporting both node-only and full-configuration import modes with traffic usage, expiration info, and customizable scheduled auto-updates.
 - **Global Config Overrides**: Customize injected nodes, prepended/appended routing rules, static hosts, and DNS overrides that persist cleanly across subscription updates.
 
 ### Policy Groups, Smart Routing & Per-App Proxy
 - **Node Mode & Policy Group Mode**: Switch freely between simple direct node selection and flexible policy groups (`Manual Select`, `Auto Fastest`, `Fallback`).
 - **Smart Split Routing**: Built-in rule presets with one-tap online rule-set updates, plus customizable domain, IP CIDR, port, and application routing rules.
 - **Multi-Mode Traffic Intake**:
-  - **Android**: VPN Tunnel + Per-App Proxy (Bypass / Allowlist) + Local Proxy + Quick Settings Tile.
+  - **Android**: VPN Tunnel with seamless Wi-Fi / cellular network switching and adaptive IPv6 handling, Per-App Proxy (Bypass / Allowlist), Local Proxy, and Quick Settings Tile.
   - **Windows**: System Proxy, Driver-based **Transparent Per-App Proxy** (no virtual network adapter required), and full **TUN Mode** with Per-App filtering.
   - **macOS**: System Proxy and **TUN Mode** with Per-App filtering.
 

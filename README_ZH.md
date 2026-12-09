@@ -28,15 +28,15 @@
 - **多语言支持**：支持简体中文、繁體中文、English，默认跟随系统语言自动切换。
 
 ### 全面的协议与订阅管理
-- **丰富协议支持**：支持 `VLESS`、`VMess`、`Shadowsocks`、`Trojan`、`Hysteria`、`Hysteria2`、`TUIC`、`WireGuard`、`AnyTLS`、`ShadowTLS`、`SSH`、`Snell`、`SOCKS5`、`HTTP`、自定义配置以及可视化 **链式代理**。
-- **多格式订阅导入**：兼容单条/批量分享链接、Base64 订阅、Clash / Mihomo YAML 及 sing-box JSON 配置，支持「仅导入节点」与「完整配置导入」双模式，自动解析剩余流量与到期时间，支持定时自动更新。
+- **丰富协议支持**：支持 `VLESS`、`VMess`、`Shadowsocks`、`ShadowsocksR`、`Trojan`、`Hysteria`、`Hysteria2`、`TUIC`、`NaiveProxy`、`MASQUE`、`Mieru`、`TrustTunnel`、`Juicity`、`WireGuard`、`OpenVPN`、`AnyTLS`、`ShadowTLS`、`SSH`、`Snell`、`SOCKS4/4a/5`、`HTTP`、自定义配置以及可视化 **链式代理**，并支持 `XHTTP (SplitHTTP)`、`ECH` 与多路复用。
+- **多格式订阅与扫码导入**：兼容单条/批量分享链接、扫码导入（相机、相册选图、拖入图片或直接粘贴截图）、Base64 订阅、Clash / Mihomo YAML、sing-box JSON、TrustTunnel 官方二维码/订阅及 OpenVPN `.ovpn` 配置；支持「仅导入节点」与「完整配置导入」双模式，自动解析剩余流量与到期时间，支持自定义定时自动更新。
 - **全局配置覆写**：支持自定义注入节点、前后置分流规则、静态 Hosts 与 DNS 覆写，订阅刷新后自动保留你的个性化设置。
 
 ### 策略组、智能分流与分应用代理
 - **节点模式与策略组模式自由切换**：既可直接单选节点，也可开启策略组（手动选择 / 自动优选 / 故障转移）实现按场景自动分流。
 - **开箱即用的智能分流**：内置国内外与常用服务分流规则，支持一键在线更新规则集与自定义域名、IP、端口、应用规则。
 - **多形态流量接管**：
-  - **Android**：VPN 隧道、分应用代理（绕过 / 仅代理模式）、本地混合代理与系统快捷设置磁贴。
+  - **Android**：VPN 隧道（支持 Wi-Fi / 移动网络无感切换与自适应 IPv6）、分应用代理（绕过 / 仅代理模式）、本地混合代理与系统快捷设置磁贴。
   - **Windows**：系统代理、无需虚拟网卡的 **按应用透明代理**，以及支持分应用过滤的 **TUN 模式**。
   - **macOS**：系统代理与支持分应用过滤的 **TUN 模式**。
 
