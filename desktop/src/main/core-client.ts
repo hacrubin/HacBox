@@ -180,6 +180,10 @@ export class CoreClient extends EventEmitter {
             this.socket = null
             this.rejectAllPending(new Error('Core service disconnected'))
             if (!this.shuttingDown) {
+              this.emit('event', {
+                method: 'event/coreDisconnected',
+                params: { message: 'Core service disconnected' }
+              })
               setTimeout(() => {
                 void this.connect().catch(() => undefined)
               }, 800)
@@ -236,6 +240,10 @@ export class CoreClient extends EventEmitter {
         this.child = null
         this.rejectAllPending(new Error('hacbox-core process exited'))
         if (!this.shuttingDown) {
+          this.emit('event', {
+            method: 'event/coreDisconnected',
+            params: { message: 'hacbox-core process exited' }
+          })
           setTimeout(() => {
             void this.connect().catch(() => undefined)
           }, 1000)
@@ -309,10 +317,8 @@ export class CoreClient extends EventEmitter {
         return this.mergeStderrLogs(recent) as T
       } catch (err) {
         if (this.stderrCount > 0) {
-          this.emit('event', {
-            method: 'event/coreDisconnected',
-            params: { message: err instanceof Error ? err.message : String(err) }
-          })
+          // A single logs/recent RPC error/timeout is not a transport disconnect; return stderr
+          // fallback without falsely marking a live core transport as disconnected.
           return this.snapshotStderrLogs() as T
         }
         throw err
@@ -431,7 +437,8 @@ export class CoreClient extends EventEmitter {
   }
 
   private disconnectTransport(stopRemoteCore: boolean): void {
-    if (stopRemoteCore && (this.socket || this.child)) {
+    const hadTransport = Boolean(this.socket || this.child)
+    if (stopRemoteCore && hadTransport) {
       void this.sendRawCall('core/stop', {}, 2500).catch(() => undefined)
     }
     this.rl?.close()
@@ -451,6 +458,12 @@ export class CoreClient extends EventEmitter {
       }
     }
     this.rejectAllPending(new Error('Transport disconnected'))
+    if (hadTransport && !this.shuttingDown) {
+      this.emit('event', {
+        method: 'event/coreDisconnected',
+        params: { message: 'Transport disconnected' }
+      })
+    }
   }
 
   public async shutdown(): Promise<void> {

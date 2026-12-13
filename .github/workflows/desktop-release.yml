@@ -7,28 +7,76 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing git tag to release (e.g. v0.2.3)'
+        description: 'Existing git tag to release (e.g. v0.2.6.2)'
         required: true
         type: string
+      platform:
+        description: 'Target desktop platform(s) to build'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - all
+          - windows
+          - macos
 
 permissions:
   contents: write
 
 jobs:
+  plan-desktop:
+    name: Resolve Desktop Release Targets
+    runs-on: ubuntu-latest
+    outputs:
+      has_targets: ${{ steps.plan.outputs.has_targets }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+      - name: Determine desktop build matrix
+        id: plan
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+            PLAT="${{ inputs.platform }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            PLAT="auto"
+          fi
+          RUN_WIN="true"
+          RUN_MAC="true"
+          if [[ "${PLAT}" == "windows" ]]; then
+            RUN_MAC="false"
+          elif [[ "${PLAT}" == "macos" ]]; then
+            RUN_WIN="false"
+          elif [[ "${PLAT}" == "auto" && -f "release-notes/${TAG}.platforms" ]]; then
+            HINT="$(tr '[:upper:]' '[:lower:]' < "release-notes/${TAG}.platforms" | tr '\r\n' ' ')"
+            if [[ -n "${HINT// /}" ]]; then
+              [[ "${HINT}" == *"win"* ]] && RUN_WIN="true" || RUN_WIN="false"
+              [[ "${HINT}" == *"mac"* || "${HINT}" == *"darwin"* ]] && RUN_MAC="true" || RUN_MAC="false"
+            fi
+          fi
+          MATRIX="$(node -e "const w=process.argv[1]==='true', m=process.argv[2]==='true'; const out=[]; if(w) out.push({runner:'windows-latest',os_label:'Windows',target_os:'windows',label_arch:'x64'}); if(m) out.push({runner:'macos-15-intel',os_label:'macOS',target_os:'darwin',label_arch:'arm64+x64'}); console.log(JSON.stringify(out));" "${RUN_WIN}" "${RUN_MAC}")"
+          HAS="false"
+          if [[ "${RUN_WIN}" == "true" || "${RUN_MAC}" == "true" ]]; then
+            HAS="true"
+          fi
+          echo "has_targets=${HAS}" >> "${GITHUB_OUTPUT}"
+          echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
+          echo "Desktop release targets for ${TAG} (mode=${PLAT}): windows=${RUN_WIN} macos=${RUN_MAC}"
+
   build-desktop:
     name: Build ${{ matrix.os_label }} (${{ matrix.label_arch }})
+    needs: plan-desktop
+    if: needs.plan-desktop.outputs.has_targets == 'true'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: windows-latest
-            os_label: Windows
-            target_os: windows
-            label_arch: x64
-          - runner: macos-15-intel
-            os_label: macOS
-            target_os: darwin
-            label_arch: arm64+x64
+        include: ${{ fromJSON(needs.plan-desktop.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
 
@@ -166,8 +214,8 @@ jobs:
 
   publish-desktop:
     name: Publish Desktop Metadata & Attach to GitHub Release
-    needs: build-desktop
-    if: ${{ always() && contains(fromJSON('["success","failure","cancelled"]'), needs.build-desktop.result) }}
+    needs: [plan-desktop, build-desktop]
+    if: ${{ always() && needs.plan-desktop.outputs.has_targets == 'true' && contains(fromJSON('["success","failure","cancelled"]'), needs.build-desktop.result) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

@@ -32,6 +32,91 @@ type Store struct {
 	mu       sync.RWMutex
 	filePath string
 	data     persistedData
+	onMutate func()
+}
+
+type StoreSnapshot struct {
+	Settings     model.AppSettings
+	Groups       []model.ProxyGroup
+	Profiles     []model.ProxyProfile
+	Rules        []model.RoutingRule
+	PolicyGroups []model.PolicyGroup
+}
+
+// SetOnMutate registers a lock-free callback (e.g. atomic revision counter bump)
+// invoked whenever persisted or in-memory store state mutates.
+func (s *Store) SetOnMutate(fn func()) {
+	s.mu.Lock()
+	s.onMutate = fn
+	s.mu.Unlock()
+}
+
+// Snapshot returns a mutually consistent point-in-time copy of all persisted collections.
+func (s *Store) Snapshot() StoreSnapshot {
+	ss, _ := s.SnapshotWithRev(nil)
+	return ss
+}
+
+// SnapshotWithRev reads a mutually consistent copy of all persisted collections AND invokes
+// readRev while holding the store's read lock, ensuring no concurrent store write can advance
+// the external revision counter between copying data and reading its corresponding revision.
+func (s *Store) SnapshotWithRev(readRev func() uint64) (StoreSnapshot, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var rev uint64
+	if readRev != nil {
+		rev = readRev()
+	}
+
+	groups := append([]model.ProxyGroup(nil), s.data.Groups...)
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].OrderIndex != groups[j].OrderIndex {
+			return groups[i].OrderIndex < groups[j].OrderIndex
+		}
+		return groups[i].ID < groups[j].ID
+	})
+
+	profiles := cloneProxyProfiles(s.data.Profiles)
+	sort.Slice(profiles, func(i, j int) bool {
+		if profiles[i].GroupID != profiles[j].GroupID {
+			return profiles[i].GroupID < profiles[j].GroupID
+		}
+		if profiles[i].OrderIndex != profiles[j].OrderIndex {
+			return profiles[i].OrderIndex < profiles[j].OrderIndex
+		}
+		return profiles[i].ID < profiles[j].ID
+	})
+
+	rules := append([]model.RoutingRule(nil), s.data.Rules...)
+	sort.Slice(rules, func(i, j int) bool {
+		if rules[i].OrderIndex != rules[j].OrderIndex {
+			return rules[i].OrderIndex < rules[j].OrderIndex
+		}
+		return rules[i].ID < rules[j].ID
+	})
+
+	policyGroups := make([]model.PolicyGroup, len(s.data.PolicyGroups))
+	for i, g := range s.data.PolicyGroups {
+		cp := g
+		cp.MemberRefs = append([]string(nil), g.MemberRefs...)
+		cp.SourceGroupIds = append([]int64(nil), g.SourceGroupIds...)
+		policyGroups[i] = cp
+	}
+	sort.Slice(policyGroups, func(i, j int) bool {
+		if policyGroups[i].OrderIndex != policyGroups[j].OrderIndex {
+			return policyGroups[i].OrderIndex < policyGroups[j].OrderIndex
+		}
+		return policyGroups[i].ID < policyGroups[j].ID
+	})
+
+	return StoreSnapshot{
+		Settings:     cloneSettings(s.data.Settings),
+		Groups:       groups,
+		Profiles:     profiles,
+		Rules:        rules,
+		PolicyGroups: policyGroups,
+	}, rev
 }
 
 func Open(dataDir string) (*Store, error) {
@@ -236,7 +321,13 @@ func (s *Store) saveLocked() error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, s.filePath)
+	if err := os.Rename(tmp, s.filePath); err != nil {
+		return err
+	}
+	if s.onMutate != nil {
+		s.onMutate()
+	}
+	return nil
 }
 
 func (s *Store) Settings() model.AppSettings {
@@ -245,12 +336,67 @@ func (s *Store) Settings() model.AppSettings {
 	return cloneSettings(s.data.Settings)
 }
 
+func cloneProxyProfile(in model.ProxyProfile) model.ProxyProfile {
+	cp := in
+	cp.Config.Alpn = append([]string(nil), in.Config.Alpn...)
+	cp.Config.ServerPorts = append([]string(nil), in.Config.ServerPorts...)
+	cp.Config.SshHostKey = append([]string(nil), in.Config.SshHostKey...)
+	cp.Config.WgLocalAddresses = append([]string(nil), in.Config.WgLocalAddresses...)
+	cp.Config.WgReserved = append([]int(nil), in.Config.WgReserved...)
+	cp.Config.MasqueLocalAddresses = append([]string(nil), in.Config.MasqueLocalAddresses...)
+	cp.Config.OvpnPeerFingerprints = append([]string(nil), in.Config.OvpnPeerFingerprints...)
+	cp.Config.OvpnDataCiphers = append([]string(nil), in.Config.OvpnDataCiphers...)
+	cp.Config.OvpnLocalAddresses = append([]string(nil), in.Config.OvpnLocalAddresses...)
+	cp.Config.ChainHops = append([]string(nil), in.Config.ChainHops...)
+	return cp
+}
+
+func cloneProxyProfiles(in []model.ProxyProfile) []model.ProxyProfile {
+	if in == nil {
+		return nil
+	}
+	out := make([]model.ProxyProfile, len(in))
+	for i, p := range in {
+		out[i] = cloneProxyProfile(p)
+	}
+	return out
+}
+
+func clonePersistedData(in persistedData) persistedData {
+	cp := in
+	cp.Settings = cloneSettings(in.Settings)
+	cp.Groups = append([]model.ProxyGroup(nil), in.Groups...)
+	cp.Profiles = cloneProxyProfiles(in.Profiles)
+	cp.Rules = append([]model.RoutingRule(nil), in.Rules...)
+	if in.PolicyGroups != nil {
+		cp.PolicyGroups = make([]model.PolicyGroup, len(in.PolicyGroups))
+		for i, g := range in.PolicyGroups {
+			pg := g
+			pg.MemberRefs = append([]string(nil), g.MemberRefs...)
+			pg.SourceGroupIds = append([]int64(nil), g.SourceGroupIds...)
+			cp.PolicyGroups[i] = pg
+		}
+	}
+	return cp
+}
+
+// commitLocked persists s.data and rolls back to prev atomically if disk write fails,
+// preserving memory/disk/revision consistency across all store mutations.
+func (s *Store) commitLocked(prev persistedData) error {
+	if err := s.saveLocked(); err != nil {
+		s.data = prev
+		return err
+	}
+	return nil
+}
+
 func (s *Store) UpdateSettings(fn func(*model.AppSettings)) (model.AppSettings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	fn(&s.data.Settings)
 	s.normalizeLocked()
-	if err := s.saveLocked(); err != nil {
+	if err := s.commitLocked(prev); err != nil {
 		return cloneSettings(s.data.Settings), err
 	}
 	return cloneSettings(s.data.Settings), nil
@@ -262,6 +408,12 @@ func cloneSettings(in model.AppSettings) model.AppSettings {
 	cp.TunAppBundles = append([]string(nil), in.TunAppBundles...)
 	cp.WinBridgeBundles = append([]string(nil), in.WinBridgeBundles...)
 	cp.WinBridgeEntries = append([]model.PerAppEntry(nil), in.WinBridgeEntries...)
+	if in.LastProfileByGroup != nil {
+		cp.LastProfileByGroup = make(map[int64]int64, len(in.LastProfileByGroup))
+		for k, v := range in.LastProfileByGroup {
+			cp.LastProfileByGroup[k] = v
+		}
+	}
 	return cp
 }
 
@@ -292,12 +444,13 @@ func (s *Store) GetGroup(id int64) (model.ProxyGroup, bool) {
 func (s *Store) CreateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	g.ID = s.data.NextGroupID
 	s.data.NextGroupID++
 	g.OrderIndex = len(s.data.Groups)
 	s.data.Groups = append(s.data.Groups, g)
-	if err := s.saveLocked(); err != nil {
-		return g, err
+	if err := s.commitLocked(prev); err != nil {
+		return model.ProxyGroup{}, err
 	}
 	return g, nil
 }
@@ -307,6 +460,7 @@ func (s *Store) UpdateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
 	defer s.mu.Unlock()
 	for i := range s.data.Groups {
 		if s.data.Groups[i].ID == g.ID {
+			prevData := clonePersistedData(s.data)
 			prev := s.data.Groups[i]
 			downgradedFromFull := strings.EqualFold(prev.ImportMode, "FULL_CONFIG") &&
 				!strings.EqualFold(g.ImportMode, "FULL_CONFIG")
@@ -329,8 +483,8 @@ func (s *Store) UpdateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
 				s.data.Rules = nextRules
 			}
 			s.data.Groups[i] = g
-			if err := s.saveLocked(); err != nil {
-				return g, err
+			if err := s.commitLocked(prevData); err != nil {
+				return prev, err
 			}
 			return g, nil
 		}
@@ -341,6 +495,7 @@ func (s *Store) UpdateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
 func (s *Store) DeleteGroup(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	nextGroups := make([]model.ProxyGroup, 0, len(s.data.Groups))
 	for _, g := range s.data.Groups {
 		if g.ID != id {
@@ -381,7 +536,7 @@ func (s *Store) DeleteGroup(id int64) error {
 		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
 	}
 	s.syncSelectedGroupToProfileLocked()
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 func (s *Store) ensureTargetGroupLocked(groupID int64) int64 {
@@ -425,17 +580,18 @@ func (s *Store) PruneEmptyDefaultGroup() error {
 	if !changed {
 		return nil
 	}
+	prev := clonePersistedData(s.data)
 	s.data.Groups = nextGroups
 	if s.data.Settings.SelectedGroupId == 1 && len(s.data.Groups) > 0 {
 		s.data.Settings.SelectedGroupId = s.data.Groups[0].ID
 	}
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 func (s *Store) Profiles() []model.ProxyProfile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := append([]model.ProxyProfile(nil), s.data.Profiles...)
+	out := cloneProxyProfiles(s.data.Profiles)
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].GroupID != out[j].GroupID {
 			return out[i].GroupID < out[j].GroupID
@@ -453,7 +609,7 @@ func (s *Store) GetProfile(id int64) (model.ProxyProfile, bool) {
 	defer s.mu.RUnlock()
 	for _, p := range s.data.Profiles {
 		if p.ID == id {
-			return p, true
+			return cloneProxyProfile(p), true
 		}
 	}
 	return model.ProxyProfile{}, false
@@ -462,6 +618,7 @@ func (s *Store) GetProfile(id int64) (model.ProxyProfile, bool) {
 func (s *Store) SaveProfile(p model.ProxyProfile) (model.ProxyProfile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	p.GroupID = s.ensureTargetGroupLocked(p.GroupID)
 	if p.ID <= 0 {
 		p.ID = s.data.NextProfileID
@@ -485,11 +642,12 @@ func (s *Store) SaveProfile(p model.ProxyProfile) (model.ProxyProfile, error) {
 			}
 		}
 		if !updated {
+			s.data = prev
 			return model.ProxyProfile{}, errors.New("profile not found")
 		}
 	}
-	if err := s.saveLocked(); err != nil {
-		return p, err
+	if err := s.commitLocked(prev); err != nil {
+		return model.ProxyProfile{}, err
 	}
 	return p, nil
 }
@@ -497,6 +655,7 @@ func (s *Store) SaveProfile(p model.ProxyProfile) (model.ProxyProfile, error) {
 func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	oldSelectedName := ""
 	oldSelectedWasInGroup := false
 	for _, p := range s.data.Profiles {
@@ -551,7 +710,7 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 		s.data.Settings.SelectedGroupId = groupID
 	}
 	s.syncSelectedGroupToProfileLocked()
-	if err := s.saveLocked(); err != nil {
+	if err := s.commitLocked(prev); err != nil {
 		return nil, err
 	}
 	return added, nil
@@ -630,8 +789,12 @@ func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
 		if p.Config.DetourRef != "" {
 			p.Config.DetourRef = rewrite(p.Config.DetourRef)
 		}
-		for j := range p.Config.ChainHops {
-			p.Config.ChainHops[j] = rewrite(p.Config.ChainHops[j])
+		if len(p.Config.ChainHops) > 0 {
+			hops := append([]string(nil), p.Config.ChainHops...)
+			for j := range hops {
+				hops[j] = rewrite(hops[j])
+			}
+			p.Config.ChainHops = hops
 		}
 	}
 	for i := range s.data.PolicyGroups {
@@ -639,8 +802,12 @@ func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
 		if pg.Selected != "" {
 			pg.Selected = rewrite(pg.Selected)
 		}
-		for j := range pg.MemberRefs {
-			pg.MemberRefs[j] = rewrite(pg.MemberRefs[j])
+		if len(pg.MemberRefs) > 0 {
+			refs := append([]string(nil), pg.MemberRefs...)
+			for j := range refs {
+				refs[j] = rewrite(refs[j])
+			}
+			pg.MemberRefs = refs
 		}
 	}
 	for i := range s.data.Rules {
@@ -683,6 +850,7 @@ func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
 func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	groupID = s.ensureTargetGroupLocked(groupID)
 	baseOrder := s.countProfilesInGroupLocked(groupID)
 	now := model.NowMs()
@@ -703,7 +871,7 @@ func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]mod
 		s.data.Settings.SelectedGroupId = groupID
 	}
 	s.syncSelectedGroupToProfileLocked()
-	if err := s.saveLocked(); err != nil {
+	if err := s.commitLocked(prev); err != nil {
 		return nil, err
 	}
 	return added, nil
@@ -712,6 +880,7 @@ func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]mod
 func (s *Store) DeleteProfile(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	next := s.data.Profiles[:0]
 	for _, p := range s.data.Profiles {
 		if p.ID != id {
@@ -723,7 +892,7 @@ func (s *Store) DeleteProfile(id int64) error {
 		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
 	}
 	s.syncSelectedGroupToProfileLocked()
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 func (s *Store) UpdateProfileLatency(id int64, latencyMs int) error {
@@ -742,11 +911,16 @@ func (s *Store) UpdateProfileLatency(id int64, latencyMs int) error {
 // an immediate synchronous disk fsync; callers running batch/group tests call Flush() once at the end.
 func (s *Store) SetProfileLatencyMemory(id int64, latencyMs int) {
 	s.mu.Lock()
+	changed := false
 	for i := range s.data.Profiles {
 		if s.data.Profiles[i].ID == id {
 			s.data.Profiles[i].LatencyMs = latencyMs
+			changed = true
 			break
 		}
+	}
+	if changed && s.onMutate != nil {
+		s.onMutate()
 	}
 	s.mu.Unlock()
 }
@@ -761,17 +935,19 @@ func (s *Store) Flush() error {
 func (s *Store) ClearGroupLatencies(groupID int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	for i := range s.data.Profiles {
 		if groupID <= 0 || s.data.Profiles[i].GroupID == groupID {
 			s.data.Profiles[i].LatencyMs = -1
 		}
 	}
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	removed := 0
 	kept := s.data.Profiles[:0]
 	for _, p := range s.data.Profiles {
@@ -786,8 +962,8 @@ func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
 		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
 	}
 	s.syncSelectedGroupToProfileLocked()
-	if err := s.saveLocked(); err != nil {
-		return removed, err
+	if err := s.commitLocked(prev); err != nil {
+		return 0, err
 	}
 	return removed, nil
 }
@@ -900,6 +1076,7 @@ func (s *Store) ActivateGroup(groupID int64) (chosen model.ProxyProfile, outboun
 	if !ok {
 		return model.ProxyProfile{}, false, false, nil
 	}
+	prev := clonePersistedData(s.data)
 	outboundChanged = s.data.Settings.SelectedProfileId != chosen.ID
 	s.data.Settings.SelectedProfileId = chosen.ID
 	s.data.Settings.SelectedGroupId = groupID
@@ -907,8 +1084,8 @@ func (s *Store) ActivateGroup(groupID int64) (chosen model.ProxyProfile, outboun
 		s.data.Settings.LastProfileByGroup = map[int64]int64{}
 	}
 	s.data.Settings.LastProfileByGroup[groupID] = chosen.ID
-	if err = s.saveLocked(); err != nil {
-		return chosen, outboundChanged, true, err
+	if err = s.commitLocked(prev); err != nil {
+		return chosen, false, true, err
 	}
 	return chosen, outboundChanged, true, nil
 }
@@ -921,9 +1098,14 @@ func (s *Store) AddProfileTraffic(id int64, txDelta, rxDelta int64) {
 	defer s.mu.Unlock()
 	for i := range s.data.Profiles {
 		if s.data.Profiles[i].ID == id {
+			oldTx := s.data.Profiles[i].TxBytes
+			oldRx := s.data.Profiles[i].RxBytes
 			s.data.Profiles[i].TxBytes += txDelta
 			s.data.Profiles[i].RxBytes += rxDelta
-			_ = s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.data.Profiles[i].TxBytes = oldTx
+				s.data.Profiles[i].RxBytes = oldRx
+			}
 			return
 		}
 	}
@@ -945,6 +1127,7 @@ func (s *Store) Rules() []model.RoutingRule {
 func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	if r.ID <= 0 {
 		r.ID = s.data.NextRuleID
 		s.data.NextRuleID++
@@ -971,8 +1154,8 @@ func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 			return model.RoutingRule{}, errors.New("rule not found")
 		}
 	}
-	if err := s.saveLocked(); err != nil {
-		return r, err
+	if err := s.commitLocked(prev); err != nil {
+		return model.RoutingRule{}, err
 	}
 	return r, nil
 }
@@ -980,6 +1163,7 @@ func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 func (s *Store) DeleteRule(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	next := s.data.Rules[:0]
 	for _, r := range s.data.Rules {
 		if r.ID != id {
@@ -987,12 +1171,13 @@ func (s *Store) DeleteRule(id int64) error {
 		}
 	}
 	s.data.Rules = next
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 func (s *Store) ResetDefaultRules() ([]model.RoutingRule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	rules := DefaultRoutingRules()
 	for i := range rules {
 		rules[i].ID = s.data.NextRuleID
@@ -1007,7 +1192,7 @@ func (s *Store) ResetDefaultRules() ([]model.RoutingRule, error) {
 		}
 	}
 	s.data.Rules = kept
-	if err := s.saveLocked(); err != nil {
+	if err := s.commitLocked(prev); err != nil {
 		return nil, err
 	}
 	return append([]model.RoutingRule(nil), kept...), nil
@@ -1033,9 +1218,10 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	s.data = d
 	s.normalizeLocked()
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 // ReplaceSyncedData atomically replaces groups, profiles, rules, policy groups, and merged settings from Cloud Sync.
@@ -1048,6 +1234,7 @@ func (s *Store) ReplaceSyncedData(
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	s.data.Settings = settings
 	s.data.Groups = append([]model.ProxyGroup(nil), groups...)
 	s.data.Profiles = append([]model.ProxyProfile(nil), profiles...)
@@ -1056,7 +1243,7 @@ func (s *Store) ReplaceSyncedData(
 		s.data.PolicyGroups = append([]model.PolicyGroup(nil), policyGroups[0]...)
 	}
 	s.normalizeLocked()
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 func (s *Store) PolicyGroups() []model.PolicyGroup {
@@ -1114,6 +1301,7 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 			return model.PolicyGroup{}, errors.New("policy group with this name already exists")
 		}
 	}
+	prev := clonePersistedData(s.data)
 	if g.ID <= 0 {
 		g.ID = s.data.NextPolicyGroupID
 		s.data.NextPolicyGroupID++
@@ -1139,8 +1327,8 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 			return model.PolicyGroup{}, errors.New("policy group not found")
 		}
 	}
-	if err := s.saveLocked(); err != nil {
-		return g, err
+	if err := s.commitLocked(prev); err != nil {
+		return model.PolicyGroup{}, err
 	}
 	return g, nil
 }
@@ -1167,6 +1355,7 @@ func (s *Store) renamePolicyGroupRefsLocked(oldTag, newTag string) {
 func (s *Store) DeletePolicyGroup(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	next := s.data.PolicyGroups[:0]
 	for _, g := range s.data.PolicyGroups {
 		if g.ID != id {
@@ -1177,12 +1366,13 @@ func (s *Store) DeletePolicyGroup(id int64) error {
 	if len(s.data.PolicyGroups) == 0 {
 		s.data.Settings.PolicyGroupsEnabled = false
 	}
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 func (s *Store) ReorderPolicyGroups(ids []int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	pos := make(map[int64]int, len(ids))
 	for i, id := range ids {
 		pos[id] = i
@@ -1192,7 +1382,7 @@ func (s *Store) ReorderPolicyGroups(ids []int64) error {
 			s.data.PolicyGroups[i].OrderIndex = idx
 		}
 	}
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 func (s *Store) UpdatePolicyGroupSelection(groupTag, targetRef string) error {
@@ -1204,8 +1394,9 @@ func (s *Store) UpdatePolicyGroupSelectionForOrigin(groupTag, targetRef string, 
 	defer s.mu.Unlock()
 	for i := range s.data.PolicyGroups {
 		if s.data.PolicyGroups[i].Tag == groupTag && (originGroupId < 0 || s.data.PolicyGroups[i].OriginGroupId == originGroupId) {
+			prev := clonePersistedData(s.data)
 			s.data.PolicyGroups[i].Selected = targetRef
-			return s.saveLocked()
+			return s.commitLocked(prev)
 		}
 	}
 	return nil
@@ -1221,6 +1412,7 @@ func (s *Store) ReplaceSubscriptionFullConfig(
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 
 	prevSelected := make(map[string]string)
 	keptPGs := make([]model.PolicyGroup, 0, len(s.data.PolicyGroups))
@@ -1274,7 +1466,7 @@ func (s *Store) ReplaceSubscriptionFullConfig(
 			break
 		}
 	}
-	return s.saveLocked()
+	return s.commitLocked(prev)
 }
 
 // EffectivePolicyGroupsForSub returns imported groups when groupID is FULL_CONFIG and owns groups,
@@ -1330,6 +1522,7 @@ func (s *Store) EffectiveRulesForSub(groupID int64) []model.RoutingRule {
 func (s *Store) ApplyDefaultPolicyGroups(language string) ([]model.PolicyGroup, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
 	tpl := topology.DefaultPolicyGroups(language)
 	next := make([]model.PolicyGroup, 0, len(tpl))
 	for _, t := range tpl {
@@ -1388,7 +1581,7 @@ func (s *Store) ApplyDefaultPolicyGroups(language string) ([]model.PolicyGroup, 
 			}
 		}
 	}
-	if err := s.saveLocked(); err != nil {
+	if err := s.commitLocked(prev); err != nil {
 		return nil, err
 	}
 	return append([]model.PolicyGroup(nil), combined...), nil

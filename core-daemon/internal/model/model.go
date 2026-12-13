@@ -386,20 +386,35 @@ const (
 	StateStopping CoreState = "STOPPING"
 )
 
+type WinBridgeState string
+
+const (
+	WinBridgeStateOff            WinBridgeState = "OFF"
+	WinBridgeStateStandby        WinBridgeState = "STANDBY"
+	WinBridgeStateActive         WinBridgeState = "ACTIVE"
+	WinBridgeStateWaitingNetwork WinBridgeState = "WAITING_NETWORK"
+	WinBridgeStateRecovering     WinBridgeState = "RECOVERING"
+	WinBridgeStateFailed         WinBridgeState = "FAILED"
+)
+
 type CoreStatus struct {
-	State              CoreState `json:"state"`
-	ActiveProfileId    int64     `json:"activeProfileId"`
-	ActiveProfileName  string    `json:"activeProfileName"`
-	ConnectedSinceMs   int64     `json:"connectedSinceMs"`
-	SystemProxyActive  bool      `json:"systemProxyActive"`
-	TunActive          bool      `json:"tunActive"`
-	WinBridgeActive    bool      `json:"winBridgeActive"`
-	MixedPort          int       `json:"mixedPort"`
-	LastError          string    `json:"lastError,omitempty"`
-	CoreVersion        string    `json:"coreVersion"`
-	SingBoxVersion     string    `json:"singBoxVersion"`
-	RunningAsService   bool      `json:"runningAsService"`
-	PrivilegeAvailable bool      `json:"privilegeAvailable"`
+	State              CoreState      `json:"state"`
+	StatusRevision     uint64         `json:"statusRevision"`
+	ServerInstanceId   string         `json:"serverInstanceId,omitempty"`
+	ActiveProfileId    int64          `json:"activeProfileId"`
+	ActiveProfileName  string         `json:"activeProfileName"`
+	ConnectedSinceMs   int64          `json:"connectedSinceMs"`
+	SystemProxyActive  bool           `json:"systemProxyActive"`
+	TunActive          bool           `json:"tunActive"`
+	WinBridgeActive    bool           `json:"winBridgeActive"`
+	WinBridgeState     WinBridgeState `json:"winBridgeState"`
+	WinBridgeMessage   string         `json:"winBridgeMessage,omitempty"`
+	MixedPort          int            `json:"mixedPort"`
+	LastError          string         `json:"lastError,omitempty"`
+	CoreVersion        string         `json:"coreVersion"`
+	SingBoxVersion     string         `json:"singBoxVersion"`
+	RunningAsService   bool           `json:"runningAsService"`
+	PrivilegeAvailable bool           `json:"privilegeAvailable"`
 }
 
 type CoreStatsSnapshot struct {
@@ -506,15 +521,17 @@ type PrivilegeStatus struct {
 }
 
 type StateSnapshot struct {
-	Settings      AppSettings             `json:"settings"`
-	Groups        []ProxyGroup            `json:"groups"`
-	Profiles      []ProxyProfile          `json:"profiles"`
-	Rules         []RoutingRule           `json:"rules"`
-	PolicyGroups  []PolicyGroup           `json:"policyGroups"`
-	RuntimeGroups []OutboundGroupSnapshot `json:"runtimeGroups"`
-	Status        CoreStatus              `json:"status"`
-	Privilege     PrivilegeStatus         `json:"privilege"`
-	Timestamp     int64                   `json:"timestamp"`
+	SnapshotRevision uint64                  `json:"snapshotRevision"`
+	ServerInstanceId string                  `json:"serverInstanceId,omitempty"`
+	Settings         AppSettings             `json:"settings"`
+	Groups           []ProxyGroup            `json:"groups"`
+	Profiles         []ProxyProfile          `json:"profiles"`
+	Rules            []RoutingRule           `json:"rules"`
+	PolicyGroups     []PolicyGroup           `json:"policyGroups"`
+	RuntimeGroups    []OutboundGroupSnapshot `json:"runtimeGroups"`
+	Status           CoreStatus              `json:"status"`
+	Privilege        PrivilegeStatus         `json:"privilege"`
+	Timestamp        int64                   `json:"timestamp"`
 }
 
 func NowMs() int64 {

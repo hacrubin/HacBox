@@ -138,19 +138,41 @@ func main() {
 
 	if *serviceMode {
 		if runtime.GOOS == "windows" && elevate.IsRunningAsService() {
-			if err := elevate.RunWindowsService(srv.ServeTCPService, srv.Shutdown, func(ev string) {
-				srv.HandlePowerEvent(ev, "windows-service")
-			}); err != nil {
+			if err := elevate.RunWindowsServiceWithPower(
+				srv.ServeTCPService,
+				srv.Shutdown,
+				func(ev, source string) {
+					srv.HandlePowerEvent(ev, source)
+				},
+				srv.LogDiagnostic,
+			); err != nil {
 				fmt.Fprintln(os.Stderr, "windows service error:", err)
 				os.Exit(1)
 			}
 			return
+		}
+		var powerSub *elevate.PowerNotifier
+		if sub, err := elevate.StartPowerNotifier(func(ev string) {
+			srv.HandlePowerEvent(ev, "windows-powernotify")
+		}); err != nil {
+			srv.LogDiagnostic(3, fmt.Sprintf("[power] native Windows suspend/resume notification unavailable: %v", err))
+		} else if sub != nil {
+			powerSub = sub
+			srv.LogDiagnostic(4, "[power] registered native Windows suspend/resume notification (PowerRegisterSuspendResumeNotification)")
+			defer func() {
+				if err := powerSub.Close(); err != nil {
+					srv.LogDiagnostic(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
+				}
+			}()
 		}
 		stopCh := make(chan struct{})
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		go func() {
 			<-sigCh
+			if powerSub != nil {
+				_ = powerSub.Close()
+			}
 			close(stopCh)
 			srv.Shutdown()
 		}()
@@ -163,10 +185,27 @@ func main() {
 
 	// Default mode: --stdio (JSON-RPC 2.0 over stdin/stdout)
 	_ = *stdioMode
+	var stdioPowerSub *elevate.PowerNotifier
+	if sub, err := elevate.StartPowerNotifier(func(ev string) {
+		srv.HandlePowerEvent(ev, "windows-powernotify")
+	}); err != nil {
+		srv.LogDiagnostic(3, fmt.Sprintf("[power] native Windows suspend/resume notification unavailable: %v", err))
+	} else if sub != nil {
+		stdioPowerSub = sub
+		srv.LogDiagnostic(4, "[power] registered native Windows suspend/resume notification (PowerRegisterSuspendResumeNotification)")
+		defer func() {
+			if err := stdioPowerSub.Close(); err != nil {
+				srv.LogDiagnostic(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
+			}
+		}()
+	}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		if stdioPowerSub != nil {
+			_ = stdioPowerSub.Close()
+		}
 		srv.Shutdown()
 		os.Exit(0)
 	}()

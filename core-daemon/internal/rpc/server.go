@@ -66,12 +66,77 @@ type ServiceEndpointFile struct {
 	StartedAt int64  `json:"startedAt"`
 }
 
+const (
+	clientNotifyQueueCap   = 64
+	clientWriteTimeout     = 2 * time.Second
+	statusFlushGraceWindow = 5 * time.Millisecond
+)
+
+type sysProxyDriver struct {
+	isActive func() bool
+	enable   func(host string, port int, bypass []string, userSID string) error
+	disable  func(userSID string) error
+}
+
+var defaultSysProxyDriver = sysProxyDriver{
+	isActive: sysproxy.IsActive,
+	enable:   sysproxy.Enable,
+	disable:  sysproxy.Disable,
+}
+
+type outboundFrame struct {
+	raw      []byte
+	critical bool
+	flushed  chan struct{}
+}
+
 type clientConn struct {
 	mu        sync.Mutex
 	writer    io.Writer
 	closer    io.Closer
+	broken    bool
 	authed    bool
 	logStream atomic.Bool
+
+	stalled   atomic.Bool
+	queueMu   sync.Mutex
+	queue     []outboundFrame
+	notifySig chan struct{}
+	closedCh  chan struct{}
+	closed    bool
+	drainerOn sync.Once
+	closeOnce sync.Once
+}
+
+func (c *clientConn) writeRaw(raw []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.broken {
+		return io.ErrClosedPipe
+	}
+	if c.writer == nil {
+		return nil
+	}
+	if conn, ok := c.closer.(net.Conn); ok {
+		_ = conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	}
+	n, err := c.writer.Write(raw)
+	if err == nil && n != len(raw) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		// Any failed or partial write permanently desynchronizes a line-delimited JSON stream;
+		// fail closed, sever the transport, and terminate async draining before releasing c.mu.
+		c.broken = true
+		c.stalled.Store(true)
+		if c.closer != nil {
+			_ = c.closer.Close()
+		}
+		c.closeAsync()
+		return err
+	}
+	return nil
 }
 
 func (c *clientConn) send(v any) error {
@@ -80,41 +145,203 @@ func (c *clientConn) send(v any) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, err = c.writer.Write(raw)
-	return err
+	return c.writeRaw(raw)
+}
+
+func (c *clientConn) closeAsync() {
+	c.closeOnce.Do(func() {
+		c.queueMu.Lock()
+		c.closed = true
+		for i := range c.queue {
+			if c.queue[i].flushed != nil {
+				close(c.queue[i].flushed)
+			}
+		}
+		c.queue = nil
+		ch := c.closedCh
+		c.queueMu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+	})
+}
+
+func (c *clientConn) enqueueNotification(raw []byte, critical bool, serverStop <-chan struct{}, wantFlush bool) <-chan struct{} {
+	if c.writer == nil {
+		return nil
+	}
+	c.queueMu.Lock()
+	if c.closed {
+		c.queueMu.Unlock()
+		return nil
+	}
+	if c.notifySig == nil {
+		c.notifySig = make(chan struct{}, 1)
+	}
+	if c.closedCh == nil {
+		c.closedCh = make(chan struct{})
+	}
+	if len(c.queue) >= clientNotifyQueueCap {
+		if !critical {
+			c.queueMu.Unlock()
+			return nil
+		}
+		// Evict the oldest non-critical frame first; fall back to oldest critical frame so latest status wins.
+		evictIdx := 0
+		for i := range c.queue {
+			if !c.queue[i].critical {
+				evictIdx = i
+				break
+			}
+		}
+		if c.queue[evictIdx].flushed != nil {
+			close(c.queue[evictIdx].flushed)
+		}
+		copy(c.queue[evictIdx:], c.queue[evictIdx+1:])
+		c.queue[len(c.queue)-1] = outboundFrame{}
+		c.queue = c.queue[:len(c.queue)-1]
+	}
+	var flushed chan struct{}
+	if wantFlush && !c.stalled.Load() {
+		flushed = make(chan struct{})
+	}
+	c.queue = append(c.queue, outboundFrame{
+		raw:      raw,
+		critical: critical,
+		flushed:  flushed,
+	})
+	sig := c.notifySig
+	c.queueMu.Unlock()
+
+	c.drainerOn.Do(func() {
+		go c.drainLoop(serverStop)
+	})
+	select {
+	case sig <- struct{}{}:
+	default:
+	}
+	return flushed
+}
+
+func (c *clientConn) drainLoop(serverStop <-chan struct{}) {
+	for {
+		c.queueMu.Lock()
+		if c.closed {
+			for i := range c.queue {
+				if c.queue[i].flushed != nil {
+					close(c.queue[i].flushed)
+				}
+			}
+			c.queue = nil
+			c.queueMu.Unlock()
+			return
+		}
+		if len(c.queue) == 0 {
+			sig := c.notifySig
+			closedCh := c.closedCh
+			c.queueMu.Unlock()
+			select {
+			case <-sig:
+				continue
+			case <-closedCh:
+				return
+			case <-serverStop:
+				c.closeAsync()
+				return
+			}
+		}
+		frame := c.queue[0]
+		c.queue[0] = outboundFrame{}
+		c.queue = c.queue[1:]
+		if len(c.queue) == 0 {
+			c.queue = nil
+		}
+		c.queueMu.Unlock()
+
+		err := c.writeRaw(frame.raw)
+		if frame.flushed != nil {
+			close(frame.flushed)
+		}
+		if err != nil {
+			c.stalled.Store(true)
+			if c.closer != nil {
+				_ = c.closer.Close()
+			}
+			c.closeAsync()
+			return
+		}
+		c.stalled.Store(false)
+	}
 }
 
 type Server struct {
-	dataDir    string
-	rulesetDir string
-	userSID    string
-	execPath   string
-	authToken  string
+	dataDir     string
+	rulesetDir  string
+	userSID     string
+	execPath    string
+	authToken   string
 	requireAuth bool
+	instanceID  string
 
 	store     *store.Store
 	engine    *engine.Engine
+	diagLog   *engine.DiagnosticLog
 	rules     *engine.RuleSetManager
 	winBridge *winbridge.Bridge
 
-	opMu             sync.Mutex
-	state            model.CoreState
-	activeProfileID  int64
-	activeProfile    string
-	activeConfigJSON string
-	activeWinBridge  bool
-	activeSysProxy   bool
-	connectedSinceMs int64
-	tunActive        bool
-	lastError        string
-	stopGen          uint64
+	stateRev atomic.Uint64
 
-	powerMu          sync.Mutex
-	powerGate        powerResumeGate
-	lastBridgeHealAt time.Time
-	bridgeHealCount  int
+	opMu                     sync.Mutex
+	state                    model.CoreState
+	statusRev                uint64
+	activeProfileID          int64
+	activeProfile            string
+	activeConfigJSON         string
+	activeWinBridge          bool
+	activeSysProxy           bool
+	connectedSinceMs         int64
+	tunActive                bool
+	lastError                string
+	stopGen                  uint64
+	runtimeGen               uint64
+	powerEpoch               uint64
+	deviceSuspended          bool
+	wantRunningAfterRecovery bool
+	recoveryOrigSince        int64
+	recoveryWantBridge       bool
+	pendingResume            pendingResumeState
+	pendingHeal              pendingHealState
+	recoveryCycleEpoch       uint64
+	recoveryCycleActive      bool
+	recoveryCycleRecovered   bool
+	recoveryCycleExhausted   bool
+	recoveryCycleAttempts    int
+	winBridgeWaiting         bool
+	winBridgeRecovering      bool
+	winBridgeFailed          bool
+	winBridgeFailureMsg      string
+	stuckPauseStreak         int
+	lastStuckProbeAt         time.Time
+	lastStuckRecoverAt       time.Time
+
+	statusEmitMu         sync.Mutex
+	lastEmittedStatusRev uint64
+
+	powerEngineMu     sync.Mutex
+	powerMu           sync.Mutex
+	powerGate         powerResumeGate
+	bridgeHealHistory []time.Time
+
+	// Test hooks (nil/zero in production)
+	sysProxy            *sysProxyDriver
+	nowFn               func() time.Time
+	networkProbeFn      func() networkReadiness
+	corePauseStateFn    func() (networkPaused, devicePaused bool)
+	recoverCoreLockedFn func() error
+	stopWinBridgeFn     func()
+	winBridgeActiveFn   func() bool
+	winBridgeStandbyFn  func() bool
+	powerTimings        powerTimingOverrides
 
 	appsCacheMu      sync.Mutex
 	installedCache   []model.InstalledAppInfo
@@ -144,22 +371,31 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 	_ = rsm.EnsureBundled()
 
 	exe, _ := os.Executable()
+	instBytes := make([]byte, 16)
+	_, _ = rand.Read(instBytes)
 	srv := &Server{
-		dataDir:         dataDir,
-		rulesetDir:      rulesetDir,
-		userSID:         userSID,
-		execPath:        exe,
-		store:           st,
-		engine:          eng,
-		rules:           rsm,
-		winBridge:       winbridge.New(),
-		state:           model.StateStopped,
+		dataDir:             dataDir,
+		rulesetDir:          rulesetDir,
+		userSID:             userSID,
+		execPath:            exe,
+		instanceID:          hex.EncodeToString(instBytes),
+		store:               st,
+		engine:              eng,
+		diagLog:             engine.NewDiagnosticLog(dataDir),
+		rules:               rsm,
+		winBridge:           winbridge.New(),
+		state:               model.StateStopped,
+		statusRev:           1,
 		activeProfileID:     -1,
 		refreshingGroups:    make(map[int64]bool),
 		autoUpdateAttemptMs: make(map[int64]int64),
 		clients:             make(map[*clientConn]struct{}),
 		stopCh:              make(chan struct{}),
 	}
+	srv.stateRev.Store(1)
+	st.SetOnMutate(func() {
+		srv.stateRev.Add(1)
+	})
 
 	eng.LogHub().SetListener(func(entry model.CoreLogEntry) {
 		srv.broadcastLog(entry)
@@ -173,6 +409,11 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
+		s.clientsMu.Lock()
+		for c := range s.clients {
+			c.closeAsync()
+		}
+		s.clientsMu.Unlock()
 		_ = s.stopCore()
 		_ = os.Remove(filepath.Join(s.dataDir, "service-endpoint.json"))
 	})
@@ -251,6 +492,7 @@ func (s *Server) removeClient(c *clientConn) {
 	delete(s.clients, c)
 	s.syncLogStreamGateLocked()
 	s.clientsMu.Unlock()
+	c.closeAsync()
 }
 
 func (s *Server) setClientLogStream(c *clientConn, enabled bool) {
@@ -271,8 +513,19 @@ func (s *Server) syncLogStreamGateLocked() {
 	s.engine.LogHub().SetStreamEnabled(anySubscribed)
 }
 
+func marshalNotificationFrame(method string, params any) ([]byte, error) {
+	raw, err := json.Marshal(Notification{JSONRPC: "2.0", Method: method, Params: params})
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
+}
+
 func (s *Server) broadcastLog(entry model.CoreLogEntry) {
-	notif := Notification{JSONRPC: "2.0", Method: "event/log", Params: entry}
+	raw, err := marshalNotificationFrame("event/log", entry)
+	if err != nil {
+		return
+	}
 	s.clientsMu.RLock()
 	var targets []*clientConn
 	for c := range s.clients {
@@ -282,12 +535,16 @@ func (s *Server) broadcastLog(entry model.CoreLogEntry) {
 	}
 	s.clientsMu.RUnlock()
 	for _, c := range targets {
-		_ = c.send(notif)
+		c.enqueueNotification(raw, false, s.stopCh, false)
 	}
 }
 
 func (s *Server) broadcast(method string, params any) {
-	notif := Notification{JSONRPC: "2.0", Method: method, Params: params}
+	raw, err := marshalNotificationFrame(method, params)
+	if err != nil {
+		return
+	}
+	critical := method == "event/coreState" || method == "event/stateSync" || method == "event/networkResumed"
 	s.clientsMu.RLock()
 	targets := make([]*clientConn, 0, len(s.clients))
 	for c := range s.clients {
@@ -298,7 +555,7 @@ func (s *Server) broadcast(method string, params any) {
 	s.clientsMu.RUnlock()
 
 	for _, c := range targets {
-		_ = c.send(notif)
+		c.enqueueNotification(raw, critical, s.stopCh, false)
 	}
 }
 
@@ -391,6 +648,7 @@ func (s *Server) monitorLoop() {
 			if shouldTreatAsSleepGap(wallGap) {
 				s.HandlePowerEvent("resume", fmt.Sprintf("clock-gap-%ds", int(wallGap.Seconds())))
 			}
+			s.tickRecoveryWatchdog(wallNow)
 
 			stats := s.engine.Stats()
 			dtMs := now.Sub(lastTick).Milliseconds()
@@ -499,21 +757,152 @@ func (s *Server) enabledBundlesForScope(settings model.AppSettings, scope string
 	return settings.WinBridgeBundles
 }
 
+func (s *Server) commitStatusLocked() model.CoreStatus {
+	if s.stateRev.Load() == 0 {
+		s.stateRev.CompareAndSwap(0, 1)
+	}
+	s.statusRev = s.stateRev.Add(1)
+	return s.currentStatus()
+}
+
+type statusFlushWaiter struct {
+	client  *clientConn
+	flushed <-chan struct{}
+}
+
+func (s *Server) broadcastStatus(st model.CoreStatus) {
+	var waiters []statusFlushWaiter
+
+	s.statusEmitMu.Lock()
+	if st.StatusRevision > 0 && st.StatusRevision <= s.lastEmittedStatusRev {
+		s.statusEmitMu.Unlock()
+		return
+	}
+	if st.StatusRevision > s.lastEmittedStatusRev {
+		s.lastEmittedStatusRev = st.StatusRevision
+	}
+	raw, err := marshalNotificationFrame("event/coreState", st)
+	if err == nil {
+		s.clientsMu.RLock()
+		for c := range s.clients {
+			if !s.requireAuth || c.authed {
+				if ch := c.enqueueNotification(raw, true, s.stopCh, true); ch != nil {
+					waiters = append(waiters, statusFlushWaiter{client: c, flushed: ch})
+				}
+			}
+		}
+		s.clientsMu.RUnlock()
+	}
+	s.statusEmitMu.Unlock()
+
+	if len(waiters) == 0 {
+		return
+	}
+	timer := time.NewTimer(statusFlushGraceWindow)
+	defer timer.Stop()
+	for i, w := range waiters {
+		select {
+		case <-w.flushed:
+		case <-s.stopCh:
+			return
+		case <-timer.C:
+			w.client.stalled.Store(true)
+			for _, rest := range waiters[i+1:] {
+				select {
+				case <-rest.flushed:
+				default:
+					rest.client.stalled.Store(true)
+				}
+			}
+			return
+		}
+	}
+}
+
+func (s *Server) sysProxyOps() sysProxyDriver {
+	if s.sysProxy != nil {
+		return *s.sysProxy
+	}
+	return defaultSysProxyDriver
+}
+
 func (s *Server) currentStatus() model.CoreStatus {
-	settings := s.store.Settings()
+	var settings model.AppSettings
+	if s.store != nil {
+		settings = s.store.Settings()
+	}
+	return s.currentStatusWithSettings(settings)
+}
+
+func (s *Server) currentStatusWithSettings(settings model.AppSettings) model.CoreStatus {
+	return s.currentStatusWithSettingsAndRev(settings, s.stateRev.Load())
+}
+
+func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev uint64) model.CoreStatus {
 	priv := elevate.Status(s.execPath)
-	sysProxyActive := sysproxy.IsActive()
+	sysProxyActive := s.sysProxyOps().isActive()
 	if !s.manageSysProxyInCore() {
 		sysProxyActive = s.state == model.StateRunning && settings.SystemProxyEnabled
 	}
+	winBridgeActive := s.isWinBridgeActive()
+	winBridgeStandby := s.isWinBridgeStandby()
+	wantWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !strings.EqualFold(settings.OutboundMode, "DIRECT")
+	winBridgeState := model.WinBridgeStateOff
+	winBridgeMsg := ""
+	if s.state == model.StateRunning && (wantWinBridge || s.activeWinBridge) {
+		switch {
+		case winBridgeActive:
+			winBridgeState = model.WinBridgeStateActive
+		case winBridgeStandby:
+			winBridgeState = model.WinBridgeStateStandby
+			winBridgeMsg = "no apps selected"
+		case s.winBridgeRecovering:
+			winBridgeState = model.WinBridgeStateRecovering
+			winBridgeMsg = s.winBridgeFailureMsg
+		case s.winBridgeWaiting:
+			winBridgeState = model.WinBridgeStateWaitingNetwork
+			winBridgeMsg = s.winBridgeFailureMsg
+		case s.winBridgeFailed:
+			winBridgeState = model.WinBridgeStateFailed
+			winBridgeMsg = s.winBridgeFailureMsg
+		default:
+			winBridgeState = model.WinBridgeStateFailed
+			winBridgeMsg = s.winBridgeFailureMsg
+		}
+	} else if s.state == model.StateStarting && (wantWinBridge || s.recoveryWantBridge) && s.winBridgeRecovering {
+		winBridgeState = model.WinBridgeStateRecovering
+		winBridgeMsg = s.winBridgeFailureMsg
+	} else if s.state == model.StateStopped && (wantWinBridge || s.recoveryWantBridge) {
+		switch {
+		case s.winBridgeRecovering:
+			winBridgeState = model.WinBridgeStateRecovering
+			winBridgeMsg = s.winBridgeFailureMsg
+		case s.winBridgeWaiting:
+			winBridgeState = model.WinBridgeStateWaitingNetwork
+			winBridgeMsg = s.winBridgeFailureMsg
+		case s.winBridgeFailed:
+			winBridgeState = model.WinBridgeStateFailed
+			winBridgeMsg = s.winBridgeFailureMsg
+		}
+	}
+	if rev < s.statusRev {
+		rev = s.statusRev
+	}
+	if rev == 0 {
+		rev = 1
+	}
 	return model.CoreStatus{
 		State:              s.state,
+		StatusRevision:     rev,
+		ServerInstanceId:   s.instanceID,
 		ActiveProfileId:    s.activeProfileID,
 		ActiveProfileName:  s.activeProfile,
 		ConnectedSinceMs:   s.connectedSinceMs,
 		SystemProxyActive:  sysProxyActive,
 		TunActive:          s.tunActive,
-		WinBridgeActive:    s.winBridge != nil && s.winBridge.IsActive(),
+		WinBridgeActive:    winBridgeActive,
+		WinBridgeState:     winBridgeState,
+		WinBridgeMessage:   winBridgeMsg,
 		MixedPort:          settings.MixedPort,
 		LastError:          s.lastError,
 		CoreVersion:        engine.Version(),
@@ -525,41 +914,74 @@ func (s *Server) currentStatus() model.CoreStatus {
 
 func (s *Server) stateSnapshot() model.StateSnapshot {
 	s.opMu.Lock()
-	status := s.currentStatus()
+	var (
+		ss          store.StoreSnapshot
+		capturedRev uint64
+	)
+	if s.store != nil {
+		// Capture stateRev while holding store.mu.RLock so concurrent store mutations cannot
+		// advance stateRev between copying persisted data and reading its revision.
+		ss, capturedRev = s.store.SnapshotWithRev(s.stateRev.Load)
+	} else {
+		capturedRev = s.stateRev.Load()
+	}
+	status := s.currentStatusWithSettingsAndRev(ss.Settings, capturedRev)
+	instID := s.instanceID
 	s.opMu.Unlock()
+
+	var runtimeGroups []model.OutboundGroupSnapshot
+	if s.engine != nil {
+		runtimeGroups = s.engine.OutboundGroups()
+	}
 	return model.StateSnapshot{
-		Settings:      s.store.Settings(),
-		Groups:        s.store.Groups(),
-		Profiles:      s.store.Profiles(),
-		Rules:         s.store.Rules(),
-		PolicyGroups:  s.store.PolicyGroups(),
-		RuntimeGroups: s.engine.OutboundGroups(),
-		Status:        status,
-		Privilege:     elevate.Status(s.execPath),
-		Timestamp:     model.NowMs(),
+		SnapshotRevision: status.StatusRevision,
+		ServerInstanceId: instID,
+		Settings:         ss.Settings,
+		Groups:           ss.Groups,
+		Profiles:         ss.Profiles,
+		Rules:            ss.Rules,
+		PolicyGroups:     ss.PolicyGroups,
+		RuntimeGroups:    runtimeGroups,
+		Status:           status,
+		Privilege:        elevate.Status(s.execPath),
+		Timestamp:        model.NowMs(),
 	}
 }
 
 func (s *Server) startCore() error {
-	s.powerMu.Lock()
-	s.bridgeHealCount = 0
-	s.powerMu.Unlock()
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.wantRunningAfterRecovery = false
+	s.recoveryOrigSince = 0
+	s.recoveryWantBridge = false
+	s.resetRecoveryCycleLocked()
+	s.powerMu.Lock()
+	s.bridgeHealHistory = nil
+	s.powerMu.Unlock()
 	return s.startCoreLocked()
 }
 
 func (s *Server) startCoreLocked() error {
+	s.runtimeGen++
+	ownerGen := s.runtimeGen
+	s.deviceSuspended = false
+	s.pendingResume = pendingResumeState{}
+	s.pendingHeal = pendingHealState{}
+	s.winBridgeWaiting = false
+	s.winBridgeRecovering = false
+	s.winBridgeFailed = false
+	s.winBridgeFailureMsg = ""
+	s.stuckPauseStreak = 0
 	s.state = model.StateStarting
 	s.lastError = ""
-	s.broadcast("event/coreState", s.currentStatus())
+	s.broadcastStatus(s.commitStatusLocked())
 
 	if s.winBridge != nil {
 		s.winBridge.Stop()
 	}
 	_ = s.engine.Stop()
 	if s.manageSysProxyInCore() {
-		_ = sysproxy.Disable(s.userSID)
+		_ = s.sysProxyOps().disable(s.userSID)
 	}
 	s.tunActive = false
 
@@ -585,7 +1007,7 @@ func (s *Server) startCoreLocked() error {
 		if !hasProf {
 			s.state = model.StateStopped
 			s.lastError = "No proxy node selected. Please import a subscription or add a node first."
-			s.broadcast("event/coreState", s.currentStatus())
+			s.broadcastStatus(s.commitStatusLocked())
 			return fmt.Errorf("%s", s.lastError)
 		}
 	}
@@ -599,7 +1021,7 @@ func (s *Server) startCoreLocked() error {
 		} else {
 			s.lastError = "TUN mode requires root authorization (setuid). Click 'Grant TUN Permission' first."
 		}
-		s.broadcast("event/coreState", s.currentStatus())
+		s.broadcastStatus(s.commitStatusLocked())
 		return fmt.Errorf("%s", s.lastError)
 	}
 
@@ -618,14 +1040,14 @@ func (s *Server) startCoreLocked() error {
 	if err != nil {
 		s.state = model.StateStopped
 		s.lastError = err.Error()
-		s.broadcast("event/coreState", s.currentStatus())
+		s.broadcastStatus(s.commitStatusLocked())
 		return err
 	}
 
 	if err := s.engine.Start(built.ConfigJSON); err != nil {
 		s.state = model.StateStopped
 		s.lastError = err.Error()
-		s.broadcast("event/coreState", s.currentStatus())
+		s.broadcastStatus(s.commitStatusLocked())
 		return err
 	}
 	s.engine.SetPrimaryTag(built.PrimaryTag)
@@ -643,25 +1065,35 @@ func (s *Server) startCoreLocked() error {
 			ProxyDialer:  s.engine.ProxyDialer(),
 			BypassMode:   false, // Transparent Proxy is strictly Allowlist ("proxy selected apps only")
 			Entries:      s.resolveWinBridgeEntries(settings),
-			LogFunc:      s.engine.LogHub().AppendSystem,
-			OnFatalError: s.scheduleBridgeRecovery,
+			LogFunc:      s.logDiagnostic,
+			OnFatalError: func(reason string) {
+				s.scheduleBridgeRecoveryForGen(ownerGen, reason)
+			},
+			OnStateChange: func(active bool, reason string) {
+				s.handleWinBridgeStateChangeForGen(ownerGen, active, reason)
+			},
 		})
 		if err != nil {
 			_ = s.engine.Stop()
 			s.state = model.StateStopped
 			s.lastError = err.Error()
-			s.broadcast("event/coreState", s.currentStatus())
+			s.winBridgeFailed = true
+			s.winBridgeFailureMsg = err.Error()
+			s.broadcastStatus(s.commitStatusLocked())
 			return err
 		}
 	}
 
 	if settings.SystemProxyEnabled && s.manageSysProxyInCore() {
-		if err := sysproxy.Enable("127.0.0.1", settings.MixedPort, sysproxy.BuildBypassDomains(s.store.Rules()), s.userSID); err != nil {
+		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, sysproxy.BuildBypassDomains(s.store.Rules()), s.userSID); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy enable warning: "+err.Error())
 		}
 	}
 
 	s.state = model.StateRunning
+	s.wantRunningAfterRecovery = false
+	s.recoveryOrigSince = 0
+	s.recoveryWantBridge = false
 	s.tunActive = settings.TunEnabled
 	s.activeConfigJSON = built.ConfigJSON
 	s.activeWinBridge = useWinBridge
@@ -674,28 +1106,53 @@ func (s *Server) startCoreLocked() error {
 		s.activeProfileID = prof.ID
 		s.activeProfile = prof.Name
 	}
-	s.broadcast("event/coreState", s.currentStatus())
+	s.broadcastStatus(s.commitStatusLocked())
 	return nil
 }
 
 func (s *Server) stopCore() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	hadPendingRecovery := s.wantRunningAfterRecovery ||
+		s.recoveryWantBridge ||
+		s.pendingResume.active ||
+		s.pendingHeal.active ||
+		s.winBridgeWaiting ||
+		s.winBridgeRecovering ||
+		s.winBridgeFailed
 	s.stopGen++
+	s.runtimeGen++
+	s.wantRunningAfterRecovery = false
+	s.recoveryOrigSince = 0
+	s.recoveryWantBridge = false
+	s.pendingResume = pendingResumeState{}
+	s.pendingHeal = pendingHealState{}
+	s.resetRecoveryCycleLocked()
+	s.winBridgeWaiting = false
+	s.winBridgeRecovering = false
+	s.winBridgeFailed = false
+	s.winBridgeFailureMsg = ""
+	s.stuckPauseStreak = 0
+	s.powerMu.Lock()
+	s.bridgeHealHistory = nil
+	s.powerMu.Unlock()
 	if s.winBridge != nil {
 		s.winBridge.Stop()
 	}
 	if s.state == model.StateStopped {
 		if s.manageSysProxyInCore() {
-			_ = sysproxy.Disable(s.userSID)
+			_ = s.sysProxyOps().disable(s.userSID)
+		}
+		if hadPendingRecovery {
+			s.broadcastStatus(s.commitStatusLocked())
 		}
 		return nil
 	}
 	s.state = model.StateStopping
-	s.broadcast("event/coreState", s.currentStatus())
+	s.broadcastStatus(s.commitStatusLocked())
 
 	if s.manageSysProxyInCore() {
-		_ = sysproxy.Disable(s.userSID)
+		_ = s.sysProxyOps().disable(s.userSID)
 	}
 	err := s.engine.Stop()
 	s.state = model.StateStopped
@@ -704,7 +1161,7 @@ func (s *Server) stopCore() error {
 	s.activeWinBridge = false
 	s.activeSysProxy = false
 	s.connectedSinceMs = 0
-	s.broadcast("event/coreState", s.currentStatus())
+	s.broadcastStatus(s.commitStatusLocked())
 	return err
 }
 
@@ -714,6 +1171,7 @@ func (s *Server) reloadCoreIfRunning() error {
 	if s.state != model.StateRunning {
 		return nil
 	}
+	s.resetRecoveryCycleLocked()
 	return s.startCoreLocked()
 }
 
@@ -907,12 +1365,15 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if !p.ReloadIfRun && s.engine.IsRunning() && prev.SystemProxyEnabled != updated.SystemProxyEnabled {
 			if s.manageSysProxyInCore() {
 				if updated.SystemProxyEnabled {
-					_ = sysproxy.Enable("127.0.0.1", updated.MixedPort, sysproxy.BuildBypassDomains(s.store.Rules()), s.userSID)
+					_ = s.sysProxyOps().enable("127.0.0.1", updated.MixedPort, sysproxy.BuildBypassDomains(s.store.Rules()), s.userSID)
 				} else {
-					_ = sysproxy.Disable(s.userSID)
+					_ = s.sysProxyOps().disable(s.userSID)
 				}
 			}
-			s.broadcast("event/coreState", s.currentStatus())
+			s.opMu.Lock()
+			st := s.commitStatusLocked()
+			s.opMu.Unlock()
+			s.broadcastStatus(st)
 		}
 		if p.ReloadIfRun && s.engine.IsRunning() {
 			if err := s.reloadCoreIfRunning(); err != nil {

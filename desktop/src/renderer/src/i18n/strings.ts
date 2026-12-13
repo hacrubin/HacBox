@@ -30,6 +30,13 @@ export interface DesktopStrings {
   winBridgeShort: string
   winBridgeReadyTag: string
   winBridgeMissingTag: string
+  winBridgeWaitingTag: string
+  winBridgeRecoveringTag: string
+  winBridgeFailedTag: string
+  winBridgeStandbyTag: string
+  winBridgeDirectMutedTag: string
+  winBridgeWaitingHint: string
+  winBridgeFailedHint: string
   enableWinBridgeNow: string
   tunReadyTag: string
   tunNeedAuthTag: string
@@ -421,6 +428,13 @@ const ZH_CN: DesktopStrings = {
   winBridgeShort: '透明代理',
   winBridgeReadyTag: 'WinDivert 就绪',
   winBridgeMissingTag: '缺少驱动',
+  winBridgeWaitingTag: '等待网络',
+  winBridgeRecoveringTag: '恢复中',
+  winBridgeFailedTag: '已失效',
+  winBridgeStandbyTag: '待机',
+  winBridgeDirectMutedTag: '直连未生效',
+  winBridgeWaitingHint: '透明代理已暂停，正在等待有效网络路由恢复（暂停期间名单内应用可能直连）。',
+  winBridgeFailedHint: '透明代理当前未生效，名单内应用流量可能直连，请尝试重新连接或重新开启。',
   enableWinBridgeNow: '透明代理',
   tunReadyTag: '已就绪',
   tunNeedAuthTag: '未授权',
@@ -781,6 +795,13 @@ const ZH_TW: DesktopStrings = {
   winBridgeShort: '透明代理',
   winBridgeReadyTag: 'WinDivert 就緒',
   winBridgeMissingTag: '缺少驅動',
+  winBridgeWaitingTag: '等待網路',
+  winBridgeRecoveringTag: '恢復中',
+  winBridgeFailedTag: '已失效',
+  winBridgeStandbyTag: '待機',
+  winBridgeDirectMutedTag: '直連未生效',
+  winBridgeWaitingHint: '透明代理已暫停，正在等待有效網路路由恢復（暫停期間名單內應用可能直連）。',
+  winBridgeFailedHint: '透明代理目前未生效，名單內應用流量可能直連，請嘗試重新連線或重新開啟。',
   enableWinBridgeNow: '透明代理',
   tunPromptDescWin: '安裝 HacBoxCoreService 後即可啟用透明代理與 TUN 模式（僅需一次 UAC 授權）。',
   tunPromptUpdateDescWin: '偵測到核心已更新，重新啟動 HacBoxCoreService 以啟用最新核心與透明代理。',
@@ -870,6 +891,13 @@ const EN: DesktopStrings = {
   winBridgeShort: 'App Bridge',
   winBridgeReadyTag: 'WinDivert Ready',
   winBridgeMissingTag: 'Driver Missing',
+  winBridgeWaitingTag: 'Waiting Net',
+  winBridgeRecoveringTag: 'Recovering',
+  winBridgeFailedTag: 'Inactive',
+  winBridgeStandbyTag: 'Standby',
+  winBridgeDirectMutedTag: 'Direct Mode',
+  winBridgeWaitingHint: 'App Bridge is paused while waiting for a usable network route (listed apps may connect directly until restored).',
+  winBridgeFailedHint: 'App Bridge is currently inactive; listed apps may bypass the proxy. Try reconnecting or toggling it off and on.',
   enableWinBridgeNow: 'App Bridge',
   tunReadyTag: 'Ready',
   tunNeedAuthTag: 'Needs Auth',

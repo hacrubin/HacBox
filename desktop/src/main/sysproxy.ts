@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type { RoutingRule, StateSnapshot } from '../shared/types'
 
@@ -55,13 +55,19 @@ function extractDirectBypassArg(rules: RoutingRule[] | undefined): string {
  */
 export class UserSessionSysProxy {
   private lastKey: string | null = null
+  private confirmedKey: string | null = null
+  private hasConfirmed = false
+  private ownedProxy = false
   private appliedOnce = false
+  private shuttingDown = false
+  private inflightSet = false
+  private activeChild: ChildProcess | null = null
   private queue: Promise<void> = Promise.resolve()
 
   constructor(private readonly getCoreBinaryPath: () => string) {}
 
   public syncFromSnapshot(snap: StateSnapshot): void {
-    if (process.platform !== 'win32') return
+    if (process.platform !== 'win32' || this.shuttingDown) return
 
     const wantEnable =
       snap.status.state === 'RUNNING' &&
@@ -71,57 +77,128 @@ export class UserSessionSysProxy {
     const target = wantEnable ? `127.0.0.1:${snap.settings.mixedPort}` : null
     const extraBypass = wantEnable ? extractDirectBypassArg(snap.rules) : ''
     const key = target ? `${target}|${extraBypass}` : null
-    if (!this.appliedOnce && key === null) {
+    if (!this.appliedOnce && !this.ownedProxy && key === null) {
       // Do not disturb existing OS proxy on cold startup while HacBox core is stopped
       this.appliedOnce = true
-      return
-    }
-    if (this.appliedOnce && key === this.lastKey) {
+      this.confirmedKey = null
+      this.hasConfirmed = true
       return
     }
     this.appliedOnce = true
-    this.lastKey = key
 
     this.queue = this.queue
-      .then(() => this.applyAsync(target, extraBypass))
+      .then(async () => {
+        if (this.shuttingDown) {
+          return
+        }
+        // Deduplicate only against an actually confirmed OS state so a failed set/clear
+        // helper call is retried on the next snapshot or forceResync.
+        if (this.hasConfirmed && key === this.confirmedKey) {
+          return
+        }
+        if (key === null && !this.ownedProxy) {
+          this.confirmedKey = null
+          this.hasConfirmed = true
+          this.lastKey = null
+          return
+        }
+        try {
+          await this.applyAsync(target, extraBypass)
+          if (this.shuttingDown) {
+            return
+          }
+          this.confirmedKey = key
+          this.hasConfirmed = true
+          this.lastKey = key
+          this.ownedProxy = key !== null
+        } catch {
+          // Keep confirmedKey/ownedProxy unchanged so subsequent syncs or forceResync retry.
+        }
+      })
       .catch(() => undefined)
   }
 
   public forceResync(snap: StateSnapshot): void {
-    if (process.platform !== 'win32') return
-    this.appliedOnce = false
-    this.lastKey = null
+    if (process.platform !== 'win32' || this.shuttingDown) return
+    // Force re-application without erasing ownedProxy, so a previously failed clear still retries.
+    this.hasConfirmed = false
     this.syncFromSnapshot(snap)
   }
 
   public clearSync(): void {
     if (process.platform !== 'win32') return
-    if (this.lastKey === null) return
+    this.shuttingDown = true
+    if (this.activeChild) {
+      try {
+        this.activeChild.kill()
+      } catch {
+        // ignore if helper already exited
+      }
+      this.activeChild = null
+    }
+    if (!this.ownedProxy && this.lastKey === null && !this.inflightSet) return
     const bin = this.getCoreBinaryPath()
     if (!existsSync(bin)) return
     try {
       execFileSync(bin, ['--clear-sysproxy'], { windowsHide: true, timeout: 3000 })
       this.lastKey = null
+      this.confirmedKey = null
+      this.hasConfirmed = true
+      this.ownedProxy = false
     } catch {
       // ignore during app shutdown
     }
   }
 
   private applyAsync(target: string | null, extraBypass: string): Promise<void> {
+    if (this.shuttingDown && target !== null) {
+      return Promise.reject(new Error('sysproxy shutting down'))
+    }
     const bin = this.getCoreBinaryPath()
-    if (!existsSync(bin)) return Promise.resolve()
+    if (!existsSync(bin)) {
+      return Promise.reject(new Error(`hacbox-core binary not found at ${bin}`))
+    }
     const args = target
       ? extraBypass
         ? ['--set-sysproxy', target, '--sysproxy-bypass', extraBypass]
         : ['--set-sysproxy', target]
       : ['--clear-sysproxy']
-    return new Promise((resolve) => {
-      execFile(bin, args, { windowsHide: true, timeout: 4000 }, (err) => {
-        if (err) {
-          console.warn('[sysproxy] failed to apply', args.join(' '), err.message)
-        }
-        resolve()
-      })
+    if (target !== null) {
+      this.inflightSet = true
+    }
+    return new Promise((resolve, reject) => {
+      let child: ChildProcess | null = null
+      let settled = false
+      child =
+        execFile(bin, args, { windowsHide: true, timeout: 4000 }, (err) => {
+          settled = true
+          if (child && this.activeChild === child) {
+            this.activeChild = null
+          }
+          if (target !== null) {
+            this.inflightSet = false
+          }
+          if (err) {
+            console.warn('[sysproxy] failed to apply', args.join(' '), err.message)
+            reject(err)
+            return
+          }
+          if (target !== null && this.shuttingDown) {
+            // An in-flight --set-sysproxy completed after clearSync() ran during shutdown;
+            // immediately clear again so OS proxy is never left pointing at a dead local port.
+            try {
+              execFileSync(bin, ['--clear-sysproxy'], { windowsHide: true, timeout: 3000 })
+            } catch {
+              // ignore during shutdown
+            }
+            reject(new Error('sysproxy cleared during shutdown'))
+            return
+          }
+          resolve()
+        }) ?? null
+      if (!settled) {
+        this.activeChild = child
+      }
     })
   }
 }

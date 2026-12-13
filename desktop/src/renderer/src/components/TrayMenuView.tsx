@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { applyPrismTheme } from '@/theme/palettes'
-import type { OutboundMode, StateSnapshot } from '@shared/types'
+import { resolveWinBridgeRuntimeState, type OutboundMode, type StateSnapshot } from '@shared/types'
 
 /**
  * Adaptive-width Prism Tray Popover (Windows).
@@ -215,6 +215,34 @@ export const TrayMenuView: React.FC = () => {
           ] as const
         ).map(([key, label]) => {
           const checked = Boolean(snap?.settings[key])
+          const bridgeState =
+            key === 'winBridgeEnabled' ? resolveWinBridgeRuntimeState(snap?.status, snap?.settings) : 'OFF'
+          const bridgeStatusText =
+            key === 'winBridgeEnabled' && checked
+              ? bridgeState === 'WAITING_NETWORK'
+                ? isEn
+                  ? 'Waiting'
+                  : '等待网络'
+                : bridgeState === 'RECOVERING'
+                  ? isEn
+                    ? 'Recovering'
+                    : '恢复中'
+                  : bridgeState === 'FAILED'
+                    ? isEn
+                      ? 'Inactive'
+                      : '已失效'
+                    : bridgeState === 'STANDBY'
+                      ? isEn
+                        ? 'Standby'
+                        : '待机'
+                      : null
+              : null
+          const statusColor =
+            bridgeState === 'FAILED'
+              ? 'var(--hb-red)'
+              : bridgeState === 'WAITING_NETWORK' || bridgeState === 'RECOVERING'
+                ? 'var(--hb-amber)'
+                : 'var(--hb-primary)'
           return (
             <button
               key={key}
@@ -223,7 +251,11 @@ export const TrayMenuView: React.FC = () => {
               onClick={() => void window.hacbox.trayAction({ type: 'toggleFlag', key })}
             >
               <span style={{ color: checked ? 'var(--hb-text)' : 'var(--hb-text-muted)' }}>{label}</span>
-              {checked ? (
+              {bridgeStatusText ? (
+                <span className="text-[10.5px] font-medium shrink-0" style={{ color: statusColor }}>
+                  {bridgeStatusText}
+                </span>
+              ) : checked ? (
                 <HacIcon glyph="Check" size={13} color="var(--hb-primary)" />
               ) : (
                 <span className="w-[13px]" />

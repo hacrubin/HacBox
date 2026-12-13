@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { resolveStrings } from '@/i18n/strings'
-import { compareLogEntries } from '@shared/types'
+import { compareLogEntries, SnapshotVersionGuard } from '@shared/types'
 import type {
   ActiveConnection,
   AppBundleInfo,
@@ -255,7 +255,51 @@ const pendingLogQueue = new LogRingBuffer(MAX_UI_LOGS)
 let activeHydrateTail: LogRingBuffer | null = null
 let logFlushTimer: number | null = null
 let logStreamReceivedDuringClear = false
+const MAX_SNAPSHOT_RESYNC_ATTEMPTS = 5
 let coreDisconnectNotified = false
+const snapshotGuard = new SnapshotVersionGuard()
+let connectionEpoch = 0
+let snapshotResyncPromise: Promise<void> | null = null
+let snapshotResyncNeedsRetry = false
+let coreDisconnected = false
+let connectionSnapshotSynced = false
+
+function scheduleSnapshotResync(
+  get: () => AppStoreState,
+  expectedEpoch = connectionEpoch
+): Promise<void> {
+  if (snapshotResyncPromise) {
+    snapshotResyncNeedsRetry = true
+    return snapshotResyncPromise
+  }
+  const epoch = expectedEpoch
+  const task = (async () => {
+    for (let attempt = 0; attempt < MAX_SNAPSHOT_RESYNC_ATTEMPTS; attempt++) {
+      if (epoch !== connectionEpoch) return
+      snapshotResyncNeedsRetry = false
+      let fresh: StateSnapshot | null = null
+      try {
+        fresh = await window.hacbox.rpc<StateSnapshot>('state/get')
+      } catch {
+        return
+      }
+      if (epoch !== connectionEpoch) return
+      if (fresh) {
+        get().applySnapshot(fresh)
+      }
+      if (connectionSnapshotSynced && get().ready && get().settings && !snapshotResyncNeedsRetry) {
+        return
+      }
+    }
+  })().finally(() => {
+    if (snapshotResyncPromise === task) {
+      snapshotResyncPromise = null
+      snapshotResyncNeedsRetry = false
+    }
+  })
+  snapshotResyncPromise = task
+  return task
+}
 
 function appendCappedLogs(base: CoreLogEntry[], tail: CoreLogEntry[]): CoreLogEntry[] {
   if (tail.length >= MAX_UI_LOGS) {
@@ -474,9 +518,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   applySnapshot: (snap) => {
     coreDisconnectNotified = false
+    coreDisconnected = false
+    if (!snapshotGuard.acceptSnapshot(snap)) {
+      // If a newer event/coreState advanced statusRevision before the current connection's
+      // full snapshot landed (both on cold boot and after reconnect), keep resyncing until synced.
+      if (!get().ready || !get().settings || !connectionSnapshotSynced) {
+        if (snapshotResyncPromise) {
+          snapshotResyncNeedsRetry = true
+        } else {
+          void scheduleSnapshotResync(get, connectionEpoch)
+        }
+      }
+      return
+    }
+    connectionSnapshotSynced = true
+    const effectiveStatus = snap.status
+
     const prevCoreSig = lastCommittedCoreSig
     const prevRouteSig = lastCommittedRouteSig
-    const nextCoreSig = `${snap.status.state}:${snap.status.connectedSinceMs || 0}`
+    const nextCoreSig = `${effectiveStatus.state}:${effectiveStatus.connectedSinceMs || 0}`
     const nextRouteSig = `${snap.settings.outboundMode}:${snap.settings.selectedProfileId}:${snap.settings.mixedPort}`
 
     lastCommittedCoreSig = nextCoreSig
@@ -489,8 +549,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       profiles: snap.profiles || [],
       rules: snap.rules || [],
       policyGroups: snap.policyGroups ?? get().policyGroups,
-      runtimeGroups: snap.runtimeGroups ?? (snap.status.state === 'RUNNING' ? get().runtimeGroups : []),
-      status: snap.status,
+      runtimeGroups: snap.runtimeGroups ?? (effectiveStatus.state === 'RUNNING' ? get().runtimeGroups : []),
+      status: effectiveStatus,
       privilege: snap.privilege
     })
 
@@ -503,18 +563,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const coreMoved = prevCoreSig !== nextCoreSig
     const routeMoved = prevRouteSig !== nextRouteSig
 
-    if (coreMoved && (snap.status.state === 'RUNNING' || snap.status.state === 'STOPPED')) {
+    if (coreMoved && (effectiveStatus.state === 'RUNNING' || effectiveStatus.state === 'STOPPED')) {
       coreEpoch += 1
       if (routeMoved) routeEpoch += 1
       void get().inspectEgressIp({
         force: false,
-        delayMs: snap.status.state === 'RUNNING' ? 350 : 450
+        delayMs: effectiveStatus.state === 'RUNNING' ? 350 : 450
       })
-    } else if (routeMoved && snap.status.state !== 'STARTING' && snap.status.state !== 'STOPPING') {
+    } else if (routeMoved && effectiveStatus.state !== 'STARTING' && effectiveStatus.state !== 'STOPPING') {
       routeEpoch += 1
       void get().inspectEgressIp({
         force: false,
-        delayMs: snap.status.state === 'RUNNING' ? 350 : 0
+        delayMs: effectiveStatus.state === 'RUNNING' ? 350 : 0
       })
     }
   },
@@ -527,6 +587,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           get().applySnapshot(ev.params as StateSnapshot)
         } else if (ev.method === 'event/coreState') {
           const st = ev.params as CoreStatus
+          if (!snapshotGuard.acceptStatus(st)) {
+            return
+          }
           const prevState = get().status?.state
           const nextCoreSig = `${st.state}:${st.connectedSinceMs || 0}`
           const coreMoved = lastCommittedCoreSig !== null && lastCommittedCoreSig !== nextCoreSig
@@ -604,13 +667,27 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             }, LOG_FLUSH_INTERVAL_MS)
           }
         } else if (ev.method === 'event/coreDisconnected') {
+          connectionEpoch += 1
+          coreDisconnected = true
+          connectionSnapshotSynced = false
+          snapshotResyncPromise = null
+          snapshotResyncNeedsRetry = false
+          snapshotGuard.reset()
           if (!coreDisconnectNotified) {
             coreDisconnectNotified = true
             const detail = (ev.params as { message?: string } | undefined)?.message
             get().toast(detail ? `Core disconnected: ${detail}` : 'Core disconnected', 'error')
           }
         } else if (ev.method === 'event/coreReconnected') {
+          connectionEpoch += 1
+          coreDisconnected = false
+          connectionSnapshotSynced = false
+          snapshotResyncPromise = null
+          snapshotResyncNeedsRetry = false
+          snapshotGuard.reset()
           coreDisconnectNotified = false
+          // Actively hydrate the newly connected daemon's full state even if it stays idle.
+          void scheduleSnapshotResync(get, connectionEpoch)
           if (logSubscriberCount > 0) {
             hydrateRecentLogs(set)
           }
@@ -653,15 +730,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       })
     }
 
+    const bootEpoch = connectionEpoch
     try {
       const [meta, snap, updateState] = await Promise.all([
         window.hacbox.getMeta(),
         window.hacbox.rpc<StateSnapshot>('state/get'),
         window.hacbox.updateGetState().catch(() => null)
       ])
+      // Desktop metadata & updater state come from Electron Main and remain valid across core reconnects.
       set({ meta, updateState })
+      if (bootEpoch !== connectionEpoch) {
+        // Core disconnected/reconnected while bootstrap was in flight; discard stale backend snapshot.
+        return
+      }
       get().applySnapshot(snap)
+      if (bootEpoch === connectionEpoch && (!get().ready || !get().settings)) {
+        const active = snapshotResyncPromise || scheduleSnapshotResync(get, bootEpoch)
+        await active
+      }
     } catch (err) {
+      if (bootEpoch !== connectionEpoch) return
       get().toast((err as Error).message || 'Failed to connect core', 'error')
     }
   },
@@ -688,6 +776,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   updateSettings: async (patch, reloadIfRunning = false) => {
+    if (coreDisconnected) return
+    const startEpoch = connectionEpoch
+    if (snapshotResyncPromise) {
+      await snapshotResyncPromise
+    }
+    // If an earlier post-reconnect resync failed transiently, actively re-fetch the current
+    // connection's authoritative snapshot on the user's next action instead of silently stalling.
+    if (!connectionSnapshotSynced && !coreDisconnected && startEpoch === connectionEpoch) {
+      await scheduleSnapshotResync(get, startEpoch)
+    }
+    if (coreDisconnected || !connectionSnapshotSynced || startEpoch !== connectionEpoch) {
+      if (!coreDisconnected && startEpoch === connectionEpoch) {
+        get().toast('Core state is still syncing, please retry', 'error')
+      }
+      return
+    }
     const current = get().settings
     if (!current) return
     const merged: AppSettings = { ...current, ...patch }
@@ -695,12 +799,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     try {
       if (typeof patch.launchAtLogin === 'boolean') {
         await window.hacbox.setLaunchAtLogin(patch.launchAtLogin)
+        if (coreDisconnected || !connectionSnapshotSynced || startEpoch !== connectionEpoch) {
+          return
+        }
       }
       const snap = await window.hacbox.rpc<StateSnapshot>('settings/update', {
         settings: merged,
         reloadIfRunning
       })
-      get().applySnapshot(snap)
+      if (startEpoch === connectionEpoch) {
+        get().applySnapshot(snap)
+      }
     } catch (err) {
       get().toast((err as Error).message, 'error')
       const snap = await window.hacbox.rpc<StateSnapshot>('state/get').catch(() => null)

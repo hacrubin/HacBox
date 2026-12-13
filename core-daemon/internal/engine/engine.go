@@ -372,6 +372,20 @@ func (e *Engine) DeviceWake() {
 	}
 }
 
+func (e *Engine) IsNetworkPaused() bool {
+	e.mu.Lock()
+	pm := e.pauseMgr
+	e.mu.Unlock()
+	return pm != nil && pm.IsNetworkPaused()
+}
+
+func (e *Engine) IsDevicePaused() bool {
+	e.mu.Lock()
+	pm := e.pauseMgr
+	e.mu.Unlock()
+	return pm != nil && pm.IsDevicePaused()
+}
+
 func (e *Engine) ResetNetwork() {
 	e.mu.Lock()
 	inst := e.box

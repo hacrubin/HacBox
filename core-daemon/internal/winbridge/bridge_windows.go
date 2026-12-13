@@ -54,7 +54,25 @@ const (
 
 	tcpTableOwnerPIDAll = 5
 	udpTableOwnerPID    = 1
+
+	reinjectErrFlushInterval  = 15 * time.Second
+	defaultStopWaitTimeout    = 3 * time.Second
+	failedShutdownWaitTimeout = 250 * time.Millisecond
+	maxUDPQueuedPerKey        = 16
+	maxUDPInflightCreates     = 128
 )
+
+// winDivertFilter captures outbound non-loopback TCP & UDP (IPv4 + IPv6) while bypassing
+// critical OS network-bringup and link-local control traffic directly in the kernel filter:
+//   - IPv4 DHCPv4 UDP port pairs (68->67 client, 67->68 server)
+//   - IPv6 DHCPv6 UDP port pairs (546->547 client, 547->546 server)
+//   - IPv4 multicast (224.0.0.0/4) and limited broadcast (255.255.255.255)
+//   - IPv6 multicast (ff00::/8)
+const winDivertFilter = "outbound and !loopback and (tcp or udp) and (ip or ipv6)" +
+	" and (!ip or !udp or ((udp.SrcPort != 68 or udp.DstPort != 67) and (udp.SrcPort != 67 or udp.DstPort != 68)))" +
+	" and (!ipv6 or !udp or ((udp.SrcPort != 546 or udp.DstPort != 547) and (udp.SrcPort != 547 or udp.DstPort != 546)))" +
+	" and (!ip or ((ip.DstAddr < 224.0.0.0 or ip.DstAddr > 239.255.255.255) and ip.DstAddr != 255.255.255.255))" +
+	" and (!ipv6 or ipv6.DstAddr < ff00::)"
 
 // WinDivertAddress mirrors WINDIVERT_ADDRESS (80 bytes exact on amd64/arm64).
 type WinDivertAddress struct {
@@ -69,13 +87,14 @@ func (a *WinDivertAddress) ifIdx() uint32 {
 }
 
 type Config struct {
-	CoreExecPath string
-	MixedPort    int
-	ProxyDialer  N.Dialer
-	BypassMode   bool // false = intercept ONLY matched apps (ProxyBridge default), true = intercept all EXCEPT matched apps
-	Entries      []model.PerAppEntry
-	LogFunc      func(level int, msg string)
-	OnFatalError func(reason string)
+	CoreExecPath  string
+	MixedPort     int
+	ProxyDialer   N.Dialer
+	BypassMode    bool // false = intercept ONLY matched apps (ProxyBridge default), true = intercept all EXCEPT matched apps
+	Entries       []model.PerAppEntry
+	LogFunc       func(level int, msg string)
+	OnFatalError  func(reason string)
+	OnStateChange func(active bool, reason string)
 }
 
 type processMatcher struct {
@@ -157,7 +176,21 @@ type udpSession struct {
 	isV6       bool
 	conn       net.PacketConn
 	cancel     context.CancelFunc
-	lastActive int64
+	lastActive atomic.Int64
+
+	writeMu sync.Mutex
+	writeQ  []udpQueuedPacket
+	writing bool
+}
+
+type udpQueuedPacket struct {
+	dstIP   netip.Addr
+	dstPort uint16
+	payload []byte
+}
+
+type udpPendingCreate struct {
+	queued []udpQueuedPacket
 }
 
 type pidCacheItem struct {
@@ -165,51 +198,95 @@ type pidCacheItem struct {
 	expireAt int64
 }
 
+type divertOps struct {
+	open          func(filterBytes []byte) (syscall.Handle, error)
+	recv          func(h syscall.Handle, pkt []byte, addr *WinDivertAddress) (uint32, error)
+	send          func(h syscall.Handle, pkt []byte, addr *WinDivertAddress) (uint32, error)
+	shutdown      func(h syscall.Handle, how uint32) error
+	close         func(h syscall.Handle) error
+	setParam      func(h syscall.Handle, param uint32, val uint64) error
+	calcChecksums func(pkt []byte, addr *WinDivertAddress)
+}
+
+type bridgeSession struct {
+	bridge      *Bridge
+	gen         uint64
+	cfg         Config
+	matcher     *processMatcher
+	relayPort   uint16
+	tcpLn       net.Listener
+	ctx         context.Context
+	cancel      context.CancelFunc
+	loopWG           sync.WaitGroup
+	done             chan struct{}
+	shutdownFailedCh chan struct{}
+	standbyOnly      bool
+	rawHandle        syscall.Handle // immutable handle value for lock-free WinDivertShutdown
+
+	shuttingDown       atomic.Bool
+	shutdownOnce       sync.Once
+	shutdownFailedOnce sync.Once
+	closeOnce          sync.Once
+	fatalOnce          sync.Once
+
+	handleMu     sync.Mutex
+	handle       syscall.Handle
+	handleClosed bool
+
+	closeErrMu  sync.Mutex
+	shutdownErr error
+	closeErr    error
+
+	natMu            sync.RWMutex
+	tcpNat           map[natKey]*tcpNatEntry
+	udpMu            sync.Mutex
+	udpSesses        map[udpKey]*udpSession
+	udpInflight      map[udpKey]*udpPendingCreate
+	sendFailStreak   atomic.Int32
+	udpQueueDrops    atomic.Int64
+	udpInflightDrops atomic.Int64
+
+	errLogMu     sync.Mutex
+	errCounts    map[string]int64
+	errLastFlush time.Time
+}
+
 type Bridge struct {
-	mu       sync.Mutex
-	active   bool
-	cfg      Config
-	matcher  *processMatcher
-	selfPID  uint32
-	handle   syscall.Handle
-	tcpLn    net.Listener
-	relayPort uint16
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	lifecycleMu           sync.Mutex // serializes Start/Stop so prior handle Close completes before new Open
+	stateMu               sync.Mutex // guards session, gen, closingDone, unconfirmedReleaseErr
+	session               *bridgeSession
+	gen                   uint64
+	closingDone           <-chan struct{}
+	unconfirmedReleaseErr error
+	stopWaitTimeout       time.Duration // zero => defaultStopWaitTimeout
 
-	dll                  *syscall.LazyDLL
-	procOpen             *syscall.LazyProc
-	procRecv             *syscall.LazyProc
-	procSend             *syscall.LazyProc
-	procShutdown         *syscall.LazyProc
-	procClose            *syscall.LazyProc
-	procSetParam         *syscall.LazyProc
-	procCalcChecksums    *syscall.LazyProc
+	selfPID uint32
+	ops     *divertOps
 
-	natMu          sync.RWMutex
-	tcpNat         map[natKey]*tcpNatEntry
-	udpMu          sync.Mutex
-	udpSesses      map[udpKey]*udpSession
-	pidMu          sync.RWMutex
-	pidCache       map[uint32]pidCacheItem
-	sendMu         sync.Mutex
-	sendFailStreak atomic.Int32
-	fatalOnce      sync.Once
+	dll               *syscall.LazyDLL
+	procOpen          *syscall.LazyProc
+	procRecv          *syscall.LazyProc
+	procSend          *syscall.LazyProc
+	procShutdown      *syscall.LazyProc
+	procClose         *syscall.LazyProc
+	procSetParam      *syscall.LazyProc
+	procCalcChecksums *syscall.LazyProc
+
+	pidMu    sync.RWMutex
+	pidCache map[uint32]pidCacheItem
 }
 
 var (
-	iphlpapiDLL           = syscall.NewLazyDLL("iphlpapi.dll")
-	procGetExtTcpTable    = iphlpapiDLL.NewProc("GetExtendedTcpTable")
-	procGetExtUdpTable    = iphlpapiDLL.NewProc("GetExtendedUdpTable")
-	firewallRuleEnsured   sync.Once
+	iphlpapiDLL         = syscall.NewLazyDLL("iphlpapi.dll")
+	procGetExtTcpTable  = iphlpapiDLL.NewProc("GetExtendedTcpTable")
+	procGetExtUdpTable  = iphlpapiDLL.NewProc("GetExtendedUdpTable")
+	firewallRuleEnsured sync.Once
 )
 
 func New() *Bridge {
 	return &Bridge{
-		selfPID:   uint32(os.Getpid()),
-		tcpNat:    make(map[natKey]*tcpNatEntry),
-		udpSesses: make(map[udpKey]*udpSession),
-		pidCache:  make(map[uint32]pidCacheItem),
+		selfPID:  uint32(os.Getpid()),
+		pidCache: make(map[uint32]pidCacheItem),
 	}
 }
 
@@ -252,31 +329,121 @@ func resolveWinDivertPaths(coreExecPath string) (string, string) {
 }
 
 func (b *Bridge) IsActive() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.active
+	b.stateMu.Lock()
+	s := b.session
+	b.stateMu.Unlock()
+	return s != nil && !s.standbyOnly && !s.shuttingDown.Load()
+}
+
+func (b *Bridge) IsStandby() bool {
+	b.stateMu.Lock()
+	s := b.session
+	b.stateMu.Unlock()
+	return s != nil && s.standbyOnly && !s.shuttingDown.Load()
+}
+
+func (b *Bridge) effectiveStopWaitTimeout() time.Duration {
+	if b.stopWaitTimeout > 0 {
+		return b.stopWaitTimeout
+	}
+	return defaultStopWaitTimeout
 }
 
 func (b *Bridge) loadDLL(coreExecPath string) error {
-	if b.dll != nil {
+	if b.ops != nil {
 		return nil
 	}
-	dllPath, _ := resolveWinDivertPaths(coreExecPath)
-	if dllPath == "" {
-		return errors.New("WinDivert.dll / WinDivert64.sys not found alongside hacbox-core.exe")
+	if b.dll == nil {
+		dllPath, _ := resolveWinDivertPaths(coreExecPath)
+		if dllPath == "" {
+			return errors.New("WinDivert.dll / WinDivert64.sys not found alongside hacbox-core.exe")
+		}
+		dll := syscall.NewLazyDLL(dllPath)
+		if err := dll.Load(); err != nil {
+			return fmt.Errorf("load WinDivert.dll: %w", err)
+		}
+		b.dll = dll
+		b.procOpen = dll.NewProc("WinDivertOpen")
+		b.procRecv = dll.NewProc("WinDivertRecv")
+		b.procSend = dll.NewProc("WinDivertSend")
+		b.procShutdown = dll.NewProc("WinDivertShutdown")
+		b.procClose = dll.NewProc("WinDivertClose")
+		b.procSetParam = dll.NewProc("WinDivertSetParam")
+		b.procCalcChecksums = dll.NewProc("WinDivertHelperCalcChecksums")
 	}
-	dll := syscall.NewLazyDLL(dllPath)
-	if err := dll.Load(); err != nil {
-		return fmt.Errorf("load WinDivert.dll: %w", err)
+	b.ops = &divertOps{
+		open: func(filterBytes []byte) (syscall.Handle, error) {
+			h, _, openErr := b.procOpen.Call(
+				uintptr(unsafe.Pointer(&filterBytes[0])),
+				uintptr(winDivertLayerNetwork),
+				uintptr(0),
+				uintptr(0),
+			)
+			runtime.KeepAlive(filterBytes)
+			handle := syscall.Handle(h)
+			if handle == syscall.InvalidHandle || handle == 0 {
+				return 0, openErr
+			}
+			return handle, nil
+		},
+		recv: func(h syscall.Handle, pkt []byte, addr *WinDivertAddress) (uint32, error) {
+			var recvLen uint32
+			ret, _, callErr := b.procRecv.Call(
+				uintptr(h),
+				uintptr(unsafe.Pointer(&pkt[0])),
+				uintptr(len(pkt)),
+				uintptr(unsafe.Pointer(&recvLen)),
+				uintptr(unsafe.Pointer(addr)),
+			)
+			if ret == 0 {
+				return 0, callErr
+			}
+			return recvLen, nil
+		},
+		send: func(h syscall.Handle, pkt []byte, addr *WinDivertAddress) (uint32, error) {
+			var sent uint32
+			ret, _, callErr := b.procSend.Call(
+				uintptr(h),
+				uintptr(unsafe.Pointer(&pkt[0])),
+				uintptr(len(pkt)),
+				uintptr(unsafe.Pointer(&sent)),
+				uintptr(unsafe.Pointer(addr)),
+			)
+			if ret == 0 {
+				return 0, callErr
+			}
+			return sent, nil
+		},
+		shutdown: func(h syscall.Handle, how uint32) error {
+			ret, _, callErr := b.procShutdown.Call(uintptr(h), uintptr(how))
+			if ret == 0 {
+				return callErr
+			}
+			return nil
+		},
+		close: func(h syscall.Handle) error {
+			ret, _, callErr := b.procClose.Call(uintptr(h))
+			if ret == 0 {
+				return callErr
+			}
+			return nil
+		},
+		setParam: func(h syscall.Handle, param uint32, val uint64) error {
+			ret, _, callErr := b.procSetParam.Call(uintptr(h), uintptr(param), uintptr(val))
+			if ret == 0 {
+				return callErr
+			}
+			return nil
+		},
+		calcChecksums: func(pkt []byte, addr *WinDivertAddress) {
+			_, _, _ = b.procCalcChecksums.Call(
+				uintptr(unsafe.Pointer(&pkt[0])),
+				uintptr(len(pkt)),
+				uintptr(unsafe.Pointer(addr)),
+				0,
+			)
+		},
 	}
-	b.dll = dll
-	b.procOpen = dll.NewProc("WinDivertOpen")
-	b.procRecv = dll.NewProc("WinDivertRecv")
-	b.procSend = dll.NewProc("WinDivertSend")
-	b.procShutdown = dll.NewProc("WinDivertShutdown")
-	b.procClose = dll.NewProc("WinDivertClose")
-	b.procSetParam = dll.NewProc("WinDivertSetParam")
-	b.procCalcChecksums = dll.NewProc("WinDivertHelperCalcChecksums")
 	return nil
 }
 
@@ -362,14 +529,8 @@ func (b *Bridge) openWinDivertWithRetry(filterBytes []byte, logFunc func(int, st
 	var lastErr error
 
 	for attempt := 0; attempt <= len(backoffs); attempt++ {
-		h, _, openErr := b.procOpen.Call(
-			uintptr(unsafe.Pointer(&filterBytes[0])),
-			uintptr(winDivertLayerNetwork),
-			uintptr(0),
-			uintptr(0),
-		)
-		handle := syscall.Handle(h)
-		if handle != syscall.InvalidHandle && handle != 0 {
+		handle, openErr := b.ops.open(filterBytes)
+		if openErr == nil && handle != syscall.InvalidHandle && handle != 0 {
 			if attempt > 0 && logFunc != nil {
 				logFunc(4, fmt.Sprintf("[winbridge] WinDivertOpen recovered automatically after %d retry attempt(s)", attempt))
 			}
@@ -392,12 +553,160 @@ func (b *Bridge) openWinDivertWithRetry(filterBytes []byte, logFunc func(int, st
 	return 0, fmt.Errorf("WinDivertOpen failed (requires Administrator / HacBoxCoreService): %v", lastErr)
 }
 
-func (b *Bridge) Start(cfg Config) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func isReleaseUnconfirmed(shutdownErr, closeErr error) bool {
+	if closeErr == nil {
+		return false
+	}
+	if shutdownErr == nil && errors.Is(closeErr, syscall.Errno(6)) {
+		// ERROR_INVALID_HANDLE after a clean WinDivertShutdown indicates the handle is already closed.
+		return false
+	}
+	return true
+}
 
-	if b.active {
-		b.stopLocked()
+func (b *Bridge) waitForDone(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (b *Bridge) waitForSessionDone(s *bridgeSession, timeout time.Duration) bool {
+	if s == nil || s.done == nil {
+		return true
+	}
+	select {
+	case <-s.done:
+		return true
+	default:
+	}
+	start := time.Now()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	failCh := s.shutdownFailedCh
+	if failCh == nil || timeout <= failedShutdownWaitTimeout {
+		select {
+		case <-s.done:
+			return true
+		case <-timer.C:
+			return false
+		}
+	}
+
+	select {
+	case <-s.done:
+		return true
+	case <-timer.C:
+		return false
+	case <-failCh:
+		// Shutdown failed: tighten remaining wait to failedShutdownWaitTimeout so Stop() returns promptly.
+		remaining := timeout - time.Since(start)
+		if remaining <= 0 {
+			select {
+			case <-s.done:
+				return true
+			default:
+				return false
+			}
+		}
+		if remaining > failedShutdownWaitTimeout {
+			remaining = failedShutdownWaitTimeout
+		}
+		return b.waitForDone(s.done, remaining)
+	}
+}
+
+func (b *Bridge) stopActiveLocked() error {
+	timeout := b.effectiveStopWaitTimeout()
+	for {
+		b.stateMu.Lock()
+		s := b.session
+		b.session = nil
+		done := b.closingDone
+		if s != nil {
+			done = s.done
+			b.closingDone = done
+		}
+		b.stateMu.Unlock()
+
+		if s != nil {
+			// Mark stopping without blocking and run WinDivertShutdown + Wait + Close on the
+			// single-owner finalizer goroutine so stopWaitTimeout bounds shutdown itself too.
+			s.markStopping()
+			s.startFinalizer()
+			if !b.waitForSessionDone(s, timeout) {
+				err := fmt.Errorf("winbridge session #%d stop timed out after %v (shutdownErr=%v); previous handle still pinned until finalizer exits", s.gen, timeout, s.getShutdownErr())
+				if s.cfg.LogFunc != nil {
+					s.cfg.LogFunc(2, "[winbridge] "+err.Error())
+				}
+				return err
+			}
+			b.stateMu.Lock()
+			if b.closingDone == done {
+				b.closingDone = nil
+			}
+			b.stateMu.Unlock()
+			if closeErr := s.getCloseErr(); closeErr != nil {
+				return closeErr
+			}
+			continue
+		}
+		if done != nil {
+			if !b.waitForDone(done, timeout) {
+				return fmt.Errorf("previous WinDivert session has not finished closing after %v", timeout)
+			}
+			b.stateMu.Lock()
+			if b.closingDone == done {
+				b.closingDone = nil
+			}
+			b.stateMu.Unlock()
+			continue
+		}
+		return nil
+	}
+}
+
+func (b *Bridge) Start(cfg Config) error {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+
+	if stopErr := b.stopActiveLocked(); stopErr != nil {
+		b.stateMu.Lock()
+		stillPinned := b.closingDone != nil
+		unconfirmed := b.unconfirmedReleaseErr
+		b.stateMu.Unlock()
+		if stillPinned {
+			return fmt.Errorf("cannot start WinDivert bridge while previous handle is still closing: %w", stopErr)
+		}
+		if unconfirmed != nil {
+			return fmt.Errorf("cannot start WinDivert bridge after unconfirmed handle release: %w", unconfirmed)
+		}
+		if cfg.LogFunc != nil {
+			cfg.LogFunc(3, fmt.Sprintf("[winbridge] prior WinDivert session reported close error before restart: %v", stopErr))
+		}
+	}
+	b.stateMu.Lock()
+	stillPinned := b.closingDone != nil
+	unconfirmed := b.unconfirmedReleaseErr
+	b.stateMu.Unlock()
+	if stillPinned {
+		return errors.New("cannot start WinDivert bridge while previous handle is still closing")
+	}
+	if unconfirmed != nil {
+		return fmt.Errorf("cannot start WinDivert bridge after unconfirmed handle release: %w", unconfirmed)
 	}
 
 	if err := b.loadDLL(cfg.CoreExecPath); err != nil {
@@ -405,18 +714,42 @@ func (b *Bridge) Start(cfg Config) error {
 	}
 
 	matcher := newProcessMatcher(cfg.BypassMode, cfg.Entries)
-	// In allowlist mode with zero apps selected, keep bridge idle safely instead of opening driver for nothing
+	b.stateMu.Lock()
+	b.gen++
+	gen := b.gen
+	b.stateMu.Unlock()
+
+	// In allowlist mode with zero apps selected, keep bridge in explicit STANDBY instead of opening driver for nothing
 	if !cfg.BypassMode && matcher.isEmpty() {
-		if cfg.LogFunc != nil {
-			cfg.LogFunc(4, "[winbridge] no apps selected yet; transparent bridge standing by")
+		ctx, cancel := context.WithCancel(context.Background())
+		sess := &bridgeSession{
+			bridge:           b,
+			gen:              gen,
+			cfg:              cfg,
+			matcher:          matcher,
+			ctx:              ctx,
+			cancel:           cancel,
+			done:             make(chan struct{}),
+			shutdownFailedCh: make(chan struct{}),
+			standbyOnly:      true,
+			handleClosed:     true,
+			tcpNat:           make(map[natKey]*tcpNatEntry),
+			udpSesses:        make(map[udpKey]*udpSession),
+			udpInflight:      make(map[udpKey]*udpPendingCreate),
+			errCounts:        make(map[string]int64),
 		}
-		b.cfg = cfg
-		b.matcher = matcher
-		b.active = true
+		b.stateMu.Lock()
+		b.session = sess
+		b.stateMu.Unlock()
+		if cfg.LogFunc != nil {
+			cfg.LogFunc(4, fmt.Sprintf("[winbridge] session #%d no apps selected yet; transparent bridge standing by", gen))
+		}
 		return nil
 	}
 
-	ensureInboundFirewallRule(cfg.CoreExecPath)
+	if b.dll != nil {
+		ensureInboundFirewallRule(cfg.CoreExecPath)
+	}
 
 	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
@@ -425,8 +758,8 @@ func (b *Bridge) Start(cfg Config) error {
 	relayPort := uint16(ln.Addr().(*net.TCPAddr).Port)
 
 	// Open WinDivert at Network layer capturing outbound non-loopback TCP & UDP (IPv4 + IPv6)
-	filter := "outbound and !loopback and (tcp or udp) and (ip or ipv6)"
-	filterBytes := append([]byte(filter), 0)
+	// while excluding family-scoped DHCPv4/v6, IPv4 multicast/limited broadcast, and IPv6 multicast in-kernel.
+	filterBytes := append([]byte(winDivertFilter), 0)
 	handle, openErr := b.openWinDivertWithRetry(filterBytes, cfg.LogFunc)
 	runtime.KeepAlive(filterBytes)
 	if openErr != nil {
@@ -435,96 +768,305 @@ func (b *Bridge) Start(cfg Config) error {
 	}
 
 	// Tune WinDivert queue for smooth high-throughput desktop traffic
-	_, _, _ = b.procSetParam.Call(uintptr(handle), uintptr(winDivertParamQueueLength), uintptr(8192))
-	_, _, _ = b.procSetParam.Call(uintptr(handle), uintptr(winDivertParamQueueTime), uintptr(4000))
-	_, _, _ = b.procSetParam.Call(uintptr(handle), uintptr(winDivertParamQueueSize), uintptr(16*1024*1024))
+	if b.ops.setParam != nil {
+		_ = b.ops.setParam(handle, winDivertParamQueueLength, 8192)
+		_ = b.ops.setParam(handle, winDivertParamQueueTime, 4000)
+		_ = b.ops.setParam(handle, winDivertParamQueueSize, 16*1024*1024)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	b.cfg = cfg
-	b.matcher = matcher
-	b.handle = handle
-	b.tcpLn = ln
-	b.relayPort = relayPort
-	b.cancel = cancel
-	b.active = true
-	b.tcpNat = make(map[natKey]*tcpNatEntry)
-	b.udpSesses = make(map[udpKey]*udpSession)
-	b.sendFailStreak.Store(0)
-	b.fatalOnce = sync.Once{}
+	sess := &bridgeSession{
+		bridge:           b,
+		gen:              gen,
+		cfg:              cfg,
+		matcher:          matcher,
+		relayPort:        relayPort,
+		tcpLn:            ln,
+		ctx:              ctx,
+		cancel:           cancel,
+		done:             make(chan struct{}),
+		shutdownFailedCh: make(chan struct{}),
+		rawHandle:        handle,
+		handle:           handle,
+		tcpNat:           make(map[natKey]*tcpNatEntry),
+		udpSesses:        make(map[udpKey]*udpSession),
+		udpInflight:      make(map[udpKey]*udpPendingCreate),
+		errCounts:        make(map[string]int64),
+		errLastFlush:     time.Now(),
+	}
 
-	b.wg.Add(3)
-	go b.packetLoop(ctx)
-	go b.acceptLoop(ctx)
-	go b.cleanupLoop(ctx)
+	b.stateMu.Lock()
+	b.session = sess
+	b.stateMu.Unlock()
+
+	sess.loopWG.Add(3)
+	go sess.packetLoop(handle)
+	go sess.acceptLoop()
+	go sess.cleanupLoop()
 
 	if cfg.LogFunc != nil {
 		mode := "allowlist"
 		if cfg.BypassMode {
 			mode = "bypass"
 		}
-		cfg.LogFunc(4, fmt.Sprintf("[winbridge] WinDivert non-TUN transparent proxy active (mode=%s, rules=%d, relay=:%d -> socks=:%d)", mode, len(cfg.Entries), relayPort, cfg.MixedPort))
+		cfg.LogFunc(4, fmt.Sprintf("[winbridge] session #%d WinDivert active (mode=%s, rules=%d, relay=:%d -> socks=:%d)", gen, mode, len(cfg.Entries), relayPort, cfg.MixedPort))
 	}
 	return nil
 }
 
 func (b *Bridge) Stop() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.stopLocked()
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	_ = b.stopActiveLocked()
 }
 
-func (b *Bridge) stopLocked() {
-	if !b.active {
+func (b *Bridge) teardownFatalSession(s *bridgeSession, reason string) {
+	b.stateMu.Lock()
+	wasCurrent := b.session == s
+	if wasCurrent {
+		b.session = nil
+		b.closingDone = s.done
+	}
+	b.stateMu.Unlock()
+
+	// Start single-owner background finalizer so handle close runs unconditionally even if
+	// this session was already superseded or auto-recovery is throttled/exhausted.
+	s.markStopping()
+	s.startFinalizer()
+	finished := b.waitForSessionDone(s, b.effectiveStopWaitTimeout())
+	if finished {
+		b.stateMu.Lock()
+		if b.closingDone == s.done {
+			b.closingDone = nil
+		}
+		b.stateMu.Unlock()
+	} else if s.cfg.LogFunc != nil {
+		s.cfg.LogFunc(2, fmt.Sprintf("[winbridge] session #%d fatal teardown timed out waiting for finalizer exit (shutdownErr=%v); keeping handle pinned", s.gen, s.getShutdownErr()))
+	}
+
+	if wasCurrent {
+		if s.cfg.OnStateChange != nil {
+			s.cfg.OnStateChange(false, reason)
+		}
+		if s.cfg.OnFatalError != nil {
+			s.cfg.OnFatalError(reason)
+		}
+	}
+}
+
+func (s *bridgeSession) getShutdownErr() error {
+	s.closeErrMu.Lock()
+	defer s.closeErrMu.Unlock()
+	return s.shutdownErr
+}
+
+func (s *bridgeSession) getCloseErr() error {
+	s.closeErrMu.Lock()
+	defer s.closeErrMu.Unlock()
+	return s.closeErr
+}
+
+func (s *bridgeSession) markStopping() {
+	s.shuttingDown.Store(true)
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+func (s *bridgeSession) beginShutdown() {
+	s.shutdownOnce.Do(func() {
+		s.markStopping()
+		if s.tcpLn != nil {
+			_ = s.tcpLn.Close()
+		}
+		// Use immutable rawHandle without acquiring handleMu so a blocked WinDivertSend
+		// cannot prevent WinDivertShutdown from unblocking kernel I/O.
+		h := s.rawHandle
+		if !s.standbyOnly && h != 0 && h != syscall.InvalidHandle && s.bridge.ops != nil && s.bridge.ops.shutdown != nil {
+			var shutErr error
+			for attempt := 0; attempt < 2; attempt++ {
+				shutErr = s.bridge.ops.shutdown(h, winDivertShutdownBoth)
+				if shutErr == nil {
+					break
+				}
+			}
+			if shutErr != nil {
+				s.closeErrMu.Lock()
+				s.shutdownErr = shutErr
+				s.closeErrMu.Unlock()
+				if s.shutdownFailedCh != nil {
+					s.shutdownFailedOnce.Do(func() { close(s.shutdownFailedCh) })
+				}
+				if s.cfg.LogFunc != nil {
+					s.cfg.LogFunc(3, fmt.Sprintf("[winbridge] session #%d WinDivertShutdown failed: %v", s.gen, shutErr))
+				}
+			}
+		}
+
+		s.udpMu.Lock()
+		for k, sess := range s.udpSesses {
+			if sess.cancel != nil {
+				sess.cancel()
+			}
+			if sess.conn != nil {
+				_ = sess.conn.Close()
+			}
+			delete(s.udpSesses, k)
+		}
+		for k := range s.udpInflight {
+			delete(s.udpInflight, k)
+		}
+		s.udpMu.Unlock()
+	})
+}
+
+func (s *bridgeSession) startFinalizer() {
+	s.closeOnce.Do(func() {
+		go func() {
+			defer close(s.done)
+			s.beginShutdown()
+			s.loopWG.Wait()
+			s.flushReinjectErrs(true)
+
+			var (
+				attemptedClose bool
+				closeErr       error
+			)
+			s.handleMu.Lock()
+			if !s.handleClosed && s.handle != 0 && s.handle != syscall.InvalidHandle {
+				h := s.handle
+				s.handle = 0
+				s.handleClosed = true
+				attemptedClose = true
+				if s.bridge.ops != nil && s.bridge.ops.close != nil {
+					closeErr = s.bridge.ops.close(h)
+				}
+			} else {
+				s.handle = 0
+				s.handleClosed = true
+			}
+			s.handleMu.Unlock()
+
+			s.natMu.Lock()
+			s.tcpNat = make(map[natKey]*tcpNatEntry)
+			s.natMu.Unlock()
+
+			s.closeErrMu.Lock()
+			s.closeErr = closeErr
+			s.closeErrMu.Unlock()
+
+			if attemptedClose && s.bridge != nil && isReleaseUnconfirmed(s.getShutdownErr(), closeErr) {
+				s.bridge.stateMu.Lock()
+				s.bridge.unconfirmedReleaseErr = fmt.Errorf("session #%d WinDivert handle release unconfirmed (shutdownErr=%v, closeErr=%w)", s.gen, s.getShutdownErr(), closeErr)
+				s.bridge.stateMu.Unlock()
+			}
+
+			if s.cfg.LogFunc != nil {
+				if attemptedClose {
+					if closeErr != nil {
+						s.cfg.LogFunc(2, fmt.Sprintf("[winbridge] session #%d WinDivertClose failed: %v", s.gen, closeErr))
+					} else {
+						s.cfg.LogFunc(4, fmt.Sprintf("[winbridge] session #%d WinDivert handle closed", s.gen))
+					}
+				} else if s.standbyOnly {
+					s.cfg.LogFunc(4, fmt.Sprintf("[winbridge] session #%d standby stopped", s.gen))
+				}
+			}
+		}()
+	})
+}
+
+func (s *bridgeSession) triggerFatal(reason string) {
+	s.fatalOnce.Do(func() {
+		// Mark stopping immediately without blocking caller (e.g. packetLoop); the finalizer
+		// goroutine owns WinDivertShutdown + Wait + WinDivertClose.
+		s.markStopping()
+		if s.cfg.LogFunc != nil {
+			s.cfg.LogFunc(2, fmt.Sprintf("[winbridge] session #%d fatal driver state detected: %s", s.gen, reason))
+		}
+		go s.bridge.teardownFatalSession(s, reason)
+	})
+}
+
+func classifyReinjectErr(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.Errno(1231):
+			return "errno=1231(NETWORK_UNREACHABLE)"
+		case syscall.Errno(1232):
+			return "errno=1232(HOST_UNREACHABLE)"
+		case syscall.Errno(1256):
+			return "errno=1256(HOST_DOWN)"
+		default:
+			return fmt.Sprintf("errno=%d", uint32(errno))
+		}
+	}
+	if err == nil {
+		return "unknown"
+	}
+	return err.Error()
+}
+
+func (s *bridgeSession) recordReinjectErr(err error) {
+	key := classifyReinjectErr(err)
+	now := time.Now()
+	s.errLogMu.Lock()
+	if s.errCounts == nil {
+		s.errCounts = make(map[string]int64)
+	}
+	s.errCounts[key]++
+	shouldFlush := s.errLastFlush.IsZero() || now.Sub(s.errLastFlush) >= reinjectErrFlushInterval
+	s.errLogMu.Unlock()
+	if shouldFlush {
+		s.flushReinjectErrs(false)
+	}
+}
+
+func (s *bridgeSession) flushReinjectErrs(force bool) {
+	now := time.Now()
+	s.errLogMu.Lock()
+	hasReinject := len(s.errCounts) > 0
+	due := force || s.errLastFlush.IsZero() || now.Sub(s.errLastFlush) >= reinjectErrFlushInterval
+	if !due {
+		s.errLogMu.Unlock()
 		return
 	}
-	b.active = false
-	if b.cancel != nil {
-		b.cancel()
-		b.cancel = nil
-	}
-	if b.tcpLn != nil {
-		_ = b.tcpLn.Close()
-		b.tcpLn = nil
-	}
-	if b.handle != 0 && b.handle != syscall.InvalidHandle {
-		_, _, _ = b.procShutdown.Call(uintptr(b.handle), uintptr(winDivertShutdownBoth))
-	}
-
-	b.udpMu.Lock()
-	for k, sess := range b.udpSesses {
-		if sess.cancel != nil {
-			sess.cancel()
+	var parts []string
+	var total int64
+	if hasReinject {
+		parts = make([]string, 0, len(s.errCounts))
+		for k, v := range s.errCounts {
+			total += v
+			parts = append(parts, fmt.Sprintf("%s=%d", k, v))
 		}
-		if sess.conn != nil {
-			_ = sess.conn.Close()
-		}
-		delete(b.udpSesses, k)
+		s.errCounts = make(map[string]int64)
 	}
-	b.udpMu.Unlock()
-
-	b.wg.Wait()
-
-	b.sendMu.Lock()
-	if b.handle != 0 && b.handle != syscall.InvalidHandle {
-		_, _, _ = b.procClose.Call(uintptr(b.handle))
-		b.handle = 0
+	qDrops := s.udpQueueDrops.Swap(0)
+	iDrops := s.udpInflightDrops.Swap(0)
+	if !hasReinject && qDrops == 0 && iDrops == 0 {
+		s.errLogMu.Unlock()
+		return
 	}
-	b.sendMu.Unlock()
+	s.errLastFlush = now
+	s.errLogMu.Unlock()
 
-	b.natMu.Lock()
-	b.tcpNat = make(map[natKey]*tcpNatEntry)
-	b.natMu.Unlock()
+	if total > 0 && s.cfg.LogFunc != nil {
+		// Sort keys for deterministic diagnostic output.
+		sortStrings(parts)
+		s.cfg.LogFunc(3, fmt.Sprintf("[winbridge] session #%d reinject failures (total=%d): %s", s.gen, total, strings.Join(parts, ", ")))
+	}
+	if (qDrops > 0 || iDrops > 0) && s.cfg.LogFunc != nil {
+		s.cfg.LogFunc(3, fmt.Sprintf("[winbridge] session #%d UDP burst drops: queueFull=%d inflightCap=%d", s.gen, qDrops, iDrops))
+	}
 }
 
-func (b *Bridge) notifyFatal(reason string) {
-	b.fatalOnce.Do(func() {
-		if b.cfg.LogFunc != nil {
-			b.cfg.LogFunc(2, "[winbridge] fatal driver state detected: "+reason)
+func sortStrings(items []string) {
+	for i := 1; i < len(items); i++ {
+		for j := i; j > 0 && items[j] < items[j-1]; j-- {
+			items[j], items[j-1] = items[j-1], items[j]
 		}
-		if b.cfg.OnFatalError != nil {
-			go b.cfg.OnFatalError(reason)
-		}
-	})
+	}
 }
 
 func isFatalWinDivertErr(err error) bool {
@@ -558,35 +1100,27 @@ func isTransientRouteErr(err error) bool {
 	}
 }
 
-func (b *Bridge) packetLoop(ctx context.Context) {
-	defer b.wg.Done()
+func (s *bridgeSession) packetLoop(handle syscall.Handle) {
+	defer s.loopWG.Done()
 	pkt := make([]byte, 65535)
 	var addr WinDivertAddress
-	var recvLen uint32
 	recvFailStreak := 0
 
 	for {
-		if ctx.Err() != nil {
+		if s.ctx.Err() != nil || s.shuttingDown.Load() {
 			return
 		}
-		recvLen = 0
-		ret, _, callErr := b.procRecv.Call(
-			uintptr(b.handle),
-			uintptr(unsafe.Pointer(&pkt[0])),
-			uintptr(len(pkt)),
-			uintptr(unsafe.Pointer(&recvLen)),
-			uintptr(unsafe.Pointer(&addr)),
-		)
-		if ret == 0 || recvLen == 0 {
-			if ctx.Err() != nil {
+		recvLen, callErr := s.bridge.ops.recv(handle, pkt, &addr)
+		if callErr != nil || recvLen == 0 {
+			if s.ctx.Err() != nil || s.shuttingDown.Load() {
 				return
 			}
 			recvFailStreak++
-			if recvFailStreak == 1 && b.cfg.LogFunc != nil {
-				b.cfg.LogFunc(3, fmt.Sprintf("[winbridge] WinDivertRecv error: %v", callErr))
+			if recvFailStreak == 1 && s.cfg.LogFunc != nil {
+				s.cfg.LogFunc(3, fmt.Sprintf("[winbridge] session #%d WinDivertRecv error: %v", s.gen, callErr))
 			}
 			if isFatalWinDivertErr(callErr) || recvFailStreak >= 8 {
-				b.notifyFatal(fmt.Sprintf("WinDivertRecv failed %d times: %v", recvFailStreak, callErr))
+				s.triggerFatal(fmt.Sprintf("WinDivertRecv failed %d times: %v", recvFailStreak, callErr))
 				return
 			}
 			backoff := time.Duration(recvFailStreak) * 25 * time.Millisecond
@@ -594,74 +1128,71 @@ func (b *Bridge) packetLoop(ctx context.Context) {
 				backoff = 200 * time.Millisecond
 			}
 			select {
-			case <-ctx.Done():
+			case <-s.ctx.Done():
 				return
 			case <-time.After(backoff):
 			}
 			continue
 		}
 		recvFailStreak = 0
-		b.handleOutboundPacket(ctx, pkt[:recvLen], &addr)
+		s.handleOutboundPacket(pkt[:recvLen], &addr)
 	}
 }
 
-func (b *Bridge) reinject(pkt []byte, addr *WinDivertAddress, recalcChecksums bool) {
+func (s *bridgeSession) reinject(pkt []byte, addr *WinDivertAddress, recalcChecksums bool) {
+	if s.shuttingDown.Load() || s.ctx.Err() != nil {
+		return
+	}
 	if recalcChecksums {
 		addr.Flags &^= (addrFlagIPChecksum | addrFlagTCPChecksum | addrFlagUDPChecksum)
-		_, _, _ = b.procCalcChecksums.Call(
-			uintptr(unsafe.Pointer(&pkt[0])),
-			uintptr(len(pkt)),
-			uintptr(unsafe.Pointer(addr)),
-			0,
-		)
+		if s.bridge.ops != nil && s.bridge.ops.calcChecksums != nil {
+			s.bridge.ops.calcChecksums(pkt, addr)
+		}
 	}
-	b.sendMu.Lock()
-	h := b.handle
-	if h == 0 || h == syscall.InvalidHandle {
-		b.sendMu.Unlock()
+	s.handleMu.Lock()
+	if s.handleClosed || s.handle == 0 || s.handle == syscall.InvalidHandle {
+		s.handleMu.Unlock()
 		return
 	}
-	var sent uint32
-	ret, _, callErr := b.procSend.Call(
-		uintptr(h),
-		uintptr(unsafe.Pointer(&pkt[0])),
-		uintptr(len(pkt)),
-		uintptr(unsafe.Pointer(&sent)),
-		uintptr(unsafe.Pointer(addr)),
-	)
-	b.sendMu.Unlock()
-	if ret != 0 {
-		b.sendFailStreak.Store(0)
+	h := s.handle
+	_, callErr := s.bridge.ops.send(h, pkt, addr)
+	s.handleMu.Unlock()
+	if callErr == nil {
+		s.sendFailStreak.Store(0)
 		return
 	}
+	if s.shuttingDown.Load() || s.ctx.Err() != nil {
+		return
+	}
+	s.recordReinjectErr(callErr)
 	if isFatalWinDivertErr(callErr) {
-		b.notifyFatal(fmt.Sprintf("WinDivertSend fatal error: %v", callErr))
+		s.triggerFatal(fmt.Sprintf("WinDivertSend fatal error: %v", callErr))
 		return
 	}
 	if !isTransientRouteErr(callErr) {
-		if streak := b.sendFailStreak.Add(1); streak == 32 {
-			b.notifyFatal(fmt.Sprintf("WinDivertSend failed %d consecutive times: %v", streak, callErr))
+		if streak := s.sendFailStreak.Add(1); streak >= 32 {
+			s.triggerFatal(fmt.Sprintf("WinDivertSend failed %d consecutive times: %v", streak, callErr))
 		}
 	}
 }
 
-func (b *Bridge) handleOutboundPacket(ctx context.Context, pkt []byte, addr *WinDivertAddress) {
+func (s *bridgeSession) handleOutboundPacket(pkt []byte, addr *WinDivertAddress) {
 	if len(pkt) < 20 {
-		b.reinject(pkt, addr, false)
+		s.reinject(pkt, addr, false)
 		return
 	}
 	ver := pkt[0] >> 4
 	var (
-		isV6      bool
-		proto     uint8
-		hdrLen    int
-		srcIP     netip.Addr
-		dstIP     netip.Addr
+		isV6   bool
+		proto  uint8
+		hdrLen int
+		srcIP  netip.Addr
+		dstIP  netip.Addr
 	)
 	if ver == 4 {
 		ihl := int(pkt[0]&0x0f) * 4
 		if ihl < 20 || len(pkt) < ihl {
-			b.reinject(pkt, addr, false)
+			s.reinject(pkt, addr, false)
 			return
 		}
 		hdrLen = ihl
@@ -670,7 +1201,7 @@ func (b *Bridge) handleOutboundPacket(ctx context.Context, pkt []byte, addr *Win
 		dstIP = netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]})
 	} else if ver == 6 {
 		if len(pkt) < 40 {
-			b.reinject(pkt, addr, false)
+			s.reinject(pkt, addr, false)
 			return
 		}
 		isV6 = true
@@ -682,13 +1213,13 @@ func (b *Bridge) handleOutboundPacket(ctx context.Context, pkt []byte, addr *Win
 		srcIP = netip.AddrFrom16(s6)
 		dstIP = netip.AddrFrom16(d6)
 	} else {
-		b.reinject(pkt, addr, false)
+		s.reinject(pkt, addr, false)
 		return
 	}
 
 	if proto == 6 { // TCP
 		if len(pkt) < hdrLen+20 {
-			b.reinject(pkt, addr, false)
+			s.reinject(pkt, addr, false)
 			return
 		}
 		srcPort := binary.BigEndian.Uint16(pkt[hdrLen : hdrLen+2])
@@ -696,11 +1227,11 @@ func (b *Bridge) handleOutboundPacket(ctx context.Context, pkt []byte, addr *Win
 		tcpFlags := pkt[hdrLen+13]
 
 		// 1. Reply packet emitted by our local TCP relay back to the intercepted App
-		if srcPort == b.relayPort {
+		if srcPort == s.relayPort {
 			key := natKey{remoteIP: dstIP, clientPort: dstPort}
-			b.natMu.RLock()
-			entry := b.tcpNat[key]
-			b.natMu.RUnlock()
+			s.natMu.RLock()
+			entry := s.tcpNat[key]
+			s.natMu.RUnlock()
 			if entry == nil {
 				return // drop stale relay packet
 			}
@@ -708,45 +1239,45 @@ func (b *Bridge) handleOutboundPacket(ctx context.Context, pkt []byte, addr *Win
 			swapIPAddrs(pkt, isV6)
 			binary.BigEndian.PutUint16(pkt[hdrLen:hdrLen+2], entry.origDstPort)
 			addr.Flags &^= addrFlagOutbound
-			b.reinject(pkt, addr, true)
+			s.reinject(pkt, addr, true)
 			return
 		}
 
 		// 2. Always bypass LAN / private / loopback / multicast destinations
 		if isBypassDestination(dstIP) {
-			b.reinject(pkt, addr, false)
+			s.reinject(pkt, addr, false)
 			return
 		}
 
 		// 3. Fast path for already-tracked TCP flow
 		key := natKey{remoteIP: dstIP, clientPort: srcPort}
-		b.natMu.RLock()
-		existing := b.tcpNat[key]
-		b.natMu.RUnlock()
+		s.natMu.RLock()
+		existing := s.tcpNat[key]
+		s.natMu.RUnlock()
 		if existing != nil {
 			existing.lastSeen.Store(time.Now().Unix())
 			swapIPAddrs(pkt, isV6)
-			binary.BigEndian.PutUint16(pkt[hdrLen+2:hdrLen+4], b.relayPort)
+			binary.BigEndian.PutUint16(pkt[hdrLen+2:hdrLen+4], s.relayPort)
 			addr.Flags &^= addrFlagOutbound
-			b.reinject(pkt, addr, true)
+			s.reinject(pkt, addr, true)
 			return
 		}
 
 		// 4. Only inspect process ownership on fresh SYN packets
 		isSyn := (tcpFlags&0x02) != 0 && (tcpFlags&0x10) == 0
 		if !isSyn {
-			b.reinject(pkt, addr, false)
+			s.reinject(pkt, addr, false)
 			return
 		}
 
 		pid := findTCPOwnerPID(isV6, srcIP, srcPort)
-		if pid == 0 || pid == b.selfPID {
-			b.reinject(pkt, addr, false)
+		if pid == 0 || pid == s.bridge.selfPID {
+			s.reinject(pkt, addr, false)
 			return
 		}
-		execPath := b.resolvePIDPath(pid)
-		if isProtectedBridgePeer(execPath) || !b.matcher.shouldIntercept(execPath) {
-			b.reinject(pkt, addr, false)
+		execPath := s.bridge.resolvePIDPath(pid)
+		if isProtectedBridgePeer(execPath) || !s.matcher.shouldIntercept(execPath) {
+			s.reinject(pkt, addr, false)
 			return
 		}
 
@@ -756,45 +1287,45 @@ func (b *Bridge) handleOutboundPacket(ctx context.Context, pkt []byte, addr *Win
 			execPath:    execPath,
 		}
 		natEnt.lastSeen.Store(time.Now().Unix())
-		b.natMu.Lock()
-		b.tcpNat[key] = natEnt
-		b.natMu.Unlock()
+		s.natMu.Lock()
+		s.tcpNat[key] = natEnt
+		s.natMu.Unlock()
 
 		swapIPAddrs(pkt, isV6)
-		binary.BigEndian.PutUint16(pkt[hdrLen+2:hdrLen+4], b.relayPort)
+		binary.BigEndian.PutUint16(pkt[hdrLen+2:hdrLen+4], s.relayPort)
 		addr.Flags &^= addrFlagOutbound
-		b.reinject(pkt, addr, true)
+		s.reinject(pkt, addr, true)
 		return
 	}
 
 	if proto == 17 { // UDP
 		if len(pkt) < hdrLen+8 {
-			b.reinject(pkt, addr, false)
+			s.reinject(pkt, addr, false)
 			return
 		}
 		if isBypassDestination(dstIP) {
-			b.reinject(pkt, addr, false)
+			s.reinject(pkt, addr, false)
 			return
 		}
 		srcPort := binary.BigEndian.Uint16(pkt[hdrLen : hdrLen+2])
 		dstPort := binary.BigEndian.Uint16(pkt[hdrLen+2 : hdrLen+4])
 		payload := pkt[hdrLen+8:]
 
-		// Fast path for already-established intercepted UDP flow
+		// Fast path for already-established or in-flight intercepted UDP flow
 		ukey := udpKey{srcIP: srcIP, srcPort: srcPort}
-		b.udpMu.Lock()
-		hasUDP := b.udpSesses[ukey] != nil
-		b.udpMu.Unlock()
+		s.udpMu.Lock()
+		hasUDP := s.udpSesses[ukey] != nil || s.udpInflight[ukey] != nil
+		s.udpMu.Unlock()
 
 		if !hasUDP {
 			pid := findUDPOwnerPID(isV6, srcIP, srcPort)
-			if pid == 0 || pid == b.selfPID {
-				b.reinject(pkt, addr, false)
+			if pid == 0 || pid == s.bridge.selfPID {
+				s.reinject(pkt, addr, false)
 				return
 			}
-			execPath := b.resolvePIDPath(pid)
-			if isProtectedBridgePeer(execPath) || !b.matcher.shouldIntercept(execPath) {
-				b.reinject(pkt, addr, false)
+			execPath := s.bridge.resolvePIDPath(pid)
+			if isProtectedBridgePeer(execPath) || !s.matcher.shouldIntercept(execPath) {
+				s.reinject(pkt, addr, false)
 				return
 			}
 		}
@@ -805,40 +1336,45 @@ func (b *Bridge) handleOutboundPacket(ctx context.Context, pkt []byte, addr *Win
 			return
 		}
 
-		// Divert remaining UDP datagrams directly through sing-box proxy outbound
-		if b.cfg.ProxyDialer != nil {
+		// Divert remaining UDP datagrams directly through sing-box proxy outbound.
+		// Enqueue synchronously in packetLoop arrival order (non-blocking) so steady-state
+		// UDP flows avoid per-packet goroutine allocation and preserve per-flow FIFO order.
+		if s.cfg.ProxyDialer != nil {
 			payloadCopy := append([]byte(nil), payload...)
 			ifIdx := addr.ifIdx()
 			subIdx := binary.LittleEndian.Uint32(addr.Data[4:8])
-			go b.forwardUDP(ctx, isV6, srcIP, srcPort, dstIP, dstPort, ifIdx, subIdx, payloadCopy)
+			s.dispatchUDP(isV6, srcIP, srcPort, dstIP, dstPort, ifIdx, subIdx, payloadCopy)
 			return
 		}
 	}
 
-	b.reinject(pkt, addr, false)
+	s.reinject(pkt, addr, false)
 }
 
-func (b *Bridge) acceptLoop(ctx context.Context) {
-	defer b.wg.Done()
+func (s *bridgeSession) acceptLoop() {
+	defer s.loopWG.Done()
 	for {
-		conn, err := b.tcpLn.Accept()
+		conn, err := s.tcpLn.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			if s.ctx.Err() != nil || s.shuttingDown.Load() {
 				return
 			}
 			continue
 		}
-		go b.handleTCPConn(ctx, conn)
+		go s.handleTCPConn(conn)
 	}
 }
 
-func (b *Bridge) handleTCPConn(ctx context.Context, clientConn net.Conn) {
+func (s *bridgeSession) handleTCPConn(clientConn net.Conn) {
 	defer clientConn.Close()
+	if s.ctx.Err() != nil || s.shuttingDown.Load() {
+		return
+	}
 	if tc, ok := clientConn.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
-	stopClientClose := context.AfterFunc(ctx, func() {
+	stopClientClose := context.AfterFunc(s.ctx, func() {
 		_ = clientConn.Close()
 	})
 	defer stopClientClose()
@@ -854,9 +1390,9 @@ func (b *Bridge) handleTCPConn(ctx context.Context, clientConn net.Conn) {
 	remoteIP = remoteIP.Unmap()
 	key := natKey{remoteIP: remoteIP, clientPort: uint16(ra.Port)}
 
-	b.natMu.RLock()
-	entry := b.tcpNat[key]
-	b.natMu.RUnlock()
+	s.natMu.RLock()
+	entry := s.tcpNat[key]
+	s.natMu.RUnlock()
 	if entry == nil {
 		return
 	}
@@ -876,7 +1412,7 @@ func (b *Bridge) handleTCPConn(ctx context.Context, clientConn net.Conn) {
 	}
 
 	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(entry.origDstPort)))
-	upstream, err := dialSOCKS5(ctx, fmt.Sprintf("127.0.0.1:%d", b.cfg.MixedPort), targetAddr)
+	upstream, err := dialSOCKS5(s.ctx, fmt.Sprintf("127.0.0.1:%d", s.cfg.MixedPort), targetAddr)
 	if err != nil {
 		return
 	}
@@ -885,7 +1421,7 @@ func (b *Bridge) handleTCPConn(ctx context.Context, clientConn net.Conn) {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
-	stopUpstreamClose := context.AfterFunc(ctx, func() {
+	stopUpstreamClose := context.AfterFunc(s.ctx, func() {
 		_ = upstream.Close()
 	})
 	defer stopUpstreamClose()
@@ -915,8 +1451,78 @@ func (b *Bridge) handleTCPConn(ctx context.Context, clientConn net.Conn) {
 	<-done
 }
 
-func (b *Bridge) forwardUDP(
-	ctx context.Context,
+func (sess *udpSession) enqueueAsync(s *bridgeSession, pkts ...udpQueuedPacket) {
+	if len(pkts) == 0 || sess.conn == nil || s.ctx.Err() != nil || s.shuttingDown.Load() {
+		return
+	}
+	sess.writeMu.Lock()
+	for _, qp := range pkts {
+		if len(sess.writeQ) >= maxUDPQueuedPerKey {
+			s.udpQueueDrops.Add(1)
+			continue
+		}
+		sess.writeQ = append(sess.writeQ, qp)
+	}
+	startDrainer := !sess.writing && len(sess.writeQ) > 0
+	if startDrainer {
+		sess.writing = true
+	}
+	sess.writeMu.Unlock()
+
+	if startDrainer {
+		go sess.drainWriteQueue(s)
+	}
+}
+
+func (sess *udpSession) enqueueAndDrain(s *bridgeSession, pkts ...udpQueuedPacket) {
+	if len(pkts) == 0 || sess.conn == nil {
+		return
+	}
+	sess.writeMu.Lock()
+	for _, qp := range pkts {
+		if len(sess.writeQ) >= maxUDPQueuedPerKey {
+			s.udpQueueDrops.Add(1)
+			continue
+		}
+		sess.writeQ = append(sess.writeQ, qp)
+	}
+	if sess.writing {
+		sess.writeMu.Unlock()
+		return
+	}
+	sess.writing = true
+	sess.writeMu.Unlock()
+
+	sess.drainWriteQueue(s)
+}
+
+func (sess *udpSession) drainWriteQueue(s *bridgeSession) {
+	for {
+		sess.writeMu.Lock()
+		if len(sess.writeQ) == 0 || s.ctx.Err() != nil || s.shuttingDown.Load() {
+			sess.writeQ = nil
+			sess.writing = false
+			sess.writeMu.Unlock()
+			return
+		}
+		qp := sess.writeQ[0]
+		sess.writeQ[0] = udpQueuedPacket{}
+		sess.writeQ = sess.writeQ[1:]
+		if len(sess.writeQ) == 0 {
+			sess.writeQ = nil
+		}
+		conn := sess.conn
+		sess.writeMu.Unlock()
+
+		if conn != nil {
+			_, _ = conn.WriteTo(qp.payload, &net.UDPAddr{IP: qp.dstIP.AsSlice(), Port: int(qp.dstPort)})
+		}
+	}
+}
+
+// dispatchUDP enqueues a UDP datagram without blocking packetLoop, preserving per-flow
+// arrival order while spawning at most one goroutine per new flow or idle drainer.
+func (s *bridgeSession) dispatchUDP(
 	isV6 bool,
 	srcIP netip.Addr,
 	srcPort uint16,
@@ -926,38 +1532,160 @@ func (b *Bridge) forwardUDP(
 	subIdx uint32,
 	payload []byte,
 ) {
+	if s.ctx.Err() != nil || s.shuttingDown.Load() {
+		return
+	}
 	ukey := udpKey{srcIP: srcIP, srcPort: srcPort}
-	b.udpMu.Lock()
-	sess := b.udpSesses[ukey]
-	if sess == nil {
-		sCtx, sCancel := context.WithCancel(ctx)
-		dstAddr := M.SocksaddrFrom(dstIP, dstPort)
-		pConn, err := b.cfg.ProxyDialer.ListenPacket(sCtx, dstAddr)
-		if err != nil {
-			sCancel()
-			b.udpMu.Unlock()
-			return
+	qp := udpQueuedPacket{dstIP: dstIP, dstPort: dstPort, payload: payload}
+
+	s.udpMu.Lock()
+	if sess := s.udpSesses[ukey]; sess != nil {
+		sess.lastActive.Store(time.Now().Unix())
+		s.udpMu.Unlock()
+		sess.enqueueAsync(s, qp)
+		return
+	}
+	if s.udpInflight == nil {
+		s.udpInflight = make(map[udpKey]*udpPendingCreate)
+	}
+	if pend := s.udpInflight[ukey]; pend != nil {
+		if len(pend.queued) < maxUDPQueuedPerKey {
+			pend.queued = append(pend.queued, qp)
+		} else {
+			s.udpQueueDrops.Add(1)
 		}
-		sess = &udpSession{
+		s.udpMu.Unlock()
+		return
+	}
+	if len(s.udpInflight) >= maxUDPInflightCreates {
+		s.udpInflightDrops.Add(1)
+		s.udpMu.Unlock()
+		return
+	}
+	pend := &udpPendingCreate{queued: []udpQueuedPacket{qp}}
+	s.udpInflight[ukey] = pend
+	s.udpMu.Unlock()
+
+	go s.createAndDrainUDP(ukey, pend, isV6, dstIP, dstPort, ifIdx, subIdx)
+}
+
+func (s *bridgeSession) createAndDrainUDP(
+	ukey udpKey,
+	pend *udpPendingCreate,
+	isV6 bool,
+	dstIP netip.Addr,
+	dstPort uint16,
+	ifIdx uint32,
+	subIdx uint32,
+) {
+	sCtx, sCancel := context.WithCancel(s.ctx)
+	dstAddr := M.SocksaddrFrom(dstIP, dstPort)
+	pConn, err := s.cfg.ProxyDialer.ListenPacket(sCtx, dstAddr)
+
+	s.udpMu.Lock()
+	if curPend, ok := s.udpInflight[ukey]; ok && curPend == pend {
+		delete(s.udpInflight, ukey)
+	}
+	queued := pend.queued
+	pend.queued = nil
+
+	if err != nil || s.ctx.Err() != nil || s.shuttingDown.Load() {
+		s.udpMu.Unlock()
+		sCancel()
+		if pConn != nil {
+			_ = pConn.Close()
+		}
+		return
+	}
+
+	var (
+		targetSess     *udpSession
+		drainNewlyMade bool
+	)
+	if existing := s.udpSesses[ukey]; existing != nil {
+		existing.lastActive.Store(time.Now().Unix())
+		targetSess = existing
+		s.udpMu.Unlock()
+		sCancel()
+		_ = pConn.Close()
+	} else {
+		// Seed writeQ with initial packets and mark writing=true BEFORE publishing sess into
+		// s.udpSesses so newly arriving packets append strictly behind queued packets (FIFO).
+		sess := &udpSession{
 			key:        ukey,
 			origIfIdx:  ifIdx,
 			origSubIdx: subIdx,
 			isV6:       isV6,
 			conn:       pConn,
 			cancel:     sCancel,
-			lastActive: time.Now().Unix(),
+			writeQ:     queued,
+			writing:    len(queued) > 0,
 		}
-		b.udpSesses[ukey] = sess
-		go b.udpReadLoop(sCtx, sess)
+		sess.lastActive.Store(time.Now().Unix())
+		s.udpSesses[ukey] = sess
+		targetSess = sess
+		drainNewlyMade = len(queued) > 0
+		s.udpMu.Unlock()
+		go s.udpReadLoop(sCtx, sess)
 	}
-	sess.lastActive = time.Now().Unix()
-	conn := sess.conn
-	b.udpMu.Unlock()
 
-	_, _ = conn.WriteTo(payload, &net.UDPAddr{IP: dstIP.AsSlice(), Port: int(dstPort)})
+	if drainNewlyMade {
+		targetSess.drainWriteQueue(s)
+	} else if targetSess != nil {
+		targetSess.enqueueAndDrain(s, queued...)
+	}
 }
 
-func (b *Bridge) udpReadLoop(ctx context.Context, sess *udpSession) {
+func (s *bridgeSession) forwardUDP(
+	isV6 bool,
+	srcIP netip.Addr,
+	srcPort uint16,
+	dstIP netip.Addr,
+	dstPort uint16,
+	ifIdx uint32,
+	subIdx uint32,
+	payload []byte,
+) {
+	if s.ctx.Err() != nil || s.shuttingDown.Load() {
+		return
+	}
+	ukey := udpKey{srcIP: srcIP, srcPort: srcPort}
+	qp := udpQueuedPacket{dstIP: dstIP, dstPort: dstPort, payload: payload}
+
+	s.udpMu.Lock()
+	if sess := s.udpSesses[ukey]; sess != nil {
+		sess.lastActive.Store(time.Now().Unix())
+		s.udpMu.Unlock()
+		if s.ctx.Err() == nil && !s.shuttingDown.Load() {
+			sess.enqueueAndDrain(s, qp)
+		}
+		return
+	}
+	if s.udpInflight == nil {
+		s.udpInflight = make(map[udpKey]*udpPendingCreate)
+	}
+	if pend := s.udpInflight[ukey]; pend != nil {
+		if len(pend.queued) < maxUDPQueuedPerKey {
+			pend.queued = append(pend.queued, qp)
+		} else {
+			s.udpQueueDrops.Add(1)
+		}
+		s.udpMu.Unlock()
+		return
+	}
+	if len(s.udpInflight) >= maxUDPInflightCreates {
+		s.udpInflightDrops.Add(1)
+		s.udpMu.Unlock()
+		return
+	}
+	pend := &udpPendingCreate{queued: []udpQueuedPacket{qp}}
+	s.udpInflight[ukey] = pend
+	s.udpMu.Unlock()
+
+	s.createAndDrainUDP(ukey, pend, isV6, dstIP, dstPort, ifIdx, subIdx)
+}
+
+func (s *bridgeSession) udpReadLoop(ctx context.Context, sess *udpSession) {
 	buf := make([]byte, 65535)
 	for {
 		_ = sess.conn.SetReadDeadline(time.Now().Add(45 * time.Second))
@@ -965,10 +1693,10 @@ func (b *Bridge) udpReadLoop(ctx context.Context, sess *udpSession) {
 		if err != nil {
 			break
 		}
-		if ctx.Err() != nil || n == 0 {
+		if ctx.Err() != nil || s.shuttingDown.Load() || n == 0 {
 			break
 		}
-		sess.lastActive = time.Now().Unix()
+		sess.lastActive.Store(time.Now().Unix())
 		fromAddr := M.SocksaddrFromNet(from)
 		if !fromAddr.IsValid() || !fromAddr.Addr.IsValid() {
 			continue
@@ -987,56 +1715,60 @@ func (b *Bridge) udpReadLoop(ctx context.Context, sess *udpSession) {
 		}
 		binary.LittleEndian.PutUint32(addr.Data[0:4], sess.origIfIdx)
 		binary.LittleEndian.PutUint32(addr.Data[4:8], sess.origSubIdx)
-		b.reinject(pkt, &addr, true)
+		s.reinject(pkt, &addr, true)
 	}
 
-	b.udpMu.Lock()
-	if cur := b.udpSesses[sess.key]; cur == sess {
-		delete(b.udpSesses, sess.key)
+	s.udpMu.Lock()
+	if cur := s.udpSesses[sess.key]; cur == sess {
+		delete(s.udpSesses, sess.key)
 	}
-	b.udpMu.Unlock()
+	s.udpMu.Unlock()
+	if sess.cancel != nil {
+		sess.cancel()
+	}
 	_ = sess.conn.Close()
 }
 
-func (b *Bridge) cleanupLoop(ctx context.Context) {
-	defer b.wg.Done()
+func (s *bridgeSession) cleanupLoop() {
+	defer s.loopWG.Done()
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
+			s.flushReinjectErrs(false)
 			now := time.Now().Unix()
-			b.natMu.Lock()
-			for k, e := range b.tcpNat {
+			s.natMu.Lock()
+			for k, e := range s.tcpNat {
 				if e.activeConns.Load() <= 0 && now-e.lastSeen.Load() > 120 {
-					delete(b.tcpNat, k)
+					delete(s.tcpNat, k)
 				}
 			}
-			b.natMu.Unlock()
+			s.natMu.Unlock()
 
-			b.udpMu.Lock()
-			for k, s := range b.udpSesses {
-				if now-s.lastActive > 60 {
-					if s.cancel != nil {
-						s.cancel()
+			s.udpMu.Lock()
+			for k, u := range s.udpSesses {
+				if now-u.lastActive.Load() > 60 {
+					if u.cancel != nil {
+						u.cancel()
 					}
-					if s.conn != nil {
-						_ = s.conn.Close()
+					if u.conn != nil {
+						_ = u.conn.Close()
 					}
-					delete(b.udpSesses, k)
+					delete(s.udpSesses, k)
 				}
 			}
-			b.udpMu.Unlock()
+			s.udpMu.Unlock()
 
-			b.pidMu.Lock()
-			for pid, item := range b.pidCache {
+			s.bridge.pidMu.Lock()
+			for pid, item := range s.bridge.pidCache {
 				if now > item.expireAt {
-					delete(b.pidCache, pid)
+					delete(s.bridge.pidCache, pid)
 				}
 			}
-			b.pidMu.Unlock()
+			s.bridge.pidMu.Unlock()
 		}
 	}
 }

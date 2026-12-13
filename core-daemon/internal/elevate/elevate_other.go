@@ -30,3 +30,6 @@ func UninstallServiceDirect() error                        { return fmt.Errorf("
 func RunWindowsService(_ func(stopCh <-chan struct{}) error, _ func(), _ func(event string)) error {
 	return fmt.Errorf("unsupported platform")
 }
+func RunWindowsServiceWithPower(_ func(stopCh <-chan struct{}) error, _ func(), _ func(event, source string), _ func(level int, msg string)) error {
+	return fmt.Errorf("unsupported platform")
+}

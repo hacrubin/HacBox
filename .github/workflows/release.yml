@@ -15,8 +15,44 @@ permissions:
   contents: write
 
 jobs:
+  check-android:
+    name: Check Android Release Eligibility
+    runs-on: ubuntu-latest
+    outputs:
+      run_android: ${{ steps.check.outputs.run_android }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+      - name: Determine whether tag targets Android
+        id: check
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          if [[ -f "release-notes/${TAG}.platforms" ]]; then
+            HINT="$(tr '[:upper:]' '[:lower:]' < "release-notes/${TAG}.platforms" | tr '\r\n' ' ')"
+            if [[ -n "${HINT// /}" && "${HINT}" != *"android"* ]]; then
+              echo "Skipping Android release for ${TAG}: release-notes/${TAG}.platforms restricts targets to '${HINT}'."
+              echo "run_android=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+          if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && ! grep -Fxq "versionName=${VERSION}" gradle.properties; then
+            echo "Skipping Android release for ${TAG}: 4-part hotfix tag does not update gradle.properties."
+            echo "run_android=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "run_android=true" >> "${GITHUB_OUTPUT}"
+
   release:
     name: Build & Publish Release APK
+    needs: check-android
+    if: needs.check-android.outputs.run_android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
 

@@ -5,6 +5,7 @@ import { usePrismViewport } from '@/prism/PrismLayout'
 import { PrismTooltip, PulsingStatusDot } from '@/prism/PrismKit'
 import { useAppStore, type TopTab } from '@/store/useAppStore'
 import { formatSpeed } from '@/utils/format'
+import { resolveWinBridgeRuntimeState } from '@shared/types'
 
 // Borderless, Collapsible & Hideable Desktop Sidebar:
 // - 3 fluid states: Expanded (206px) -> Folded Icon Rail (68px) -> Hidden (0px)
@@ -27,6 +28,7 @@ export const Sidebar: React.FC = () => {
   const isMac = platform === 'darwin'
   const isRunning = status?.state === 'RUNNING'
   const isBusy = status?.state === 'STARTING' || status?.state === 'STOPPING'
+  const winBridgeState = resolveWinBridgeRuntimeState(status, settings)
 
   const isHidden = sidebarMode === 'hidden'
   const isFolded = !isHidden && (sidebarMode === 'collapsed' || (sidebarMode === 'auto' && railCollapsed))
@@ -180,11 +182,29 @@ export const Sidebar: React.FC = () => {
                         ? strings.statusConnecting
                         : strings.statusDisconnected}
                   </div>
-                  <div className="text-[10.5px] truncate mt-0.5" style={{ color: 'var(--hb-text-faint)' }}>
+                  <div
+                    className="text-[10.5px] truncate mt-0.5"
+                    style={{
+                      color:
+                        winBridgeState === 'FAILED'
+                          ? 'var(--hb-red)'
+                          : winBridgeState === 'WAITING_NETWORK' || winBridgeState === 'RECOVERING'
+                            ? 'var(--hb-amber)'
+                            : 'var(--hb-text-faint)'
+                    }}
+                  >
                     {settings?.tunEnabled
                       ? 'TUN'
                       : settings?.winBridgeEnabled
-                        ? strings.winBridgeShort
+                        ? winBridgeState === 'WAITING_NETWORK'
+                          ? `${strings.winBridgeShort} · ${strings.winBridgeWaitingTag}`
+                          : winBridgeState === 'RECOVERING'
+                            ? `${strings.winBridgeShort} · ${strings.winBridgeRecoveringTag}`
+                            : winBridgeState === 'FAILED'
+                              ? `${strings.winBridgeShort} · ${strings.winBridgeFailedTag}`
+                              : winBridgeState === 'STANDBY'
+                                ? `${strings.winBridgeShort} · ${strings.winBridgeStandbyTag}`
+                                : strings.winBridgeShort
                         : strings.systemProxy}{' '}
                     · {modeText}
                   </div>

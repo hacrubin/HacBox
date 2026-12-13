@@ -40,6 +40,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('hacbox:core:reconnect', async () => {
     const res = await core.reconnect()
+    tray.resetSnapshotGuard()
     try {
       const snap = await core.call<StateSnapshot>('state/get')
       tray.updateState(snap)

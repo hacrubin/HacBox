@@ -1,5 +1,6 @@
 import React from 'react'
 import { resolveStrings } from '@/i18n/strings'
+import { resolveWinBridgeRuntimeState } from '@shared/types'
 import { AppProxyPage } from '@/pages/AppProxyPage'
 import { CloudSyncPage } from '@/pages/CloudSyncPage'
 import { ConnectionsPage } from '@/pages/ConnectionsPage'
@@ -37,11 +38,20 @@ export const ToolsPage: React.FC = () => {
   const winBridgeCount =
     (settings?.winBridgeBundles || []).length +
     (settings?.winBridgeEntries || []).filter((e) => e.enabled).length
+  const winBridgeState = resolveWinBridgeRuntimeState(status, settings)
   const winBridgeSummary = !settings?.winBridgeEnabled
     ? winBridgeCount > 0
       ? strings.appProxySelectedCount(winBridgeCount)
       : strings.offLabel
-    : `${strings.outboundProxy} ${winBridgeCount}`
+    : winBridgeState === 'WAITING_NETWORK'
+      ? strings.winBridgeWaitingTag
+      : winBridgeState === 'RECOVERING'
+        ? strings.winBridgeRecoveringTag
+        : winBridgeState === 'FAILED'
+          ? strings.winBridgeFailedTag
+          : winBridgeState === 'STANDBY'
+            ? strings.winBridgeStandbyTag
+            : `${strings.outboundProxy} ${winBridgeCount}`
 
   const tunPerAppCount =
     (settings?.tunAppBundles || []).length +

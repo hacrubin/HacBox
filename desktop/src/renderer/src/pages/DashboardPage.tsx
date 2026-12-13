@@ -19,7 +19,7 @@ import {
 } from '@/prism/PrismKit'
 import { resolveActiveGroupId, useAppStore } from '@/store/useAppStore'
 import { formatBytes, formatDuration, formatSpeed, maskIp, protocolShortTag } from '@/utils/format'
-import type { OutboundMode } from '@shared/types'
+import { resolveWinBridgeRuntimeState, type OutboundMode } from '@shared/types'
 
 export const DashboardPage: React.FC = () => {
   const settings = useAppStore((s) => s.settings)
@@ -192,13 +192,58 @@ export const DashboardPage: React.FC = () => {
     }
   }
 
+  const winBridgeRuntimeState = resolveWinBridgeRuntimeState(status, settings)
+  const winBridgeActuallyActive = winBridgeRuntimeState === 'ACTIVE'
+  const winBridgeStandby = winBridgeRuntimeState === 'STANDBY'
+  const winBridgeDegraded =
+    winBridgeRuntimeState === 'WAITING_NETWORK' ||
+    winBridgeRuntimeState === 'RECOVERING' ||
+    winBridgeRuntimeState === 'FAILED'
+  const winBridgeMutedByDirect =
+    isRunning &&
+    Boolean(settings?.winBridgeEnabled) &&
+    !settings?.tunEnabled &&
+    settings?.outboundMode === 'DIRECT'
+
+  const winBridgeStatusTag =
+    winBridgeRuntimeState === 'WAITING_NETWORK'
+      ? strings.winBridgeWaitingTag
+      : winBridgeRuntimeState === 'RECOVERING'
+        ? strings.winBridgeRecoveringTag
+        : winBridgeRuntimeState === 'FAILED'
+          ? strings.winBridgeFailedTag
+          : winBridgeStandby
+            ? strings.winBridgeStandbyTag
+            : winBridgeMutedByDirect
+              ? strings.winBridgeDirectMutedTag
+              : undefined
+
   const activeIntakeLabels = useMemo(() => {
     const parts: string[] = []
     if (settings?.systemProxyEnabled) parts.push(strings.systemProxy)
-    if (isWindows && settings?.winBridgeEnabled && !settings?.tunEnabled) parts.push(strings.winBridgeShort)
+    if (isWindows && settings?.winBridgeEnabled && !settings?.tunEnabled && settings?.outboundMode !== 'DIRECT') {
+      if (winBridgeActuallyActive) {
+        parts.push(strings.winBridgeShort)
+      } else if (winBridgeStatusTag) {
+        parts.push(`${strings.winBridgeShort} (${winBridgeStatusTag})`)
+      } else if (!isRunning) {
+        parts.push(strings.winBridgeShort)
+      }
+    }
     if (settings?.tunEnabled) parts.push('TUN')
     return parts
-  }, [settings?.systemProxyEnabled, settings?.winBridgeEnabled, settings?.tunEnabled, isWindows, strings.systemProxy, strings.winBridgeShort])
+  }, [
+    settings?.systemProxyEnabled,
+    settings?.winBridgeEnabled,
+    settings?.tunEnabled,
+    settings?.outboundMode,
+    isWindows,
+    isRunning,
+    winBridgeActuallyActive,
+    winBridgeStatusTag,
+    strings.systemProxy,
+    strings.winBridgeShort
+  ])
 
   const intakeSummary =
     activeIntakeLabels.length > 0
@@ -239,6 +284,30 @@ export const DashboardPage: React.FC = () => {
             {status.lastError}
           </div>
         )}
+        {isWindows &&
+          (winBridgeRuntimeState === 'WAITING_NETWORK' || winBridgeRuntimeState === 'FAILED') && (
+            <div
+              className="rounded-[20px] px-4 py-3 text-[12.5px] font-medium"
+              style={{
+                backgroundColor:
+                  winBridgeRuntimeState === 'FAILED'
+                    ? 'rgba(255, 59, 48, 0.12)'
+                    : 'rgba(245, 158, 11, 0.14)',
+                color: winBridgeRuntimeState === 'FAILED' ? 'var(--hb-red)' : 'var(--hb-amber)'
+              }}
+            >
+              <div>
+                {winBridgeRuntimeState === 'FAILED'
+                  ? strings.winBridgeFailedHint
+                  : strings.winBridgeWaitingHint}
+              </div>
+              {status?.winBridgeMessage && (
+                <div className="mt-1 text-[11px] opacity-85 hb-mono break-all">
+                  {status.winBridgeMessage}
+                </div>
+              )}
+            </div>
+          )}
 
         {/* Top Row: Adaptive 7:5 Bento -> 1-col stack on compact windows */}
         <PrismMasonryColumns
@@ -635,18 +704,34 @@ export const DashboardPage: React.FC = () => {
             <IntakeSwitchTile
               glyph="Apps"
               title={strings.winBridgeShort}
-              active={isRunning && Boolean(settings?.winBridgeEnabled)}
-              armed={!isRunning && Boolean(settings?.winBridgeEnabled)}
-              badge={
-                winBridgeTotal > 0
-                  ? `${strings.outboundProxy} ${winBridgeTotal}`
-                  : !isRunning && settings?.winBridgeEnabled
-                    ? isEnglish
-                      ? 'Standby'
-                      : '待机'
-                    : undefined
+              active={winBridgeActuallyActive}
+              switchChecked={isRunning ? Boolean(settings?.winBridgeEnabled) : false}
+              statusTone={
+                winBridgeRuntimeState === 'FAILED'
+                  ? 'danger'
+                  : winBridgeRuntimeState === 'WAITING_NETWORK' || winBridgeRuntimeState === 'RECOVERING'
+                    ? 'warning'
+                    : 'normal'
               }
-              badgeColor={isRunning && settings?.winBridgeEnabled ? 'var(--hb-primary)' : undefined}
+              armed={!isRunning && !winBridgeDegraded && Boolean(settings?.winBridgeEnabled)}
+              badge={
+                winBridgeStatusTag
+                  ? winBridgeStatusTag
+                  : winBridgeTotal > 0
+                    ? `${strings.outboundProxy} ${winBridgeTotal}`
+                    : !isRunning && settings?.winBridgeEnabled
+                      ? strings.winBridgeStandbyTag
+                      : undefined
+              }
+              badgeColor={
+                winBridgeRuntimeState === 'FAILED'
+                  ? 'var(--hb-red)'
+                  : winBridgeRuntimeState === 'WAITING_NETWORK' || winBridgeRuntimeState === 'RECOVERING'
+                    ? 'var(--hb-amber)'
+                    : winBridgeActuallyActive
+                      ? 'var(--hb-primary)'
+                      : undefined
+              }
               onLabelClick={() => openSubPage('win_bridge')}
               onChange={(v) => void handleToggleWinBridge(v)}
             />
@@ -749,37 +834,57 @@ const IntakeSwitchTile: React.FC<{
   glyph: 'LocalProxy' | 'Apps' | 'Bolt'
   title: string
   active: boolean
+  switchChecked?: boolean
+  statusTone?: 'normal' | 'warning' | 'danger'
   armed?: boolean
   badge?: string
   badgeColor?: string
   onLabelClick?: () => void
   onChange: (next: boolean) => void
-}> = ({ glyph, title, active, armed, badge, badgeColor, onLabelClick, onChange }) => (
-  <PrismCard padding="px-4 py-3" radius={22}>
-    <div className="flex items-center justify-between gap-2.5" style={{ opacity: !active && armed ? 0.78 : 1 }}>
-      <div
-        onClick={onLabelClick}
-        className={`flex items-center gap-2.5 min-w-0 flex-1 ${
-          onLabelClick ? 'cursor-pointer hover:opacity-80 transition-opacity' : ''
-        }`}
-      >
+}> = ({ glyph, title, active, switchChecked, statusTone = 'normal', armed, badge, badgeColor, onLabelClick, onChange }) => {
+  const iconBg =
+    statusTone === 'danger'
+      ? 'rgba(255, 59, 48, 0.14)'
+      : statusTone === 'warning'
+        ? 'rgba(245, 158, 11, 0.16)'
+        : active
+          ? 'rgba(var(--hb-primary-rgb), 0.13)'
+          : 'var(--hb-block)'
+  const iconColor =
+    statusTone === 'danger'
+      ? 'var(--hb-red)'
+      : statusTone === 'warning'
+        ? 'var(--hb-amber)'
+        : active
+          ? 'var(--hb-primary)'
+          : 'var(--hb-text-muted)'
+  return (
+    <PrismCard padding="px-4 py-3" radius={22}>
+      <div className="flex items-center justify-between gap-2.5" style={{ opacity: !active && armed ? 0.78 : 1 }}>
         <div
-          className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0 transition-colors"
-          style={{
-            backgroundColor: active ? 'rgba(var(--hb-primary-rgb), 0.13)' : 'var(--hb-block)',
-            color: active ? 'var(--hb-primary)' : 'var(--hb-text-muted)'
-          }}
+          onClick={onLabelClick}
+          className={`flex items-center gap-2.5 min-w-0 flex-1 ${
+            onLabelClick ? 'cursor-pointer hover:opacity-80 transition-opacity' : ''
+          }`}
         >
-          <HacIcon glyph={glyph} size={16} />
+          <div
+            className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0 transition-colors"
+            style={{
+              backgroundColor: iconBg,
+              color: iconColor
+            }}
+          >
+            <HacIcon glyph={glyph} size={16} />
+          </div>
+          <span className="text-[13.5px] font-semibold truncate">{title}</span>
+          {badge && <TinyTagPill text={badge} accentColor={badgeColor} />}
+          {onLabelClick && <HacIcon glyph="ChevronRight" size={12} color="var(--hb-text-faint)" className="shrink-0" />}
         </div>
-        <span className="text-[13.5px] font-semibold truncate">{title}</span>
-        {badge && <TinyTagPill text={badge} accentColor={badgeColor} />}
-        {onLabelClick && <HacIcon glyph="ChevronRight" size={12} color="var(--hb-text-faint)" className="shrink-0" />}
+        <PrismSwitch checked={switchChecked ?? active} onChange={onChange} />
       </div>
-      <PrismSwitch checked={active} onChange={onChange} />
-    </div>
-  </PrismCard>
-)
+    </PrismCard>
+  )
+}
 
 const MetricTile: React.FC<{
   glyph: 'Traffic' | 'Connections' | 'Memory' | 'LocalProxy'

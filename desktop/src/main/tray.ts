@@ -20,9 +20,15 @@ export class TrayController {
   private pendingShow = false
   private idleDestroyTimer: ReturnType<typeof setTimeout> | null = null
   private lastSnapshot: StateSnapshot | null = null
+  private lastSnapshotRevision = 0
+  private hasSeenVersionedSnapshot = false
+  private lastServerInstanceId = ''
+  private previousServerInstanceId = ''
+  private retiredInstanceIds = new Set<string>()
   private lastAnchor: { x: number; y: number } | null = null
   private popupSize = { width: 184, height: 296 }
   private static readonly POPUP_IDLE_DESTROY_MS = 20_000
+  private static readonly MAX_RETIRED_INSTANCES = 32
 
   constructor(
     private readonly core: CoreClient,
@@ -281,7 +287,113 @@ export class TrayController {
     return this.lastSnapshot
   }
 
-  public updateState(snapshot: StateSnapshot): void {
+  private retireInstance(instanceId: string): void {
+    if (!instanceId) return
+    this.retiredInstanceIds.add(instanceId)
+    while (this.retiredInstanceIds.size > TrayController.MAX_RETIRED_INSTANCES) {
+      const oldest = this.retiredInstanceIds.values().next().value
+      if (oldest === undefined) break
+      this.retiredInstanceIds.delete(oldest)
+    }
+  }
+
+  public resetSnapshotGuard(): void {
+    // Transport reconnect may land on the exact same surviving Windows service instance
+    // (including after a transient stdio fallback A -> B -> A). Clear prior connection's
+    // retired set and keep only the immediately preceding instance as candidate to retire
+    // once a DIFFERENT instanceId proves replacement on this new connection.
+    if (this.lastServerInstanceId) {
+      this.previousServerInstanceId = this.lastServerInstanceId
+    }
+    this.retiredInstanceIds.clear()
+    this.lastSnapshot = null
+    this.lastSnapshotRevision = 0
+    this.hasSeenVersionedSnapshot = false
+    this.lastServerInstanceId = ''
+  }
+
+  public observeStatusVersion(status: StateSnapshot['status'] | null | undefined): void {
+    const rev = typeof status?.statusRevision === 'number' && status.statusRevision > 0 ? status.statusRevision : 0
+    const instanceId = typeof status?.serverInstanceId === 'string' ? status.serverInstanceId : ''
+    if (instanceId && this.retiredInstanceIds.has(instanceId)) {
+      return
+    }
+    if (instanceId && this.previousServerInstanceId) {
+      if (instanceId !== this.previousServerInstanceId) {
+        this.retireInstance(this.previousServerInstanceId)
+      }
+      this.previousServerInstanceId = ''
+    }
+    if (instanceId && this.lastServerInstanceId && instanceId !== this.lastServerInstanceId) {
+      this.retireInstance(this.lastServerInstanceId)
+      this.lastSnapshot = null
+      this.lastServerInstanceId = instanceId
+      this.lastSnapshotRevision = rev
+      this.hasSeenVersionedSnapshot = rev > 0
+      return
+    }
+    if (instanceId && !this.lastServerInstanceId) {
+      this.lastServerInstanceId = instanceId
+    }
+    if (rev > 0) {
+      this.hasSeenVersionedSnapshot = true
+      if (rev > this.lastSnapshotRevision) {
+        this.lastSnapshotRevision = rev
+      }
+    }
+  }
+
+  private acceptSnapshotVersion(snapshot: StateSnapshot): boolean {
+    const snapRev =
+      typeof snapshot?.snapshotRevision === 'number' && snapshot.snapshotRevision > 0
+        ? snapshot.snapshotRevision
+        : 0
+    const statusRev =
+      typeof snapshot?.status?.statusRevision === 'number' && snapshot.status.statusRevision > 0
+        ? snapshot.status.statusRevision
+        : 0
+    const revision = Math.max(snapRev, statusRev)
+    const instanceId =
+      (typeof snapshot?.serverInstanceId === 'string' && snapshot.serverInstanceId) ||
+      (typeof snapshot?.status?.serverInstanceId === 'string' && snapshot.status.serverInstanceId) ||
+      ''
+
+    if (instanceId && this.retiredInstanceIds.has(instanceId)) {
+      return false
+    }
+    if (instanceId && this.previousServerInstanceId) {
+      if (instanceId !== this.previousServerInstanceId) {
+        this.retireInstance(this.previousServerInstanceId)
+      }
+      this.previousServerInstanceId = ''
+    }
+    if (instanceId && this.lastServerInstanceId && instanceId !== this.lastServerInstanceId) {
+      this.retireInstance(this.lastServerInstanceId)
+      this.lastServerInstanceId = instanceId
+      this.lastSnapshotRevision = revision
+      this.hasSeenVersionedSnapshot = revision > 0
+      return true
+    }
+    if (instanceId && !this.lastServerInstanceId) {
+      this.lastServerInstanceId = instanceId
+    }
+    if (revision <= 0) {
+      return !this.hasSeenVersionedSnapshot
+    }
+    if (this.hasSeenVersionedSnapshot && revision < this.lastSnapshotRevision) {
+      return false
+    }
+    this.hasSeenVersionedSnapshot = true
+    if (revision > this.lastSnapshotRevision) {
+      this.lastSnapshotRevision = revision
+    }
+    return true
+  }
+
+  public updateState(snapshot: StateSnapshot): boolean {
+    if (!this.acceptSnapshotVersion(snapshot)) {
+      return false
+    }
     this.lastSnapshot = snapshot
     this.sysProxy?.syncFromSnapshot(snapshot)
     const running = snapshot.status.state === 'RUNNING'
@@ -299,13 +411,49 @@ export class TrayController {
         this.rebuildNativeMenu()
       }
     }
+    return true
   }
 
   public async performAction(action: TrayActionPayload): Promise<void> {
-    const snap = this.lastSnapshot
     const pushState = (next: StateSnapshot) => {
-      this.updateState(next)
-      this.getWindow()?.webContents.send('hacbox:coreEvent', { method: 'event/stateSync', params: next })
+      if (this.updateState(next)) {
+        this.getWindow()?.webContents.send('hacbox:coreEvent', { method: 'event/stateSync', params: next })
+      }
+    }
+    const isSnapshotStale = (cur: StateSnapshot | null): boolean => {
+      if (!cur) return true
+      const curInst =
+        (typeof cur.serverInstanceId === 'string' && cur.serverInstanceId) ||
+        (typeof cur.status?.serverInstanceId === 'string' && cur.status.serverInstanceId) ||
+        ''
+      const curRev = Math.max(
+        typeof cur.snapshotRevision === 'number' && cur.snapshotRevision > 0 ? cur.snapshotRevision : 0,
+        typeof cur.status?.statusRevision === 'number' && cur.status.statusRevision > 0 ? cur.status.statusRevision : 0
+      )
+      const staleInstance = Boolean(
+        this.lastServerInstanceId && curInst && curInst !== this.lastServerInstanceId
+      )
+      const staleRevision = Boolean(this.hasSeenVersionedSnapshot && curRev < this.lastSnapshotRevision)
+      return staleInstance || staleRevision
+    }
+    const ensureFreshSnapshot = async (): Promise<StateSnapshot | null> => {
+      if (!isSnapshotStale(this.lastSnapshot)) {
+        return this.lastSnapshot
+      }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const fresh = await this.core.call<StateSnapshot>('state/get')
+          if (fresh) {
+            this.updateState(fresh)
+          }
+        } catch {
+          return null
+        }
+        if (!isSnapshotStale(this.lastSnapshot)) {
+          return this.lastSnapshot
+        }
+      }
+      return null
     }
 
     switch (action.type) {
@@ -318,7 +466,11 @@ export class TrayController {
       }
       case 'toggleCore': {
         this.hidePopup()
-        const running = snap?.status.state === 'RUNNING'
+        const snap = await ensureFreshSnapshot()
+        if (!snap) {
+          return
+        }
+        const running = snap.status.state === 'RUNNING'
         try {
           const next = await this.core.call<StateSnapshot>(running ? 'core/stop' : 'core/start')
           pushState(next)
@@ -330,6 +482,7 @@ export class TrayController {
         return
       }
       case 'setMode': {
+        const snap = await ensureFreshSnapshot()
         if (!snap) return
         const next = await this.core.call<StateSnapshot>('settings/update', {
           settings: { ...snap.settings, outboundMode: action.mode },
@@ -344,6 +497,7 @@ export class TrayController {
         return
       }
       case 'toggleFlag': {
+        const snap = await ensureFreshSnapshot()
         if (!snap) return
         const nextVal = !snap.settings[action.key]
         const patch: Partial<StateSnapshot['settings']> = { [action.key]: nextVal }

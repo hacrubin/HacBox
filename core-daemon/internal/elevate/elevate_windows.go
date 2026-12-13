@@ -300,16 +300,12 @@ func runElevated(exe, params string) error {
 	return nil
 }
 
-const (
-	pbtAPMSuspend         = 0x0004
-	pbtAPMResumeSuspend   = 0x0007
-	pbtAPMResumeAutomatic = 0x0012
-)
-
 type svcHandler struct {
-	runFn        func(stopCh <-chan struct{}) error
-	stopFn       func()
-	onPowerEvent func(event string)
+	runFn           func(stopCh <-chan struct{}) error
+	stopFn          func()
+	onPowerEvent    func(event, source string)
+	onDiagLog       func(level int, msg string)
+	registerPowerFn func(onEvent func(event string)) (*PowerNotifier, error)
 }
 
 func (h *svcHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
@@ -324,6 +320,49 @@ func (h *svcHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 
 	changes <- svc.Status{State: svc.Running, Accepts: accepts}
 
+	// Register Modern Standby / S0ix suspend-resume notifications AFTER entering svc.Running
+	// (per Microsoft guidance) so Session 0 services receive PBT_APM* events even when SCM
+	// does not deliver legacy S3 SERVICE_CONTROL_POWEREVENT broadcasts.
+	var (
+		powerSub     *PowerNotifier
+		scmPowerDisp *powerEventDispatcher
+	)
+	if h.onPowerEvent != nil {
+		scmPowerDisp = newPowerEventDispatcher(func(ev string) {
+			h.onPowerEvent(ev, "windows-service")
+		})
+		regFn := h.registerPowerFn
+		if regFn == nil {
+			regFn = StartPowerNotifier
+		}
+		sub, err := regFn(func(ev string) {
+			h.onPowerEvent(ev, "windows-powernotify")
+		})
+		if err != nil {
+			if h.onDiagLog != nil {
+				h.onDiagLog(3, fmt.Sprintf("[power] native Windows suspend/resume notification unavailable (falling back to SCM/Electron): %v", err))
+			}
+		} else if sub != nil {
+			powerSub = sub
+			if h.onDiagLog != nil {
+				h.onDiagLog(4, "[power] registered native Windows suspend/resume notification (PowerRegisterSuspendResumeNotification)")
+			}
+		}
+	}
+
+	cleanupPower := func() {
+		if powerSub != nil {
+			if err := powerSub.Close(); err != nil && h.onDiagLog != nil {
+				h.onDiagLog(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
+			}
+			powerSub = nil
+		}
+		if scmPowerDisp != nil {
+			scmPowerDisp.stop(defaultPowerCloseWaitWindow)
+			scmPowerDisp = nil
+		}
+	}
+
 	for {
 		select {
 		case c := <-r:
@@ -331,16 +370,14 @@ func (h *svcHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 			case svc.Interrogate:
 				changes <- c.CurrentStatus
 			case svc.PowerEvent:
-				if h.onPowerEvent != nil {
-					switch c.EventType {
-					case pbtAPMSuspend:
-						go h.onPowerEvent("suspend")
-					case pbtAPMResumeAutomatic, pbtAPMResumeSuspend:
-						go h.onPowerEvent("resume")
+				if scmPowerDisp != nil {
+					if ev, ok := mapPowerBroadcastEvent(c.EventType); ok {
+						scmPowerDisp.enqueue(ev)
 					}
 				}
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
+				cleanupPower()
 				close(stopCh)
 				if h.stopFn != nil {
 					h.stopFn()
@@ -349,6 +386,7 @@ func (h *svcHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 			}
 		case <-errCh:
 			changes <- svc.Status{State: svc.StopPending}
+			cleanupPower()
 			if h.stopFn != nil {
 				h.stopFn()
 			}
@@ -358,5 +396,25 @@ func (h *svcHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 }
 
 func RunWindowsService(runFn func(stopCh <-chan struct{}) error, stopFn func(), onPowerEvent func(event string)) error {
-	return svc.Run(ServiceName, &svcHandler{runFn: runFn, stopFn: stopFn, onPowerEvent: onPowerEvent})
+	var wrapped func(event, source string)
+	if onPowerEvent != nil {
+		wrapped = func(event, _ string) {
+			onPowerEvent(event)
+		}
+	}
+	return RunWindowsServiceWithPower(runFn, stopFn, wrapped, nil)
+}
+
+func RunWindowsServiceWithPower(
+	runFn func(stopCh <-chan struct{}) error,
+	stopFn func(),
+	onPowerEvent func(event, source string),
+	onDiagLog func(level int, msg string),
+) error {
+	return svc.Run(ServiceName, &svcHandler{
+		runFn:        runFn,
+		stopFn:       stopFn,
+		onPowerEvent: onPowerEvent,
+		onDiagLog:    onDiagLog,
+	})
 }

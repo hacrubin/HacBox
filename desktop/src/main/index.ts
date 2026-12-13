@@ -166,15 +166,28 @@ app.whenReady().then(async () => {
   tray.init()
 
   core.on('event', (ev: { method: string; params: unknown }) => {
-    if (ev.method === 'event/coreState' || ev.method === 'event/networkResumed') {
+    if (ev.method === 'event/coreDisconnected' || ev.method === 'event/coreReconnected') {
+      tray.resetSnapshotGuard()
+    }
+    if (ev.method === 'event/coreState') {
+      tray.observeStatusVersion(ev.params as StateSnapshot['status'])
+    }
+    if (ev.method === 'event/stateSync' && ev.params && typeof ev.params === 'object') {
+      const snap = ev.params as StateSnapshot
+      if (tray.updateState(snap)) {
+        closeToTray = snap.settings.closeToTray
+      }
+    }
+    if (ev.method === 'event/coreState' || ev.method === 'event/networkResumed' || ev.method === 'event/coreReconnected') {
       const forceProxyResync = ev.method === 'event/networkResumed'
       void core
         .call<StateSnapshot>('state/get')
         .then((snap) => {
-          closeToTray = snap.settings.closeToTray
-          tray.updateState(snap)
-          if (forceProxyResync) {
-            sysProxy.forceResync(snap)
+          if (tray.updateState(snap)) {
+            closeToTray = snap.settings.closeToTray
+            if (forceProxyResync) {
+              sysProxy.forceResync(snap)
+            }
           }
         })
         .catch(() => undefined)
@@ -207,9 +220,10 @@ app.whenReady().then(async () => {
       await core.call('core/powerEvent', { event: 'resume', source: 'electron' }, 5000).catch(() => undefined)
       try {
         const snap = await core.call<StateSnapshot>('state/get', {}, 4000)
-        closeToTray = snap.settings.closeToTray
-        tray.updateState(snap)
-        sysProxy.forceResync(snap)
+        if (tray.updateState(snap)) {
+          closeToTray = snap.settings.closeToTray
+          sysProxy.forceResync(snap)
+        }
       } catch {
         // ignore transient errors while daemon reloads
       }

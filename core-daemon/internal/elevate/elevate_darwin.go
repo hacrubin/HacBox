@@ -103,3 +103,6 @@ func UninstallServiceDirect() error                        { return nil }
 func RunWindowsService(_ func(stopCh <-chan struct{}) error, _ func(), _ func(event string)) error {
 	return fmt.Errorf("windows service unsupported on darwin")
 }
+func RunWindowsServiceWithPower(_ func(stopCh <-chan struct{}) error, _ func(), _ func(event, source string), _ func(level int, msg string)) error {
+	return fmt.Errorf("windows service unsupported on darwin")
+}
