@@ -2,18 +2,32 @@ import React, { Suspense } from 'react'
 import ReactDOM from 'react-dom/client'
 import './theme/tokens.css'
 
-const App = React.lazy(() => import('./App'))
-const TrayMenuView = React.lazy(() =>
-  import('./components/TrayMenuView').then((m) => ({ default: m.TrayMenuView }))
-)
+const root = document.getElementById('root')!
 
-const isTrayPopover = window.location.hash === '#tray'
-if (isTrayPopover) {
+if (window.location.hash === '#tray') {
   document.documentElement.classList.add('hb-tray-mode')
-}
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <Suspense fallback={null}>{isTrayPopover ? <TrayMenuView /> : <App />}</Suspense>
-  </React.StrictMode>
-)
+  // Load the tray chunk before mounting. A blank Suspense fallback would leave
+  // the transparent popup without content until React commits the menu.
+  const reportFailure = () => {
+    void window.hacbox?.trayFailed().catch(() => undefined)
+  }
+  void import('./components/TrayMenuView')
+    .then(({ TrayMenuView }) => {
+      ReactDOM.createRoot(root, { onUncaughtError: reportFailure }).render(
+        <React.StrictMode>
+          <TrayMenuView />
+        </React.StrictMode>
+      )
+    })
+    .catch(reportFailure)
+} else {
+  const App = React.lazy(() => import('./App'))
+  ReactDOM.createRoot(root).render(
+    <React.StrictMode>
+      <Suspense fallback={null}>
+        <App />
+      </Suspense>
+    </React.StrictMode>
+  )
+}

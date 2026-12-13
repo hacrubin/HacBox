@@ -244,7 +244,11 @@ app.whenReady().then(async () => {
     startMinimized = snap.settings.startMinimized
     syncWindowThemeBg(mainWindow, snap.settings.themeMode, snap.settings.pureBlackDark)
     tray.updateState(snap)
-    if (snap.settings.autoConnect && snap.status.state === 'STOPPED' && snap.profiles.length > 0) {
+    if (
+      snap.settings.autoConnect &&
+      snap.status.state === 'STOPPED' &&
+      (snap.profiles?.length ?? 0) > 0
+    ) {
       void core.call('core/start').catch(() => undefined)
     }
   } catch (err) {

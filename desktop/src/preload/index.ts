@@ -79,6 +79,7 @@ const api = {
   ): Promise<void> => ipcRenderer.invoke('hacbox:tray:action', payload),
   trayResize: (width: number, height: number): Promise<void> =>
     ipcRenderer.invoke('hacbox:tray:resize', { width, height }),
+  trayFailed: (): Promise<void> => ipcRenderer.invoke('hacbox:tray:failed'),
   trayHide: (): Promise<void> => ipcRenderer.invoke('hacbox:tray:hide'),
   onTrayState: (cb: (snap: StateSnapshot) => void): (() => void) => {
     const handler = (_e: Electron.IpcRendererEvent, snap: StateSnapshot) => cb(snap)

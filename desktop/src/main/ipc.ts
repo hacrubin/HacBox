@@ -163,10 +163,11 @@ export function registerIpcHandlers(
 
   ipcMain.handle('hacbox:tray:getState', () => tray.getLastSnapshot())
   ipcMain.handle('hacbox:tray:action', (_event, payload: TrayActionPayload) => tray.performAction(payload))
-  ipcMain.handle('hacbox:tray:resize', (_event, dims: { width?: number; height?: number }) => {
+  ipcMain.handle('hacbox:tray:resize', (event, dims: { width?: number; height?: number }) => {
     if (typeof dims?.width === 'number' && typeof dims?.height === 'number') {
-      tray.resizePopup(dims.width, dims.height)
+      tray.resizePopup(dims.width, dims.height, event.sender)
     }
   })
-  ipcMain.handle('hacbox:tray:hide', () => tray.hidePopup())
+  ipcMain.handle('hacbox:tray:failed', (event) => tray.failPopup(event.sender))
+  ipcMain.handle('hacbox:tray:hide', (event) => tray.hidePopup(event.sender))
 }

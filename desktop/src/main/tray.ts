@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { appendFile, existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, Menu, nativeImage, screen, Tray, type Rectangle } from 'electron'
 import type { CoreClient } from './core-client'
@@ -17,16 +17,26 @@ export class TrayController {
   private tray: Tray | null = null
   private popup: BrowserWindow | null = null
   private popupLoaded = false
+  private popupMeasured = false
   private pendingShow = false
+  private popupShownAt = 0
+  private clickId = 0
+  private blurTimer: ReturnType<typeof setTimeout> | null = null
+  private readyTimer: ReturnType<typeof setTimeout> | null = null
   private idleDestroyTimer: ReturnType<typeof setTimeout> | null = null
+  private lastAnchor: { x: number; y: number } | null = null
+  private popupSize = { width: 184, height: 296 }
+
   private lastSnapshot: StateSnapshot | null = null
   private lastSnapshotRevision = 0
   private hasSeenVersionedSnapshot = false
   private lastServerInstanceId = ''
   private previousServerInstanceId = ''
   private retiredInstanceIds = new Set<string>()
-  private lastAnchor: { x: number; y: number } | null = null
-  private popupSize = { width: 184, height: 296 }
+
+  private static readonly POPUP_READY_TIMEOUT_MS = 5_000
+  private static readonly POPUP_OPENING_MS = 200
+  private static readonly POPUP_BLUR_RECHECK_MS = 90
   private static readonly POPUP_IDLE_DESTROY_MS = 20_000
   private static readonly MAX_RETIRED_INSTANCES = 32
 
@@ -97,6 +107,8 @@ export class TrayController {
       // Custom adaptive-width Prism tray popover on Windows (lazily created on right-click and
       // auto-destroyed after idle hide so no second Chromium renderer sits resident in memory).
       this.tray.on('right-click', (_event, bounds) => {
+        this.clickId++
+        this.tracePopup('right-click')
         this.togglePopup(bounds)
       })
     } else {
@@ -120,6 +132,15 @@ export class TrayController {
       if (existsSync(c)) return c
     }
     return undefined
+  }
+
+  // Opt-in diagnostics for focus changes in the taskbar and its overflow panel.
+  // Keep profile names, settings and IPC payloads out of the trace.
+  private tracePopup(event: string): void {
+    if (process.env['HACBOX_TRAY_TRACE'] !== '1') return
+    const file = join(app.getPath('userData'), 'tray-debug.jsonl')
+    const line = JSON.stringify({ t: Date.now(), click: this.clickId, event })
+    appendFile(file, line + '\n', () => {})
   }
 
   private ensurePopupWindow(): BrowserWindow {
@@ -152,49 +173,121 @@ export class TrayController {
     })
 
     win.setAlwaysOnTop(true, 'pop-up-menu')
-    win.on('blur', () => {
-      this.pendingShow = false
-      if (!win.isDestroyed() && win.isVisible()) {
-        win.hide()
-      }
+    this.popup = win
+    this.popupLoaded = false
+    this.popupMeasured = false
+
+    win.on('focus', () => {
+      if (this.popup !== win) return
+      this.clearBlurTimer()
+      this.tracePopup('focus')
     })
+    win.on('blur', () => this.onPopupBlur(win))
     win.on('hide', () => {
+      if (this.popup !== win) return
+      this.clearBlurTimer()
+      this.tracePopup('hide')
       this.scheduleIdleDestroy()
     })
     win.on('closed', () => {
-      if (this.popup === win) {
-        this.popup = null
-        this.popupLoaded = false
-        this.pendingShow = false
-      }
+      if (this.popup !== win) return
+      this.clearReadyTimer()
+      this.clearBlurTimer()
+      this.clearIdleDestroyTimer()
+      this.popup = null
+      this.popupLoaded = false
+      this.popupMeasured = false
+      this.pendingShow = false
     })
 
-    this.popupLoaded = false
-    if (!app.isPackaged && process.env['ELECTRON_RENDERER_URL']) {
-      const base = process.env['ELECTRON_RENDERER_URL'].replace(/#.*$/, '')
-      void win.loadURL(`${base}#tray`)
-    } else {
-      void win.loadFile(join(__dirname, '../renderer/index.html'), { hash: 'tray' })
+    this.loadPopup(win)
+    return win
+  }
+
+  private onPopupBlur(win: BrowserWindow): void {
+    if (this.popup !== win || win.isDestroyed() || !win.isVisible()) return
+    this.tracePopup('blur')
+    this.clearBlurTimer()
+
+    // The shell can briefly take focus as the popup opens. Recheck once during
+    // that handoff, without stealing focus back from a deliberate outside click.
+    if (performance.now() - this.popupShownAt >= TrayController.POPUP_OPENING_MS) {
+      win.hide()
+      return
     }
 
+    this.blurTimer = setTimeout(() => {
+      this.blurTimer = null
+      if (this.popup !== win || win.isDestroyed() || !win.isVisible() || win.isFocused()) return
+      this.tracePopup('blur-confirmed')
+      win.hide()
+    }, TrayController.POPUP_BLUR_RECHECK_MS)
+  }
+
+  private clearBlurTimer(): void {
+    if (this.blurTimer) {
+      clearTimeout(this.blurTimer)
+      this.blurTimer = null
+    }
+  }
+
+  private loadPopup(win: BrowserWindow): void {
+    // Discard a failed renderer so the next right-click creates a clean window.
+    // A late rejection from a previous load must leave its replacement alone.
+    const fail = (reason: string) => {
+      if (this.popup !== win || win.isDestroyed()) return
+      this.tracePopup(reason)
+      win.destroy()
+    }
+
+    win.webContents.on('did-fail-load', (_event, _code, _description, _url, isMainFrame) => {
+      if (isMainFrame) fail('load-failed')
+    })
+    win.webContents.on('preload-error', () => fail('preload-error'))
+    win.webContents.on('render-process-gone', () => fail('renderer-gone'))
     win.webContents.on('did-finish-load', () => {
-      if (win.isDestroyed() || this.popup !== win) return
+      if (this.popup !== win || win.isDestroyed()) return
+      this.tracePopup('loaded')
       this.popupLoaded = true
-      if (this.lastSnapshot) {
-        win.webContents.send('hacbox:trayState', this.lastSnapshot)
-      }
-      if (this.pendingShow) {
-        this.pendingShow = false
-        this.positionPopup(this.popupSize.width, this.popupSize.height)
-        win.show()
-        win.focus()
-      } else if (!win.isVisible()) {
-        this.scheduleIdleDestroy()
-      }
+      this.showPopupWhenReady()
     })
 
-    this.popup = win
-    return win
+    this.readyTimer = setTimeout(() => fail('ready-timeout'), TrayController.POPUP_READY_TIMEOUT_MS)
+    const url = process.env['ELECTRON_RENDERER_URL']
+    const loading =
+      !app.isPackaged && url
+        ? win.loadURL(`${url.replace(/#.*$/, '')}#tray`)
+        : win.loadFile(join(__dirname, '../renderer/index.html'), { hash: 'tray' })
+    void loading.catch(() => fail('load-rejected'))
+  }
+
+  private clearReadyTimer(): void {
+    if (this.readyTimer) {
+      clearTimeout(this.readyTimer)
+      this.readyTimer = null
+    }
+  }
+
+  // The document and the first measured menu can arrive in either order.
+  // Position once with the real content size before making the window visible.
+  private showPopupWhenReady(): void {
+    const win = this.popup
+    if (!win || win.isDestroyed() || !this.popupLoaded || !this.popupMeasured) return
+    this.clearReadyTimer()
+
+    if (!this.pendingShow) {
+      if (!win.isVisible()) this.scheduleIdleDestroy()
+      return
+    }
+
+    this.pendingShow = false
+    this.clearBlurTimer()
+    this.clearIdleDestroyTimer()
+    this.positionPopup(this.popupSize.width, this.popupSize.height)
+    this.popupShownAt = performance.now()
+    this.tracePopup('show')
+    win.show()
+    if (!win.isDestroyed() && win.isVisible() && !win.isFocused()) win.focus()
   }
 
   private clearIdleDestroyTimer(): void {
@@ -210,8 +303,6 @@ export class TrayController {
       this.idleDestroyTimer = null
       if (this.popup && !this.popup.isDestroyed() && !this.popup.isVisible() && !this.pendingShow) {
         this.popup.destroy()
-        this.popup = null
-        this.popupLoaded = false
       }
     }, TrayController.POPUP_IDLE_DESTROY_MS)
   }
@@ -240,6 +331,7 @@ export class TrayController {
     this.clearIdleDestroyTimer()
     const win = this.ensurePopupWindow()
     if (win.isVisible()) {
+      this.tracePopup('toggle-hide')
       this.pendingShow = false
       win.hide()
       return
@@ -254,29 +346,45 @@ export class TrayController {
       this.lastAnchor = cursor
     }
 
-    if (!this.popupLoaded) {
-      this.pendingShow = true
-      return
-    }
-    if (this.lastSnapshot) {
+    this.pendingShow = true
+    if (this.popupLoaded && this.lastSnapshot) {
       win.webContents.send('hacbox:trayState', this.lastSnapshot)
     }
-    this.positionPopup(this.popupSize.width, this.popupSize.height)
-    win.show()
-    win.focus()
+    this.showPopupWhenReady()
   }
 
-  public resizePopup(width: number, height: number): void {
+  public failPopup(sender: Electron.WebContents): void {
+    const win = this.popup
+    if (!win || win.isDestroyed() || win.webContents !== sender) return
+    this.tracePopup('render-error')
+    win.destroy()
+  }
+
+  public resizePopup(width: number, height: number, sender: Electron.WebContents): void {
+    const win = this.popup
+    if (!win || win.isDestroyed() || win.webContents !== sender) return
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return
+
     const w = Math.max(160, Math.min(256, Math.ceil(width)))
     const h = Math.max(120, Math.min(500, Math.ceil(height)))
-    if (w === this.popupSize.width && h === this.popupSize.height) return
+    const changed = w !== this.popupSize.width || h !== this.popupSize.height
     this.popupSize = { width: w, height: h }
-    if (this.popup && !this.popup.isDestroyed()) {
+
+    // A recreated popup can have the same dimensions as the previous one.
+    // Its first measurement still completes the pending show request.
+    if (!this.popupMeasured) {
+      this.popupMeasured = true
+      this.tracePopup(`measured ${w}x${h}`)
+      this.showPopupWhenReady()
+    } else if (changed && win.isVisible()) {
+      this.tracePopup(`resize ${w}x${h}`)
       this.positionPopup(w, h)
     }
   }
 
-  public hidePopup(): void {
+  public hidePopup(sender?: Electron.WebContents): void {
+    if (sender && this.popup?.webContents !== sender) return
+    this.tracePopup('explicit-hide')
     this.pendingShow = false
     if (this.popup && !this.popup.isDestroyed() && this.popup.isVisible()) {
       this.popup.hide()
@@ -596,9 +704,12 @@ export class TrayController {
   }
 
   public destroy(): void {
+    this.clearReadyTimer()
+    this.clearBlurTimer()
     this.clearIdleDestroyTimer()
     this.pendingShow = false
     this.popupLoaded = false
+    this.popupMeasured = false
     if (this.popup && !this.popup.isDestroyed()) {
       this.popup.destroy()
     }

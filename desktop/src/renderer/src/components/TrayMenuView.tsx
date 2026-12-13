@@ -10,7 +10,10 @@ import { resolveWinBridgeRuntimeState, type OutboundMode, type StateSnapshot } f
  * full Light/Dark/OLED theme parity, inline mode pill, and expandable quick node picker.
  */
 export const TrayMenuView: React.FC = () => {
-  const [snap, setSnap] = useState<StateSnapshot | null>(null)
+  // A null snapshot still gives us a usable menu while the core is offline.
+  // Only the initial undefined state should defer layout and keep the window hidden.
+  const [snap, setSnap] = useState<StateSnapshot | null>()
+  const initialized = snap !== undefined
   const [nodesOpen, setNodesOpen] = useState(false)
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
@@ -18,10 +21,26 @@ export const TrayMenuView: React.FC = () => {
   const rootRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    void window.hacbox.trayGetState().then((s) => {
-      if (s) setSnap(s)
+    // Subscribe first so a late reply to trayGetState cannot replace a newer push.
+    let waitingForInitialState = true
+    const off = window.hacbox.onTrayState((s) => {
+      waitingForInitialState = false
+      setSnap(s)
     })
-    const off = window.hacbox.onTrayState((s) => setSnap(s))
+    void window.hacbox
+      .trayGetState()
+      .catch(() => null)
+      .then((s) => {
+        if (waitingForInitialState) setSnap(s ?? null)
+      })
+
+    return () => {
+      waitingForInitialState = false
+      off()
+    }
+  }, [])
+
+  useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const onTheme = (e: MediaQueryListEvent) => setSystemDark(e.matches)
     const onKey = (e: KeyboardEvent) => {
@@ -32,18 +51,25 @@ export const TrayMenuView: React.FC = () => {
     window.addEventListener('keydown', onKey)
     window.addEventListener('blur', onBlur)
     return () => {
-      off()
       mq.removeEventListener('change', onTheme)
       window.removeEventListener('keydown', onKey)
       window.removeEventListener('blur', onBlur)
     }
   }, [])
 
-  useEffect(() => {
+  // Apply the resolved theme before the first measurement reaches the main process.
+  useLayoutEffect(() => {
+    if (!initialized) return
     const mode = snap?.settings.themeMode || 'SYSTEM'
     const isDark = mode === 'DARK' || (mode === 'SYSTEM' && systemDark)
     applyPrismTheme(isDark, Boolean(snap?.settings.pureBlackDark), snap?.settings.seedColorIndex || 0)
-  }, [snap?.settings.themeMode, snap?.settings.pureBlackDark, snap?.settings.seedColorIndex, systemDark])
+  }, [
+    initialized,
+    snap?.settings.themeMode,
+    snap?.settings.pureBlackDark,
+    snap?.settings.seedColorIndex,
+    systemDark
+  ])
 
   // Dynamically measure exact rendered width & height and sync the frameless popup bounds
   useLayoutEffect(() => {
@@ -59,16 +85,22 @@ export const TrayMenuView: React.FC = () => {
     const ro = new ResizeObserver(report)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [nodesOpen, snap?.settings.language])
+  }, [initialized, nodesOpen, snap?.settings.language])
+
+  if (!initialized) return null
 
   const lang = snap?.settings.language || 'ZH_CN'
   const strings = resolveStrings(lang)
   const isEn = lang === 'EN'
   const running = snap?.status.state === 'RUNNING'
   const outboundMode: OutboundMode = snap?.settings.outboundMode || 'RULE'
-  const profiles = (snap?.profiles || []).slice(0, 12)
+
+  // Older Windows services serialize an empty profile list as null. The selected
+  // profile may also be outside the first 12 entries shown in the quick picker.
+  const allProfiles = Array.isArray(snap?.profiles) ? snap.profiles : []
+  const profiles = allProfiles.slice(0, 12)
   const selectedId = snap?.settings.selectedProfileId ?? -1
-  const activeProfile = snap?.profiles.find((p) => p.id === selectedId)
+  const activeProfile = allProfiles.find((p) => p.id === selectedId)
 
   const rowCls =
     'hb-tray-row w-full flex items-center justify-between gap-2.5 px-2.5 py-[7px] rounded-[11px] text-[12.5px] font-medium hb-interactive cursor-pointer active:scale-[0.98] text-left whitespace-nowrap'
