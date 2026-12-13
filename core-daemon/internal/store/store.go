@@ -1237,7 +1237,7 @@ func (s *Store) ReplaceSyncedData(
 	prev := clonePersistedData(s.data)
 	s.data.Settings = settings
 	s.data.Groups = append([]model.ProxyGroup(nil), groups...)
-	s.data.Profiles = append([]model.ProxyProfile(nil), profiles...)
+	s.data.Profiles = cloneProxyProfiles(profiles)
 	s.data.Rules = append([]model.RoutingRule(nil), rules...)
 	if len(policyGroups) > 0 {
 		s.data.PolicyGroups = append([]model.PolicyGroup(nil), policyGroups[0]...)

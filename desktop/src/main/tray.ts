@@ -252,6 +252,7 @@ export class TrayController {
       this.showPopupWhenReady()
     })
 
+    this.clearReadyTimer()
     this.readyTimer = setTimeout(() => fail('ready-timeout'), TrayController.POPUP_READY_TIMEOUT_MS)
     const url = process.env['ELECTRON_RENDERER_URL']
     const loading =

@@ -3,9 +3,12 @@
 package elevate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -103,7 +106,41 @@ func queryServiceState() (installed bool, running bool) {
 	return true, st.CurrentState == windows.SERVICE_RUNNING
 }
 
-func endpointReachable(dataDir string, minStartedAt int64) bool {
+func fileSHA256Hex(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func cleanupStaleBinBackups(binDir string) {
+	if strings.TrimSpace(binDir) == "" {
+		return
+	}
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(entry.Name()), ".old") {
+			_ = os.Remove(filepath.Join(binDir, entry.Name()))
+		}
+	}
+}
+
+func endpointReachable(dataDir string, minStartedAt int64, expectedSHA256 string) bool {
 	if dataDir == "" {
 		return true
 	}
@@ -112,14 +149,18 @@ func endpointReachable(dataDir string, minStartedAt int64) bool {
 		return false
 	}
 	var ep struct {
-		Addr      string `json:"addr"`
-		Token     string `json:"token"`
-		StartedAt int64  `json:"startedAt"`
+		Addr         string `json:"addr"`
+		Token        string `json:"token"`
+		StartedAt    int64  `json:"startedAt"`
+		BinarySHA256 string `json:"binarySha256"`
 	}
 	if err := json.Unmarshal(raw, &ep); err != nil || ep.Addr == "" || ep.Token == "" {
 		return false
 	}
 	if minStartedAt > 0 && ep.StartedAt < minStartedAt {
+		return false
+	}
+	if expectedSHA256 != "" && !strings.EqualFold(strings.TrimSpace(ep.BinarySHA256), expectedSHA256) {
 		return false
 	}
 	conn, err := net.DialTimeout("tcp", ep.Addr, 400*time.Millisecond)
@@ -141,6 +182,7 @@ func RequestInstallService(coreExecPath, dataDir, rulesetDir string) error {
 		coreExecPath = exe
 	}
 	userSID := CurrentUserSID()
+	expectedSHA := fileSHA256Hex(coreExecPath)
 	triggerAt := model.NowMs() - 1000
 	if IsElevated() {
 		if err := InstallAndStartServiceDirect(coreExecPath, dataDir, rulesetDir, userSID); err != nil {
@@ -157,7 +199,7 @@ func RequestInstallService(coreExecPath, dataDir, rulesetDir string) error {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		_, running := queryServiceState()
-		if running && endpointReachable(dataDir, triggerAt) {
+		if running && endpointReachable(dataDir, triggerAt, expectedSHA) {
 			return nil
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -225,6 +267,9 @@ func InstallAndStartServiceDirect(coreExecPath, dataDir, rulesetDir, userSID str
 		_ = existing.Delete()
 		_ = existing.Close()
 	}
+
+	// Clean any *.old binaries left behind when an earlier non-elevated update renamed the locked core.
+	cleanupStaleBinBackups(filepath.Dir(coreExecPath))
 
 	var s *mgr.Service
 	for attempt := 0; attempt < 12; attempt++ {

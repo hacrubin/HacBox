@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -60,10 +61,28 @@ type RPCError struct {
 }
 
 type ServiceEndpointFile struct {
-	Addr      string `json:"addr"`
-	Token     string `json:"token"`
-	PID       int    `json:"pid"`
-	StartedAt int64  `json:"startedAt"`
+	Addr         string `json:"addr"`
+	Token        string `json:"token"`
+	PID          int    `json:"pid"`
+	StartedAt    int64  `json:"startedAt"`
+	BinaryPath   string `json:"binaryPath,omitempty"`
+	BinarySHA256 string `json:"binarySha256,omitempty"`
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("empty executable path")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 const (
@@ -439,11 +458,22 @@ func (s *Server) ServeTCPService(stopCh <-chan struct{}) error {
 	}
 	defer ln.Close()
 
+	binPath := strings.TrimSpace(s.execPath)
+	if binPath == "" {
+		binPath, _ = os.Executable()
+	}
+	binSHA, shaErr := fileSHA256Hex(binPath)
+	if shaErr != nil && binPath != "" {
+		s.LogDiagnostic(3, fmt.Sprintf("[service] failed to hash core executable %s: %v", binPath, shaErr))
+	}
+
 	ep := ServiceEndpointFile{
-		Addr:      ln.Addr().String(),
-		Token:     s.authToken,
-		PID:       os.Getpid(),
-		StartedAt: model.NowMs(),
+		Addr:         ln.Addr().String(),
+		Token:        s.authToken,
+		PID:          os.Getpid(),
+		StartedAt:    model.NowMs(),
+		BinaryPath:   binPath,
+		BinarySHA256: binSHA,
 	}
 	epRaw, _ := json.MarshalIndent(ep, "", "  ")
 	epPath := filepath.Join(s.dataDir, "service-endpoint.json")

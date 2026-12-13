@@ -247,7 +247,8 @@ app.whenReady().then(async () => {
     if (
       snap.settings.autoConnect &&
       snap.status.state === 'STOPPED' &&
-      (snap.profiles?.length ?? 0) > 0
+      (snap.profiles?.length ?? 0) > 0 &&
+      !core.isStaleServiceSkipped()
     ) {
       void core.call('core/start').catch(() => undefined)
     }

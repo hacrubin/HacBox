@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import net from 'node:net'
 import { join, resolve } from 'node:path'
 import readline from 'node:readline'
@@ -16,11 +17,70 @@ interface PendingCall {
   timer: NodeJS.Timeout
 }
 
-interface ServiceEndpointFile {
+export interface ServiceEndpointFile {
   addr: string
   token: string
   pid: number
   startedAt: number
+  binaryPath?: string
+  binarySha256?: string
+}
+
+export interface ServiceEndpointFreshnessInput {
+  endpoint: ServiceEndpointFile
+  expectedBinaryPath: string
+  expectedBinarySha256: string | null
+  expectedBinaryMtimeMs: number | null
+  platform?: NodeJS.Platform
+}
+
+export interface ServiceEndpointFreshnessResult {
+  fresh: boolean
+  reason: 'ok' | 'missing-hash' | 'hash-mismatch' | 'path-mismatch' | 'mtime-stale'
+}
+
+export function isServiceEndpointFresh(input: ServiceEndpointFreshnessInput): ServiceEndpointFreshnessResult {
+  const platform = input.platform || process.platform
+  const normalizePath = (p: string): string => {
+    const resolved = resolve(p.trim())
+    return platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+
+  const epPath = typeof input.endpoint.binaryPath === 'string' ? input.endpoint.binaryPath.trim() : ''
+  if (epPath && input.expectedBinaryPath && normalizePath(epPath) !== normalizePath(input.expectedBinaryPath)) {
+    return { fresh: false, reason: 'path-mismatch' }
+  }
+
+  const expectedSha = (input.expectedBinarySha256 || '').trim().toLowerCase()
+  if (expectedSha) {
+    const epSha = typeof input.endpoint.binarySha256 === 'string' ? input.endpoint.binarySha256.trim().toLowerCase() : ''
+    if (!epSha) {
+      return { fresh: false, reason: 'missing-hash' }
+    }
+    if (epSha !== expectedSha) {
+      return { fresh: false, reason: 'hash-mismatch' }
+    }
+    return { fresh: true, reason: 'ok' }
+  }
+
+  if (
+    input.expectedBinaryMtimeMs !== null &&
+    input.endpoint.startedAt > 0 &&
+    input.endpoint.startedAt + 2000 < input.expectedBinaryMtimeMs
+  ) {
+    return { fresh: false, reason: 'mtime-stale' }
+  }
+  return { fresh: true, reason: 'ok' }
+}
+
+function sha256File(filePath: string): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('end', () => resolveHash(hash.digest('hex').toLowerCase()))
+    stream.on('error', rejectHash)
+  })
 }
 
 export class CoreClient extends EventEmitter {
@@ -39,6 +99,8 @@ export class CoreClient extends EventEmitter {
   private stderrRing: Array<CoreLogEntry | undefined> = []
   private stderrHead = 0
   private stderrCount = 0
+  private staleServiceSkipped = false
+  private binaryHashCache: { path: string; size: number; mtimeMs: number; sha256: string } | null = null
 
   public readonly dataDir: string
   public readonly rulesetDir: string
@@ -84,6 +146,32 @@ export class CoreClient extends EventEmitter {
 
   public getMode(): 'service' | 'stdio' {
     return this.mode
+  }
+
+  public isStaleServiceSkipped(): boolean {
+    return this.staleServiceSkipped
+  }
+
+  private async getExpectedBinaryInfo(): Promise<{ sha256: string | null; mtimeMs: number | null }> {
+    if (!existsSync(this.coreBinaryPath)) {
+      return { sha256: null, mtimeMs: null }
+    }
+    try {
+      const st = statSync(this.coreBinaryPath)
+      if (
+        this.binaryHashCache &&
+        this.binaryHashCache.path === this.coreBinaryPath &&
+        this.binaryHashCache.size === st.size &&
+        this.binaryHashCache.mtimeMs === st.mtimeMs
+      ) {
+        return { sha256: this.binaryHashCache.sha256, mtimeMs: st.mtimeMs }
+      }
+      const sha256 = await sha256File(this.coreBinaryPath)
+      this.binaryHashCache = { path: this.coreBinaryPath, size: st.size, mtimeMs: st.mtimeMs, sha256 }
+      return { sha256, mtimeMs: st.mtimeMs }
+    } catch {
+      return { sha256: null, mtimeMs: null }
+    }
   }
 
   public async connect(): Promise<{ mode: 'service' | 'stdio' }> {
@@ -134,6 +222,7 @@ export class CoreClient extends EventEmitter {
   }
 
   private async tryConnectService(): Promise<boolean> {
+    this.staleServiceSkipped = false
     const epPath = join(this.dataDir, 'service-endpoint.json')
     if (!existsSync(epPath)) return false
 
@@ -141,12 +230,20 @@ export class CoreClient extends EventEmitter {
     try {
       ep = JSON.parse(readFileSync(epPath, 'utf-8')) as ServiceEndpointFile
       if (!ep.addr || !ep.token) return false
-      // Skip stale service instances started from an older hacbox-core.exe binary before an in-place upgrade
-      if (existsSync(this.coreBinaryPath)) {
-        const binMtime = statSync(this.coreBinaryPath).mtimeMs
-        if (ep.startedAt > 0 && ep.startedAt + 2000 < binMtime) {
-          return false
-        }
+      // Skip stale service instances started from an older or relocated hacbox-core.exe binary.
+      // Rely on binary SHA-256 + path rather than mtime alone, because ZIP extraction preserves
+      // CI build timestamps that are typically earlier than the user's service boot time.
+      const binInfo = await this.getExpectedBinaryInfo()
+      const check = isServiceEndpointFresh({
+        endpoint: ep,
+        expectedBinaryPath: this.coreBinaryPath,
+        expectedBinarySha256: binInfo.sha256,
+        expectedBinaryMtimeMs: binInfo.mtimeMs
+      })
+      if (!check.fresh) {
+        this.staleServiceSkipped = true
+        console.warn(`[core-client] skipping stale HacBoxCoreService (${check.reason})`)
+        return false
       }
     } catch {
       return false

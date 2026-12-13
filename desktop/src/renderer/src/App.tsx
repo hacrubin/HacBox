@@ -142,6 +142,11 @@ export default function App(): React.ReactElement {
         await updateSettings({ tunEnabled: true, winBridgeEnabled: false }, true)
       } else if (target === 'winbridge') {
         await updateSettings({ winBridgeEnabled: true, tunEnabled: false }, true)
+      } else if (isUpgrade) {
+        const st = useAppStore.getState()
+        if (st.settings?.autoConnect && st.status?.state === 'STOPPED' && st.profiles.length > 0) {
+          await st.toggleCore()
+        }
       }
     }
   }

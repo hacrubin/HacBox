@@ -155,6 +155,251 @@ function isDirWritable(dirPath: string): boolean {
   }
 }
 
+export interface WindowsApplyUpdateScriptOptions {
+  pidToWait: number
+  sourceDir: string
+  installDir: string
+  stageDir: string
+  pkgPath: string
+  exePath: string
+  logPath: string
+  restartScriptPath: string
+  endpointPath: string
+}
+
+export function buildWindowsServiceRestartScript(opts: {
+  logPath: string
+  binDir: string
+  endpointPath: string
+}): string {
+  const esc = (s: string) => s.replace(/'/g, "''")
+  return `
+param([string]$ExpectedHash = '')
+$ErrorActionPreference = 'Continue'
+$log = '${esc(opts.logPath)}'
+$binDir = '${esc(opts.binDir)}'
+$endpointPath = '${esc(opts.endpointPath)}'
+function Log($m) {
+  try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" | Out-File -FilePath $log -Append -Encoding utf8 } catch { }
+}
+
+Log "=== Elevated HacBoxCoreService restart start ==="
+try {
+  Stop-Service -Name 'HacBoxCoreService' -Force -ErrorAction SilentlyContinue
+  for ($i = 0; $i -lt 24; $i++) {
+    $s = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
+    if ($null -eq $s -or $s.Status -eq 'Stopped') { break }
+    Start-Sleep -Milliseconds 250
+  }
+} catch {
+  Log "Stop-Service warning: $_"
+}
+
+if (Test-Path $binDir) {
+  Get-ChildItem -Path $binDir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
+  }
+}
+
+try {
+  Start-Service -Name 'HacBoxCoreService' -ErrorAction Stop
+  $ready = $false
+  for ($i = 0; $i -lt 32; $i++) {
+    $s = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
+    if ($null -ne $s -and $s.Status -eq 'Running') {
+      if (-not $ExpectedHash) {
+        $ready = $true
+        break
+      }
+      if (Test-Path $endpointPath) {
+        try {
+          $ep = Get-Content -Path $endpointPath -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($ep.binarySha256 -and ($ep.binarySha256.ToLowerInvariant() -eq $ExpectedHash.ToLowerInvariant())) {
+            $ready = $true
+            break
+          }
+        } catch { }
+      }
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  Log "Elevated HacBoxCoreService restart done ready=$ready"
+} catch {
+  Log "Start-Service failed: $_"
+  exit 1
+}
+`.trimStart()
+}
+
+export function buildWindowsApplyUpdateScript(opts: WindowsApplyUpdateScriptOptions): string {
+  const esc = (s: string) => s.replace(/'/g, "''")
+  return `
+$ErrorActionPreference = 'Continue'
+$log = '${esc(opts.logPath)}'
+function Log($m) {
+  try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" | Out-File -FilePath $log -Append -Encoding utf8 } catch { }
+}
+
+$pidToWait = ${opts.pidToWait}
+$sourceDir = '${esc(opts.sourceDir)}'
+$installDir = '${esc(opts.installDir)}'
+$stageDir = '${esc(opts.stageDir)}'
+$pkgPath = '${esc(opts.pkgPath)}'
+$exePath = '${esc(opts.exePath)}'
+$restartScriptPath = '${esc(opts.restartScriptPath)}'
+$endpointPath = '${esc(opts.endpointPath)}'
+
+Log "=== HacBox update start pid=$pidToWait installDir=$installDir ==="
+
+for ($i = 0; $i -lt 80; $i++) {
+  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 250
+}
+Get-Process -Name 'HacBox' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+
+$binDir = Join-Path $installDir 'resources\\bin'
+$srcBinDir = Join-Path $sourceDir 'resources\\bin'
+$binExePath = Join-Path $binDir 'hacbox-core.exe'
+
+$svc = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$svcWasRunning = ($null -ne $svc -and $svc.Status -eq 'Running')
+$svcPointsHere = $false
+if ($null -ne $svc) {
+  try {
+    $qcOut = (& sc.exe qc HacBoxCoreService 2>$null) -join "\`n"
+    if ($qcOut -and ($qcOut.IndexOf($binExePath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+      $svcPointsHere = $true
+    }
+  } catch { }
+}
+
+$skipFiles = @()
+$changedCoreFiles = @()
+foreach ($fname in @('hacbox-core.exe', 'WinDivert.dll', 'WinDivert64.sys')) {
+  $dstFile = Join-Path $binDir $fname
+  $srcFile = Join-Path $srcBinDir $fname
+  if (-not (Test-Path $srcFile)) { continue }
+  if (Test-Path $dstFile) {
+    try {
+      if ((Get-FileHash -Algorithm SHA256 -Path $dstFile).Hash -eq (Get-FileHash -Algorithm SHA256 -Path $srcFile).Hash) {
+        $skipFiles += $fname
+        continue
+      }
+    } catch { }
+  }
+  $changedCoreFiles += $fname
+}
+$coreFilesChanged = ($changedCoreFiles.Count -gt 0)
+Log "Service state running=$svcWasRunning pointsHere=$svcPointsHere isAdmin=$isAdmin coreChanged=$coreFilesChanged"
+
+if ($svcWasRunning -and $svcPointsHere -and $coreFilesChanged -and $isAdmin) {
+  Log "Stopping HacBoxCoreService (admin)"
+  Stop-Service -Name 'HacBoxCoreService' -Force -ErrorAction SilentlyContinue
+  for ($i = 0; $i -lt 24; $i++) {
+    $s = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
+    if ($null -eq $s -or $s.Status -eq 'Stopped') { break }
+    Start-Sleep -Milliseconds 250
+  }
+}
+
+if (Test-Path $binDir) {
+  Get-ChildItem -Path $binDir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
+  }
+}
+
+foreach ($fname in $changedCoreFiles) {
+  $dstFile = Join-Path $binDir $fname
+  if (Test-Path $dstFile) {
+    try {
+      Remove-Item -Path $dstFile -Force -ErrorAction Stop
+    } catch {
+      try {
+        Move-Item -Path $dstFile -Destination (Join-Path $binDir "$fname.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).old") -Force -ErrorAction Stop
+        Log "Renamed locked $fname -> .old"
+      } catch {
+        Log "Skipping locked $fname"
+        $skipFiles += $fname
+      }
+    }
+  }
+}
+
+$roboArgs = @($sourceDir, $installDir, '/E', '/R:3', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NC', '/NS')
+if ($skipFiles.Count -gt 0) {
+  $roboArgs += '/XF'
+  $roboArgs += $skipFiles
+}
+& robocopy @roboArgs | Out-Null
+$rc = $LASTEXITCODE
+Log "robocopy exit=$rc skipFiles=$($skipFiles -join ',')"
+
+if ($svcWasRunning -and $svcPointsHere -and $coreFilesChanged) {
+  $newCoreHash = ''
+  if (Test-Path $binExePath) {
+    try {
+      $newCoreHash = (Get-FileHash -Algorithm SHA256 -Path $binExePath).Hash.ToLowerInvariant()
+    } catch { }
+  }
+  if ($isAdmin) {
+    if (Test-Path $binDir) {
+      Get-ChildItem -Path $binDir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
+      }
+    }
+    Start-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 32; $i++) {
+      $s = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
+      if ($null -ne $s -and $s.Status -eq 'Running') {
+        if (-not $newCoreHash) { break }
+        if (Test-Path $endpointPath) {
+          try {
+            $ep = Get-Content -Path $endpointPath -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($ep.binarySha256 -and ($ep.binarySha256.ToLowerInvariant() -eq $newCoreHash)) { break }
+          } catch { }
+        }
+      }
+      Start-Sleep -Milliseconds 250
+    }
+    Log "Restarted HacBoxCoreService (admin)"
+  } elseif (Test-Path $restartScriptPath) {
+    try {
+      $argStr = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \`"$restartScriptPath\`""
+      if ($newCoreHash) {
+        $argStr += " -ExpectedHash \`"$newCoreHash\`""
+      }
+      $rp = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList $argStr
+      Log "Elevated service restart exit=$($rp.ExitCode)"
+    } catch {
+      Log "Elevated service restart skipped or cancelled: $_"
+    }
+  }
+}
+
+Remove-Item -Path $restartScriptPath -Force -ErrorAction SilentlyContinue
+Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+if ($rc -lt 8 -and (Test-Path $pkgPath)) {
+  Remove-Item -Path $pkgPath -Force -ErrorAction SilentlyContinue
+}
+
+try {
+  Add-Type -Namespace HacBoxShell -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);' -ErrorAction SilentlyContinue
+  [HacBoxShell.Native]::SHChangeNotify(0x08000000, 0x0000, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
+  $ie4 = Join-Path $env:SystemRoot 'System32\\ie4uinit.exe'
+  if (Test-Path $ie4) { & $ie4 -show 2>$null }
+} catch { }
+
+if (Test-Path $exePath) {
+  Log "Relaunching $exePath"
+  Start-Process -FilePath $exePath -WorkingDirectory $installDir
+} else {
+  Log "ERROR: exePath missing after update: $exePath"
+}
+`.trimStart()
+}
+
 export class DesktopUpdater {
   private readonly updatesDir: string
   private readonly statePath: string
@@ -831,103 +1076,28 @@ export class DesktopUpdater {
 
     const needsElevation = !isDirWritable(installDir)
     const scriptPath = join(this.updatesDir, 'apply-update.ps1')
-    const psScript = `
-$ErrorActionPreference = 'Continue'
-$log = '${esc(logPath)}'
-function Log($m) {
-  try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" | Out-File -FilePath $log -Append -Encoding utf8 } catch { }
-}
+    const restartScriptPath = join(this.updatesDir, 'restart-service.ps1')
+    const endpointPath = join(this.core.dataDir, 'service-endpoint.json')
+    const binDir = join(installDir, 'resources', 'bin')
 
-$pidToWait = ${process.pid}
-$sourceDir = '${esc(sourceDir)}'
-$installDir = '${esc(installDir)}'
-$stageDir = '${esc(stageDir)}'
-$pkgPath = '${esc(pkgPath)}'
-$exePath = '${esc(join(installDir, exeName))}'
+    const restartScript = buildWindowsServiceRestartScript({
+      logPath,
+      binDir,
+      endpointPath
+    })
+    writeFileSync(restartScriptPath, '\uFEFF' + restartScript, 'utf-8')
 
-Log "=== HacBox update start pid=$pidToWait installDir=$installDir ==="
-
-for ($i = 0; $i -lt 80; $i++) {
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-Get-Process -Name 'HacBox' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 500
-
-$svc = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$svcWasRunning = ($null -ne $svc -and $svc.Status -eq 'Running')
-if ($svcWasRunning -and $isAdmin) {
-  Log "Stopping HacBoxCoreService (admin)"
-  Stop-Service -Name 'HacBoxCoreService' -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 600
-}
-
-$binDir = Join-Path $installDir 'resources\\bin'
-$srcBinDir = Join-Path $sourceDir 'resources\\bin'
-if (Test-Path $binDir) {
-  Get-ChildItem -Path $binDir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
-  }
-}
-
-$skipFiles = @()
-foreach ($fname in @('hacbox-core.exe', 'WinDivert.dll', 'WinDivert64.sys')) {
-  $dstFile = Join-Path $binDir $fname
-  $srcFile = Join-Path $srcBinDir $fname
-  if ((Test-Path $dstFile) -and (Test-Path $srcFile)) {
-    try {
-      if ((Get-FileHash -Algorithm SHA256 -Path $dstFile).Hash -eq (Get-FileHash -Algorithm SHA256 -Path $srcFile).Hash) {
-        $skipFiles += $fname
-        continue
-      }
-    } catch { }
-    try {
-      Remove-Item -Path $dstFile -Force -ErrorAction Stop
-    } catch {
-      try {
-        Move-Item -Path $dstFile -Destination (Join-Path $binDir "$fname.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).old") -Force -ErrorAction Stop
-        Log "Renamed locked $fname -> .old"
-      } catch {
-        Log "Skipping locked $fname"
-        $skipFiles += $fname
-      }
-    }
-  }
-}
-
-$roboArgs = @($sourceDir, $installDir, '/E', '/R:3', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NC', '/NS')
-if ($skipFiles.Count -gt 0) {
-  $roboArgs += '/XF'
-  $roboArgs += $skipFiles
-}
-& robocopy @roboArgs | Out-Null
-$rc = $LASTEXITCODE
-Log "robocopy exit=$rc skipFiles=$($skipFiles -join ',')"
-
-if ($svcWasRunning -and $isAdmin) {
-  Start-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
-}
-
-Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-if ($rc -lt 8 -and (Test-Path $pkgPath)) {
-  Remove-Item -Path $pkgPath -Force -ErrorAction SilentlyContinue
-}
-
-try {
-  Add-Type -Namespace HacBoxShell -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);' -ErrorAction SilentlyContinue
-  [HacBoxShell.Native]::SHChangeNotify(0x08000000, 0x0000, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
-  $ie4 = Join-Path $env:SystemRoot 'System32\\ie4uinit.exe'
-  if (Test-Path $ie4) { & $ie4 -show 2>$null }
-} catch { }
-
-if (Test-Path $exePath) {
-  Log "Relaunching $exePath"
-  Start-Process -FilePath $exePath -WorkingDirectory $installDir
-} else {
-  Log "ERROR: exePath missing after update: $exePath"
-}
-`.trimStart()
+    const psScript = buildWindowsApplyUpdateScript({
+      pidToWait: process.pid,
+      sourceDir,
+      installDir,
+      stageDir,
+      pkgPath,
+      exePath: join(installDir, exeName),
+      logPath,
+      restartScriptPath,
+      endpointPath
+    })
 
     writeFileSync(scriptPath, '\uFEFF' + psScript, 'utf-8')
     this.launchWindowsPowerShellDetached(scriptPath, needsElevation)
