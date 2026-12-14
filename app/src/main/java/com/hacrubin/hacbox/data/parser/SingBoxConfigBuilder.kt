@@ -88,7 +88,8 @@ object SingBoxConfigBuilder {
 
         val isWireGuard = !isDirectOnly && config.protocol == ProxyProtocol.WIREGUARD
         val isOpenVpn = !isDirectOnly && config.protocol == ProxyProtocol.OPENVPN
-        val isEndpoint = isWireGuard || isOpenVpn
+        val isOpenConnect = !isDirectOnly && config.protocol == ProxyProtocol.OPENCONNECT
+        val isEndpoint = isWireGuard || isOpenVpn || isOpenConnect
         val useFakeIp = settings.enableFakeDns &&
             settings.serviceMode == ServiceMode.VPN &&
             !isDirectOnly
@@ -170,6 +171,10 @@ object SingBoxConfigBuilder {
                 putJsonArray("endpoints") {
                     add(buildWireGuardEndpoint(config, "proxy"))
                 }
+            } else if (isOpenConnect) {
+                putJsonArray("endpoints") {
+                    add(buildOpenConnectEndpoint(config, "proxy"))
+                }
             } else if (isOpenVpn) {
                 putJsonArray("endpoints") {
                     add(buildOpenVpnEndpoint(config, "proxy"))
@@ -198,7 +203,11 @@ object SingBoxConfigBuilder {
 
             putJsonObject("route") {
                 put("auto_detect_interface", true)
-                val defaultResolverServer = if (isEndpoint && nodeDnsMap.isNotEmpty()) "dns-node" else "dns-direct"
+                val defaultResolverServer = when {
+                    isEndpoint && nodeDnsMap.isNotEmpty() -> "dns-node"
+                    isDirectOnly -> "dns-direct"
+                    else -> NODE_DEFAULT_DNS_TAG
+                }
                 putDomainResolver("default_domain_resolver", defaultResolverServer, serverStrat)
                 put("final", if (settings.outboundMode == OutboundMode.DIRECT) "direct" else "proxy")
                 if (activeRuleSetTags.isNotEmpty()) {
@@ -283,7 +292,8 @@ object SingBoxConfigBuilder {
         val serverStrat = settings.serverDomainStrategy.singBoxValue
         val isWireGuard = config.protocol == ProxyProtocol.WIREGUARD
         val isOpenVpn = config.protocol == ProxyProtocol.OPENVPN
-        val isEndpoint = isWireGuard || isOpenVpn
+        val isOpenConnect = config.protocol == ProxyProtocol.OPENCONNECT
+        val isEndpoint = isWireGuard || isOpenVpn || isOpenConnect
         val nodeDnsMap = if (config.serverDns.isNotBlank() && !isIpLiteral(config.server)) {
             mapOf("dns-node" to config.serverDns)
         } else {
@@ -305,6 +315,10 @@ object SingBoxConfigBuilder {
             if (isWireGuard) {
                 putJsonArray("endpoints") {
                     add(buildWireGuardEndpoint(config, "proxy"))
+                }
+            } else if (isOpenConnect) {
+                putJsonArray("endpoints") {
+                    add(buildOpenConnectEndpoint(config, "proxy"))
                 }
             } else if (isOpenVpn) {
                 putJsonArray("endpoints") {
@@ -329,7 +343,7 @@ object SingBoxConfigBuilder {
             }
             putJsonObject("route") {
                 put("auto_detect_interface", true)
-                val defaultResolver = if (isEndpoint && nodeDnsMap.isNotEmpty()) "dns-node" else "dns-direct"
+                val defaultResolver = if (isEndpoint && nodeDnsMap.isNotEmpty()) "dns-node" else NODE_DEFAULT_DNS_TAG
                 putDomainResolver("default_domain_resolver", defaultResolver, serverStrat)
                 put("final", "proxy")
             }
@@ -345,18 +359,21 @@ object SingBoxConfigBuilder {
         settings: AppSettings,
     ): String {
         val serverStrat = settings.serverDomainStrategy.singBoxValue
-        val endpointEntries = entries.filter { it.second.protocol == ProxyProtocol.WIREGUARD || it.second.protocol == ProxyProtocol.OPENVPN }
-        val outboundEntries = entries.filter { it.second.protocol != ProxyProtocol.WIREGUARD && it.second.protocol != ProxyProtocol.OPENVPN }
+        val (endpointEntries, outboundEntries) = entries.partition { (_, cfg) ->
+            cfg.protocol == ProxyProtocol.WIREGUARD || cfg.protocol == ProxyProtocol.OPENVPN ||
+                cfg.protocol == ProxyProtocol.OPENCONNECT
+        }
 
         val dnsUrlToTag = linkedMapOf<String, String>()
         entries.forEach { (_, cfg) ->
-            if (cfg.serverDns.isNotBlank() && !isIpLiteral(cfg.server)) {
-                dnsUrlToTag.getOrPut(cfg.serverDns) { "dns-node-${dnsUrlToTag.size}" }
+            val dnsAddr = cfg.serverDns.trim()
+            if (dnsAddr.isNotEmpty() && !isIpLiteral(cfg.server)) {
+                dnsUrlToTag.getOrPut(dnsAddr) { "dns-node-${dnsUrlToTag.size}" }
             }
         }
         val extraNodeDns = dnsUrlToTag.entries.associate { (url, tag) -> tag to url }
         fun nodeDnsTag(cfg: ProxyConfig): String? =
-            dnsUrlToTag[cfg.serverDns]?.takeUnless { isIpLiteral(cfg.server) }
+            dnsUrlToTag[cfg.serverDns.trim()]?.takeUnless { isIpLiteral(cfg.server) }
 
         val root = buildJsonObject {
             putJsonObject("log") {
@@ -374,7 +391,9 @@ object SingBoxConfigBuilder {
             if (endpointEntries.isNotEmpty()) {
                 putJsonArray("endpoints") {
                     endpointEntries.forEach { (tag, cfg) ->
-                        if (cfg.protocol == ProxyProtocol.OPENVPN) {
+                        if (cfg.protocol == ProxyProtocol.OPENCONNECT) {
+                            add(buildOpenConnectEndpoint(cfg, tag, nodeDnsTag(cfg), serverStrat))
+                        } else if (cfg.protocol == ProxyProtocol.OPENVPN) {
                             add(buildOpenVpnEndpoint(cfg, tag, nodeDnsTag(cfg), serverStrat))
                         } else {
                             add(buildWireGuardEndpoint(cfg, tag, nodeDnsTag(cfg), serverStrat))
@@ -393,7 +412,7 @@ object SingBoxConfigBuilder {
             }
             putJsonObject("route") {
                 put("auto_detect_interface", true)
-                putDomainResolver("default_domain_resolver", "dns-direct", serverStrat)
+                putDomainResolver("default_domain_resolver", NODE_DEFAULT_DNS_TAG, serverStrat)
                 put("final", "direct")
             }
         }
@@ -434,6 +453,10 @@ object SingBoxConfigBuilder {
                 add(parseDnsServer(settings.remoteDns, "dns-remote", detour = remoteDetourTag.ifBlank { "proxy" }))
             }
             add(parseDnsServer(settings.directDns, "dns-direct", detour = null))
+            // Dedicated shared-pool alias for proxy server bootstrap resolution (`route.default_domain_resolver`
+            // and per-node DNS bootstrap) so dynamic `directV6=false` AAAA suppression on `dns-direct`
+            // never blocks IPv6-only or dual-stack proxy server endpoints.
+            add(parseDnsServer(settings.directDns, NODE_DEFAULT_DNS_TAG, detour = null))
             if (useDirectEvalAlias) {
                 // Separate alias tag for unlisted-domain `evaluate` rules (shared pool in libcore)
                 // so IPv4-only dynamic gating never truncates unlisted IPv6-only overseas domains
@@ -441,7 +464,7 @@ object SingBoxConfigBuilder {
                 add(parseDnsServer(settings.directDns, "dns-direct-eval", detour = null))
             }
             extraNodeDnsServers.forEach { (tag, serverUrl) ->
-                add(parseDnsServer(serverUrl, tag, detour = null, bootstrapResolver = "dns-direct"))
+                add(parseDnsServer(serverUrl, tag, detour = null, bootstrapResolver = NODE_DEFAULT_DNS_TAG))
             }
             addJsonObject {
                 put("type", "local")
@@ -845,7 +868,12 @@ object SingBoxConfigBuilder {
         domainResolverTag: String? = null,
         domainResolverStrategy: String = "",
     ): JsonObject = buildJsonObject {
-        put("type", "wireguard")
+        put("type", if (c.wgAmnezia.isEmpty()) "wireguard" else "amneziawg")
+        if (c.wgAmnezia.isNotEmpty()) {
+            putJsonObject("amnezia") {
+                c.wgAmnezia.forEach { (key, value) -> put(key, value) }
+            }
+        }
         put("tag", tag)
         if (domainResolverTag != null) {
             putDomainResolver("domain_resolver", domainResolverTag, domainResolverStrategy)
@@ -873,6 +901,36 @@ object SingBoxConfigBuilder {
                     }
                 }
             }
+        }
+    }
+
+    private fun buildOpenConnectEndpoint(
+        c: ProxyConfig,
+        tag: String,
+        domainResolverTag: String? = null,
+        domainResolverStrategy: String = "",
+    ): JsonObject = buildJsonObject {
+        val host = if (c.server.contains(':')) "[${c.server}]" else c.server
+        val path = if (c.ocPath.isBlank()) "" else "/" + c.ocPath.trimStart('/')
+        put("type", "openconnect")
+        put("tag", tag)
+        put("server", "https://$host:${c.serverPort}$path")
+        if (!domainResolverTag.isNullOrBlank()) {
+            putDomainResolver("domain_resolver", domainResolverTag, domainResolverStrategy)
+        }
+        put("flavor", c.ocFlavor.ifBlank { "anyconnect" })
+        put("username", c.username)
+        put("password", c.password)
+        put("auth_group", c.ocAuthGroup)
+        put("cookie", c.ocCookie)
+        put("no_udp", c.ocNoUdp)
+        putJsonObject("tls") {
+            put("server_name", c.sni)
+            put("insecure", c.allowInsecure)
+            if (c.ocFingerprint.isNotBlank()) put("peer_fingerprint", c.ocFingerprint)
+            if (c.ocCa.isNotBlank()) put("certificate_authority", c.ocCa)
+            if (c.ocCertificate.isNotBlank()) put("client_certificate", c.ocCertificate)
+            if (c.ocKey.isNotBlank()) put("client_key", c.ocKey)
         }
     }
 
@@ -960,8 +1018,12 @@ object SingBoxConfigBuilder {
                 put("server", c.server)
                 put("server_port", c.serverPort)
                 put("uuid", c.uuid)
+                val hasVlessEnc = c.vlessEncryption.isNotBlank() && c.vlessEncryption != "none"
+                if (hasVlessEnc) {
+                    put("encryption", c.vlessEncryption)
+                }
                 val isXhttp = c.transport.equals("xhttp", true) || c.transport.equals("splithttp", true)
-                val effectiveFlow = if (isXhttp) "" else c.flow
+                val effectiveFlow = if (isXhttp || hasVlessEnc) "" else c.flow
                 if (effectiveFlow.isNotBlank()) put("flow", effectiveFlow)
                 if (c.packetEncoding.isNotBlank()) put("packet_encoding", c.packetEncoding)
                 putTlsIfEnabled(c)
@@ -1002,12 +1064,27 @@ object SingBoxConfigBuilder {
             }
             ProxyProtocol.HYSTERIA2 -> {
                 put("type", "hysteria2")
-                put("server", c.server)
-                put("server_port", c.serverPort)
                 put("password", c.password)
-                val ports = normalizeHysteriaPorts(c.serverPorts)
-                if (ports.isNotEmpty()) putJsonArray("server_ports") { ports.forEach { add(it) } }
-                normalizeDurationString(c.hopInterval)?.let { put("hop_interval", it) }
+                if (c.realmUrl.isNotBlank() || c.realmId.isNotBlank()) {
+                    val normRealm = normalizeRealmUrl(c.realmUrl)
+                    putJsonObject("realm") {
+                        put("server_url", normRealm?.url ?: "")
+                        put("realm_id", c.realmId)
+                        put("token", c.realmToken)
+                        put("ip_version", c.realmIpVersion)
+                        // Match the official Realm defaults when the URI has no STUN override.
+                        val stun = c.realmStun.ifEmpty {
+                            listOf("stun.nextcloud.com:3478", "stun.sip.us:3478", "global.stun.twilio.com:3478")
+                        }
+                        putJsonArray("stun_servers") { stun.forEach { add(it) } }
+                    }
+                } else {
+                    put("server", c.server)
+                    put("server_port", c.serverPort)
+                    val ports = normalizeHysteriaPorts(c.serverPorts)
+                    if (ports.isNotEmpty()) putJsonArray("server_ports") { ports.forEach { add(it) } }
+                    normalizeDurationString(c.hopInterval)?.let { put("hop_interval", it) }
+                }
                 if (c.upMbps > 0) put("up_mbps", c.upMbps)
                 if (c.downMbps > 0) put("down_mbps", c.downMbps)
                 if (c.obfsType.isNotBlank()) {
@@ -1016,7 +1093,8 @@ object SingBoxConfigBuilder {
                         put("password", c.obfsPassword)
                     }
                 }
-                putTlsIfEnabled(c, forceTls = true)
+                // Hysteria2 uses QUIC TLS. A TCP uTLS fingerprint prevents the handshake.
+                putTlsIfEnabled(c, forceTls = true, disableUtls = true)
             }
             ProxyProtocol.HYSTERIA -> {
                 put("type", "hysteria")
@@ -1273,7 +1351,13 @@ object SingBoxConfigBuilder {
         if (!forceTls && !c.tlsEnabled && !c.realityEnabled) return
         putJsonObject("tls") {
             put("enabled", true)
-            val sni = c.sni.ifBlank { c.server }
+            val sni = c.sni.ifBlank {
+                if (c.protocol == ProxyProtocol.HYSTERIA2 && c.realmUrl.isNotBlank()) {
+                    normalizeRealmUrl(c.realmUrl)?.host ?: c.server
+                } else {
+                    c.server
+                }
+            }
             if (sni.isNotBlank()) put("server_name", sni)
             if (c.allowInsecure) put("insecure", true)
             if (c.tlsCertificate.isNotBlank()) {
@@ -1329,7 +1413,23 @@ object SingBoxConfigBuilder {
         when (c.transport.lowercase()) {
             "ws" -> putJsonObject("transport") {
                 put("type", "ws")
-                if (c.transportPath.isNotBlank()) put("path", c.transportPath)
+                // Keep signed query parameters byte-for-byte when extracting Xray's ed option.
+                var size = c.wsEarlyData
+                var header = c.wsEarlyDataHeader
+                val path = c.transportPath.substringBefore('?')
+                val query = c.transportPath.substringAfter('?', "").split('&').filterNot { item ->
+                    val ed = item.removePrefix("ed=").toIntOrNull()
+                    if (!item.startsWith("ed=") || ed == null || ed !in 1..1048576) return@filterNot false
+                    if (size <= 0) size = ed
+                    if (header.isBlank()) header = "Sec-WebSocket-Protocol"
+                    true
+                }.joinToString("&")
+                val fullPath = if (query.isBlank()) path else "$path?$query"
+                if (fullPath.isNotBlank()) put("path", fullPath)
+                if (size > 0) {
+                    put("max_early_data", size)
+                    put("early_data_header_name", header)
+                }
                 if (c.transportHost.isNotBlank()) {
                     putJsonObject("headers") {
                         put("Host", c.transportHost)
@@ -1549,7 +1649,9 @@ object SingBoxConfigBuilder {
 
             putJsonObject("route") {
                 put("auto_detect_interface", true)
-                val defaultResolverServer = compiled.defaultResolverServer.ifBlank { "dns-direct" }
+                val defaultResolverServer = compiled.defaultResolverServer
+                    .ifBlank { NODE_DEFAULT_DNS_TAG }
+                    .let { if (it == "dns-direct" && !isDirectOnly) NODE_DEFAULT_DNS_TAG else it }
                 putDomainResolver("default_domain_resolver", defaultResolverServer, serverStrat)
                 put("final", if (isDirectOnly) "direct" else compiled.finalOutbound.ifBlank { primaryTag })
                 if (activeRuleSetTags.isNotEmpty()) {
@@ -1656,7 +1758,9 @@ object SingBoxConfigBuilder {
             }
             putJsonObject("route") {
                 put("auto_detect_interface", true)
-                val defaultResolver = compiled.defaultResolverServer.ifBlank { "dns-direct" }
+                val defaultResolver = compiled.defaultResolverServer
+                    .ifBlank { NODE_DEFAULT_DNS_TAG }
+                    .let { if (it == "dns-direct") NODE_DEFAULT_DNS_TAG else it }
                 putDomainResolver("default_domain_resolver", defaultResolver, serverStrat)
                 put("final", "direct")
             }
@@ -1664,7 +1768,44 @@ object SingBoxConfigBuilder {
         return prettyJson.encodeToString(JsonObject.serializer(), root)
     }
 
+    internal data class NormalizedRealmUrl(
+        val url: String,
+        val scheme: String,
+        val host: String,
+        val port: Int,
+        val authority: String,
+        val path: String = "",
+    )
+
+    internal fun normalizeRealmUrl(raw: String): NormalizedRealmUrl? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val candidate = if ("://" in trimmed) trimmed else "https://$trimmed"
+        val uri = runCatching { URI(candidate) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.rawUserInfo != null) return null
+        val rawHost = uri.host?.trim().orEmpty()
+        if (rawHost.isEmpty()) return null
+        val bareHost = rawHost.removePrefix("[").removeSuffix("]")
+        if (bareHost.isEmpty() || bareHost.any { it.isWhitespace() }) return null
+        if (uri.port != -1 && uri.port !in 1..65535) return null
+        val port = if (uri.port > 0) uri.port else if (scheme == "http") 80 else 443
+        val hostFmt = if (":" in bareHost) "[$bareHost]" else bareHost
+        val authority = if (uri.port > 0) "$hostFmt:${uri.port}" else hostFmt
+        val path = uri.rawPath.orEmpty()
+        return NormalizedRealmUrl(
+            url = "$scheme://$authority$path",
+            scheme = scheme,
+            host = bareHost,
+            port = port,
+            authority = authority,
+            path = path,
+        )
+    }
+
     private const val PHYSICAL_DNS_TAG = "dns-physical"
+    private const val NODE_DEFAULT_DNS_TAG = "dns-node-default"
 
     private fun buildLocalDnsResolveRule(
         suffixes: List<String>,

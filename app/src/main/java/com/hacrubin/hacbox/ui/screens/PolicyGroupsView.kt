@@ -60,6 +60,7 @@ import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
+import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.ui.components.FlCard
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
@@ -170,6 +171,7 @@ internal fun buildPolicyGroupDisplayModels(
     val profileById = profiles.associateBy { it.id }
     val persistedByTag = persistedGroups.associateBy { it.tag }
     val runtimeByTag = runtimeGroups.associateBy { it.tag }
+    val sourceNameById = HashMap<Long, String>()
 
     val orderedTags = linkedSetOf<String>()
     runtimeGroups.forEach { orderedTags += it.tag }
@@ -206,8 +208,12 @@ internal fun buildPolicyGroupDisplayModels(
             }
         }
         if (dto.includeAllNodes || dto.sourceGroupIds.isNotEmpty()) {
-            val incRe = dto.includeRegex.trim().takeIf { it.isNotEmpty() }?.let { runCatching { Regex(it) }.getOrNull() }
-            val excRe = dto.excludeRegex.trim().takeIf { it.isNotEmpty() }?.let { runCatching { Regex(it) }.getOrNull() }
+            val incRe = dto.includeRegex.trim().takeIf { it.isNotEmpty() }?.let {
+                HacBoxRepository.compileGoRe2ForJvm(it).first
+            }
+            val excRe = dto.excludeRegex.trim().takeIf { it.isNotEmpty() }?.let {
+                HacBoxRepository.compileGoRe2ForJvm(it).first
+            }
             val allowedGroups = dto.sourceGroupIds.mapNotNull { gid ->
                 when {
                     gid == -1L && activeSubGroupId > 0L -> activeSubGroupId
@@ -215,11 +221,17 @@ internal fun buildPolicyGroupDisplayModels(
                     else -> null
                 }
             }.toSet()
+            val isImported = dto.originGroupId > 0L
             profiles.forEach { p ->
                 if (p.protocolEnum == ProxyProtocol.CUSTOM) return@forEach
                 if (allowedGroups.isNotEmpty() && p.groupId !in allowedGroups) return@forEach
-                if (incRe != null && !incRe.containsMatchIn(p.name)) return@forEach
-                if (excRe != null && excRe.containsMatchIn(p.name)) return@forEach
+                val matchName = if (isImported) {
+                    sourceNameById.getOrPut(p.id) { decodeConfig(p).sourceName.trim() }.ifEmpty { p.name }
+                } else {
+                    p.name
+                }
+                if (incRe != null && !incRe.containsMatchIn(matchName)) return@forEach
+                if (excRe != null && excRe.containsMatchIn(matchName)) return@forEach
                 out += "node_${p.id}"
             }
         }

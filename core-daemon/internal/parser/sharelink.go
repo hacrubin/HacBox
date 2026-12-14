@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
@@ -36,6 +37,10 @@ func ParseShareLink(raw string) (*ParsedProxy, bool) {
 		return parseShadowsocks(line)
 	case strings.HasPrefix(lower, "trojan://"):
 		return parseTrojan(line)
+	case strings.HasPrefix(lower, "openconnect://"):
+		return parseOpenConnectLink(line)
+	case strings.HasPrefix(lower, "hysteria2+realm://"), strings.HasPrefix(lower, "hysteria2+realm+http://"):
+		return parseHysteria2(line)
 	case strings.HasPrefix(lower, "hysteria2://"), strings.HasPrefix(lower, "hy2://"):
 		return parseHysteria2(line)
 	case strings.HasPrefix(lower, "hysteria://"), strings.HasPrefix(lower, "hy://"):
@@ -100,6 +105,7 @@ func parseVless(line string) (*ParsedProxy, bool) {
 	}
 	cfg := model.DefaultProxyConfig()
 	cfg.Protocol = model.ProtocolVLESS
+	cfg.VlessEncryption = q.Get("encryption")
 	cfg.Server = u.Hostname()
 	cfg.ServerPort = port
 	cfg.UUID = uuid
@@ -107,6 +113,14 @@ func parseVless(line string) (*ParsedProxy, bool) {
 	cfg.PacketEncoding = firstNonEmpty(q.Get("packetEncoding"), "xudp")
 	cfg.Transport = transport
 	cfg.TransportPath = q.Get("path")
+	cfg.WsEarlyData, _ = strconv.Atoi(q.Get("ed"))
+	if cfg.WsEarlyData < 0 {
+		cfg.WsEarlyData = 0
+	}
+	cfg.WsEarlyDataHeader = q.Get("eh")
+	if cfg.WsEarlyData > 0 && !q.Has("eh") {
+		cfg.WsEarlyDataHeader = "Sec-WebSocket-Protocol"
+	}
 	cfg.TransportHost = q.Get("host")
 	cfg.GrpcServiceName = firstNonEmpty(q.Get("serviceName"), q.Get("service_name"))
 	cfg.XhttpMode = q.Get("mode")
@@ -155,6 +169,14 @@ func parseVmess(line string) (*ParsedProxy, bool) {
 		cfg.Security = firstNonEmpty(strVal(obj["scy"]), strVal(obj["security"]), "auto")
 		cfg.Transport = normalizeTransport(firstNonEmpty(strVal(obj["net"]), "tcp"))
 		cfg.TransportPath = strVal(obj["path"])
+		cfg.WsEarlyData = intVal(obj["ed"], 0)
+		if cfg.WsEarlyData < 0 {
+			cfg.WsEarlyData = 0
+		}
+		cfg.WsEarlyDataHeader = strVal(obj["eh"])
+		if _, hasEh := obj["eh"]; !hasEh && cfg.WsEarlyData > 0 {
+			cfg.WsEarlyDataHeader = "Sec-WebSocket-Protocol"
+		}
 		cfg.TransportHost = strVal(obj["host"])
 		if cfg.Transport == "grpc" {
 			cfg.GrpcServiceName = firstNonEmpty(strVal(obj["path"]), strVal(obj["serviceName"]))
@@ -196,6 +218,14 @@ func parseVmess(line string) (*ParsedProxy, bool) {
 	cfg.Security = firstNonEmpty(q.Get("encryption"), "auto")
 	cfg.Transport = normalizeTransport(firstNonEmpty(q.Get("type"), q.Get("net"), q.Get("network"), "tcp"))
 	cfg.TransportPath = q.Get("path")
+	cfg.WsEarlyData, _ = strconv.Atoi(q.Get("ed"))
+	if cfg.WsEarlyData < 0 {
+		cfg.WsEarlyData = 0
+	}
+	cfg.WsEarlyDataHeader = q.Get("eh")
+	if cfg.WsEarlyData > 0 && !q.Has("eh") {
+		cfg.WsEarlyDataHeader = "Sec-WebSocket-Protocol"
+	}
 	cfg.TransportHost = q.Get("host")
 	cfg.GrpcServiceName = firstNonEmpty(q.Get("serviceName"), q.Get("service_name"))
 	cfg.XhttpMode = q.Get("mode")
@@ -327,6 +357,14 @@ func parseTrojan(line string) (*ParsedProxy, bool) {
 	cfg.UtlsFingerprint = firstNonEmpty(q.Get("fp"), q.Get("fingerprint"))
 	cfg.Transport = normalizeTransport(firstNonEmpty(q.Get("type"), q.Get("net"), q.Get("network"), "tcp"))
 	cfg.TransportPath = q.Get("path")
+	cfg.WsEarlyData, _ = strconv.Atoi(q.Get("ed"))
+	if cfg.WsEarlyData < 0 {
+		cfg.WsEarlyData = 0
+	}
+	cfg.WsEarlyDataHeader = q.Get("eh")
+	if cfg.WsEarlyData > 0 && !q.Has("eh") {
+		cfg.WsEarlyDataHeader = "Sec-WebSocket-Protocol"
+	}
 	cfg.TransportHost = q.Get("host")
 	cfg.GrpcServiceName = firstNonEmpty(q.Get("serviceName"), q.Get("service_name"))
 	cfg.XhttpMode = q.Get("mode")
@@ -343,10 +381,46 @@ func parseTrojan(line string) (*ParsedProxy, bool) {
 	return &ParsedProxy{Name: name, Config: cfg}, true
 }
 
+// net/url accepts only one numeric port. Keep the full hopping list for sing-box
+// and use its first port for the profile's display address.
+func splitHysteria2Authority(raw string) (string, []string, bool) {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok || strings.HasPrefix(strings.ToLower(scheme), "hysteria2+realm") {
+		return raw, nil, ok
+	}
+	end := strings.IndexAny(rest, "?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	start := strings.LastIndexByte(rest[:end], '@') + 1
+	hostPort, _, _ := strings.Cut(rest[start:end], "/")
+	host, spec, err := net.SplitHostPort(hostPort)
+	if err != nil || !strings.ContainsAny(spec, ",-") {
+		return raw, nil, true
+	}
+
+	ports := strings.Split(spec, ",")
+	for _, entry := range ports {
+		lo, hi, ranged := strings.Cut(entry, "-")
+		first, err := strconv.ParseUint(lo, 10, 16)
+		if err != nil || first == 0 {
+			return "", nil, false
+		}
+		if ranged {
+			last, err := strconv.ParseUint(hi, 10, 16)
+			if err != nil || last < first {
+				return "", nil, false
+			}
+		}
+	}
+	port, _, _ := strings.Cut(ports[0], "-")
+	return scheme + "://" + rest[:start] + net.JoinHostPort(host, port) + rest[start+len(hostPort):], ports, true
+}
+
 func parseHysteria2(line string) (*ParsedProxy, bool) {
-	norm := line
-	if strings.HasPrefix(strings.ToLower(norm), "hy2://") {
-		norm = "hysteria2://" + norm[len("hy2://"):]
+	norm, ports, ok := splitHysteria2Authority(line)
+	if !ok {
+		return nil, false
 	}
 	u, err := url.Parse(norm)
 	if err != nil || u.Hostname() == "" {
@@ -370,6 +444,38 @@ func parseHysteria2(line string) (*ParsedProxy, bool) {
 	cfg.Server = u.Hostname()
 	cfg.ServerPort = port
 	cfg.Password = pass
+	cfg.ServerPorts = ports
+	cfg.Alpn = splitCSV(q.Get("alpn"))
+	if strings.HasPrefix(u.Scheme, "hysteria2+realm") {
+		scheme := "https"
+		if strings.HasSuffix(u.Scheme, "+http") {
+			scheme = "http"
+			cfg.ServerPort = parsePortOrDefault(u.Port(), 80)
+		}
+		cfg.RealmUrl = scheme + "://" + u.Host
+		cfg.RealmId = strings.TrimPrefix(u.Path, "/")
+		if cfg.RealmId == "" {
+			return nil, false
+		}
+		cfg.RealmToken = pass
+		cfg.RealmStun = q["stun"]
+		cfg.RealmIpVersion, _ = strconv.Atoi(q.Get("ip_version"))
+		if cfg.RealmIpVersion < 0 {
+			cfg.RealmIpVersion = 0
+		}
+		cfg.Password = q.Get("auth")
+	}
+	for k, vals := range q {
+		if strings.EqualFold(k, "pinsha256") {
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "" {
+					// Full X.509 DER certificate pinSHA256 is not natively supported by sing-box TLS
+					// (which only supports SPKI certificate_public_key_sha256). Reject rather than silently dropping.
+					return nil, false
+				}
+			}
+		}
+	}
 	cfg.TlsEnabled = true
 	cfg.Sni = firstNonEmpty(q.Get("sni"), q.Get("peer"))
 	cfg.AllowInsecure = resolveAllowInsecure(q.Get("insecure"), q.Get("allowInsecure"), q.Get("allow_insecure"), q.Get("skip-cert-verify"))
@@ -668,6 +774,17 @@ func parseWireGuard(line string) (*ParsedProxy, bool) {
 	cfg.Server = u.Hostname()
 	cfg.ServerPort = port
 	cfg.WgPrivateKey = priv
+	if raw := q.Get("amnezia"); raw != "" {
+		var rawMap map[string]any
+		if err := json.Unmarshal([]byte(raw), &rawMap); err != nil {
+			return nil, false
+		}
+		awgOpts, awgOK := subscription.AmneziaOptionsStrict(rawMap)
+		if !awgOK || len(awgOpts) == 0 {
+			return nil, false
+		}
+		cfg.WgAmnezia = awgOpts
+	}
 	cfg.WgPeerPublicKey = pub
 	cfg.WgPreSharedKey = firstNonEmpty(q.Get("presharedkey"), q.Get("psk"))
 	cfg.WgLocalAddresses = addrs
@@ -2002,6 +2119,36 @@ func parseMasque(line string) (*ParsedProxy, bool) {
 	return &ParsedProxy{Name: name, Config: cfg}, true
 }
 
+func parseOpenConnectLink(line string) (*ParsedProxy, bool) {
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	q := u.Query()
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolOpenConnect
+	cfg.Server = u.Hostname()
+	cfg.ServerPort = parsePortOrDefault(u.Port(), 443)
+	if u.User != nil {
+		cfg.Username = u.User.Username()
+		cfg.Password, _ = u.User.Password()
+	}
+	ocPath := u.EscapedPath()
+	if ocPath == "/" {
+		ocPath = ""
+	}
+	cfg.OcPath = ocPath
+	cfg.OcFlavor = firstNonEmpty(q.Get("flavor"), "anyconnect")
+	cfg.OcAuthGroup = q.Get("auth_group")
+	cfg.OcCookie = q.Get("cookie")
+	cfg.OcNoUdp = q.Get("no_udp") == "1"
+	cfg.OcFingerprint = q.Get("fingerprint")
+	cfg.OcCa = q.Get("ca")
+	cfg.Sni = q.Get("sni")
+	cfg.AllowInsecure = q.Get("insecure") == "1"
+	return &ParsedProxy{Name: firstNonEmpty(u.Fragment, cfg.Server), Config: cfg}, true
+}
+
 func parseOpenVPNLink(line string) (*ParsedProxy, bool) {
 	u, err := url.Parse(line)
 	if err != nil || u.Hostname() == "" {
@@ -2078,6 +2225,9 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 	switch c.Protocol {
 	case model.ProtocolVLESS:
 		q := url.Values{}
+		if c.VlessEncryption != "" {
+			q.Set("encryption", c.VlessEncryption)
+		}
 		if c.Transport != "" && c.Transport != "tcp" {
 			q.Set("type", c.Transport)
 		}
@@ -2103,6 +2253,10 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		}
 		if c.TransportPath != "" {
 			q.Set("path", c.TransportPath)
+		}
+		if c.Transport == "ws" && c.WsEarlyData > 0 {
+			q.Set("ed", strconv.Itoa(c.WsEarlyData))
+			q.Set("eh", c.WsEarlyDataHeader)
 		}
 		if c.TransportHost != "" {
 			q.Set("host", c.TransportHost)
@@ -2155,6 +2309,10 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 			"tls":  tlsField,
 			"sni":  c.Sni,
 			"fp":   c.UtlsFingerprint,
+		}
+		if c.Transport == "ws" && c.WsEarlyData > 0 {
+			obj["ed"] = c.WsEarlyData
+			obj["eh"] = c.WsEarlyDataHeader
 		}
 		if c.RealityEnabled {
 			if c.RealityPublicKey != "" {
@@ -2213,6 +2371,10 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		if c.TransportPath != "" {
 			q.Set("path", c.TransportPath)
 		}
+		if c.Transport == "ws" && c.WsEarlyData > 0 {
+			q.Set("ed", strconv.Itoa(c.WsEarlyData))
+			q.Set("eh", c.WsEarlyDataHeader)
+		}
 		if c.TransportHost != "" {
 			q.Set("host", c.TransportHost)
 		}
@@ -2240,6 +2402,9 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		return fmt.Sprintf("trojan://%s@%s%s%s", url.PathEscape(c.Password), hostPort, qs, frag)
 	case model.ProtocolHysteria2:
 		q := url.Values{}
+		if len(c.Alpn) > 0 {
+			q.Set("alpn", strings.Join(c.Alpn, ","))
+		}
 		if c.Sni != "" {
 			q.Set("sni", c.Sni)
 		}
@@ -2252,6 +2417,28 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 				q.Set("obfs-password", c.ObfsPassword)
 			}
 		}
+		if c.RealmUrl != "" {
+			normURL, _, ok := topology.NormalizeRealmURL(c.RealmUrl)
+			if !ok || c.RealmId == "" {
+				return ""
+			}
+			gateway, err := url.Parse(normURL)
+			if err != nil || gateway.Host == "" || strings.Trim(gateway.EscapedPath(), "/") != "" {
+				return ""
+			}
+			scheme := "hysteria2+realm"
+			if gateway.Scheme == "http" {
+				scheme += "+http"
+			}
+			q.Set("auth", c.Password)
+			for _, server := range c.RealmStun {
+				q.Add("stun", server)
+			}
+			if c.RealmIpVersion > 0 {
+				q.Set("ip_version", strconv.Itoa(c.RealmIpVersion))
+			}
+			return fmt.Sprintf("%s://%s@%s/%s?%s%s", scheme, url.User(c.RealmToken), gateway.Host, url.PathEscape(c.RealmId), q.Encode(), frag)
+		}
 		if len(c.ServerPorts) > 0 {
 			q.Set("mport", strings.Join(c.ServerPorts, ","))
 		}
@@ -2262,7 +2449,7 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		if len(q) > 0 {
 			qs = "?" + q.Encode()
 		}
-		return fmt.Sprintf("hysteria2://%s@%s%s%s", url.PathEscape(c.Password), hostPort, qs, frag)
+		return fmt.Sprintf("hysteria2://%s@%s%s%s", url.User(c.Password), hostPort, qs, frag)
 	case model.ProtocolHysteria:
 		q := url.Values{}
 		q.Set("protocol", "udp")
@@ -2419,6 +2606,10 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 		return fmt.Sprintf("tuic://%s:%s@%s?%s%s", url.PathEscape(c.UUID), url.PathEscape(c.Password), hostPort, q.Encode(), frag)
 	case model.ProtocolWireGuard:
 		q := url.Values{}
+		if len(c.WgAmnezia) > 0 {
+			raw, _ := json.Marshal(c.WgAmnezia)
+			q.Set("amnezia", string(raw))
+		}
 		q.Set("publickey", c.WgPeerPublicKey)
 		if len(c.WgLocalAddresses) > 0 {
 			q.Set("address", strings.Join(c.WgLocalAddresses, ","))
@@ -2593,6 +2784,37 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 			q.Set("insecure", "1")
 		}
 		return fmt.Sprintf("masque://%s?%s%s", hostPort, q.Encode(), frag)
+	case model.ProtocolOpenConnect:
+		// Private client keys, client certs (unsupported in URL format), and session cookies stay local.
+		if c.OcKey != "" || c.OcCertificate != "" || c.OcCookie != "" {
+			return ""
+		}
+		q := url.Values{}
+		for k, value := range map[string]string{"flavor": c.OcFlavor, "auth_group": c.OcAuthGroup,
+			"fingerprint": c.OcFingerprint, "ca": c.OcCa, "sni": c.Sni} {
+			if value != "" {
+				q.Set(k, value)
+			}
+		}
+		if c.OcNoUdp {
+			q.Set("no_udp", "1")
+		}
+		if c.AllowInsecure {
+			q.Set("insecure", "1")
+		}
+		auth := ""
+		if c.Username != "" || c.Password != "" {
+			auth = url.UserPassword(c.Username, c.Password).String() + "@"
+		}
+		path := ""
+		if trimmed := strings.TrimLeft(c.OcPath, "/"); trimmed != "" {
+			path = "/" + trimmed
+		}
+		qs := ""
+		if len(q) > 0 {
+			qs = "?" + q.Encode()
+		}
+		return fmt.Sprintf("openconnect://%s%s%s%s%s", auth, hostPort, path, qs, frag)
 	case model.ProtocolOpenVPN:
 		b64 := base64.RawURLEncoding.EncodeToString
 		auth := ""

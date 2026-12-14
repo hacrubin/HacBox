@@ -501,6 +501,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val policyGroups = if (policyMode) {
             val (rawPolicyGroups, _) = repo.effectivePolicyGroupsForSub(resolvedActiveGroupId)
             CoreBridge.applyPolicyGroupOverrides(rawPolicyGroups, effectiveSettings.overrideJson)
+        } else if (!isDirectMode && (config.protocol == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN || config.detourRef.isNotBlank())) {
+            // Keep PolicyGroupsEnabled=false while supplying scoped groups for explicit pg:<tag> detours.
+            repo.effectivePolicyGroupsForSub(resolvedActiveGroupId).first
         } else {
             emptyList()
         }
@@ -553,12 +556,14 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     orderIndex = p.orderIndex,
                 )
             }
+            val allPolicyGroups = repo.allEffectivePolicyGroups()
             val compiledRes = CoreBridge.compileTopology(
                 com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
                     activeProfileId = activeProfileId,
                     activeGroupId = resolvedActiveGroupId,
                     profiles = allProfiles,
                     policyGroups = policyGroups,
+                    allPolicyGroups = allPolicyGroups,
                     policyGroupsEnabled = usePolicyGroups,
                     ruleOutbounds = rules.map { it.outbound },
                     serverDomainStrategy = effectiveSettings.serverDomainStrategy.singBoxValue,
@@ -1022,17 +1027,20 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     /**
-     * Zero-packet kernel IPv6 route lookup using the exact VpnService.protect() path that
-     * sing-box's outbound/direct uses. UDP connect() sends nothing over the wire and finishes
-     * in sub-millisecond time; ENETUNREACH immediately flags IPv4-only / unreachable IPv6 FIBs.
+     * Zero-packet kernel IPv6 route lookup using the exact VpnService.protect() + target.bindSocket()
+     * path so the probe inspects [target]'s per-network FIB even before setUnderlyingNetworks()
+     * switches the VPN default network (e.g. IPv4-only Wi-Fi -> dual-stack 5G handoff).
      */
-    private fun canRouteProtectedIpv6(vpnActive: Boolean): Boolean {
+    private fun canRouteProtectedIpv6(target: Network?, vpnActive: Boolean): Boolean {
         var sock: DatagramSocket? = null
         return try {
             sock = DatagramSocket(null)
             sock.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
             if (vpnActive && !protect(sock)) {
                 return false
+            }
+            if (target != null) {
+                target.bindSocket(sock)
             }
             sock.connect(InetSocketAddress(InetAddress.getByName("2400:3200::1"), 53))
             sock.isConnected && isGlobalUnicastIpv6(sock.localAddress)
@@ -1053,7 +1061,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             ?: return false
         val lp = knownLinkProperties ?: runCatching { cm?.getLinkProperties(target) }.getOrNull()
         if (!hasGlobalIpv6Connectivity(lp)) return false
-        return canRouteProtectedIpv6(vpnActive = tunPfd != null)
+        return canRouteProtectedIpv6(target = target, vpnActive = tunPfd != null)
     }
 
     private fun scheduleUnderlyingNetworkReconcile(reason: String) {

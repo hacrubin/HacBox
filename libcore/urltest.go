@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -25,8 +27,6 @@ import (
 )
 
 var (
-	errNoRedirect = errors.New("no redirect")
-
 	batchMu     sync.Mutex
 	batchSeq    uint64
 	batchCancel context.CancelFunc
@@ -412,6 +412,9 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 			stop := context.AfterFunc(dialCtx, cancel)
 			defer stop()
 			defer cancel()
+			if err := coreruntime.WaitForEndpoint(ctx, detour); err != nil {
+				return nil, err
+			}
 			return detour.DialContext(httptrace.WithClientTrace(ctx, progress.connectTrace()), network, M.ParseSocksaddr(addr))
 		},
 		TLSClientConfig: &tls.Config{
@@ -433,7 +436,7 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return errNoRedirect
+			return http.ErrUseLastResponse
 		},
 	}
 
@@ -492,12 +495,16 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 		if attemptCancel != nil {
 			attemptCancel()
 		}
-		if doErr != nil && !errors.Is(doErr, errNoRedirect) {
+		if doErr != nil {
 			if haveResult {
 				// Pass 1 succeeded cleanly; return Pass 1 RTT if Pass 2 was aborted/closed by server
 				break
 			}
 			return -1, progress.failure(doErr)
+		}
+		if !coreruntime.ProbeStatusOK(req.URL.Path, resp.StatusCode) {
+			_ = resp.Body.Close()
+			return -1, fmt.Errorf("HTTP response: unexpected status %d", resp.StatusCode)
 		}
 		end := firstByte
 		if end.IsZero() {

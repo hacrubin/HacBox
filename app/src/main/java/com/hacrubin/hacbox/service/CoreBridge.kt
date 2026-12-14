@@ -17,7 +17,12 @@ import kotlinx.serialization.json.Json
  * Typed Kotlin wrapper around the gomobile-compiled sing-box v1.14.6 Go libcore.aar.
  */
 object CoreBridge {
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        encodeDefaults = true
+        coerceInputValues = true
+    }
 
     fun version(): String = runCatching { Libcore.version() }.getOrDefault("sing-box v1.14.6")
 

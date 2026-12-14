@@ -81,6 +81,8 @@ export function protocolShortTag(protocol: string): string {
       return 'TT'
     case 'MASQUE':
       return 'MASQUE'
+    case 'OPENCONNECT':
+      return 'OC'
     case 'OPENVPN':
       return 'OVPN'
     case 'SOCKS5':

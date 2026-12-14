@@ -71,6 +71,15 @@ private val TRANSPORT_OPTIONS = listOf(
     "quic" to "QUIC",
 )
 
+private val OPENCONNECT_FLAVORS = listOf(
+    "anyconnect" to "Cisco AnyConnect",
+    "gp" to "GlobalProtect",
+    "fortinet" to "Fortinet",
+    "f5" to "F5",
+    "pulse" to "Pulse Secure",
+    "nc" to "Juniper Network Connect",
+)
+
 private val XHTTP_MODE_OPTIONS = listOf(
     "auto" to "auto",
     "packet-up" to "packet-up",
@@ -119,6 +128,26 @@ fun ProfileEditorScreen(
     var grpcServiceName by remember { mutableStateOf(initialConfig.grpcServiceName) }
     var xhttpMode by remember { mutableStateOf(initialConfig.xhttpMode.ifBlank { "auto" }) }
     var xhttpExtra by remember { mutableStateOf(initialConfig.xhttpExtra) }
+    var vlessEncryption by remember { mutableStateOf(initialConfig.vlessEncryption) }
+    var wsEarlyData by remember { mutableStateOf(initialConfig.wsEarlyData.takeIf { it > 0 }?.toString().orEmpty()) }
+    var wsEarlyDataHeader by remember { mutableStateOf(initialConfig.wsEarlyDataHeader) }
+    var wgAmnezia by remember { mutableStateOf(initialConfig.wgAmnezia.entries.joinToString("\n") { "${it.key} = ${it.value}" }) }
+    var realmUrl by remember { mutableStateOf(initialConfig.realmUrl) }
+    var realmId by remember { mutableStateOf(initialConfig.realmId) }
+    var realmToken by remember { mutableStateOf(initialConfig.realmToken) }
+    var realmStun by remember { mutableStateOf(initialConfig.realmStun.joinToString(", ")) }
+    var realmIpVersion by remember { mutableStateOf(initialConfig.realmIpVersion.takeIf { it > 0 }?.toString().orEmpty()) }
+    var ocMenuOpen by remember { mutableStateOf(false) }
+    var ocFlavor by remember { mutableStateOf(initialConfig.ocFlavor) }
+    var ocPath by remember { mutableStateOf(initialConfig.ocPath) }
+    var ocAuthGroup by remember { mutableStateOf(initialConfig.ocAuthGroup) }
+    var ocCookie by remember { mutableStateOf(initialConfig.ocCookie) }
+    var ocNoUdp by remember { mutableStateOf(initialConfig.ocNoUdp) }
+    var ocFingerprint by remember { mutableStateOf(initialConfig.ocFingerprint) }
+    var ocCa by remember { mutableStateOf(initialConfig.ocCa) }
+    var ocCertificate by remember { mutableStateOf(initialConfig.ocCertificate) }
+    var ocKey by remember { mutableStateOf(initialConfig.ocKey) }
+    var wgPreSharedKey by remember { mutableStateOf(initialConfig.wgPreSharedKey) }
     var tlsEnabled by remember { mutableStateOf(initialConfig.tlsEnabled) }
     var sni by remember { mutableStateOf(initialConfig.sni) }
     var alpnText by remember { mutableStateOf(initialConfig.alpn.joinToString(", ")) }
@@ -230,15 +259,57 @@ fun ProfileEditorScreen(
         return com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(r, settings.stripGroupEmojis)
     }
 
-    fun assembleConfig(): ProxyConfig = initialConfig.copy(
-        protocol = protocol,
-        server = server.trim(),
-        serverPort = serverPort.toIntOrNull() ?: 443,
-        uuid = uuid.trim(),
-        password = password,
-        username = username.trim(),
-        method = method.trim(),
-        flow = flow.trim(),
+    val supportedAwgKeys = remember {
+        setOf("jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5")
+    }
+
+    fun parseAmneziaConf(raw: String): Map<String, String> = buildMap {
+        raw.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";") || trimmed.startsWith("[")) {
+                return@forEach
+            }
+            val eq = trimmed.indexOf('=')
+            if (eq <= 0) return@forEach
+            val key = trimmed.substring(0, eq).trim().lowercase()
+            val value = trimmed.substring(eq + 1).trim()
+            if (key in supportedAwgKeys && value.isNotEmpty()) {
+                put(key, value)
+            }
+        }
+    }
+
+    fun assembleConfig(): ProxyConfig {
+        val supportsWs = protocol in listOf(ProxyProtocol.VLESS, ProxyProtocol.VMESS, ProxyProtocol.TROJAN) &&
+            transport.equals("ws", ignoreCase = true)
+        return initialConfig.copy(
+            protocol = protocol,
+            server = server.trim(),
+            serverPort = serverPort.toIntOrNull() ?: 443,
+            uuid = uuid.trim(),
+            password = password,
+            username = username.trim(),
+            method = method.trim(),
+            flow = flow.trim(),
+            vlessEncryption = if (protocol == ProxyProtocol.VLESS) vlessEncryption.trim() else "",
+            wsEarlyData = if (supportsWs) (wsEarlyData.toIntOrNull() ?: 0).coerceAtLeast(0) else 0,
+            wsEarlyDataHeader = if (supportsWs) wsEarlyDataHeader.trim() else "",
+            wgAmnezia = if (protocol == ProxyProtocol.WIREGUARD) parseAmneziaConf(wgAmnezia) else emptyMap(),
+            realmUrl = if (protocol == ProxyProtocol.HYSTERIA2) realmUrl.trim() else "",
+            realmId = if (protocol == ProxyProtocol.HYSTERIA2) realmId.trim() else "",
+            realmToken = if (protocol == ProxyProtocol.HYSTERIA2) realmToken.trim() else "",
+            realmStun = if (protocol == ProxyProtocol.HYSTERIA2) realmStun.split(",").map { it.trim() }.filter { it.isNotEmpty() } else emptyList(),
+            realmIpVersion = if (protocol == ProxyProtocol.HYSTERIA2) (realmIpVersion.toIntOrNull() ?: 0).coerceAtLeast(0) else 0,
+            ocFlavor = if (protocol == ProxyProtocol.OPENCONNECT) ocFlavor.trim() else "",
+            ocPath = if (protocol == ProxyProtocol.OPENCONNECT) ocPath.trim() else "",
+            ocAuthGroup = if (protocol == ProxyProtocol.OPENCONNECT) ocAuthGroup.trim() else "",
+            ocCookie = if (protocol == ProxyProtocol.OPENCONNECT) ocCookie.trim() else "",
+            ocNoUdp = if (protocol == ProxyProtocol.OPENCONNECT) ocNoUdp else false,
+            ocFingerprint = if (protocol == ProxyProtocol.OPENCONNECT) ocFingerprint.trim() else "",
+            ocCa = if (protocol == ProxyProtocol.OPENCONNECT) ocCa.trim() else "",
+            ocCertificate = if (protocol == ProxyProtocol.OPENCONNECT) ocCertificate.trim() else "",
+            ocKey = if (protocol == ProxyProtocol.OPENCONNECT) ocKey.trim() else "",
+            wgPreSharedKey = if (protocol == ProxyProtocol.WIREGUARD) wgPreSharedKey.trim() else "",
         transport = transport,
         transportPath = transportPath.trim(),
         transportHost = transportHost.trim(),
@@ -330,6 +401,7 @@ fun ProfileEditorScreen(
         detourRef = if (protocol == ProxyProtocol.CUSTOM) "" else detourRef.trim(),
         chainHops = emptyList(),
     )
+    }
 
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -453,6 +525,27 @@ fun ProfileEditorScreen(
                                     PrismTextField(uuid, { uuid = it }, "UUID", label = "UUID")
                                     Spacer(Modifier.height(10.dp))
                                     PrismTextField(flow, { flow = it }, "xtls-rprx-vision", label = "Flow")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(
+                                        vlessEncryption,
+                                        { vlessEncryption = it },
+                                        "mlkem768x25519plus.native.1rtt.…",
+                                        label = if (isEnglish) "VLESS Encryption" else "VLESS 加密",
+                                    )
+                                    val hasEnc = vlessEncryption.trim().let { it.isNotEmpty() && !it.equals("none", true) }
+                                    val isXhttp = transport.equals("xhttp", true) || transport.equals("splithttp", true)
+                                    if (hasEnc && flow.isNotBlank() && !isXhttp) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = if (isEnglish) {
+                                                "VLESS Encryption + XTLS Vision is unsupported; Flow will be ignored (servers requiring Vision will reject the connection)."
+                                            } else {
+                                                "暂不支持 VLESS 加密与 XTLS Vision 同时启用；运行时将忽略 Flow（强制 Vision 的服务端将拒绝连接）。"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
                                 }
                                 ProxyProtocol.VMESS -> {
                                     PrismTextField(uuid, { uuid = it }, "UUID", label = "UUID")
@@ -483,6 +576,16 @@ fun ProfileEditorScreen(
                                         Spacer(Modifier.height(10.dp))
                                         PrismTextField(obfsPassword, { obfsPassword = it }, "Obfs Password", label = "Obfs Password")
                                     }
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(realmUrl, { realmUrl = it }, "https://realm.example.com", label = if (isEnglish) "Realm URL" else "Realm 地址")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(realmId, { realmId = it }, "", label = "Realm ID")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(realmToken, { realmToken = it }, "", label = "Realm Token")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(realmStun, { realmStun = it }, "stun.example.com:3478", label = if (isEnglish) "STUN Servers" else "STUN 服务器")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(realmIpVersion, { realmIpVersion = it }, "0 / 4 / 6", label = if (isEnglish) "Realm IP Version" else "Realm IP 版本")
                                 }
                                 ProxyProtocol.HYSTERIA -> {
                                     PrismTextField(password, { password = it }, "Auth String", label = "Auth")
@@ -626,6 +729,18 @@ fun ProfileEditorScreen(
                                     PrismTextField(wgPrivateKey, { wgPrivateKey = it }, "Private Key", label = "Private Key")
                                     Spacer(Modifier.height(10.dp))
                                     PrismTextField(wgPeerPublicKey, { wgPeerPublicKey = it }, "Peer Public Key", label = "Peer Public Key")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(wgPreSharedKey, { wgPreSharedKey = it }, "", label = "Pre-Shared Key")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(
+                                        value = wgAmnezia,
+                                        onValueChange = { wgAmnezia = it },
+                                        placeholder = "Jc = 5\nJmin = 40\nJmax = 80",
+                                        label = if (isEnglish) "AmneziaWG (.conf)" else "AmneziaWG 参数 (.conf)",
+                                        singleLine = false,
+                                        minLines = 2,
+                                        maxLines = 5,
+                                    )
                                 }
                                 ProxyProtocol.NAIVE -> {
                                     PrismTextField(username, { username = it }, "Username", label = "Username")
@@ -694,6 +809,70 @@ fun ProfileEditorScreen(
                                     PrismTextField(masqueUri, { masqueUri = it }, "https://cloudflareaccess.com", label = "CONNECT-IP URI")
                                     Spacer(Modifier.height(10.dp))
                                     PrismTextField(masqueMtu, { masqueMtu = it }, "1280", label = "MTU")
+                                }
+                                ProxyProtocol.OPENCONNECT -> {
+                                    val flavor = ocFlavor.ifBlank { "anyconnect" }
+                                    PrismDropdownRow(
+                                        title = "OpenConnect",
+                                        valueText = OPENCONNECT_FLAVORS.firstOrNull { it.first == flavor }?.second ?: flavor,
+                                        expanded = ocMenuOpen,
+                                        onExpandedChange = { ocMenuOpen = it },
+                                        actions = {
+                                            OPENCONNECT_FLAVORS.map { (key, label) ->
+                                                PrismMenuAction(
+                                                    title = label,
+                                                    selected = key == flavor,
+                                                    onClick = { ocFlavor = key },
+                                                )
+                                            }
+                                        },
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ocPath, { ocPath = it }, "/", label = if (isEnglish) "Gateway Path" else "网关路径")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(username, { username = it }, "", label = if (isEnglish) "Username" else "用户名")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(password, { password = it }, "", label = if (isEnglish) "Password" else "密码")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ocAuthGroup, { ocAuthGroup = it }, "", label = if (isEnglish) "Auth Group" else "认证组")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ocCookie, { ocCookie = it }, "", label = "Cookie")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(sni, { sni = it }, "", label = "SNI")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(ocFingerprint, { ocFingerprint = it }, "SHA256", label = if (isEnglish) "Peer Fingerprint" else "服务器指纹")
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(
+                                        value = ocCa,
+                                        onValueChange = { ocCa = it },
+                                        placeholder = "",
+                                        label = "CA (PEM)",
+                                        singleLine = false,
+                                        minLines = 2,
+                                        maxLines = 5,
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(
+                                        value = ocCertificate,
+                                        onValueChange = { ocCertificate = it },
+                                        placeholder = "",
+                                        label = if (isEnglish) "Client Certificate (PEM)" else "客户端证书 (PEM)",
+                                        singleLine = false,
+                                        minLines = 2,
+                                        maxLines = 5,
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    PrismTextField(
+                                        value = ocKey,
+                                        onValueChange = { ocKey = it },
+                                        placeholder = "",
+                                        label = if (isEnglish) "Client Key (PEM)" else "客户端私钥 (PEM)",
+                                        singleLine = false,
+                                        minLines = 2,
+                                        maxLines = 5,
+                                    )
+                                    PrismSwitchRow(if (isEnglish) "TCP only" else "仅使用 TCP", ocNoUdp, { ocNoUdp = it })
+                                    PrismSwitchRow(strings.allowInsecureCert, allowInsecure, { allowInsecure = it })
                                 }
                                 ProxyProtocol.OPENVPN -> {
                                     PrismTextField(ovpnNetwork, { ovpnNetwork = it }, "udp / tcp", label = "Network (udp / tcp)")
@@ -782,6 +961,27 @@ fun ProfileEditorScreen(
                                     ) {
                                         PrismTextField(transportPath, { transportPath = it }, "/ws", label = "Path")
                                         PrismTextField(transportHost, { transportHost = it }, "Host", label = "Host")
+                                        if (normTransport == "ws") {
+                                            PrismTextField(
+                                                value = wsEarlyData,
+                                                onValueChange = { next ->
+                                                    val prevEd = wsEarlyData.toIntOrNull() ?: 0
+                                                    val nextEd = next.toIntOrNull() ?: 0
+                                                    wsEarlyData = next
+                                                    if (prevEd <= 0 && nextEd > 0 && wsEarlyDataHeader.isBlank()) {
+                                                        wsEarlyDataHeader = "Sec-WebSocket-Protocol"
+                                                    }
+                                                },
+                                                placeholder = "2048",
+                                                label = if (isEnglish) "Early Data (bytes)" else "早期数据 (字节)",
+                                            )
+                                            PrismTextField(
+                                                value = wsEarlyDataHeader,
+                                                onValueChange = { wsEarlyDataHeader = it },
+                                                placeholder = if (isEnglish) "Sec-WebSocket-Protocol (empty = path)" else "Sec-WebSocket-Protocol（留空为路径模式）",
+                                                label = if (isEnglish) "Early Data Header" else "早期数据请求头",
+                                            )
+                                        }
                                     }
                                 } else if (normTransport == "xhttp" || normTransport == "splithttp") {
                                     PrismHairlineDivider()
@@ -811,7 +1011,7 @@ fun ProfileEditorScreen(
                                         PrismTextField(
                                             value = xhttpExtra,
                                             onValueChange = { xhttpExtra = it },
-                                            placeholder = """{"xPaddingBytes":"100-1000"}""",
+                                            placeholder = """{"xmux":{"maxConcurrency":"8-16"},"downloadSettings":{…}}""",
                                             label = if (isEnglish) "Extra JSON (optional)" else "Extra JSON（可选）",
                                             singleLine = false,
                                             minLines = 2,
@@ -837,6 +1037,8 @@ fun ProfileEditorScreen(
                         ProxyProtocol.SHADOWSOCKSR,
                         ProxyProtocol.MIERU,
                         ProxyProtocol.WIREGUARD,
+                        ProxyProtocol.OPENCONNECT,
+                        ProxyProtocol.OPENVPN,
                         ProxyProtocol.SOCKS5,
                         ProxyProtocol.SSH,
                         ProxyProtocol.SNELL,
@@ -854,8 +1056,11 @@ fun ProfileEditorScreen(
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
                                         PrismTextField(sni, { sni = it }, "SNI", label = "SNI")
-                                        PrismTextField(alpnText, { alpnText = it }, "h2, http/1.1", label = "ALPN")
-                                        PrismTextField(utlsFingerprint, { utlsFingerprint = it }, "chrome / firefox / safari", label = "uTLS Fingerprint")
+                                        val alpnHint = if (protocol == ProxyProtocol.HYSTERIA2) "h3" else "h2, http/1.1"
+                                        PrismTextField(alpnText, { alpnText = it }, alpnHint, label = "ALPN")
+                                        if (protocol != ProxyProtocol.HYSTERIA2) {
+                                            PrismTextField(utlsFingerprint, { utlsFingerprint = it }, "chrome / firefox / safari", label = "uTLS Fingerprint")
+                                        }
                                     }
                                     PrismHairlineDivider()
                                     PrismSwitchRow(strings.allowInsecureCert, allowInsecure, { allowInsecure = it })

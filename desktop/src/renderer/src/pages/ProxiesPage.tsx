@@ -46,6 +46,7 @@ const PROTOCOLS: ProxyProtocol[] = [
   'TRUSTTUNNEL',
   'MASQUE',
   'OPENVPN',
+  'OPENCONNECT',
   'SOCKS5',
   'HTTP',
   'CUSTOM'
@@ -760,6 +761,10 @@ const NodeEditorForm: React.FC<{
 }> = ({ profile, allProfiles, policyGroups, stripEmojis, isEnglish, strings, onCancel, onSave }) => {
   const [name, setName] = useState(profile.name)
   const [cfg, setCfg] = useState<ProxyConfig>(profile.config)
+  const [awg, setAwg] = useState(() =>
+    Object.entries(profile.config.wgAmnezia || {}).map(([k, v]) => `${k} = ${v}`).join('\n')
+  )
+  const [realmStun, setRealmStun] = useState((profile.config.realmStun || []).join(', '))
   const patch = (p: Partial<ProxyConfig>) => setCfg((c) => ({ ...c, ...p }))
   const otherNodes = useMemo(
     () => allProfiles.filter((p) => p.id !== profile.id && p.protocol !== 'CUSTOM'),
@@ -793,11 +798,59 @@ const NodeEditorForm: React.FC<{
       className="space-y-3.5"
       onSubmit={(e) => {
         e.preventDefault()
+        const config: ProxyConfig = { ...cfg }
+        if (cfg.protocol !== 'VLESS') {
+          delete config.vlessEncryption
+        }
+        if (!supportsTransport || cfg.transport !== 'ws') {
+          delete config.wsEarlyData
+          delete config.wsEarlyDataHeader
+        } else {
+          config.wsEarlyData = Math.max(0, Number(config.wsEarlyData) || 0)
+        }
+        if (cfg.protocol === 'WIREGUARD') {
+          const awgKeys = new Set(['jc', 'jmin', 'jmax', 's1', 's2', 's3', 's4', 'h1', 'h2', 'h3', 'h4', 'i1', 'i2', 'i3', 'i4', 'i5'])
+          const parsedAwg: Record<string, string> = {}
+          for (const rawLine of awg.split('\n')) {
+            const line = rawLine.trim()
+            if (!line || line.startsWith('#') || line.startsWith(';') || line.startsWith('[')) continue
+            const eq = line.indexOf('=')
+            if (eq <= 0) continue
+            const key = line.slice(0, eq).trim().toLowerCase()
+            const val = line.slice(eq + 1).trim()
+            if (awgKeys.has(key) && val) parsedAwg[key] = val
+          }
+          config.wgAmnezia = Object.keys(parsedAwg).length > 0 ? parsedAwg : undefined
+        } else {
+          delete config.wgAmnezia
+          delete config.wgPreSharedKey
+        }
+        if (cfg.protocol === 'HYSTERIA2') {
+          config.realmStun = realmStun.split(',').map((s) => s.trim()).filter(Boolean)
+          config.realmIpVersion = Math.max(0, Number(config.realmIpVersion) || 0)
+        } else {
+          delete config.realmUrl
+          delete config.realmId
+          delete config.realmToken
+          delete config.realmStun
+          delete config.realmIpVersion
+        }
+        if (cfg.protocol !== 'OPENCONNECT') {
+          delete config.ocFlavor
+          delete config.ocPath
+          delete config.ocAuthGroup
+          delete config.ocCookie
+          delete config.ocNoUdp
+          delete config.ocFingerprint
+          delete config.ocCa
+          delete config.ocCertificate
+          delete config.ocKey
+        }
         void onSave({
           ...profile,
           name: name.trim() || `${cfg.protocol} ${cfg.server}`,
           protocol: cfg.protocol,
-          config: cfg
+          config
         })
       }}
     >
@@ -845,6 +898,9 @@ const NodeEditorForm: React.FC<{
                 if (!cfg.masqueLocalAddresses || cfg.masqueLocalAddresses.length === 0) {
                   extra.masqueLocalAddresses = ['172.16.0.2/32']
                 }
+              } else if (next === 'OPENCONNECT') {
+                extra.ocFlavor = cfg.ocFlavor || 'anyconnect'
+                if (!cfg.serverPort) extra.serverPort = 443
               } else if (next === 'OPENVPN') {
                 if (!cfg.serverPort || cfg.serverPort === 443) extra.serverPort = 1194
                 if (!cfg.ovpnMode) extra.ovpnMode = 'tls'
@@ -915,6 +971,28 @@ const NodeEditorForm: React.FC<{
                   placeholder="xtls-rprx-vision"
                 />
               )}
+              {cfg.protocol === 'VLESS' && (
+                <PrismTextField
+                  className="col-span-2"
+                  mono
+                  label={isEnglish ? 'VLESS Encryption' : 'VLESS 加密'}
+                  value={cfg.vlessEncryption || ''}
+                  onChange={(v) => patch({ vlessEncryption: v })}
+                  placeholder="mlkem768x25519plus.native.1rtt.…"
+                />
+              )}
+              {cfg.protocol === 'VLESS' &&
+                cfg.vlessEncryption?.trim() &&
+                cfg.vlessEncryption.trim().toLowerCase() !== 'none' &&
+                cfg.flow?.trim() &&
+                cfg.transport !== 'xhttp' &&
+                cfg.transport !== 'splithttp' && (
+                  <div className="col-span-2 text-[12px] pl-1" style={{ color: 'var(--hb-danger, #ef4444)' }}>
+                    {isEnglish
+                      ? 'VLESS Encryption + XTLS Vision is unsupported; Flow will be ignored at runtime (servers requiring Vision will reject the connection).'
+                      : '暂不支持 VLESS 加密与 XTLS Vision 同时启用；运行时将忽略 Flow（强制 Vision 的服务端将拒绝连接）。'}
+                  </div>
+                )}
             </div>
           )}
 
@@ -1189,6 +1267,111 @@ const NodeEditorForm: React.FC<{
             </div>
           )}
 
+          {cfg.protocol === 'OPENCONNECT' && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                  OpenConnect
+                </label>
+                <PrismSelect
+                  size="field"
+                  className="w-full"
+                  value={cfg.ocFlavor || 'anyconnect'}
+                  options={[
+                    { value: 'anyconnect', label: 'Cisco AnyConnect' },
+                    { value: 'gp', label: 'GlobalProtect' },
+                    { value: 'fortinet', label: 'Fortinet' },
+                    { value: 'f5', label: 'F5' },
+                    { value: 'pulse', label: 'Pulse Secure' },
+                    { value: 'nc', label: 'Juniper Network Connect' }
+                  ]}
+                  onChange={(v) => patch({ ocFlavor: v })}
+                />
+              </div>
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Gateway Path' : '网关路径'}
+                value={cfg.ocPath || ''}
+                onChange={(v) => patch({ ocPath: v })}
+                placeholder="/"
+              />
+              <PrismTextField
+                mono
+                label={strings.nodeUsernameLabel}
+                value={cfg.username || ''}
+                onChange={(v) => patch({ username: v })}
+              />
+              <PrismTextField
+                mono
+                type="password"
+                label={strings.nodePasswordLabel}
+                value={cfg.password || ''}
+                onChange={(v) => patch({ password: v })}
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Auth Group' : '认证组'}
+                value={cfg.ocAuthGroup || ''}
+                onChange={(v) => patch({ ocAuthGroup: v })}
+              />
+              <PrismTextField
+                mono
+                type="password"
+                label="Cookie"
+                value={cfg.ocCookie || ''}
+                onChange={(v) => patch({ ocCookie: v })}
+              />
+              <PrismTextField
+                mono
+                label="SNI"
+                value={cfg.sni || ''}
+                onChange={(v) => patch({ sni: v })}
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Peer Fingerprint' : '服务器指纹'}
+                value={cfg.ocFingerprint || ''}
+                onChange={(v) => patch({ ocFingerprint: v })}
+                placeholder="SHA256"
+              />
+              <PrismTextField
+                mono
+                label="CA (PEM)"
+                className="col-span-2"
+                multiline
+                rows={3}
+                value={cfg.ocCa || ''}
+                onChange={(v) => patch({ ocCa: v })}
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Client Certificate (PEM)' : '客户端证书 (PEM)'}
+                className="col-span-2"
+                multiline
+                rows={3}
+                value={cfg.ocCertificate || ''}
+                onChange={(v) => patch({ ocCertificate: v })}
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Client Key (PEM)' : '客户端私钥 (PEM)'}
+                className="col-span-2"
+                multiline
+                rows={3}
+                value={cfg.ocKey || ''}
+                onChange={(v) => patch({ ocKey: v })}
+              />
+              <label className="flex items-center justify-between gap-2 text-[13px]">
+                {isEnglish ? 'TCP only' : '仅使用 TCP'}
+                <PrismSwitch checked={Boolean(cfg.ocNoUdp)} onChange={(v) => patch({ ocNoUdp: v })} />
+              </label>
+              <label className="flex items-center justify-between gap-2 text-[13px]">
+                {isEnglish ? 'Allow insecure TLS' : '允许不安全证书'}
+                <PrismSwitch checked={Boolean(cfg.allowInsecure)} onChange={(v) => patch({ allowInsecure: v })} />
+              </label>
+            </div>
+          )}
+
           {cfg.protocol === 'OPENVPN' && (
             <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>
               <div className="text-[12px] font-semibold" style={{ color: 'var(--hb-text-muted)' }}>
@@ -1372,6 +1555,41 @@ const NodeEditorForm: React.FC<{
 
           {cfg.protocol === 'HYSTERIA2' && (
             <div className="grid grid-cols-2 gap-3">
+              <PrismTextField
+                mono
+                label={isEnglish ? 'Realm URL' : 'Realm 地址'}
+                value={cfg.realmUrl || ''}
+                onChange={(v) => patch({ realmUrl: v })}
+                placeholder="https://realm.example.com"
+              />
+              <PrismTextField
+                mono
+                label="Realm ID"
+                value={cfg.realmId || ''}
+                onChange={(v) => patch({ realmId: v })}
+              />
+              <PrismTextField
+                mono
+                type="password"
+                label="Realm Token"
+                value={cfg.realmToken || ''}
+                onChange={(v) => patch({ realmToken: v })}
+              />
+              <PrismTextField
+                mono
+                label={isEnglish ? 'STUN Servers' : 'STUN 服务器'}
+                value={realmStun}
+                onChange={setRealmStun}
+                placeholder="stun.example.com:3478"
+              />
+              <PrismTextField
+                mono
+                type="number"
+                label={isEnglish ? 'Realm IP Version' : 'Realm IP 版本'}
+                value={String(cfg.realmIpVersion || '')}
+                onChange={(v) => patch({ realmIpVersion: Math.max(0, Number(v) || 0) })}
+                placeholder="0 / 4 / 6"
+              />
               <PrismTextField
                 mono
                 label={isEnglish ? 'Port Hopping' : '端口跳跃'}
@@ -1655,6 +1873,23 @@ const NodeEditorForm: React.FC<{
             <div className="grid grid-cols-2 gap-3">
               <PrismTextField
                 mono
+                type="password"
+                label="Pre-Shared Key"
+                value={cfg.wgPreSharedKey || ''}
+                onChange={(v) => patch({ wgPreSharedKey: v })}
+              />
+              <PrismTextField
+                mono
+                label="AmneziaWG (.conf)"
+                className="col-span-2"
+                multiline
+                rows={3}
+                value={awg}
+                onChange={setAwg}
+                placeholder={"Jc = 5\nJmin = 40\nJmax = 80"}
+              />
+              <PrismTextField
+                mono
                 label={strings.nodeWgPrivateKey}
                 value={cfg.wgPrivateKey || ''}
                 onChange={(v) => patch({ wgPrivateKey: v })}
@@ -1756,10 +1991,39 @@ const NodeEditorForm: React.FC<{
                   <PrismTextField
                     className="col-span-2"
                     mono
+                    multiline
+                    rows={3}
                     label={isEnglish ? 'XHTTP Extra JSON (optional)' : 'XHTTP Extra JSON（可选）'}
                     value={cfg.xhttpExtra || ''}
                     onChange={(v) => patch({ xhttpExtra: v })}
-                    placeholder='{"xPaddingBytes":"100-1000"}'
+                    placeholder='{"xmux":{"maxConcurrency":"8-16"},"downloadSettings":{…}}'
+                  />
+                </>
+              )}
+              {cfg.transport === 'ws' && (
+                <>
+                  <PrismTextField
+                    mono
+                    type="number"
+                    label={isEnglish ? 'Early Data (bytes)' : '早期数据 (字节)'}
+                    value={String(cfg.wsEarlyData || '')}
+                    onChange={(v) => {
+                      const prev = cfg.wsEarlyData || 0
+                      const next = Math.max(0, Number(v) || 0)
+                      const nextPatch: Partial<ProxyConfig> = { wsEarlyData: next }
+                      if (prev <= 0 && next > 0 && !cfg.wsEarlyDataHeader) {
+                        nextPatch.wsEarlyDataHeader = 'Sec-WebSocket-Protocol'
+                      }
+                      patch(nextPatch)
+                    }}
+                    placeholder="2048"
+                  />
+                  <PrismTextField
+                    mono
+                    label={isEnglish ? 'Early Data Header' : '早期数据请求头'}
+                    value={cfg.wsEarlyDataHeader || ''}
+                    onChange={(v) => patch({ wsEarlyDataHeader: v })}
+                    placeholder={isEnglish ? 'Sec-WebSocket-Protocol (empty = path)' : 'Sec-WebSocket-Protocol（留空为路径模式）'}
                   />
                 </>
               )}
@@ -1798,37 +2062,40 @@ const NodeEditorForm: React.FC<{
                     <PrismTextField
                       surface="card"
                       mono
+                      className={cfg.protocol === 'HYSTERIA2' ? 'col-span-2' : undefined}
                       label={strings.nodeSniLabel}
                       value={cfg.sni || ''}
                       onChange={(v) => patch({ sni: v })}
                       placeholder={cfg.server || 'example.com'}
                     />
-                    <div>
-                      <label
-                        className="block text-[12px] font-medium mb-1.5 pl-1"
-                        style={{ color: 'var(--hb-text-muted)' }}
-                      >
-                        {strings.nodeFingerprint}
-                      </label>
-                      <PrismSelect
-                        surface="card"
-                        size="field"
-                        className="w-full"
-                        value={cfg.utlsFingerprint || ''}
-                        options={[
-                          { value: '', label: strings.offLabel },
-                          { value: 'chrome', label: 'chrome' },
-                          { value: 'firefox', label: 'firefox' },
-                          { value: 'safari', label: 'safari' },
-                          { value: 'ios', label: 'ios' },
-                          { value: 'android', label: 'android' },
-                          { value: 'edge', label: 'edge' },
-                          { value: 'random', label: 'random' },
-                          { value: 'randomized', label: 'randomized' }
-                        ]}
-                        onChange={(v) => patch({ utlsFingerprint: v })}
-                      />
-                    </div>
+                    {cfg.protocol !== 'HYSTERIA2' && (
+                      <div>
+                        <label
+                          className="block text-[12px] font-medium mb-1.5 pl-1"
+                          style={{ color: 'var(--hb-text-muted)' }}
+                        >
+                          {strings.nodeFingerprint}
+                        </label>
+                        <PrismSelect
+                          surface="card"
+                          size="field"
+                          className="w-full"
+                          value={cfg.utlsFingerprint || ''}
+                          options={[
+                            { value: '', label: strings.offLabel },
+                            { value: 'chrome', label: 'chrome' },
+                            { value: 'firefox', label: 'firefox' },
+                            { value: 'safari', label: 'safari' },
+                            { value: 'ios', label: 'ios' },
+                            { value: 'android', label: 'android' },
+                            { value: 'edge', label: 'edge' },
+                            { value: 'random', label: 'random' },
+                            { value: 'randomized', label: 'randomized' }
+                          ]}
+                          onChange={(v) => patch({ utlsFingerprint: v })}
+                        />
+                      </div>
+                    )}
                     <PrismTextField
                       className="col-span-2"
                       surface="card"
@@ -1843,7 +2110,7 @@ const NodeEditorForm: React.FC<{
                             .filter(Boolean)
                         })
                       }
-                      placeholder="h2, http/1.1"
+                      placeholder={cfg.protocol === 'HYSTERIA2' ? 'h3' : 'h2, http/1.1'}
                     />
                   </div>
 

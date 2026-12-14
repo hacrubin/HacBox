@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,10 +20,11 @@ import (
 
 // ParsedProxy is a single parsed outbound node plus optional upstream proxy name (Clash dialer-proxy / sing-box detour).
 type ParsedProxy struct {
-	Name            string               `json:"name"`
-	Config          topology.ProxyConfig `json:"config"`
-	DialerProxyName string               `json:"dialerProxyName,omitempty"`
-	ProviderName    string               `json:"providerName,omitempty"`
+	Name             string               `json:"name"`
+	Config           topology.ProxyConfig `json:"config"`
+	DialerProxyName  string               `json:"dialerProxyName,omitempty"`
+	DialerProxyIndex *int                 `json:"dialerProxyIndex,omitempty"`
+	ProviderName     string               `json:"providerName,omitempty"`
 }
 
 // ProxyProviderSpec represents a Clash/Mihomo `proxy-providers` entry.
@@ -48,17 +50,19 @@ type RuleProviderSpec struct {
 
 // ParsedPolicyGroup represents an imported selector/urltest/fallback group with unresolved member names.
 type ParsedPolicyGroup struct {
-	Tag             string   `json:"tag"`
-	Type            string   `json:"type"` // "selector" | "urltest" | "fallback"
-	Members         []string `json:"members,omitempty"`
-	UseProviders    []string `json:"useProviders,omitempty"`
-	IncludeAllNodes bool     `json:"includeAllNodes,omitempty"`
-	IncludeRegex    string   `json:"includeRegex,omitempty"`
-	ExcludeRegex    string   `json:"excludeRegex,omitempty"`
-	URL             string   `json:"url,omitempty"`
-	IntervalSec     int      `json:"intervalSec,omitempty"`
-	ToleranceMs     int      `json:"toleranceMs,omitempty"`
-	Hidden          bool     `json:"hidden,omitempty"`
+	Tag                   string   `json:"tag"`
+	Type                  string   `json:"type"` // "selector" | "urltest" | "fallback"
+	Members               []string `json:"members,omitempty"`
+	ProviderMemberIndices []int    `json:"providerMemberIndices,omitempty"`
+	UseProviders          []string `json:"useProviders,omitempty"`
+	IncludeAllNodes       bool     `json:"includeAllNodes,omitempty"`
+	IncludeRegex          string   `json:"includeRegex,omitempty"`
+	ExcludeRegex          string   `json:"excludeRegex,omitempty"`
+	MatchedDynamicNodes   []string `json:"matchedDynamicNodes,omitempty"`
+	URL                   string   `json:"url,omitempty"`
+	IntervalSec           int      `json:"intervalSec,omitempty"`
+	ToleranceMs           int      `json:"toleranceMs,omitempty"`
+	Hidden                bool     `json:"hidden,omitempty"`
 }
 
 // ParsedRule represents a compact HacBox-compatible routing rule (contiguous Mihomo lines sharing an outbound merged).
@@ -96,6 +100,8 @@ type ParsedBundle struct {
 	FinalOutbound         string              `json:"finalOutbound,omitempty"`
 	Warnings              []string            `json:"warnings,omitempty"`
 	ProviderFetchFailures []string            `json:"providerFetchFailures,omitempty"`
+	ValidatedByCore       bool                `json:"validatedByCore,omitempty"`
+	DependencyError       string              `json:"dependencyError,omitempty"`
 	dnsCfg                clashDNSConfig
 }
 
@@ -143,18 +149,39 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		userAgent = "HacBox/0.2.5 (Prefer ClashMeta Format; clash-verge; mihomo)"
 	}
 
-	doFetch := func(c *http.Client, spec ProxyProviderSpec) (*http.Response, error) {
+	// Keep request execution, full body reading, body close, and per-attempt context cancel
+	// in a single scope so chunked/slow responses after flushed headers are never canceled prematurely.
+	const maxProviderBodyBytes = 8 * 1024 * 1024
+	fetchBody := func(c *http.Client, spec ProxyProviderSpec) (body []byte, statusCode int, isReadErr bool, retryable bool, err error) {
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.URL, nil)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, false, err
 		}
 		req.Header.Set("User-Agent", userAgent)
 		for k, v := range spec.Headers {
 			req.Header.Set(k, v)
 		}
-		return c.Do(req)
+		resp, err := c.Do(req)
+		if err != nil {
+			return nil, 0, false, true, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, resp.StatusCode, false, false, nil
+		}
+		if resp.ContentLength > maxProviderBodyBytes {
+			return nil, resp.StatusCode, false, false, fmt.Errorf("response exceeds %d-byte safety limit", maxProviderBodyBytes)
+		}
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProviderBodyBytes+1))
+		if readErr != nil {
+			return nil, resp.StatusCode, true, true, readErr
+		}
+		if int64(len(b)) > maxProviderBodyBytes {
+			return nil, resp.StatusCode, false, false, fmt.Errorf("response exceeds %d-byte safety limit", maxProviderBodyBytes)
+		}
+		return b, resp.StatusCode, false, false, nil
 	}
 
 	for _, spec := range bundle.ProxyProviders {
@@ -166,28 +193,35 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
 			continue
 		}
-		resp, err := doFetch(client, spec)
-		if err != nil && proxyPort > 0 && ctx.Err() == nil {
-			// Fallback to direct once if the running local proxy cannot reach the provider host.
-			resp, err = doFetch(directClient, spec)
+		body, statusCode, isReadErr, retryable, err := fetchBody(client, spec)
+		if err != nil && retryable && proxyPort > 0 && ctx.Err() == nil {
+			// Fallback to direct once if the running local proxy cannot reach or stream the provider host.
+			body, statusCode, isReadErr, _, err = fetchBody(directClient, spec)
 		}
 		if err != nil {
-			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q fetch failed: %v", spec.Name, err))
-			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
-		_ = resp.Body.Close()
-		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			if readErr != nil {
-				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q read error: %v", spec.Name, readErr))
+			if isReadErr {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q read error: %v", spec.Name, err))
 			} else {
-				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q HTTP %d", spec.Name, resp.StatusCode))
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q fetch failed: %v", spec.Name, err))
 			}
 			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
 			continue
 		}
-		MergeProviderProxies(bundle, spec, string(body))
+		if statusCode < 200 || statusCode >= 300 {
+			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q HTTP %d", spec.Name, statusCode))
+			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
+			continue
+		}
+		added, validBeforeFilter, parseErr := mergeProviderProxiesDetailed(bundle, spec, string(body))
+		if parseErr != nil {
+			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q parse failed: %v", spec.Name, parseErr))
+			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
+		} else if validBeforeFilter == 0 {
+			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q returned no valid proxy nodes", spec.Name))
+			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
+		} else if added == 0 {
+			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q had no nodes matching filters", spec.Name))
+		}
 	}
 	ExpandProviderGroups(bundle)
 }
@@ -222,32 +256,60 @@ func mergeClashDNSConfig(parent, child clashDNSConfig) clashDNSConfig {
 
 // MergeProviderProxies parses a YAML proxy-provider payload and attaches filtered proxies to bundle.
 func MergeProviderProxies(bundle *ParsedBundle, spec ProxyProviderSpec, rawContent string) int {
+	added, _, _ := mergeProviderProxiesDetailed(bundle, spec, rawContent)
+	return added
+}
+
+func mergeProviderProxiesDetailed(bundle *ParsedBundle, spec ProxyProviderSpec, rawContent string) (added int, validBeforeFilter int, parseErr error) {
 	if bundle == nil {
-		return 0
+		return 0, 0, nil
+	}
+	var incRe, excRe *regexp.Regexp
+	if rawInc := strings.TrimSpace(spec.Filter); rawInc != "" {
+		var err error
+		incRe, err = regexp.Compile(rawInc)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid filter regex in proxy-provider %q: %w", spec.Name, err)
+		}
+	}
+	if rawExc := strings.TrimSpace(spec.ExcludeFilter); rawExc != "" {
+		var err error
+		excRe, err = regexp.Compile(rawExc)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid exclude-filter regex in proxy-provider %q: %w", spec.Name, err)
+		}
+	}
+	var root any
+	if err := yaml.Unmarshal([]byte(rawContent), &root); err != nil {
+		return 0, 0, fmt.Errorf("invalid YAML: %w", err)
+	}
+	if _, isMap := root.(map[string]any); !isMap {
+		return 0, 0, fmt.Errorf("expected YAML mapping")
 	}
 	var doc struct {
 		Proxies []map[string]any `yaml:"proxies"`
 		DNS     map[string]any   `yaml:"dns"`
 	}
-	if err := yaml.Unmarshal([]byte(rawContent), &doc); err != nil || len(doc.Proxies) == 0 {
-		return 0
+	if err := yaml.Unmarshal([]byte(rawContent), &doc); err != nil {
+		return 0, 0, fmt.Errorf("invalid provider schema: %w", err)
+	}
+	if len(doc.Proxies) == 0 {
+		return 0, 0, nil
 	}
 	effectiveDNS := bundle.dnsCfg
 	if len(doc.DNS) > 0 {
 		effectiveDNS = mergeClashDNSConfig(bundle.dnsCfg, extractClashDNSConfig(map[string]any{"dns": doc.DNS}))
 	}
-	incRe := compileOptionalRegex(spec.Filter)
-	excRe := compileOptionalRegex(spec.ExcludeFilter)
 	existing := make(map[string]bool, len(bundle.Proxies))
 	for _, p := range bundle.Proxies {
 		existing[p.Name] = true
 	}
-	added := 0
 	for _, m := range doc.Proxies {
 		p, ok := parseClashProxyMap(m, effectiveDNS)
 		if !ok {
 			continue
 		}
+		validBeforeFilter++
 		if incRe != nil && !incRe.MatchString(p.Name) {
 			continue
 		}
@@ -255,6 +317,8 @@ func MergeProviderProxies(bundle *ParsedBundle, spec ProxyProviderSpec, rawConte
 			continue
 		}
 		base := p.Name
+		p.Config.SourceProvider = spec.Name
+		p.Config.SourceName = base
 		for idx := 2; existing[p.Name]; idx++ {
 			p.Name = fmt.Sprintf("%s (%d)", base, idx)
 		}
@@ -263,18 +327,181 @@ func MergeProviderProxies(bundle *ParsedBundle, spec ProxyProviderSpec, rawConte
 		bundle.Proxies = append(bundle.Proxies, p)
 		added++
 	}
-	return added
+	return added, validBeforeFilter, nil
 }
 
-// ExpandProviderGroups materializes `use:` provider references inside bundle.PolicyGroups into Members.
+func filterMatchName(p ParsedProxy) string {
+	if raw := strings.TrimSpace(p.Config.SourceName); raw != "" {
+		return raw
+	}
+	return p.Name
+}
+
+// ResolveBundleDetours resolves per-proxy dialer-proxy / detour references to concrete
+// bundle.Proxies indices when referencing a node, preferring a unique match within the proxy's
+// own source (same provider or inline) so name collisions from unrelated sources never hijack chains.
+func ResolveBundleDetours(bundle *ParsedBundle) error {
+	if bundle == nil || len(bundle.Proxies) == 0 {
+		return nil
+	}
+	groupByTag := make(map[string]bool, len(bundle.PolicyGroups))
+	for _, pg := range bundle.PolicyGroups {
+		groupByTag[pg.Tag] = true
+	}
+	sameSourceByRaw := make(map[string][]int, len(bundle.Proxies))
+	allByRaw := make(map[string][]int, len(bundle.Proxies))
+	byDisplayName := make(map[string]int, len(bundle.Proxies))
+	for i, p := range bundle.Proxies {
+		prov := strings.TrimSpace(p.ProviderName)
+		if prov == "" {
+			prov = strings.TrimSpace(p.Config.SourceProvider)
+		}
+		raw := filterMatchName(p)
+		if raw != "" {
+			key := prov + "\x00" + raw
+			sameSourceByRaw[key] = append(sameSourceByRaw[key], i)
+			allByRaw[raw] = append(allByRaw[raw], i)
+		}
+		if _, exists := byDisplayName[p.Name]; !exists {
+			byDisplayName[p.Name] = i
+		}
+	}
+	for i := range bundle.Proxies {
+		p := &bundle.Proxies[i]
+		p.DialerProxyIndex = nil
+		target := strings.TrimSpace(p.DialerProxyName)
+		if target == "" || isBuiltinDetourTarget(target) ||
+			strings.EqualFold(target, "REJECT") || strings.EqualFold(target, "REJECT-DROP") || strings.EqualFold(target, "BLOCK") ||
+			strings.HasPrefix(target, "pg:") || strings.HasPrefix(target, "node:") {
+			continue
+		}
+		// Policy groups explicitly declared in the subscription take precedence over
+		// same-named proxy nodes for both inline and provider proxies (matching
+		// NormalizeTargetRef and Clash/Mihomo top-level proxy-group semantics).
+		if groupByTag[target] {
+			continue
+		}
+		prov := strings.TrimSpace(p.ProviderName)
+		if prov == "" {
+			prov = strings.TrimSpace(p.Config.SourceProvider)
+		}
+		if prov != "" {
+			var same []int
+			hasSelfSame := false
+			for _, idx := range sameSourceByRaw[prov+"\x00"+target] {
+				if idx == i {
+					hasSelfSame = true
+				} else {
+					same = append(same, idx)
+				}
+			}
+			if len(same) == 1 {
+				idx := same[0]
+				p.DialerProxyIndex = &idx
+				continue
+			}
+			if len(same) > 1 {
+				return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple nodes named %q", p.Name, prov, target)
+			}
+			if hasSelfSame {
+				idx := i
+				p.DialerProxyIndex = &idx
+				continue
+			}
+			// Fallback to unique inline node, then unique cross-provider node; reject ambiguity.
+			var inlineHits []int
+			for _, idx := range sameSourceByRaw["\x00"+target] {
+				if idx != i {
+					inlineHits = append(inlineHits, idx)
+				}
+			}
+			if len(inlineHits) == 1 {
+				idx := inlineHits[0]
+				p.DialerProxyIndex = &idx
+				continue
+			}
+			if len(inlineHits) > 1 {
+				return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple inline nodes named %q", p.Name, prov, target)
+			}
+			var crossRaw []int
+			for _, idx := range allByRaw[target] {
+				if idx != i {
+					crossRaw = append(crossRaw, idx)
+				}
+			}
+			if len(crossRaw) == 1 {
+				idx := crossRaw[0]
+				p.DialerProxyIndex = &idx
+				continue
+			}
+			if len(crossRaw) > 1 {
+				return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple nodes named %q", p.Name, prov, target)
+			}
+			if len(allByRaw[target]) == 0 {
+				if idx, ok := byDisplayName[target]; ok && idx != i {
+					p.DialerProxyIndex = &idx
+				}
+			}
+			continue
+		}
+		// Inline proxy: prefer unique same-source inline node, then unique provider node.
+		var sameInline []int
+		hasSelfInline := false
+		for _, idx := range sameSourceByRaw["\x00"+target] {
+			if idx == i {
+				hasSelfInline = true
+			} else {
+				sameInline = append(sameInline, idx)
+			}
+		}
+		if len(sameInline) == 1 {
+			idx := sameInline[0]
+			p.DialerProxyIndex = &idx
+			continue
+		}
+		if len(sameInline) > 1 {
+			return fmt.Errorf("ambiguous detour dependency: inline proxy %q matches multiple inline nodes named %q", p.Name, target)
+		}
+		if hasSelfInline {
+			idx := i
+			p.DialerProxyIndex = &idx
+			continue
+		}
+		var crossRaw []int
+		for _, idx := range allByRaw[target] {
+			if idx != i {
+				crossRaw = append(crossRaw, idx)
+			}
+		}
+		if len(crossRaw) == 1 {
+			idx := crossRaw[0]
+			p.DialerProxyIndex = &idx
+			continue
+		}
+		if len(crossRaw) > 1 {
+			return fmt.Errorf("ambiguous detour dependency: inline proxy %q matches multiple provider nodes named %q", p.Name, target)
+		}
+		if len(allByRaw[target]) == 0 {
+			if idx, ok := byDisplayName[target]; ok && idx != i {
+				p.DialerProxyIndex = &idx
+			}
+		}
+	}
+	return nil
+}
+
+// ExpandProviderGroups materializes `use:` provider references inside bundle.PolicyGroups,
+// matching group filters against each node's original SourceName (immune to "(2)" dedup suffixes)
+// and recording concrete bundle.Proxies indices in ProviderMemberIndices so provider nodes named
+// like built-in keywords ("Direct", "pass") or other policy groups never lose concrete identity.
 func ExpandProviderGroups(bundle *ParsedBundle) {
 	if bundle == nil || len(bundle.PolicyGroups) == 0 {
 		return
 	}
-	byProvider := make(map[string][]string)
-	for _, p := range bundle.Proxies {
+	byProvider := make(map[string][]int)
+	for idx, p := range bundle.Proxies {
 		if p.ProviderName != "" {
-			byProvider[p.ProviderName] = append(byProvider[p.ProviderName], p.Name)
+			byProvider[p.ProviderName] = append(byProvider[p.ProviderName], idx)
 		}
 	}
 	for i := range bundle.PolicyGroups {
@@ -282,28 +509,473 @@ func ExpandProviderGroups(bundle *ParsedBundle) {
 		if len(pg.UseProviders) == 0 {
 			continue
 		}
-		incRe := compileOptionalRegex(pg.IncludeRegex)
-		excRe := compileOptionalRegex(pg.ExcludeRegex)
-		seen := make(map[string]bool, len(pg.Members))
-		for _, m := range pg.Members {
-			seen[m] = true
+		var incRe, excRe *regexp.Regexp
+		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
+			var err error
+			incRe, err = regexp.Compile(rawInc)
+			if err != nil {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("policy group %q has invalid include regex: %v", pg.Tag, err))
+				continue
+			}
 		}
+		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
+			var err error
+			excRe, err = regexp.Compile(rawExc)
+			if err != nil {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("policy group %q has invalid exclude regex: %v", pg.Tag, err))
+				continue
+			}
+		}
+		// Reset any previously expanded provider suffix if ExpandProviderGroups is re-invoked.
+		if len(pg.ProviderMemberIndices) > 0 && len(pg.Members) >= len(pg.ProviderMemberIndices) {
+			pg.Members = pg.Members[:len(pg.Members)-len(pg.ProviderMemberIndices)]
+			pg.ProviderMemberIndices = nil
+		}
+		seenIdx := make(map[int]bool)
 		for _, provName := range pg.UseProviders {
-			for _, nodeName := range byProvider[provName] {
-				if seen[nodeName] {
+			for _, proxyIdx := range byProvider[provName] {
+				if seenIdx[proxyIdx] {
 					continue
 				}
-				if incRe != nil && !incRe.MatchString(nodeName) {
+				proxy := bundle.Proxies[proxyIdx]
+				matchName := filterMatchName(proxy)
+				if incRe != nil && !incRe.MatchString(matchName) {
 					continue
 				}
-				if excRe != nil && excRe.MatchString(nodeName) {
+				if excRe != nil && excRe.MatchString(matchName) {
 					continue
 				}
-				seen[nodeName] = true
-				pg.Members = append(pg.Members, nodeName)
+				seenIdx[proxyIdx] = true
+				pg.Members = append(pg.Members, proxy.Name)
+				pg.ProviderMemberIndices = append(pg.ProviderMemberIndices, proxyIdx)
+			}
+		}
+		if !pg.IncludeAllNodes && len(pg.Members) == 0 {
+			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("policy group %q using proxy-provider(s) [%s] matched no nodes", pg.Tag, strings.Join(pg.UseProviders, ", ")))
+		}
+	}
+	_ = ResolveBundleDetours(bundle)
+}
+
+// EmptyScopedProviderGroups returns tags of policy groups that explicitly restrict their source to
+// proxy-providers (`use: [...]`, without `include-all`) yet ended up with zero resolved members.
+func EmptyScopedProviderGroups(bundle *ParsedBundle) []string {
+	if bundle == nil || len(bundle.PolicyGroups) == 0 {
+		return nil
+	}
+	var out []string
+	for _, pg := range bundle.PolicyGroups {
+		if len(pg.UseProviders) > 0 && !pg.IncludeAllNodes && len(pg.Members) == 0 {
+			out = append(out, pg.Tag)
+		}
+	}
+	return out
+}
+
+// ValidateBundleFilters strictly compiles every non-empty proxy-provider and policy-group RE2 filter
+// without leaking provider URLs or response bodies in error messages.
+func ValidateBundleFilters(bundle *ParsedBundle) error {
+	if bundle == nil {
+		return nil
+	}
+	for _, prov := range bundle.ProxyProviders {
+		if rawInc := strings.TrimSpace(prov.Filter); rawInc != "" {
+			if _, err := regexp.Compile(rawInc); err != nil {
+				return fmt.Errorf("invalid filter regex in proxy-provider %q: %w", prov.Name, err)
+			}
+		}
+		if rawExc := strings.TrimSpace(prov.ExcludeFilter); rawExc != "" {
+			if _, err := regexp.Compile(rawExc); err != nil {
+				return fmt.Errorf("invalid exclude-filter regex in proxy-provider %q: %w", prov.Name, err)
 			}
 		}
 	}
+	for _, pg := range bundle.PolicyGroups {
+		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
+			if _, err := regexp.Compile(rawInc); err != nil {
+				return fmt.Errorf("invalid include regex in policy group %q: %w", pg.Tag, err)
+			}
+		}
+		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
+			if _, err := regexp.Compile(rawExc); err != nil {
+				return fmt.Errorf("invalid exclude regex in policy group %q: %w", pg.Tag, err)
+			}
+		}
+	}
+	return nil
+}
+
+// PopulateDynamicGroupMatches precomputes Go RE2 filter matches for every dynamic policy group
+// so non-Go consumers (e.g. Android Kotlin repository) never re-evaluate RE2 patterns with JVM Regex.
+func PopulateDynamicGroupMatches(bundle *ParsedBundle) {
+	if bundle == nil || len(bundle.PolicyGroups) == 0 {
+		return
+	}
+	for i := range bundle.PolicyGroups {
+		pg := &bundle.PolicyGroups[i]
+		if !pg.IncludeAllNodes {
+			pg.MatchedDynamicNodes = nil
+			continue
+		}
+		var incRe, excRe *regexp.Regexp
+		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
+			var err error
+			incRe, err = regexp.Compile(rawInc)
+			if err != nil {
+				pg.MatchedDynamicNodes = nil
+				continue
+			}
+		}
+		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
+			var err error
+			excRe, err = regexp.Compile(rawExc)
+			if err != nil {
+				pg.MatchedDynamicNodes = nil
+				continue
+			}
+		}
+		matched := make([]string, 0, len(bundle.Proxies))
+		for _, p := range bundle.Proxies {
+			matchName := filterMatchName(p)
+			if incRe != nil && !incRe.MatchString(matchName) {
+				continue
+			}
+			if excRe != nil && excRe.MatchString(matchName) {
+				continue
+			}
+			matched = append(matched, p.Name)
+		}
+		pg.MatchedDynamicNodes = matched
+	}
+}
+
+// isBuiltinDetourTarget reports whether raw is a built-in direct dialer target
+// that needs no proxy node or policy group resolution.
+func isBuiltinDetourTarget(raw string) bool {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "DIRECT", "PASS":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateBundleDependencies verifies three invariants before persisting a FULL_CONFIG bundle:
+//  1. Every non-empty policy-group IncludeRegex / ExcludeRegex compiles cleanly with RE2.
+//  2. The entire explicit proxy-detour and policy-group dependency graph is acyclic (no sibling
+//     can mask an explicit proxy or group cycle).
+//  3. Every explicit dialer-proxy / detour resolves to a concrete node, a policy group with at
+//     least one non-cyclic resolvable target, or built-in DIRECT/PASS.
+//
+// Call after proxy-providers have been merged and expanded.
+func ValidateBundleDependencies(bundle *ParsedBundle) error {
+	if bundle == nil || (len(bundle.Proxies) == 0 && len(bundle.PolicyGroups) == 0 && len(bundle.ProxyProviders) == 0) {
+		return nil
+	}
+	if err := ValidateBundleFilters(bundle); err != nil {
+		return err
+	}
+	if len(bundle.Proxies) == 0 && len(bundle.PolicyGroups) == 0 {
+		return nil
+	}
+	if err := ResolveBundleDetours(bundle); err != nil {
+		return err
+	}
+	nodeByName := make(map[string]ParsedProxy, len(bundle.Proxies))
+	for _, p := range bundle.Proxies {
+		if _, exists := nodeByName[p.Name]; !exists {
+			nodeByName[p.Name] = p
+		}
+	}
+	groupByTag := make(map[string]ParsedPolicyGroup, len(bundle.PolicyGroups))
+	compiledInclude := make(map[string]*regexp.Regexp, len(bundle.PolicyGroups))
+	compiledExclude := make(map[string]*regexp.Regexp, len(bundle.PolicyGroups))
+	for _, pg := range bundle.PolicyGroups {
+		if _, exists := groupByTag[pg.Tag]; !exists {
+			groupByTag[pg.Tag] = pg
+		}
+		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
+			re, err := regexp.Compile(rawInc)
+			if err != nil {
+				return fmt.Errorf("invalid include regex in policy group %q: %w", pg.Tag, err)
+			}
+			compiledInclude[pg.Tag] = re
+		}
+		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
+			re, err := regexp.Compile(rawExc)
+			if err != nil {
+				return fmt.Errorf("invalid exclude regex in policy group %q: %w", pg.Tag, err)
+			}
+			compiledExclude[pg.Tag] = re
+		}
+	}
+
+	// Phase 1: Full 3-color DFS across ALL explicit edges (proxy -> detour, group -> explicit member).
+	// Never short-circuit on a valid sibling: sing-box compiles every explicit edge.
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	color := make(map[string]int, len(nodeByName)+len(groupByTag))
+	var dfsCycle func(vertex string) error
+	dfsCycle = func(vertex string) error {
+		color[vertex] = visiting
+		if strings.HasPrefix(vertex, "P:") {
+			pName := strings.TrimPrefix(vertex, "P:")
+			if bp, ok := nodeByName[pName]; ok {
+				target := strings.TrimSpace(bp.DialerProxyName)
+				if target != "" && !isBuiltinDetourTarget(target) {
+					next := ""
+					if bp.DialerProxyIndex != nil && *bp.DialerProxyIndex >= 0 && *bp.DialerProxyIndex < len(bundle.Proxies) {
+						next = "P:" + bundle.Proxies[*bp.DialerProxyIndex].Name
+					} else if strings.HasPrefix(target, "pg:") {
+						tag := strings.TrimPrefix(target, "pg:")
+						if _, exists := groupByTag[tag]; exists {
+							next = "G:" + tag
+						}
+					} else if _, exists := groupByTag[target]; exists {
+						next = "G:" + target
+					} else if _, exists := nodeByName[target]; exists {
+						next = "P:" + target
+					}
+					if next != "" {
+						if color[next] == visiting {
+							return fmt.Errorf("circular outbound dependency detected: %s -> %s", vertex, next)
+						}
+						if color[next] == unvisited {
+							if err := dfsCycle(next); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+		} else if strings.HasPrefix(vertex, "G:") {
+			tag := strings.TrimPrefix(vertex, "G:")
+			if pg, ok := groupByTag[tag]; ok {
+				explicitCount := len(pg.Members) - len(pg.ProviderMemberIndices)
+				if explicitCount < 0 {
+					explicitCount = 0
+				}
+				for _, rawMember := range pg.Members[:explicitCount] {
+					m := strings.TrimSpace(rawMember)
+					if m == "" || isBuiltinDetourTarget(m) ||
+						strings.EqualFold(m, "REJECT") || strings.EqualFold(m, "REJECT-DROP") || strings.EqualFold(m, "BLOCK") {
+						continue
+					}
+					next := ""
+					if strings.HasPrefix(m, "pg:") {
+						subTag := strings.TrimPrefix(m, "pg:")
+						if _, exists := groupByTag[subTag]; exists {
+							next = "G:" + subTag
+						}
+					} else if _, exists := groupByTag[m]; exists {
+						next = "G:" + m
+					} else if _, exists := nodeByName[m]; exists {
+						next = "P:" + m
+					}
+					if next != "" {
+						if color[next] == visiting {
+							return fmt.Errorf("circular outbound dependency detected: %s -> %s", vertex, next)
+						}
+						if color[next] == unvisited {
+							if err := dfsCycle(next); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				for _, proxyIdx := range pg.ProviderMemberIndices {
+					if proxyIdx < 0 || proxyIdx >= len(bundle.Proxies) {
+						continue
+					}
+					next := "P:" + bundle.Proxies[proxyIdx].Name
+					if color[next] == visiting {
+						return fmt.Errorf("circular outbound dependency detected: %s -> %s", vertex, next)
+					}
+					if color[next] == unvisited {
+						if err := dfsCycle(next); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		color[vertex] = visited
+		return nil
+	}
+	for _, pg := range bundle.PolicyGroups {
+		v := "G:" + pg.Tag
+		if color[v] == unvisited {
+			if err := dfsCycle(v); err != nil {
+				return err
+			}
+		}
+	}
+	for _, p := range bundle.Proxies {
+		v := "P:" + p.Name
+		if color[v] == unvisited {
+			if err := dfsCycle(v); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Phase 2: Verify every explicit detour target exists and can reach at least one concrete
+	// non-cyclic target (dynamic include-all skips nodes whose detour chain loops back).
+	var proxyResolvesCleanly func(bp ParsedProxy, ancestors map[string]bool, blockedGroups map[string]bool) bool
+	var groupHasResolvableTarget func(tag string, ancestors map[string]bool, blockedGroups map[string]bool) bool
+
+	groupHasResolvableTarget = func(tag string, ancestors map[string]bool, blockedGroups map[string]bool) bool {
+		if blockedGroups[tag] {
+			return false
+		}
+		pg, ok := groupByTag[tag]
+		if !ok {
+			return false
+		}
+		blockedGroups[tag] = true
+		defer delete(blockedGroups, tag)
+
+		explicitCount := len(pg.Members) - len(pg.ProviderMemberIndices)
+		if explicitCount < 0 {
+			explicitCount = 0
+		}
+		for _, rawMember := range pg.Members[:explicitCount] {
+			m := strings.TrimSpace(rawMember)
+			if m == "" {
+				continue
+			}
+			if isBuiltinDetourTarget(m) {
+				return true
+			}
+			if strings.HasPrefix(m, "pg:") {
+				if groupHasResolvableTarget(strings.TrimPrefix(m, "pg:"), ancestors, blockedGroups) {
+					return true
+				}
+				continue
+			}
+			if _, isGroup := groupByTag[m]; isGroup {
+				if groupHasResolvableTarget(m, ancestors, blockedGroups) {
+					return true
+				}
+				continue
+			}
+			if memberProxy, isNode := nodeByName[m]; isNode {
+				if ancestors[m] {
+					continue
+				}
+				if proxyResolvesCleanly(memberProxy, ancestors, blockedGroups) {
+					return true
+				}
+			}
+		}
+		for _, proxyIdx := range pg.ProviderMemberIndices {
+			if proxyIdx < 0 || proxyIdx >= len(bundle.Proxies) {
+				continue
+			}
+			memberProxy := bundle.Proxies[proxyIdx]
+			if ancestors[memberProxy.Name] {
+				continue
+			}
+			if proxyResolvesCleanly(memberProxy, ancestors, blockedGroups) {
+				return true
+			}
+		}
+		if pg.IncludeAllNodes {
+			incRe := compiledInclude[pg.Tag]
+			excRe := compiledExclude[pg.Tag]
+			for _, p := range bundle.Proxies {
+				if ancestors[p.Name] {
+					continue
+				}
+				matchName := filterMatchName(p)
+				if incRe != nil && !incRe.MatchString(matchName) {
+					continue
+				}
+				if excRe != nil && excRe.MatchString(matchName) {
+					continue
+				}
+				if proxyResolvesCleanly(p, ancestors, blockedGroups) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	proxyResolvesCleanly = func(bp ParsedProxy, ancestors map[string]bool, blockedGroups map[string]bool) bool {
+		target := strings.TrimSpace(bp.DialerProxyName)
+		if target == "" || isBuiltinDetourTarget(target) {
+			return true
+		}
+		if ancestors[bp.Name] {
+			return false
+		}
+		ancestors[bp.Name] = true
+		defer delete(ancestors, bp.Name)
+
+		if bp.DialerProxyIndex != nil && *bp.DialerProxyIndex >= 0 && *bp.DialerProxyIndex < len(bundle.Proxies) {
+			nextProxy := bundle.Proxies[*bp.DialerProxyIndex]
+			if ancestors[nextProxy.Name] {
+				return false
+			}
+			return proxyResolvesCleanly(nextProxy, ancestors, blockedGroups)
+		}
+		if strings.HasPrefix(target, "pg:") {
+			return groupHasResolvableTarget(strings.TrimPrefix(target, "pg:"), ancestors, blockedGroups)
+		}
+		if _, isGroup := groupByTag[target]; isGroup {
+			return groupHasResolvableTarget(target, ancestors, blockedGroups)
+		}
+		if nextProxy, isNode := nodeByName[target]; isNode {
+			if ancestors[target] {
+				return false
+			}
+			return proxyResolvesCleanly(nextProxy, ancestors, blockedGroups)
+		}
+		return false
+	}
+
+	for _, p := range bundle.Proxies {
+		target := strings.TrimSpace(p.DialerProxyName)
+		if target == "" || isBuiltinDetourTarget(target) {
+			continue
+		}
+		ancestors := map[string]bool{p.Name: true}
+		if p.DialerProxyIndex != nil && *p.DialerProxyIndex >= 0 && *p.DialerProxyIndex < len(bundle.Proxies) {
+			nextProxy := bundle.Proxies[*p.DialerProxyIndex]
+			if !proxyResolvesCleanly(nextProxy, ancestors, make(map[string]bool)) {
+				return fmt.Errorf("unresolved detour dependency: proxy %q chain through %q has no valid target", p.Name, target)
+			}
+			continue
+		}
+		if strings.HasPrefix(target, "pg:") {
+			tag := strings.TrimPrefix(target, "pg:")
+			if _, exists := groupByTag[tag]; !exists {
+				return fmt.Errorf("unresolved detour dependency: proxy %q requires missing policy group %q", p.Name, tag)
+			}
+			if !groupHasResolvableTarget(tag, ancestors, make(map[string]bool)) {
+				return fmt.Errorf("unresolved detour dependency: proxy %q requires policy group %q with no valid members", p.Name, tag)
+			}
+			continue
+		}
+		if _, isGroup := groupByTag[target]; isGroup {
+			if !groupHasResolvableTarget(target, ancestors, make(map[string]bool)) {
+				return fmt.Errorf("unresolved detour dependency: proxy %q requires policy group %q with no valid members", p.Name, target)
+			}
+			continue
+		}
+		if nextProxy, isNode := nodeByName[target]; isNode {
+			if !proxyResolvesCleanly(nextProxy, ancestors, make(map[string]bool)) {
+				return fmt.Errorf("unresolved detour dependency: proxy %q chain through %q has no valid target", p.Name, target)
+			}
+			continue
+		}
+		return fmt.Errorf("unresolved detour dependency: proxy %q requires missing outbound %q", p.Name, target)
+	}
+	return nil
 }
 
 // NormalizeTargetRef resolves a raw Clash/sing-box outbound name into canonical HacBox ref format
@@ -434,9 +1106,14 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			}
 			p, ok := parseClashProxyMap(m, dnsCfg)
 			if !ok {
+				if pType := strings.TrimSpace(strVal(m["type"])); pType != "" {
+					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid %s proxy %q", pType, strings.TrimSpace(strVal(m["name"]))))
+				}
 				continue
 			}
 			base := p.Name
+			p.Config.SourceProvider = ""
+			p.Config.SourceName = base
 			for idx := 2; seenNames[p.Name]; idx++ {
 				p.Name = fmt.Sprintf("%s (%d)", base, idx)
 			}
@@ -445,10 +1122,15 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 		}
 	}
 
-	// 2. Proxy providers
+	// 2. Proxy providers (sorted by name for deterministic fetch & duplicate-name suffix assignment)
 	if pm, ok := raw["proxy-providers"].(map[string]any); ok {
-		for name, v := range pm {
-			m, ok := v.(map[string]any)
+		provNames := make([]string, 0, len(pm))
+		for name := range pm {
+			provNames = append(provNames, name)
+		}
+		sort.Strings(provNames)
+		for _, name := range provNames {
+			m, ok := pm[name].(map[string]any)
 			if !ok {
 				continue
 			}
@@ -524,10 +1206,15 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 		}
 	}
 
-	// 4. Rule providers (metadata preserved)
+	// 4. Rule providers (sorted by name for deterministic serialization)
 	if rpm, ok := raw["rule-providers"].(map[string]any); ok {
-		for name, v := range rpm {
-			m, ok := v.(map[string]any)
+		rpNames := make([]string, 0, len(rpm))
+		for name := range rpm {
+			rpNames = append(rpNames, name)
+		}
+		sort.Strings(rpNames)
+		for _, name := range rpNames {
+			m, ok := rpm[name].(map[string]any)
 			if !ok {
 				continue
 			}
@@ -743,13 +1430,32 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		}
 		epType := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
 		switch epType {
-		case "wireguard":
+		case "wireguard", "amneziawg":
 			if p, ok := parseSingBoxWireGuardEndpoint(m); ok {
+				if strings.TrimSpace(p.Config.SourceName) == "" {
+					p.Config.SourceName = p.Name
+				}
 				bundle.Proxies = append(bundle.Proxies, p)
+			} else {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid %s endpoint %q", epType, strings.TrimSpace(strVal(m["tag"]))))
+			}
+		case "openconnect":
+			if p, ok := ParseOpenConnect(m); ok {
+				if strings.TrimSpace(p.Config.SourceName) == "" {
+					p.Config.SourceName = p.Name
+				}
+				bundle.Proxies = append(bundle.Proxies, p)
+			} else {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid %s endpoint %q", epType, strings.TrimSpace(strVal(m["tag"]))))
 			}
 		case "openvpn-client":
 			if p, ok := parseSingBoxOpenVPNEndpoint(m); ok {
+				if strings.TrimSpace(p.Config.SourceName) == "" {
+					p.Config.SourceName = p.Name
+				}
 				bundle.Proxies = append(bundle.Proxies, p)
+			} else {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid %s endpoint %q", epType, strings.TrimSpace(strVal(m["tag"]))))
 			}
 		}
 	}
@@ -779,7 +1485,12 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 			bundle.PolicyGroups = append(bundle.PolicyGroups, pg)
 		default:
 			if p, ok := parseSingBoxOutboundMap(m); ok {
+				if strings.TrimSpace(p.Config.SourceName) == "" {
+					p.Config.SourceName = p.Name
+				}
 				bundle.Proxies = append(bundle.Proxies, p)
+			} else if t != "" {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid %s outbound %q", t, tag))
 			}
 		}
 	}
@@ -887,6 +1598,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, b
 	switch t {
 	case "vless":
 		cfg.Protocol = "VLESS"
+		cfg.VlessEncryption = strVal(m["encryption"])
 		cfg.UUID = strVal(m["uuid"])
 		cfg.Flow = normalizeVlessFlow(strVal(m["flow"]))
 		cfg.PacketEncoding = firstNonEmpty(strVal(m["packet-encoding"]), "xudp")
@@ -960,7 +1672,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, b
 			cfg.RealityShortId = strVal(ro["short-id"])
 		}
 		applyClashTransport(&cfg, m)
-	case "hysteria2":
+	case "hysteria2", "hy2":
 		cfg.Protocol = "HYSTERIA2"
 		cfg.Password = strVal(m["password"])
 		cfg.TlsEnabled = true
@@ -1044,6 +1756,11 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, b
 	case "wireguard":
 		cfg.Protocol = "WIREGUARD"
 		cfg.WgPrivateKey = strVal(m["private-key"])
+		awgOpts, awgOK := AmneziaOptionsStrict(m["amnezia-wg-option"])
+		if !awgOK {
+			return ParsedProxy{}, false
+		}
+		cfg.WgAmnezia = awgOpts
 		cfg.WgPeerPublicKey = strVal(m["public-key"])
 		cfg.WgPreSharedKey = strVal(m["pre-shared-key"])
 		cfg.WgMtu = intVal(m["mtu"], 1280)
@@ -1179,6 +1896,129 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, b
 	}, true
 }
 
+// AmneziaOptionsStrict parses AmneziaWG options, preserving ranges and packet templates as strings.
+// Returns (nil, true) when raw is nil, and (nil, false) when raw is not a map or contains
+// case-insensitive duplicate keys (e.g. "Jc" and "jc").
+func AmneziaOptionsStrict(raw any) (map[string]string, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	opts, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(opts))
+	result := make(map[string]string, len(opts))
+	for key, value := range opts {
+		k := strings.ToLower(strings.TrimSpace(key))
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			return nil, false
+		}
+		seen[k] = struct{}{}
+		if value == nil {
+			continue
+		}
+		v := strVal(value)
+		if v != "" {
+			result[k] = v
+		}
+	}
+	if len(result) == 0 {
+		return nil, true
+	}
+	return result, true
+}
+
+// AmneziaOptions preserves ranges and packet templates as strings, including numeric YAML values.
+func AmneziaOptions(raw any) map[string]string {
+	opts, ok := AmneziaOptionsStrict(raw)
+	if !ok {
+		return nil
+	}
+	return opts
+}
+
+// Hysteria2DisplayPort supplies a profile port when sing-box specifies only server_ports.
+func Hysteria2DisplayPort(ports any) int {
+	for _, spec := range anyToStringSlice(ports) {
+		if port := parseFirstPort(spec); port > 0 {
+			return port
+		}
+	}
+	return 0
+}
+
+// GatewayAddress supplies the display address for endpoints whose server is a URL.
+func GatewayAddress(raw string) (string, int) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", 0
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "https://" + trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return "", 0
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", 0
+	}
+	port := 443
+	if scheme == "http" {
+		port = 80
+	}
+	if u.Port() != "" {
+		p, err := strconv.Atoi(u.Port())
+		if err != nil || p < 1 || p > 65535 {
+			return "", 0
+		}
+		port = p
+	}
+	return u.Hostname(), port
+}
+
+// ParseOpenConnect imports inline credentials only. Subscriptions cannot set file paths or wrappers.
+func ParseOpenConnect(ep map[string]any) (ParsedProxy, bool) {
+	raw := strVal(ep["server"])
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	host, port := GatewayAddress(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || host == "" || port < 1 || port > 65535 {
+		return ParsedProxy{}, false
+	}
+	tls, _ := ep["tls"].(map[string]any)
+	pins := anyToStringSlice(tls["peer_fingerprint"])
+	return ParsedProxy{
+		Name:            firstNonEmpty(strVal(ep["tag"]), "OpenConnect "+host),
+		DialerProxyName: strVal(ep["detour"]),
+		Config: topology.ProxyConfig{
+			Protocol:      "OPENCONNECT",
+			Server:        host,
+			ServerPort:    port,
+			Username:      strVal(ep["username"]),
+			Password:      strVal(ep["password"]),
+			OcPath:        u.EscapedPath(),
+			OcFlavor:      firstNonEmpty(strVal(ep["flavor"]), "anyconnect"),
+			OcAuthGroup:   strVal(ep["auth_group"]),
+			OcCookie:      strVal(ep["cookie"]),
+			OcNoUdp:       boolVal(ep["no_udp"]),
+			Sni:           strVal(tls["server_name"]),
+			AllowInsecure: boolVal(tls["insecure"]),
+			OcFingerprint: firstNonEmpty(pins...),
+			OcCa:          strings.Join(anyToStringSlice(tls["certificate_authority"]), "\n"),
+			OcCertificate: strings.Join(anyToStringSlice(tls["client_certificate"]), "\n"),
+			OcKey:         strings.Join(anyToStringSlice(tls["client_key"]), "\n"),
+		},
+	}, true
+}
+
 func parseSingBoxWireGuardEndpoint(ep map[string]any) (ParsedProxy, bool) {
 	priv := strVal(ep["private_key"])
 	peers, _ := ep["peers"].([]any)
@@ -1198,6 +2038,10 @@ func parseSingBoxWireGuardEndpoint(ep map[string]any) (ParsedProxy, bool) {
 	if len(addrs) == 0 {
 		addrs = []string{"10.0.0.2/32"}
 	}
+	awgOpts, awgOK := AmneziaOptionsStrict(ep["amnezia"])
+	if !awgOK {
+		return ParsedProxy{}, false
+	}
 	tag := firstNonEmpty(strVal(ep["tag"]), fmt.Sprintf("WG %s:%d", server, port))
 	return ParsedProxy{
 		Name:            tag,
@@ -1207,6 +2051,7 @@ func parseSingBoxWireGuardEndpoint(ep map[string]any) (ParsedProxy, bool) {
 			Server:           server,
 			ServerPort:       port,
 			WgPrivateKey:     priv,
+			WgAmnezia:        awgOpts,
 			WgPeerPublicKey:  strVal(peer["public_key"]),
 			WgPreSharedKey:   strVal(peer["pre_shared_key"]),
 			WgLocalAddresses: addrs,
@@ -1274,6 +2119,13 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	t := strings.ToLower(strings.TrimSpace(strVal(ob["type"])))
 	server := strings.TrimSpace(strVal(ob["server"]))
 	port := intVal(ob["server_port"], 0)
+	realm, hasRealm := ob["realm"].(map[string]any)
+	if t == "hysteria2" && hasRealm {
+		server, port = GatewayAddress(strVal(realm["server_url"]))
+	}
+	if t == "hysteria2" && !hasRealm && port <= 0 {
+		port = Hysteria2DisplayPort(ob["server_ports"])
+	}
 	if port <= 0 && t == "mieru" {
 		port = parseFirstPort(strVal(ob["port_range"]))
 	}
@@ -1303,6 +2155,7 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	switch t {
 	case "vless":
 		cfg.Protocol = "VLESS"
+		cfg.VlessEncryption = strVal(ob["encryption"])
 		cfg.UUID = strVal(ob["uuid"])
 		cfg.Flow = normalizeVlessFlow(strVal(ob["flow"]))
 		cfg.PacketEncoding = firstNonEmpty(strVal(ob["packet_encoding"]), "xudp")
@@ -1323,6 +2176,11 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.TlsEnabled = true
 	case "hysteria2":
 		cfg.Protocol = "HYSTERIA2"
+		cfg.RealmUrl = strVal(realm["server_url"])
+		cfg.RealmId = strVal(realm["realm_id"])
+		cfg.RealmToken = strVal(realm["token"])
+		cfg.RealmStun = anyToStringSlice(realm["stun_servers"])
+		cfg.RealmIpVersion = intVal(realm["ip_version"], 0)
 		cfg.Password = strVal(ob["password"])
 		cfg.UpMbps = intVal(ob["up_mbps"], 0)
 		cfg.DownMbps = intVal(ob["down_mbps"], 0)
@@ -1503,15 +2361,11 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	if trMap, ok := ob["transport"].(map[string]any); ok {
 		cfg.Transport = normalizeTransport(strVal(trMap["type"]))
 		cfg.TransportPath = strVal(trMap["path"])
+		cfg.WsEarlyData = intVal(trMap["max_early_data"], 0)
+		cfg.WsEarlyDataHeader = strVal(trMap["early_data_header_name"])
 		cfg.GrpcServiceName = strVal(trMap["service_name"])
 		cfg.XhttpMode = strVal(trMap["mode"])
-		if ex, exists := trMap["extra"]; exists && ex != nil {
-			if s, ok := ex.(string); ok {
-				cfg.XhttpExtra = strings.TrimSpace(s)
-			} else if rawEx, err := json.Marshal(ex); err == nil {
-				cfg.XhttpExtra = string(rawEx)
-			}
-		}
+		cfg.XhttpExtra = TransportExtra(trMap)
 		if h := strVal(trMap["host"]); h != "" {
 			cfg.TransportHost = h
 		} else if hs := anyToStringSlice(trMap["host"]); len(hs) > 0 {
@@ -1539,6 +2393,8 @@ func applyClashTransport(cfg *topology.ProxyConfig, m map[string]any) {
 	case "ws", "httpupgrade":
 		if wo, ok := m["ws-opts"].(map[string]any); ok {
 			cfg.TransportPath = strVal(wo["path"])
+			cfg.WsEarlyData = intVal(wo["max-early-data"], 0)
+			cfg.WsEarlyDataHeader = strVal(wo["early-data-header-name"])
 			if hdrs, ok := wo["headers"].(map[string]any); ok {
 				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
 			}
@@ -1590,8 +2446,224 @@ func applyClashTransport(cfg *topology.ProxyConfig, m map[string]any) {
 	}
 }
 
-func extractClashXhttpExtra(xo map[string]any) string {
+// TransportExtra keeps explicit Xray extra fields ahead of sibling options.
+func TransportExtra(transport map[string]any) string {
+	extra := make(map[string]any)
+	for _, key := range []string{"downloadSettings", "xmux"} {
+		if value, ok := transport[key]; ok {
+			extra[key] = value
+		}
+	}
+	raw := transport["extra"]
+	if text, ok := raw.(string); ok {
+		if len(extra) == 0 {
+			return text
+		}
+		if err := json.Unmarshal([]byte(text), &raw); err != nil {
+			return text
+		}
+	}
+	if explicit, ok := raw.(map[string]any); ok {
+		for key, value := range explicit {
+			extra[key] = value
+		}
+	}
+	if len(extra) == 0 {
+		return ""
+	}
+	data, _ := json.Marshal(extra)
+	return string(data)
+}
+
+type orderedKeyRule struct {
+	canonical  string
+	keys       []string // ordered highest-to-lowest priority (canonical first)
+	transform  func(any) any
+	failClosed bool // for security booleans: conflicting alias values resolve to false
+}
+
+func normalizeOrderedMapKeys(raw any, rules []orderedKeyRule) any {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return raw
+	}
+	handled := make(map[string]struct{}, len(rules)*2)
+	out := make(map[string]any, len(m))
+	for _, rule := range rules {
+		for _, k := range rule.keys {
+			handled[k] = struct{}{}
+		}
+		if rule.failClosed {
+			var (
+				found    bool
+				hasTrue  bool
+				hasFalse bool
+			)
+			for _, k := range rule.keys {
+				v, exists := m[k]
+				if !exists || v == nil {
+					continue
+				}
+				found = true
+				if boolVal(v) {
+					hasTrue = true
+				} else {
+					hasFalse = true
+				}
+			}
+			if found {
+				// Fail closed on conflicting TLS verification aliases (e.g. allow-insecure: false vs skip-cert-verify: true).
+				out[rule.canonical] = hasTrue && !hasFalse
+			}
+			continue
+		}
+		for _, k := range rule.keys {
+			v, exists := m[k]
+			if !exists || v == nil {
+				continue
+			}
+			if rule.transform != nil {
+				out[rule.canonical] = rule.transform(v)
+			} else {
+				out[rule.canonical] = v
+			}
+			break
+		}
+	}
+	for k, v := range m {
+		if v == nil {
+			continue
+		}
+		if _, isHandled := handled[k]; isHandled {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func normalizeClashXhttpXmux(raw any) any {
+	return normalizeOrderedMapKeys(raw, []orderedKeyRule{
+		{canonical: "maxConcurrency", keys: []string{"maxConcurrency", "max-concurrency"}},
+		{canonical: "maxConnections", keys: []string{"maxConnections", "max-connections"}},
+		{canonical: "cMaxReuseTimes", keys: []string{"cMaxReuseTimes", "c-max-reuse-times"}},
+		{canonical: "hMaxRequestTimes", keys: []string{"hMaxRequestTimes", "h-max-request-times"}},
+		{canonical: "hMaxReusableSecs", keys: []string{"hMaxReusableSecs", "h-max-reusable-secs"}},
+		{canonical: "hKeepAlivePeriod", keys: []string{"hKeepAlivePeriod", "h-keep-alive-period"}},
+	})
+}
+
+func normalizeClashXhttpTLS(raw any) any {
+	return normalizeOrderedMapKeys(raw, []orderedKeyRule{
+		{canonical: "serverName", keys: []string{"serverName", "server-name", "servername", "sni"}},
+		{canonical: "allowInsecure", keys: []string{"allowInsecure", "allow-insecure", "skip-cert-verify"}, failClosed: true},
+		{canonical: "fingerprint", keys: []string{"fingerprint", "client-fingerprint"}},
+		{canonical: "publicKey", keys: []string{"publicKey", "public-key"}},
+		{canonical: "shortId", keys: []string{"shortId", "short-id"}},
+	})
+}
+
+func normalizeClashXhttpInner(raw any) any {
+	return normalizeOrderedMapKeys(raw, []orderedKeyRule{
+		{canonical: "xPaddingBytes", keys: []string{"xPaddingBytes", "x-padding-bytes"}},
+		{canonical: "noGRPCHeader", keys: []string{"noGRPCHeader", "no-grpc-header"}},
+		{canonical: "scMaxEachPostBytes", keys: []string{"scMaxEachPostBytes", "sc-max-each-post-bytes"}},
+		{canonical: "scMinPostsIntervalMs", keys: []string{"scMinPostsIntervalMs", "sc-min-posts-interval-ms"}},
+		{canonical: "xPaddingObfsMode", keys: []string{"xPaddingObfsMode", "x-padding-obfs-mode"}},
+		{canonical: "xPaddingPlacement", keys: []string{"xPaddingPlacement", "x-padding-placement"}},
+		{canonical: "xPaddingKey", keys: []string{"xPaddingKey", "x-padding-key"}},
+		{canonical: "xPaddingHeader", keys: []string{"xPaddingHeader", "x-padding-header"}},
+		{canonical: "uplinkHTTPMethod", keys: []string{"uplinkHTTPMethod", "uplink-http-method"}},
+		{canonical: "xmux", keys: []string{"xmux"}, transform: normalizeClashXhttpXmux},
+	})
+}
+
+func normalizeClashXhttpDownload(raw any) any {
+	normalized, ok := normalizeOrderedMapKeys(raw, []orderedKeyRule{
+		{canonical: "address", keys: []string{"address", "server"}},
+		{canonical: "tlsSettings", keys: []string{"tlsSettings", "tls-settings"}, transform: normalizeClashXhttpTLS},
+		{canonical: "realitySettings", keys: []string{"realitySettings", "reality-settings", "reality-opts"}, transform: normalizeClashXhttpTLS},
+		{canonical: "xhttpSettings", keys: []string{"xhttpSettings", "xhttp-settings", "xhttp-opts"}, transform: normalizeClashXhttpInner},
+		{canonical: "splithttpSettings", keys: []string{"splithttpSettings", "splithttp-settings", "splithttp-opts"}, transform: normalizeClashXhttpInner},
+	}).(map[string]any)
+	if !ok {
+		return raw
+	}
+	// Support Mihomo-style flat TLS flags inside download-settings.
+	if strVal(normalized["security"]) == "" {
+		if _, hasReality := normalized["realitySettings"]; hasReality {
+			normalized["security"] = "reality"
+		} else if boolVal(normalized["tls"]) {
+			normalized["security"] = "tls"
+		}
+	}
+	sec := strings.ToLower(strVal(normalized["security"]))
+	if sec == "tls" || sec == "reality" {
+		targetKey := "tlsSettings"
+		if sec == "reality" {
+			targetKey = "realitySettings"
+		}
+		target, _ := normalized[targetKey].(map[string]any)
+		if target == nil {
+			target = map[string]any{}
+		}
+		copyIfMissing := func(dstKey string, srcKeys ...string) {
+			if _, exists := target[dstKey]; exists {
+				return
+			}
+			for _, sk := range srcKeys {
+				if v, ok := normalized[sk]; ok && v != nil {
+					target[dstKey] = v
+					return
+				}
+			}
+		}
+		copyIfMissing("serverName", "serverName", "server-name", "servername", "sni")
+		// Merge TLS verification flags across both nested tls/reality settings and outer flat fields fail-closed:
+		// any explicit false at either layer enforces strict verification.
+		var found, hasTrue, hasFalse bool
+		if v, exists := target["allowInsecure"]; exists && v != nil {
+			found = true
+			if boolVal(v) {
+				hasTrue = true
+			} else {
+				hasFalse = true
+			}
+		}
+		for _, sk := range []string{"allowInsecure", "allow-insecure", "skip-cert-verify"} {
+			if v, ok := normalized[sk]; ok && v != nil {
+				found = true
+				if boolVal(v) {
+					hasTrue = true
+				} else {
+					hasFalse = true
+				}
+			}
+		}
+		if found {
+			target["allowInsecure"] = hasTrue && !hasFalse
+		}
+		copyIfMissing("fingerprint", "fingerprint", "client-fingerprint")
+		copyIfMissing("alpn", "alpn")
+		if len(target) > 0 {
+			normalized[targetKey] = target
+		}
+	}
+	return normalized
+}
+
+// NormalizeClashXhttpExtra extracts and normalizes Clash/Mihomo xhttp-opts
+// (including kebab-case xmux and download-settings) into Xray camelCase extra JSON.
+func NormalizeClashXhttpExtra(xo map[string]any) string {
 	extra := map[string]any{}
+	if value, found := xo["downloadSettings"]; found && value != nil {
+		extra["downloadSettings"] = normalizeClashXhttpDownload(value)
+	} else if value, found := xo["download-settings"]; found && value != nil {
+		extra["downloadSettings"] = normalizeClashXhttpDownload(value)
+	}
+	if value, found := xo["xmux"]; found && value != nil {
+		extra["xmux"] = normalizeClashXhttpXmux(value)
+	}
 	if v := strVal(xo["x-padding-bytes"]); v != "" {
 		extra["xPaddingBytes"] = v
 	}
@@ -1667,7 +2739,18 @@ func extractClashXhttpExtra(xo map[string]any) string {
 						continue
 					}
 				}
-				extra[k] = v
+				switch k {
+				case "downloadSettings":
+					extra["downloadSettings"] = normalizeClashXhttpDownload(v)
+				case "download-settings":
+					if _, hasCamel := explicitMap["downloadSettings"]; !hasCamel {
+						extra["downloadSettings"] = normalizeClashXhttpDownload(v)
+					}
+				case "xmux":
+					extra["xmux"] = normalizeClashXhttpXmux(v)
+				default:
+					extra[k] = v
+				}
 			}
 		} else if rawFallback != "" && len(extra) == 0 {
 			return rawFallback
@@ -1682,6 +2765,10 @@ func extractClashXhttpExtra(xo map[string]any) string {
 		return ""
 	}
 	return string(rawEx)
+}
+
+func extractClashXhttpExtra(xo map[string]any) string {
+	return NormalizeClashXhttpExtra(xo)
 }
 
 type clashDNSConfig struct {
@@ -1828,18 +2915,6 @@ func resolveClashProxyServerDNS(server string, dnsCfg clashDNSConfig) string {
 		return ns
 	}
 	return dnsCfg.proxyServerDefault
-}
-
-func compileOptionalRegex(expr string) *regexp.Regexp {
-	s := strings.TrimSpace(expr)
-	if s == "" {
-		return nil
-	}
-	re, err := regexp.Compile(s)
-	if err != nil {
-		return nil
-	}
-	return re
 }
 
 func parseDurationSeconds(raw string, def int) int {

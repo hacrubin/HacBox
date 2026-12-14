@@ -923,12 +923,14 @@ class CoreController(
                     )
                 }
                 val (policyGroups, _) = repository.effectivePolicyGroupsForSub(profile.groupId)
+                val allPolicyGroups = repository.allEffectivePolicyGroups()
                 val compiledRes = CoreBridge.compileUrlTestTopology(
                     request = com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
                         activeProfileId = profile.id,
                         activeGroupId = profile.groupId.takeIf { it > 0L } ?: settings.selectedGroupId,
                         profiles = allProfiles,
                         policyGroups = policyGroups,
+                        allPolicyGroups = allPolicyGroups,
                         policyGroupsEnabled = false,
                         serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,
                         defaultUrlTestUrl = settings.urlTestUrl,
@@ -1039,6 +1041,9 @@ class CoreController(
             val policyGroups = if (policyMode) {
                 val (rawPolicyGroups, _) = repository.effectivePolicyGroupsForSub(resolvedActiveGroupId)
                 CoreBridge.applyPolicyGroupOverrides(rawPolicyGroups, overrideJson)
+            } else if (!isDirectMode && (config.protocol == ProxyProtocol.CHAIN || config.detourRef.isNotBlank())) {
+                // Keep PolicyGroupsEnabled=false while supplying scoped groups for explicit pg:<tag> detours.
+                repository.effectivePolicyGroupsForSub(resolvedActiveGroupId).first
             } else {
                 emptyList()
             }
@@ -1065,12 +1070,14 @@ class CoreController(
                         orderIndex = p.orderIndex,
                     )
                 }
+                val allPolicyGroups = repository.allEffectivePolicyGroups()
                 val compiled = CoreBridge.compileTopology(
                     com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
                         activeProfileId = activeProfileId,
                         activeGroupId = resolvedActiveGroupId,
                         profiles = allProfiles,
                         policyGroups = policyGroups,
+                        allPolicyGroups = allPolicyGroups,
                         policyGroupsEnabled = usePolicyGroups,
                         ruleOutbounds = rules.map { it.outbound },
                         serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,

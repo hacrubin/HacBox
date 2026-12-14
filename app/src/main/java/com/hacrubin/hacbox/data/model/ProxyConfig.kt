@@ -24,6 +24,7 @@ enum class ProxyProtocol(val displayName: String, val shortTag: String) {
     TRUSTTUNNEL("TrustTunnel", "TT"),
     MASQUE("MASQUE", "MASQUE"),
     OPENVPN("OpenVPN", "OVPN"),
+    OPENCONNECT("OpenConnect", "OC"),
     SOCKS5("SOCKS", "SOCKS"),
     HTTP("HTTP", "HTTP"),
     CHAIN("Chain", "CHAIN"),
@@ -55,6 +56,24 @@ data class ProxyConfig(
     val grpcServiceName: String = "",
     val xhttpMode: String = "",
     val xhttpExtra: String = "",
+    val vlessEncryption: String = "",
+    val wsEarlyData: Int = 0,
+    val wsEarlyDataHeader: String = "",
+    val wgAmnezia: Map<String, String> = emptyMap(),
+    val realmUrl: String = "",
+    val realmId: String = "",
+    val realmToken: String = "",
+    val realmStun: List<String> = emptyList(),
+    val realmIpVersion: Int = 0,
+    val ocFlavor: String = "",
+    val ocPath: String = "",
+    val ocAuthGroup: String = "",
+    val ocCookie: String = "",
+    val ocNoUdp: Boolean = false,
+    val ocFingerprint: String = "",
+    val ocCa: String = "",
+    val ocCertificate: String = "",
+    val ocKey: String = "",
     // TLS / Reality / uTLS / ECH
     val tlsEnabled: Boolean = false,
     val sni: String = "",
@@ -166,6 +185,9 @@ data class ProxyConfig(
     // Phase 1: Per-node upstream proxy (Clash dialer-proxy compatible) and multi-hop CHAIN profiles
     val detourRef: String = "",
     val chainHops: List<String> = emptyList(),
+    // Subscription provenance (provider name + pre-deduplication node name) for stable refresh identity
+    val sourceProvider: String = "",
+    val sourceName: String = "",
 )
 
 @Serializable

@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/baderror"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -102,22 +103,17 @@ func (d *trackingDialer) DialContext(ctx context.Context, network string, destin
 }
 
 type clientTransport struct {
-	rt            http.RoundTripper
-	closeIdle     func()
-	closeAll      func() error
-	mu            sync.Mutex
-	activeStreams int
-	retired       bool
-}
-
-func (t *clientTransport) acquire() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.retired {
-		return false
-	}
-	t.activeStreams++
-	return true
+	closeOnce             sync.Once
+	maxStreams            int
+	reuse, requests       int
+	maxReuse, maxRequests int
+	expires               time.Time
+	rt                    http.RoundTripper
+	closeIdle             func()
+	closeAll              func() error
+	mu                    sync.Mutex
+	activeStreams         int
+	retired               bool
 }
 
 func (t *clientTransport) release(closeIdle bool) {
@@ -125,14 +121,17 @@ func (t *clientTransport) release(closeIdle bool) {
 	if t.activeStreams > 0 {
 		t.activeStreams--
 	}
+	if !t.retired && t.activeStreams == 0 && t.exhausted() {
+		t.retired = true
+	}
 	shouldRetireClose := t.retired && t.activeStreams == 0
 	shouldIdleClose := !t.retired && t.activeStreams == 0 && closeIdle
 	if shouldIdleClose && t.closeIdle != nil {
 		t.closeIdle()
 	}
 	t.mu.Unlock()
-	if shouldRetireClose && t.closeAll != nil {
-		_ = t.closeAll()
+	if shouldRetireClose {
+		_ = t.shutdown()
 	}
 }
 
@@ -148,26 +147,32 @@ func (t *clientTransport) retire() error {
 	t.mu.Lock()
 	t.retired = true
 	t.mu.Unlock()
+	return t.shutdown()
+}
+
+func (t *clientTransport) shutdown() (err error) {
 	if t.closeAll != nil {
-		return t.closeAll()
+		t.closeOnce.Do(func() { err = t.closeAll() })
 	}
-	return nil
+	return err
 }
 
 type Client struct {
-	ctx          context.Context
-	dialer       N.Dialer
-	serverAddr   M.Socksaddr
-	options      Options
-	tlsConfig    tls.Config
-	hasReality   bool
-	httpVer      string
-	baseURL      url.URL
-	newTransport func() (*clientTransport, error)
-	tr           atomic.Pointer[clientTransport]
-	trMu         sync.Mutex
-	closed       bool
-	closeIdle    atomic.Bool
+	ctx            context.Context
+	dialer         N.Dialer
+	serverAddr     M.Socksaddr
+	options        Options
+	tlsConfig      tls.Config
+	hasReality     bool
+	httpVer        string
+	baseURL        url.URL
+	newTransport   func() (*clientTransport, error)
+	download       *Client
+	pool           []*clientTransport
+	maxConnections int
+	trMu           sync.Mutex
+	closed         bool
+	closeIdle      atomic.Bool
 }
 
 func decideHTTPVersion(tlsConfig tls.Config, hasReality bool) string {
@@ -198,7 +203,11 @@ func decideHTTPVersion(tlsConfig tls.Config, hasReality bool) string {
 	return "2"
 }
 
-func NewClient(
+func NewClient(ctx context.Context, dialer N.Dialer, server M.Socksaddr, options Options, config tls.Config, reality bool) (*Client, error) {
+	return newTransportClient(ctx, log.NewNOPFactory().Logger(), dialer, server, options, config, reality)
+}
+
+func newClient(
 	ctx context.Context,
 	dialer N.Dialer,
 	serverAddr M.Socksaddr,
@@ -206,7 +215,12 @@ func NewClient(
 	tlsConfig tls.Config,
 	hasReality bool,
 ) (*Client, error) {
-	options.ApplyExtra()
+	if options.Download != nil && options.NormalizedMode(hasReality) == ModeStreamOne {
+		return nil, E.New("downloadSettings requires packet-up or stream-up")
+	}
+	if err := options.Xmux.validate(); err != nil {
+		return nil, err
+	}
 	httpVer := decideHTTPVersion(tlsConfig, hasReality)
 
 	var newTransport func() (*clientTransport, error)
@@ -216,7 +230,7 @@ func NewClient(
 			tlsConfig.SetNextProtos([]string{"h3"})
 		}
 		newTransport = func() (*clientTransport, error) {
-			rt, idleFn, closeFn := buildHTTP3Transport(dialer, serverAddr, tlsConfig)
+			rt, idleFn, closeFn := buildHTTP3Transport(dialer, serverAddr, tlsConfig, options.Xmux.keepAlive(0))
 			if rt == nil {
 				return nil, E.New("xhttp HTTP/3 requires with_quic build tag")
 			}
@@ -230,7 +244,7 @@ func NewClient(
 			tracker := newConnTracker()
 			tlsDialer := tls.NewDialer(&trackingDialer{Dialer: dialer, tracker: tracker}, tlsConfig)
 			h2 := &http2.Transport{
-				ReadIdleTimeout:    15 * time.Second,
+				ReadIdleTimeout:    options.Xmux.keepAlive(15 * time.Second),
 				PingTimeout:        5 * time.Second,
 				DisableCompression: true,
 				DialTLSContext: func(dialCtx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
@@ -334,21 +348,11 @@ func NewClient(
 		baseURL:      baseURL,
 		newTransport: newTransport,
 	}
-	client.tr.Store(initTr)
-	return client, nil
-}
-
-func (c *Client) acquireTransport() (*clientTransport, error) {
-	for range 4 {
-		cur := c.tr.Load()
-		if cur == nil || cur.rt == nil {
-			return nil, net.ErrClosed
-		}
-		if cur.acquire() {
-			return cur, nil
-		}
+	if options.Xmux != nil {
+		client.maxConnections = options.Xmux.MaxConnections.Rand()
 	}
-	return nil, net.ErrClosed
+	client.addTransport(initTr)
+	return client, nil
 }
 
 func (c *Client) MultiplexEnabled() bool {
@@ -356,6 +360,9 @@ func (c *Client) MultiplexEnabled() bool {
 }
 
 func (c *Client) SetKeepIdleConnections(keep bool) {
+	if c.download != nil {
+		c.download.SetKeepIdleConnections(keep)
+	}
 	c.closeIdle.Store(!keep)
 	if !keep {
 		c.CloseIdleConnections()
@@ -363,41 +370,29 @@ func (c *Client) SetKeepIdleConnections(keep bool) {
 }
 
 func (c *Client) CloseIdleConnections() {
-	if cur := c.tr.Load(); cur != nil {
-		cur.closeIdleIfUnused()
+	if c.download != nil {
+		c.download.CloseIdleConnections()
+	}
+	c.trMu.Lock()
+	defer c.trMu.Unlock()
+	for _, tr := range c.pool {
+		tr.closeIdleIfUnused()
 	}
 }
 
-// Reset discards the current underlying HTTP transport (closing stale sockets bound to a previous
-// network interface) and installs a fresh usable transport for subsequent requests.
+// Reset closes all transports bound to the previous network interface.
 func (c *Client) Reset() {
-	c.trMu.Lock()
-	if c.closed || c.newTransport == nil {
-		c.trMu.Unlock()
-		return
+	if c.download != nil {
+		c.download.Reset()
 	}
-	next, err := c.newTransport()
-	if err != nil || next == nil {
-		c.trMu.Unlock()
-		c.CloseIdleConnections()
-		return
-	}
-	old := c.tr.Swap(next)
-	c.trMu.Unlock()
-	if old != nil {
-		_ = old.retire()
-	}
+	c.closePool(false)
 }
 
 func (c *Client) Close() error {
-	c.trMu.Lock()
-	c.closed = true
-	old := c.tr.Swap(nil)
-	c.trMu.Unlock()
-	if old != nil {
-		return old.retire()
+	if c.download != nil {
+		_ = c.download.Close()
 	}
-	return nil
+	return c.closePool(true)
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
@@ -471,17 +466,17 @@ func (c *Client) dialStreamUp(
 	keepSession bool,
 ) (net.Conn, error) {
 	sessionID := GenerateSessionID()
-	sessionPath := JoinSessionPath(c.baseURL.Path, sessionID, "")
 
 	pipeReader, pipeWriter := io.Pipe()
 	conn := newSplitConn(c, tr, pipeWriter, cancel, keepSession)
 
-	getReq := c.newRequest(streamCtx, http.MethodGet, sessionPath, nil, false)
-	c.launchDownlink(conn, getReq, handshakeTimeout)
+	if err := c.startDownload(streamCtx, conn, sessionID, handshakeTimeout); err != nil {
+		return nil, err
+	}
 
-	postReq := c.newRequest(streamCtx, c.options.NormalizedUplinkMethod(), sessionPath, pipeReader, true)
+	postReq := c.newRequest(streamCtx, c.options.NormalizedUplinkMethod(), JoinSessionPath(c.baseURL.Path, sessionID, ""), pipeReader, true)
 	go func() {
-		resp, err := tr.rt.RoundTrip(postReq)
+		resp, err := tr.roundTrip(postReq)
 		if err != nil {
 			conn.failUplink(err)
 			return
@@ -504,17 +499,24 @@ func (c *Client) dialPacketUp(
 	keepSession bool,
 ) (net.Conn, error) {
 	sessionID := GenerateSessionID()
-	sessionPath := JoinSessionPath(c.baseURL.Path, sessionID, "")
 
 	maxChunk := c.options.NormalizedMaxEachPostBytes()
 	intervalRange := c.options.NormalizedMinPostsIntervalMs()
 	uploader := newPacketUploader(streamCtx, maxChunk)
 	conn := newSplitConn(c, tr, uploader, cancel, keepSession)
 
-	getReq := c.newRequest(streamCtx, http.MethodGet, sessionPath, nil, false)
-	c.launchDownlink(conn, getReq, handshakeTimeout)
+	if err := c.startDownload(streamCtx, conn, sessionID, handshakeTimeout); err != nil {
+		return nil, err
+	}
 
 	go func() {
+		// Only packet uploads can rotate mid-session. Keep the original lease for the GET.
+		upload := tr
+		defer func() {
+			if upload != tr {
+				upload.release(c.closeIdle.Load() && !keepSession)
+			}
+		}()
 		var (
 			seq       int64
 			lastWrite time.Time
@@ -546,7 +548,18 @@ func (c *Client) dialPacketUp(
 			postReq.GetBody = func() (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(chunk)), nil
 			}
-			resp, err := tr.rt.RoundTrip(postReq)
+			if upload.requestLimitReached() {
+				next, err := c.acquireTransport()
+				if err != nil {
+					conn.failUplink(err)
+					return
+				}
+				if upload != tr {
+					upload.release(c.closeIdle.Load() && !keepSession)
+				}
+				upload = next
+			}
+			resp, err := upload.roundTrip(postReq)
 			if err != nil {
 				conn.failUplink(err)
 				return
@@ -570,7 +583,11 @@ func (c *Client) launchDownlink(conn *splitConn, req *http.Request, handshakeTim
 		conn.cancel()
 	})
 	go func() {
-		resp, err := conn.tr.rt.RoundTrip(req)
+		tr := conn.tr
+		if conn.download != nil {
+			tr = conn.download
+		}
+		resp, err := tr.roundTrip(req)
 		timer.Stop()
 		if err != nil {
 			if timedOut.Load() {
@@ -690,6 +707,7 @@ func (u *packetUploader) Close() error {
 }
 
 type splitConn struct {
+	download    *clientTransport
 	client      *Client
 	tr          *clientTransport
 	writer      io.WriteCloser
@@ -801,6 +819,9 @@ func (c *splitConn) Close() error {
 		c.mu.Unlock()
 		if reader != nil {
 			_ = reader.Close()
+		}
+		if c.download != nil {
+			c.download.release(c.client.closeIdle.Load() && !c.keepSession)
 		}
 		if c.tr != nil {
 			c.tr.release(c.client.closeIdle.Load() && !c.keepSession)

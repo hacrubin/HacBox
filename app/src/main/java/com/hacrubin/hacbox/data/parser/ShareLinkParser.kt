@@ -34,7 +34,9 @@ object ShareLinkParser {
                 lower.startsWith("vmess://") -> parseVmess(line)
                 lower.startsWith("ss://") -> parseShadowsocks(line)
                 lower.startsWith("trojan://") -> parseTrojan(line)
-                lower.startsWith("hysteria2://") || lower.startsWith("hy2://") -> parseHysteria2(line)
+                lower.startsWith("hysteria2://") || lower.startsWith("hy2://") ||
+                    lower.startsWith("hysteria2+realm://") || lower.startsWith("hysteria2+realm+http://") -> parseHysteria2(line)
+                lower.startsWith("openconnect://") -> parseOpenConnectLink(line)
                 lower.startsWith("hysteria://") || lower.startsWith("hy://") -> parseHysteria(line)
                 lower.startsWith("tuic://") -> parseTuic(line)
                 lower.startsWith("anytls://") -> parseAnyTls(line)
@@ -71,10 +73,14 @@ object ShareLinkParser {
         val rawFlow = query["flow"] ?: ""
         val normalizedFlow = if (rawFlow.contains("xtls-rprx-vision", ignoreCase = true)) "xtls-rprx-vision" else rawFlow
 
+        val wsEd = (query["ed"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val wsEh = query["eh"] ?: if (wsEd > 0 && "eh" !in query) "Sec-WebSocket-Protocol" else ""
+
         return ParsedProxy(
             name = name,
             config = ProxyConfig(
                 protocol = ProxyProtocol.VLESS,
+                vlessEncryption = query["encryption"].orEmpty(),
                 server = host,
                 serverPort = port,
                 uuid = uuid,
@@ -82,6 +88,8 @@ object ShareLinkParser {
                 packetEncoding = query["packetEncoding"] ?: "xudp",
                 transport = normalizeTransport(type),
                 transportPath = query["path"] ?: "",
+                wsEarlyData = wsEd,
+                wsEarlyDataHeader = wsEh,
                 transportHost = query["host"] ?: "",
                 grpcServiceName = query["serviceName"] ?: "",
                 xhttpMode = query["mode"] ?: "",
@@ -124,6 +132,15 @@ object ShareLinkParser {
             val alpn = splitCsv(obj.str("alpn"))
             val name = obj.str("ps").orEmpty().ifBlank { fallbackName }.ifBlank { "$server:$port" }
 
+            val wsEd = (obj["ed"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
+            val wsEh = if (obj.containsKey("eh")) {
+                obj["eh"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            } else if (wsEd > 0) {
+                "Sec-WebSocket-Protocol"
+            } else {
+                ""
+            }
+
             return ParsedProxy(
                 name = name,
                 config = ProxyConfig(
@@ -139,6 +156,8 @@ object ShareLinkParser {
                     grpcServiceName = if (net.equals("grpc", true)) path.ifBlank { obj.str("serviceName").orEmpty() } else "",
                     xhttpMode = obj.str("mode").orEmpty(),
                     xhttpExtra = obj.strOrJson("extra").orEmpty(),
+                    wsEarlyData = wsEd,
+                    wsEarlyDataHeader = wsEh,
                     tlsEnabled = tls,
                     sni = sni,
                     alpn = alpn,
@@ -164,6 +183,8 @@ object ShareLinkParser {
             query["tls"]?.equals("tls", true) == true ||
             isTruthy(query["tls"]) ||
             query["security"]?.equals("tls", true) == true
+        val wsEdUri = (query["ed"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val wsEhUri = query["eh"] ?: if (wsEdUri > 0 && "eh" !in query) "Sec-WebSocket-Protocol" else ""
         return ParsedProxy(
             name = name,
             config = ProxyConfig(
@@ -174,6 +195,8 @@ object ShareLinkParser {
                 security = query["encryption"] ?: "auto",
                 transport = normalizeTransport(query["type"] ?: query["net"] ?: query["network"] ?: "tcp"),
                 transportPath = query["path"] ?: "",
+                wsEarlyData = wsEdUri,
+                wsEarlyDataHeader = wsEhUri,
                 transportHost = query["host"] ?: "",
                 grpcServiceName = query["serviceName"] ?: query["service_name"] ?: "",
                 xhttpMode = query["mode"] ?: "",
@@ -269,6 +292,9 @@ object ShareLinkParser {
         val name = uri.fragment.ifBlank { "$host:$port" }
         val security = query["security"]?.lowercase() ?: "tls"
 
+        val wsEd = (query["ed"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val wsEh = query["eh"] ?: if (wsEd > 0 && "eh" !in query) "Sec-WebSocket-Protocol" else ""
+
         return ParsedProxy(
             name = name,
             config = ProxyConfig(
@@ -278,6 +304,8 @@ object ShareLinkParser {
                 password = password,
                 transport = normalizeTransport(query["type"] ?: query["net"] ?: query["network"] ?: "tcp"),
                 transportPath = query["path"] ?: "",
+                wsEarlyData = wsEd,
+                wsEarlyDataHeader = wsEh,
                 transportHost = query["host"] ?: "",
                 grpcServiceName = query["serviceName"] ?: "",
                 xhttpMode = query["mode"] ?: "",
@@ -296,6 +324,12 @@ object ShareLinkParser {
         )
     }
 
+    private fun validHysteriaPort(entry: String): Boolean {
+        val first = entry.substringBefore('-').toIntOrNull() ?: return false
+        val last = entry.substringAfter('-').toIntOrNull() ?: return false
+        return first in 1..65535 && last in first..65535
+    }
+
     private fun parseHysteria2(link: String): ParsedProxy? {
         val normalized = if (link.startsWith("hy2://", true)) {
             "hysteria2://" + link.substring(6)
@@ -305,27 +339,51 @@ object ShareLinkParser {
         // Handle port-hopping authorities such as hy2://pass@host:20000-50000/?sni=... or host:443,20000-50000
         val uri = parseUri(normalized, normalizePortRange = true) ?: return null
         val host = uri.host
-        val port = if (uri.port > 0) uri.port else 443
+        val realm = uri.scheme.startsWith("hysteria2+realm")
+        val http = uri.scheme.endsWith("+http")
+        val realmId = if (realm) percentDecode(uri.rawPath.removePrefix("/")) else ""
+        if (realm && realmId.isBlank()) return null
+        val gateway = normalized.substringAfter("://").substringBefore('?').substringBefore('#')
+            .substringAfterLast('@').substringBefore('/')
+        val port = if (uri.port > 0) uri.port else if (http) 80 else 443
+        // Keep the full authority list. parseUri returns only the first port for display.
+        val hopping = gateway.substringAfterLast(']').substringAfterLast(':', "")
+            .takeIf { !realm && (',' in it || '-' in it) }
+        if (hopping != null && !hopping.split(',').all(::validHysteriaPort)) return null
         val password = percentDecode(uri.rawUserInfo)
         val query = parseQuery(uri.rawQuery)
+        val multiQuery = parseQueryMulti(uri.rawQuery)
         val name = uri.fragment.ifBlank { "$host:$port" }
 
+        val hasPin = multiQuery.any { (k, vals) ->
+            k.equals("pinsha256", ignoreCase = true) && vals.any { it.isNotBlank() }
+        }
+        if (hasPin) {
+            // Full X.509 DER certificate pinSHA256 is not natively supported by sing-box TLS.
+            // Reject explicitly instead of silently dropping the certificate pin.
+            return null
+        }
         return ParsedProxy(
             name = name,
             config = ProxyConfig(
                 protocol = ProxyProtocol.HYSTERIA2,
                 server = host,
                 serverPort = port,
-                password = password,
+                password = if (realm) query["auth"].orEmpty() else password,
+                realmId = realmId,
+                realmUrl = if (realm) (if (http) "http://" else "https://") + gateway else "",
+                realmToken = if (realm) password else "",
+                realmStun = if (realm) multiQuery["stun"].orEmpty() else emptyList(),
+                realmIpVersion = (query["ip_version"]?.toIntOrNull() ?: 0).coerceAtLeast(0),
                 tlsEnabled = true,
-                sni = query["sni"] ?: host,
+                sni = query["sni"] ?: query["peer"] ?: if (realm) "" else host,
                 alpn = splitCsv(query["alpn"]),
                 allowInsecure = resolveAllowInsecure(query["insecure"], query["allowInsecure"], query["allow_insecure"], query["skip-cert-verify"]),
                 obfsType = query["obfs"] ?: "",
                 obfsPassword = query["obfs-password"] ?: "",
                 upMbps = parseMbps(query["upmbps"] ?: query["up"], 0),
                 downMbps = parseMbps(query["downmbps"] ?: query["down"], 0),
-                serverPorts = splitCsv(query["mport"] ?: query["ports"]),
+                serverPorts = splitCsv(query["mport"] ?: query["ports"] ?: hopping),
                 hopInterval = query["hop-interval"] ?: query["hop_interval"] ?: "",
             ),
         )
@@ -522,6 +580,22 @@ object ShareLinkParser {
         )
     }
 
+    private fun parseAmneziaJson(raw: String): Map<String, String>? {
+        val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+        val seen = hashSetOf<String>()
+        val out = linkedMapOf<String, String>()
+        for ((rawKey, el) in obj) {
+            val k = rawKey.trim().lowercase()
+            if (k.isEmpty()) continue
+            if (!seen.add(k)) return null
+            if (el is kotlinx.serialization.json.JsonNull) continue
+            val prim = el as? JsonPrimitive ?: return null
+            val v = prim.content.trim()
+            if (v.isNotEmpty()) out[k] = v
+        }
+        return out.takeIf { it.isNotEmpty() }
+    }
+
     private fun parseWireGuard(link: String): ParsedProxy? {
         val normalized = if (link.startsWith("wg://", true)) {
             "wireguard://" + link.substring(5)
@@ -536,6 +610,9 @@ object ShareLinkParser {
         val name = uri.fragment.ifBlank { "WG $host:$port" }
         val addresses = splitCsv(query["address"]).ifEmpty { listOf("10.0.0.2/32") }
         val reserved = splitCsv(query["reserved"]).mapNotNull { it.toIntOrNull() }
+        val wgAmnezia = query["amnezia"]?.takeIf { it.isNotBlank() }?.let { raw ->
+            parseAmneziaJson(raw) ?: return null
+        }.orEmpty()
 
         return ParsedProxy(
             name = name,
@@ -544,6 +621,7 @@ object ShareLinkParser {
                 server = host,
                 serverPort = port,
                 wgPrivateKey = privateKey,
+                wgAmnezia = wgAmnezia,
                 wgPeerPublicKey = query["publickey"] ?: query["public_key"] ?: "",
                 wgPreSharedKey = query["presharedkey"] ?: query["pre_shared_key"] ?: "",
                 wgLocalAddresses = addresses,
@@ -1572,6 +1650,30 @@ object ShareLinkParser {
         )
     }
 
+    private fun parseOpenConnectLink(link: String): ParsedProxy? {
+        val uri = parseUri(link) ?: return null
+        val query = parseQuery(uri.rawQuery)
+        return ParsedProxy(
+            name = uri.fragment.ifBlank { "OpenConnect ${uri.host}" },
+            config = ProxyConfig(
+                protocol = ProxyProtocol.OPENCONNECT,
+                server = uri.host,
+                serverPort = uri.port.takeIf { it > 0 } ?: 443,
+                username = percentDecode(uri.rawUserInfo.substringBefore(':')),
+                password = percentDecode(uri.rawUserInfo.substringAfter(':', "")),
+                ocPath = if (uri.rawPath == "/") "" else uri.rawPath,
+                ocFlavor = query["flavor"] ?: "anyconnect",
+                ocAuthGroup = query["auth_group"].orEmpty(),
+                ocCookie = query["cookie"].orEmpty(),
+                ocNoUdp = query["no_udp"] == "1",
+                ocFingerprint = query["fingerprint"].orEmpty(),
+                ocCa = query["ca"].orEmpty(),
+                sni = query["sni"].orEmpty(),
+                allowInsecure = query["insecure"] == "1",
+            ),
+        )
+    }
+
     private fun parseOpenVpnLink(link: String): ParsedProxy? {
         val uri = parseUri(link) ?: return null
         val host = uri.host
@@ -1632,7 +1734,7 @@ object ShareLinkParser {
         return when (config.protocol) {
             ProxyProtocol.VLESS -> {
                 val params = linkedMapOf<String, String>()
-                params["encryption"] = "none"
+                params["encryption"] = config.vlessEncryption.ifBlank { "none" }
                 params["type"] = config.transport
                 if (config.flow.isNotBlank()) params["flow"] = config.flow
                 if (config.realityEnabled) {
@@ -1648,6 +1750,10 @@ object ShareLinkParser {
                 if (config.utlsFingerprint.isNotBlank()) params["fp"] = config.utlsFingerprint
                 if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.transportPath.isNotBlank()) params["path"] = config.transportPath
+                if (config.transport == "ws" && config.wsEarlyData > 0) {
+                    params["ed"] = config.wsEarlyData.toString()
+                    params["eh"] = config.wsEarlyDataHeader
+                }
                 if (config.transportHost.isNotBlank()) params["host"] = config.transportHost
                 if (config.grpcServiceName.isNotBlank()) params["serviceName"] = config.grpcServiceName
                 if (config.transport.equals("xhttp", true) && config.xhttpMode.isNotBlank()) params["mode"] = config.xhttpMode
@@ -1680,6 +1786,9 @@ object ShareLinkParser {
                         if (config.realityShortId.isNotBlank()) {
                             append(""","sid":"${escapeJson(config.realityShortId)}"""")
                         }
+                    }
+                    if (config.transport == "ws" && config.wsEarlyData > 0) {
+                        append(""","ed":${config.wsEarlyData},"eh":"${escapeJson(config.wsEarlyDataHeader)}"""")
                     }
                     if (config.alpn.isNotEmpty()) {
                         append(""","alpn":"${escapeJson(config.alpn.joinToString(","))}"""")
@@ -1719,6 +1828,10 @@ object ShareLinkParser {
                 if (config.utlsFingerprint.isNotBlank()) params["fp"] = config.utlsFingerprint
                 if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.transportPath.isNotBlank()) params["path"] = config.transportPath
+                if (config.transport == "ws" && config.wsEarlyData > 0) {
+                    params["ed"] = config.wsEarlyData.toString()
+                    params["eh"] = config.wsEarlyDataHeader
+                }
                 if (config.transportHost.isNotBlank()) params["host"] = config.transportHost
                 if (config.grpcServiceName.isNotBlank()) params["serviceName"] = config.grpcServiceName
                 if (config.transport.equals("xhttp", true)) {
@@ -1731,11 +1844,24 @@ object ShareLinkParser {
             }
             ProxyProtocol.HYSTERIA2 -> {
                 val params = linkedMapOf<String, String>()
+                if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.sni.isNotBlank()) params["sni"] = config.sni
                 if (config.allowInsecure) params["insecure"] = "1"
                 if (config.obfsType.isNotBlank()) {
                     params["obfs"] = config.obfsType
                     params["obfs-password"] = config.obfsPassword
+                }
+                if (config.realmUrl.isNotBlank()) {
+                    val norm = SingBoxConfigBuilder.normalizeRealmUrl(config.realmUrl)
+                    if (norm == null || norm.path.trim('/').isNotEmpty() || config.realmId.isBlank()) {
+                        return ""
+                    }
+                    val scheme = if (norm.scheme == "http") "hysteria2+realm+http" else "hysteria2+realm"
+                    params["auth"] = config.password
+                    if (config.realmIpVersion > 0) params["ip_version"] = config.realmIpVersion.toString()
+                    val stun = config.realmStun.joinToString("") { "&stun=${encodeUrl(it)}" }
+                    return "$scheme://${encodeUrl(config.realmToken)}@${norm.authority}/" +
+                        "${encodeUrl(config.realmId)}?${buildQuery(params)}$stun#$frag"
                 }
                 if (config.serverPorts.isNotEmpty()) params["mport"] = config.serverPorts.joinToString(",")
                 if (config.hopInterval.isNotBlank()) params["hop-interval"] = config.hopInterval
@@ -1818,6 +1944,9 @@ object ShareLinkParser {
             ProxyProtocol.WIREGUARD -> {
                 val params = linkedMapOf<String, String>()
                 params["publickey"] = config.wgPeerPublicKey
+                if (config.wgAmnezia.isNotEmpty()) {
+                    params["amnezia"] = JsonObject(config.wgAmnezia.mapValues { JsonPrimitive(it.value) }).toString()
+                }
                 if (config.wgPreSharedKey.isNotBlank()) params["presharedkey"] = config.wgPreSharedKey
                 params["address"] = config.wgLocalAddresses.joinToString(",")
                 params["mtu"] = config.wgMtu.toString()
@@ -1914,6 +2043,25 @@ object ShareLinkParser {
                 if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
                 if (config.allowInsecure) params["insecure"] = "1"
                 "masque://$host:${config.serverPort}?${buildQuery(params)}#$frag"
+            }
+            ProxyProtocol.OPENCONNECT -> {
+                if (config.ocKey.isNotBlank() || config.ocCertificate.isNotBlank() || config.ocCookie.isNotBlank()) return ""
+                val params = linkedMapOf("flavor" to config.ocFlavor.ifBlank { "anyconnect" })
+                if (config.ocAuthGroup.isNotBlank()) params["auth_group"] = config.ocAuthGroup
+                if (config.ocNoUdp) params["no_udp"] = "1"
+                if (config.ocFingerprint.isNotBlank()) params["fingerprint"] = config.ocFingerprint
+                if (config.ocCa.isNotBlank()) params["ca"] = config.ocCa
+                if (config.sni.isNotBlank()) params["sni"] = config.sni
+                if (config.allowInsecure) params["insecure"] = "1"
+                val auth = if (config.username.isNotBlank() || config.password.isNotBlank()) {
+                    "${encodeUrl(config.username)}:${encodeUrl(config.password)}@"
+                } else {
+                    ""
+                }
+                val trimmedPath = config.ocPath.trimStart('/')
+                val path = if (trimmedPath.isNotEmpty()) "/$trimmedPath" else ""
+                val qs = buildQuery(params).let { if (it.isNotEmpty()) "?$it" else "" }
+                "openconnect://$auth$host:${config.serverPort}$path$qs#$frag"
             }
             ProxyProtocol.OPENVPN -> {
                 fun b64u(s: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray(Charsets.UTF_8))
@@ -2046,6 +2194,7 @@ object ShareLinkParser {
     private data class ParsedUri(
         val scheme: String,
         val rawUserInfo: String,
+        val rawPath: String,
         val host: String,
         val port: Int,
         val rawQuery: String,
@@ -2083,6 +2232,7 @@ object ShareLinkParser {
         return ParsedUri(
             scheme = scheme,
             rawUserInfo = rawUserInfo,
+            rawPath = hostPortAndPath.removePrefix(authorityHostPort),
             host = host,
             port = port,
             rawQuery = rawQuery,

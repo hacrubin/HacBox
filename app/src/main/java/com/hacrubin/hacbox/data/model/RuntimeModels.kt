@@ -121,6 +121,7 @@ data class TopologyCompileRequestDto(
     val activeGroupId: Long,
     val profiles: List<TopologyProfileInputDto>,
     val policyGroups: List<PolicyGroupDto> = emptyList(),
+    val allPolicyGroups: List<PolicyGroupDto> = emptyList(),
     val policyGroupsEnabled: Boolean = false,
     val ruleOutbounds: List<String> = emptyList(),
     val serverDomainStrategy: String = "",
@@ -149,6 +150,7 @@ data class ParsedFullProxyDto(
     val name: String = "",
     val config: ProxyConfig = ProxyConfig(),
     val dialerProxyName: String = "",
+    val dialerProxyIndex: Int? = null,
     val providerName: String = "",
 )
 
@@ -178,10 +180,12 @@ data class ParsedFullPolicyGroupDto(
     val tag: String = "",
     val type: String = "selector",
     val members: List<String> = emptyList(),
+    val providerMemberIndices: List<Int> = emptyList(),
     val useProviders: List<String> = emptyList(),
     val includeAllNodes: Boolean = false,
     val includeRegex: String = "",
     val excludeRegex: String = "",
+    val matchedDynamicNodes: List<String> = emptyList(),
     val url: String = "",
     val intervalSec: Int = 0,
     val toleranceMs: Int = 0,
@@ -215,6 +219,8 @@ data class FullSubscriptionBundleDto(
     val finalOutbound: String = "",
     val warnings: List<String> = emptyList(),
     val providerFetchFailures: List<String> = emptyList(),
+    val validatedByCore: Boolean = false,
+    val dependencyError: String = "",
 ) {
     val hasFullConfig: Boolean
         get() = policyGroups.isNotEmpty() || rules.isNotEmpty() || hosts.isNotEmpty() || proxyProviders.isNotEmpty()

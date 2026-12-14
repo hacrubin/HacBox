@@ -150,7 +150,7 @@ func newContextWithDirectIPv6Gate(enableAdaptiveDirectIPv6 bool) (context.Contex
 		ctx,
 		tunInboundRegistry{include.InboundRegistry()},
 		outboundRegistry,
-		include.EndpointRegistry(),
+		outboundgroup.NewEndpointRegistry(),
 		dnsRegistry,
 		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),
@@ -617,8 +617,42 @@ func ParseFullSubscriptionWithProvidersJson(rawContent string, proxyPort int32, 
 	if err != nil {
 		return "", err
 	}
+	if err := subscription.ValidateBundleFilters(bundle); err != nil {
+		return "", fmt.Errorf("validation failed: %w", err)
+	}
 	if len(bundle.ProxyProviders) > 0 {
 		subscription.FetchAndMergeProxyProviders(context.Background(), bundle, int(proxyPort), userAgent)
+	}
+	valErr := subscription.ValidateBundleDependencies(bundle)
+	if len(bundle.ProviderFetchFailures) == 0 && valErr != nil {
+		return "", fmt.Errorf("validation failed: %w", valErr)
+	}
+	if valErr != nil {
+		bundle.DependencyError = valErr.Error()
+	}
+	subscription.PopulateDynamicGroupMatches(bundle)
+	bundle.ValidatedByCore = true
+	// Ensure JSON arrays serialize as [] rather than null for strict Kotlin non-null DTO lists.
+	if bundle.Proxies == nil {
+		bundle.Proxies = []subscription.ParsedProxy{}
+	}
+	if bundle.ProxyProviders == nil {
+		bundle.ProxyProviders = []subscription.ProxyProviderSpec{}
+	}
+	if bundle.PolicyGroups == nil {
+		bundle.PolicyGroups = []subscription.ParsedPolicyGroup{}
+	}
+	if bundle.RuleProviders == nil {
+		bundle.RuleProviders = []subscription.RuleProviderSpec{}
+	}
+	if bundle.Rules == nil {
+		bundle.Rules = []subscription.ParsedRule{}
+	}
+	if bundle.Warnings == nil {
+		bundle.Warnings = []string{}
+	}
+	if bundle.ProviderFetchFailures == nil {
+		bundle.ProviderFetchFailures = []string{}
 	}
 	raw, err := json.Marshal(bundle)
 	if err != nil {

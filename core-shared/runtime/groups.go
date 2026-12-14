@@ -247,7 +247,16 @@ func refreshAutoGroups(om adapter.OutboundManager, history *urltest.HistoryStora
 	}
 }
 
-var errProbeNoRedirect = errors.New("no redirect")
+// ProbeStatusOK checks the response promised by connectivity-check URLs.
+// Other targets are user-defined latency probes and may intentionally redirect.
+func ProbeStatusOK(path string, status int) bool {
+	switch path {
+	case "/generate_204", "/gen_204":
+		return status == http.StatusNoContent
+	default:
+		return status >= 200 && status < 400
+	}
+}
 
 func probeDialerBounded(parentCtx context.Context, boxCtx context.Context, testURL string, dialer N.Dialer, timeout time.Duration) (uint16, error) {
 	probeCtx, cancel := context.WithTimeout(parentCtx, timeout)
@@ -272,6 +281,125 @@ func probeDialerBounded(parentCtx context.Context, boxCtx context.Context, testU
 // compactURLTest performs a single-packet-ClientHello URLTest probe (classic X25519/P-256/P-384
 // curves instead of Go 1.24+ X25519MLKEM768 ~1750B ClientHello that exceeds 1460B TCP MSS and
 // stalls on PMTU/NAT/middlebox-constrained Wi-Fi or cellular paths).
+// WaitForEndpoint waits for OpenConnect's asynchronous login before a cold-start probe.
+// It unwraps nested policy groups and, when managers are available in ctx, also follows detour dependencies.
+func WaitForEndpoint(ctx context.Context, dialer N.Dialer) error {
+	return WaitForEndpointWithManagers(
+		ctx,
+		dialer,
+		service.FromContext[adapter.OutboundManager](ctx),
+		service.FromContext[adapter.EndpointManager](ctx),
+	)
+}
+
+// WaitForEndpointWithManagers waits for any OpenConnect endpoint reached directly,
+// through nested policy groups, or via outbound detour dependencies.
+func WaitForEndpointWithManagers(
+	ctx context.Context,
+	dialer N.Dialer,
+	om adapter.OutboundManager,
+	em adapter.EndpointManager,
+) error {
+	endpoints := collectOpenConnectEndpoints(dialer, om, em)
+	for _, ep := range endpoints {
+		if err := waitSingleOpenConnect(ctx, ep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func waitSingleOpenConnect(ctx context.Context, ep adapter.OpenConnectEndpoint) error {
+	for {
+		updated := ep.StatusUpdated()
+		status := ep.OpenConnectStatus()
+		switch status.State {
+		case adapter.OpenConnectStateConnected:
+			return nil
+		case adapter.OpenConnectStateAuthPending:
+			return errors.New("OpenConnect requires interactive authentication")
+		case adapter.OpenConnectStateError:
+			return errors.New("OpenConnect login failed")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-updated:
+		}
+	}
+}
+
+func collectOpenConnectEndpoints(
+	dialer N.Dialer,
+	om adapter.OutboundManager,
+	em adapter.EndpointManager,
+) []adapter.OpenConnectEndpoint {
+	if dialer == nil {
+		return nil
+	}
+	visited := make(map[string]struct{})
+	seenPtr := make(map[any]struct{})
+	queue := []N.Dialer{dialer}
+	var endpoints []adapter.OpenConnectEndpoint
+	enqueue := func(d N.Dialer) {
+		if d == nil {
+			return
+		}
+		if ob, ok := d.(adapter.Outbound); ok {
+			if tag := ob.Tag(); tag != "" {
+				if _, seen := visited[tag]; seen {
+					return
+				}
+				visited[tag] = struct{}{}
+			}
+		} else {
+			if _, seen := seenPtr[d]; seen {
+				return
+			}
+			seenPtr[d] = struct{}{}
+		}
+		queue = append(queue, d)
+	}
+	if ob, ok := dialer.(adapter.Outbound); ok {
+		if tag := ob.Tag(); tag != "" {
+			visited[tag] = struct{}{}
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if ep, ok := cur.(adapter.OpenConnectEndpoint); ok {
+			endpoints = append(endpoints, ep)
+		}
+		if group, ok := cur.(adapter.OutboundGroup); ok {
+			enqueue(group.Selected(N.NetworkTCP))
+			continue
+		}
+		if ob, ok := cur.(adapter.Outbound); ok {
+			for _, depTag := range ob.Dependencies() {
+				if depTag == "" {
+					continue
+				}
+				if _, seen := visited[depTag]; seen {
+					continue
+				}
+				if em != nil {
+					if ep, found := em.Get(depTag); found && ep != nil {
+						enqueue(ep)
+						continue
+					}
+				}
+				if om != nil {
+					if nextOb, found := om.Outbound(depTag); found && nextOb != nil {
+						enqueue(nextOb)
+					}
+				}
+			}
+		}
+	}
+	return endpoints
+}
+
 func compactURLTest(ctx context.Context, boxCtx context.Context, rawURL string, dialer N.Dialer) (uint16, error) {
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
@@ -287,6 +415,14 @@ func compactURLTest(ctx context.Context, boxCtx context.Context, rawURL string, 
 	}
 	tr := &http.Transport{
 		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			if err := WaitForEndpointWithManagers(
+				dialCtx,
+				dialer,
+				service.FromContext[adapter.OutboundManager](tlsCtx),
+				service.FromContext[adapter.EndpointManager](tlsCtx),
+			); err != nil {
+				return nil, err
+			}
 			return dialer.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
 		},
 		TLSClientConfig: &tls.Config{
@@ -305,7 +441,7 @@ func compactURLTest(ctx context.Context, boxCtx context.Context, rawURL string, 
 	client := &http.Client{
 		Transport: tr,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return errProbeNoRedirect
+			return http.ErrUseLastResponse
 		},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -315,12 +451,15 @@ func compactURLTest(ctx context.Context, boxCtx context.Context, rawURL string, 
 	req.Header.Set("User-Agent", "curl/8.0")
 	start := time.Now()
 	resp, err := client.Do(req)
-	if err != nil && !errors.Is(err, errProbeNoRedirect) {
+	if err != nil {
 		return 0, err
 	}
 	if resp != nil && resp.Body != nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+	}
+	if !ProbeStatusOK(req.URL.Path, resp.StatusCode) {
+		return 0, fmt.Errorf("HTTP response: unexpected status %d", resp.StatusCode)
 	}
 	ms := int(time.Since(start) / time.Millisecond)
 	if ms < 1 {
@@ -630,6 +769,9 @@ func HttpGetViaOutbound(parentCtx context.Context, instance *box.Box, outboundTa
 			port, err := strconv.Atoi(portStr)
 			if err != nil || port <= 0 || port > 65535 {
 				return nil, fmt.Errorf("invalid port: %s", portStr)
+			}
+			if err := WaitForEndpointWithManagers(dialCtx, dialer, instance.Outbound(), instance.Endpoint()); err != nil {
+				return nil, err
 			}
 			return dialer.DialContext(dialCtx, N.NetworkTCP, M.ParseSocksaddrHostPort(host, uint16(port)))
 		},

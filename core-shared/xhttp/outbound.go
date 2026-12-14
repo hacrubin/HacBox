@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/vless"
 	"github.com/sagernet/sing-box/protocol/vmess"
 	trojantransport "github.com/sagernet/sing-box/transport/trojan"
+	"github.com/sagernet/sing-box/transport/v2ray"
 	singvmess "github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing-vmess/packetaddr"
 	singvless "github.com/sagernet/sing-vmess/vless"
@@ -32,7 +33,7 @@ import (
 )
 
 // RegisterOutbounds augments VLESS, VMess, and Trojan outbound registrations with native XHTTP transport support.
-// Non-XHTTP configs delegate directly to upstream sing-box outbound constructors with zero behavior change.
+// Standard transports stay on the upstream constructors unless VLESS Encryption is requested.
 func RegisterOutbounds(registry *outbound.Registry) {
 	outbound.Register[ExtendedVLESSOptions](registry, C.TypeVLESS, NewVLESSOutbound)
 	outbound.Register[ExtendedVMessOptions](registry, C.TypeVMess, NewVMessOutbound)
@@ -58,7 +59,9 @@ func (o *ExtendedTransportOptions) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		xopts.Type = TransportTypeXHTTP
-		xopts.ApplyExtra()
+		if err := xopts.ApplyExtra(); err != nil {
+			return E.Cause(err, "invalid XHTTP extra")
+		}
 		o.XHTTP = &xopts
 		return nil
 	}
@@ -84,7 +87,8 @@ func (o ExtendedTransportOptions) MarshalJSON() ([]byte, error) {
 
 type ExtendedVLESSOptions struct {
 	option.VLESSOutboundOptions
-	Transport *ExtendedTransportOptions `json:"transport,omitempty"`
+	Encryption string                    `json:"encryption,omitempty"`
+	Transport  *ExtendedTransportOptions `json:"transport,omitempty"`
 }
 
 func NewVLESSOutbound(
@@ -94,7 +98,12 @@ func NewVLESSOutbound(
 	tag string,
 	options ExtendedVLESSOptions,
 ) (adapter.Outbound, error) {
-	if options.Transport == nil || options.Transport.XHTTP == nil {
+	enc, err := newVLESSEncryption(options.Encryption)
+	if err != nil {
+		return nil, err
+	}
+	isXHTTP := options.Transport != nil && options.Transport.XHTTP != nil
+	if !isXHTTP && enc == nil {
 		std := options.VLESSOutboundOptions
 		if options.Transport != nil {
 			std.Transport = options.Transport.Standard
@@ -102,7 +111,10 @@ func NewVLESSOutbound(
 		return vless.NewOutbound(ctx, router, logger, tag, std)
 	}
 
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+	if enc != nil && !isXHTTP && options.Flow != "" {
+		return nil, E.New("VLESS Encryption cannot use XTLS Vision with this transport")
+	}
+	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain() || options.Transport.downloadIsDomain())
 	if err != nil {
 		return nil, err
 	}
@@ -121,15 +133,23 @@ func NewVLESSOutbound(
 		}
 	}
 	serverAddr := options.ServerOptions.Build()
-	tr, err := NewClient(ctx, outboundDialer, serverAddr, *options.Transport.XHTTP, tlsConfig, hasReality)
+	var tr adapter.V2RayClientTransport
+	switch {
+	case isXHTTP:
+		tr, err = newTransportClient(ctx, logger, outboundDialer, serverAddr, *options.Transport.XHTTP, tlsConfig, hasReality)
+	case options.Transport != nil && options.Transport.Standard != nil:
+		tr, err = v2ray.NewClientTransport(ctx, outboundDialer, serverAddr, *options.Transport.Standard, tlsConfig)
+	default:
+		tr = &tcpTransport{dialer: outboundDialer, server: serverAddr, tlsConfig: tlsConfig}
+	}
 	if err != nil {
-		return nil, E.Cause(err, "create client transport: xhttp")
+		return nil, E.Cause(err, "create VLESS transport")
 	}
 
-	out := &vlessXHTTPOutbound{
+	out := &vlessOutbound{
 		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeVLESS, tag, options.Network.Build(), options.DialerOptions),
 		logger:    logger,
-		transport: tr,
+		transport: &vlessTransport{V2RayClientTransport: tr, encryption: enc},
 	}
 	if options.PacketEncoding == nil {
 		out.xudp = true
@@ -149,69 +169,69 @@ func NewVLESSOutbound(
 	if err != nil {
 		return nil, err
 	}
-	out.multiplexDialer, err = mux.NewClientWithOptions((*vlessXHTTPDialer)(out), logger, common.PtrValueOrDefault(options.Multiplex))
+	out.multiplexDialer, err = mux.NewClientWithOptions((*vlessDialer)(out), logger, common.PtrValueOrDefault(options.Multiplex))
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-type vlessXHTTPOutbound struct {
+type vlessOutbound struct {
 	outbound.Adapter
 	logger          logger.ContextLogger
 	client          *singvless.Client
-	transport       *Client
+	transport       *vlessTransport
 	multiplexDialer *mux.Client
 	packetAddr      bool
 	xudp            bool
 }
 
 var (
-	_ adapter.OutboundWithMultiplex   = (*vlessXHTTPOutbound)(nil)
-	_ adapter.InterfaceUpdateListener = (*vlessXHTTPOutbound)(nil)
-	_ adapter.IdleConnectionKeeper    = (*vlessXHTTPOutbound)(nil)
+	_ adapter.OutboundWithMultiplex   = (*vlessOutbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*vlessOutbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*vlessOutbound)(nil)
 )
 
-func (h *vlessXHTTPOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (h *vlessOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if h.multiplexDialer != nil {
 		return h.multiplexDialer.DialContext(ctx, network, destination)
 	}
-	return (*vlessXHTTPDialer)(h).DialContext(ctx, network, destination)
+	return (*vlessDialer)(h).DialContext(ctx, network, destination)
 }
 
-func (h *vlessXHTTPOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+func (h *vlessOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if h.multiplexDialer != nil {
 		return h.multiplexDialer.ListenPacket(ctx, destination)
 	}
-	return (*vlessXHTTPDialer)(h).ListenPacket(ctx, destination)
+	return (*vlessDialer)(h).ListenPacket(ctx, destination)
 }
 
-func (h *vlessXHTTPOutbound) MultiplexEnabled() bool {
+func (h *vlessOutbound) MultiplexEnabled() bool {
 	return h.multiplexDialer != nil || h.transport.MultiplexEnabled()
 }
 
-func (h *vlessXHTTPOutbound) InterfaceUpdated(_ context.Context) {
+func (h *vlessOutbound) InterfaceUpdated(_ context.Context) {
 	h.transport.Reset()
 	if h.multiplexDialer != nil {
 		h.multiplexDialer.Reset()
 	}
 }
 
-func (h *vlessXHTTPOutbound) SetKeepIdleConnections(keep bool) {
+func (h *vlessOutbound) SetKeepIdleConnections(keep bool) {
 	h.transport.SetKeepIdleConnections(keep)
 	if h.multiplexDialer != nil {
 		h.multiplexDialer.SetKeepIdleConnections(keep)
 	}
 }
 
-func (h *vlessXHTTPOutbound) CloseIdleConnections() {
+func (h *vlessOutbound) CloseIdleConnections() {
 	h.transport.CloseIdleConnections()
 	if h.multiplexDialer != nil {
 		h.multiplexDialer.CloseIdleConnections()
 	}
 }
 
-func (h *vlessXHTTPOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+func (h *vlessOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
@@ -222,9 +242,9 @@ func (h *vlessXHTTPOutbound) Start(stage adapter.StartStage, scope *adapter.Scop
 	return nil
 }
 
-type vlessXHTTPDialer vlessXHTTPOutbound
+type vlessDialer vlessOutbound
 
-func (h *vlessXHTTPDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (h *vlessDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
@@ -258,7 +278,7 @@ func (h *vlessXHTTPDialer) DialContext(ctx context.Context, network string, dest
 	}
 }
 
-func (h *vlessXHTTPDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
@@ -306,7 +326,7 @@ func NewVMessOutbound(
 		return vmess.NewOutbound(ctx, router, logger, tag, std)
 	}
 
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain() || options.Transport.downloadIsDomain())
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +344,7 @@ func NewVMessOutbound(
 			return nil, err
 		}
 	}
-	tr, err := NewClient(ctx, outboundDialer, options.ServerOptions.Build(), *options.Transport.XHTTP, tlsConfig, hasReality)
+	tr, err := newTransportClient(ctx, logger, outboundDialer, options.ServerOptions.Build(), *options.Transport.XHTTP, tlsConfig, hasReality)
 	if err != nil {
 		return nil, E.Cause(err, "create client transport: xhttp")
 	}
@@ -496,7 +516,7 @@ func NewTrojanOutbound(
 		return trojan.NewOutbound(ctx, router, logger, tag, std)
 	}
 
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain() || options.Transport.downloadIsDomain())
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +534,7 @@ func NewTrojanOutbound(
 			return nil, err
 		}
 	}
-	tr, err := NewClient(ctx, outboundDialer, options.ServerOptions.Build(), *options.Transport.XHTTP, tlsConfig, hasReality)
+	tr, err := newTransportClient(ctx, logger, outboundDialer, options.ServerOptions.Build(), *options.Transport.XHTTP, tlsConfig, hasReality)
 	if err != nil {
 		return nil, E.Cause(err, "create client transport: xhttp")
 	}

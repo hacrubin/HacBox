@@ -104,11 +104,24 @@ export function buildDesktopPolicyModels(
   }
 
   const safeRegex = (pattern: string): RegExp | null => {
-    const raw = (pattern || '').trim()
+    let raw = (pattern || '').trim()
     if (!raw) return null
     try {
-      if (raw.startsWith('(?i)')) return new RegExp(raw.slice(4), 'i')
-      return new RegExp(raw)
+      let flags = ''
+      const flagMatch = raw.match(/^\(\?([ims]+)\)/)
+      if (flagMatch) {
+        flags = flagMatch[1]
+        raw = raw.slice(flagMatch[0].length)
+      }
+      // Translate Go RE2 \Q...\E literal quotes and named captures (?P<name>...) to JS syntax
+      raw = raw.replace(/\\Q([\s\S]*?)(?:\\E|$)/g, (_, lit: string) =>
+        lit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      )
+      raw = raw.replace(/\(\?P<([A-Za-z_][A-Za-z0-9_]*)>/g, '(?<$1>')
+      if (/(?:^|[^\\])\\[pP]\{/.test(raw) && !flags.includes('u')) {
+        flags += 'u'
+      }
+      return new RegExp(raw, flags)
     } catch {
       return null
     }
@@ -140,11 +153,13 @@ export function buildDesktopPolicyModels(
         if (gid === -1 && activeSubGroupId > 0) allowed.add(activeSubGroupId)
         else if (gid > 0) allowed.add(gid)
       })
+      const isImported = (g.originGroupId ?? 0) > 0
       profiles.forEach((p) => {
         if (p.protocol === 'CUSTOM') return
         if (allowed.size > 0 && !allowed.has(p.groupId)) return
-        if (incRe && !incRe.test(p.name)) return
-        if (excRe && excRe.test(p.name)) return
+        const matchName = isImported ? (p.config?.sourceName || '').trim() || p.name : p.name
+        if (incRe && !incRe.test(matchName)) return
+        if (excRe && excRe.test(matchName)) return
         add(`node_${p.id}`)
       })
     }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
@@ -24,25 +25,43 @@ type RuntimeBuildOutput struct {
 
 func toTopologyConfig(c model.ProxyConfig) topology.ProxyConfig {
 	return topology.ProxyConfig{
-		Protocol:          string(c.Protocol),
-		Server:            c.Server,
-		ServerPort:        c.ServerPort,
-		UUID:              c.UUID,
-		Password:          c.Password,
-		Username:          c.Username,
-		Method:            c.Method,
-		AlterID:           c.AlterID,
-		Security:          c.Security,
-		Flow:              c.Flow,
-		PacketEncoding:    c.PacketEncoding,
-		Plugin:            c.Plugin,
-		PluginOpts:        c.PluginOpts,
+		Protocol:                 string(c.Protocol),
+		Server:                   c.Server,
+		ServerPort:               c.ServerPort,
+		UUID:                     c.UUID,
+		Password:                 c.Password,
+		Username:                 c.Username,
+		Method:                   c.Method,
+		AlterID:                  c.AlterID,
+		Security:                 c.Security,
+		Flow:                     c.Flow,
+		PacketEncoding:           c.PacketEncoding,
+		Plugin:                   c.Plugin,
+		PluginOpts:               c.PluginOpts,
 		Transport:                c.Transport,
 		TransportPath:            c.TransportPath,
 		TransportHost:            c.TransportHost,
 		GrpcServiceName:          c.GrpcServiceName,
 		XhttpMode:                c.XhttpMode,
 		XhttpExtra:               c.XhttpExtra,
+		VlessEncryption:          c.VlessEncryption,
+		WsEarlyData:              c.WsEarlyData,
+		WsEarlyDataHeader:        c.WsEarlyDataHeader,
+		WgAmnezia:                c.WgAmnezia,
+		RealmUrl:                 c.RealmUrl,
+		RealmId:                  c.RealmId,
+		RealmToken:               c.RealmToken,
+		RealmStun:                c.RealmStun,
+		RealmIpVersion:           c.RealmIpVersion,
+		OcFlavor:                 c.OcFlavor,
+		OcPath:                   c.OcPath,
+		OcAuthGroup:              c.OcAuthGroup,
+		OcCookie:                 c.OcCookie,
+		OcNoUdp:                  c.OcNoUdp,
+		OcFingerprint:            c.OcFingerprint,
+		OcCa:                     c.OcCa,
+		OcCertificate:            c.OcCertificate,
+		OcKey:                    c.OcKey,
 		TlsEnabled:               c.TlsEnabled,
 		Sni:                      c.Sni,
 		Alpn:                     c.Alpn,
@@ -82,58 +101,60 @@ func toTopologyConfig(c model.ProxyConfig) topology.ProxyConfig {
 		SnellUserKey:             c.SnellUserKey,
 		SnellReuse:               c.SnellReuse,
 		SnellMode:                c.SnellMode,
-		CongestionControl: c.CongestionControl,
-		UdpRelayMode:      c.UdpRelayMode,
-		ZeroRttHandshake:  c.ZeroRttHandshake,
-		WgPrivateKey:      c.WgPrivateKey,
-		WgPeerPublicKey:   c.WgPeerPublicKey,
-		WgPreSharedKey:    c.WgPreSharedKey,
-		WgLocalAddresses:        c.WgLocalAddresses,
-		WgReserved:              c.WgReserved,
-		WgMtu:                   c.WgMtu,
-		SsrProtocol:             c.SsrProtocol,
-		SsrProtocolParam:        c.SsrProtocolParam,
-		SsrObfs:                 c.SsrObfs,
-		SsrObfsParam:            c.SsrObfsParam,
-		JuicityPinnedCertSha256: c.JuicityPinnedCertSha256,
-		MieruPortRange:          c.MieruPortRange,
-		MieruTransport:          c.MieruTransport,
-		MieruMultiplexing:       c.MieruMultiplexing,
-		MieruHandshakeMode:      c.MieruHandshakeMode,
-		MieruTrafficPattern:     c.MieruTrafficPattern,
-		MieruMtu:                c.MieruMtu,
-		MieruDialerProtocol:     c.MieruDialerProtocol,
-		MieruDialerHost:         c.MieruDialerHost,
-		MieruDialerPort:         c.MieruDialerPort,
-		MieruDialerUdpAssociate: c.MieruDialerUdpAssociate,
-		MieruDialerUsername:     c.MieruDialerUsername,
-		MieruDialerPassword:     c.MieruDialerPassword,
-		TrustTunnelQuic:         c.TrustTunnelQuic,
-		TrustTunnelHealthCheck:  c.TrustTunnelHealthCheck,
-		MasquePrivateKey:        c.MasquePrivateKey,
-		MasquePublicKey:         c.MasquePublicKey,
-		MasqueLocalAddresses:    c.MasqueLocalAddresses,
-		MasqueUri:               c.MasqueUri,
-		MasqueMtu:               c.MasqueMtu,
-		OvpnMode:                c.OvpnMode,
-		OvpnNetwork:             c.OvpnNetwork,
-		OvpnCaCert:              c.OvpnCaCert,
-		OvpnPeerFingerprints:    c.OvpnPeerFingerprints,
-		OvpnClientCert:          c.OvpnClientCert,
-		OvpnClientKey:           c.OvpnClientKey,
-		OvpnStaticKey:           c.OvpnStaticKey,
-		OvpnTlsCryptType:        c.OvpnTlsCryptType,
-		OvpnTlsCryptKey:         c.OvpnTlsCryptKey,
-		OvpnKeyDirection:        c.OvpnKeyDirection,
-		OvpnCipher:              c.OvpnCipher,
-		OvpnDataCiphers:         c.OvpnDataCiphers,
-		OvpnAuth:                c.OvpnAuth,
-		OvpnLocalAddresses:      c.OvpnLocalAddresses,
-		OvpnMtu:                 c.OvpnMtu,
-		ServerDns:               c.ServerDns,
-		RawSingBoxJson:    c.RawSingBoxJson,
-		DetourRef:         c.DetourRef,
-		ChainHops:         c.ChainHops,
+		CongestionControl:        c.CongestionControl,
+		UdpRelayMode:             c.UdpRelayMode,
+		ZeroRttHandshake:         c.ZeroRttHandshake,
+		WgPrivateKey:             c.WgPrivateKey,
+		WgPeerPublicKey:          c.WgPeerPublicKey,
+		WgPreSharedKey:           c.WgPreSharedKey,
+		WgLocalAddresses:         c.WgLocalAddresses,
+		WgReserved:               c.WgReserved,
+		WgMtu:                    c.WgMtu,
+		SsrProtocol:              c.SsrProtocol,
+		SsrProtocolParam:         c.SsrProtocolParam,
+		SsrObfs:                  c.SsrObfs,
+		SsrObfsParam:             c.SsrObfsParam,
+		JuicityPinnedCertSha256:  c.JuicityPinnedCertSha256,
+		MieruPortRange:           c.MieruPortRange,
+		MieruTransport:           c.MieruTransport,
+		MieruMultiplexing:        c.MieruMultiplexing,
+		MieruHandshakeMode:       c.MieruHandshakeMode,
+		MieruTrafficPattern:      c.MieruTrafficPattern,
+		MieruMtu:                 c.MieruMtu,
+		MieruDialerProtocol:      c.MieruDialerProtocol,
+		MieruDialerHost:          c.MieruDialerHost,
+		MieruDialerPort:          c.MieruDialerPort,
+		MieruDialerUdpAssociate:  c.MieruDialerUdpAssociate,
+		MieruDialerUsername:      c.MieruDialerUsername,
+		MieruDialerPassword:      c.MieruDialerPassword,
+		TrustTunnelQuic:          c.TrustTunnelQuic,
+		TrustTunnelHealthCheck:   c.TrustTunnelHealthCheck,
+		MasquePrivateKey:         c.MasquePrivateKey,
+		MasquePublicKey:          c.MasquePublicKey,
+		MasqueLocalAddresses:     c.MasqueLocalAddresses,
+		MasqueUri:                c.MasqueUri,
+		MasqueMtu:                c.MasqueMtu,
+		OvpnMode:                 c.OvpnMode,
+		OvpnNetwork:              c.OvpnNetwork,
+		OvpnCaCert:               c.OvpnCaCert,
+		OvpnPeerFingerprints:     c.OvpnPeerFingerprints,
+		OvpnClientCert:           c.OvpnClientCert,
+		OvpnClientKey:            c.OvpnClientKey,
+		OvpnStaticKey:            c.OvpnStaticKey,
+		OvpnTlsCryptType:         c.OvpnTlsCryptType,
+		OvpnTlsCryptKey:          c.OvpnTlsCryptKey,
+		OvpnKeyDirection:         c.OvpnKeyDirection,
+		OvpnCipher:               c.OvpnCipher,
+		OvpnDataCiphers:          c.OvpnDataCiphers,
+		OvpnAuth:                 c.OvpnAuth,
+		OvpnLocalAddresses:       c.OvpnLocalAddresses,
+		OvpnMtu:                  c.OvpnMtu,
+		ServerDns:                c.ServerDns,
+		RawSingBoxJson:           c.RawSingBoxJson,
+		DetourRef:                c.DetourRef,
+		ChainHops:                c.ChainHops,
+		SourceProvider:           c.SourceProvider,
+		SourceName:               c.SourceName,
 	}
 }
 
@@ -176,6 +197,7 @@ func toTopologyPolicyGroups(groups []model.PolicyGroup) []topology.PolicyGroupIn
 			InterruptExistConnections: g.InterruptExistConnections,
 			Hidden:                    g.Hidden,
 			OrderIndex:                g.OrderIndex,
+			OriginGroupID:             g.OriginGroupId,
 		}
 	}
 	return out
@@ -187,6 +209,31 @@ func BuildRuntimeConfigWithTopology(
 	activeProfileID int64,
 	profiles []model.ProxyProfile,
 	policyGroups []model.PolicyGroup,
+	settings model.AppSettings,
+	rules []model.RoutingRule,
+	ruleSetPaths map[string]string,
+	selfExecPath string,
+) (*RuntimeBuildOutput, error) {
+	return BuildRuntimeConfigWithScopedTopology(
+		activeProfileID,
+		profiles,
+		policyGroups,
+		policyGroups,
+		settings,
+		rules,
+		ruleSetPaths,
+		selfExecPath,
+	)
+}
+
+// BuildRuntimeConfigWithScopedTopology builds a runtime config where activePolicyGroups drives
+// the active subscription's policy selectors (when PolicyGroupsEnabled is true) while allPolicyGroups
+// supplies per-subscription policy groups for resolving cross-subscription rule/chain node detours.
+func BuildRuntimeConfigWithScopedTopology(
+	activeProfileID int64,
+	profiles []model.ProxyProfile,
+	policyGroups []model.PolicyGroup,
+	allPolicyGroups []model.PolicyGroup,
 	settings model.AppSettings,
 	rules []model.RoutingRule,
 	ruleSetPaths map[string]string,
@@ -229,6 +276,7 @@ func BuildRuntimeConfigWithTopology(
 	}
 
 	topoGroups := toTopologyPolicyGroups(policyGroups)
+	allTopoGroups := toTopologyPolicyGroups(allPolicyGroups)
 	var ovCfg override.Config
 	if strings.TrimSpace(settings.OverrideJson) != "" {
 		if json.Unmarshal([]byte(settings.OverrideJson), &ovCfg) == nil && ovCfg.Enabled {
@@ -242,6 +290,7 @@ func BuildRuntimeConfigWithTopology(
 		ActiveGroupID:        resolvedActiveGroupID,
 		Profiles:             toTopologyProfiles(profiles),
 		PolicyGroups:         topoGroups,
+		AllPolicyGroups:      allTopoGroups,
 		PolicyGroupsEnabled:  usePolicyGroups,
 		RuleOutbounds:        ruleOutbounds,
 		ServerDomainStrategy: serverStrat,
@@ -563,6 +612,18 @@ func BuildBatchUrlTestConfigWithTopology(
 	policyGroups []model.PolicyGroup,
 	settings model.AppSettings,
 ) (string, error) {
+	cfg, _, err := BuildBatchUrlTestConfigWithTopologyDetailed(targets, allProfiles, policyGroups, settings)
+	return cfg, err
+}
+
+// BuildBatchUrlTestConfigWithTopologyDetailed expands multi-hop CHAIN and per-node detourRef
+// dependencies while preserving per-target compilation errors instead of silently dropping targets.
+func BuildBatchUrlTestConfigWithTopologyDetailed(
+	targets []model.ProxyProfile,
+	allProfiles []model.ProxyProfile,
+	policyGroups []model.PolicyGroup,
+	settings model.AppSettings,
+) (string, map[int64]error, error) {
 	hasChainOrDetour := false
 	for _, p := range targets {
 		if p.Protocol == model.ProtocolChain || p.Config.Protocol == model.ProtocolChain || strings.TrimSpace(p.Config.DetourRef) != "" {
@@ -571,40 +632,71 @@ func BuildBatchUrlTestConfigWithTopology(
 		}
 	}
 	if !hasChainOrDetour {
-		return BuildBatchUrlTestConfig(targets, settings)
+		cfg, err := BuildBatchUrlTestConfig(targets, settings)
+		return cfg, nil, err
 	}
 
 	resolvedTestGroupID := settings.SelectedGroupId
 	if resolvedTestGroupID <= 0 && len(allProfiles) > 0 {
 		resolvedTestGroupID = allProfiles[0].GroupID
 	}
+	topoProfiles := toTopologyProfiles(allProfiles)
+	allTopoGroups := toTopologyPolicyGroups(policyGroups)
 	serverStrat := domainStrategyValue(settings.ServerDomainStrategy)
-	topoReq := topology.CompileRequest{
-		ActiveGroupID:        resolvedTestGroupID,
-		Profiles:             toTopologyProfiles(allProfiles),
-		PolicyGroups:         toTopologyPolicyGroups(policyGroups),
-		PolicyGroupsEnabled:  false,
-		ServerDomainStrategy: serverStrat,
-		DefaultUrlTestUrl:    settings.UrlTestUrl,
-		OutboundMode:         "RULE",
-	}
+	batchCompiler := topology.NewBatchUrlTestCompiler(topoProfiles, allTopoGroups, serverStrat, settings.UrlTestUrl)
 
 	seenTag := map[string]bool{}
 	var outbounds []any
 	var endpoints []any
 	extraNodeDns := map[string]string{}
+	dnsTagByAddr := map[string]string{}
+	compileErrors := map[int64]error{}
+	var firstErr error
 
 	for _, p := range targets {
 		if p.Config.Protocol == model.ProtocolCustom {
 			continue
 		}
+		targetSubID := p.GroupID
+		if targetSubID <= 0 {
+			targetSubID = resolvedTestGroupID
+		}
 		tag := fmt.Sprintf("node-%d", p.ID)
-		res, err := topology.CompileForUrlTest(topoReq, p.ID, tag)
+		res, err := batchCompiler.CompileTarget(p.ID, tag, targetSubID)
 		if err != nil {
+			compileErrors[p.ID] = err
+			if firstErr == nil {
+				firstErr = fmt.Errorf("profile %q: %w", p.Name, err)
+			}
 			continue
 		}
-		for k, v := range res.NodeDnsServers {
-			extraNodeDns[k] = v
+		// Deduplicate per-node DNS servers across the batch by address and remap local
+		// "dns-node*" tags on both outbounds and endpoints so distinct servers never overwrite each other.
+		var tagRemap map[string]string
+		if len(res.NodeDnsServers) > 0 {
+			localTags := make([]string, 0, len(res.NodeDnsServers))
+			for k := range res.NodeDnsServers {
+				localTags = append(localTags, k)
+			}
+			sort.Strings(localTags)
+			tagRemap = make(map[string]string, len(localTags))
+			for _, localTag := range localTags {
+				addr := strings.TrimSpace(res.NodeDnsServers[localTag])
+				if addr == "" {
+					continue
+				}
+				batchTag, exists := dnsTagByAddr[addr]
+				if !exists {
+					if len(dnsTagByAddr) == 0 {
+						batchTag = "dns-node"
+					} else {
+						batchTag = fmt.Sprintf("dns-node-%d", len(dnsTagByAddr)+1)
+					}
+					dnsTagByAddr[addr] = batchTag
+					extraNodeDns[batchTag] = addr
+				}
+				tagRemap[localTag] = batchTag
+			}
 		}
 		for _, ob := range res.Outbounds {
 			t, _ := ob["tag"].(string)
@@ -612,6 +704,7 @@ func BuildBatchUrlTestConfigWithTopology(
 				continue
 			}
 			seenTag[t] = true
+			rewriteDomainResolverTag(ob, tagRemap)
 			outbounds = append(outbounds, ob)
 		}
 		for _, ep := range res.Endpoints {
@@ -620,8 +713,12 @@ func BuildBatchUrlTestConfigWithTopology(
 				continue
 			}
 			seenTag[t] = true
+			rewriteDomainResolverTag(ep, tagRemap)
 			endpoints = append(endpoints, ep)
 		}
+	}
+	if len(outbounds) == 0 && len(endpoints) == 0 && firstErr != nil {
+		return "", compileErrors, firstErr
 	}
 	outbounds = append(outbounds, map[string]any{
 		"type": "direct",
@@ -654,7 +751,34 @@ func BuildBatchUrlTestConfigWithTopology(
 	}
 	raw, err := json.Marshal(root)
 	if err != nil {
-		return "", err
+		return "", compileErrors, err
 	}
-	return string(raw), nil
+	return string(raw), compileErrors, nil
+}
+
+func rewriteDomainResolverTag(obj map[string]any, tagRemap map[string]string) {
+	if obj == nil || len(tagRemap) == 0 {
+		return
+	}
+	dr, ok := obj["domain_resolver"]
+	if !ok || dr == nil {
+		return
+	}
+	switch v := dr.(type) {
+	case string:
+		if mapped, exists := tagRemap[v]; exists && mapped != v {
+			obj["domain_resolver"] = mapped
+		}
+	case map[string]any:
+		if srv, ok := v["server"].(string); ok {
+			if mapped, exists := tagRemap[srv]; exists && mapped != srv {
+				cloned := make(map[string]any, len(v))
+				for k, val := range v {
+					cloned[k] = val
+				}
+				cloned["server"] = mapped
+				obj["domain_resolver"] = cloned
+			}
+		}
+	}
 }

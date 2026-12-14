@@ -22,9 +22,18 @@ import (
 )
 
 const (
-	directDNSTag     = "dns-direct"
-	directEvalDNSTag = "dns-direct-eval"
-	physicalDNSTag   = "dns-physical"
+	directDNSTag      = "dns-direct"
+	directEvalDNSTag  = "dns-direct-eval"
+	nodeDefaultDNSTag = "dns-node-default"
+	physicalDNSTag    = "dns-physical"
+)
+
+type adaptiveDirectMode uint8
+
+const (
+	directModeGated adaptiveDirectMode = iota
+	directModeEval
+	directModePassthrough
 )
 
 var directIPv6Enabled atomic.Bool
@@ -73,20 +82,29 @@ func (r *adaptiveDirectIPv6Registry) CreateDNSTransport(
 	transportType string,
 	options any,
 ) (adapter.DNSTransport, error) {
-	// For the evaluate alias (`dns-direct-eval`), share the already-created `dns-direct`
-	// inner transport instead of opening a duplicate HTTP/2 or UDP connection pool.
-	if tag == directEvalDNSTag {
+	// For shared-pool aliases (`dns-direct-eval` and `dns-node-default`), reuse the
+	// already-created `dns-direct` inner transport instead of opening a duplicate HTTP/2
+	// or UDP connection pool. `dns-node-default` is a passthrough alias for proxy server
+	// bootstrap resolution and is intentionally immune to the `directV6=false` AAAA gate.
+	if tag == directEvalDNSTag || tag == nodeDefaultDNSTag {
+		mode := directModeEval
+		if tag == nodeDefaultDNSTag {
+			mode = directModePassthrough
+		}
 		r.mu.Lock()
 		shared := r.directInner
 		r.mu.Unlock()
 		if shared != nil {
-			return wrapAdaptiveDirectIPv6Transport(shared, tag, true, true), nil
+			return wrapAdaptiveDirectIPv6Transport(shared, tag, mode, true), nil
 		}
 		transport, err := r.DNSTransportRegistry.CreateDNSTransport(ctx, logger, tag, transportType, options)
 		if err != nil {
 			return nil, err
 		}
-		return wrapAdaptiveDirectIPv6Transport(transport, tag, true, false), nil
+		if mode == directModePassthrough {
+			return transport, nil
+		}
+		return wrapAdaptiveDirectIPv6Transport(transport, tag, mode, false), nil
 	}
 
 	transport, err := r.DNSTransportRegistry.CreateDNSTransport(ctx, logger, tag, transportType, options)
@@ -97,10 +115,10 @@ func (r *adaptiveDirectIPv6Registry) CreateDNSTransport(
 		r.mu.Lock()
 		r.directInner = transport
 		r.mu.Unlock()
-		return wrapAdaptiveDirectIPv6Transport(transport, tag, false, false), nil
+		return wrapAdaptiveDirectIPv6Transport(transport, tag, directModeGated, false), nil
 	}
 	if tag == physicalDNSTag {
-		return wrapAdaptiveDirectIPv6Transport(transport, tag, false, false), nil
+		return wrapAdaptiveDirectIPv6Transport(transport, tag, directModeGated, false), nil
 	}
 	return transport, nil
 }
@@ -108,7 +126,7 @@ func (r *adaptiveDirectIPv6Registry) CreateDNSTransport(
 type adaptiveDirectIPv6Transport struct {
 	adapter.DNSTransport
 	tag        string
-	evalMode   bool
+	mode       adaptiveDirectMode
 	sharedPool bool
 }
 
@@ -130,13 +148,13 @@ var (
 func wrapAdaptiveDirectIPv6Transport(
 	inner adapter.DNSTransport,
 	tag string,
-	evalMode bool,
+	mode adaptiveDirectMode,
 	sharedPool bool,
 ) adapter.DNSTransport {
 	base := &adaptiveDirectIPv6Transport{
 		DNSTransport: inner,
 		tag:          tag,
-		evalMode:     evalMode,
+		mode:         mode,
 		sharedPool:   sharedPool,
 	}
 	if pref, ok := inner.(adapter.DNSTransportWithPreferredDomain); ok {
@@ -181,13 +199,16 @@ func (t *adaptiveDirectIPv6Transport) Environment() []string {
 			env = append(env, baseEnv...)
 		}
 	}
-	if t.evalMode {
+	switch t.mode {
+	case directModePassthrough:
+		env = append(env, "node-default-v6=1")
+	case directModeEval:
 		if directIPv6Enabled.Load() {
 			env = append(env, "direct-eval-v6=1")
 		} else {
 			env = append(env, "direct-eval-v6=0")
 		}
-	} else {
+	default:
 		if directIPv6Enabled.Load() {
 			env = append(env, "direct-v6=1")
 		} else {
@@ -198,14 +219,14 @@ func (t *adaptiveDirectIPv6Transport) Environment() []string {
 }
 
 func (t *adaptiveDirectIPv6Transport) suppressedReply(message *mDNS.Msg) *mDNS.Msg {
-	if directIPv6Enabled.Load() || message == nil || len(message.Question) != 1 {
+	if t.mode == directModePassthrough || directIPv6Enabled.Load() || message == nil || len(message.Question) != 1 {
 		return nil
 	}
 	qType := message.Question[0].Qtype
 	if qType != mDNS.TypeAAAA {
 		return nil
 	}
-	if t.evalMode {
+	if t.mode == directModeEval {
 		// In evaluate rules for unlisted domains, returning REFUSED (uncached, no error log)
 		// avoids matching `response_rcode: NOERROR` guards so unlisted IPv6-only overseas domains
 		// fall through to `dns-fakeip` / `dns-remote` cleanly on IPv4-only physical networks.
@@ -225,7 +246,7 @@ func (t *adaptiveDirectIPv6Transport) suppressedReply(message *mDNS.Msg) *mDNS.M
 }
 
 func (t *adaptiveDirectIPv6Transport) sanitizeReply(message, resp *mDNS.Msg) *mDNS.Msg {
-	if resp == nil || directIPv6Enabled.Load() || t.evalMode {
+	if resp == nil || directIPv6Enabled.Load() || t.mode != directModeGated {
 		return resp
 	}
 	if message != nil && len(message.Question) == 1 {

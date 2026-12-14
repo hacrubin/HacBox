@@ -2365,6 +2365,7 @@ func (s *Server) importSubscriptionURLWithOptions(
 		_ = s.store.DeleteGroup(grp.ID)
 		return nil, fmt.Errorf("no valid proxy nodes found in subscription")
 	}
+
 	profiles := make([]model.ProxyProfile, 0, len(res.Proxies))
 	for _, p := range res.Proxies {
 		profiles = append(profiles, model.ProxyProfile{
@@ -2488,6 +2489,10 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 			}
 			return map[string]any{"count": count, "pgCount": pgCount, "ruleCount": ruleCount, "warnings": warnings, "state": s.stateSnapshot()}, nil
 		}
+	}
+
+	if len(res.Proxies) == 0 {
+		return nil, fmt.Errorf("no valid proxy nodes found in subscription")
 	}
 
 	profiles := make([]model.ProxyProfile, 0, len(res.Proxies))
@@ -2642,8 +2647,36 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 		}
 	}
 
-	cfgJson, err := config.BuildBatchUrlTestConfigWithTopology(targets, s.store.Profiles(), s.store.PolicyGroups(), settings)
+	cfgJson, compileErrors, err := config.BuildBatchUrlTestConfigWithTopologyDetailed(targets, s.store.Profiles(), s.store.AllEffectivePolicyGroups(), settings)
+
+	results := make(map[int64]int)
+	var resMu sync.Mutex
+	if len(compileErrors) > 0 {
+		filteredTags := make([]string, 0, len(tags))
+		for _, tag := range tags {
+			id := tagToID[tag]
+			if cerr, failed := compileErrors[id]; failed {
+				s.store.SetProfileLatencyMemory(id, 0)
+				if s.engine.IsRunning() {
+					s.engine.SetOutboundDelay(topology.NodeTag(id), 0)
+				}
+				results[id] = 0
+				s.broadcast("event/urlTestResult", map[string]any{
+					"profileId": id,
+					"latencyMs": 0,
+					"error":     engine.SanitizeStageError("configuration", cerr),
+				})
+				continue
+			}
+			filteredTags = append(filteredTags, tag)
+		}
+		tags = filteredTags
+	}
 	if err != nil {
+		if len(results) > 0 {
+			_ = s.store.Flush()
+			s.broadcast("event/stateSync", s.stateSnapshot())
+		}
 		return nil, errors.New(engine.SanitizeStageError("configuration", err))
 	}
 
@@ -2660,27 +2693,26 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 	}
 	defer cancel()
 
-	results := make(map[int64]int)
-	var resMu sync.Mutex
-
-	err = s.engine.UrlTestBatch(ctx, cfgJson, tags, settings.UrlTestUrl, settings.UrlTestConcurrency, 5000, func(r engine.UrlTestBatchResult) {
-		id := tagToID[r.Tag]
-		if id <= 0 {
-			return
-		}
-		s.store.SetProfileLatencyMemory(id, r.LatencyMs)
-		if s.engine.IsRunning() {
-			s.engine.SetOutboundDelay(topology.NodeTag(id), r.LatencyMs)
-		}
-		resMu.Lock()
-		results[id] = r.LatencyMs
-		resMu.Unlock()
-		s.broadcast("event/urlTestResult", map[string]any{
-			"profileId": id,
-			"latencyMs": r.LatencyMs,
-			"error":     r.Error,
+	if len(tags) > 0 {
+		err = s.engine.UrlTestBatch(ctx, cfgJson, tags, settings.UrlTestUrl, settings.UrlTestConcurrency, 5000, func(r engine.UrlTestBatchResult) {
+			id := tagToID[r.Tag]
+			if id <= 0 {
+				return
+			}
+			s.store.SetProfileLatencyMemory(id, r.LatencyMs)
+			if s.engine.IsRunning() {
+				s.engine.SetOutboundDelay(topology.NodeTag(id), r.LatencyMs)
+			}
+			resMu.Lock()
+			results[id] = r.LatencyMs
+			resMu.Unlock()
+			s.broadcast("event/urlTestResult", map[string]any{
+				"profileId": id,
+				"latencyMs": r.LatencyMs,
+				"error":     r.Error,
+			})
 		})
-	})
+	}
 	resMu.Lock()
 	hasResults := len(results) > 0
 	resMu.Unlock()

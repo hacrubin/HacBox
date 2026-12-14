@@ -88,7 +88,7 @@ func (e *Engine) newBaseContext() context.Context {
 		ctx,
 		include.InboundRegistry(),
 		outboundgroup.NewOutboundRegistry(),
-		include.EndpointRegistry(),
+		outboundgroup.NewEndpointRegistry(),
 		coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry()),
 		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),

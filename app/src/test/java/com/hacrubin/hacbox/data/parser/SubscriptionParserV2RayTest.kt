@@ -184,7 +184,7 @@ class SubscriptionParserV2RayTest {
         assertEquals("doh-entry.example", dnsNode["server"]!!.jsonPrimitive.content)
         assertEquals("44443", dnsNode["server_port"]!!.jsonPrimitive.content)
         assertEquals("/dns-query/tok?v=1", dnsNode["path"]!!.jsonPrimitive.content)
-        assertEquals("dns-direct", dnsNode["domain_resolver"]!!.jsonPrimitive.content)
+        assertEquals("dns-node-default", dnsNode["domain_resolver"]!!.jsonPrimitive.content)
 
         // Verify h3:// and quic:// DNS types
         val h3Runtime = Json.parseToJsonElement(

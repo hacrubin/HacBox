@@ -8,6 +8,8 @@ import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.GroupType
 import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto
+import com.hacrubin.hacbox.data.model.ParsedFullProxyDto
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.parser.ParsedProxy
 import com.hacrubin.hacbox.data.parser.SubscriptionParser
@@ -230,7 +232,9 @@ class HacBoxRepository(
     private fun looksLikeFullConfig(raw: String): Boolean {
         val trimmed = raw.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
         if (trimmed.startsWith("{")) {
-            if (SubscriptionParser.isRoutingOnlySingBoxJson(trimmed)) return false
+            if (SubscriptionParser.isRoutingOnlySingBoxJson(trimmed) ||
+                SubscriptionParser.isRejectedOnlySingBoxJson(trimmed)
+            ) return false
             return trimmed.contains("\"outbounds\"") || trimmed.contains("\"endpoints\"")
         }
         return trimmed.contains("proxy-groups:") ||
@@ -267,6 +271,7 @@ class HacBoxRepository(
         val ruleCount: Int,
         val warnings: List<String> = emptyList(),
         val activeChainOrDetourAffected: Boolean = false,
+        val profileIdRemap: Map<Long, Long> = emptyMap(),
     )
 
     private suspend fun applyFullSubscriptionBody(
@@ -280,22 +285,59 @@ class HacBoxRepository(
         isRefresh: Boolean = false,
         verifyBeforeWrite: (suspend () -> Unit)? = null,
     ): FullImportSummary? {
-        val bundle = CoreBridge.parseFullSubscription(rawBody, proxyPort, userAgent).getOrNull() ?: return null
+        val bundle = CoreBridge.parseFullSubscription(rawBody, proxyPort, userAgent).getOrElse { err ->
+            if (isNonFullConfigFormatError(err)) return null
+            throw IllegalStateException(err.message ?: "Full subscription validation failed", err)
+        }
         verifyBeforeWrite?.invoke()
+        val existingProfiles = if (isRefresh) db.profileDao().getByGroup(groupId) else emptyList()
         if (bundle.providerFetchFailures.isNotEmpty()) {
-            val hasExisting = isRefresh && db.profileDao().getByGroup(groupId).isNotEmpty()
-            if (bundle.proxies.isEmpty() || hasExisting) {
+            if (bundle.proxies.isEmpty() || (isRefresh && existingProfiles.isNotEmpty())) {
                 throw IllegalStateException(
                     "Proxy provider fetch failed (${bundle.providerFetchFailures.joinToString(", ")}); existing nodes preserved",
                 )
             }
         }
+        if (isRefresh && existingProfiles.isNotEmpty() && bundle.proxies.isEmpty()) {
+            throw IllegalStateException("Subscription refresh yielded no valid proxy nodes; existing nodes preserved")
+        }
+        if (isRefresh && existingProfiles.isNotEmpty()) {
+            val emptyScoped = bundle.policyGroups
+                .filter { it.useProviders.isNotEmpty() && !it.includeAllNodes && it.members.isEmpty() }
+                .map { it.tag }
+            if (emptyScoped.isNotEmpty()) {
+                val prevHadMembers = db.policyGroupDao().getByOriginGroup(groupId)
+                    .filter { decodePolicyGroup(it).memberRefs.isNotEmpty() }
+                    .mapTo(HashSet()) { it.tag }
+                val lost = emptyScoped.filter { it in prevHadMembers }
+                if (lost.isNotEmpty()) {
+                    throw IllegalStateException(
+                        "Policy group(s) ${lost.joinToString(", ")} matched no nodes from declared proxy-provider(s); existing configuration preserved",
+                    )
+                }
+            }
+        }
         if (bundle.proxies.isEmpty() && bundle.policyGroups.isEmpty()) return null
+        if (bundle.dependencyError.isNotBlank()) {
+            throw IllegalStateException(bundle.dependencyError)
+        }
+        if (!bundle.validatedByCore) {
+            validateBundleDependencies(bundle.proxies, bundle.policyGroups)?.let { reason ->
+                throw IllegalStateException(reason)
+            }
+        }
+        if (isRefresh && existingProfiles.isNotEmpty()) {
+            val existingPGs = db.policyGroupDao().getByOriginGroup(groupId).map(::decodePolicyGroup)
+            validateRefreshDetourStability(existingProfiles, bundle.proxies, bundle.policyGroups, existingPGs)?.let { reason ->
+                throw IllegalStateException(reason)
+            }
+        }
 
         var activeChainOrDetourAffected = false
         var insertedNodes = 0
         var insertedGroups = 0
         var insertedRules = 0
+        var finalProfileIdMap: Map<Long, Long> = emptyMap()
         db.withTransaction {
             val oldGroupProfiles = db.profileDao().getByGroup(groupId)
             val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
@@ -304,7 +346,12 @@ class HacBoxRepository(
             db.profileDao().deleteByGroup(groupId)
             val now = System.currentTimeMillis()
             val entities = bundle.proxies.mapIndexed { idx, p ->
-                val cfg = p.config
+                val rawCfg = p.config
+                val cfg = if (p.providerName.isNotBlank() && rawCfg.sourceProvider.isBlank()) {
+                    rawCfg.copy(sourceProvider = p.providerName, sourceName = rawCfg.sourceName.ifBlank { p.name })
+                } else {
+                    rawCfg
+                }
                 ProxyProfileEntity(
                     groupId = groupId,
                     name = p.name.ifBlank { cfg.server.ifBlank { "Node ${idx + 1}" } },
@@ -329,7 +376,9 @@ class HacBoxRepository(
             bundle.proxies.forEachIndexed { idx, bp ->
                 val rawDetour = bp.dialerProxyName.trim()
                 if (rawDetour.isEmpty() || idx >= updatedProfiles.size) return@forEachIndexed
-                val ref = normalizeTargetRef(rawDetour, groupTags, nameToId)
+                val resolvedByIdx = bp.dialerProxyIndex?.let { updatedProfiles.getOrNull(it)?.id }
+                    ?.takeIf { it > 0L }?.let { "node:$it" }
+                val ref = resolvedByIdx ?: normalizeTargetRef(rawDetour, groupTags, nameToId)
                 if (ref != "proxy" && ref != "direct" && ref != "block") {
                     val prof = updatedProfiles[idx]
                     val cfg = decodeConfig(prof).copy(detourRef = ref)
@@ -338,6 +387,7 @@ class HacBoxRepository(
             }
 
             val profileIdMap = buildProfileIdRemap(oldGroupProfiles, updatedProfiles)
+            finalProfileIdMap = profileIdMap
             if (profileIdMap.isNotEmpty()) {
                 remapNodeReferencesLocked(profileIdMap)
             }
@@ -356,25 +406,54 @@ class HacBoxRepository(
 
             fun remapPrevSelected(raw: String): String {
                 val t = raw.trim()
-                if (!t.startsWith("node:")) return t
-                val oldId = t.removePrefix("node:").toLongOrNull() ?: return t
+                val oldId = when {
+                    t.startsWith("node:") -> t.removePrefix("node:").toLongOrNull()
+                    t.startsWith("node_") -> t.removePrefix("node_").toLongOrNull()
+                    else -> return t
+                } ?: return t
                 val newId = profileIdMap[oldId] ?: return ""
                 return "node:$newId"
             }
 
             db.policyGroupDao().deleteByOriginGroup(groupId)
             val pgEntities = bundle.policyGroups.mapIndexed { idx, pg ->
-                val refs = pg.members.mapNotNull { m ->
-                    normalizeTargetRef(m, groupTags, nameToId).takeIf { it.isNotEmpty() }
+                val explicitCount = (pg.members.size - pg.providerMemberIndices.size).coerceAtLeast(0)
+                val refs = LinkedHashSet<String>(pg.members.size)
+                pg.members.take(explicitCount).forEach { m ->
+                    val r = normalizeTargetRef(m, groupTags, nameToId)
+                    if (r.isNotEmpty()) refs.add(r)
                 }
-                val srcIds = if (pg.includeAllNodes || refs.isEmpty()) listOf(groupId) else emptyList()
+                // Concrete provider-expanded nodes bind directly by profile ID so node names
+                // matching built-in actions ("Direct", "pass") or other groups ("Other") never hijack scope.
+                pg.providerMemberIndices.forEach { proxyIdx ->
+                    val prof = updatedProfiles.getOrNull(proxyIdx)
+                    if (prof != null && prof.id > 0L) {
+                        refs.add("node:${prof.id}")
+                    }
+                }
+                val refList = refs.toList()
+                val srcIds = if (pg.includeAllNodes) listOf(groupId) else emptyList()
                 val prevSel = prevSelectedByTag[pg.tag]?.let(::remapPrevSelected).orEmpty()
+                val explicitMatch = refList.any { ref ->
+                    ref.equals(prevSel, ignoreCase = true) ||
+                        (ref.startsWith("pg:") && ref.removePrefix("pg:") == prevSel) ||
+                        (prevSel.startsWith("pg:") && prevSel.removePrefix("pg:") == ref)
+                }
                 val keepSel = when {
                     prevSel.isBlank() -> ""
-                    prevSel in refs -> prevSel
+                    explicitMatch -> prevSel
                     pg.includeAllNodes && prevSel.startsWith("node:") -> {
                         val pid = prevSel.removePrefix("node:").toLongOrNull()
-                        if (pid != null && updatedProfiles.any { it.id == pid }) prevSel else ""
+                        val matched = if (pid != null) updatedProfiles.firstOrNull { it.id == pid } else null
+                        val dynamicMatch = when {
+                            matched == null -> false
+                            bundle.validatedByCore -> matched.name in pg.matchedDynamicNodes
+                            else -> {
+                                val rawName = decodeConfig(matched).sourceName.trim().ifEmpty { matched.name }
+                                matchesGroupFilters(rawName, pg.includeRegex, pg.excludeRegex)
+                            }
+                        }
+                        if (dynamicMatch) prevSel else ""
                     }
                     else -> ""
                 }
@@ -383,7 +462,7 @@ class HacBoxRepository(
                         tag = pg.tag,
                         type = pg.type,
                         selected = keepSel,
-                        memberRefs = refs,
+                        memberRefs = refList,
                         sourceGroupIds = srcIds,
                         includeAllNodes = pg.includeAllNodes,
                         includeRegex = pg.includeRegex,
@@ -444,6 +523,7 @@ class HacBoxRepository(
             ruleCount = insertedRules,
             warnings = bundle.warnings,
             activeChainOrDetourAffected = activeChainOrDetourAffected,
+            profileIdRemap = finalProfileIdMap,
         )
     }
 
@@ -462,7 +542,12 @@ class HacBoxRepository(
             val proxyPort = if (CoreBridge.isRunning()) cur.mixedPort.coerceIn(1024, 65535) else 0
 
             if (mode == "FULL_CONFIG") {
-                val probe = CoreBridge.parseFullSubscription(trimmed, 0, DEFAULT_SUBSCRIPTION_UA).getOrNull()
+                val probeRes = CoreBridge.parseFullSubscription(trimmed, 0, DEFAULT_SUBSCRIPTION_UA)
+                val probeErr = probeRes.exceptionOrNull()
+                if (probeErr != null && !isNonFullConfigFormatError(probeErr)) {
+                    throw IllegalStateException(probeErr.message ?: "Full subscription validation failed", probeErr)
+                }
+                val probe = probeRes.getOrNull()
                 if (probe != null && (probe.proxies.isNotEmpty() || probe.policyGroups.isNotEmpty() || probe.proxyProviders.isNotEmpty())) {
                     val gid = db.groupDao().insert(
                         ProxyGroupEntity(
@@ -473,13 +558,18 @@ class HacBoxRepository(
                             importMode = "FULL_CONFIG",
                         ),
                     )
-                    val summary = applyFullSubscriptionBody(
-                        groupId = gid,
-                        groupName = resolvedName,
-                        rawBody = trimmed,
-                        proxyPort = proxyPort,
-                        userAgent = DEFAULT_SUBSCRIPTION_UA,
-                    )
+                    val summary = try {
+                        applyFullSubscriptionBody(
+                            groupId = gid,
+                            groupName = resolvedName,
+                            rawBody = trimmed,
+                            proxyPort = proxyPort,
+                            userAgent = DEFAULT_SUBSCRIPTION_UA,
+                        )
+                    } catch (t: Throwable) {
+                        db.groupDao().getById(gid)?.let { db.groupDao().delete(it) }
+                        throw t
+                    }
                     if (summary != null) {
                         val inserted = db.profileDao().getByGroup(gid)
                         if (cur.selectedProfileId <= 0L && inserted.isNotEmpty()) {
@@ -790,16 +880,12 @@ class HacBoxRepository(
                     val prevSelectedName = prevSelectedEntity?.name
                     val prevSelectedConfigJson = prevSelectedEntity?.configJson
                     val prevRememberedId = curSettings.lastProfileByGroup[currentGroup.id]
-                    val prevRememberedName = if (prevRememberedId != null && prevRememberedId > 0L) {
-                        db.profileDao().getById(prevRememberedId)?.name
-                    } else {
-                        null
-                    }
 
                     var insertedCount = 0
                     var updatedProfiles: List<ProxyProfileEntity> = emptyList()
                     var activeChainOrDetourAffected = false
                     var appliedFullConfig = false
+                    var profileIdRemap: Map<Long, Long> = emptyMap()
                     if (isFullMode) {
                         val proxyPort = if (CoreBridge.isRunning()) curSettings.mixedPort.coerceIn(1024, 65535) else 0
                         val fullRes = applyFullSubscriptionBody(
@@ -818,9 +904,11 @@ class HacBoxRepository(
                             insertedCount = fullRes.nodeCount
                             updatedProfiles = db.profileDao().getByGroup(verifiedGroup.id)
                             activeChainOrDetourAffected = fullRes.activeChainOrDetourAffected
+                            profileIdRemap = fullRes.profileIdRemap
                         }
                     }
                     if (!appliedFullConfig) {
+                        require(fetched.parsed.isNotEmpty()) { "No valid proxy nodes found in subscription" }
                         val oldGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
                         val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
                         db.withTransaction {
@@ -842,6 +930,7 @@ class HacBoxRepository(
                             insertedCount = ids.size
                             updatedProfiles = db.profileDao().getByGroup(currentGroup.id)
                             val profileIdMap = buildProfileIdRemap(oldGroupProfiles, updatedProfiles)
+                            profileIdRemap = profileIdMap
                             if (profileIdMap.isNotEmpty()) {
                                 remapNodeReferencesLocked(profileIdMap)
                             }
@@ -860,9 +949,11 @@ class HacBoxRepository(
                         }
                     }
 
-                    val matchedRemembered = prevRememberedName?.let { n -> updatedProfiles.firstOrNull { it.name == n } }
+                    val matchedRemembered = prevRememberedId?.let { profileIdRemap[it] }
+                        ?.let { newId -> updatedProfiles.firstOrNull { it.id == newId } }
                     val matchedSelected = if (prevSelectedWasInThisGroup) {
-                        prevSelectedName?.let { n -> updatedProfiles.firstOrNull { it.name == n } }
+                        prevSelectedEntity?.id?.let { profileIdRemap[it] }
+                            ?.let { newId -> updatedProfiles.firstOrNull { it.id == newId } }
                             ?: pickDefaultProfile(updatedProfiles, matchedRemembered?.id)
                     } else if (curSettings.selectedProfileId <= 0L && updatedProfiles.isNotEmpty()) {
                         pickDefaultProfile(updatedProfiles, matchedRemembered?.id)
@@ -1102,6 +1193,15 @@ class HacBoxRepository(
         return 0L
     }
 
+    suspend fun allEffectivePolicyGroups(): List<com.hacrubin.hacbox.data.model.PolicyGroupDto> {
+        val fullSubIds = db.groupDao().getAll()
+            .filter { it.importMode.equals("FULL_CONFIG", ignoreCase = true) }
+            .mapTo(HashSet()) { it.id }
+        return db.policyGroupDao().getAll()
+            .filter { it.originGroupId == 0L || it.originGroupId in fullSubIds }
+            .map(::decodePolicyGroup)
+    }
+
     suspend fun effectivePolicyGroupsForSub(subGroupId: Long): Pair<List<com.hacrubin.hacbox.data.model.PolicyGroupDto>, Boolean> {
         if (subGroupId > 0L) {
             val grp = db.groupDao().getById(subGroupId)
@@ -1290,10 +1390,22 @@ class HacBoxRepository(
                 }
             }
         }
+        fun remapSelection(raw: String): String {
+            val t = raw.trim()
+            if (t.startsWith("node_")) {
+                val oldId = t.removePrefix("node_").toLongOrNull()
+                if (oldId != null && oldId > 0L) {
+                    val newId = profileIdMap[oldId] ?: oldId
+                    return "node:$newId"
+                }
+            }
+            return remapRef(raw)
+        }
+
         if (profileIdMap.isNotEmpty() || groupIdMap.isNotEmpty()) {
             db.policyGroupDao().getAll().forEach { pg ->
                 val decoded = decodePolicyGroup(pg)
-                val nextSel = if (profileIdMap.isNotEmpty()) remapRef(decoded.selected) else decoded.selected
+                val nextSel = if (profileIdMap.isNotEmpty()) remapSelection(decoded.selected) else decoded.selected
                 val nextMembers = if (profileIdMap.isNotEmpty()) decoded.memberRefs.map(::remapRef) else decoded.memberRefs
                 val nextSources = if (groupIdMap.isNotEmpty()) {
                     decoded.sourceGroupIds.map { gid -> if (gid > 0L) groupIdMap[gid] ?: gid else gid }.distinct()
@@ -1510,6 +1622,644 @@ class HacBoxRepository(
         private const val MAX_SUBSCRIPTION_BYTES = 16L * 1024L * 1024L
         private const val AUTO_UPDATE_FAILURE_BACKOFF_MS = 15L * 60L * 1000L
 
+        private fun isNonFullConfigFormatError(err: Throwable): Boolean {
+            val msg = err.message.orEmpty()
+            return msg.contains("not a full Clash/Mihomo YAML", ignoreCase = true) ||
+                msg.contains("empty subscription content", ignoreCase = true)
+        }
+
+        /**
+         * Offline JVM fallback aligned with Go 1.26's `regexp/syntax` (RE2) used when
+         * [validateBundleDependencies] is invoked directly without the Go `libcore` bridge.
+         * Runtime imports via `CoreBridge.parseFullSubscription` are validated directly by Go
+         * (`bundle.validatedByCore == true`) and do not invoke this translator.
+         */
+        internal fun compileGoRe2ForJvm(pattern: String): Pair<Regex?, String?> {
+            fun posixToJvm(spec: String): String? {
+                val negated = spec.startsWith("^")
+                val name = if (negated) spec.substring(1) else spec
+                val mapped = when (name) {
+                    "alnum" -> "Alnum"
+                    "alpha" -> "Alpha"
+                    "ascii" -> "ASCII"
+                    "blank" -> "Blank"
+                    "cntrl" -> "Cntrl"
+                    "digit" -> "Digit"
+                    "graph" -> "Graph"
+                    "lower" -> "Lower"
+                    "print" -> "Print"
+                    "punct" -> "Punct"
+                    "space" -> "Space"
+                    "upper" -> "Upper"
+                    "xdigit" -> "XDigit"
+                    "word" -> return if (negated) "\\W" else "\\w"
+                    else -> return null
+                }
+                return if (negated) "\\P{$mapped}" else "\\p{$mapped}"
+            }
+
+            val jvmBuilder = StringBuilder(pattern.length)
+            var inClass = false
+            var inQuote = false
+            var i = 0
+            val n = pattern.length
+            while (i < n) {
+                val c = pattern[i]
+                if (inQuote) {
+                    if (c == '\\' && i + 1 < n && pattern[i + 1] == 'E') {
+                        jvmBuilder.append("\\E")
+                        inQuote = false
+                        i += 2
+                        continue
+                    }
+                    jvmBuilder.append(c)
+                    i++
+                    continue
+                }
+                if (c == '\\') {
+                    if (i + 1 >= n) return null to "trailing backslash"
+                    val next = pattern[i + 1]
+                    if (next == 'Q') {
+                        jvmBuilder.append("\\Q")
+                        inQuote = true
+                        i += 2
+                        continue
+                    }
+                    // Go regexp/syntax octal escapes: \0[0-7]{0,2} or \[1-7][0-7]{1,2}.
+                    // A single non-zero digit (\[1-7] not followed by [0-7]), \8, \9, or \k is rejected.
+                    if (next == '0' || (next in '1'..'7' && i + 2 < n && pattern[i + 2] in '0'..'7')) {
+                        var value = next - '0'
+                        var consumed = 2
+                        while (consumed < 4 && i + consumed < n && pattern[i + consumed] in '0'..'7') {
+                            value = value * 8 + (pattern[i + consumed] - '0')
+                            consumed++
+                        }
+                        jvmBuilder.append("\\u").append(value.toString(16).padStart(4, '0'))
+                        i += consumed
+                        continue
+                    }
+                    if (!inClass) {
+                        if (next in '1'..'9' || next == 'k') {
+                            return null to "backreference \\$next is not supported by RE2"
+                        }
+                        if (next == 'Z' || next == 'G' || next == 'R' || next == 'X' || next == 'h' || next == 'H' || next == 'V' || next == 'c') {
+                            return null to "escape \\$next is not supported by RE2"
+                        }
+                    }
+                    if ((next == 'p' || next == 'P' || next == 'x') && i + 2 < n && pattern[i + 2] == '{') {
+                        val close = pattern.indexOf('}', i + 3)
+                        if (close < 0) return null to "unterminated \\$next{...} escape"
+                        jvmBuilder.append(pattern, i, close + 1)
+                        i = close + 1
+                        continue
+                    }
+                    jvmBuilder.append('\\').append(next)
+                    i += 2
+                    continue
+                }
+                if (inClass) {
+                    if (c == '[' && i + 1 < n && pattern[i + 1] == ':') {
+                        val end = pattern.indexOf(":]", i + 2)
+                        if (end < 0) return null to "unterminated POSIX character class"
+                        val spec = pattern.substring(i + 2, end)
+                        val translated = posixToJvm(spec)
+                            ?: return null to "unknown POSIX character class [:$spec:]"
+                        jvmBuilder.append(translated)
+                        i = end + 2
+                        continue
+                    }
+                    if (c == ']') {
+                        inClass = false
+                    } else if (c == '&' && i + 1 < n && pattern[i + 1] == '&') {
+                        return null to "character class intersection && is not supported by RE2"
+                    }
+                    jvmBuilder.append(c)
+                    i++
+                    continue
+                }
+                when (c) {
+                    '[' -> {
+                        inClass = true
+                        jvmBuilder.append('[')
+                        if (i + 1 < n && pattern[i + 1] == '^') {
+                            jvmBuilder.append('^')
+                            i++
+                        }
+                        if (i + 1 < n && pattern[i + 1] == ']') {
+                            jvmBuilder.append(']')
+                            i++
+                        }
+                    }
+                    '(' -> {
+                        if (i + 1 < n && pattern[i + 1] == '?') {
+                            if (i + 2 >= n) return null to "incomplete group (?"
+                            val g = pattern[i + 2]
+                            when {
+                                g == ':' -> jvmBuilder.append(c)
+                                (g == 'P' && i + 3 < n && pattern[i + 3] == '<') || g == '<' -> {
+                                    val nameStart = if (g == 'P') i + 4 else i + 3
+                                    if (nameStart < n && (pattern[nameStart] == '=' || pattern[nameStart] == '!')) {
+                                        return null to "lookbehind (?<${pattern[nameStart]} is not supported by RE2"
+                                    }
+                                    var j = nameStart
+                                    while (j < n && pattern[j] != '>') {
+                                        val ch = pattern[j]
+                                        if (!(ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '_')) {
+                                            return null to "invalid RE2 named capture group"
+                                        }
+                                        j++
+                                    }
+                                    if (j == nameStart || j >= n) {
+                                        return null to "unterminated or empty RE2 named capture group"
+                                    }
+                                    jvmBuilder.append("(?:")
+                                    i = j + 1
+                                    continue
+                                }
+                                g in "imsU-" -> {
+                                    var j = i + 2
+                                    var seenMinus = false
+                                    var hasFlag = false
+                                    while (j < n && pattern[j] in "imsU-") {
+                                        if (pattern[j] == '-') {
+                                            if (seenMinus) return null to "invalid duplicate '-' in inline flags"
+                                            seenMinus = true
+                                        } else {
+                                            hasFlag = true
+                                        }
+                                        j++
+                                    }
+                                    if (!hasFlag || pattern[j - 1] == '-' || j >= n || (pattern[j] != ':' && pattern[j] != ')')) {
+                                        return null to "unsupported group flag syntax near (?${pattern.substring(i + 2, minOf(j + 1, n))}"
+                                    }
+                                    jvmBuilder.append(c)
+                                }
+                                else -> return null to "unsupported Perl/JVM group syntax (?$g is not supported by RE2"
+                            }
+                        } else {
+                            jvmBuilder.append(c)
+                        }
+                    }
+                    '{' -> {
+                        var j = i + 1
+                        var hasMin = false
+                        while (j < n && pattern[j] in '0'..'9') {
+                            hasMin = true
+                            j++
+                        }
+                        if (hasMin && j < n && pattern[j] == ',') {
+                            j++
+                            while (j < n && pattern[j] in '0'..'9') j++
+                        }
+                        if (hasMin && j < n && pattern[j] == '}') {
+                            if (j + 1 < n && pattern[j + 1] == '+') {
+                                return null to "possessive quantifier ${pattern.substring(i, j + 1)}+ is not supported by RE2"
+                            }
+                            jvmBuilder.append(pattern, i, j + 1)
+                            i = j + 1
+                            continue
+                        }
+                        jvmBuilder.append(c)
+                    }
+                    '*', '+', '?' -> {
+                        if (i + 1 < n && pattern[i + 1] == '+') {
+                            return null to "possessive quantifier ${c}+ is not supported by RE2"
+                        }
+                        jvmBuilder.append(c)
+                    }
+                    else -> jvmBuilder.append(c)
+                }
+                i++
+            }
+            return runCatching { Regex(jvmBuilder.toString()) to null }
+                .getOrElse { null to (it.message ?: "invalid regex") }
+        }
+
+        private fun matchesGroupFilters(name: String, includeRegex: String, excludeRegex: String): Boolean {
+            val inc = includeRegex.trim()
+            if (inc.isNotEmpty()) {
+                val (re, err) = compileGoRe2ForJvm(inc)
+                if (err != null || re == null || !re.containsMatchIn(name)) return false
+            }
+            val exc = excludeRegex.trim()
+            if (exc.isNotEmpty()) {
+                val (re, err) = compileGoRe2ForJvm(exc)
+                if (err != null || re == null || re.containsMatchIn(name)) return false
+            }
+            return true
+        }
+
+        private fun isBuiltinDetourTarget(raw: String): Boolean =
+            when (raw.trim().uppercase()) {
+                "DIRECT", "PASS" -> true
+                else -> false
+            }
+
+        private fun isBuiltinGroupKeyword(raw: String): Boolean =
+            when (raw.trim().uppercase()) {
+                "DIRECT", "PASS", "REJECT", "REJECT-DROP", "BLOCK" -> true
+                else -> false
+            }
+
+        /**
+         * Validates three invariants before persisting a FULL_CONFIG bundle:
+         * 1. Every non-empty policy-group includeRegex / excludeRegex compiles cleanly.
+         * 2. The full explicit proxy-detour & policy-group dependency graph is acyclic (a valid
+         *    sibling never masks an explicit cycle).
+         * 3. Every explicit dialer-proxy / detour resolves to a concrete node, a policy group with
+         *    at least one non-cyclic resolvable target, or built-in DIRECT/PASS.
+         * Returns null when valid, or an error reason.
+         */
+        internal fun validateBundleDependencies(
+            proxies: List<ParsedFullProxyDto>,
+            policyGroups: List<ParsedFullPolicyGroupDto>,
+        ): String? {
+            if (proxies.isEmpty() && policyGroups.isEmpty()) return null
+            val nodeByName = LinkedHashMap<String, ParsedFullProxyDto>(proxies.size)
+            proxies.forEach { p -> nodeByName.putIfAbsent(p.name, p) }
+            val groupByTag = LinkedHashMap<String, ParsedFullPolicyGroupDto>(policyGroups.size)
+            val compiledInclude = HashMap<String, Regex>(policyGroups.size)
+            val compiledExclude = HashMap<String, Regex>(policyGroups.size)
+            for (pg in policyGroups) {
+                groupByTag.putIfAbsent(pg.tag, pg)
+                val rawInc = pg.includeRegex.trim()
+                if (rawInc.isNotEmpty()) {
+                    val (re, reason) = compileGoRe2ForJvm(rawInc)
+                    if (reason != null || re == null) {
+                        return "Invalid include regex in policy group \"${pg.tag}\": ${reason ?: "invalid regex"}"
+                    }
+                    compiledInclude[pg.tag] = re
+                }
+                val rawExc = pg.excludeRegex.trim()
+                if (rawExc.isNotEmpty()) {
+                    val (re, reason) = compileGoRe2ForJvm(rawExc)
+                    if (reason != null || re == null) {
+                        return "Invalid exclude regex in policy group \"${pg.tag}\": ${reason ?: "invalid regex"}"
+                    }
+                    compiledExclude[pg.tag] = re
+                }
+            }
+
+            // Phase 1: Full 3-color DFS across ALL explicit edges (proxy -> detour, group -> explicit member).
+            val color = HashMap<String, Int>(nodeByName.size + groupByTag.size)
+            fun dfsCycle(vertex: String): String? {
+                color[vertex] = 1
+                if (vertex.startsWith("P:")) {
+                    val bp = nodeByName[vertex.removePrefix("P:")]
+                    val target = bp?.dialerProxyName?.trim().orEmpty()
+                    if (target.isNotEmpty() && !isBuiltinDetourTarget(target)) {
+                        val idxTarget = bp?.dialerProxyIndex?.let { proxies.getOrNull(it)?.name }
+                        val next = when {
+                            idxTarget != null -> "P:$idxTarget"
+                            target.startsWith("pg:") -> {
+                                val tag = target.removePrefix("pg:")
+                                if (groupByTag.containsKey(tag)) "G:$tag" else ""
+                            }
+                            groupByTag.containsKey(target) -> "G:$target"
+                            nodeByName.containsKey(target) -> "P:$target"
+                            else -> ""
+                        }
+                        if (next.isNotEmpty()) {
+                            when (color[next] ?: 0) {
+                                1 -> return "Circular outbound dependency detected: $vertex -> $next"
+                                0 -> dfsCycle(next)?.let { return it }
+                            }
+                        }
+                    }
+                } else if (vertex.startsWith("G:")) {
+                    val pg = groupByTag[vertex.removePrefix("G:")]
+                    if (pg != null) {
+                        val explicitCount = (pg.members.size - pg.providerMemberIndices.size).coerceAtLeast(0)
+                        for (rawMember in pg.members.take(explicitCount)) {
+                            val m = rawMember.trim()
+                            if (m.isEmpty() || isBuiltinGroupKeyword(m)) continue
+                            val next = when {
+                                m.startsWith("pg:") -> {
+                                    val subTag = m.removePrefix("pg:")
+                                    if (groupByTag.containsKey(subTag)) "G:$subTag" else ""
+                                }
+                                groupByTag.containsKey(m) -> "G:$m"
+                                nodeByName.containsKey(m) -> "P:$m"
+                                else -> ""
+                            }
+                            if (next.isNotEmpty()) {
+                                when (color[next] ?: 0) {
+                                    1 -> return "Circular outbound dependency detected: $vertex -> $next"
+                                    0 -> dfsCycle(next)?.let { return it }
+                                }
+                            }
+                        }
+                        for (proxyIdx in pg.providerMemberIndices) {
+                            val p = proxies.getOrNull(proxyIdx) ?: continue
+                            val next = "P:${p.name}"
+                            when (color[next] ?: 0) {
+                                1 -> return "Circular outbound dependency detected: $vertex -> $next"
+                                0 -> dfsCycle(next)?.let { return it }
+                            }
+                        }
+                    }
+                }
+                color[vertex] = 2
+                return null
+            }
+            for (pg in policyGroups) {
+                val v = "G:${pg.tag}"
+                if ((color[v] ?: 0) == 0) {
+                    dfsCycle(v)?.let { return it }
+                }
+            }
+            for (p in proxies) {
+                val v = "P:${p.name}"
+                if ((color[v] ?: 0) == 0) {
+                    dfsCycle(v)?.let { return it }
+                }
+            }
+
+            // Phase 2: Verify every explicit detour resolves to at least one concrete non-cyclic target.
+            lateinit var proxyResolvesCleanly: (ParsedFullProxyDto, MutableSet<String>, MutableSet<String>) -> Boolean
+            lateinit var groupHasResolvableTarget: (String, MutableSet<String>, MutableSet<String>) -> Boolean
+
+            groupHasResolvableTarget = { tag, ancestors, blockedGroups ->
+                if (!blockedGroups.add(tag)) {
+                    false
+                } else {
+                    try {
+                        val pg = groupByTag[tag]
+                        if (pg == null) {
+                            false
+                        } else {
+                            var found = false
+                            val explicitCount = (pg.members.size - pg.providerMemberIndices.size).coerceAtLeast(0)
+                            for (rawMember in pg.members.take(explicitCount)) {
+                                val m = rawMember.trim()
+                                if (m.isEmpty()) continue
+                                if (isBuiltinDetourTarget(m)) {
+                                    found = true
+                                    break
+                                }
+                                if (m.startsWith("pg:")) {
+                                    if (groupHasResolvableTarget(m.removePrefix("pg:"), ancestors, blockedGroups)) {
+                                        found = true
+                                        break
+                                    }
+                                    continue
+                                }
+                                if (groupByTag.containsKey(m)) {
+                                    if (groupHasResolvableTarget(m, ancestors, blockedGroups)) {
+                                        found = true
+                                        break
+                                    }
+                                    continue
+                                }
+                                val memberProxy = nodeByName[m]
+                                if (memberProxy != null && m !in ancestors && proxyResolvesCleanly(memberProxy, ancestors, blockedGroups)) {
+                                    found = true
+                                    break
+                                }
+                            }
+                            if (!found) {
+                                for (proxyIdx in pg.providerMemberIndices) {
+                                    val memberProxy = proxies.getOrNull(proxyIdx) ?: continue
+                                    if (memberProxy.name !in ancestors && proxyResolvesCleanly(memberProxy, ancestors, blockedGroups)) {
+                                        found = true
+                                        break
+                                    }
+                                }
+                            }
+                            if (!found && pg.includeAllNodes) {
+                                val incRe = compiledInclude[pg.tag]
+                                val excRe = compiledExclude[pg.tag]
+                                for (p in proxies) {
+                                    if (p.name in ancestors) continue
+                                    val matchName = p.config.sourceName.trim().ifEmpty { p.name }
+                                    if (incRe != null && !incRe.containsMatchIn(matchName)) continue
+                                    if (excRe != null && excRe.containsMatchIn(matchName)) continue
+                                    if (proxyResolvesCleanly(p, ancestors, blockedGroups)) {
+                                        found = true
+                                        break
+                                    }
+                                }
+                            }
+                            found
+                        }
+                    } finally {
+                        blockedGroups.remove(tag)
+                    }
+                }
+            }
+
+            proxyResolvesCleanly = { bp, ancestors, blockedGroups ->
+                val target = bp.dialerProxyName.trim()
+                when {
+                    target.isEmpty() || isBuiltinDetourTarget(target) -> true
+                    bp.name in ancestors -> false
+                    else -> {
+                        ancestors.add(bp.name)
+                        try {
+                            val idxNode = bp.dialerProxyIndex?.let { proxies.getOrNull(it) }
+                            when {
+                                idxNode != null ->
+                                    idxNode.name !in ancestors && proxyResolvesCleanly(idxNode, ancestors, blockedGroups)
+                                target.startsWith("pg:") ->
+                                    groupHasResolvableTarget(target.removePrefix("pg:"), ancestors, blockedGroups)
+                                groupByTag.containsKey(target) ->
+                                    groupHasResolvableTarget(target, ancestors, blockedGroups)
+                                nodeByName.containsKey(target) ->
+                                    target !in ancestors && proxyResolvesCleanly(nodeByName.getValue(target), ancestors, blockedGroups)
+                                else -> false
+                            }
+                        } finally {
+                            ancestors.remove(bp.name)
+                        }
+                    }
+                }
+            }
+
+            for (p in proxies) {
+                val target = p.dialerProxyName.trim()
+                if (target.isEmpty() || isBuiltinDetourTarget(target)) continue
+                val ancestors = hashSetOf(p.name)
+                val idxNode = p.dialerProxyIndex?.let { proxies.getOrNull(it) }
+                when {
+                    idxNode != null -> {
+                        if (!proxyResolvesCleanly(idxNode, ancestors, hashSetOf())) {
+                            return "Unresolved detour dependency: proxy \"${p.name}\" chain through \"$target\" has no valid target"
+                        }
+                    }
+                    target.startsWith("pg:") -> {
+                        val tag = target.removePrefix("pg:")
+                        if (!groupByTag.containsKey(tag)) {
+                            return "Unresolved detour dependency: proxy \"${p.name}\" requires missing policy group \"$tag\""
+                        }
+                        if (!groupHasResolvableTarget(tag, ancestors, hashSetOf())) {
+                            return "Unresolved detour dependency: proxy \"${p.name}\" requires policy group \"$tag\" with no valid members"
+                        }
+                    }
+                    groupByTag.containsKey(target) -> {
+                        if (!groupHasResolvableTarget(target, ancestors, hashSetOf())) {
+                            return "Unresolved detour dependency: proxy \"${p.name}\" requires policy group \"$target\" with no valid members"
+                        }
+                    }
+                    nodeByName.containsKey(target) -> {
+                        if (!proxyResolvesCleanly(nodeByName.getValue(target), ancestors, hashSetOf())) {
+                            return "Unresolved detour dependency: proxy \"${p.name}\" chain through \"$target\" has no valid target"
+                        }
+                    }
+                    else ->
+                        return "Unresolved detour dependency: proxy \"${p.name}\" requires missing outbound \"$target\""
+                }
+            }
+            return null
+        }
+
+        private fun formatDetourSourceLabel(provider: String): String {
+            val trimmed = provider.trim()
+            return if (trimmed.isNotEmpty()) "provider \"$trimmed\"" else "inline config"
+        }
+
+        /**
+         * Blocks a subscription refresh from silently rebinding an existing proxy's same-named
+         * `dialer-proxy` / `detour` across sources (e.g. provider B -> provider A or inline when
+         * B's original entry disappears) or switching between a node and a policy group.
+         * First-time imports, newly added nodes, explicit name edits, and explicit `pg:`/`node:`
+         * references remain permitted.
+         */
+        internal fun validateRefreshDetourStability(
+            existingProfiles: List<ProxyProfileEntity>,
+            proxies: List<ParsedFullProxyDto>,
+            policyGroups: List<ParsedFullPolicyGroupDto>,
+            existingPolicyGroups: List<com.hacrubin.hacbox.data.model.PolicyGroupDto> = emptyList(),
+        ): String? {
+            if (existingProfiles.isEmpty() || proxies.isEmpty()) return null
+            val preview = proxies.mapIndexed { idx, p ->
+                val rawCfg = p.config
+                val cfg = if (p.providerName.isNotBlank() && rawCfg.sourceProvider.isBlank()) {
+                    rawCfg.copy(sourceProvider = p.providerName, sourceName = rawCfg.sourceName.ifBlank { p.name })
+                } else {
+                    rawCfg
+                }
+                ProxyProfileEntity(
+                    id = (idx + 1).toLong(),
+                    groupId = existingProfiles.first().groupId,
+                    name = p.name.ifBlank { cfg.server.ifBlank { "Node ${idx + 1}" } },
+                    protocol = cfg.protocol.name,
+                    server = cfg.server,
+                    serverPort = cfg.serverPort,
+                    configJson = remapJson.encodeToString(ProxyConfig.serializer(), cfg),
+                    orderIndex = idx,
+                )
+            }
+            val remap = buildProfileIdRemap(existingProfiles, preview)
+
+            val existingById = existingProfiles.associateBy { it.id }
+            val existingCfgById = existingProfiles.associate { entity ->
+                entity.id to (runCatching { remapJson.decodeFromString<ProxyConfig>(entity.configJson) }.getOrNull() ?: ProxyConfig())
+            }
+            val groupTags = policyGroups.mapTo(HashSet()) { it.tag }
+            val newNameToIdx = LinkedHashMap<String, Int>(proxies.size)
+            proxies.forEachIndexed { idx, bp -> newNameToIdx.putIfAbsent(bp.name, idx) }
+
+            if (remap.isNotEmpty()) {
+                for (oldP in existingProfiles) {
+                    val oldCfg = existingCfgById[oldP.id] ?: continue
+                    val oldDetour = oldCfg.detourRef.trim()
+                    if (oldDetour.isEmpty()) continue
+                    val newSynthId = remap[oldP.id] ?: continue
+                    val newIdx = (newSynthId - 1L).toInt()
+                    if (newIdx !in proxies.indices) continue
+                    val bp = proxies[newIdx]
+                    val rawTarget = bp.dialerProxyName.trim()
+                    if (rawTarget.isEmpty() ||
+                        isBuiltinGroupKeyword(rawTarget) ||
+                        rawTarget.startsWith("pg:") ||
+                        rawTarget.startsWith("node:")
+                    ) {
+                        continue
+                    }
+
+                    var resolvedNodeIdx = -1
+                    var resolvedGroupTag = ""
+                    val explicitIdx = bp.dialerProxyIndex
+                    if (explicitIdx != null && explicitIdx in proxies.indices) {
+                        resolvedNodeIdx = explicitIdx
+                    } else if (rawTarget in groupTags) {
+                        resolvedGroupTag = rawTarget
+                    } else {
+                        newNameToIdx[rawTarget]?.let { resolvedNodeIdx = it }
+                    }
+
+                    if (oldDetour.startsWith("pg:")) {
+                        val oldTag = oldDetour.removePrefix("pg:").trim()
+                        if (oldTag.isNotEmpty() && rawTarget == oldTag && resolvedGroupTag != oldTag && resolvedNodeIdx >= 0) {
+                            val targetProxy = proxies[resolvedNodeIdx]
+                            val newProv = targetProxy.providerName.trim().ifEmpty { targetProxy.config.sourceProvider.trim() }
+                            return "Detour dependency for proxy \"${bp.name}\" (\"$rawTarget\") shifted from policy group \"$oldTag\" to node in ${formatDetourSourceLabel(newProv)}; existing configuration preserved"
+                        }
+                        continue
+                    }
+                    if (oldDetour.startsWith("node:")) {
+                        val oldTargetId = oldDetour.removePrefix("node:").trim().toLongOrNull() ?: continue
+                        val oldTarget = existingById[oldTargetId] ?: continue
+                        val oldTargetCfg = existingCfgById[oldTargetId] ?: continue
+                        val oldTargetProv = oldTargetCfg.sourceProvider.trim()
+                        val oldTargetRaw = oldTargetCfg.sourceName.trim()
+                        val expectedRefName = oldTargetRaw.ifEmpty { oldTarget.name.trim() }
+                        if (expectedRefName.isEmpty() || rawTarget != expectedRefName) continue
+                        if (resolvedGroupTag.isNotEmpty()) {
+                            return "Detour dependency for proxy \"${bp.name}\" (\"$rawTarget\") shifted from node in ${formatDetourSourceLabel(oldTargetProv)} to policy group \"$resolvedGroupTag\"; existing configuration preserved"
+                        }
+                        if (resolvedNodeIdx >= 0) {
+                            val targetProxy = proxies[resolvedNodeIdx]
+                            val newTargetProv = targetProxy.providerName.trim().ifEmpty { targetProxy.config.sourceProvider.trim() }
+                            val oldTargetKnownProvenance = oldTargetProv.isNotEmpty() || oldTargetRaw.isNotEmpty()
+                            if (oldTargetKnownProvenance && newTargetProv != oldTargetProv) {
+                                return "Detour dependency for proxy \"${bp.name}\" (\"$rawTarget\") shifted from ${formatDetourSourceLabel(oldTargetProv)} to ${formatDetourSourceLabel(newTargetProv)}; existing configuration preserved"
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (existingPolicyGroups.isNotEmpty() && policyGroups.isNotEmpty()) {
+                val oldPgByTag = existingPolicyGroups.associateBy { it.tag }
+                for (pg in policyGroups) {
+                    val oldPg = oldPgByTag[pg.tag] ?: continue
+                    val explicitCount = (pg.members.size - pg.providerMemberIndices.size).coerceAtLeast(0)
+                    if (explicitCount == 0) continue
+                    val oldProvsByRaw = HashMap<String, MutableSet<String>>()
+                    for (ref in oldPg.memberRefs) {
+                        val t = ref.trim()
+                        if (!t.startsWith("node:")) continue
+                        val pid = t.removePrefix("node:").trim().toLongOrNull() ?: continue
+                        val oldTarget = existingById[pid] ?: continue
+                        val oldTargetCfg = existingCfgById[pid] ?: continue
+                        val prov = oldTargetCfg.sourceProvider.trim()
+                        val raw = oldTargetCfg.sourceName.trim()
+                        if (prov.isEmpty() && raw.isEmpty()) continue
+                        val key = raw.ifEmpty { oldTarget.name.trim() }
+                        if (key.isEmpty()) continue
+                        oldProvsByRaw.getOrPut(key) { LinkedHashSet() }.add(prov)
+                    }
+                    if (oldProvsByRaw.isEmpty()) continue
+                    for (rawMember in pg.members.take(explicitCount)) {
+                        val m = rawMember.trim()
+                        if (m.isEmpty() || m in groupTags || isBuiltinGroupKeyword(m) || m.startsWith("pg:") || m.startsWith("node:")) {
+                            continue
+                        }
+                        val prevProvs = oldProvsByRaw[m] ?: continue
+                        val idx = newNameToIdx[m] ?: continue
+                        val targetProxy = proxies[idx]
+                        val newProv = targetProxy.providerName.trim().ifEmpty { targetProxy.config.sourceProvider.trim() }
+                        if (newProv !in prevProvs) {
+                            val prevLabels = prevProvs.sorted().joinToString("/") { formatDetourSourceLabel(it) }
+                            return "Policy group \"${pg.tag}\" explicit member \"$m\" shifted from $prevLabels to ${formatDetourSourceLabel(newProv)}; existing configuration preserved"
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
         fun normalizeStoredUserAgent(raw: String): String {
             val trimmed = raw.trim()
             if (trimmed.isEmpty() || trimmed.equals(LEGACY_DEFAULT_UA, ignoreCase = true)) return ""
@@ -1583,11 +2333,24 @@ class HacBoxRepository(
             return realNodes.first()
         }
 
+        private val remapJson = Json {
+            ignoreUnknownKeys = true
+            coerceInputValues = true
+        }
+
         /**
-         * Matches deleted subscription profile IDs to their newly inserted replacements so
-         * `CHAIN` hops, per-node `detourRef`, policy-group selections/members, and routing rules
-         * survive subscription refreshes without degrading into dangling `node:<id>` references.
-         * Priority: (1) exact `(name, protocol, server, port)`, (2) `(protocol, server, port)`, (3) `name`.
+         * Matches deleted subscription profile IDs to their newly inserted replacements so active
+         * selection, `CHAIN` hops, per-node `detourRef`, policy-group selections/members, and
+         * routing rules survive subscription refreshes without shifting across providers or accounts.
+         *
+         * Priority:
+         * 1. Exact `(name, sourceProvider, sourceName, protocol, server, port, credFingerprint)`
+         * 2. Exact `(sourceProvider, sourceName, protocol, server, port, credFingerprint)` (survives `(2)` suffix shifts)
+         * 3. Unique same-provider `(protocol, server, port, credFingerprint)` (locks unchanged accounts 1:1 before source-name fallback so renumbering never swaps accounts)
+         * 4. Unique `(sourceProvider, sourceName)` (same provider rotating server IP/domain)
+         * 5. Unique compatible `(protocol, server, port, credFingerprint)` (legacy profiles missing provenance)
+         * 6. Unambiguous `(sourceProvider, name)` (inline node rotating IP without cross-provider hijack)
+         * 7. Unique compatible `(protocol, server, port)` (credential rotation + rename on non-shared host)
          */
         fun buildProfileIdRemap(
             oldProfiles: List<ProxyProfileEntity>,
@@ -1597,35 +2360,173 @@ class HacBoxRepository(
             val remap = HashMap<Long, Long>(oldProfiles.size)
             val usedNewIds = HashSet<Long>(newProfiles.size)
 
-            fun fullKey(p: ProxyProfileEntity) =
-                "${p.name.trim()}\u0000${p.protocol.uppercase()}\u0000${p.server.trim().lowercase()}\u0000${p.serverPort}"
-            fun endpointKey(p: ProxyProfileEntity) =
-                "${p.protocol.uppercase()}\u0000${p.server.trim().lowercase()}\u0000${p.serverPort}"
+            data class Identity(
+                val entity: ProxyProfileEntity,
+                val name: String,
+                val provider: String,
+                val sourceName: String,
+                val protocol: String,
+                val server: String,
+                val port: Int,
+                val cred: String,
+            ) {
+                val epKey: String get() = "$protocol\u0000$server\u0000$port"
+                val epCredKey: String get() = "$epKey\u0000$cred"
+                val fullKey: String get() = "$name\u0000$provider\u0000$sourceName\u0000$epCredKey"
+                val provEpKey: String get() = "$provider\u0000$sourceName\u0000$epCredKey"
+                val provSrcKey: String get() = "$provider\u0000$sourceName"
+                val hasEndpoint: Boolean get() = server.isNotEmpty() && port > 0
+            }
 
-            val newByFull = newProfiles.groupBy(::fullKey)
-            oldProfiles.forEach { old ->
-                val hit = newByFull[fullKey(old)]?.firstOrNull { it.id !in usedNewIds }
+            fun extractIdentity(p: ProxyProfileEntity): Identity {
+                val cfg = runCatching { remapJson.decodeFromString<ProxyConfig>(p.configJson) }.getOrNull()
+                val cred = if (cfg != null) {
+                    listOf(
+                        cfg.uuid.trim(),
+                        cfg.password.trim(),
+                        cfg.username.trim(),
+                        cfg.wgPeerPublicKey.trim(),
+                        cfg.realmId.trim(),
+                        cfg.sni.trim(),
+                        cfg.transportHost.trim(),
+                        cfg.transportPath.trim(),
+                        cfg.method.trim(),
+                        cfg.vlessEncryption.trim(),
+                        cfg.ocAuthGroup.trim(),
+                    ).joinToString("\u0000")
+                } else {
+                    ""
+                }
+                return Identity(
+                    entity = p,
+                    name = p.name.trim(),
+                    provider = cfg?.sourceProvider?.trim().orEmpty(),
+                    sourceName = cfg?.sourceName?.trim().orEmpty(),
+                    protocol = p.protocol.trim().uppercase(),
+                    server = p.server.trim().lowercase(),
+                    port = p.serverPort,
+                    cred = cred,
+                )
+            }
+
+            fun compatibleProv(a: String, b: String): Boolean = a.isEmpty() || b.isEmpty() || a == b
+
+            val oldIds = oldProfiles.map(::extractIdentity)
+            val newIds = newProfiles.map(::extractIdentity)
+
+            val newByFull = newIds.groupBy { it.fullKey }
+            val newByProvEp = newIds.filter { it.provider.isNotEmpty() || it.sourceName.isNotEmpty() }.groupBy { it.provEpKey }
+            val newByProvSrc = newIds.filter { it.provider.isNotEmpty() && it.sourceName.isNotEmpty() }.groupBy { it.provSrcKey }
+            val newByEpCred = newIds.filter { it.hasEndpoint }.groupBy { it.epCredKey }
+            val newByName = newIds.groupBy { it.name }
+            val newByEp = newIds.filter { it.hasEndpoint }.groupBy { it.epKey }
+
+            // Tier 1: Exact full identity
+            oldIds.forEach { old ->
+                val hit = newByFull[old.fullKey]?.firstOrNull { it.entity.id !in usedNewIds }
                 if (hit != null) {
-                    remap[old.id] = hit.id
-                    usedNewIds += hit.id
+                    remap[old.entity.id] = hit.entity.id
+                    usedNewIds += hit.entity.id
                 }
             }
-            val newByName = newProfiles.groupBy { it.name.trim() }
-            oldProfiles.forEach { old ->
-                if (old.id in remap) return@forEach
-                val hit = newByName[old.name.trim()]?.firstOrNull { it.id !in usedNewIds }
+            // Tier 2: Exact provenance + endpoint + cred
+            oldIds.forEach { old ->
+                if (old.entity.id in remap || !old.hasEndpoint || (old.provider.isEmpty() && old.sourceName.isEmpty())) return@forEach
+                val hit = newByProvEp[old.provEpKey]?.firstOrNull { it.entity.id !in usedNewIds }
                 if (hit != null) {
-                    remap[old.id] = hit.id
-                    usedNewIds += hit.id
+                    remap[old.entity.id] = hit.entity.id
+                    usedNewIds += hit.entity.id
                 }
             }
-            val newByEndpoint = newProfiles.groupBy(::endpointKey)
-            oldProfiles.forEach { old ->
-                if (old.id in remap || old.server.isBlank() || old.serverPort <= 0) return@forEach
-                val hit = newByEndpoint[endpointKey(old)]?.firstOrNull { it.id !in usedNewIds }
+            // Tier 3: Same-provider exact endpoint + credential match (locks unchanged accounts 1:1
+            // BEFORE source-name fallback so renumbering Seat1->Seat2 / Seat2->Seat3 never swaps accounts).
+            val oldSameProvEpCredCounts = oldIds
+                .filter { it.entity.id !in remap && it.hasEndpoint }
+                .groupingBy { "${it.provider}\u0000${it.epCredKey}" }
+                .eachCount()
+            oldIds.forEach { old ->
+                if (old.entity.id in remap || !old.hasEndpoint) return@forEach
+                val sameProv = newByEpCred[old.epCredKey]
+                    ?.filter { it.entity.id !in usedNewIds && it.provider == old.provider }
+                    .orEmpty()
+                val hit = when {
+                    sameProv.size == 1 && oldSameProvEpCredCounts["${old.provider}\u0000${old.epCredKey}"] == 1 -> sameProv[0]
+                    sameProv.size > 1 -> sameProv.firstOrNull {
+                        it.name == old.name || (old.sourceName.isNotEmpty() && it.sourceName == old.sourceName)
+                    }
+                    else -> null
+                }
                 if (hit != null) {
-                    remap[old.id] = hit.id
-                    usedNewIds += hit.id
+                    remap[old.entity.id] = hit.entity.id
+                    usedNewIds += hit.entity.id
+                }
+            }
+            // Tier 4: Unique provider + original source name (handles same provider rotating server IP/domain)
+            val oldProvSrcCounts = oldIds
+                .filter { it.entity.id !in remap && it.provider.isNotEmpty() && it.sourceName.isNotEmpty() }
+                .groupingBy { it.provSrcKey }
+                .eachCount()
+            oldIds.forEach { old ->
+                if (old.entity.id in remap || old.provider.isEmpty() || old.sourceName.isEmpty()) return@forEach
+                if (oldProvSrcCounts[old.provSrcKey] != 1) return@forEach
+                val matches = newByProvSrc[old.provSrcKey]?.filter { it.entity.id !in usedNewIds }.orEmpty()
+                if (matches.size == 1) {
+                    remap[old.entity.id] = matches[0].entity.id
+                    usedNewIds += matches[0].entity.id
+                }
+            }
+            // Tier 5: Compatible endpoint + credential fingerprint for legacy profiles missing provenance
+            val oldEpCredCounts = oldIds
+                .filter { it.entity.id !in remap && it.hasEndpoint }
+                .groupingBy { it.epCredKey }
+                .eachCount()
+            oldIds.forEach { old ->
+                if (old.entity.id in remap || !old.hasEndpoint) return@forEach
+                val compat = newByEpCred[old.epCredKey]
+                    ?.filter { it.entity.id !in usedNewIds && compatibleProv(old.provider, it.provider) }
+                    .orEmpty()
+                val hit = when {
+                    compat.size == 1 && oldEpCredCounts[old.epCredKey] == 1 -> compat[0]
+                    compat.size > 1 -> compat.firstOrNull {
+                        it.name == old.name || (old.sourceName.isNotEmpty() && it.sourceName == old.sourceName)
+                    }
+                    else -> null
+                }
+                if (hit != null) {
+                    remap[old.entity.id] = hit.entity.id
+                    usedNewIds += hit.entity.id
+                }
+            }
+            // Tier 6: Unambiguous display name within exact same provenance
+            val oldProvNameCounts = oldIds
+                .filter { it.entity.id !in remap && it.name.isNotEmpty() }
+                .groupingBy { "${it.provider}\u0000${it.name}" }
+                .eachCount()
+            oldIds.forEach { old ->
+                if (old.entity.id in remap || old.name.isEmpty()) return@forEach
+                if (oldProvNameCounts["${old.provider}\u0000${old.name}"] != 1) return@forEach
+                val matches = newByName[old.name]
+                    ?.filter { it.entity.id !in usedNewIds && it.provider == old.provider }
+                    .orEmpty()
+                if (matches.size == 1) {
+                    remap[old.entity.id] = matches[0].entity.id
+                    usedNewIds += matches[0].entity.id
+                }
+            }
+            // Tier 7: Unique compatible endpoint fallback
+            val oldEpCounts = oldIds
+                .filter { it.entity.id !in remap && it.hasEndpoint }
+                .groupingBy { it.epKey }
+                .eachCount()
+            oldIds.forEach { old ->
+                if (old.entity.id in remap || !old.hasEndpoint) return@forEach
+                if (oldEpCounts[old.epKey] != 1) return@forEach
+                val matches = newByEp[old.epKey]
+                    ?.filter { it.entity.id !in usedNewIds && compatibleProv(old.provider, it.provider) }
+                    .orEmpty()
+                if (matches.size == 1) {
+                    remap[old.entity.id] = matches[0].entity.id
+                    usedNewIds += matches[0].entity.id
                 }
             }
             return remap

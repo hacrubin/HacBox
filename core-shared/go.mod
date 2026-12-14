@@ -5,6 +5,8 @@ go 1.26.0
 require (
 	github.com/enfein/mieru/v3 v3.40.0
 	github.com/gofrs/uuid/v5 v5.5.1
+	github.com/metacubex/amneziawg-go v0.0.0-20260908071407-0c1c6f40ecd7
+	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
 	github.com/miekg/dns v1.1.72
 	github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.15
@@ -13,6 +15,7 @@ require (
 	github.com/sagernet/sing-quic v0.7.2-0.20261126024618-6fa4bb84d0bd
 	github.com/sagernet/sing-tun v0.9.7-0.20261126024553-adc31e26d330
 	github.com/sagernet/sing-vmess v0.2.9-0.20261124075649-4acc92a6f6c6
+	github.com/xtls/xray-core v1.260327.0
 	golang.org/x/crypto v0.55.0
 	golang.org/x/net v0.58.0
 	google.golang.org/protobuf v1.36.11
@@ -91,7 +94,7 @@ require (
 	github.com/pion/dtls/v3 v3.1.5 // indirect
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/transport/v4 v4.0.2 // indirect
-	github.com/pires/go-proxyproto v0.8.1 // indirect
+	github.com/pires/go-proxyproto v0.11.0 // indirect
 	github.com/pkg/sftp v1.13.10 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/safchain/ethtool v0.3.0 // indirect
@@ -179,7 +182,7 @@ require (
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard/windows v0.5.3 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20251202230838-ff82c1b0f217 // indirect
-	google.golang.org/grpc v1.79.1 // indirect
-	lukechampine.com/blake3 v1.3.0 // indirect
+	google.golang.org/grpc v1.79.3 // indirect
+	lukechampine.com/blake3 v1.4.1 // indirect
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )

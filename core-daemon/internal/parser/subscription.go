@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 	"gopkg.in/yaml.v3"
 )
@@ -152,7 +153,7 @@ func looksLikeFullSubscriptionPayload(raw string) bool {
 		return false
 	}
 	if strings.HasPrefix(trimmed, "{") {
-		if IsRoutingOnlySingBoxJSON(trimmed) {
+		if IsRoutingOnlySingBoxJSON(trimmed) || IsRejectedOnlySingBoxJSON(trimmed) {
 			return false
 		}
 		return strings.Contains(trimmed, `"outbounds"`) || strings.Contains(trimmed, `"endpoints"`)
@@ -304,22 +305,74 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 	return nil
 }
 
-func extractOutboundsFromJSONDoc(doc map[string]any) []ParsedProxy {
-	var out []ParsedProxy
+type jsonExtractResult struct {
+	proxies          []ParsedProxy
+	rejectedKnown    int
+	hasUnknownCustom bool
+}
+
+func isRoutingSingBoxOutboundType(t string) bool {
+	switch t {
+	case "direct", "block", "dns", "selector", "urltest", "fallback":
+		return true
+	default:
+		return false
+	}
+}
+
+func isKnownSingBoxOutboundType(t string) bool {
+	switch t {
+	case "vless", "vmess", "shadowsocks", "trojan", "hysteria2", "hysteria",
+		"anytls", "shadowtls", "ssh", "snell", "tuic", "naive",
+		"shadowsocksr", "ssr", "juicity", "mieru", "trusttunnel", "masque",
+		"socks", "http":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
+	var res jsonExtractResult
 	if eps, ok := doc["endpoints"].([]any); ok {
 		for _, epRaw := range eps {
 			ep, ok := epRaw.(map[string]any)
 			if !ok {
 				continue
 			}
-			switch strings.ToLower(strings.TrimSpace(strVal(ep["type"]))) {
-			case "wireguard":
+			epType := strings.ToLower(strings.TrimSpace(strVal(ep["type"])))
+			switch epType {
+			case "openconnect":
+				if p, ok := subscription.ParseOpenConnect(ep); ok {
+					c := p.Config
+					cfg := model.DefaultProxyConfig()
+					cfg.Protocol = model.ProtocolOpenConnect
+					cfg.Server, cfg.ServerPort = c.Server, c.ServerPort
+					cfg.Username, cfg.Password = c.Username, c.Password
+					cfg.Sni, cfg.AllowInsecure = c.Sni, c.AllowInsecure
+					cfg.OcPath, cfg.OcFlavor, cfg.OcAuthGroup = c.OcPath, c.OcFlavor, c.OcAuthGroup
+					cfg.OcCookie, cfg.OcNoUdp = c.OcCookie, c.OcNoUdp
+					cfg.OcFingerprint, cfg.OcCa = c.OcFingerprint, c.OcCa
+					cfg.OcCertificate, cfg.OcKey = c.OcCertificate, c.OcKey
+					res.proxies = append(res.proxies, ParsedProxy{Name: p.Name, Config: cfg})
+				} else {
+					res.rejectedKnown++
+				}
+			case "wireguard", "amneziawg":
 				if p, ok := parseSingBoxWireGuard(ep); ok {
-					out = append(out, *p)
+					res.proxies = append(res.proxies, *p)
+				} else {
+					res.rejectedKnown++
 				}
 			case "openvpn-client":
 				if p, ok := parseSingBoxOpenVPN(ep); ok {
-					out = append(out, *p)
+					res.proxies = append(res.proxies, *p)
+				} else {
+					res.rejectedKnown++
+				}
+			default:
+				if epType != "" {
+					res.hasUnknownCustom = true
 				}
 			}
 		}
@@ -330,16 +383,30 @@ func extractOutboundsFromJSONDoc(doc map[string]any) []ParsedProxy {
 			if !ok {
 				continue
 			}
+			obType := strings.ToLower(strings.TrimSpace(strVal(ob["type"])))
+			if isRoutingSingBoxOutboundType(obType) {
+				continue
+			}
 			if p, ok := parseSingBoxOutbound(ob); ok {
-				out = append(out, *p)
+				res.proxies = append(res.proxies, *p)
 				continue
 			}
 			if v2Nodes := parseV2RayOutbound(ob); len(v2Nodes) > 0 {
-				out = append(out, v2Nodes...)
+				res.proxies = append(res.proxies, v2Nodes...)
+				continue
+			}
+			if isKnownSingBoxOutboundType(obType) {
+				res.rejectedKnown++
+			} else if obType != "" {
+				res.hasUnknownCustom = true
 			}
 		}
 	}
-	return out
+	return res
+}
+
+func extractOutboundsFromJSONDoc(doc map[string]any) []ParsedProxy {
+	return extractOutboundsFromJSONDocWithMeta(doc).proxies
 }
 
 func hasOnlyRoutingOutbounds(doc map[string]any) bool {
@@ -355,9 +422,7 @@ func hasOnlyRoutingOutbounds(doc map[string]any) bool {
 		if !ok {
 			return false
 		}
-		switch strings.ToLower(strings.TrimSpace(strVal(ob["type"]))) {
-		case "direct", "block", "dns", "selector", "urltest", "fallback":
-		default:
+		if !isRoutingSingBoxOutboundType(strings.ToLower(strings.TrimSpace(strVal(ob["type"])))) {
 			return false
 		}
 	}
@@ -377,6 +442,21 @@ func IsRoutingOnlySingBoxJSON(raw string) bool {
 		return false
 	}
 	return hasOnlyRoutingOutbounds(doc)
+}
+
+// IsRejectedOnlySingBoxJSON reports whether raw is a sing-box JSON document containing
+// zero valid nodes because recognized protocol entries failed validation.
+func IsRejectedOnlySingBoxJSON(raw string) bool {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+	if !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return false
+	}
+	res := extractOutboundsFromJSONDocWithMeta(doc)
+	return len(res.proxies) == 0 && res.rejectedKnown > 0
 }
 
 func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
@@ -420,14 +500,18 @@ func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
 	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
 		return nil
 	}
-	out := extractOutboundsFromJSONDoc(doc)
-	if len(out) > 0 {
-		return out
+	extracted := extractOutboundsFromJSONDocWithMeta(doc)
+	if len(extracted.proxies) > 0 {
+		return extracted.proxies
 	}
 	if ttNode, ok := parseTrustTunnelSubscriptionJSON(doc); ok {
 		return []ParsedProxy{*ttNode}
 	}
 	if isIncompatibleV2RayJSON(doc) {
+		return nil
+	}
+	// Never bypass protocol validation by wrapping rejected known proxy/endpoint definitions as CUSTOM.
+	if extracted.rejectedKnown > 0 {
 		return nil
 	}
 	// A subscription server may return only routing skeletons for one User-Agent and real nodes for another.
@@ -439,9 +523,9 @@ func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
 		cfg := model.DefaultProxyConfig()
 		cfg.Protocol = model.ProtocolCustom
 		cfg.RawSingBoxJson = trimmed
-		out = append(out, ParsedProxy{Name: "Custom sing-box", Config: cfg})
+		return []ParsedProxy{{Name: "Custom sing-box", Config: cfg}}
 	}
-	return out
+	return nil
 }
 
 // isIncompatibleV2RayJSON detects V2Ray / Xray full config JSONs (e.g. log.loglevel, routing,
@@ -521,6 +605,8 @@ func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
 		case "ws":
 			if wsMap, ok := stream["wsSettings"].(map[string]any); ok {
 				cfg.TransportPath = strVal(wsMap["path"])
+				cfg.WsEarlyData = intVal(wsMap["maxEarlyData"], 0)
+				cfg.WsEarlyDataHeader = strVal(wsMap["earlyDataHeaderName"])
 				if h := strVal(wsMap["host"]); h != "" {
 					cfg.TransportHost = h
 				} else if hdrs, ok := wsMap["headers"].(map[string]any); ok {
@@ -552,7 +638,7 @@ func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
 				cfg.TransportPath = strVal(xMap["path"])
 				cfg.TransportHost = strVal(xMap["host"])
 				cfg.XhttpMode = strVal(xMap["mode"])
-				cfg.XhttpExtra = jsonOrStringVal(xMap["extra"])
+				cfg.XhttpExtra = subscription.TransportExtra(xMap)
 			}
 		}
 	}
@@ -588,6 +674,7 @@ func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
 				if proto == "vless" {
 					cfg.Protocol = model.ProtocolVLESS
 					cfg.Flow = normalizeVlessFlow(strVal(u["flow"]))
+					cfg.VlessEncryption = strVal(u["encryption"])
 					cfg.PacketEncoding = "xudp"
 				} else {
 					cfg.Protocol = model.ProtocolVMESS
@@ -806,6 +893,11 @@ func parseSingBoxWireGuard(ep map[string]any) (*ParsedProxy, bool) {
 	cfg.Server = server
 	cfg.ServerPort = port
 	cfg.WgPrivateKey = strVal(ep["private_key"])
+	awgOpts, awgOK := subscription.AmneziaOptionsStrict(ep["amnezia"])
+	if !awgOK {
+		return nil, false
+	}
+	cfg.WgAmnezia = awgOpts
 	cfg.WgPeerPublicKey = strVal(peer["public_key"])
 	cfg.WgPreSharedKey = strVal(peer["pre_shared_key"])
 	cfg.WgMtu = intVal(ep["mtu"], 1280)
@@ -874,6 +966,13 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	}
 	server := strVal(ob["server"])
 	port := intVal(ob["server_port"], 0)
+	realm, hasRealm := ob["realm"].(map[string]any)
+	if t == "hysteria2" && hasRealm {
+		server, port = subscription.GatewayAddress(strVal(realm["server_url"]))
+	}
+	if t == "hysteria2" && !hasRealm && port <= 0 {
+		port = subscription.Hysteria2DisplayPort(ob["server_ports"])
+	}
 	if port <= 0 && t == "mieru" {
 		port = parseFirstPortFromPortsSpec(strVal(ob["port_range"]))
 	}
@@ -895,6 +994,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	switch t {
 	case "vless":
 		cfg.Protocol = model.ProtocolVLESS
+		cfg.VlessEncryption = strVal(ob["encryption"])
 		cfg.UUID = strVal(ob["uuid"])
 		cfg.Flow = normalizeVlessFlow(strVal(ob["flow"]))
 		cfg.PacketEncoding = firstNonEmpty(strVal(ob["packet_encoding"]), "xudp")
@@ -915,6 +1015,11 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.TlsEnabled = true
 	case "hysteria2":
 		cfg.Protocol = model.ProtocolHysteria2
+		cfg.RealmUrl = strVal(realm["server_url"])
+		cfg.RealmId = strVal(realm["realm_id"])
+		cfg.RealmToken = strVal(realm["token"])
+		cfg.RealmStun = anyToStringSlice(realm["stun_servers"])
+		cfg.RealmIpVersion = intVal(realm["ip_version"], 0)
 		cfg.Password = strVal(ob["password"])
 		cfg.UpMbps = intVal(ob["up_mbps"], 0)
 		cfg.DownMbps = intVal(ob["down_mbps"], 0)
@@ -1095,9 +1200,11 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	if trMap, ok := ob["transport"].(map[string]any); ok {
 		cfg.Transport = normalizeTransport(strVal(trMap["type"]))
 		cfg.TransportPath = strVal(trMap["path"])
+		cfg.WsEarlyData = intVal(trMap["max_early_data"], 0)
+		cfg.WsEarlyDataHeader = strVal(trMap["early_data_header_name"])
 		cfg.GrpcServiceName = strVal(trMap["service_name"])
 		cfg.XhttpMode = strVal(trMap["mode"])
-		cfg.XhttpExtra = jsonOrStringVal(trMap["extra"])
+		cfg.XhttpExtra = subscription.TransportExtra(trMap)
 		if h := strVal(trMap["host"]); h != "" {
 			cfg.TransportHost = h
 		} else if hs := anyToStringSlice(trMap["host"]); len(hs) > 0 {
@@ -1112,6 +1219,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
 	cfg := model.DefaultProxyConfig()
 	cfg.Protocol = model.ProtocolWireGuard
+	seenAmnezia := make(map[string]struct{})
 	section := ""
 	for _, line := range strings.Split(raw, "\n") {
 		t := strings.TrimSpace(line)
@@ -1131,6 +1239,30 @@ func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
 		switch section {
 		case "[interface]":
 			switch k {
+			case "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4":
+				if _, dup := seenAmnezia[k]; dup {
+					return nil, false
+				}
+				seenAmnezia[k] = struct{}{}
+				if v == "" {
+					return nil, false
+				}
+				if cfg.WgAmnezia == nil {
+					cfg.WgAmnezia = make(map[string]string)
+				}
+				cfg.WgAmnezia[k] = v
+			case "i1", "i2", "i3", "i4", "i5":
+				if _, dup := seenAmnezia[k]; dup {
+					return nil, false
+				}
+				seenAmnezia[k] = struct{}{}
+				if v == "" {
+					continue
+				}
+				if cfg.WgAmnezia == nil {
+					cfg.WgAmnezia = make(map[string]string)
+				}
+				cfg.WgAmnezia[k] = v
 			case "privatekey":
 				cfg.WgPrivateKey = v
 			case "address":
@@ -1543,6 +1675,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (*ParsedProxy, 
 	switch t {
 	case "vless":
 		cfg.Protocol = model.ProtocolVLESS
+		cfg.VlessEncryption = strVal(m["encryption"])
 		cfg.UUID = strVal(m["uuid"])
 		cfg.Flow = normalizeVlessFlow(strVal(m["flow"]))
 		cfg.PacketEncoding = firstNonEmpty(strVal(m["packet-encoding"]), "xudp")
@@ -1585,7 +1718,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (*ParsedProxy, 
 			cfg.RealityShortId = strVal(ro["short-id"])
 		}
 		applyClashTransport(&cfg, m)
-	case "hysteria2":
+	case "hysteria2", "hy2":
 		cfg.Protocol = model.ProtocolHysteria2
 		cfg.Password = strVal(m["password"])
 		cfg.TlsEnabled = true
@@ -1669,6 +1802,11 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (*ParsedProxy, 
 	case "wireguard":
 		cfg.Protocol = model.ProtocolWireGuard
 		cfg.WgPrivateKey = strVal(m["private-key"])
+		awgOpts, awgOK := subscription.AmneziaOptionsStrict(m["amnezia-wg-option"])
+		if !awgOK {
+			return nil, false
+		}
+		cfg.WgAmnezia = awgOpts
 		cfg.WgPeerPublicKey = strVal(m["public-key"])
 		cfg.WgPreSharedKey = strVal(m["pre-shared-key"])
 		cfg.WgMtu = intVal(m["mtu"], 1280)
@@ -1809,6 +1947,8 @@ func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {
 	case "ws", "httpupgrade":
 		if opts, ok := m["ws-opts"].(map[string]any); ok {
 			cfg.TransportPath = strVal(opts["path"])
+			cfg.WsEarlyData = intVal(opts["max-early-data"], 0)
+			cfg.WsEarlyDataHeader = strVal(opts["early-data-header-name"])
 			if hdrs, ok := opts["headers"].(map[string]any); ok {
 				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
 			}
@@ -1861,93 +2001,7 @@ func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {
 }
 
 func extractClashXhttpExtra(xo map[string]any) string {
-	extra := map[string]any{}
-	if v := strVal(xo["x-padding-bytes"]); v != "" {
-		extra["xPaddingBytes"] = v
-	}
-	if _, ok := xo["no-grpc-header"]; ok && boolVal(xo["no-grpc-header"]) {
-		extra["noGRPCHeader"] = true
-	}
-	if v := strVal(xo["sc-max-each-post-bytes"]); v != "" {
-		extra["scMaxEachPostBytes"] = v
-	}
-	if v := strVal(xo["sc-min-posts-interval-ms"]); v != "" {
-		extra["scMinPostsIntervalMs"] = v
-	}
-	if _, ok := xo["x-padding-obfs-mode"]; ok && boolVal(xo["x-padding-obfs-mode"]) {
-		extra["xPaddingObfsMode"] = true
-	}
-	if v := strVal(xo["x-padding-placement"]); v != "" {
-		extra["xPaddingPlacement"] = v
-	}
-	if v := strVal(xo["x-padding-key"]); v != "" {
-		extra["xPaddingKey"] = v
-	}
-	if v := strVal(xo["x-padding-header"]); v != "" {
-		extra["xPaddingHeader"] = v
-	}
-	if v := strVal(xo["uplink-http-method"]); v != "" {
-		extra["uplinkHTTPMethod"] = v
-	}
-	siblingHdrs := map[string]any{}
-	if hdrs, ok := xo["headers"].(map[string]any); ok && len(hdrs) > 0 {
-		for k, v := range hdrs {
-			if strings.EqualFold(k, "host") {
-				continue
-			}
-			if sv := strVal(v); sv != "" {
-				siblingHdrs[k] = sv
-			}
-		}
-		if len(siblingHdrs) > 0 {
-			extra["headers"] = siblingHdrs
-		}
-	}
-
-	if ex, exists := xo["extra"]; exists && ex != nil {
-		var explicitMap map[string]any
-		var rawFallback string
-		switch tv := ex.(type) {
-		case string:
-			trimmed := strings.TrimSpace(tv)
-			if trimmed != "" {
-				if err := json.Unmarshal([]byte(trimmed), &explicitMap); err != nil {
-					rawFallback = trimmed
-				}
-			}
-		default:
-			if rawEx, err := json.Marshal(ex); err == nil {
-				_ = json.Unmarshal(rawEx, &explicitMap)
-			}
-		}
-		if explicitMap != nil {
-			for k, v := range explicitMap {
-				if strings.EqualFold(k, "headers") {
-					if exHdrs, ok := v.(map[string]any); ok {
-						merged := map[string]any{}
-						for hk, hv := range siblingHdrs {
-							merged[hk] = hv
-						}
-						for hk, hv := range exHdrs {
-							merged[hk] = hv
-						}
-						if len(merged) > 0 {
-							extra["headers"] = merged
-						}
-						continue
-					}
-				}
-				extra[k] = v
-			}
-		} else if rawFallback != "" && len(extra) == 0 {
-			return rawFallback
-		}
-	}
-
-	if len(extra) == 0 {
-		return ""
-	}
-	return jsonOrStringVal(extra)
+	return subscription.NormalizeClashXhttpExtra(xo)
 }
 
 func parseFirstPortFromPortsSpec(spec string) int {

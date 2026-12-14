@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -60,7 +61,8 @@ func BuildRuntimeConfig(
 
 	isWireGuard := !isDirectOnly && cfg.Protocol == model.ProtocolWireGuard
 	isOpenVPN := !isDirectOnly && cfg.Protocol == model.ProtocolOpenVPN
-	isEndpoint := isWireGuard || isOpenVPN
+	isOpenConnect := !isDirectOnly && cfg.Protocol == model.ProtocolOpenConnect
+	isEndpoint := isWireGuard || isOpenVPN || isOpenConnect
 	useFakeIp := settings.EnableFakeDns && settings.TunEnabled && !isDirectOnly
 	hostIPv6 := HasHostGlobalIPv6()
 	tunIPv6 := EffectiveTunIPv6(settings.Ipv6Mode, hostIPv6)
@@ -169,6 +171,8 @@ func BuildRuntimeConfig(
 
 	if isWireGuard {
 		root["endpoints"] = []any{buildWireGuardEndpoint(cfg, "proxy")}
+	} else if isOpenConnect {
+		root["endpoints"] = []any{topology.BuildOpenConnectEndpoint(toTopologyConfig(cfg), "proxy", "")}
 	} else if isOpenVPN {
 		root["endpoints"] = []any{buildOpenVPNEndpoint(cfg, "proxy")}
 	}
@@ -502,20 +506,22 @@ func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSe
 			continue
 		}
 		var nodeDnsTag string
-		if strings.TrimSpace(c.ServerDns) != "" && !isIpLiteral(c.Server) {
-			if existing, ok := dnsByURL[c.ServerDns]; ok {
+		if dnsAddr := strings.TrimSpace(c.ServerDns); dnsAddr != "" && !isIpLiteral(c.Server) {
+			if existing, ok := dnsByURL[dnsAddr]; ok {
 				nodeDnsTag = existing
 			} else {
 				nodeDnsTag = fmt.Sprintf("dns-node-%d", dnsIdx)
 				dnsIdx++
-				dnsByURL[c.ServerDns] = nodeDnsTag
-				extraNodeDns[nodeDnsTag] = c.ServerDns
+				dnsByURL[dnsAddr] = nodeDnsTag
+				extraNodeDns[nodeDnsTag] = dnsAddr
 			}
 		}
-		if c.Protocol == model.ProtocolWireGuard || c.Protocol == model.ProtocolOpenVPN {
+		if c.Protocol == model.ProtocolWireGuard || c.Protocol == model.ProtocolOpenVPN || c.Protocol == model.ProtocolOpenConnect {
 			var ep map[string]any
 			if c.Protocol == model.ProtocolWireGuard {
 				ep = buildWireGuardEndpoint(c, tag)
+			} else if c.Protocol == model.ProtocolOpenConnect {
+				ep = topology.BuildOpenConnectEndpoint(toTopologyConfig(c), tag, "")
 			} else {
 				ep = buildOpenVPNEndpoint(c, tag)
 			}
@@ -552,7 +558,7 @@ func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSe
 			"level":     "error",
 			"timestamp": false,
 		},
-		"dns": buildDnsObject(settings, nil, false, false, nil, extraNodeDns, false, false),
+		"dns":       buildDnsObject(settings, nil, false, false, nil, extraNodeDns, false, false),
 		"outbounds": outbounds,
 		"route": map[string]any{
 			"auto_detect_interface":   false,
@@ -656,8 +662,15 @@ func buildDnsObjectWithOptions(
 		servers = append(servers, parseDnsServer(settings.RemoteDns, "dns-remote", proxyDetourTag, "dns-local"))
 	}
 	servers = append(servers, parseDnsServer(settings.DirectDns, "dns-direct", "", "dns-local"))
-	for tag, serverURL := range extraNodeDnsServers {
-		servers = append(servers, parseDnsServer(serverURL, tag, "", "dns-direct"))
+	if len(extraNodeDnsServers) > 0 {
+		extraTags := make([]string, 0, len(extraNodeDnsServers))
+		for tag := range extraNodeDnsServers {
+			extraTags = append(extraTags, tag)
+		}
+		sort.Strings(extraTags)
+		for _, tag := range extraTags {
+			servers = append(servers, parseDnsServer(extraNodeDnsServers[tag], tag, "", "dns-direct"))
+		}
 	}
 	servers = append(servers, map[string]any{
 		"type": "local",
@@ -1119,30 +1132,7 @@ func parseDnsServer(raw, tag, detour, bootstrapResolver string) map[string]any {
 }
 
 func buildWireGuardEndpoint(c model.ProxyConfig, tag string) map[string]any {
-	addrs := c.WgLocalAddresses
-	if len(addrs) == 0 {
-		addrs = []string{"10.0.0.2/32"}
-	}
-	peer := map[string]any{
-		"address":     c.Server,
-		"port":        c.ServerPort,
-		"public_key":  c.WgPeerPublicKey,
-		"allowed_ips": []string{"0.0.0.0/0", "::/0"},
-	}
-	if c.WgPreSharedKey != "" {
-		peer["pre_shared_key"] = c.WgPreSharedKey
-	}
-	if len(c.WgReserved) == 3 {
-		peer["reserved"] = c.WgReserved
-	}
-	return map[string]any{
-		"type":        "wireguard",
-		"tag":         tag,
-		"mtu":         clampInt(c.WgMtu, 1280, 1500),
-		"address":     addrs,
-		"private_key": c.WgPrivateKey,
-		"peers":       []any{peer},
-	}
+	return topology.BuildWireGuardEndpoint(toTopologyConfig(c), tag, "")
 }
 
 func buildOpenVPNEndpoint(c model.ProxyConfig, tag string) map[string]any {

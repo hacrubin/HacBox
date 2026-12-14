@@ -5,17 +5,17 @@ import "time"
 type ProxyProtocol string
 
 const (
-	ProtocolVLESS       ProxyProtocol = "VLESS"
-	ProtocolVMESS       ProxyProtocol = "VMESS"
-	ProtocolShadowsocks ProxyProtocol = "SHADOWSOCKS"
-	ProtocolTrojan      ProxyProtocol = "TROJAN"
-	ProtocolHysteria2   ProxyProtocol = "HYSTERIA2"
-	ProtocolHysteria    ProxyProtocol = "HYSTERIA"
-	ProtocolTUIC        ProxyProtocol = "TUIC"
-	ProtocolAnyTLS      ProxyProtocol = "ANYTLS"
-	ProtocolShadowTLS   ProxyProtocol = "SHADOWTLS"
-	ProtocolSSH         ProxyProtocol = "SSH"
-	ProtocolSnell       ProxyProtocol = "SNELL"
+	ProtocolVLESS        ProxyProtocol = "VLESS"
+	ProtocolVMESS        ProxyProtocol = "VMESS"
+	ProtocolShadowsocks  ProxyProtocol = "SHADOWSOCKS"
+	ProtocolTrojan       ProxyProtocol = "TROJAN"
+	ProtocolHysteria2    ProxyProtocol = "HYSTERIA2"
+	ProtocolHysteria     ProxyProtocol = "HYSTERIA"
+	ProtocolTUIC         ProxyProtocol = "TUIC"
+	ProtocolAnyTLS       ProxyProtocol = "ANYTLS"
+	ProtocolShadowTLS    ProxyProtocol = "SHADOWTLS"
+	ProtocolSSH          ProxyProtocol = "SSH"
+	ProtocolSnell        ProxyProtocol = "SNELL"
 	ProtocolWireGuard    ProxyProtocol = "WIREGUARD"
 	ProtocolNaive        ProxyProtocol = "NAIVE"
 	ProtocolShadowsocksR ProxyProtocol = "SHADOWSOCKSR"
@@ -24,123 +24,144 @@ const (
 	ProtocolTrustTunnel  ProxyProtocol = "TRUSTTUNNEL"
 	ProtocolMasque       ProxyProtocol = "MASQUE"
 	ProtocolOpenVPN      ProxyProtocol = "OPENVPN"
+	ProtocolOpenConnect  ProxyProtocol = "OPENCONNECT"
 	ProtocolSOCKS5       ProxyProtocol = "SOCKS5"
-	ProtocolHTTP        ProxyProtocol = "HTTP"
-	ProtocolChain       ProxyProtocol = "CHAIN"
-	ProtocolCustom      ProxyProtocol = "CUSTOM"
+	ProtocolHTTP         ProxyProtocol = "HTTP"
+	ProtocolChain        ProxyProtocol = "CHAIN"
+	ProtocolCustom       ProxyProtocol = "CUSTOM"
 )
 
 type ProxyConfig struct {
-	Protocol          ProxyProtocol `json:"protocol"`
-	Server            string        `json:"server"`
-	ServerPort        int           `json:"serverPort"`
-	UUID              string        `json:"uuid,omitempty"`
-	Password          string        `json:"password,omitempty"`
-	Username          string        `json:"username,omitempty"`
-	Method            string        `json:"method,omitempty"`
-	AlterID           int           `json:"alterId,omitempty"`
-	Security          string        `json:"security,omitempty"`
-	Flow              string        `json:"flow,omitempty"`
-	PacketEncoding    string        `json:"packetEncoding,omitempty"`
-	Plugin            string        `json:"plugin,omitempty"`
-	PluginOpts        string        `json:"pluginOpts,omitempty"`
-	Transport         string        `json:"transport,omitempty"`
-	TransportPath     string        `json:"transportPath,omitempty"`
-	TransportHost     string        `json:"transportHost,omitempty"`
-	GrpcServiceName   string        `json:"grpcServiceName,omitempty"`
-	XhttpMode         string        `json:"xhttpMode,omitempty"`
-	XhttpExtra        string        `json:"xhttpExtra,omitempty"`
-	TlsEnabled        bool          `json:"tlsEnabled,omitempty"`
-	Sni               string        `json:"sni,omitempty"`
-	Alpn              []string      `json:"alpn,omitempty"`
-	AllowInsecure     bool          `json:"allowInsecure,omitempty"`
-	TlsCertificate    string        `json:"tlsCertificate,omitempty"`
-	UtlsFingerprint   string        `json:"utlsFingerprint,omitempty"`
-	RealityEnabled    bool          `json:"realityEnabled,omitempty"`
-	RealityPublicKey  string        `json:"realityPublicKey,omitempty"`
-	RealityShortId    string        `json:"realityShortId,omitempty"`
-	EchEnabled               bool   `json:"echEnabled,omitempty"`
-	EchConfig                string `json:"echConfig,omitempty"`
-	EchQueryServerName       string `json:"echQueryServerName,omitempty"`
-	MuxEnabled               bool   `json:"muxEnabled,omitempty"`
-	MuxProtocol              string `json:"muxProtocol,omitempty"`
-	MuxMaxConnections        int    `json:"muxMaxConnections,omitempty"`
-	MuxMinStreams            int    `json:"muxMinStreams,omitempty"`
-	MuxMaxStreams            int    `json:"muxMaxStreams,omitempty"`
-	MuxPadding               bool   `json:"muxPadding,omitempty"`
-	NaiveQuic                bool   `json:"naiveQuic,omitempty"`
-	NaiveUot                 bool   `json:"naiveUot,omitempty"`
-	NaiveInsecureConcurrency int    `json:"naiveInsecureConcurrency,omitempty"`
-	SocksVersion             string `json:"socksVersion,omitempty"`
-	UpMbps                   int           `json:"upMbps,omitempty"`
-	DownMbps                 int           `json:"downMbps,omitempty"`
-	ObfsType                 string        `json:"obfsType,omitempty"`
-	ObfsPassword             string        `json:"obfsPassword,omitempty"`
-	ServerPorts              []string      `json:"serverPorts,omitempty"`
-	HopInterval              string        `json:"hopInterval,omitempty"`
-	IdleSessionCheckInterval string        `json:"idleSessionCheckInterval,omitempty"`
-	IdleSessionTimeout       string        `json:"idleSessionTimeout,omitempty"`
-	MinIdleSession           int           `json:"minIdleSession,omitempty"`
-	ProtocolVersion          int           `json:"protocolVersion,omitempty"`
-	SshPrivateKey            string        `json:"sshPrivateKey,omitempty"`
-	SshPrivateKeyPassphrase  string        `json:"sshPrivateKeyPassphrase,omitempty"`
-	SshHostKey               []string      `json:"sshHostKey,omitempty"`
-	SshClientVersion         string        `json:"sshClientVersion,omitempty"`
-	SnellUserKey             string        `json:"snellUserKey,omitempty"`
-	SnellReuse               bool          `json:"snellReuse,omitempty"`
-	SnellMode                string        `json:"snellMode,omitempty"`
-	CongestionControl string        `json:"congestionControl,omitempty"`
-	UdpRelayMode      string        `json:"udpRelayMode,omitempty"`
-	ZeroRttHandshake  bool          `json:"zeroRttHandshake,omitempty"`
-	WgPrivateKey      string        `json:"wgPrivateKey,omitempty"`
-	WgPeerPublicKey   string        `json:"wgPeerPublicKey,omitempty"`
-	WgPreSharedKey    string        `json:"wgPreSharedKey,omitempty"`
-	WgLocalAddresses  []string      `json:"wgLocalAddresses,omitempty"`
-	WgReserved        []int         `json:"wgReserved,omitempty"`
-	WgMtu             int           `json:"wgMtu,omitempty"`
-	SsrProtocol             string   `json:"ssrProtocol,omitempty"`
-	SsrProtocolParam        string   `json:"ssrProtocolParam,omitempty"`
-	SsrObfs                 string   `json:"ssrObfs,omitempty"`
-	SsrObfsParam            string   `json:"ssrObfsParam,omitempty"`
-	JuicityPinnedCertSha256 string   `json:"juicityPinnedCertSha256,omitempty"`
-	MieruPortRange          string   `json:"mieruPortRange,omitempty"`
-	MieruTransport          string   `json:"mieruTransport,omitempty"`
-	MieruMultiplexing       string   `json:"mieruMultiplexing,omitempty"`
-	MieruHandshakeMode      string   `json:"mieruHandshakeMode,omitempty"`
-	MieruTrafficPattern     string   `json:"mieruTrafficPattern,omitempty"`
-	MieruMtu                int      `json:"mieruMtu,omitempty"`
-	MieruDialerProtocol     string   `json:"mieruDialerProtocol,omitempty"`
-	MieruDialerHost         string   `json:"mieruDialerHost,omitempty"`
-	MieruDialerPort         int      `json:"mieruDialerPort,omitempty"`
-	MieruDialerUdpAssociate bool     `json:"mieruDialerUdpAssociate,omitempty"`
-	MieruDialerUsername     string   `json:"mieruDialerUsername,omitempty"`
-	MieruDialerPassword     string   `json:"mieruDialerPassword,omitempty"`
-	TrustTunnelQuic         bool     `json:"trustTunnelQuic,omitempty"`
-	TrustTunnelHealthCheck  bool     `json:"trustTunnelHealthCheck,omitempty"`
-	MasquePrivateKey        string   `json:"masquePrivateKey,omitempty"`
-	MasquePublicKey         string   `json:"masquePublicKey,omitempty"`
-	MasqueLocalAddresses    []string `json:"masqueLocalAddresses,omitempty"`
-	MasqueUri               string   `json:"masqueUri,omitempty"`
-	MasqueMtu               int      `json:"masqueMtu,omitempty"`
-	OvpnMode                string   `json:"ovpnMode,omitempty"`
-	OvpnNetwork             string   `json:"ovpnNetwork,omitempty"`
-	OvpnCaCert              string   `json:"ovpnCaCert,omitempty"`
-	OvpnPeerFingerprints    []string `json:"ovpnPeerFingerprints,omitempty"`
-	OvpnClientCert          string   `json:"ovpnClientCert,omitempty"`
-	OvpnClientKey           string   `json:"ovpnClientKey,omitempty"`
-	OvpnStaticKey           string   `json:"ovpnStaticKey,omitempty"`
-	OvpnTlsCryptType        string   `json:"ovpnTlsCryptType,omitempty"`
-	OvpnTlsCryptKey         string   `json:"ovpnTlsCryptKey,omitempty"`
-	OvpnKeyDirection        string   `json:"ovpnKeyDirection,omitempty"`
-	OvpnCipher              string   `json:"ovpnCipher,omitempty"`
-	OvpnDataCiphers         []string `json:"ovpnDataCiphers,omitempty"`
-	OvpnAuth                string   `json:"ovpnAuth,omitempty"`
-	OvpnLocalAddresses      []string `json:"ovpnLocalAddresses,omitempty"`
-	OvpnMtu                 int      `json:"ovpnMtu,omitempty"`
-	ServerDns         string        `json:"serverDns,omitempty"`
-	RawSingBoxJson    string        `json:"rawSingBoxJson,omitempty"`
-	DetourRef         string        `json:"detourRef,omitempty"`
-	ChainHops         []string      `json:"chainHops,omitempty"`
+	Protocol                 ProxyProtocol     `json:"protocol"`
+	Server                   string            `json:"server"`
+	ServerPort               int               `json:"serverPort"`
+	UUID                     string            `json:"uuid,omitempty"`
+	Password                 string            `json:"password,omitempty"`
+	Username                 string            `json:"username,omitempty"`
+	Method                   string            `json:"method,omitempty"`
+	AlterID                  int               `json:"alterId,omitempty"`
+	Security                 string            `json:"security,omitempty"`
+	Flow                     string            `json:"flow,omitempty"`
+	PacketEncoding           string            `json:"packetEncoding,omitempty"`
+	Plugin                   string            `json:"plugin,omitempty"`
+	PluginOpts               string            `json:"pluginOpts,omitempty"`
+	Transport                string            `json:"transport,omitempty"`
+	TransportPath            string            `json:"transportPath,omitempty"`
+	TransportHost            string            `json:"transportHost,omitempty"`
+	GrpcServiceName          string            `json:"grpcServiceName,omitempty"`
+	XhttpMode                string            `json:"xhttpMode,omitempty"`
+	XhttpExtra               string            `json:"xhttpExtra,omitempty"`
+	VlessEncryption          string            `json:"vlessEncryption,omitempty"`
+	WsEarlyData              int               `json:"wsEarlyData,omitempty"`
+	WsEarlyDataHeader        string            `json:"wsEarlyDataHeader,omitempty"`
+	WgAmnezia                map[string]string `json:"wgAmnezia,omitempty"`
+	RealmUrl                 string            `json:"realmUrl,omitempty"`
+	RealmId                  string            `json:"realmId,omitempty"`
+	RealmToken               string            `json:"realmToken,omitempty"`
+	RealmStun                []string          `json:"realmStun,omitempty"`
+	RealmIpVersion           int               `json:"realmIpVersion,omitempty"`
+	OcFlavor                 string            `json:"ocFlavor,omitempty"`
+	OcPath                   string            `json:"ocPath,omitempty"`
+	OcAuthGroup              string            `json:"ocAuthGroup,omitempty"`
+	OcCookie                 string            `json:"ocCookie,omitempty"`
+	OcNoUdp                  bool              `json:"ocNoUdp,omitempty"`
+	OcFingerprint            string            `json:"ocFingerprint,omitempty"`
+	OcCa                     string            `json:"ocCa,omitempty"`
+	OcCertificate            string            `json:"ocCertificate,omitempty"`
+	OcKey                    string            `json:"ocKey,omitempty"`
+	TlsEnabled               bool              `json:"tlsEnabled,omitempty"`
+	Sni                      string            `json:"sni,omitempty"`
+	Alpn                     []string          `json:"alpn,omitempty"`
+	AllowInsecure            bool              `json:"allowInsecure,omitempty"`
+	TlsCertificate           string            `json:"tlsCertificate,omitempty"`
+	UtlsFingerprint          string            `json:"utlsFingerprint,omitempty"`
+	RealityEnabled           bool              `json:"realityEnabled,omitempty"`
+	RealityPublicKey         string            `json:"realityPublicKey,omitempty"`
+	RealityShortId           string            `json:"realityShortId,omitempty"`
+	EchEnabled               bool              `json:"echEnabled,omitempty"`
+	EchConfig                string            `json:"echConfig,omitempty"`
+	EchQueryServerName       string            `json:"echQueryServerName,omitempty"`
+	MuxEnabled               bool              `json:"muxEnabled,omitempty"`
+	MuxProtocol              string            `json:"muxProtocol,omitempty"`
+	MuxMaxConnections        int               `json:"muxMaxConnections,omitempty"`
+	MuxMinStreams            int               `json:"muxMinStreams,omitempty"`
+	MuxMaxStreams            int               `json:"muxMaxStreams,omitempty"`
+	MuxPadding               bool              `json:"muxPadding,omitempty"`
+	NaiveQuic                bool              `json:"naiveQuic,omitempty"`
+	NaiveUot                 bool              `json:"naiveUot,omitempty"`
+	NaiveInsecureConcurrency int               `json:"naiveInsecureConcurrency,omitempty"`
+	SocksVersion             string            `json:"socksVersion,omitempty"`
+	UpMbps                   int               `json:"upMbps,omitempty"`
+	DownMbps                 int               `json:"downMbps,omitempty"`
+	ObfsType                 string            `json:"obfsType,omitempty"`
+	ObfsPassword             string            `json:"obfsPassword,omitempty"`
+	ServerPorts              []string          `json:"serverPorts,omitempty"`
+	HopInterval              string            `json:"hopInterval,omitempty"`
+	IdleSessionCheckInterval string            `json:"idleSessionCheckInterval,omitempty"`
+	IdleSessionTimeout       string            `json:"idleSessionTimeout,omitempty"`
+	MinIdleSession           int               `json:"minIdleSession,omitempty"`
+	ProtocolVersion          int               `json:"protocolVersion,omitempty"`
+	SshPrivateKey            string            `json:"sshPrivateKey,omitempty"`
+	SshPrivateKeyPassphrase  string            `json:"sshPrivateKeyPassphrase,omitempty"`
+	SshHostKey               []string          `json:"sshHostKey,omitempty"`
+	SshClientVersion         string            `json:"sshClientVersion,omitempty"`
+	SnellUserKey             string            `json:"snellUserKey,omitempty"`
+	SnellReuse               bool              `json:"snellReuse,omitempty"`
+	SnellMode                string            `json:"snellMode,omitempty"`
+	CongestionControl        string            `json:"congestionControl,omitempty"`
+	UdpRelayMode             string            `json:"udpRelayMode,omitempty"`
+	ZeroRttHandshake         bool              `json:"zeroRttHandshake,omitempty"`
+	WgPrivateKey             string            `json:"wgPrivateKey,omitempty"`
+	WgPeerPublicKey          string            `json:"wgPeerPublicKey,omitempty"`
+	WgPreSharedKey           string            `json:"wgPreSharedKey,omitempty"`
+	WgLocalAddresses         []string          `json:"wgLocalAddresses,omitempty"`
+	WgReserved               []int             `json:"wgReserved,omitempty"`
+	WgMtu                    int               `json:"wgMtu,omitempty"`
+	SsrProtocol              string            `json:"ssrProtocol,omitempty"`
+	SsrProtocolParam         string            `json:"ssrProtocolParam,omitempty"`
+	SsrObfs                  string            `json:"ssrObfs,omitempty"`
+	SsrObfsParam             string            `json:"ssrObfsParam,omitempty"`
+	JuicityPinnedCertSha256  string            `json:"juicityPinnedCertSha256,omitempty"`
+	MieruPortRange           string            `json:"mieruPortRange,omitempty"`
+	MieruTransport           string            `json:"mieruTransport,omitempty"`
+	MieruMultiplexing        string            `json:"mieruMultiplexing,omitempty"`
+	MieruHandshakeMode       string            `json:"mieruHandshakeMode,omitempty"`
+	MieruTrafficPattern      string            `json:"mieruTrafficPattern,omitempty"`
+	MieruMtu                 int               `json:"mieruMtu,omitempty"`
+	MieruDialerProtocol      string            `json:"mieruDialerProtocol,omitempty"`
+	MieruDialerHost          string            `json:"mieruDialerHost,omitempty"`
+	MieruDialerPort          int               `json:"mieruDialerPort,omitempty"`
+	MieruDialerUdpAssociate  bool              `json:"mieruDialerUdpAssociate,omitempty"`
+	MieruDialerUsername      string            `json:"mieruDialerUsername,omitempty"`
+	MieruDialerPassword      string            `json:"mieruDialerPassword,omitempty"`
+	TrustTunnelQuic          bool              `json:"trustTunnelQuic,omitempty"`
+	TrustTunnelHealthCheck   bool              `json:"trustTunnelHealthCheck,omitempty"`
+	MasquePrivateKey         string            `json:"masquePrivateKey,omitempty"`
+	MasquePublicKey          string            `json:"masquePublicKey,omitempty"`
+	MasqueLocalAddresses     []string          `json:"masqueLocalAddresses,omitempty"`
+	MasqueUri                string            `json:"masqueUri,omitempty"`
+	MasqueMtu                int               `json:"masqueMtu,omitempty"`
+	OvpnMode                 string            `json:"ovpnMode,omitempty"`
+	OvpnNetwork              string            `json:"ovpnNetwork,omitempty"`
+	OvpnCaCert               string            `json:"ovpnCaCert,omitempty"`
+	OvpnPeerFingerprints     []string          `json:"ovpnPeerFingerprints,omitempty"`
+	OvpnClientCert           string            `json:"ovpnClientCert,omitempty"`
+	OvpnClientKey            string            `json:"ovpnClientKey,omitempty"`
+	OvpnStaticKey            string            `json:"ovpnStaticKey,omitempty"`
+	OvpnTlsCryptType         string            `json:"ovpnTlsCryptType,omitempty"`
+	OvpnTlsCryptKey          string            `json:"ovpnTlsCryptKey,omitempty"`
+	OvpnKeyDirection         string            `json:"ovpnKeyDirection,omitempty"`
+	OvpnCipher               string            `json:"ovpnCipher,omitempty"`
+	OvpnDataCiphers          []string          `json:"ovpnDataCiphers,omitempty"`
+	OvpnAuth                 string            `json:"ovpnAuth,omitempty"`
+	OvpnLocalAddresses       []string          `json:"ovpnLocalAddresses,omitempty"`
+	OvpnMtu                  int               `json:"ovpnMtu,omitempty"`
+	ServerDns                string            `json:"serverDns,omitempty"`
+	RawSingBoxJson           string            `json:"rawSingBoxJson,omitempty"`
+	DetourRef                string            `json:"detourRef,omitempty"`
+	ChainHops                []string          `json:"chainHops,omitempty"`
+	SourceProvider           string            `json:"sourceProvider,omitempty"`
+	SourceName               string            `json:"sourceName,omitempty"`
 }
 
 func DefaultProxyConfig() ProxyConfig {
@@ -269,61 +290,61 @@ type PerAppEntry struct {
 }
 
 type AppSettings struct {
-	OutboundMode         string        `json:"outboundMode"` // RULE | GLOBAL | DIRECT
-	SystemProxyEnabled   bool          `json:"systemProxyEnabled"`
-	TunEnabled           bool          `json:"tunEnabled"`
-	WinBridgeEnabled     bool          `json:"winBridgeEnabled"` // Windows non-TUN transparent per-app proxy (WinDivert)
-	MixedPort            int           `json:"mixedPort"`
-	AllowLan             bool          `json:"allowLan"`
-	StrictRoute          bool          `json:"strictRoute"`
-	Ipv6Mode             string        `json:"ipv6Mode"` // DISABLE | ENABLE | PREFER | ONLY
-	TunMtu               int           `json:"tunMtu"`
-	TunStack             string        `json:"tunStack"` // gvisor | system | mixed
-	SniffEnabled         bool          `json:"sniffEnabled"`
-	ResolveDestination   bool          `json:"resolveDestination"`
-	BypassLan            bool          `json:"bypassLan"`
-	BypassLanInCore      bool          `json:"bypassLanInCore"`
-	RuleSetSource        string        `json:"ruleSetSource"` // JSDELIVR_FIRST | GITHUB_FIRST
-	RemoteDns            string        `json:"remoteDns"`
-	RemoteDnsStrategy    string        `json:"remoteDnsStrategy"` // AUTO | PREFER_IPV4 | PREFER_IPV6 | IPV4_ONLY | IPV6_ONLY
-	DirectDns            string        `json:"directDns"`
-	DirectDnsStrategy    string        `json:"directDnsStrategy"`
-	ServerDomainStrategy string        `json:"serverDomainStrategy"`
-	EnableDnsRouting     bool          `json:"enableDnsRouting"`
-	EnableFakeDns        bool          `json:"enableFakeDns"`
-	PerAppEnabled        bool          `json:"perAppEnabled"`
-	PerAppBypassMode     bool          `json:"perAppBypassMode"` // TUN 分应用方向：true=绕过已选, false=仅代理已选
-	PerAppEntries        []PerAppEntry `json:"perAppEntries"`    // TUN 自定义/已选应用规则
-	TunAppBundles        []string      `json:"tunAppBundles"`    // TUN 常用应用套件 ID
-	WinBridgeBundles     []string      `json:"winBridgeBundles"` // Windows 无 TUN 透明代理（固定白名单）常用应用套件 ID
-	WinBridgeEntries     []PerAppEntry `json:"winBridgeEntries"` // Windows 无 TUN 透明代理（固定白名单）自定义应用规则
-	UrlTestUrl           string        `json:"urlTestUrl"`
-	UrlTestConcurrency   int           `json:"urlTestConcurrency"`
-	ThemeMode            string        `json:"themeMode"` // SYSTEM | LIGHT | DARK
-	PureBlackDark        bool          `json:"pureBlackDark"`
-	SeedColorIndex       int           `json:"seedColorIndex"`
-	Language             string        `json:"language"` // SYSTEM | ZH_CN | ZH_TW | EN
-	SelectedProfileId    int64           `json:"selectedProfileId"`
-	SelectedGroupId      int64           `json:"selectedGroupId"`
-	LastProfileByGroup   map[int64]int64 `json:"lastProfileByGroup,omitempty"`
-	ProxyGridColumns     int           `json:"proxyGridColumns"`
-	ProxySortMode        string        `json:"proxySortMode"` // DEFAULT | LATENCY_ASC | NAME_ASC
-	PolicyGroupsEnabled  bool          `json:"policyGroupsEnabled"`
-	ProxyViewMode        string        `json:"proxyViewMode"`
-	StripGroupEmojis     bool          `json:"stripGroupEmojis"`       // default true (UI display only)
-	OverrideJson         string        `json:"overrideJson,omitempty"` // Portable override.Config JSON surviving subscription updates
-	LaunchAtLogin        bool          `json:"launchAtLogin"`
-	StartMinimized       bool          `json:"startMinimized"`
-	CloseToTray          bool          `json:"closeToTray"`
-	AutoConnect          bool          `json:"autoConnect"`
-	SyncProvider           string `json:"syncProvider"` // NONE | WEBDAV
-	SyncFileName           string `json:"syncFileName"`
-	SyncEncryptionPassword string `json:"syncEncryptionPassword"`
-	SyncLastAtMs           int64  `json:"syncLastAtMs"`
-	SyncLastDevice         string `json:"syncLastDevice"`
-	WebdavUrl              string `json:"webdavUrl"`
-	WebdavUsername         string `json:"webdavUsername"`
-	WebdavPassword         string `json:"webdavPassword"`
+	OutboundMode           string          `json:"outboundMode"` // RULE | GLOBAL | DIRECT
+	SystemProxyEnabled     bool            `json:"systemProxyEnabled"`
+	TunEnabled             bool            `json:"tunEnabled"`
+	WinBridgeEnabled       bool            `json:"winBridgeEnabled"` // Windows non-TUN transparent per-app proxy (WinDivert)
+	MixedPort              int             `json:"mixedPort"`
+	AllowLan               bool            `json:"allowLan"`
+	StrictRoute            bool            `json:"strictRoute"`
+	Ipv6Mode               string          `json:"ipv6Mode"` // DISABLE | ENABLE | PREFER | ONLY
+	TunMtu                 int             `json:"tunMtu"`
+	TunStack               string          `json:"tunStack"` // gvisor | system | mixed
+	SniffEnabled           bool            `json:"sniffEnabled"`
+	ResolveDestination     bool            `json:"resolveDestination"`
+	BypassLan              bool            `json:"bypassLan"`
+	BypassLanInCore        bool            `json:"bypassLanInCore"`
+	RuleSetSource          string          `json:"ruleSetSource"` // JSDELIVR_FIRST | GITHUB_FIRST
+	RemoteDns              string          `json:"remoteDns"`
+	RemoteDnsStrategy      string          `json:"remoteDnsStrategy"` // AUTO | PREFER_IPV4 | PREFER_IPV6 | IPV4_ONLY | IPV6_ONLY
+	DirectDns              string          `json:"directDns"`
+	DirectDnsStrategy      string          `json:"directDnsStrategy"`
+	ServerDomainStrategy   string          `json:"serverDomainStrategy"`
+	EnableDnsRouting       bool            `json:"enableDnsRouting"`
+	EnableFakeDns          bool            `json:"enableFakeDns"`
+	PerAppEnabled          bool            `json:"perAppEnabled"`
+	PerAppBypassMode       bool            `json:"perAppBypassMode"` // TUN 分应用方向：true=绕过已选, false=仅代理已选
+	PerAppEntries          []PerAppEntry   `json:"perAppEntries"`    // TUN 自定义/已选应用规则
+	TunAppBundles          []string        `json:"tunAppBundles"`    // TUN 常用应用套件 ID
+	WinBridgeBundles       []string        `json:"winBridgeBundles"` // Windows 无 TUN 透明代理（固定白名单）常用应用套件 ID
+	WinBridgeEntries       []PerAppEntry   `json:"winBridgeEntries"` // Windows 无 TUN 透明代理（固定白名单）自定义应用规则
+	UrlTestUrl             string          `json:"urlTestUrl"`
+	UrlTestConcurrency     int             `json:"urlTestConcurrency"`
+	ThemeMode              string          `json:"themeMode"` // SYSTEM | LIGHT | DARK
+	PureBlackDark          bool            `json:"pureBlackDark"`
+	SeedColorIndex         int             `json:"seedColorIndex"`
+	Language               string          `json:"language"` // SYSTEM | ZH_CN | ZH_TW | EN
+	SelectedProfileId      int64           `json:"selectedProfileId"`
+	SelectedGroupId        int64           `json:"selectedGroupId"`
+	LastProfileByGroup     map[int64]int64 `json:"lastProfileByGroup,omitempty"`
+	ProxyGridColumns       int             `json:"proxyGridColumns"`
+	ProxySortMode          string          `json:"proxySortMode"` // DEFAULT | LATENCY_ASC | NAME_ASC
+	PolicyGroupsEnabled    bool            `json:"policyGroupsEnabled"`
+	ProxyViewMode          string          `json:"proxyViewMode"`
+	StripGroupEmojis       bool            `json:"stripGroupEmojis"`       // default true (UI display only)
+	OverrideJson           string          `json:"overrideJson,omitempty"` // Portable override.Config JSON surviving subscription updates
+	LaunchAtLogin          bool            `json:"launchAtLogin"`
+	StartMinimized         bool            `json:"startMinimized"`
+	CloseToTray            bool            `json:"closeToTray"`
+	AutoConnect            bool            `json:"autoConnect"`
+	SyncProvider           string          `json:"syncProvider"` // NONE | WEBDAV
+	SyncFileName           string          `json:"syncFileName"`
+	SyncEncryptionPassword string          `json:"syncEncryptionPassword"`
+	SyncLastAtMs           int64           `json:"syncLastAtMs"`
+	SyncLastDevice         string          `json:"syncLastDevice"`
+	WebdavUrl              string          `json:"webdavUrl"`
+	WebdavUsername         string          `json:"webdavUsername"`
+	WebdavPassword         string          `json:"webdavPassword"`
 }
 
 func DefaultAppSettings() AppSettings {
@@ -418,23 +439,23 @@ type CoreStatus struct {
 }
 
 type CoreStatsSnapshot struct {
-	Running            bool  `json:"running"`
-	UplinkTotal        int64 `json:"uplinkTotal"`
-	DownlinkTotal      int64 `json:"downlinkTotal"`
-	ProxyUplinkTotal   int64 `json:"proxyUplinkTotal"`
-	ProxyDownlinkTotal int64 `json:"proxyDownlinkTotal"`
-	DirectUplinkTotal  int64 `json:"directUplinkTotal"`
+	Running             bool  `json:"running"`
+	UplinkTotal         int64 `json:"uplinkTotal"`
+	DownlinkTotal       int64 `json:"downlinkTotal"`
+	ProxyUplinkTotal    int64 `json:"proxyUplinkTotal"`
+	ProxyDownlinkTotal  int64 `json:"proxyDownlinkTotal"`
+	DirectUplinkTotal   int64 `json:"directUplinkTotal"`
 	DirectDownlinkTotal int64 `json:"directDownlinkTotal"`
-	UplinkRate         int64 `json:"uplinkRate"`
-	DownlinkRate       int64 `json:"downlinkRate"`
-	ProxyUpRate        int64 `json:"proxyUpRate"`
-	ProxyDownRate      int64 `json:"proxyDownRate"`
-	DirectUpRate       int64 `json:"directUpRate"`
-	DirectDownRate     int64 `json:"directDownRate"`
-	ActiveConnections  int   `json:"activeConnections"`
-	MemoryBytes        int64 `json:"memoryBytes"`
-	Goroutines         int   `json:"goroutines"`
-	LogCount           int   `json:"logCount"`
+	UplinkRate          int64 `json:"uplinkRate"`
+	DownlinkRate        int64 `json:"downlinkRate"`
+	ProxyUpRate         int64 `json:"proxyUpRate"`
+	ProxyDownRate       int64 `json:"proxyDownRate"`
+	DirectUpRate        int64 `json:"directUpRate"`
+	DirectDownRate      int64 `json:"directDownRate"`
+	ActiveConnections   int   `json:"activeConnections"`
+	MemoryBytes         int64 `json:"memoryBytes"`
+	Goroutines          int   `json:"goroutines"`
+	LogCount            int   `json:"logCount"`
 }
 
 type ActiveConnection struct {
@@ -461,19 +482,19 @@ type CoreLogEntry struct {
 }
 
 type EgressIpInfo struct {
-	IP            string   `json:"ip"`
-	CountryCode   string   `json:"countryCode"`
-	Country       string   `json:"country"`
-	City          string   `json:"city"`
-	Org           string   `json:"org"`
-	ASN           string   `json:"asn"`
-	IpType        string   `json:"ipType"`  // RESIDENTIAL | MOBILE | DATACENTER | BUSINESS | EDUCATION | UNKNOWN
-	Quality       string   `json:"quality"` // CLEAN | GOOD | MODERATE | RISKY | UNKNOWN
-	AbuserScore   *float64 `json:"abuserScore,omitempty"`
-	IsProxyOrVpn  bool     `json:"isProxyOrVpn"`
-	IsDirect      bool     `json:"isDirect"`
-	Source        string   `json:"source"`
-	CheckedAtMs   int64    `json:"checkedAtMs"`
+	IP           string   `json:"ip"`
+	CountryCode  string   `json:"countryCode"`
+	Country      string   `json:"country"`
+	City         string   `json:"city"`
+	Org          string   `json:"org"`
+	ASN          string   `json:"asn"`
+	IpType       string   `json:"ipType"`  // RESIDENTIAL | MOBILE | DATACENTER | BUSINESS | EDUCATION | UNKNOWN
+	Quality      string   `json:"quality"` // CLEAN | GOOD | MODERATE | RISKY | UNKNOWN
+	AbuserScore  *float64 `json:"abuserScore,omitempty"`
+	IsProxyOrVpn bool     `json:"isProxyOrVpn"`
+	IsDirect     bool     `json:"isDirect"`
+	Source       string   `json:"source"`
+	CheckedAtMs  int64    `json:"checkedAtMs"`
 }
 
 type InstalledAppInfo struct {

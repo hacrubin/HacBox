@@ -28,7 +28,7 @@
 - **多语言支持**：支持简体中文、繁體中文、English，默认跟随系统语言自动切换。
 
 ### 全面的协议与订阅管理
-- **丰富协议支持**：支持 `VLESS`、`VMess`、`Shadowsocks`、`ShadowsocksR`、`Trojan`、`Hysteria`、`Hysteria2`、`TUIC`、`NaiveProxy`、`MASQUE`、`Mieru`、`TrustTunnel`、`Juicity`、`WireGuard`、`OpenVPN`、`AnyTLS`、`ShadowTLS`、`SSH`、`Snell`、`SOCKS4/4a/5`、`HTTP`、自定义配置以及可视化 **链式代理**，并支持 `XHTTP (SplitHTTP)`、`ECH` 与多路复用。
+- **丰富协议支持**：支持 `VLESS`、`VLESS Encryption`、`VMess`、`Shadowsocks`、`ShadowsocksR`、`Trojan`、`Hysteria`、`Hysteria2`、`Hysteria2 Realm`、`TUIC`、`NaiveProxy`、`MASQUE`、`Mieru`、`TrustTunnel`、`Juicity`、`WireGuard`、`AmneziaWG`、`OpenVPN`、`OpenConnect`、`AnyTLS`、`ShadowTLS`、`SSH`、`Snell`、`SOCKS4/4a/5`、`HTTP`、自定义配置以及可视化 **链式代理**，并支持 `XHTTP (SplitHTTP)`（含独立下行与 `xmux`）、`WebSocket Early Data`、`ECH` 与多路复用。
 - **多格式订阅与扫码导入**：兼容单条/批量分享链接、扫码导入（相机、相册选图、拖入图片或直接粘贴截图）、Base64 订阅、Clash / Mihomo YAML、sing-box JSON、TrustTunnel 官方二维码/订阅及 OpenVPN `.ovpn` 配置；支持「仅导入节点」与「完整配置导入」双模式，自动解析剩余流量与到期时间，支持自定义定时自动更新。
 - **全局配置覆写**：支持自定义注入节点、前后置分流规则、静态 Hosts 与 DNS 覆写，订阅刷新后自动保留你的个性化设置。
 

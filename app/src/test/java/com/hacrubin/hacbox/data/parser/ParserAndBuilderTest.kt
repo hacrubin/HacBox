@@ -38,6 +38,182 @@ class ParserAndBuilderTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
+    fun vlessEncryptionAndEarlyDataSurviveImportAndExport() {
+        val link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?" +
+            "encryption=mlkem768x25519plus.native.1rtt.test&type=ws&path=%2Fws%3Fed%3D2048%26sig%3Da%252Fb"
+        val node = ShareLinkParser.parseLine(link)!!
+        val cfg = ShareLinkParser.parseLine(ShareLinkParser.exportLink(node.name, node.config))!!.config
+        val raw = SingBoxConfigBuilder.buildRuntimeConfig(cfg, AppSettings(), emptyList())
+        val proxy = json.parseToJsonElement(raw).jsonObject["outbounds"]!!.jsonArray
+            .first { it.jsonObject["type"]?.jsonPrimitive?.content == "vless" }.jsonObject
+        assertEquals("mlkem768x25519plus.native.1rtt.test", proxy["encryption"]!!.jsonPrimitive.content)
+        val transport = proxy["transport"]!!.jsonObject
+        assertEquals("/ws?sig=a%2Fb", transport["path"]!!.jsonPrimitive.content)
+        assertEquals(2048, transport["max_early_data"]!!.jsonPrimitive.int)
+        assertEquals("Sec-WebSocket-Protocol", transport["early_data_header_name"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun realmCredentialsAreSeparateFromNodePassword() {
+        val link = "hysteria2+realm://login%3Atoken@example.com/lab?auth=p%2Bq&stun=a:3478&stun=b:3478"
+        val node = ShareLinkParser.parseLine(link)!!
+        val cfg = ShareLinkParser.parseLine(ShareLinkParser.exportLink(node.name, node.config))!!.config
+        assertEquals("login:token", cfg.realmToken)
+        assertEquals("p+q", cfg.password)
+        assertEquals(listOf("a:3478", "b:3478"), cfg.realmStun)
+        val raw = SingBoxConfigBuilder.buildRuntimeConfig(cfg, AppSettings(), emptyList())
+        val proxy = json.parseToJsonElement(raw).jsonObject["outbounds"]!!.jsonArray
+            .first { it.jsonObject["type"]?.jsonPrimitive?.content == "hysteria2" }.jsonObject
+        assertEquals("lab", proxy["realm"]!!.jsonObject["realm_id"]!!.jsonPrimitive.content)
+        assertFalse(proxy.containsKey("server"))
+        assertFalse(proxy.containsKey("server_port"))
+    }
+
+    @Test
+    fun userspaceVpnEndpointsPreserveTheirOptions() {
+        val conf = """
+            [Interface]
+            Address = 10.0.0.2/32
+            PrivateKey = private
+            Jc = 4
+            S4 = 8
+            H1 = 10000-20000
+            [Peer]
+            PublicKey = peer
+            Endpoint = gateway.example:51820
+        """.trimIndent()
+        val wg = SubscriptionParser.parseContent(conf, "AWG").single().config
+        val oc = ShareLinkParser.parseLine("openconnect://a:b@gateway.example:443/group?flavor=gp&no_udp=1")!!.config
+        for ((cfg, type) in listOf(wg to "amneziawg", oc to "openconnect")) {
+            val raw = SingBoxConfigBuilder.buildRuntimeConfig(cfg, AppSettings(), emptyList())
+            val ep = json.parseToJsonElement(raw).jsonObject["endpoints"]!!.jsonArray.single().jsonObject
+            assertEquals(type, ep["type"]!!.jsonPrimitive.content)
+            val imported = SubscriptionParser.parseContent(raw, nodesOnly = true).single().config
+            assertEquals(cfg.wgAmnezia, imported.wgAmnezia)
+            assertEquals(cfg.ocPath, imported.ocPath)
+            assertEquals(cfg.ocNoUdp, imported.ocNoUdp)
+        }
+        assertEquals("10000-20000", wg.wgAmnezia["h1"])
+        assertEquals("", ShareLinkParser.exportLink("OC", oc.copy(ocKey = "do-not-export")))
+    }
+
+    @Test
+    fun reviewFixRegressionsAcrossParsersAndBuilder() {
+        // 1. Invalid Realm URL, embedded userinfo, or missing realmId must return "" on export; scheme-less URL normalizes server_url.
+        val badRealm = ProxyConfig(protocol = ProxyProtocol.HYSTERIA2, realmUrl = "http://bad host:443", realmId = "lab")
+        assertEquals("", ShareLinkParser.exportLink("BadRealm", badRealm))
+        val emptyIdRealm = ProxyConfig(protocol = ProxyProtocol.HYSTERIA2, realmUrl = "https://coord.example", realmId = "")
+        assertEquals("", ShareLinkParser.exportLink("EmptyId", emptyIdRealm))
+        val leakRealm = ProxyConfig(protocol = ProxyProtocol.HYSTERIA2, server = "fallback.example", realmUrl = "https://demo:synthetic@coord.example:443", realmId = "lab", realmToken = "unit")
+        assertFalse(ShareLinkParser.exportLink("unit", leakRealm).contains("synthetic@"))
+        val schemeLessRealm = ProxyConfig(protocol = ProxyProtocol.HYSTERIA2, server = "fallback.example", realmUrl = "coord.example:443", realmId = "lab", realmToken = "unit", password = "unit")
+        val builtRealm = json.parseToJsonElement(SingBoxConfigBuilder.buildUrlTestConfig(schemeLessRealm, AppSettings())).jsonObject
+        val realmOb = builtRealm["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        assertEquals("https://coord.example:443", realmOb["realm"]!!.jsonObject["server_url"]!!.jsonPrimitive.content)
+        val v6Realm = ProxyConfig(protocol = ProxyProtocol.HYSTERIA2, realmUrl = "https://[2001:db8::1]:8443", realmId = "lab", realmToken = "tok")
+        assertTrue(ShareLinkParser.exportLink("V6", v6Realm).contains("@[2001:db8::1]:8443/lab"))
+
+        // 2. Hysteria2 peer SNI alias works; pinSHA256 links are rejected explicitly (Option A).
+        val hyPeer = ShareLinkParser.parseLine("hy2://pw@hy.example:443?peer=alt.example#Peer")!!
+        assertEquals("alt.example", hyPeer.config.sni)
+        assertNull(ShareLinkParser.parseLine("hy2://pw@hy.example:443?insecure=1&pinSHA256=" + "11".repeat(32) + "#Pin"))
+
+        // 3. Bare OpenConnect exports cleanly without empty ":@" or trailing "/".
+        val ocBare = ShareLinkParser.parseLine("openconnect://oc.example:443?flavor=anyconnect#Bare")!!
+        val exportedOc = ShareLinkParser.exportLink(ocBare.name, ocBare.config)
+        assertFalse(exportedOc.contains(":@"))
+        assertFalse(exportedOc.contains(":443/?"))
+        assertEquals("", ShareLinkParser.parseLine(exportedOc)!!.config.ocPath)
+
+        // 4. Negative ed is clamped to 0 without injecting default header; ed=0 without eh stays empty.
+        val wsZero = ShareLinkParser.parseLine("vless://11111111-2222-3333-4444-555555555555@example.com:443?type=ws&ed=0#Zero")!!
+        assertEquals(0, wsZero.config.wsEarlyData)
+        assertEquals("", wsZero.config.wsEarlyDataHeader)
+
+        // 5. Clash kebab-case xmux / download-settings normalization, conflicting TLS aliases fail closed, & amnezia-wg-option null filtering.
+        val clashYaml = """
+            proxies:
+              - name: XH-Kebab
+                type: vless
+                server: up.example
+                port: 443
+                uuid: 11111111-2222-3333-4444-555555555555
+                tls: true
+                network: xhttp
+                xhttp-opts:
+                  path: /up
+                  xmux:
+                    max-concurrency: "8-16"
+                    c-max-reuse-times: 32
+                  download-settings:
+                    server: down.example
+                    port: 8443
+                    tls: true
+                    servername: dl.example
+                    tls-settings:
+                      allow-insecure: false
+                      skip-cert-verify: true
+                      sni: secondary.example
+                      server-name: primary.example
+                    xhttp-opts:
+                      path: /dl
+              - name: XH-Conflict-Rev
+                type: vless
+                server: up.example
+                port: 443
+                uuid: 11111111-2222-3333-4444-555555555555
+                tls: true
+                network: xhttp
+                xhttp-opts:
+                  path: /up
+                  download-settings:
+                    server: down.example
+                    port: 8443
+                    security: tls
+                    tls-settings:
+                      skip-cert-verify: true
+                      allow-insecure: false
+              - name: AWG-Null
+                type: wireguard
+                server: 198.51.100.1
+                port: 51820
+                private-key: PRIV
+                public-key: PUB
+                amnezia-wg-option:
+                  jc: 5
+                  jmin: null
+        """.trimIndent()
+        val parsed = SubscriptionParser.parseContent(clashYaml)
+        assertEquals(3, parsed.size)
+        val xhExtra = json.parseToJsonElement(parsed[0].config.xhttpExtra).jsonObject
+        assertEquals("8-16", xhExtra["xmux"]!!.jsonObject["maxConcurrency"]!!.jsonPrimitive.content)
+        val dlObj = xhExtra["downloadSettings"]!!.jsonObject
+        assertEquals("down.example", dlObj["address"]!!.jsonPrimitive.content)
+        assertEquals("primary.example", dlObj["tlsSettings"]!!.jsonObject["serverName"]!!.jsonPrimitive.content)
+        assertFalse(dlObj["tlsSettings"]!!.jsonObject["allowInsecure"]!!.jsonPrimitive.boolean)
+        assertEquals("/dl", dlObj["xhttpSettings"]!!.jsonObject["path"]!!.jsonPrimitive.content)
+        val revDl = json.parseToJsonElement(parsed[1].config.xhttpExtra).jsonObject["downloadSettings"]!!.jsonObject
+        assertFalse(revDl["tlsSettings"]!!.jsonObject["allowInsecure"]!!.jsonPrimitive.boolean)
+        assertEquals(mapOf("jc" to "5"), parsed[2].config.wgAmnezia)
+
+        // 6. VLESS Encryption + XTLS Vision conflict clears flow in SingBoxConfigBuilder.
+        val conflictCfg = ProxyConfig(
+            protocol = ProxyProtocol.VLESS,
+            server = "example.com",
+            serverPort = 443,
+            uuid = "11111111-2222-3333-4444-555555555555",
+            vlessEncryption = "mlkem768x25519plus.native.1rtt.test",
+            flow = "xtls-rprx-vision",
+            transport = "tcp",
+            tlsEnabled = true,
+        )
+        val built = json.parseToJsonElement(SingBoxConfigBuilder.buildRuntimeConfig(conflictCfg, AppSettings(), emptyList())).jsonObject
+        val vlessOb = built["outbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "proxy" }.jsonObject
+        assertFalse(vlessOb.containsKey("flow"))
+        assertEquals("mlkem768x25519plus.native.1rtt.test", vlessOb["encryption"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun parseVlessRealityAndBuildSingBox114Config() {
         val link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=TEST_PBK&sid=abcd&type=tcp#Tokyo-Reality"
         val parsed = ShareLinkParser.parseLine(link)
@@ -88,6 +264,41 @@ class ParserAndBuilderTest {
         val outbounds = root["outbounds"]!!.jsonArray
         assertEquals(1, outbounds.size)
         assertEquals("direct", outbounds.first().jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun hysteria2AcceptsServerPortsWithoutSinglePort() {
+        val raw = """
+            {"outbounds":[{"type":"hysteria2","tag":"hy","server":"hy.example",
+                "server_ports":["8000:8010","443:443"],"password":"demo","tls":{"enabled":true}}]}
+        """.trimIndent()
+        val cfg = SubscriptionParser.parseContent(raw, nodesOnly = true).single().config
+        assertEquals(8000, cfg.serverPort)
+        assertEquals(listOf("8000:8010", "443:443"), cfg.serverPorts)
+    }
+
+    @Test
+    fun hysteria2KeepsHoppingAndUsesQuicTls() {
+        val link = "hy2://user:p%2B%2F@[2001:db8::1]:443,8000-8010/?sni=hy.example&alpn=h3#test"
+        val cfg = ShareLinkParser.parseLine(link)!!.config
+        assertEquals(443, cfg.serverPort)
+        assertEquals("user:p+/", cfg.password)
+        assertEquals(listOf("443", "8000-8010"), cfg.serverPorts)
+        val exported = ShareLinkParser.exportLink("test", cfg)
+        val reimported = ShareLinkParser.parseLine(exported)!!.config
+        assertEquals(cfg.serverPorts, reimported.serverPorts)
+        assertEquals(listOf("h3"), reimported.alpn)
+        assertNull(ShareLinkParser.parseLine(link.replace("8010", "7999")))
+
+        val raw = SingBoxConfigBuilder.buildRuntimeConfig(
+            cfg.copy(utlsFingerprint = "chrome"), AppSettings(), emptyList(),
+        )
+        val proxy = json.parseToJsonElement(raw).jsonObject["outbounds"]!!.jsonArray
+            .first { it.jsonObject["type"]?.jsonPrimitive?.content == "hysteria2" }.jsonObject
+        val tls = proxy["tls"]!!.jsonObject
+        assertFalse(tls.containsKey("utls"))
+        assertEquals("hy.example", tls["server_name"]!!.jsonPrimitive.content)
+        assertEquals(listOf("443:443", "8000:8010"), proxy["server_ports"]!!.jsonArray.map { it.jsonPrimitive.content })
     }
 
     @Test
@@ -336,7 +547,7 @@ class ParserAndBuilderTest {
 
         val route = root["route"]!!.jsonObject
         val resolver = route["default_domain_resolver"]!!.jsonObject
-        assertEquals("dns-direct", resolver["server"]!!.jsonPrimitive.content)
+        assertEquals("dns-node-default", resolver["server"]!!.jsonPrimitive.content)
         assertEquals("prefer_ipv4", resolver["strategy"]!!.jsonPrimitive.content)
         assertEquals("false", root["inbounds"]!!.jsonArray.first().jsonObject["strict_route"]!!.jsonPrimitive.content)
     }
@@ -768,8 +979,9 @@ class ParserAndBuilderTest {
         val directOb = enableNoV6["outbounds"]!!.jsonArray
             .map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "direct" }
         assertEquals("ipv4_only", directOb["domain_resolver"]!!.jsonObject["strategy"]!!.jsonPrimitive.content)
+        assertEquals("dns-direct", directOb["domain_resolver"]!!.jsonObject["server"]!!.jsonPrimitive.content)
         assertTrue(!dnsRules.toString().contains("\"type\":\"logical\""))
-        assertEquals("dns-direct", enableNoV6["route"]!!.jsonObject["default_domain_resolver"]!!.jsonPrimitive.content)
+        assertEquals("dns-node-default", enableNoV6["route"]!!.jsonObject["default_domain_resolver"]!!.jsonPrimitive.content)
 
         // 2. PREFER on IPv4-only physical network: TUN keeps IPv6 for proxied FakeIPv6, direct resolver uses ipv4_only
         val preferNoV6 = json.parseToJsonElement(
@@ -1605,5 +1817,644 @@ class ParserAndBuilderTest {
         val manual = SubscriptionParser.parseContent(routingOnly, "Custom", nodesOnly = false)
         assertEquals(1, manual.size)
         assertEquals(ProxyProtocol.CUSTOM, manual[0].config.protocol)
+    }
+
+    @Test
+    fun r2SecurityAndNormalizationGuards() {
+        // 1. Duplicate pinSHA256 query parameters must reject regardless of parameter order or case.
+        val pin = "11".repeat(32)
+        val pinBase = "hy2://pw@hy.example:443?insecure=1&"
+        assertNull(ShareLinkParser.parseLine(pinBase + "pinSHA256=&pinSHA256=$pin"))
+        assertNull(ShareLinkParser.parseLine(pinBase + "pinSHA256=$pin&pinSHA256="))
+        assertNull(ShareLinkParser.parseLine(pinBase + "PINSHA256=$pin&pinsha256="))
+
+        // 2. Invalid Realm URLs must never be copied raw into runtime JSON; gateway paths refuse lossy export.
+        for (badUrl in listOf("https://demo:synthetic@coord.example:443", "ftp://coord.example:443", "https://coord.example:70000")) {
+            val badCfg = ProxyConfig(
+                protocol = ProxyProtocol.HYSTERIA2,
+                server = "fallback.example",
+                realmUrl = badUrl,
+                realmId = "lab",
+                realmToken = "unit",
+                password = "unit",
+            )
+            assertNull(SingBoxConfigBuilder.normalizeRealmUrl(badUrl))
+            assertEquals("", ShareLinkParser.exportLink("r", badCfg))
+            val built = SingBoxConfigBuilder.buildUrlTestConfig(badCfg, AppSettings())
+            assertFalse("invalid URL $badUrl leaked into runtime config", built.contains(badUrl))
+            assertFalse("raw userinfo leaked into runtime config", built.contains("synthetic@"))
+            val ob = json.parseToJsonElement(built).jsonObject["outbounds"]!!.jsonArray
+                .map { it.jsonObject }.first { it["type"]?.jsonPrimitive?.content == "hysteria2" }
+            assertEquals("", ob["realm"]!!.jsonObject["server_url"]!!.jsonPrimitive.content)
+        }
+        val pathRealmCfg = ProxyConfig(
+            protocol = ProxyProtocol.HYSTERIA2,
+            server = "coord.example",
+            realmUrl = "https://coord.example/gateway",
+            realmId = "lab",
+            realmToken = "unit",
+            password = "unit",
+        )
+        assertEquals("", ShareLinkParser.exportLink("r", pathRealmCfg))
+        val rootSlashRealm = ShareLinkParser.exportLink("r", pathRealmCfg.copy(realmUrl = "https://coord.example/"))
+        assertTrue(rootSlashRealm.startsWith("hysteria2+realm://unit@coord.example/lab?"))
+
+        // 3. Cross-layer XHTTP download-settings TLS flags merge fail-closed across all 4 combinations.
+        for ((outer, inner) in listOf(false to true, true to false, false to false, true to true)) {
+            val yaml = """
+                proxies:
+                  - name: sample
+                    type: vless
+                    server: up.example
+                    port: 443
+                    uuid: 11111111-2222-3333-4444-555555555555
+                    tls: true
+                    network: xhttp
+                    xhttp-opts:
+                      path: /up
+                      download-settings:
+                        server: down.example
+                        port: 8443
+                        tls: true
+                        skip-cert-verify: $outer
+                        tls-settings:
+                          allow-insecure: $inner
+            """.trimIndent()
+            val extra = SubscriptionParser.parseContent(yaml).single().config.xhttpExtra
+            val dl = json.parseToJsonElement(extra).jsonObject["downloadSettings"]!!.jsonObject
+            assertEquals(
+                "outer=$outer inner=$inner",
+                outer && inner,
+                dl["tlsSettings"]!!.jsonObject["allowInsecure"]!!.jsonPrimitive.boolean,
+            )
+        }
+
+        // 4. AWG case-insensitive duplicate keys and malformed JSON/URI must be rejected cleanly without throwing.
+        assertNull(ShareLinkParser.parseLine("wireguard://PRIV@198.51.100.1:51820?publickey=PUB&amnezia=%7B%22Jc%22%3A4%2C%22jc%22%3A5%7D"))
+        assertNull(ShareLinkParser.parseLine("wireguard://PRIV@198.51.100.1:51820?publickey=PUB&amnezia=not-json"))
+        val mixedJson = """
+            {
+              "endpoints": [
+                {"type":"amneziawg","tag":"dup","private_key":"PRIV","amnezia":{"Jc":"4","jc":"5"},"peers":[{"address":"198.51.100.1","port":51820,"public_key":"PUB"}]},
+                {"type":"openconnect","tag":"bad-oc","server":"https://bad host/path"}
+              ],
+              "outbounds": [
+                {"type":"hysteria2","tag":"bad-realm","password":"pw","realm":{"server_url":"https://user:pass@coord.example","realm_id":"lab"}},
+                {"type":"socks","tag":"ok","server":"198.51.100.2","server_port":1080}
+              ]
+            }
+        """.trimIndent()
+        val mixedParsed = SubscriptionParser.parseContent(mixedJson, nodesOnly = true)
+        assertEquals(listOf("ok"), mixedParsed.map { it.name })
+        assertTrue(
+            SubscriptionParser.parseContent(
+                "proxies:\n  - name: dup\n    type: wireguard\n    server: 198.51.100.1\n    port: 51820\n    private-key: PRIV\n    public-key: PUB\n    amnezia-wg-option:\n      Jc: 4\n      jc: 5\n",
+            ).isEmpty(),
+        )
+        assertTrue(
+            SubscriptionParser.parseContent(
+                "[Interface]\nPrivateKey = PRIV\nJc = 4\njc = 5\n[Peer]\nPublicKey = PUB\nEndpoint = 198.51.100.1:51820\n",
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun r3DependencyIntegrityCustomFallbackAndAwgBlankTemplate() {
+        // 1. Invalid-only sing-box JSON must NEVER fall back to CUSTOM in either nodesOnly or default mode.
+        val badRealmOnly = """{"outbounds":[{"type":"hysteria2","tag":"bad","password":"pw","realm":{"server_url":"https://demo:synthetic@coord.example","realm_id":"lab","stun_servers":["stun.example:3478"]},"tls":{"enabled":true}}]}"""
+        val badAwgOnly = """{"endpoints":[{"type":"amneziawg","tag":"dup","private_key":"PRIV","amnezia":{"Jc":"4","jc":"5"},"peers":[{"address":"198.51.100.1","port":51820,"public_key":"PUB"}]}]}"""
+        for (raw in listOf(badRealmOnly, badAwgOnly)) {
+            assertTrue(SubscriptionParser.isRejectedOnlySingBoxJson(raw))
+            assertTrue(SubscriptionParser.parseContent(raw, nodesOnly = true).isEmpty())
+            assertTrue(SubscriptionParser.parseContent(raw, nodesOnly = false).isEmpty())
+        }
+        // Unknown native sing-box types (tor/tailscale) keep CUSTOM fallback.
+        val customTor = """{"outbounds":[{"type":"tor","tag":"proxy"}]}"""
+        assertFalse(SubscriptionParser.isRejectedOnlySingBoxJson(customTor))
+        assertEquals(ProxyProtocol.CUSTOM, SubscriptionParser.parseContent(customTor, nodesOnly = true).single().config.protocol)
+
+        // 2. AWG .conf omits empty optional I1-I5 templates while still rejecting duplicate I1/i1 and blank Jc.
+        val blankI1Conf = "[Interface]\nPrivateKey = PRIV\nJc = 4\nJmin = 12\nJmax = 42\nI1 =\n[Peer]\nPublicKey = PUB\nEndpoint = 198.51.100.1:51820\n"
+        val awgCfg = SubscriptionParser.parseContent(blankI1Conf, nodesOnly = true).single().config
+        assertFalse(awgCfg.wgAmnezia.containsKey("i1"))
+        assertEquals("4", awgCfg.wgAmnezia["jc"])
+        assertEquals("42", awgCfg.wgAmnezia["jmax"])
+
+        val dupI1Conf = "[Interface]\nPrivateKey = PRIV\nJc = 4\nI1 =\ni1 = <c>\n[Peer]\nPublicKey = PUB\nEndpoint = 198.51.100.1:51820\n"
+        assertTrue(SubscriptionParser.parseContent(dupI1Conf, nodesOnly = true).isEmpty())
+        val blankJcConf = "[Interface]\nPrivateKey = PRIV\nJc =\n[Peer]\nPublicKey = PUB\nEndpoint = 198.51.100.1:51820\n"
+        assertTrue(SubscriptionParser.parseContent(blankJcConf, nodesOnly = true).isEmpty())
+
+        // 3. Full-config detour dependency validator catches missing entries, broken groups, and cycles before DB write.
+        val validProxies = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "entry"),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "mid", dialerProxyName = "entry"),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "exit", dialerProxyName = "mid"),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "via-group", dialerProxyName = "entry-group"),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "direct-hop", dialerProxyName = "DIRECT"),
+        )
+        val validGroups = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", members = listOf("entry")),
+        )
+        assertNull(HacBoxRepository.validateBundleDependencies(validProxies, validGroups))
+
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "office", dialerProxyName = "missing-entry")),
+                emptyList(),
+            ),
+        )
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "office", dialerProxyName = "entry-group")),
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", members = listOf("dropped-entry"))),
+            ),
+        )
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                listOf(
+                    com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "a", dialerProxyName = "b"),
+                    com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "b", dialerProxyName = "a"),
+                ),
+                emptyList(),
+            ),
+        )
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "office", dialerProxyName = "self-group")),
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "self-group", members = listOf("office"))),
+            ),
+        )
+    }
+
+    @Test
+    fun r4RefreshZeroNodeBridgeCyclesAndRegexGuards() {
+        // 1. CoreBridge JSON decoder must decode both [] and legacy null slices without JsonDecodingException.
+        val decoderField = com.hacrubin.hacbox.service.CoreBridge::class.java.getDeclaredField("json")
+        decoderField.isAccessible = true
+        val bridgeJson = decoderField.get(com.hacrubin.hacbox.service.CoreBridge) as kotlinx.serialization.json.Json
+        for (raw in listOf(
+            """{"format":"clash_yaml","proxies":null,"policyGroups":[{"tag":"picker","type":"selector","members":["entry"],"intervalSec":600,"toleranceMs":50}],"warnings":["skipped invalid socks5 proxy \"entry\""]}""",
+            """{"format":"clash_yaml","proxies":[],"policyGroups":[{"tag":"picker","type":"selector","members":["entry"],"intervalSec":600,"toleranceMs":50}],"warnings":["skipped invalid socks5 proxy \"entry\""]}""",
+        )) {
+            val dto = bridgeJson.decodeFromString(com.hacrubin.hacbox.data.model.FullSubscriptionBundleDto.serializer(), raw)
+            assertEquals(0, dto.proxies.size)
+            assertEquals(1, dto.warnings.size)
+        }
+
+        // 2. Valid sibling in a policy group MUST NOT mask an explicit proxy cycle or selector self-cycle.
+        val proxies = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "entry"),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "office", dialerProxyName = "entry-group"),
+        )
+        assertNull(
+            HacBoxRepository.validateBundleDependencies(
+                proxies,
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", members = listOf("entry"))),
+            ),
+        )
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                proxies,
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", members = listOf("entry", "office"))),
+            ),
+        )
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                proxies,
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", members = listOf("office", "entry"))),
+            ),
+        )
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                proxies,
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", members = listOf("entry", "entry-group"))),
+            ),
+        )
+
+        // 3. Invalid includeRegex / excludeRegex must be rejected upfront, while unfiltered dynamic group still passes.
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                proxies,
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", includeAllNodes = true, includeRegex = "[")),
+            ),
+        )
+        assertNotNull(
+            HacBoxRepository.validateBundleDependencies(
+                proxies,
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", includeAllNodes = true, excludeRegex = "(")),
+            ),
+        )
+        assertNull(
+            HacBoxRepository.validateBundleDependencies(
+                proxies,
+                listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry-group", includeAllNodes = true)),
+            ),
+        )
+    }
+
+    @Test
+    fun r5GoRe2FilterParityAndBridgeValidation() {
+        val proxies = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "TW01"),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "office", dialerProxyName = "pool"),
+        )
+        for (validRe in listOf(
+            "^TW01$",
+            "(?i)TW|SG",
+            "(?-i:TW)",
+            "(?:TW|UK)",
+            "(?P<region>TW)",
+            "^(?<region>TW)[0-9]+$",
+            "^TW[[:digit:]]+$",
+            "^\\124W01$",
+            "\\QTW01\\E",
+        )) {
+            assertNull(
+                "valid Go RE2 pattern $validRe rejected or failed to match TW01",
+                HacBoxRepository.validateBundleDependencies(
+                    proxies,
+                    listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "pool", includeAllNodes = true, includeRegex = validRe)),
+                ),
+            )
+        }
+        for (invalidRe2 in listOf(
+            "^(?!office).*",
+            "(?=TW01)",
+            "(?<=a)b",
+            "(?<!a)b",
+            "(?>foo)",
+            "(a)\\1",
+            "a++",
+            "(?x)foo",
+            "(?i-)foo",
+            "TW01\\Z",
+            "[a-z&&[^bc]]",
+            "^TW[[:bogus:]]+$",
+        )) {
+            assertNotNull(
+                "RE2-incompatible pattern $invalidRe2 was accepted on JVM",
+                HacBoxRepository.validateBundleDependencies(
+                    proxies,
+                    listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "pool", includeAllNodes = true, includeRegex = invalidRe2)),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun r7StableProfileIdRemapAcrossCollisionsAndAccounts() {
+        // 1. Legacy empty configJson with swapped "(2)" suffix still preserves exact host identity.
+        val oldSwap = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 1L, groupId = 8L, name = "Berlin01", protocol = "SOCKS5", server = "a.example", serverPort = 1080, configJson = "{}"),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 2L, groupId = 8L, name = "Berlin01 (2)", protocol = "SOCKS5", server = "b.example", serverPort = 1080, configJson = "{}"),
+        )
+        val newSwap = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 3L, groupId = 8L, name = "Berlin01", protocol = "SOCKS5", server = "b.example", serverPort = 1080, configJson = "{}"),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 4L, groupId = 8L, name = "Berlin01 (2)", protocol = "SOCKS5", server = "a.example", serverPort = 1080, configJson = "{}"),
+        )
+        val swapMap = HacBoxRepository.buildProfileIdRemap(oldSwap, newSwap)
+        assertEquals(4L, swapMap[1L])
+        assertEquals(3L, swapMap[2L])
+
+        // 2. Shared host with two distinct accounts keeps accounts separate even after rename.
+        val oldShared = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 10L, groupId = 8L, name = "A1", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"u1","password":"p1"}"""),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 11L, groupId = 8L, name = "A2", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"u2","password":"p2"}"""),
+        )
+        val newShared = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 20L, groupId = 8L, name = "A2-new", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"u2","password":"p2"}"""),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 21L, groupId = 8L, name = "A1-new", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"u1","password":"p1"}"""),
+        )
+        val sharedMap = HacBoxRepository.buildProfileIdRemap(oldShared, newShared)
+        assertEquals(21L, sharedMap[10L])
+        assertEquals(20L, sharedMap[11L])
+
+        // 3. Same-provider IP rotation stays bound to that provider even when a new inline node takes its name.
+        val oldProv = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 30L, groupId = 8L, name = "Berlin01", protocol = "SOCKS5", server = "a1.example", serverPort = 1080, configJson = """{"sourceProvider":"a","sourceName":"Berlin01"}"""),
+        )
+        val newProv = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 40L, groupId = 8L, name = "Berlin01", protocol = "SOCKS5", server = "inline.example", serverPort = 1080, configJson = """{"sourceProvider":"","sourceName":"Berlin01"}"""),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 41L, groupId = 8L, name = "Berlin01 (2)", protocol = "SOCKS5", server = "a2.example", serverPort = 1080, configJson = """{"sourceProvider":"a","sourceName":"Berlin01"}"""),
+        )
+        val provMap = HacBoxRepository.buildProfileIdRemap(oldProv, newProv)
+        assertEquals(41L, provMap[30L])
+
+        // 4. Concrete providerMemberIndices resolves a provider node named "Other" or "Direct" as a node, not group/builtin.
+        val concreteProxies = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "Other", dialerProxyName = "A-only"),
+        )
+        val cyclicGroups = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "A-only", members = listOf("Other"), providerMemberIndices = listOf(0)),
+            com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "Other", members = listOf("DIRECT")),
+        )
+        assertNotNull(
+            "concrete provider node named Other forming a cycle must not be masked by policy group Other",
+            HacBoxRepository.validateBundleDependencies(concreteProxies, cyclicGroups),
+        )
+    }
+
+    @Test
+    fun r8RenumberedProviderAccountsAndDetourIndexParity() {
+        val old = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 1L, groupId = 1L, name = "Seat1", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"account-one","sourceProvider":"b","sourceName":"Seat1"}"""),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 2L, groupId = 1L, name = "Seat2", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"account-two","sourceProvider":"b","sourceName":"Seat2"}"""),
+        )
+        // 1. Reused label Seat1->Seat2, Seat2->Seat3 must stay bound to account-two.
+        val reused = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 3L, groupId = 1L, name = "Seat2", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"account-one","sourceProvider":"b","sourceName":"Seat2"}"""),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 4L, groupId = 1L, name = "Seat3", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"account-two","sourceProvider":"b","sourceName":"Seat3"}"""),
+        )
+        val reusedMap = HacBoxRepository.buildProfileIdRemap(old, reused)
+        assertEquals(3L, reusedMap[1L])
+        assertEquals(4L, reusedMap[2L])
+
+        // 2. Paired swap Seat1<->Seat2 on same provider keeps exact accounts.
+        val swapped = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 5L, groupId = 1L, name = "Seat2", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"account-one","sourceProvider":"b","sourceName":"Seat2"}"""),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 6L, groupId = 1L, name = "Seat1", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"account-two","sourceProvider":"b","sourceName":"Seat1"}"""),
+        )
+        val swappedMap = HacBoxRepository.buildProfileIdRemap(old, swapped)
+        assertEquals(5L, swappedMap[1L])
+        assertEquals(6L, swappedMap[2L])
+
+        // 3. Different non-empty providers sharing the same host+account must NOT be treated as equivalent.
+        val otherProv = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(id = 7L, groupId = 1L, name = "Seat2", protocol = "SOCKS5", server = "shared.example", serverPort = 1080, configJson = """{"username":"account-two","sourceProvider":"other-prov","sourceName":"Seat2"}"""),
+        )
+        assertNull(HacBoxRepository.buildProfileIdRemap(old, otherProv)[2L])
+
+        // 4. Pre-resolved dialerProxyIndex binds exit directly to same-provider entry even under display name collision.
+        val detourProxies = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "entry", dialerProxyName = "exit"), // cyclic inline entry
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "entry (2)"),                       // clean provider entry
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(name = "exit", dialerProxyName = "entry", dialerProxyIndex = 1),
+        )
+        assertNull(
+            "exit bound via dialerProxyIndex=1 to clean provider entry should not collide with cyclic inline entry",
+            HacBoxRepository.validateBundleDependencies(detourProxies, emptyList()),
+        )
+    }
+
+    @Test
+    fun r9OfflinePolicyGroupSourceNameParityAndRefreshDetourStability() {
+        val decode: (com.hacrubin.hacbox.data.db.ProxyProfileEntity) -> ProxyConfig = { entity ->
+            runCatching { json.decodeFromString<ProxyConfig>(entity.configJson) }.getOrElse { ProxyConfig() }
+        }
+        val profiles = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 1L, groupId = 1L, name = "Berlin01", protocol = "SOCKS5", server = "a.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"a.example","serverPort":1080,"sourceProvider":"a","sourceName":"Berlin01"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 2L, groupId = 1L, name = "Berlin01 (2)", protocol = "SOCKS5", server = "b.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"b.example","serverPort":1080,"sourceProvider":"b","sourceName":"Berlin01"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 3L, groupId = 1L, name = "Safe", protocol = "SOCKS5", server = "safe.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"safe.example","serverPort":1080,"sourceProvider":"b","sourceName":"Safe"}""",
+            ),
+        )
+
+        // 1. Imported dynamic groups filter against original sourceName (matching Go runtime),
+        // while manual dynamic groups (originGroupId == 0L) continue filtering display name.
+        val groups = listOf(
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                tag = "imp-inc", type = "selector", includeAllNodes = true, sourceGroupIds = listOf(1L),
+                includeRegex = "^Berlin01$", originGroupId = 1L,
+            ),
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                tag = "imp-exc", type = "selector", includeAllNodes = true, sourceGroupIds = listOf(1L),
+                excludeRegex = "^Berlin01$", originGroupId = 1L,
+            ),
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                tag = "imp-re2", type = "selector", includeAllNodes = true, sourceGroupIds = listOf(1L),
+                includeRegex = "(?i)^(?P<city>berlin01)$", originGroupId = 1L,
+            ),
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                tag = "man-inc", type = "selector", includeAllNodes = true, sourceGroupIds = listOf(1L),
+                includeRegex = "^Berlin01$", originGroupId = 0L,
+            ),
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                tag = "man-exc", type = "selector", includeAllNodes = true, sourceGroupIds = listOf(1L),
+                excludeRegex = "^Berlin01$", originGroupId = 0L,
+            ),
+        )
+        val offlineModels = com.hacrubin.hacbox.ui.screens.buildPolicyGroupDisplayModels(
+            persistedGroups = groups,
+            runtimeGroups = emptyList(),
+            profiles = profiles,
+            decodeConfig = decode,
+            stripEmojis = false,
+            isEnglish = true,
+            activeSubGroupId = 1L,
+        ).associate { it.tag to it.candidates.map { c -> c.targetTag } }
+
+        assertEquals(listOf("node_1", "node_2"), offlineModels["imp-inc"])
+        assertEquals(listOf("node_3"), offlineModels["imp-exc"])
+        assertEquals(listOf("node_1", "node_2"), offlineModels["imp-re2"])
+        assertEquals(listOf("node_1"), offlineModels["man-inc"])
+        assertEquals(listOf("node_2", "node_3"), offlineModels["man-exc"])
+
+        // Runtime snapshot matches offline candidates identically on toggle.
+        val runtimeSnapshots = listOf(
+            com.hacrubin.hacbox.data.model.OutboundGroupSnapshot(tag = "imp-inc", type = "selector", selected = "node_1", all = listOf("node_1", "node_2")),
+            com.hacrubin.hacbox.data.model.OutboundGroupSnapshot(tag = "imp-exc", type = "selector", selected = "node_3", all = listOf("node_3")),
+        )
+        val onlineModels = com.hacrubin.hacbox.ui.screens.buildPolicyGroupDisplayModels(
+            persistedGroups = groups,
+            runtimeGroups = runtimeSnapshots,
+            profiles = profiles,
+            decodeConfig = decode,
+            stripEmojis = false,
+            isEnglish = true,
+            activeSubGroupId = 1L,
+        ).associate { it.tag to it.candidates.map { c -> c.targetTag } }
+        assertEquals(onlineModels["imp-inc"], offlineModels["imp-inc"])
+        assertEquals(onlineModels["imp-exc"], offlineModels["imp-exc"])
+
+        // 2. Refresh detour stability blocks silent cross-provider & node<->group shifts while allowing legitimate refreshes.
+        val existing = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 10L, groupId = 1L, name = "entry", protocol = "SOCKS5", server = "a.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"a.example","serverPort":1080,"sourceProvider":"a","sourceName":"entry"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 11L, groupId = 1L, name = "entry (2)", protocol = "SOCKS5", server = "b.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"b.example","serverPort":1080,"sourceProvider":"b","sourceName":"entry"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 12L, groupId = 1L, name = "office", protocol = "SOCKS5", server = "office.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"office.example","serverPort":1080,"detourRef":"node:11","sourceProvider":"b","sourceName":"office"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 13L, groupId = 1L, name = "gw-office", protocol = "SOCKS5", server = "gwoffice.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"gwoffice.example","serverPort":1080,"detourRef":"pg:gateway","sourceProvider":"b","sourceName":"gw-office"}""",
+            ),
+        )
+        // Cross-provider hijack (b's entry disappeared, fallback resolved to a's entry at idx 0) -> REJECT
+        val shiftedToA = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "entry", providerName = "a",
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "a.example", serverPort = 1080, sourceProvider = "a", sourceName = "entry"),
+            ),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "office", providerName = "b", dialerProxyName = "entry", dialerProxyIndex = 0,
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "office.example", serverPort = 1080, sourceProvider = "b", sourceName = "office"),
+            ),
+        )
+        assertNotNull(HacBoxRepository.validateRefreshDetourStability(existing, shiftedToA, emptyList()))
+
+        // Node -> new policy group of same name -> REJECT
+        val shiftedNodeToPg = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "office", providerName = "b", dialerProxyName = "entry", dialerProxyIndex = null,
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "office.example", serverPort = 1080, sourceProvider = "b", sourceName = "office"),
+            ),
+        )
+        val entryGroup = listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry", members = listOf("DIRECT")))
+        assertNotNull(HacBoxRepository.validateRefreshDetourStability(existing, shiftedNodeToPg, entryGroup))
+
+        // Policy group removed -> falls back to same-named node -> REJECT
+        val shiftedPgToNode = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "gateway", providerName = "b",
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "new.example", serverPort = 1080, sourceProvider = "b", sourceName = "gateway"),
+            ),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "gw-office", providerName = "b", dialerProxyName = "gateway", dialerProxyIndex = 0,
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "gwoffice.example", serverPort = 1080, sourceProvider = "b", sourceName = "gw-office"),
+            ),
+        )
+        assertNotNull(HacBoxRepository.validateRefreshDetourStability(existing, shiftedPgToNode, emptyList()))
+
+        // Same-provider IP rotation (b -> b) -> ALLOW
+        val rotatedB = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "entry", providerName = "b",
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "b2.example", serverPort = 1080, sourceProvider = "b", sourceName = "entry"),
+            ),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "office", providerName = "b", dialerProxyName = "entry", dialerProxyIndex = 0,
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "office.example", serverPort = 1080, sourceProvider = "b", sourceName = "office"),
+            ),
+        )
+        assertNull(HacBoxRepository.validateRefreshDetourStability(existing, rotatedB, emptyList()))
+
+        // Explicit target rename (entry -> alt) -> ALLOW
+        val renamedDetour = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "alt", providerName = "a",
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "alt.example", serverPort = 1080, sourceProvider = "a", sourceName = "alt"),
+            ),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "office", providerName = "b", dialerProxyName = "alt", dialerProxyIndex = 0,
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "office.example", serverPort = 1080, sourceProvider = "b", sourceName = "office"),
+            ),
+        )
+        assertNull(HacBoxRepository.validateRefreshDetourStability(existing, renamedDetour, emptyList()))
+    }
+
+    @Test
+    fun r10UnicodeRegexExplicitSuffixEditAndFixedGroupMemberStability() {
+        val decode: (com.hacrubin.hacbox.data.db.ProxyProfileEntity) -> ProxyConfig = { entity ->
+            runCatching { json.decodeFromString<ProxyConfig>(entity.configJson) }.getOrElse { ProxyConfig() }
+        }
+        val profiles = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 1L, groupId = 1L, name = "Berlin01", protocol = "SOCKS5", server = "a.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"a.example","serverPort":1080,"sourceProvider":"a","sourceName":"Berlin01"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 2L, groupId = 1L, name = "Berlin01 (2)", protocol = "SOCKS5", server = "b.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"b.example","serverPort":1080,"sourceProvider":"b","sourceName":"Berlin01"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 3L, groupId = 1L, name = "Safe", protocol = "SOCKS5", server = "safe.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"safe.example","serverPort":1080,"sourceProvider":"b","sourceName":"Safe"}""",
+            ),
+        )
+
+        // 1. Unicode property classes followed by `+` must compile cleanly (not misclassified as possessive `}+`),
+        // while true possessive repetition `{1,3}+` must still be rejected.
+        assertNotNull(HacBoxRepository.compileGoRe2ForJvm("""^\p{L}+[0-9]+$""").first)
+        assertNotNull(HacBoxRepository.compileGoRe2ForJvm("""^Berlin\p{Nd}+$""").first)
+        assertNotNull(HacBoxRepository.compileGoRe2ForJvm("""^\QBerlin01\E$""").first)
+        assertNull(HacBoxRepository.compileGoRe2ForJvm("""^a{1,3}+$""").first)
+        assertNull(HacBoxRepository.compileGoRe2ForJvm("""^\p{L}++$""").first)
+
+        val groups = listOf(
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                tag = "imp-unicode-inc", type = "selector", includeAllNodes = true, sourceGroupIds = listOf(1L),
+                includeRegex = """^\p{L}+[0-9]+$""", originGroupId = 1L,
+            ),
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                tag = "imp-nd-exc", type = "selector", includeAllNodes = true, sourceGroupIds = listOf(1L),
+                excludeRegex = """^Berlin\p{Nd}+$""", originGroupId = 1L,
+            ),
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                tag = "man-unicode-inc", type = "selector", includeAllNodes = true, sourceGroupIds = listOf(1L),
+                includeRegex = """^\p{L}+[0-9]+$""", originGroupId = 0L,
+            ),
+        )
+        val offline = com.hacrubin.hacbox.ui.screens.buildPolicyGroupDisplayModels(
+            persistedGroups = groups,
+            runtimeGroups = emptyList(),
+            profiles = profiles,
+            decodeConfig = decode,
+            stripEmojis = false,
+            isEnglish = true,
+            activeSubGroupId = 1L,
+        ).associate { it.tag to it.candidates.map { c -> c.targetTag } }
+
+        assertEquals(listOf("node_1", "node_2"), offline["imp-unicode-inc"])
+        assertEquals(listOf("node_3"), offline["imp-nd-exc"])
+        assertEquals(listOf("node_1"), offline["man-unicode-inc"])
+
+        // 2. Explicit edit from "entry" to newly created policy group "entry (2)" must NOT be falsely rejected.
+        val existing = listOf(
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 10L, groupId = 1L, name = "entry", protocol = "SOCKS5", server = "a.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"a.example","serverPort":1080,"sourceProvider":"a","sourceName":"entry"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 11L, groupId = 1L, name = "entry (2)", protocol = "SOCKS5", server = "b.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"b.example","serverPort":1080,"sourceProvider":"b","sourceName":"entry"}""",
+            ),
+            com.hacrubin.hacbox.data.db.ProxyProfileEntity(
+                id = 12L, groupId = 1L, name = "office", protocol = "SOCKS5", server = "office.example", serverPort = 1080,
+                configJson = """{"protocol":"SOCKS5","server":"office.example","serverPort":1080,"detourRef":"node:11","sourceProvider":"b","sourceName":"office"}""",
+            ),
+        )
+        val explicitSuffixEdit = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "office", providerName = "b", dialerProxyName = "entry (2)", dialerProxyIndex = null,
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "office.example", serverPort = 1080, sourceProvider = "b", sourceName = "office"),
+            ),
+        )
+        val suffixGroup = listOf(com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "entry (2)", members = listOf("DIRECT")))
+        assertNull(HacBoxRepository.validateRefreshDetourStability(existing, explicitSuffixEdit, suffixGroup))
+
+        // 3. Fixed policy group member `proxies: [entry]` shifting from provider b -> provider a must be rejected.
+        val existingGateway = listOf(
+            com.hacrubin.hacbox.data.model.PolicyGroupDto(tag = "gateway", type = "selector", memberRefs = listOf("node:11"), originGroupId = 1L),
+        )
+        val incomingCollisionProxies = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "entry", providerName = "a",
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "a.example", serverPort = 1080, sourceProvider = "a", sourceName = "entry"),
+            ),
+            com.hacrubin.hacbox.data.model.ParsedFullProxyDto(
+                name = "entry (2)", providerName = "b",
+                config = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "b.example", serverPort = 1080, sourceProvider = "b", sourceName = "entry"),
+            ),
+        )
+        val incomingGateway = listOf(
+            com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto(tag = "gateway", members = listOf("entry")),
+        )
+        assertNotNull(
+            HacBoxRepository.validateRefreshDetourStability(existing, incomingCollisionProxies, incomingGateway, existingGateway),
+        )
     }
 }

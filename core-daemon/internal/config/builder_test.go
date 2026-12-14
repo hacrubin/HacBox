@@ -1,12 +1,15 @@
 package config_test
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/config"
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
@@ -345,4 +348,160 @@ func TestSplitHorizonDirectDNSAndRuleOrderValidation(t *testing.T) {
 
 func formatInt64(v int64) string {
 	return strconv.FormatInt(v, 10)
+}
+
+func TestBatchUrlTestTopologyReuseAndZeroGroupParity(t *testing.T) {
+	const count = 300
+	nodes := make([]model.ProxyProfile, count)
+	for i := range nodes {
+		name := fmt.Sprintf("r%02d-node-%04d", i%12, i)
+		nodes[i] = model.ProxyProfile{
+			ID: int64(i + 1), GroupID: 1, Name: name, Protocol: model.ProtocolSOCKS5,
+			Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: name + ".example", ServerPort: 1080},
+		}
+	}
+	nodes[count-1].Config.DetourRef = "node:1"
+	var groups []model.PolicyGroup
+	for i := 0; i < 24; i++ {
+		groups = append(groups, model.PolicyGroup{
+			ID: int64(i + 1), Tag: fmt.Sprintf("region-%02d", i), OriginGroupId: 1,
+			Type: "selector", IncludeAllNodes: true, SourceGroupIds: []int64{1},
+			IncludeRegex: fmt.Sprintf("^r%02d-node-[0-9]+$", i%12),
+		})
+	}
+	settings := model.AppSettings{SelectedGroupId: 1}
+	cfgZero, errsZero, err := config.BuildBatchUrlTestConfigWithTopologyDetailed(nodes, nodes, nil, settings)
+	if err != nil || len(errsZero) != 0 {
+		t.Fatalf("zero-group batch failed: err=%v errs=%v", err, errsZero)
+	}
+	start := time.Now()
+	cfgWithGroups, errsGroups, err := config.BuildBatchUrlTestConfigWithTopologyDetailed(nodes, nodes, groups, settings)
+	elapsed := time.Since(start)
+	if err != nil || len(errsGroups) != 0 {
+		t.Fatalf("24-group batch failed: err=%v errs=%v", err, errsGroups)
+	}
+	if sha256.Sum256([]byte(cfgZero)) != sha256.Sum256([]byte(cfgWithGroups)) {
+		t.Fatal("batch URLTest config digest diverged between 0 and 24 unrelated dynamic groups")
+	}
+	t.Logf("N=%d groups=24 elapsed=%v", count, elapsed)
+}
+
+func TestBatchUrlTestMixedDnsTagIsolationAndOrderIndependence(t *testing.T) {
+	tmpDir := t.TempDir()
+	eng := engine.New(filepath.Join(tmpDir, "work"), filepath.Join(tmpDir, "tmp"))
+	resolverServerByTag := func(t *testing.T, raw string) (map[string]string, map[string]string) {
+		t.Helper()
+		var doc struct {
+			DNS struct {
+				Servers []struct {
+					Tag    string `json:"tag"`
+					Server string `json:"server"`
+				} `json:"servers"`
+			} `json:"dns"`
+			Outbounds []map[string]any `json:"outbounds"`
+			Endpoints []map[string]any `json:"endpoints"`
+		}
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatal(err)
+		}
+		dnsAddrByTag := map[string]string{}
+		for _, s := range doc.DNS.Servers {
+			dnsAddrByTag[s.Tag] = s.Server
+		}
+		extractDR := func(obj map[string]any) string {
+			switch dr := obj["domain_resolver"].(type) {
+			case string:
+				return dnsAddrByTag[dr]
+			case map[string]any:
+				if srv, ok := dr["server"].(string); ok {
+					return dnsAddrByTag[srv]
+				}
+			}
+			return ""
+		}
+		resolved := map[string]string{}
+		for _, ob := range doc.Outbounds {
+			if tag, _ := ob["tag"].(string); tag != "" {
+				resolved[tag] = extractDR(ob)
+			}
+		}
+		for _, ep := range doc.Endpoints {
+			if tag, _ := ep["tag"].(string); tag != "" {
+				resolved[tag] = extractDR(ep)
+			}
+		}
+		return dnsAddrByTag, resolved
+	}
+
+	nodeA := model.ProxyProfile{
+		ID: 1, GroupID: 1, Name: "A", Protocol: model.ProtocolSOCKS5,
+		Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "a.example", ServerPort: 1080, ServerDns: "192.0.2.1"},
+	}
+	nodeB := model.ProxyProfile{
+		ID: 2, GroupID: 1, Name: "B", Protocol: model.ProtocolSOCKS5,
+		Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "b.example", ServerPort: 1080, ServerDns: "192.0.2.2"},
+	}
+	nodeC := model.ProxyProfile{
+		ID: 3, GroupID: 1, Name: "C", Protocol: model.ProtocolSOCKS5,
+		Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "c.example", ServerPort: 1080, DetourRef: "node:1"},
+	}
+	wgD := model.ProxyProfile{
+		ID: 4, GroupID: 1, Name: "WG-D", Protocol: model.ProtocolWireGuard,
+		Config: model.ProxyConfig{
+			Protocol:         model.ProtocolWireGuard,
+			Server:           "wg-d.example",
+			ServerPort:       51820,
+			ServerDns:        "192.0.2.3",
+			WgPrivateKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			WgPeerPublicKey:  "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+			WgLocalAddresses: []string{"10.0.0.2/32"},
+		},
+	}
+	all := []model.ProxyProfile{nodeA, nodeB, nodeC, wgD}
+
+	orders := []struct {
+		name    string
+		targets []model.ProxyProfile
+	}{
+		{"AB", []model.ProxyProfile{nodeA, nodeB}},
+		{"ABC", []model.ProxyProfile{nodeA, nodeB, nodeC}},
+		{"CAB", []model.ProxyProfile{nodeC, nodeA, nodeB}},
+		{"BCAD", []model.ProxyProfile{nodeB, nodeC, nodeA, wgD}},
+	}
+
+	for _, strat := range []string{"", "PREFER_IPV4"} {
+		for _, ord := range orders {
+			t.Run(fmt.Sprintf("strat_%s_%s", strat, ord.name), func(t *testing.T) {
+				settings := model.AppSettings{
+					SelectedGroupId:      1,
+					DirectDns:            "192.0.2.254",
+					ServerDomainStrategy: strat,
+				}
+				cfg, errs, err := config.BuildBatchUrlTestConfigWithTopologyDetailed(ord.targets, all, nil, settings)
+				if err != nil || len(errs) != 0 {
+					t.Fatalf("build failed: err=%v errs=%v", err, errs)
+				}
+				if err := eng.CheckConfig(cfg); err != nil {
+					t.Fatalf("CheckConfig failed: %v\n%s", err, cfg)
+				}
+				_, resolved := resolverServerByTag(t, cfg)
+				if got := resolved["node-1"]; got != "192.0.2.1" {
+					t.Fatalf("node-1 (A) resolver=%q, want 192.0.2.1", got)
+				}
+				if got := resolved["node-2"]; got != "192.0.2.2" {
+					t.Fatalf("node-2 (B) resolver=%q, want 192.0.2.2", got)
+				}
+				if ord.name != "AB" {
+					if got := resolved["node_1"]; got != "192.0.2.1" {
+						t.Fatalf("node_1 (C detour -> A) resolver=%q, want 192.0.2.1", got)
+					}
+				}
+				if ord.name == "BCAD" {
+					if got := resolved["node-4"]; got != "192.0.2.3" {
+						t.Fatalf("node-4 (WG-D endpoint) resolver=%q, want 192.0.2.3", got)
+					}
+				}
+			})
+		}
+	}
 }

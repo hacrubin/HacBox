@@ -49,10 +49,11 @@ type FallbackOutboundOptions struct {
 // NewOutboundRegistry returns sing-box's standard outbound registry augmented with
 // HacBox's custom "fallback" priority failover group, pure-Go XHTTP transport support
 // for VLESS/VMess/Trojan, and pure-Go outbounds for NaiveProxy, ShadowsocksR, Mieru,
-// TrustTunnel, Juicity, and MASQUE.
+// TrustTunnel, Juicity, and MASQUE. Hy2 adds handshake-aware dual-stack fallback.
 func NewOutboundRegistry() *outbound.Registry {
 	registry := include.OutboundRegistry()
 	RegisterFallback(registry)
+	registerHysteria2(registry)
 	xhttp.RegisterOutbounds(registry)
 	naiveoutbound.RegisterOutbound(registry)
 	ssroutbound.RegisterOutbound(registry)

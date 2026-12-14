@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -656,11 +657,11 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
-	oldSelectedName := ""
+	var oldSelectedID int64
 	oldSelectedWasInGroup := false
 	for _, p := range s.data.Profiles {
 		if p.ID == s.data.Settings.SelectedProfileId && p.GroupID == groupID {
-			oldSelectedName = p.Name
+			oldSelectedID = p.ID
 			oldSelectedWasInGroup = true
 			break
 		}
@@ -677,7 +678,6 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 	}
 	added := make([]model.ProxyProfile, 0, len(profiles))
 	now := model.NowMs()
-	var matchedNewID int64
 	for i, p := range profiles {
 		p.ID = s.data.NextProfileID
 		s.data.NextProfileID++
@@ -685,18 +685,16 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 		p.OrderIndex = i
 		p.CreatedAt = now
 		p.LatencyMs = -1
-		if oldSelectedWasInGroup && p.Name == oldSelectedName && matchedNewID == 0 {
-			matchedNewID = p.ID
-		}
 		added = append(added, p)
 		kept = append(kept, p)
 	}
 	s.data.Profiles = kept
-	if remap := buildProfileIDRemap(oldGroup, added); len(remap) > 0 {
+	remap := BuildProfileIDRemap(oldGroup, added)
+	if len(remap) > 0 {
 		s.remapNodeRefsLocked(remap)
 	}
 	if oldSelectedWasInGroup {
-		if matchedNewID > 0 {
+		if matchedNewID := remap[oldSelectedID]; matchedNewID > 0 {
 			s.data.Settings.SelectedProfileId = matchedNewID
 		} else if len(added) > 0 {
 			chosen, _ := PickDefaultProfile(added, 0)
@@ -716,27 +714,84 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 	return added, nil
 }
 
-func buildProfileIDRemap(oldList, newList []model.ProxyProfile) map[int64]int64 {
+func profileCredFingerprint(c model.ProxyConfig) string {
+	parts := []string{
+		strings.TrimSpace(c.UUID),
+		strings.TrimSpace(c.Password),
+		strings.TrimSpace(c.Username),
+		strings.TrimSpace(c.WgPeerPublicKey),
+		strings.TrimSpace(c.RealmId),
+		strings.TrimSpace(c.Sni),
+		strings.TrimSpace(c.TransportHost),
+		strings.TrimSpace(c.TransportPath),
+		strings.TrimSpace(c.Method),
+		strings.TrimSpace(c.VlessEncryption),
+		strings.TrimSpace(c.OcAuthGroup),
+	}
+	return strings.Join(parts, "\x00")
+}
+
+func compatibleProvenance(a, b string) bool {
+	return a == "" || b == "" || a == b
+}
+
+// BuildProfileIDRemap matches deleted subscription profile IDs to their newly inserted
+// replacements so active selection, CHAIN hops, per-node detourRef, policy-group selections,
+// and routing rules survive refreshes without shifting across providers or accounts.
+func BuildProfileIDRemap(oldList, newList []model.ProxyProfile) map[int64]int64 {
 	if len(oldList) == 0 || len(newList) == 0 {
 		return nil
 	}
 	remap := make(map[int64]int64, len(oldList))
 	used := make(map[int64]bool, len(newList))
-	fullKey := func(p model.ProxyProfile) string {
-		return fmt.Sprintf("%s\x00%s\x00%s\x00%d", strings.TrimSpace(p.Name), strings.ToUpper(string(p.Protocol)), strings.ToLower(strings.TrimSpace(p.Config.Server)), p.Config.ServerPort)
+
+	protoOf := func(p model.ProxyProfile) string {
+		pr := strings.ToUpper(strings.TrimSpace(string(p.Protocol)))
+		if pr == "" {
+			pr = strings.ToUpper(strings.TrimSpace(string(p.Config.Protocol)))
+		}
+		return pr
 	}
+	provOf := func(p model.ProxyProfile) string { return strings.TrimSpace(p.Config.SourceProvider) }
+	srcNameOf := func(p model.ProxyProfile) string { return strings.TrimSpace(p.Config.SourceName) }
 	epKey := func(p model.ProxyProfile) string {
-		return fmt.Sprintf("%s\x00%s\x00%d", strings.ToUpper(string(p.Protocol)), strings.ToLower(strings.TrimSpace(p.Config.Server)), p.Config.ServerPort)
+		return fmt.Sprintf("%s\x00%s\x00%d", protoOf(p), strings.ToLower(strings.TrimSpace(p.Config.Server)), p.Config.ServerPort)
 	}
+	epCredKey := func(p model.ProxyProfile) string {
+		return epKey(p) + "\x00" + profileCredFingerprint(p.Config)
+	}
+	fullKey := func(p model.ProxyProfile) string {
+		return fmt.Sprintf("%s\x00%s\x00%s\x00%s", strings.TrimSpace(p.Name), provOf(p), srcNameOf(p), epCredKey(p))
+	}
+	provEpKey := func(p model.ProxyProfile) string {
+		return fmt.Sprintf("%s\x00%s\x00%s", provOf(p), srcNameOf(p), epCredKey(p))
+	}
+	provSrcKey := func(p model.ProxyProfile) string {
+		return provOf(p) + "\x00" + srcNameOf(p)
+	}
+
 	byFull := make(map[string][]model.ProxyProfile, len(newList))
+	byProvEp := make(map[string][]model.ProxyProfile, len(newList))
+	byProvSrc := make(map[string][]model.ProxyProfile, len(newList))
+	byEpCred := make(map[string][]model.ProxyProfile, len(newList))
 	byName := make(map[string][]model.ProxyProfile, len(newList))
 	byEp := make(map[string][]model.ProxyProfile, len(newList))
 	for _, np := range newList {
 		byFull[fullKey(np)] = append(byFull[fullKey(np)], np)
+		if provOf(np) != "" || srcNameOf(np) != "" {
+			byProvEp[provEpKey(np)] = append(byProvEp[provEpKey(np)], np)
+		}
+		if provOf(np) != "" && srcNameOf(np) != "" {
+			byProvSrc[provSrcKey(np)] = append(byProvSrc[provSrcKey(np)], np)
+		}
+		if strings.TrimSpace(np.Config.Server) != "" && np.Config.ServerPort > 0 {
+			byEpCred[epCredKey(np)] = append(byEpCred[epCredKey(np)], np)
+			byEp[epKey(np)] = append(byEp[epKey(np)], np)
+		}
 		byName[strings.TrimSpace(np.Name)] = append(byName[strings.TrimSpace(np.Name)], np)
-		byEp[epKey(np)] = append(byEp[epKey(np)], np)
 	}
-	pick := func(cands []model.ProxyProfile) (int64, bool) {
+
+	pickFirst := func(cands []model.ProxyProfile) (int64, bool) {
 		for _, c := range cands {
 			if !used[c.ID] {
 				used[c.ID] = true
@@ -745,25 +800,165 @@ func buildProfileIDRemap(oldList, newList []model.ProxyProfile) map[int64]int64 
 		}
 		return 0, false
 	}
+
+	// Tier 1: Exact full identity (display name + provenance + endpoint + credentials).
 	for _, op := range oldList {
-		if id, ok := pick(byFull[fullKey(op)]); ok {
+		if id, ok := pickFirst(byFull[fullKey(op)]); ok {
 			remap[op.ID] = id
 		}
 	}
+	// Tier 2: Exact provenance + endpoint + credentials (survives synthetic "(2)" suffix shifts).
 	for _, op := range oldList {
 		if _, done := remap[op.ID]; done {
 			continue
 		}
-		if id, ok := pick(byName[strings.TrimSpace(op.Name)]); ok {
+		if (provOf(op) == "" && srcNameOf(op) == "") || strings.TrimSpace(op.Config.Server) == "" || op.Config.ServerPort <= 0 {
+			continue
+		}
+		if id, ok := pickFirst(byProvEp[provEpKey(op)]); ok {
 			remap[op.ID] = id
+		}
+	}
+	// Tier 3: Same-provider exact endpoint + credential match (locks unchanged accounts 1:1 BEFORE
+	// source-name fallback so renumbering Seat1->Seat2 / Seat2->Seat3 never swaps accounts).
+	oldSameProvEpCredCount := make(map[string]int)
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; !done && strings.TrimSpace(op.Config.Server) != "" && op.Config.ServerPort > 0 {
+			oldSameProvEpCredCount[provOf(op)+"\x00"+epCredKey(op)]++
 		}
 	}
 	for _, op := range oldList {
 		if _, done := remap[op.ID]; done || strings.TrimSpace(op.Config.Server) == "" || op.Config.ServerPort <= 0 {
 			continue
 		}
-		if id, ok := pick(byEp[epKey(op)]); ok {
-			remap[op.ID] = id
+		var sameProv []model.ProxyProfile
+		for _, c := range byEpCred[epCredKey(op)] {
+			if !used[c.ID] && provOf(c) == provOf(op) {
+				sameProv = append(sameProv, c)
+			}
+		}
+		if len(sameProv) == 1 && oldSameProvEpCredCount[provOf(op)+"\x00"+epCredKey(op)] == 1 {
+			used[sameProv[0].ID] = true
+			remap[op.ID] = sameProv[0].ID
+		} else if len(sameProv) > 1 {
+			for _, c := range sameProv {
+				if strings.TrimSpace(c.Name) == strings.TrimSpace(op.Name) || (srcNameOf(op) != "" && srcNameOf(c) == srcNameOf(op)) {
+					used[c.ID] = true
+					remap[op.ID] = c.ID
+					break
+				}
+			}
+		}
+	}
+	// Tier 4: Unique provider + original source name (handles same provider rotating server IP/domain
+	// after unchanged endpoint+account pairs in that provider have already been locked).
+	oldProvSrcCount := make(map[string]int)
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; !done && provOf(op) != "" && srcNameOf(op) != "" {
+			oldProvSrcCount[provSrcKey(op)]++
+		}
+	}
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; done || provOf(op) == "" || srcNameOf(op) == "" {
+			continue
+		}
+		k := provSrcKey(op)
+		if oldProvSrcCount[k] != 1 {
+			continue
+		}
+		var matches []model.ProxyProfile
+		for _, c := range byProvSrc[k] {
+			if !used[c.ID] {
+				matches = append(matches, c)
+			}
+		}
+		if len(matches) == 1 {
+			used[matches[0].ID] = true
+			remap[op.ID] = matches[0].ID
+		}
+	}
+	// Tier 5: Compatible endpoint + credential fingerprint for legacy profiles missing provenance
+	// (never crosses between two distinct non-empty providers).
+	oldEpCredCount := make(map[string]int)
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; !done && strings.TrimSpace(op.Config.Server) != "" && op.Config.ServerPort > 0 {
+			oldEpCredCount[epCredKey(op)]++
+		}
+	}
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; done || strings.TrimSpace(op.Config.Server) == "" || op.Config.ServerPort <= 0 {
+			continue
+		}
+		var compat []model.ProxyProfile
+		for _, c := range byEpCred[epCredKey(op)] {
+			if !used[c.ID] && compatibleProvenance(provOf(op), provOf(c)) {
+				compat = append(compat, c)
+			}
+		}
+		if len(compat) == 1 && oldEpCredCount[epCredKey(op)] == 1 {
+			used[compat[0].ID] = true
+			remap[op.ID] = compat[0].ID
+		} else if len(compat) > 1 {
+			for _, c := range compat {
+				if strings.TrimSpace(c.Name) == strings.TrimSpace(op.Name) || (srcNameOf(op) != "" && srcNameOf(c) == srcNameOf(op)) {
+					used[c.ID] = true
+					remap[op.ID] = c.ID
+					break
+				}
+			}
+		}
+	}
+	// Tier 6: Unambiguous display name within the exact same provenance (handles inline node IP rotation
+	// without ever letting a new inline node hijack a provider node of the same name).
+	oldProvNameCount := make(map[string]int)
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; !done {
+			oldProvNameCount[provOf(op)+"\x00"+strings.TrimSpace(op.Name)]++
+		}
+	}
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; done {
+			continue
+		}
+		name := strings.TrimSpace(op.Name)
+		if name == "" || oldProvNameCount[provOf(op)+"\x00"+name] != 1 {
+			continue
+		}
+		var matches []model.ProxyProfile
+		for _, c := range byName[name] {
+			if !used[c.ID] && provOf(c) == provOf(op) {
+				matches = append(matches, c)
+			}
+		}
+		if len(matches) == 1 {
+			used[matches[0].ID] = true
+			remap[op.ID] = matches[0].ID
+		}
+	}
+	// Tier 7: Unique endpoint fallback when credentials rotated and name changed on a non-shared host.
+	oldEpCount := make(map[string]int)
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; !done && strings.TrimSpace(op.Config.Server) != "" && op.Config.ServerPort > 0 {
+			oldEpCount[epKey(op)]++
+		}
+	}
+	for _, op := range oldList {
+		if _, done := remap[op.ID]; done || strings.TrimSpace(op.Config.Server) == "" || op.Config.ServerPort <= 0 {
+			continue
+		}
+		k := epKey(op)
+		if oldEpCount[k] != 1 {
+			continue
+		}
+		var matches []model.ProxyProfile
+		for _, c := range byEp[k] {
+			if !used[c.ID] && compatibleProvenance(provOf(op), provOf(c)) {
+				matches = append(matches, c)
+			}
+		}
+		if len(matches) == 1 {
+			used[matches[0].ID] = true
+			remap[op.ID] = matches[0].ID
 		}
 	}
 	return remap
@@ -784,6 +979,18 @@ func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
 		}
 		return raw
 	}
+	rewriteSelection := func(raw string) string {
+		t := strings.TrimSpace(raw)
+		if strings.HasPrefix(t, "node_") {
+			if oldID, err := strconv.ParseInt(strings.TrimPrefix(t, "node_"), 10, 64); err == nil && oldID > 0 {
+				if newID, ok := remap[oldID]; ok {
+					return fmt.Sprintf("node:%d", newID)
+				}
+				return fmt.Sprintf("node:%d", oldID)
+			}
+		}
+		return rewrite(raw)
+	}
 	for i := range s.data.Profiles {
 		p := &s.data.Profiles[i]
 		if p.Config.DetourRef != "" {
@@ -800,7 +1007,7 @@ func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
 	for i := range s.data.PolicyGroups {
 		pg := &s.data.PolicyGroups[i]
 		if pg.Selected != "" {
-			pg.Selected = rewrite(pg.Selected)
+			pg.Selected = rewriteSelection(pg.Selected)
 		}
 		if len(pg.MemberRefs) > 0 {
 			refs := append([]string(nil), pg.MemberRefs...)
@@ -1431,7 +1638,7 @@ func (s *Store) ReplaceSubscriptionFullConfig(
 		pg.OriginGroupId = groupID
 		pg.OrderIndex = i
 		if pg.Selected == "" {
-			if prev, ok := prevSelected[pg.Tag]; ok {
+			if prev, ok := prevSelected[pg.Tag]; ok && isSelectionValidForPolicyGroup(prev, pg, groupID, s.data.Profiles) {
 				pg.Selected = prev
 			}
 		}
@@ -1467,6 +1674,103 @@ func (s *Store) ReplaceSubscriptionFullConfig(
 		}
 	}
 	return s.commitLocked(prev)
+}
+
+// AllEffectivePolicyGroups returns global user groups (OriginGroupId == 0) plus owned policy groups
+// for every FULL_CONFIG subscription, enabling cross-subscription detour resolution without collisions.
+func (s *Store) AllEffectivePolicyGroups() []model.PolicyGroup {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	fullSubIDs := make(map[int64]bool, len(s.data.Groups))
+	for _, g := range s.data.Groups {
+		if strings.EqualFold(g.ImportMode, "FULL_CONFIG") {
+			fullSubIDs[g.ID] = true
+		}
+	}
+	out := make([]model.PolicyGroup, 0, len(s.data.PolicyGroups))
+	for _, pg := range s.data.PolicyGroups {
+		if pg.OriginGroupId == 0 || fullSubIDs[pg.OriginGroupId] {
+			cp := pg
+			cp.MemberRefs = append([]string(nil), pg.MemberRefs...)
+			cp.SourceGroupIds = append([]int64(nil), pg.SourceGroupIds...)
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+func isSelectionValidForPolicyGroup(sel string, pg model.PolicyGroup, groupID int64, profiles []model.ProxyProfile) bool {
+	s := strings.TrimSpace(sel)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "node_") {
+		if id, err := strconv.ParseInt(strings.TrimPrefix(s, "node_"), 10, 64); err == nil && id > 0 {
+			s = fmt.Sprintf("node:%d", id)
+		}
+	}
+	for _, rawRef := range pg.MemberRefs {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" {
+			continue
+		}
+		if strings.EqualFold(s, ref) {
+			return true
+		}
+		if strings.HasPrefix(ref, "pg:") && strings.TrimPrefix(ref, "pg:") == s {
+			return true
+		}
+		if strings.HasPrefix(s, "pg:") && strings.TrimPrefix(s, "pg:") == ref {
+			return true
+		}
+	}
+	if !strings.HasPrefix(s, "node:") || (!pg.IncludeAllNodes && len(pg.SourceGroupIds) == 0) {
+		return false
+	}
+	pid, err := strconv.ParseInt(strings.TrimPrefix(s, "node:"), 10, 64)
+	if err != nil || pid <= 0 {
+		return false
+	}
+	var matched *model.ProxyProfile
+	for i := range profiles {
+		if profiles[i].ID == pid {
+			matched = &profiles[i]
+			break
+		}
+	}
+	if matched == nil || matched.Config.Protocol == model.ProtocolCustom || matched.Protocol == model.ProtocolCustom {
+		return false
+	}
+	allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
+	for _, gid := range pg.SourceGroupIds {
+		if gid == -1 && groupID > 0 {
+			allowedGroups[groupID] = true
+		} else if gid > 0 {
+			allowedGroups[gid] = true
+		}
+	}
+	if len(allowedGroups) > 0 && !allowedGroups[matched.GroupID] {
+		return false
+	}
+	matchName := matched.Name
+	if pg.OriginGroupId > 0 {
+		if raw := strings.TrimSpace(matched.Config.SourceName); raw != "" {
+			matchName = raw
+		}
+	}
+	if inc := strings.TrimSpace(pg.IncludeRegex); inc != "" {
+		re, err := regexp.Compile(inc)
+		if err != nil || !re.MatchString(matchName) {
+			return false
+		}
+	}
+	if exc := strings.TrimSpace(pg.ExcludeRegex); exc != "" {
+		re, err := regexp.Compile(exc)
+		if err != nil || re.MatchString(matchName) {
+			return false
+		}
+	}
+	return true
 }
 
 // EffectivePolicyGroupsForSub returns imported groups when groupID is FULL_CONFIG and owns groups,

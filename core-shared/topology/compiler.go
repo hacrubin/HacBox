@@ -3,11 +3,14 @@ package topology
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -22,47 +25,65 @@ const (
 // ProxyConfig matches the exact portable JSON shape of both core-daemon/internal/model.ProxyConfig
 // and Android ProxyConfig.kt.
 type ProxyConfig struct {
-	Protocol          string   `json:"protocol"`
-	Server            string   `json:"server"`
-	ServerPort        int      `json:"serverPort"`
-	UUID              string   `json:"uuid,omitempty"`
-	Password          string   `json:"password,omitempty"`
-	Username          string   `json:"username,omitempty"`
-	Method            string   `json:"method,omitempty"`
-	AlterID           int      `json:"alterId,omitempty"`
-	Security          string   `json:"security,omitempty"`
-	Flow              string   `json:"flow,omitempty"`
-	PacketEncoding    string   `json:"packetEncoding,omitempty"`
-	Plugin            string   `json:"plugin,omitempty"`
-	PluginOpts        string   `json:"pluginOpts,omitempty"`
-	Transport         string   `json:"transport,omitempty"`
-	TransportPath     string   `json:"transportPath,omitempty"`
-	TransportHost     string   `json:"transportHost,omitempty"`
-	GrpcServiceName   string   `json:"grpcServiceName,omitempty"`
-	XhttpMode         string   `json:"xhttpMode,omitempty"`
-	XhttpExtra        string   `json:"xhttpExtra,omitempty"`
-	TlsEnabled        bool     `json:"tlsEnabled,omitempty"`
-	Sni               string   `json:"sni,omitempty"`
-	Alpn              []string `json:"alpn,omitempty"`
-	AllowInsecure     bool     `json:"allowInsecure,omitempty"`
-	TlsCertificate    string   `json:"tlsCertificate,omitempty"`
-	UtlsFingerprint   string   `json:"utlsFingerprint,omitempty"`
-	RealityEnabled    bool     `json:"realityEnabled,omitempty"`
-	RealityPublicKey  string   `json:"realityPublicKey,omitempty"`
-	RealityShortId    string   `json:"realityShortId,omitempty"`
-	EchEnabled         bool     `json:"echEnabled,omitempty"`
-	EchConfig          string   `json:"echConfig,omitempty"`
-	EchQueryServerName string   `json:"echQueryServerName,omitempty"`
-	MuxEnabled         bool     `json:"muxEnabled,omitempty"`
-	MuxProtocol        string   `json:"muxProtocol,omitempty"`
-	MuxMaxConnections  int      `json:"muxMaxConnections,omitempty"`
-	MuxMinStreams      int      `json:"muxMinStreams,omitempty"`
-	MuxMaxStreams      int      `json:"muxMaxStreams,omitempty"`
-	MuxPadding         bool     `json:"muxPadding,omitempty"`
-	NaiveQuic                bool   `json:"naiveQuic,omitempty"`
-	NaiveUot                 bool   `json:"naiveUot,omitempty"`
-	NaiveInsecureConcurrency int    `json:"naiveInsecureConcurrency,omitempty"`
-	SocksVersion             string `json:"socksVersion,omitempty"`
+	Protocol                 string            `json:"protocol"`
+	Server                   string            `json:"server"`
+	ServerPort               int               `json:"serverPort"`
+	UUID                     string            `json:"uuid,omitempty"`
+	Password                 string            `json:"password,omitempty"`
+	Username                 string            `json:"username,omitempty"`
+	Method                   string            `json:"method,omitempty"`
+	AlterID                  int               `json:"alterId,omitempty"`
+	Security                 string            `json:"security,omitempty"`
+	Flow                     string            `json:"flow,omitempty"`
+	PacketEncoding           string            `json:"packetEncoding,omitempty"`
+	Plugin                   string            `json:"plugin,omitempty"`
+	PluginOpts               string            `json:"pluginOpts,omitempty"`
+	Transport                string            `json:"transport,omitempty"`
+	TransportPath            string            `json:"transportPath,omitempty"`
+	TransportHost            string            `json:"transportHost,omitempty"`
+	GrpcServiceName          string            `json:"grpcServiceName,omitempty"`
+	XhttpMode                string            `json:"xhttpMode,omitempty"`
+	XhttpExtra               string            `json:"xhttpExtra,omitempty"`
+	VlessEncryption          string            `json:"vlessEncryption,omitempty"`
+	WsEarlyData              int               `json:"wsEarlyData,omitempty"`
+	WsEarlyDataHeader        string            `json:"wsEarlyDataHeader,omitempty"`
+	WgAmnezia                map[string]string `json:"wgAmnezia,omitempty"`
+	RealmUrl                 string            `json:"realmUrl,omitempty"`
+	RealmId                  string            `json:"realmId,omitempty"`
+	RealmToken               string            `json:"realmToken,omitempty"`
+	RealmStun                []string          `json:"realmStun,omitempty"`
+	RealmIpVersion           int               `json:"realmIpVersion,omitempty"`
+	OcFlavor                 string            `json:"ocFlavor,omitempty"`
+	OcPath                   string            `json:"ocPath,omitempty"`
+	OcAuthGroup              string            `json:"ocAuthGroup,omitempty"`
+	OcCookie                 string            `json:"ocCookie,omitempty"`
+	OcNoUdp                  bool              `json:"ocNoUdp,omitempty"`
+	OcFingerprint            string            `json:"ocFingerprint,omitempty"`
+	OcCa                     string            `json:"ocCa,omitempty"`
+	OcCertificate            string            `json:"ocCertificate,omitempty"`
+	OcKey                    string            `json:"ocKey,omitempty"`
+	TlsEnabled               bool              `json:"tlsEnabled,omitempty"`
+	Sni                      string            `json:"sni,omitempty"`
+	Alpn                     []string          `json:"alpn,omitempty"`
+	AllowInsecure            bool              `json:"allowInsecure,omitempty"`
+	TlsCertificate           string            `json:"tlsCertificate,omitempty"`
+	UtlsFingerprint          string            `json:"utlsFingerprint,omitempty"`
+	RealityEnabled           bool              `json:"realityEnabled,omitempty"`
+	RealityPublicKey         string            `json:"realityPublicKey,omitempty"`
+	RealityShortId           string            `json:"realityShortId,omitempty"`
+	EchEnabled               bool              `json:"echEnabled,omitempty"`
+	EchConfig                string            `json:"echConfig,omitempty"`
+	EchQueryServerName       string            `json:"echQueryServerName,omitempty"`
+	MuxEnabled               bool              `json:"muxEnabled,omitempty"`
+	MuxProtocol              string            `json:"muxProtocol,omitempty"`
+	MuxMaxConnections        int               `json:"muxMaxConnections,omitempty"`
+	MuxMinStreams            int               `json:"muxMinStreams,omitempty"`
+	MuxMaxStreams            int               `json:"muxMaxStreams,omitempty"`
+	MuxPadding               bool              `json:"muxPadding,omitempty"`
+	NaiveQuic                bool              `json:"naiveQuic,omitempty"`
+	NaiveUot                 bool              `json:"naiveUot,omitempty"`
+	NaiveInsecureConcurrency int               `json:"naiveInsecureConcurrency,omitempty"`
+	SocksVersion             string            `json:"socksVersion,omitempty"`
 	// Hysteria2 / Hysteria v1 port hopping & obfs
 	UpMbps       int      `json:"upMbps,omitempty"`
 	DownMbps     int      `json:"downMbps,omitempty"`
@@ -82,9 +103,9 @@ type ProxyConfig struct {
 	SshHostKey              []string `json:"sshHostKey,omitempty"`
 	SshClientVersion        string   `json:"sshClientVersion,omitempty"`
 	// Snell
-	SnellUserKey string `json:"snellUserKey,omitempty"`
-	SnellReuse   bool   `json:"snellReuse,omitempty"`
-	SnellMode    string `json:"snellMode,omitempty"`
+	SnellUserKey      string   `json:"snellUserKey,omitempty"`
+	SnellReuse        bool     `json:"snellReuse,omitempty"`
+	SnellMode         string   `json:"snellMode,omitempty"`
 	CongestionControl string   `json:"congestionControl,omitempty"`
 	UdpRelayMode      string   `json:"udpRelayMode,omitempty"`
 	ZeroRttHandshake  bool     `json:"zeroRttHandshake,omitempty"`
@@ -124,27 +145,29 @@ type ProxyConfig struct {
 	MasqueUri            string   `json:"masqueUri,omitempty"`
 	MasqueMtu            int      `json:"masqueMtu,omitempty"`
 	// OpenVPN (pure-Go openvpn-client endpoint)
-	OvpnMode           string   `json:"ovpnMode,omitempty"`
-	OvpnNetwork        string   `json:"ovpnNetwork,omitempty"`
+	OvpnMode             string   `json:"ovpnMode,omitempty"`
+	OvpnNetwork          string   `json:"ovpnNetwork,omitempty"`
 	OvpnCaCert           string   `json:"ovpnCaCert,omitempty"`
 	OvpnPeerFingerprints []string `json:"ovpnPeerFingerprints,omitempty"`
 	OvpnClientCert       string   `json:"ovpnClientCert,omitempty"`
-	OvpnClientKey      string   `json:"ovpnClientKey,omitempty"`
-	OvpnStaticKey      string   `json:"ovpnStaticKey,omitempty"`
-	OvpnTlsCryptType   string   `json:"ovpnTlsCryptType,omitempty"`
-	OvpnTlsCryptKey    string   `json:"ovpnTlsCryptKey,omitempty"`
-	OvpnKeyDirection   string   `json:"ovpnKeyDirection,omitempty"`
-	OvpnCipher         string   `json:"ovpnCipher,omitempty"`
-	OvpnDataCiphers    []string `json:"ovpnDataCiphers,omitempty"`
-	OvpnAuth           string   `json:"ovpnAuth,omitempty"`
-	OvpnLocalAddresses []string `json:"ovpnLocalAddresses,omitempty"`
-	OvpnMtu            int      `json:"ovpnMtu,omitempty"`
-	ServerDns         string   `json:"serverDns,omitempty"`
-	RawSingBoxJson    string   `json:"rawSingBoxJson,omitempty"`
+	OvpnClientKey        string   `json:"ovpnClientKey,omitempty"`
+	OvpnStaticKey        string   `json:"ovpnStaticKey,omitempty"`
+	OvpnTlsCryptType     string   `json:"ovpnTlsCryptType,omitempty"`
+	OvpnTlsCryptKey      string   `json:"ovpnTlsCryptKey,omitempty"`
+	OvpnKeyDirection     string   `json:"ovpnKeyDirection,omitempty"`
+	OvpnCipher           string   `json:"ovpnCipher,omitempty"`
+	OvpnDataCiphers      []string `json:"ovpnDataCiphers,omitempty"`
+	OvpnAuth             string   `json:"ovpnAuth,omitempty"`
+	OvpnLocalAddresses   []string `json:"ovpnLocalAddresses,omitempty"`
+	OvpnMtu              int      `json:"ovpnMtu,omitempty"`
+	ServerDns            string   `json:"serverDns,omitempty"`
+	RawSingBoxJson       string   `json:"rawSingBoxJson,omitempty"`
 	// Phase 1: Per-node upstream proxy (Clash dialer-proxy compatible) and multi-hop CHAIN profiles.
 	// Refs use canonical format: "node:<id>", "pg:<tag>", or raw group tag.
-	DetourRef string   `json:"detourRef,omitempty"`
-	ChainHops []string `json:"chainHops,omitempty"`
+	DetourRef      string   `json:"detourRef,omitempty"`
+	ChainHops      []string `json:"chainHops,omitempty"`
+	SourceProvider string   `json:"sourceProvider,omitempty"`
+	SourceName     string   `json:"sourceName,omitempty"`
 }
 
 // ProfileInput represents a single persisted node or CHAIN profile.
@@ -175,6 +198,7 @@ type PolicyGroupInput struct {
 	InterruptExistConnections bool     `json:"interruptExistConnections,omitempty"`
 	Hidden                    bool     `json:"hidden,omitempty"`
 	OrderIndex                int      `json:"orderIndex,omitempty"`
+	OriginGroupID             int64    `json:"originGroupId,omitempty"`
 }
 
 // CompileRequest carries all inputs needed to compile outbounds, WireGuard endpoints,
@@ -184,6 +208,7 @@ type CompileRequest struct {
 	ActiveGroupID        int64              `json:"activeGroupId"`
 	Profiles             []ProfileInput     `json:"profiles"`
 	PolicyGroups         []PolicyGroupInput `json:"policyGroups,omitempty"`
+	AllPolicyGroups      []PolicyGroupInput `json:"allPolicyGroups,omitempty"`
 	PolicyGroupsEnabled  bool               `json:"policyGroupsEnabled"`
 	RuleOutbounds        []string           `json:"ruleOutbounds,omitempty"`
 	ServerDomainStrategy string             `json:"serverDomainStrategy,omitempty"`
@@ -307,18 +332,24 @@ type compilerState struct {
 	profilesByID    map[int64]ProfileInput
 	orderedProfiles []ProfileInput
 	groupsByTag     map[string]PolicyGroupInput
+	groupsByOrigin  map[int64]map[string]PolicyGroupInput
 	orderedGroups   []PolicyGroupInput
 
-	outbounds      []map[string]any
-	endpoints      []map[string]any
-	emittedTags    map[string]bool
-	nodeDnsServers map[string]string
-	dnsByAddr      map[string]string
-	tagToProfileID map[string]int64
-	desiredSelect  map[string]string
-	needsBlock     bool
-	warnings       []string
-	cloneCounter   int
+	outbounds            []map[string]any
+	endpoints            []map[string]any
+	emittedTags          map[string]bool
+	compiledGroupMembers map[string][]string
+	groundedComputed     bool
+	groundedDynamic      map[string][]int64
+	groundedCache        map[int64]map[string][]int64
+	groundedCacheMu      *sync.RWMutex
+	nodeDnsServers       map[string]string
+	dnsByAddr            map[string]string
+	tagToProfileID       map[string]int64
+	desiredSelect        map[string]string
+	needsBlock           bool
+	warnings             []string
+	cloneCounter         int
 }
 
 // Compile expands single-node, multi-hop CHAIN, per-node detourRef, and multi-selector
@@ -484,6 +515,121 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 	return res, nil
 }
 
+// BatchUrlTestCompiler pre-indexes immutable profile and policy-group snapshots once per
+// URLTest batch so compiling N targets avoids O(N^2) sorting, map cloning, and redundant
+// dynamic-group stratification while keeping every target's emitted tags and stack isolated.
+type BatchUrlTestCompiler struct {
+	orderedProfiles       []ProfileInput
+	profilesByID          map[int64]ProfileInput
+	groupsByOrigin        map[int64]map[string]PolicyGroupInput
+	serverDomainStrategy  string
+	defaultUrlTestUrl     string
+	groundedMu            sync.RWMutex
+	groundedByActiveGroup map[int64]map[string][]int64
+}
+
+// NewBatchUrlTestCompiler constructs a reusable read-only snapshot for batch URLTest compilation.
+func NewBatchUrlTestCompiler(
+	profiles []ProfileInput,
+	allPolicyGroups []PolicyGroupInput,
+	serverDomainStrategy string,
+	defaultUrlTestUrl string,
+) *BatchUrlTestCompiler {
+	orderedProfiles := make([]ProfileInput, len(profiles))
+	copy(orderedProfiles, profiles)
+	sort.SliceStable(orderedProfiles, func(i, j int) bool {
+		if orderedProfiles[i].GroupID != orderedProfiles[j].GroupID {
+			return orderedProfiles[i].GroupID < orderedProfiles[j].GroupID
+		}
+		if orderedProfiles[i].OrderIndex != orderedProfiles[j].OrderIndex {
+			return orderedProfiles[i].OrderIndex < orderedProfiles[j].OrderIndex
+		}
+		return orderedProfiles[i].ID < orderedProfiles[j].ID
+	})
+	byID := make(map[int64]ProfileInput, len(orderedProfiles))
+	for _, p := range orderedProfiles {
+		byID[p.ID] = p
+	}
+	byOrigin := make(map[int64]map[string]PolicyGroupInput)
+	for _, g := range allPolicyGroups {
+		g.Tag = strings.TrimSpace(g.Tag)
+		if g.Tag == "" || strings.EqualFold(g.Tag, "direct") || strings.EqualFold(g.Tag, "block") {
+			continue
+		}
+		bucket := byOrigin[g.OriginGroupID]
+		if bucket == nil {
+			bucket = make(map[string]PolicyGroupInput)
+			byOrigin[g.OriginGroupID] = bucket
+		}
+		if _, exists := bucket[g.Tag]; !exists {
+			bucket[g.Tag] = g
+		}
+	}
+	return &BatchUrlTestCompiler{
+		orderedProfiles:       orderedProfiles,
+		profilesByID:          byID,
+		groupsByOrigin:        byOrigin,
+		serverDomainStrategy:  serverDomainStrategy,
+		defaultUrlTestUrl:     defaultUrlTestUrl,
+		groundedByActiveGroup: map[int64]map[string][]int64{},
+	}
+}
+
+// CompileTarget compiles a single profile under targetTag using the shared read-only snapshot.
+func (b *BatchUrlTestCompiler) CompileTarget(profileID int64, targetTag string, activeGroupID int64) (*CompileResult, error) {
+	if strings.TrimSpace(targetTag) == "" {
+		targetTag = "proxy"
+	}
+	p, ok := b.profilesByID[profileID]
+	if !ok {
+		return nil, fmt.Errorf("profile %d not found", profileID)
+	}
+	st := &compilerState{
+		req: CompileRequest{
+			ActiveProfileID:      profileID,
+			ActiveGroupID:        activeGroupID,
+			PolicyGroupsEnabled:  false,
+			ServerDomainStrategy: b.serverDomainStrategy,
+			DefaultUrlTestUrl:    b.defaultUrlTestUrl,
+			OutboundMode:         "RULE",
+		},
+		profilesByID:         b.profilesByID,
+		orderedProfiles:      b.orderedProfiles,
+		groupsByOrigin:       b.groupsByOrigin,
+		outbounds:            make([]map[string]any, 0, 2),
+		endpoints:            []map[string]any{},
+		emittedTags:          make(map[string]bool, 4),
+		compiledGroupMembers: map[string][]string{},
+		groundedCache:        b.groundedByActiveGroup,
+		groundedCacheMu:      &b.groundedMu,
+		nodeDnsServers:       map[string]string{},
+		dnsByAddr:            map[string]string{},
+		tagToProfileID:       make(map[string]int64, 4),
+		desiredSelect:        map[string]string{},
+	}
+	if err := st.compileProfileAsTag(p, targetTag, "", nil); err != nil {
+		return nil, err
+	}
+	res := &CompileResult{
+		Outbounds:             st.outbounds,
+		Endpoints:             st.endpoints,
+		NodeDnsServers:        st.nodeDnsServers,
+		PrimaryTag:            targetTag,
+		FinalOutbound:         targetTag,
+		TagToProfileID:        st.tagToProfileID,
+		DefaultResolverServer: "dns-direct",
+		NeedsBlock:            st.needsBlock,
+		Warnings:              st.warnings,
+	}
+	if isEndpointProtocol(p) && len(st.nodeDnsServers) > 0 {
+		for k := range st.nodeDnsServers {
+			res.DefaultResolverServer = k
+			break
+		}
+	}
+	return res, nil
+}
+
 // CompileForUrlTest compiles a single profile (including full CHAIN / detourRef / referenced policy group
 // entry hops) under targetTag for isolated end-to-end latency testing.
 func CompileForUrlTest(req CompileRequest, profileID int64, targetTag string) (*CompileResult, error) {
@@ -558,21 +704,499 @@ func newCompilerState(req CompileRequest) *compilerState {
 	for _, g := range orderedGroups {
 		byTag[g.Tag] = g
 	}
-
-	return &compilerState{
-		req:             req,
-		profilesByID:    byID,
-		orderedProfiles: orderedProfiles,
-		groupsByTag:     byTag,
-		orderedGroups:   orderedGroups,
-		outbounds:       []map[string]any{},
-		endpoints:       []map[string]any{},
-		emittedTags:     map[string]bool{},
-		nodeDnsServers:  map[string]string{},
-		dnsByAddr:       map[string]string{},
-		tagToProfileID:  map[string]int64{},
-		desiredSelect:   map[string]string{},
+	byOrigin := make(map[int64]map[string]PolicyGroupInput)
+	addOriginGroup := func(g PolicyGroupInput) {
+		g.Tag = strings.TrimSpace(g.Tag)
+		if g.Tag == "" || strings.EqualFold(g.Tag, "direct") || strings.EqualFold(g.Tag, "block") {
+			return
+		}
+		bucket := byOrigin[g.OriginGroupID]
+		if bucket == nil {
+			bucket = make(map[string]PolicyGroupInput)
+			byOrigin[g.OriginGroupID] = bucket
+		}
+		if _, exists := bucket[g.Tag]; !exists {
+			bucket[g.Tag] = g
+		}
 	}
+	for _, g := range req.AllPolicyGroups {
+		addOriginGroup(g)
+	}
+	for _, g := range orderedGroups {
+		addOriginGroup(g)
+	}
+
+	st := &compilerState{
+		req:                  req,
+		profilesByID:         byID,
+		orderedProfiles:      orderedProfiles,
+		groupsByTag:          byTag,
+		groupsByOrigin:       byOrigin,
+		orderedGroups:        orderedGroups,
+		outbounds:            []map[string]any{},
+		endpoints:            []map[string]any{},
+		emittedTags:          map[string]bool{},
+		compiledGroupMembers: map[string][]string{},
+		groundedDynamic:      map[string][]int64{},
+		nodeDnsServers:       map[string]string{},
+		dnsByAddr:            map[string]string{},
+		tagToProfileID:       map[string]int64{},
+		desiredSelect:        map[string]string{},
+	}
+	return st
+}
+
+func dynamicFilterName(pg PolicyGroupInput, p ProfileInput) string {
+	if pg.OriginGroupID > 0 {
+		if raw := strings.TrimSpace(p.Config.SourceName); raw != "" {
+			return raw
+		}
+	}
+	return p.Name
+}
+
+// ensureGroundedDynamic lazily computes (or reuses from a batch cache) the well-founded dynamic
+// foundation subgraph only when cycle checking actually encounters an uncompiled dynamic group.
+func (st *compilerState) ensureGroundedDynamic() {
+	if st.groundedComputed {
+		return
+	}
+	st.groundedComputed = true
+	if st.groundedCache != nil {
+		if st.groundedCacheMu != nil {
+			st.groundedCacheMu.RLock()
+		}
+		cached, ok := st.groundedCache[st.req.ActiveGroupID]
+		if st.groundedCacheMu != nil {
+			st.groundedCacheMu.RUnlock()
+		}
+		if ok {
+			st.groundedDynamic = cached
+			return
+		}
+	}
+	st.groundedDynamic = map[string][]int64{}
+	st.computeGroundedDynamic()
+	if st.groundedCache != nil {
+		if st.groundedCacheMu != nil {
+			st.groundedCacheMu.Lock()
+		}
+		if existing, ok := st.groundedCache[st.req.ActiveGroupID]; ok {
+			st.groundedDynamic = existing
+		} else {
+			st.groundedCache[st.req.ActiveGroupID] = st.groundedDynamic
+		}
+		if st.groundedCacheMu != nil {
+			st.groundedCacheMu.Unlock()
+		}
+	}
+}
+
+// computeGroundedDynamic computes a declaration-order-independent well-founded stratification
+// (least-fixed-point acyclic rank) across profiles and policy groups, separating compilability
+// (`groupRank > 0`) from having a usable non-block exit (`groupHasWorkingExit`).
+// Empty or REJECT-only subgroups settle as compilable without a working exit so parent groups
+// with a viable dynamic candidate still protect that working path regardless of group order.
+func (st *compilerState) computeGroundedDynamic() {
+	allGroups := make([]PolicyGroupInput, 0, len(st.orderedGroups))
+	seenGK := make(map[string]bool)
+	for _, g := range st.orderedGroups {
+		gk := pgStackKey(g)
+		if !seenGK[gk] {
+			seenGK[gk] = true
+			allGroups = append(allGroups, g)
+		}
+	}
+	for _, bucket := range st.groupsByOrigin {
+		for _, g := range bucket {
+			gk := pgStackKey(g)
+			if !seenGK[gk] {
+				seenGK[gk] = true
+				allGroups = append(allGroups, g)
+			}
+		}
+	}
+	if len(allGroups) == 0 {
+		return
+	}
+
+	rawDynamic := make(map[string][]int64, len(allGroups))
+	for _, pg := range allGroups {
+		if !pg.IncludeAllNodes && len(pg.SourceGroupIds) == 0 {
+			continue
+		}
+		var incRe, excRe *regexp.Regexp
+		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
+			var err error
+			if incRe, err = regexp.Compile(rawInc); err != nil {
+				continue
+			}
+		}
+		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
+			var err error
+			if excRe, err = regexp.Compile(rawExc); err != nil {
+				continue
+			}
+		}
+		scopeGroupID := pg.OriginGroupID
+		if scopeGroupID <= 0 {
+			scopeGroupID = st.req.ActiveGroupID
+		}
+		allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
+		for _, gid := range pg.SourceGroupIds {
+			if gid == -1 && scopeGroupID > 0 {
+				allowedGroups[scopeGroupID] = true
+			} else if gid > 0 {
+				allowedGroups[gid] = true
+			}
+		}
+		gk := pgStackKey(pg)
+		for _, cand := range st.orderedProfiles {
+			if isCustomProtocol(cand) {
+				continue
+			}
+			if len(allowedGroups) > 0 && !allowedGroups[cand.GroupID] {
+				continue
+			}
+			matchName := dynamicFilterName(pg, cand)
+			if incRe != nil && !incRe.MatchString(matchName) {
+				continue
+			}
+			if excRe != nil && excRe.MatchString(matchName) {
+				continue
+			}
+			rawDynamic[gk] = append(rawDynamic[gk], cand.ID)
+		}
+	}
+
+	profRank := make(map[int64]int, len(st.orderedProfiles))
+	groupRank := make(map[string]int, len(allGroups))
+	groupWorking := make(map[string]bool, len(allGroups))
+	refRank := func(ref string, ownerGroupID int64) (rank int, grounded bool, working bool) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || strings.EqualFold(ref, "direct") {
+			return 0, true, true
+		}
+		if strings.EqualFold(ref, "block") || strings.EqualFold(ref, "reject") {
+			return 0, true, false
+		}
+		if pid, ok := parseNodeRefOrTag(ref); ok {
+			if _, exists := st.profilesByID[pid]; exists {
+				if r := profRank[pid]; r > 0 {
+					return r, true, true
+				}
+			}
+			return 0, false, false
+		}
+		gTag := ref
+		if parsed, isPg := parsePolicyGroupRef(ref); isPg {
+			gTag = parsed
+		}
+		if pg, _, found := st.lookupPolicyGroup(gTag, ownerGroupID); found {
+			gk := pgStackKey(pg)
+			if r := groupRank[gk]; r > 0 {
+				return r, true, groupWorking[gk]
+			}
+		}
+		return 0, false, false
+	}
+
+	evalGroupExplicit := func(pg PolicyGroupInput) (hasWorkingExplicit bool, expMax int, explicitOK bool) {
+		explicitOK = true
+		for _, rawRef := range pg.MemberRefs {
+			ref := strings.TrimSpace(rawRef)
+			if ref == "" {
+				continue
+			}
+			if pid, isNode := parseNodeRefOrTag(ref); isNode {
+				if p, exists := st.profilesByID[pid]; !exists || isCustomProtocol(p) {
+					continue
+				}
+			} else if !strings.EqualFold(ref, "direct") && !strings.EqualFold(ref, "block") && !strings.EqualFold(ref, "reject") {
+				gTag := ref
+				if parsed, isPg := parsePolicyGroupRef(ref); isPg {
+					gTag = parsed
+				}
+				if _, _, exists := st.lookupPolicyGroup(gTag, pg.OriginGroupID); !exists {
+					continue
+				}
+			}
+			r, grounded, working := refRank(ref, pg.OriginGroupID)
+			if !grounded {
+				return false, 0, false
+			}
+			if working {
+				hasWorkingExplicit = true
+			}
+			if r > expMax {
+				expMax = r
+			}
+		}
+		return hasWorkingExplicit, expMax, true
+	}
+
+	maxIter := len(st.orderedProfiles) + len(allGroups) + 2
+	for outer := 0; outer < maxIter; outer++ {
+		for iter := 0; iter < maxIter; iter++ {
+			changed := false
+			for _, p := range st.orderedProfiles {
+				if profRank[p.ID] > 0 || isCustomProtocol(p) {
+					continue
+				}
+				maxDep := 0
+				ok := true
+				if effectiveProtocol(p) == "CHAIN" {
+					hops := compactStrings(p.Config.ChainHops)
+					if len(hops) == 0 {
+						ok = false
+					} else {
+						for _, hopRef := range hops {
+							r, grounded, _ := refRank(hopRef, p.GroupID)
+							if !grounded {
+								ok = false
+								break
+							}
+							if r > maxDep {
+								maxDep = r
+							}
+						}
+					}
+				}
+				if ok {
+					if detour := strings.TrimSpace(p.Config.DetourRef); detour != "" {
+						r, grounded, _ := refRank(detour, p.GroupID)
+						if !grounded {
+							ok = false
+						} else if r > maxDep {
+							maxDep = r
+						}
+					}
+				}
+				if ok {
+					profRank[p.ID] = maxDep + 1
+					changed = true
+				}
+			}
+			for _, pg := range allGroups {
+				gk := pgStackKey(pg)
+				if groupRank[gk] > 0 {
+					continue
+				}
+				hasWorkingExplicit, expMax, explicitOK := evalGroupExplicit(pg)
+				if !explicitOK {
+					continue
+				}
+				cands := rawDynamic[gk]
+				if len(cands) == 0 {
+					// Compilable immediately (even if empty/block-only), but only marks working=true
+					// when it actually has a non-block explicit exit.
+					groupRank[gk] = expMax + 1
+					groupWorking[gk] = hasWorkingExplicit
+					changed = true
+					continue
+				}
+				bestDyn := 0
+				for _, pid := range cands {
+					if r := profRank[pid]; r > 0 && (bestDyn == 0 || r < bestDyn) {
+						bestDyn = r
+					}
+				}
+				if bestDyn > 0 {
+					base := expMax
+					if bestDyn > base {
+						base = bestDyn
+					}
+					groupRank[gk] = base + 1
+					groupWorking[gk] = true
+					changed = true
+				} else if hasWorkingExplicit {
+					groupRank[gk] = expMax + 1
+					groupWorking[gk] = true
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+		// Settle any remaining dynamic group whose explicit members are all grounded but none
+		// of its dynamic candidates could ground (e.g. self-cyclic dead optional subgroup).
+		settledDead := false
+		for _, pg := range allGroups {
+			gk := pgStackKey(pg)
+			if groupRank[gk] > 0 {
+				continue
+			}
+			hasWorkingExplicit, expMax, explicitOK := evalGroupExplicit(pg)
+			if explicitOK {
+				groupRank[gk] = expMax + 1
+				groupWorking[gk] = hasWorkingExplicit
+				settledDead = true
+			}
+		}
+		if !settledDead {
+			break
+		}
+	}
+
+	for _, pg := range allGroups {
+		gk := pgStackKey(pg)
+		gr := groupRank[gk]
+		if gr <= 0 || len(rawDynamic[gk]) == 0 {
+			continue
+		}
+		var foundation []int64
+		for _, pid := range rawDynamic[gk] {
+			if pr := profRank[pid]; pr > 0 && pr < gr {
+				foundation = append(foundation, pid)
+			}
+		}
+		if len(foundation) > 0 {
+			st.groundedDynamic[gk] = foundation
+		}
+	}
+}
+
+func pgStackKey(pg PolicyGroupInput) string {
+	if pg.OriginGroupID > 0 {
+		return fmt.Sprintf("pg:%d:%s", pg.OriginGroupID, pg.Tag)
+	}
+	return "pg:" + pg.Tag
+}
+
+// lookupPolicyGroup resolves gTag within ownerGroupID's subscription scope, falling back
+// to global user policy groups (OriginGroupID == 0), and only falling back to ActiveGroupID
+// when ownerGroupID owns no private policy groups of its own (e.g. manual/NODES_ONLY groups).
+func (st *compilerState) lookupPolicyGroup(gTag string, ownerGroupID int64) (pg PolicyGroupInput, isActiveMultiGroup bool, found bool) {
+	ownerHasPrivateGroups := ownerGroupID > 0 && len(st.groupsByOrigin[ownerGroupID]) > 0
+	if ownerHasPrivateGroups {
+		if g, ok := st.groupsByOrigin[ownerGroupID][gTag]; ok {
+			pg, found = g, true
+		}
+	}
+	if !found {
+		if bucket := st.groupsByOrigin[0]; len(bucket) > 0 {
+			if g, ok := bucket[gTag]; ok {
+				pg, found = g, true
+			}
+		}
+	}
+	if !found && !ownerHasPrivateGroups && st.req.ActiveGroupID > 0 {
+		if bucket := st.groupsByOrigin[st.req.ActiveGroupID]; len(bucket) > 0 {
+			if g, ok := bucket[gTag]; ok {
+				pg, found = g, true
+			}
+		}
+	}
+	if found && st.req.PolicyGroupsEnabled {
+		if activePG, ok := st.groupsByTag[gTag]; ok && activePG.OriginGroupID == pg.OriginGroupID {
+			isActiveMultiGroup = true
+		}
+	}
+	return pg, isActiveMultiGroup, found
+}
+
+// checkProfileCycleWithStack verifies whether p transitively depends on any node or policy
+// group currently on stack, regardless of whether p's outbound was already emitted earlier.
+func (st *compilerState) checkProfileCycleWithStack(p ProfileInput, stack []string) (string, bool) {
+	if len(stack) == 0 {
+		return "", false
+	}
+	stackSet := make(map[string]bool, len(stack))
+	for _, entry := range stack {
+		if strings.HasPrefix(entry, "node:") {
+			if idx := strings.IndexByte(entry, '('); idx > 0 {
+				stackSet[entry[:idx]] = true
+			} else {
+				stackSet[entry] = true
+			}
+		} else {
+			stackSet[entry] = true
+		}
+	}
+	visited := make(map[string]bool)
+	var walkProfile func(cur ProfileInput) string
+	var walkRef func(ref string, ownerGroupID int64) string
+
+	walkRef = func(ref string, ownerGroupID int64) string {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || strings.EqualFold(ref, "direct") || strings.EqualFold(ref, "block") || strings.EqualFold(ref, "reject") {
+			return ""
+		}
+		if pid, ok := parseNodeRefOrTag(ref); ok {
+			if nextP, exists := st.profilesByID[pid]; exists {
+				return walkProfile(nextP)
+			}
+			return ""
+		}
+		gTag := ref
+		if parsed, isPg := parsePolicyGroupRef(ref); isPg {
+			gTag = parsed
+		}
+		if pg, _, found := st.lookupPolicyGroup(gTag, ownerGroupID); found {
+			gk := pgStackKey(pg)
+			if stackSet[gk] {
+				return gk
+			}
+			if visited[gk] {
+				return ""
+			}
+			visited[gk] = true
+			if emittedMembers, alreadyCompiled := st.compiledGroupMembers[gk]; alreadyCompiled {
+				for _, mTag := range emittedMembers {
+					if hit := walkRef(mTag, pg.OriginGroupID); hit != "" {
+						return hit
+					}
+				}
+				return ""
+			}
+			for _, mRef := range pg.MemberRefs {
+				if hit := walkRef(mRef, pg.OriginGroupID); hit != "" {
+					return hit
+				}
+			}
+			if pg.IncludeAllNodes || len(pg.SourceGroupIds) > 0 {
+				st.ensureGroundedDynamic()
+				for _, pid := range st.groundedDynamic[gk] {
+					if cand, exists := st.profilesByID[pid]; exists {
+						if hit := walkProfile(cand); hit != "" {
+							return hit
+						}
+					}
+				}
+			}
+		}
+		return ""
+	}
+
+	walkProfile = func(cur ProfileInput) string {
+		nid := fmt.Sprintf("node:%d", cur.ID)
+		if stackSet[nid] {
+			return nid
+		}
+		if visited[nid] {
+			return ""
+		}
+		visited[nid] = true
+		if effectiveProtocol(cur) == "CHAIN" {
+			for _, hopRef := range compactStrings(cur.Config.ChainHops) {
+				if hit := walkRef(hopRef, cur.GroupID); hit != "" {
+					return hit
+				}
+			}
+		}
+		if detour := strings.TrimSpace(cur.Config.DetourRef); detour != "" {
+			if hit := walkRef(detour, cur.GroupID); hit != "" {
+				return hit
+			}
+		}
+		return ""
+	}
+
+	if hit := walkProfile(p); hit != "" {
+		return fmt.Sprintf("node:%d(%s) -> %s", p.ID, p.Name, hit), true
+	}
+	return "", false
 }
 
 func (st *compilerState) compilePolicyGroup(
@@ -581,7 +1205,7 @@ func (st *compilerState) compilePolicyGroup(
 	compiled map[string]map[string]any,
 	order *[]string,
 ) error {
-	key := "pg:" + pg.Tag
+	key := pgStackKey(pg)
 	if idx := indexOf(stack, key); idx >= 0 {
 		cycle := append(append([]string{}, stack[idx:]...), key)
 		return fmt.Errorf("policy group cycle detected: %s", strings.Join(cycle, " -> "))
@@ -655,10 +1279,14 @@ func (st *compilerState) compilePolicyGroup(
 				return fmt.Errorf("invalid exclude regex in group %q: %w", pg.Tag, err)
 			}
 		}
+		scopeGroupID := pg.OriginGroupID
+		if scopeGroupID <= 0 {
+			scopeGroupID = st.req.ActiveGroupID
+		}
 		allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
 		for _, gid := range pg.SourceGroupIds {
-			if gid == -1 && st.req.ActiveGroupID > 0 {
-				allowedGroups[st.req.ActiveGroupID] = true
+			if gid == -1 && scopeGroupID > 0 {
+				allowedGroups[scopeGroupID] = true
 			} else if gid > 0 {
 				allowedGroups[gid] = true
 			}
@@ -670,10 +1298,11 @@ func (st *compilerState) compilePolicyGroup(
 			if len(allowedGroups) > 0 && !allowedGroups[p.GroupID] {
 				continue
 			}
-			if includeRe != nil && !includeRe.MatchString(p.Name) {
+			matchName := dynamicFilterName(pg, p)
+			if includeRe != nil && !includeRe.MatchString(matchName) {
 				continue
 			}
-			if excludeRe != nil && excludeRe.MatchString(p.Name) {
+			if excludeRe != nil && excludeRe.MatchString(matchName) {
 				continue
 			}
 			// Avoid compiling an invalid cycle if a node inside this dynamic filter detours back into pg.
@@ -689,17 +1318,36 @@ func (st *compilerState) compilePolicyGroup(
 		}
 	}
 
-	// 3. Ensure group is never empty (sing-box rejects empty outbounds)
+	// 3. Ensure group is never empty (sing-box rejects empty outbounds).
+	// Scoped subscription groups or explicitly filtered groups MUST fail closed to "block"
+	// rather than silently substituting an unrelated ActiveProfileID or leaking via "direct".
 	if len(memberTags) == 0 {
-		if active, ok := st.profilesByID[st.req.ActiveProfileID]; ok && !isCustomProtocol(active) {
-			if tag, err := st.compileProfileCanonical(active, nextStack); err == nil {
-				addMember(tag)
+		hasPositiveSource := false
+		for _, gid := range pg.SourceGroupIds {
+			if gid > 0 {
+				hasPositiveSource = true
+				break
 			}
 		}
-	}
-	if len(memberTags) == 0 {
-		addMember("direct")
-		st.warnings = append(st.warnings, fmt.Sprintf("group %q had no matching nodes, defaulted to direct", pg.Tag))
+		isScopedOrFiltered := pg.OriginGroupID > 0 ||
+			hasPositiveSource ||
+			strings.TrimSpace(pg.IncludeRegex) != "" ||
+			(strings.TrimSpace(pg.ExcludeRegex) != "" && pg.ExcludeRegex != DefaultInfoExcludeRegex)
+		if isScopedOrFiltered {
+			st.needsBlock = true
+			addMember("block")
+			st.warnings = append(st.warnings, fmt.Sprintf("group %q had no matching nodes, defaulted to block", pg.Tag))
+		} else {
+			if active, ok := st.profilesByID[st.req.ActiveProfileID]; ok && !isCustomProtocol(active) {
+				if tag, err := st.compileProfileCanonical(active, nextStack); err == nil {
+					addMember(tag)
+				}
+			}
+			if len(memberTags) == 0 {
+				addMember("direct")
+				st.warnings = append(st.warnings, fmt.Sprintf("group %q had no matching nodes, defaulted to direct", pg.Tag))
+			}
+		}
 	}
 
 	gType := strings.ToLower(strings.TrimSpace(pg.Type))
@@ -789,6 +1437,7 @@ func (st *compilerState) compilePolicyGroup(
 	}
 
 	st.emittedTags[pg.Tag] = true
+	st.compiledGroupMembers[key] = append([]string(nil), memberTags...)
 	*order = append(*order, pg.Tag)
 	return nil
 }
@@ -817,6 +1466,9 @@ func (st *compilerState) resolveRefToTag(ref string, allowed []string) string {
 }
 
 func (st *compilerState) compileProfileCanonical(p ProfileInput, stack []string) (string, error) {
+	if cycleDesc, hasCycle := st.checkProfileCycleWithStack(p, stack); hasCycle {
+		return "", fmt.Errorf("proxy cycle detected: %s", cycleDesc)
+	}
 	tag := NodeTag(p.ID)
 	if st.emittedTags[tag] {
 		return tag, nil
@@ -867,7 +1519,7 @@ func (st *compilerState) compileProfileAsTag(
 			}
 			// Entry hop with no overrideDetourTag can reuse its canonical outbound directly!
 			if prevTag == "" {
-				reusedTag, err := st.resolveOrCompileDetourRef(hopRef, nextStack)
+				reusedTag, err := st.resolveOrCompileDetourRef(hopRef, p.GroupID, nextStack)
 				if err != nil {
 					return fmt.Errorf("chain %q hop %d: %w", p.Name, i+1, err)
 				}
@@ -895,7 +1547,7 @@ func (st *compilerState) compileProfileAsTag(
 	detourTag := overrideDetourTag
 	if nodeDetour := strings.TrimSpace(p.Config.DetourRef); nodeDetour != "" {
 		if overrideDetourTag == "" {
-			resolved, err := st.resolveOrCompileDetourRef(nodeDetour, nextStack)
+			resolved, err := st.resolveOrCompileDetourRef(nodeDetour, p.GroupID, nextStack)
 			if err != nil {
 				return fmt.Errorf("profile %q detour: %w", p.Name, err)
 			}
@@ -911,10 +1563,12 @@ func (st *compilerState) compileProfileAsTag(
 	}
 
 	dnsTag := st.registerNodeDns(p.Config)
-	if proto == "WIREGUARD" || proto == "OPENVPN" {
+	if proto == "WIREGUARD" || proto == "OPENVPN" || proto == "OPENCONNECT" {
 		var ep map[string]any
 		if proto == "WIREGUARD" {
 			ep = BuildWireGuardEndpoint(p.Config, outTag, detourTag)
+		} else if proto == "OPENCONNECT" {
+			ep = BuildOpenConnectEndpoint(p.Config, outTag, detourTag)
 		} else {
 			ep = BuildOpenVPNEndpoint(p.Config, outTag, detourTag)
 		}
@@ -930,6 +1584,14 @@ func (st *compilerState) compileProfileAsTag(
 		}
 		st.endpoints = append(st.endpoints, ep)
 	} else {
+		if proto == "VLESS" {
+			enc := strings.TrimSpace(p.Config.VlessEncryption)
+			isXhttp := strings.EqualFold(strings.TrimSpace(p.Config.Transport), "xhttp") ||
+				strings.EqualFold(strings.TrimSpace(p.Config.Transport), "splithttp")
+			if enc != "" && enc != "none" && !isXhttp && strings.TrimSpace(p.Config.Flow) != "" {
+				st.warnings = append(st.warnings, fmt.Sprintf("node %q: VLESS Encryption + XTLS Vision is unsupported; ignored flow %q (servers requiring Vision will reject the connection)", p.Name, p.Config.Flow))
+			}
+		}
 		ob := BuildProxyOutbound(p.Config, proto, outTag, dnsTag, st.req.ServerDomainStrategy, detourTag)
 		st.outbounds = append(st.outbounds, ob)
 	}
@@ -959,7 +1621,7 @@ func (st *compilerState) compileHopRef(hopRef, outTag, prevDetourTag string, sta
 	return fmt.Errorf("invalid hop reference %q", hopRef)
 }
 
-func (st *compilerState) resolveOrCompileDetourRef(ref string, stack []string) (string, error) {
+func (st *compilerState) resolveOrCompileDetourRef(ref string, ownerGroupID int64, stack []string) (string, error) {
 	ref = strings.TrimSpace(ref)
 	if strings.EqualFold(ref, "direct") {
 		return "direct", nil
@@ -975,59 +1637,172 @@ func (st *compilerState) resolveOrCompileDetourRef(ref string, stack []string) (
 	if parsed, isPg := parsePolicyGroupRef(ref); isPg {
 		gTag = parsed
 	}
-	if _, ok := st.groupsByTag[gTag]; ok {
-		if !st.req.PolicyGroupsEnabled {
-			// Single-node / standalone URLTest fallback: pick the group's selected node or first member!
-			return st.compileGroupFallbackNode(st.groupsByTag[gTag], stack)
+	if pg, isActiveMulti, found := st.lookupPolicyGroup(gTag, ownerGroupID); found {
+		if !isActiveMulti {
+			// Single-node, standalone URLTest, or cross-subscription detour fallback:
+			// resolve pg in its own subscription scope to its validated concrete entry node.
+			return st.compileGroupFallbackNode(pg, stack)
 		}
-		key := "pg:" + gTag
+		key := pgStackKey(pg)
 		if idx := indexOf(stack, key); idx >= 0 {
 			cycle := append(append([]string{}, stack[idx:]...), key)
 			return "", fmt.Errorf("proxy cycle detected via group: %s", strings.Join(cycle, " -> "))
 		}
-		return gTag, nil
+		return pg.Tag, nil
 	}
 	return "", fmt.Errorf("detour target %q not found", ref)
 }
 
 // compileGroupFallbackNode resolves a policy group entry hop to its selected (or first) leaf profile
-// when compiling outside multi-group mode (e.g. single-node connection or standalone chain URLTest).
+// when compiling outside multi-group mode (e.g. single-node connection, standalone URLTest, or
+// cross-subscription routing rule/chain detour). Stale selections no longer present in the group's
+// effective member set are ignored.
 func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []string) (string, error) {
-	key := "pg:" + pg.Tag
+	key := pgStackKey(pg)
 	if idx := indexOf(stack, key); idx >= 0 {
 		cycle := append(append([]string{}, stack[idx:]...), key)
 		return "", fmt.Errorf("proxy cycle detected via group: %s", strings.Join(cycle, " -> "))
 	}
 	nextStack := append(append([]string{}, stack...), key)
-	if sel := strings.TrimSpace(pg.Selected); sel != "" {
-		if tag, err := st.resolveOrCompileDetourRef(sel, nextStack); err == nil {
-			return tag, nil
-		}
-	}
-	for _, ref := range pg.MemberRefs {
-		if tag, err := st.resolveOrCompileDetourRef(ref, nextStack); err == nil {
-			return tag, nil
-		}
-	}
-	// Fallback to first matching dynamic node
+
+	// 1. Validate regex filters upfront identically to compilePolicyGroup.
 	var incRe, excRe *regexp.Regexp
-	if strings.TrimSpace(pg.IncludeRegex) != "" {
-		incRe, _ = regexp.Compile(strings.TrimSpace(pg.IncludeRegex))
+	if pg.IncludeAllNodes || len(pg.SourceGroupIds) > 0 {
+		var err error
+		if strings.TrimSpace(pg.IncludeRegex) != "" {
+			incRe, err = regexp.Compile(strings.TrimSpace(pg.IncludeRegex))
+			if err != nil {
+				return "", fmt.Errorf("invalid include regex in group %q: %w", pg.Tag, err)
+			}
+		}
+		if strings.TrimSpace(pg.ExcludeRegex) != "" {
+			excRe, err = regexp.Compile(strings.TrimSpace(pg.ExcludeRegex))
+			if err != nil {
+				return "", fmt.Errorf("invalid exclude regex in group %q: %w", pg.Tag, err)
+			}
+		}
 	}
-	if strings.TrimSpace(pg.ExcludeRegex) != "" {
-		excRe, _ = regexp.Compile(strings.TrimSpace(pg.ExcludeRegex))
+
+	// 2. Compute the group's current effective explicit & dynamic candidate sets.
+	validExplicit := make(map[string]bool, len(pg.MemberRefs))
+	explicitCandidates := make([]string, 0, len(pg.MemberRefs))
+	for _, rawRef := range pg.MemberRefs {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" || strings.EqualFold(ref, "block") || strings.EqualFold(ref, "reject") {
+			continue
+		}
+		if strings.EqualFold(ref, "direct") {
+			if !validExplicit["direct"] {
+				validExplicit["direct"] = true
+				explicitCandidates = append(explicitCandidates, "direct")
+			}
+			continue
+		}
+		if pid, ok := parseNodeRef(ref); ok {
+			if p, exists := st.profilesByID[pid]; exists && !isCustomProtocol(p) {
+				norm := fmt.Sprintf("node:%d", pid)
+				if !validExplicit[norm] {
+					validExplicit[norm] = true
+					explicitCandidates = append(explicitCandidates, norm)
+				}
+			}
+			continue
+		}
+		subTag := ref
+		if parsed, isPg := parsePolicyGroupRef(ref); isPg {
+			subTag = parsed
+		}
+		if _, _, found := st.lookupPolicyGroup(subTag, pg.OriginGroupID); found {
+			norm := "pg:" + subTag
+			if !validExplicit[norm] {
+				validExplicit[norm] = true
+				explicitCandidates = append(explicitCandidates, norm)
+			}
+		}
 	}
-	for _, p := range st.orderedProfiles {
-		if isCustomProtocol(p) {
-			continue
+
+	validDynamic := make(map[int64]bool)
+	var dynamicCandidates []ProfileInput
+	if pg.IncludeAllNodes || len(pg.SourceGroupIds) > 0 {
+		scopeGroupID := pg.OriginGroupID
+		if scopeGroupID <= 0 {
+			scopeGroupID = st.req.ActiveGroupID
 		}
-		if incRe != nil && !incRe.MatchString(p.Name) {
-			continue
+		allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
+		for _, gid := range pg.SourceGroupIds {
+			if gid == -1 && scopeGroupID > 0 {
+				allowedGroups[scopeGroupID] = true
+			} else if gid > 0 {
+				allowedGroups[gid] = true
+			}
 		}
-		if excRe != nil && excRe.MatchString(p.Name) {
-			continue
+		for _, p := range st.orderedProfiles {
+			if isCustomProtocol(p) {
+				continue
+			}
+			if len(allowedGroups) > 0 && !allowedGroups[p.GroupID] {
+				continue
+			}
+			matchName := dynamicFilterName(pg, p)
+			if incRe != nil && !incRe.MatchString(matchName) {
+				continue
+			}
+			if excRe != nil && excRe.MatchString(matchName) {
+				continue
+			}
+			if _, hasCycle := st.checkProfileCycleWithStack(p, nextStack); hasCycle {
+				continue
+			}
+			validDynamic[p.ID] = true
+			dynamicCandidates = append(dynamicCandidates, p)
 		}
-		return st.compileProfileCanonical(p, nextStack)
+	}
+
+	// 3. Honor pg.Selected ONLY if it still belongs to pg's current effective member set.
+	if sel := strings.TrimSpace(pg.Selected); sel != "" {
+		switch {
+		case strings.EqualFold(sel, "direct"):
+			if validExplicit["direct"] {
+				return "direct", nil
+			}
+		default:
+			if pid, ok := parseNodeRefOrTag(sel); ok {
+				norm := fmt.Sprintf("node:%d", pid)
+				if validExplicit[norm] || validDynamic[pid] {
+					if tag, err := st.resolveOrCompileDetourRef(norm, pg.OriginGroupID, nextStack); err == nil {
+						return tag, nil
+					}
+				}
+			} else {
+				subTag := sel
+				if parsed, isPg := parsePolicyGroupRef(sel); isPg {
+					subTag = parsed
+				}
+				norm := "pg:" + subTag
+				if validExplicit[norm] {
+					if tag, err := st.resolveOrCompileDetourRef(norm, pg.OriginGroupID, nextStack); err == nil {
+						return tag, nil
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Otherwise pick the first resolvable explicit member, then first non-cyclic dynamic member.
+	for _, ref := range explicitCandidates {
+		if tag, err := st.resolveOrCompileDetourRef(ref, pg.OriginGroupID, nextStack); err == nil {
+			return tag, nil
+		}
+	}
+	for _, p := range dynamicCandidates {
+		tag, err := st.compileProfileCanonical(p, nextStack)
+		if err != nil {
+			if strings.Contains(err.Error(), "cycle detected") || strings.Contains(err.Error(), "has no available entry node") {
+				continue
+			}
+			return "", err
+		}
+		return tag, nil
 	}
 	return "", fmt.Errorf("policy group %q has no available entry node", pg.Tag)
 }
@@ -1075,9 +1850,48 @@ func BuildWireGuardEndpoint(c ProxyConfig, tag, detourTag string) map[string]any
 		"private_key": c.WgPrivateKey,
 		"peers":       []any{peer},
 	}
+	if len(c.WgAmnezia) > 0 {
+		ep["type"] = "amneziawg"
+		ep["amnezia"] = c.WgAmnezia
+	}
 	if detourTag != "" && !strings.EqualFold(detourTag, "direct") {
 		ep["detour"] = detourTag
 	}
+	return ep
+}
+
+// BuildOpenConnectEndpoint uses the userspace stack and keeps the gateway path for group login.
+func BuildOpenConnectEndpoint(c ProxyConfig, tag, detourTag string) map[string]any {
+	gateway := "https://" + net.JoinHostPort(c.Server, strconv.Itoa(c.ServerPort))
+	if c.OcPath != "" {
+		gateway += "/" + strings.TrimLeft(c.OcPath, "/")
+	}
+	ep := map[string]any{
+		"type":       "openconnect",
+		"tag":        tag,
+		"server":     gateway,
+		"flavor":     c.OcFlavor,
+		"username":   c.Username,
+		"password":   c.Password,
+		"auth_group": c.OcAuthGroup,
+		"cookie":     c.OcCookie,
+		"no_udp":     c.OcNoUdp,
+	}
+	if detourTag != "" && !strings.EqualFold(detourTag, "direct") {
+		ep["detour"] = detourTag
+	}
+	tls := map[string]any{"insecure": c.AllowInsecure, "server_name": c.Sni}
+	for key, value := range map[string]string{
+		"peer_fingerprint":      c.OcFingerprint,
+		"certificate_authority": c.OcCa,
+		"client_certificate":    c.OcCertificate,
+		"client_key":            c.OcKey,
+	} {
+		if value != "" {
+			tls[key] = value
+		}
+	}
+	ep["tls"] = tls
 	return ep
 }
 
@@ -1196,7 +2010,12 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		ob["server"] = c.Server
 		ob["server_port"] = c.ServerPort
 		ob["uuid"] = c.UUID
-		if c.Flow != "" && !strings.EqualFold(strings.TrimSpace(c.Transport), "xhttp") && !strings.EqualFold(strings.TrimSpace(c.Transport), "splithttp") {
+		enc := strings.TrimSpace(c.VlessEncryption)
+		hasEnc := enc != "" && enc != "none"
+		if hasEnc {
+			ob["encryption"] = enc
+		}
+		if c.Flow != "" && !hasEnc && !strings.EqualFold(strings.TrimSpace(c.Transport), "xhttp") && !strings.EqualFold(strings.TrimSpace(c.Transport), "splithttp") {
 			ob["flow"] = c.Flow
 		}
 		if c.PacketEncoding != "" {
@@ -1269,7 +2088,34 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 				"password": c.ObfsPassword,
 			}
 		}
-		putTlsIfEnabled(ob, c, true)
+		if c.RealmUrl != "" || c.RealmId != "" {
+			// Realm discovers the peer dynamically and conflicts with a fixed server.
+			delete(ob, "server")
+			delete(ob, "server_port")
+			delete(ob, "server_ports")
+			delete(ob, "hop_interval")
+			stun := c.RealmStun
+			if len(stun) == 0 {
+				// The official Realm URI makes STUN optional, but sing-box requires an explicit list.
+				stun = []string{"stun.nextcloud.com:3478", "stun.sip.us:3478", "global.stun.twilio.com:3478"}
+			}
+			serverURL := ""
+			if normURL, host, ok := NormalizeRealmURL(c.RealmUrl); ok {
+				serverURL = normURL
+				if host != "" {
+					c.Server = host
+				}
+			}
+			ob["realm"] = map[string]any{
+				"server_url":   serverURL,
+				"realm_id":     c.RealmId,
+				"token":        c.RealmToken,
+				"stun_servers": stun,
+				"ip_version":   c.RealmIpVersion,
+			}
+		}
+		// Hysteria2 uses QUIC TLS. A TCP uTLS fingerprint prevents the handshake.
+		putTlsIfEnabled(ob, c, true, true)
 	case "HYSTERIA":
 		ob["type"] = "hysteria"
 		ob["server"] = c.Server
@@ -1727,12 +2573,44 @@ func putMultiplexIfEnabled(ob map[string]any, c ProxyConfig) {
 	ob["multiplex"] = muxObj
 }
 
+// WebSocketEarlyData translates Xray's path query without re-encoding unrelated signed parameters.
+func WebSocketEarlyData(path string, size int, header string) (string, int, string) {
+	base, query, ok := strings.Cut(path, "?")
+	if ok {
+		var keep []string
+		for _, item := range strings.Split(query, "&") {
+			if raw, found := strings.CutPrefix(item, "ed="); found {
+				if n, err := strconv.ParseUint(raw, 10, 32); err == nil && n > 0 && n <= 1<<20 {
+					if size <= 0 {
+						size = int(n)
+					}
+					if header == "" {
+						header = "Sec-WebSocket-Protocol"
+					}
+					continue
+				}
+			}
+			keep = append(keep, item)
+		}
+		path = base
+		if len(keep) > 0 {
+			path += "?" + strings.Join(keep, "&")
+		}
+	}
+	return path, size, header
+}
+
 func putTransportIfNeeded(ob map[string]any, c ProxyConfig) {
 	switch strings.ToLower(strings.TrimSpace(c.Transport)) {
 	case "ws":
 		tr := map[string]any{"type": "ws"}
-		if c.TransportPath != "" {
-			tr["path"] = c.TransportPath
+		path, size, header := WebSocketEarlyData(c.TransportPath, c.WsEarlyData, c.WsEarlyDataHeader)
+		if path != "" {
+			tr["path"] = path
+		}
+		if size > 0 {
+			tr["max_early_data"] = size
+			tr["early_data_header_name"] = header
 		}
 		if c.TransportHost != "" {
 			tr["headers"] = map[string]any{"Host": c.TransportHost}
@@ -1799,7 +2677,7 @@ func isCustomProtocol(p ProfileInput) bool {
 
 func isEndpointProtocol(p ProfileInput) bool {
 	pr := effectiveProtocol(p)
-	return pr == "WIREGUARD" || pr == "OPENVPN"
+	return pr == "WIREGUARD" || pr == "OPENVPN" || pr == "OPENCONNECT"
 }
 
 func parseNodeRef(ref string) (int64, bool) {
@@ -1811,6 +2689,13 @@ func parseNodeRef(ref string) (int64, bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+func parseNodeRefOrTag(ref string) (int64, bool) {
+	if id, ok := parseNodeRef(ref); ok {
+		return id, true
+	}
+	return ParseProfileIDFromTag(ref)
 }
 
 func parsePolicyGroupRef(ref string) (string, bool) {
@@ -1880,6 +2765,51 @@ func normalizeDurationString(raw string) string {
 		return fmt.Sprintf("%ds", n)
 	}
 	return s
+}
+
+// NormalizeRealmURL validates and canonicalizes a Hysteria2 Realm gateway URL.
+// It prepends "https://" when the scheme is omitted, allows only http/https,
+// rejects embedded userinfo, validates host/port, and formats IPv6 brackets cleanly.
+func NormalizeRealmURL(raw string) (normalizedURL, host string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false
+	}
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		candidate = "https://" + candidate
+	}
+	u, err := url.Parse(candidate)
+	if err != nil {
+		return "", "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	if u.User != nil {
+		return "", "", false
+	}
+	hostname := strings.TrimSpace(u.Hostname())
+	if hostname == "" || strings.ContainsAny(hostname, " \t\r\n") {
+		return "", "", false
+	}
+	portStr := u.Port()
+	if portStr != "" {
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return "", "", false
+		}
+	}
+	var authority string
+	if portStr != "" {
+		authority = net.JoinHostPort(hostname, portStr)
+	} else if strings.Contains(hostname, ":") {
+		authority = "[" + hostname + "]"
+	} else {
+		authority = hostname
+	}
+	return scheme + "://" + authority + u.EscapedPath(), hostname, true
 }
 
 func clampInt(v, minV, maxV int) int {

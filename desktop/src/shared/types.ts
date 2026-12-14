@@ -18,6 +18,7 @@ export type ProxyProtocol =
   | 'TRUSTTUNNEL'
   | 'MASQUE'
   | 'OPENVPN'
+  | 'OPENCONNECT'
   | 'SOCKS5'
   | 'HTTP'
   | 'CHAIN'
@@ -43,6 +44,24 @@ export interface ProxyConfig {
   grpcServiceName?: string
   xhttpMode?: string
   xhttpExtra?: string
+  vlessEncryption?: string
+  wsEarlyData?: number
+  wsEarlyDataHeader?: string
+  wgAmnezia?: Record<string, string>
+  realmUrl?: string
+  realmId?: string
+  realmToken?: string
+  realmStun?: string[]
+  realmIpVersion?: number
+  ocFlavor?: string
+  ocPath?: string
+  ocAuthGroup?: string
+  ocCookie?: string
+  ocNoUdp?: boolean
+  ocFingerprint?: string
+  ocCa?: string
+  ocCertificate?: string
+  ocKey?: string
   tlsEnabled?: boolean
   sni?: string
   alpn?: string[]
@@ -134,6 +153,8 @@ export interface ProxyConfig {
   rawSingBoxJson?: string
   detourRef?: string
   chainHops?: string[]
+  sourceProvider?: string
+  sourceName?: string
 }
 
 export interface PolicyGroup {

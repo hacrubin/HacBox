@@ -3,7 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/tls"
-	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -22,10 +23,7 @@ import (
 	"github.com/sagernet/sing/common/ntp"
 )
 
-var (
-	errNoRedirect = errors.New("no redirect")
-	errNoOutbound = E.New("no outbound found")
-)
+var errNoOutbound = E.New("no outbound found")
 
 type UrlTestBatchResult struct {
 	Tag       string `json:"tag"`
@@ -249,6 +247,9 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 			stop := context.AfterFunc(dialCtx, dialChildCancel)
 			defer stop()
 			defer dialChildCancel()
+			if err := coreruntime.WaitForEndpoint(dialChildCtx, detour); err != nil {
+				return nil, err
+			}
 			return detour.DialContext(httptrace.WithClientTrace(dialChildCtx, progress.connectTrace()), network, M.ParseSocksaddr(addr))
 		},
 		TLSClientConfig: &tls.Config{
@@ -270,7 +271,7 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return errNoRedirect
+			return http.ErrUseLastResponse
 		},
 	}
 
@@ -319,17 +320,21 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 		if attemptCancel != nil {
 			attemptCancel()
 		}
-		if doErr != nil && !errors.Is(doErr, errNoRedirect) {
+		if doErr != nil {
 			if haveResult {
 				break
 			}
 			return -1, progress.failure(doErr)
 		}
+
+		if !coreruntime.ProbeStatusOK(req.URL.Path, resp.StatusCode) {
+			_ = resp.Body.Close()
+			return -1, &ProbeStageError{Stage: "HTTP response", Reason: fmt.Sprintf("unexpected status %d", resp.StatusCode)}
+		}
 		if resp != nil && resp.Body != nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 		}
-
 		end := firstByte
 		if end.IsZero() {
 			end = time.Now()

@@ -269,15 +269,18 @@ func newAndroidInterfaceMonitor() *androidInterfaceMonitor {
 	return &androidInterfaceMonitor{}
 }
 
-func (m *androidInterfaceMonitor) Start() error                         { return nil }
-func (m *androidInterfaceMonitor) Close() error                         { return nil }
-func (m *androidInterfaceMonitor) DefaultInterface() *control.Interface { return getAndroidDefaultInterface() }
-func (m *androidInterfaceMonitor) OverrideAndroidVPN() bool             { return false }
-func (m *androidInterfaceMonitor) AndroidVPNEnabled() bool              { return true }
+func (m *androidInterfaceMonitor) Start() error { return nil }
+func (m *androidInterfaceMonitor) Close() error { return nil }
+func (m *androidInterfaceMonitor) DefaultInterface() *control.Interface {
+	return getAndroidDefaultInterface()
+}
+func (m *androidInterfaceMonitor) OverrideAndroidVPN() bool { return false }
+func (m *androidInterfaceMonitor) AndroidVPNEnabled() bool  { return true }
 func (m *androidInterfaceMonitor) RegisterCallback(cb tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
 	return nil
 }
-func (m *androidInterfaceMonitor) UnregisterCallback(el *list.Element[tun.DefaultInterfaceUpdateCallback]) {}
+func (m *androidInterfaceMonitor) UnregisterCallback(el *list.Element[tun.DefaultInterfaceUpdateCallback]) {
+}
 func (m *androidInterfaceMonitor) RegisterMyInterface(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

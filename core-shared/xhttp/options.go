@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	singjson "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
@@ -76,19 +77,21 @@ func ParseIntRange(raw string) (IntRange, error) {
 	if s == "" {
 		return IntRange{}, nil
 	}
-	if left, right, ok := strings.Cut(s, "-"); ok {
-		a, err := strconv.Atoi(strings.TrimSpace(left))
-		if err != nil {
-			return IntRange{}, err
+	if !strings.HasPrefix(s, "-") {
+		if left, right, ok := strings.Cut(s, "-"); ok {
+			a, err := strconv.Atoi(strings.TrimSpace(left))
+			if err != nil {
+				return IntRange{}, err
+			}
+			b, err := strconv.Atoi(strings.TrimSpace(right))
+			if err != nil {
+				return IntRange{}, err
+			}
+			if b < a {
+				a, b = b, a
+			}
+			return IntRange{From: a, To: b}, nil
 		}
-		b, err := strconv.Atoi(strings.TrimSpace(right))
-		if err != nil {
-			return IntRange{}, err
-		}
-		if b < a {
-			a, b = b, a
-		}
-		return IntRange{From: a, To: b}, nil
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil {
@@ -107,6 +110,8 @@ func (r IntRange) Rand() int {
 // Options configures the XHTTP (Xray SplitHTTP) client transport.
 // Supports both snake_case (sing-box style) and camelCase (Xray extra JSON style) keys.
 type Options struct {
+	Download           *DownloadSettings    `json:"downloadSettings,omitempty"`
+	Xmux               *XmuxOptions         `json:"xmux,omitempty"`
 	Type               string               `json:"type,omitempty"`
 	Host               string               `json:"host,omitempty"`
 	Path               string               `json:"path,omitempty"`
@@ -125,24 +130,26 @@ type Options struct {
 }
 
 type extraCamelOptions struct {
-	Mode               string            `json:"mode,omitempty"`
-	Headers            map[string]string `json:"headers,omitempty"`
-	XPaddingBytes      *IntRange         `json:"xPaddingBytes,omitempty"`
-	NoGRPCHeader       *bool             `json:"noGRPCHeader,omitempty"`
-	ScMaxEachPostBytes *IntRange         `json:"scMaxEachPostBytes,omitempty"`
-	ScMinPostsInterval *IntRange         `json:"scMinPostsIntervalMs,omitempty"`
-	XPaddingObfsMode   *bool             `json:"xPaddingObfsMode,omitempty"`
-	XPaddingPlacement  string            `json:"xPaddingPlacement,omitempty"`
-	XPaddingKey        string            `json:"xPaddingKey,omitempty"`
-	XPaddingHeader     string            `json:"xPaddingHeader,omitempty"`
-	UplinkHTTPMethod   string            `json:"uplinkHTTPMethod,omitempty"`
+	Download           *DownloadSettings    `json:"downloadSettings,omitempty"`
+	Xmux               *XmuxOptions         `json:"xmux,omitempty"`
+	Mode               string               `json:"mode,omitempty"`
+	Headers            badoption.HTTPHeader `json:"headers,omitempty"`
+	XPaddingBytes      *IntRange            `json:"xPaddingBytes,omitempty"`
+	NoGRPCHeader       *bool                `json:"noGRPCHeader,omitempty"`
+	ScMaxEachPostBytes *IntRange            `json:"scMaxEachPostBytes,omitempty"`
+	ScMinPostsInterval *IntRange            `json:"scMinPostsIntervalMs,omitempty"`
+	XPaddingObfsMode   *bool                `json:"xPaddingObfsMode,omitempty"`
+	XPaddingPlacement  string               `json:"xPaddingPlacement,omitempty"`
+	XPaddingKey        string               `json:"xPaddingKey,omitempty"`
+	XPaddingHeader     string               `json:"xPaddingHeader,omitempty"`
+	UplinkHTTPMethod   string               `json:"uplinkHTTPMethod,omitempty"`
 }
 
 // ApplyExtra merges Xray's `extra` JSON (or camelCase fields) onto Options without overwriting explicit fields.
-func (o *Options) ApplyExtra() {
+func (o *Options) ApplyExtra() error {
 	raw := bytes.TrimSpace(o.Extra)
 	if len(raw) == 0 {
-		return
+		return nil
 	}
 	// Unwrap stringified JSON objects (e.g. extra: "{\"xPaddingBytes\":\"100-500\"}")
 	if raw[0] == '"' {
@@ -152,8 +159,14 @@ func (o *Options) ApplyExtra() {
 		}
 	}
 	var ex extraCamelOptions
-	if err := json.Unmarshal(raw, &ex); err != nil {
-		return
+	if err := singjson.Unmarshal(raw, &ex); err != nil {
+		return err
+	}
+	if o.Download == nil {
+		o.Download = ex.Download
+	}
+	if o.Xmux == nil {
+		o.Xmux = ex.Xmux
 	}
 	if strings.TrimSpace(o.Mode) == "" && strings.TrimSpace(ex.Mode) != "" {
 		o.Mode = strings.TrimSpace(ex.Mode)
@@ -162,9 +175,9 @@ func (o *Options) ApplyExtra() {
 		if o.Headers == nil {
 			o.Headers = make(badoption.HTTPHeader)
 		}
-		for k, v := range ex.Headers {
+		for k, vals := range ex.Headers {
 			if _, exists := o.Headers[k]; !exists {
-				o.Headers[k] = badoption.Listable[string]{v}
+				o.Headers[k] = vals
 			}
 		}
 	}
@@ -195,6 +208,7 @@ func (o *Options) ApplyExtra() {
 	if o.UplinkHTTPMethod == "" && ex.UplinkHTTPMethod != "" {
 		o.UplinkHTTPMethod = ex.UplinkHTTPMethod
 	}
+	return nil
 }
 
 func (o *Options) NormalizedPath() string {
@@ -226,6 +240,9 @@ func (o *Options) NormalizedMode(hasReality bool) string {
 		return ModeStreamOne
 	default:
 		if hasReality {
+			if o.Download != nil {
+				return ModeStreamUp
+			}
 			return ModeStreamOne
 		}
 		return ModePacketUp

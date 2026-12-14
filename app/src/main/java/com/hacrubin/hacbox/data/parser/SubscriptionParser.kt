@@ -162,6 +162,18 @@ object SubscriptionParser {
 
     private val proxiesKeyRegex = Regex("(?m)^\\s*proxies\\s*:")
     private val routingOutboundTypes = setOf("direct", "block", "dns", "selector", "urltest", "fallback")
+    private val knownSingBoxOutboundTypes = setOf(
+        "vless", "vmess", "shadowsocks", "trojan", "hysteria2", "hysteria",
+        "anytls", "shadowtls", "ssh", "snell", "tuic", "wireguard", "naive",
+        "shadowsocksr", "ssr", "juicity", "mieru", "trusttunnel", "masque",
+        "socks", "http",
+    )
+
+    private data class JsonExtractResult(
+        val proxies: List<ParsedProxy>,
+        val rejectedKnown: Int,
+        val hasUnknownCustom: Boolean,
+    )
 
     fun parseContent(
         raw: String,
@@ -262,6 +274,14 @@ object SubscriptionParser {
         return hasOnlyRoutingOutbounds(obj)
     }
 
+    fun isRejectedOnlySingBoxJson(raw: String): Boolean {
+        val trimmed = raw.removePrefix("\uFEFF").trim()
+        if (!trimmed.startsWith("{")) return false
+        val obj = runCatching { json.parseToJsonElement(trimmed) }.getOrNull() as? JsonObject ?: return false
+        val res = extractSingBoxJsonProxiesWithMeta(obj)
+        return res.proxies.isEmpty() && res.rejectedKnown > 0
+    }
+
     private fun parseJsonPayload(content: String, fallbackName: String, nodesOnly: Boolean): List<ParsedProxy>? {
         val element = runCatching { json.parseToJsonElement(content) }.getOrNull() ?: return null
 
@@ -288,11 +308,15 @@ object SubscriptionParser {
         // Full sing-box or V2Ray / Xray configuration JSON: extract individual proxy outbounds & WireGuard endpoints,
         // falling back to a single CUSTOM node ONLY when the document actually uses sing-box schema (never V2Ray/Xray JSON).
         if (obj.containsKey("outbounds") || obj.containsKey("inbounds") || obj.containsKey("endpoints")) {
-            val extracted = extractSingBoxJsonProxies(obj)
-            if (extracted.isNotEmpty()) {
-                return extracted
+            val extracted = extractSingBoxJsonProxiesWithMeta(obj)
+            if (extracted.proxies.isNotEmpty()) {
+                return extracted.proxies
             }
             if (isIncompatibleV2RayJson(obj)) {
+                return emptyList()
+            }
+            // Never bypass protocol validation by wrapping rejected known proxy/endpoint definitions as CUSTOM.
+            if (extracted.rejectedKnown > 0) {
                 return emptyList()
             }
             // A subscription server may return just routing groups for one User-Agent and nodes for another.
@@ -446,28 +470,60 @@ object SubscriptionParser {
         return false
     }
 
-    private fun extractSingBoxJsonProxies(root: JsonObject): List<ParsedProxy> {
+    private fun extractSingBoxJsonProxiesWithMeta(root: JsonObject): JsonExtractResult {
         val out = mutableListOf<ParsedProxy>()
+        var rejectedKnown = 0
+        var hasUnknownCustom = false
         val endpoints = root["endpoints"] as? JsonArray
         endpoints?.forEach { elem ->
             val ep = elem as? JsonObject ?: return@forEach
-            when ((ep["type"] as? JsonPrimitive)?.contentOrNull?.lowercase()) {
-                "wireguard" -> runCatching { parseSingBoxWireGuardEndpoint(ep) }.getOrNull()?.let { out.add(it) }
-                "openvpn-client" -> runCatching { parseSingBoxOpenVpnEndpoint(ep) }.getOrNull()?.let { out.add(it) }
+            val epType = (ep["type"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty()
+            when (epType) {
+                "openconnect" -> {
+                    val parsed = runCatching { parseOpenConnectEndpoint(ep) }.getOrNull()
+                    if (parsed != null) out.add(parsed) else rejectedKnown++
+                }
+                "wireguard", "amneziawg" -> {
+                    val parsed = runCatching { parseSingBoxWireGuardEndpoint(ep) }.getOrNull()
+                    if (parsed != null) out.add(parsed) else rejectedKnown++
+                }
+                "openvpn-client" -> {
+                    val parsed = runCatching { parseSingBoxOpenVpnEndpoint(ep) }.getOrNull()
+                    if (parsed != null) out.add(parsed) else rejectedKnown++
+                }
+                else -> if (epType.isNotEmpty()) hasUnknownCustom = true
             }
         }
         val outbounds = root["outbounds"] as? JsonArray
         outbounds?.forEach { elem ->
             val ob = elem as? JsonObject ?: return@forEach
+            val obType = (ob["type"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty()
+            if (obType in routingOutboundTypes) return@forEach
             val sb = runCatching { parseSingBoxOutbound(ob) }.getOrNull()
             if (sb != null) {
                 out.add(sb)
-            } else {
-                runCatching { parseV2RayOutbound(ob) }.getOrNull()?.let { out.addAll(it) }
+                return@forEach
+            }
+            val v2 = runCatching { parseV2RayOutbound(ob) }.getOrNull().orEmpty()
+            if (v2.isNotEmpty()) {
+                out.addAll(v2)
+                return@forEach
+            }
+            if (obType in knownSingBoxOutboundTypes) {
+                rejectedKnown++
+            } else if (obType.isNotEmpty()) {
+                hasUnknownCustom = true
             }
         }
-        return out
+        return JsonExtractResult(
+            proxies = out,
+            rejectedKnown = rejectedKnown,
+            hasUnknownCustom = hasUnknownCustom,
+        )
     }
+
+    private fun extractSingBoxJsonProxies(root: JsonObject): List<ParsedProxy> =
+        extractSingBoxJsonProxiesWithMeta(root).proxies
 
     private fun parseV2RayOutbound(ob: JsonObject): List<ParsedProxy> {
         val proto = ob["protocol"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: return emptyList()
@@ -531,15 +587,7 @@ object SubscriptionParser {
             ""
         }
         val xhttpMode = if (trType == "xhttp") (xhttpObj?.get("mode") as? JsonPrimitive)?.contentOrNull.orEmpty() else ""
-        val xhttpExtra = if (trType == "xhttp") {
-            when (val extraElem = xhttpObj?.get("extra")) {
-                null -> ""
-                is JsonPrimitive -> extraElem.contentOrNull.orEmpty()
-                else -> extraElem.toString()
-            }
-        } else {
-            ""
-        }
+        val xhttpExtra = if (trType == "xhttp") transportExtra(xhttpObj) else ""
 
         val out = mutableListOf<ParsedProxy>()
         when (proto) {
@@ -560,6 +608,7 @@ object SubscriptionParser {
                         val cfg = if (proto == "vless") {
                             ProxyConfig(
                                 protocol = ProxyProtocol.VLESS,
+                                vlessEncryption = u.stringValue("encryption"),
                                 server = server,
                                 serverPort = port,
                                 uuid = uuid,
@@ -571,6 +620,8 @@ object SubscriptionParser {
                                 grpcServiceName = grpcService,
                                 xhttpMode = xhttpMode,
                                 xhttpExtra = xhttpExtra,
+                                wsEarlyData = wsObj?.stringValue("maxEarlyData")?.toIntOrNull() ?: 0,
+                                wsEarlyDataHeader = wsObj?.stringValue("earlyDataHeaderName").orEmpty(),
                                 tlsEnabled = tlsEnabled,
                                 sni = sni.ifBlank { if (tlsEnabled) server else "" },
                                 alpn = alpn,
@@ -594,6 +645,8 @@ object SubscriptionParser {
                                 grpcServiceName = grpcService,
                                 xhttpMode = xhttpMode,
                                 xhttpExtra = xhttpExtra,
+                                wsEarlyData = wsObj?.stringValue("maxEarlyData")?.toIntOrNull() ?: 0,
+                                wsEarlyDataHeader = wsObj?.stringValue("earlyDataHeaderName").orEmpty(),
                                 tlsEnabled = tlsEnabled,
                                 sni = sni.ifBlank { if (tlsEnabled) server else "" },
                                 alpn = alpn,
@@ -632,6 +685,8 @@ object SubscriptionParser {
                                 grpcServiceName = grpcService,
                                 xhttpMode = xhttpMode,
                                 xhttpExtra = xhttpExtra,
+                                wsEarlyData = wsObj?.stringValue("maxEarlyData")?.toIntOrNull() ?: 0,
+                                wsEarlyDataHeader = wsObj?.stringValue("earlyDataHeaderName").orEmpty(),
                                 tlsEnabled = true,
                                 sni = sni.ifBlank { server },
                                 alpn = alpn,
@@ -681,6 +736,78 @@ object SubscriptionParser {
         return out
     }
 
+    private fun JsonObject.stringValue(key: String): String =
+        (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+    private fun JsonObject.strings(key: String): List<String> = when (val value = get(key)) {
+        is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        is JsonPrimitive -> listOfNotNull(value.contentOrNull)
+        else -> emptyList()
+    }
+
+    private fun parseOpenConnectEndpoint(ep: JsonObject): ParsedProxy? {
+        val server = ep.stringValue("server").trim()
+        if (server.isEmpty()) return null
+        val uri = runCatching { URI(if ("://" in server) server else "https://$server") }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.rawUserInfo != null) return null
+        if (uri.port != -1 && uri.port !in 1..65535) return null
+        val host = uri.host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() } ?: return null
+        val tls = ep["tls"] as? JsonObject ?: JsonObject(emptyMap())
+        return ParsedProxy(
+            name = ep.stringValue("tag").ifBlank { "OpenConnect $host" },
+            config = ProxyConfig(
+                protocol = ProxyProtocol.OPENCONNECT,
+                server = host,
+                serverPort = uri.port.takeIf { it > 0 } ?: 443,
+                username = ep.stringValue("username"),
+                password = ep.stringValue("password"),
+                ocFlavor = ep.stringValue("flavor").ifBlank { "anyconnect" },
+                ocPath = uri.rawPath.orEmpty(),
+                ocAuthGroup = ep.stringValue("auth_group"),
+                ocCookie = ep.stringValue("cookie"),
+                ocNoUdp = ep.stringValue("no_udp").toBoolean(),
+                ocFingerprint = tls.strings("peer_fingerprint").firstOrNull().orEmpty(),
+                ocCa = tls.strings("certificate_authority").joinToString("\n"),
+                ocCertificate = tls.strings("client_certificate").joinToString("\n"),
+                ocKey = tls.strings("client_key").joinToString("\n"),
+                sni = tls.stringValue("server_name"),
+                allowInsecure = tls.stringValue("insecure").toBoolean(),
+            ),
+        )
+    }
+
+    private fun parseSingBoxAmnezia(el: JsonElement?): Pair<Map<String, String>, Boolean> {
+        if (el == null || el is kotlinx.serialization.json.JsonNull) return emptyMap<String, String>() to true
+        val obj = el as? JsonObject ?: return emptyMap<String, String>() to false
+        val seen = hashSetOf<String>()
+        val out = linkedMapOf<String, String>()
+        for ((rawKey, v) in obj) {
+            val k = rawKey.trim().lowercase()
+            if (k.isEmpty()) continue
+            if (!seen.add(k)) return emptyMap<String, String>() to false
+            if (v is kotlinx.serialization.json.JsonNull) continue
+            val prim = v as? JsonPrimitive ?: return emptyMap<String, String>() to false
+            val vs = prim.content.trim()
+            if (vs.isNotEmpty()) out[k] = vs
+        }
+        return out to true
+    }
+
+    private fun parseClashAmnezia(raw: Any?): Pair<Map<String, String>, Boolean> {
+        if (raw == null) return emptyMap<String, String>() to true
+        val map = raw as? Map<*, *> ?: return emptyMap<String, String>() to false
+        val seen = hashSetOf<String>()
+        val out = linkedMapOf<String, String>()
+        for ((rawKey, v) in map) {
+            val k = rawKey?.toString()?.trim()?.lowercase().orEmpty()
+            if (k.isEmpty()) continue
+            if (!seen.add(k)) return emptyMap<String, String>() to false
+            val vs = v?.toString()?.trim().orEmpty()
+            if (vs.isNotEmpty()) out[k] = vs
+        }
+        return out to true
+    }
+
     private fun parseSingBoxWireGuardEndpoint(ep: JsonObject): ParsedProxy? {
         val peers = ep["peers"] as? JsonArray ?: return null
         val peer = peers.firstOrNull() as? JsonObject ?: return null
@@ -693,6 +820,8 @@ object SubscriptionParser {
             ?.ifEmpty { listOf("10.0.0.2/32") }
             ?: listOf("10.0.0.2/32")
         val reserved = (peer["reserved"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull } ?: emptyList()
+        val (wgAmnezia, awgOk) = parseSingBoxAmnezia(ep["amnezia"])
+        if (!awgOk) return null
         val tag = ep["tag"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "WG $server:$port"
         return ParsedProxy(
             name = tag,
@@ -701,6 +830,7 @@ object SubscriptionParser {
                 server = server,
                 serverPort = port,
                 wgPrivateKey = privKey,
+                wgAmnezia = wgAmnezia,
                 wgPeerPublicKey = pubKey,
                 wgPreSharedKey = peer["pre_shared_key"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 wgLocalAddresses = addrs,
@@ -763,10 +893,20 @@ object SubscriptionParser {
         val type = ob["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: return null
         if (type in routingOutboundTypes) return null
 
-        val server = ob["server"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val realm = (ob["realm"] as? JsonObject)?.takeIf { type == "hysteria2" }
+        val normRealm = realm?.let { SingBoxConfigBuilder.normalizeRealmUrl(it.stringValue("server_url")) ?: return null }
+        val server = normRealm?.host
+            ?: ob.stringValue("server").trim().takeIf { it.isNotBlank() } ?: return null
         val portRange = (ob["port_range"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        val port: Int = ob["server_port"]?.jsonPrimitive?.intOrNull
+        val hoppingPorts = if (type == "hysteria2" && realm == null) {
+            ob.strings("server_ports").filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
+        val port: Int = normRealm?.port
+            ?: ob["server_port"]?.jsonPrimitive?.intOrNull
             ?: ob["server_port"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            ?: hoppingPorts.firstNotNullOfOrNull { parseFirstPortFromPortsSpec(it.replace(':', '-')) }
             ?: (if (type == "mieru" && portRange.isNotEmpty()) portRange.substringBefore("-").trim().toIntOrNull() else null)
             ?: (if (type == "masque") 2408 else null)
             ?: return null
@@ -827,15 +967,12 @@ object SubscriptionParser {
         val trHost = trHeaderHost ?: trHostField ?: ""
         val grpcService = (trObj?.get("service_name") as? JsonPrimitive)?.contentOrNull.orEmpty()
         val xhttpMode = (trObj?.get("mode") as? JsonPrimitive)?.contentOrNull.orEmpty()
-        val xhttpExtra = when (val extraElem = trObj?.get("extra")) {
-            null -> ""
-            is JsonPrimitive -> extraElem.contentOrNull.orEmpty()
-            else -> extraElem.toString()
-        }
+        val xhttpExtra = transportExtra(trObj)
 
         val config = when (type) {
             "vless" -> ProxyConfig(
                 protocol = ProxyProtocol.VLESS,
+                vlessEncryption = ob.stringValue("encryption"),
                 server = server,
                 serverPort = port,
                 uuid = ob["uuid"]?.jsonPrimitive?.contentOrNull ?: return null,
@@ -847,6 +984,8 @@ object SubscriptionParser {
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
+                wsEarlyData = trObj?.stringValue("max_early_data")?.toIntOrNull() ?: 0,
+                wsEarlyDataHeader = trObj?.stringValue("early_data_header_name").orEmpty(),
                 tlsEnabled = tlsEnabled || realityEnabled,
                 sni = sni,
                 alpn = alpn,
@@ -879,6 +1018,8 @@ object SubscriptionParser {
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
+                wsEarlyData = trObj?.stringValue("max_early_data")?.toIntOrNull() ?: 0,
+                wsEarlyDataHeader = trObj?.stringValue("early_data_header_name").orEmpty(),
                 tlsEnabled = tlsEnabled || realityEnabled,
                 sni = sni,
                 alpn = alpn,
@@ -924,6 +1065,8 @@ object SubscriptionParser {
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
+                wsEarlyData = trObj?.stringValue("max_early_data")?.toIntOrNull() ?: 0,
+                wsEarlyDataHeader = trObj?.stringValue("early_data_header_name").orEmpty(),
                 tlsEnabled = true,
                 sni = sni.ifBlank { server },
                 alpn = alpn,
@@ -945,11 +1088,13 @@ object SubscriptionParser {
             )
             "hysteria2" -> {
                 val obfsObj = ob["obfs"] as? JsonObject
-                val sp = (ob["server_ports"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                    ?.filter { it.isNotBlank() }
-                    ?: listOfNotNull(ob["server_ports"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() })
                 ProxyConfig(
                     protocol = ProxyProtocol.HYSTERIA2,
+                    realmUrl = normRealm?.url.orEmpty(),
+                    realmId = realm?.stringValue("realm_id").orEmpty(),
+                    realmToken = realm?.stringValue("token").orEmpty(),
+                    realmStun = realm?.strings("stun_servers").orEmpty(),
+                    realmIpVersion = realm?.stringValue("ip_version")?.toIntOrNull() ?: 0,
                     server = server,
                     serverPort = port,
                     password = ob["password"]?.jsonPrimitive?.contentOrNull ?: return null,
@@ -961,7 +1106,7 @@ object SubscriptionParser {
                     obfsPassword = obfsObj?.get("password")?.jsonPrimitive?.contentOrNull.orEmpty(),
                     upMbps = ob["up_mbps"]?.jsonPrimitive?.intOrNull ?: 0,
                     downMbps = ob["down_mbps"]?.jsonPrimitive?.intOrNull ?: 0,
-                    serverPorts = sp,
+                    serverPorts = hoppingPorts,
                     hopInterval = ob["hop_interval"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 )
             }
@@ -1215,6 +1360,8 @@ object SubscriptionParser {
     private fun parseWireGuardConf(conf: String, fallbackName: String): List<ParsedProxy> {
         var section = ""
         var privateKey = ""
+        val seenAmnezia = hashSetOf<String>()
+        val amnezia = mutableMapOf<String, String>()
         val addresses = mutableListOf<String>()
         var mtu = 1280
 
@@ -1244,6 +1391,14 @@ object SubscriptionParser {
             if (section == "interface") {
                 when (k) {
                     "privatekey" -> privateKey = v
+                    "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4" -> {
+                        if (!seenAmnezia.add(k) || v.isEmpty()) return emptyList()
+                        amnezia[k] = v
+                    }
+                    "i1", "i2", "i3", "i4", "i5" -> {
+                        if (!seenAmnezia.add(k)) return emptyList()
+                        if (v.isNotEmpty()) amnezia[k] = v
+                    }
                     "address" -> v.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { addresses.add(it) }
                     "mtu" -> v.toIntOrNull()?.let { mtu = it }
                 }
@@ -1282,6 +1437,7 @@ object SubscriptionParser {
                     server = host,
                     serverPort = port,
                     wgPrivateKey = privateKey,
+                    wgAmnezia = amnezia.toMap(),
                     wgPeerPublicKey = peer.publicKey,
                     wgPreSharedKey = peer.presharedKey,
                     wgLocalAddresses = resolvedAddrs,
@@ -1886,10 +2042,197 @@ object SubscriptionParser {
     }
 
     @Suppress("UNCHECKED_CAST")
+    private fun transportExtra(transport: JsonObject?): String {
+        if (transport == null) return ""
+        val siblings = transport.filterKeys { it == "downloadSettings" || it == "xmux" }
+        val extra = when (val raw = transport["extra"]) {
+            is JsonPrimitive -> raw.contentOrNull.orEmpty()
+            null -> ""
+            else -> raw.toString()
+        }
+        if (siblings.isEmpty()) return extra
+        if (extra.isBlank()) return JsonObject(siblings).toString()
+        val explicit = runCatching { Json.parseToJsonElement(extra).jsonObject }.getOrNull() ?: return extra
+        return JsonObject(siblings + explicit).toString()
+    }
+
+    private data class OrderedKeyRule(
+        val canonical: String,
+        val keys: List<String>,
+        val transform: ((Any?) -> Any?)? = null,
+        val failClosedBool: Boolean = false,
+    )
+
+    private fun normalizeOrderedMapKeys(
+        raw: Any?,
+        rules: List<OrderedKeyRule>,
+    ): Any? {
+        val m = raw as? Map<*, *> ?: return raw
+        val strMap = linkedMapOf<String, Any?>()
+        m.forEach { (k, v) ->
+            val ks = k?.toString()?.takeIf { it.isNotEmpty() } ?: return@forEach
+            if (v != null) strMap[ks] = v
+        }
+        val handled = hashSetOf<String>()
+        val out = linkedMapOf<String, Any?>()
+        for (rule in rules) {
+            handled.addAll(rule.keys)
+            if (rule.failClosedBool) {
+                var found = false
+                var hasTrue = false
+                var hasFalse = false
+                for (k in rule.keys) {
+                    val v = strMap[k] ?: continue
+                    found = true
+                    if (asBool(v, false)) hasTrue = true else hasFalse = true
+                }
+                if (found) {
+                    // Fail closed on conflicting TLS verification aliases (matches Go parser).
+                    out[rule.canonical] = hasTrue && !hasFalse
+                }
+                continue
+            }
+            for (k in rule.keys) {
+                val v = strMap[k] ?: continue
+                out[rule.canonical] = rule.transform?.invoke(v) ?: v
+                break
+            }
+        }
+        strMap.forEach { (k, v) ->
+            if (k !in handled) out[k] = v
+        }
+        return out
+    }
+
+    private fun normalizeClashXhttpXmux(raw: Any?): Any? = normalizeOrderedMapKeys(
+        raw,
+        listOf(
+            OrderedKeyRule("maxConcurrency", listOf("maxConcurrency", "max-concurrency")),
+            OrderedKeyRule("maxConnections", listOf("maxConnections", "max-connections")),
+            OrderedKeyRule("cMaxReuseTimes", listOf("cMaxReuseTimes", "c-max-reuse-times")),
+            OrderedKeyRule("hMaxRequestTimes", listOf("hMaxRequestTimes", "h-max-request-times")),
+            OrderedKeyRule("hMaxReusableSecs", listOf("hMaxReusableSecs", "h-max-reusable-secs")),
+            OrderedKeyRule("hKeepAlivePeriod", listOf("hKeepAlivePeriod", "h-keep-alive-period")),
+        ),
+    )
+
+    private fun normalizeClashXhttpTls(raw: Any?): Any? = normalizeOrderedMapKeys(
+        raw,
+        listOf(
+            OrderedKeyRule("serverName", listOf("serverName", "server-name", "servername", "sni")),
+            OrderedKeyRule("allowInsecure", listOf("allowInsecure", "allow-insecure", "skip-cert-verify"), failClosedBool = true),
+            OrderedKeyRule("fingerprint", listOf("fingerprint", "client-fingerprint")),
+            OrderedKeyRule("publicKey", listOf("publicKey", "public-key")),
+            OrderedKeyRule("shortId", listOf("shortId", "short-id")),
+        ),
+    )
+
+    private fun normalizeClashXhttpInner(raw: Any?): Any? = normalizeOrderedMapKeys(
+        raw,
+        listOf(
+            OrderedKeyRule("xPaddingBytes", listOf("xPaddingBytes", "x-padding-bytes")),
+            OrderedKeyRule("noGRPCHeader", listOf("noGRPCHeader", "no-grpc-header")),
+            OrderedKeyRule("scMaxEachPostBytes", listOf("scMaxEachPostBytes", "sc-max-each-post-bytes")),
+            OrderedKeyRule("scMinPostsIntervalMs", listOf("scMinPostsIntervalMs", "sc-min-posts-interval-ms")),
+            OrderedKeyRule("xPaddingObfsMode", listOf("xPaddingObfsMode", "x-padding-obfs-mode")),
+            OrderedKeyRule("xPaddingPlacement", listOf("xPaddingPlacement", "x-padding-placement")),
+            OrderedKeyRule("xPaddingKey", listOf("xPaddingKey", "x-padding-key")),
+            OrderedKeyRule("xPaddingHeader", listOf("xPaddingHeader", "x-padding-header")),
+            OrderedKeyRule("uplinkHTTPMethod", listOf("uplinkHTTPMethod", "uplink-http-method")),
+            OrderedKeyRule("xmux", listOf("xmux"), transform = ::normalizeClashXhttpXmux),
+        ),
+    )
+
+    @Suppress("UNCHECKED_CAST")
+    private fun normalizeClashXhttpDownload(raw: Any?): Any? {
+        val normalized = normalizeOrderedMapKeys(
+            raw,
+            listOf(
+                OrderedKeyRule("address", listOf("address", "server")),
+                OrderedKeyRule("tlsSettings", listOf("tlsSettings", "tls-settings"), transform = ::normalizeClashXhttpTls),
+                OrderedKeyRule("realitySettings", listOf("realitySettings", "reality-settings", "reality-opts"), transform = ::normalizeClashXhttpTls),
+                OrderedKeyRule("xhttpSettings", listOf("xhttpSettings", "xhttp-settings", "xhttp-opts"), transform = ::normalizeClashXhttpInner),
+                OrderedKeyRule("splithttpSettings", listOf("splithttpSettings", "splithttp-settings", "splithttp-opts"), transform = ::normalizeClashXhttpInner),
+            ),
+        ) as? MutableMap<String, Any?> ?: return raw
+
+        val secRaw = normalized["security"]?.toString()?.trim().orEmpty()
+        if (secRaw.isEmpty()) {
+            if (normalized.containsKey("realitySettings")) {
+                normalized["security"] = "reality"
+            } else if (asBool(normalized["tls"], false)) {
+                normalized["security"] = "tls"
+            }
+        }
+        val sec = normalized["security"]?.toString()?.trim()?.lowercase().orEmpty()
+        if (sec == "tls" || sec == "reality") {
+            val targetKey = if (sec == "reality") "realitySettings" else "tlsSettings"
+            val existing = normalized[targetKey] as? Map<*, *>
+            val target = linkedMapOf<String, Any?>()
+            existing?.forEach { (k, v) ->
+                val ks = k?.toString()?.takeIf { it.isNotEmpty() } ?: return@forEach
+                if (v != null) target[ks] = v
+            }
+            fun copyIfMissing(dstKey: String, vararg srcKeys: String) {
+                if (target.containsKey(dstKey)) return
+                for (sk in srcKeys) {
+                    val v = normalized[sk]
+                    if (v != null) {
+                        target[dstKey] = v
+                        return
+                    }
+                }
+            }
+            copyIfMissing("serverName", "serverName", "server-name", "servername", "sni")
+            // Merge TLS verification flags across both nested tls/reality settings and outer flat fields fail-closed:
+            // any explicit false at either layer enforces strict verification.
+            var found = false
+            var hasTrue = false
+            var hasFalse = false
+            target["allowInsecure"]?.let { v ->
+                found = true
+                if (asBool(v, false)) hasTrue = true else hasFalse = true
+            }
+            for (sk in listOf("allowInsecure", "allow-insecure", "skip-cert-verify")) {
+                val v = normalized[sk] ?: continue
+                found = true
+                if (asBool(v, false)) hasTrue = true else hasFalse = true
+            }
+            if (found) {
+                target["allowInsecure"] = hasTrue && !hasFalse
+            }
+            copyIfMissing("fingerprint", "fingerprint", "client-fingerprint")
+            copyIfMissing("alpn", "alpn")
+            if (target.isNotEmpty()) {
+                normalized[targetKey] = target
+            }
+        }
+        return normalized
+    }
+
+    private fun jsonElementToAny(el: kotlinx.serialization.json.JsonElement): Any? = when (el) {
+        is kotlinx.serialization.json.JsonNull -> null
+        is JsonPrimitive -> when {
+            el.isString -> el.content
+            el.content == "true" -> true
+            el.content == "false" -> false
+            el.content.toLongOrNull() != null -> el.content.toLong()
+            el.content.toDoubleOrNull() != null -> el.content.toDouble()
+            else -> el.content
+        }
+        is JsonObject -> el.mapValues { (_, v) -> jsonElementToAny(v) }
+        is JsonArray -> el.map { jsonElementToAny(it) }
+    }
+
     private fun extractClashXhttpExtra(xhttpOpts: Map<String, Any?>?): String {
         if (xhttpOpts == null) return ""
         val synthesized = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
         fun strOpt(key: String): String? = xhttpOpts[key]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val rawDl = xhttpOpts["downloadSettings"] ?: xhttpOpts["download-settings"]
+        anyToJsonElement(normalizeClashXhttpDownload(rawDl))?.let {
+            synthesized["downloadSettings"] = it
+        }
+        anyToJsonElement(normalizeClashXhttpXmux(xhttpOpts["xmux"]))?.let { synthesized["xmux"] = it }
         strOpt("x-padding-bytes")?.let { synthesized["xPaddingBytes"] = JsonPrimitive(it) }
         if (xhttpOpts.containsKey("no-grpc-header") && asBool(xhttpOpts["no-grpc-header"], false)) {
             synthesized["noGRPCHeader"] = JsonPrimitive(true)
@@ -1948,6 +2291,20 @@ object SubscriptionParser {
                         mergedHeaders.putAll(v)
                         if (mergedHeaders.isNotEmpty()) {
                             synthesized["headers"] = JsonObject(mergedHeaders)
+                        }
+                    } else if (k == "downloadSettings") {
+                        anyToJsonElement(normalizeClashXhttpDownload(jsonElementToAny(v)))?.let {
+                            synthesized["downloadSettings"] = it
+                        }
+                    } else if (k == "download-settings") {
+                        if (!explicitObj.containsKey("downloadSettings")) {
+                            anyToJsonElement(normalizeClashXhttpDownload(jsonElementToAny(v)))?.let {
+                                synthesized["downloadSettings"] = it
+                            }
+                        }
+                    } else if (k == "xmux") {
+                        anyToJsonElement(normalizeClashXhttpXmux(jsonElementToAny(v)))?.let {
+                            synthesized["xmux"] = it
                         }
                     } else {
                         synthesized[k] = v
@@ -2057,6 +2414,7 @@ object SubscriptionParser {
         val config = when (type) {
             "vless" -> ProxyConfig(
                 protocol = ProxyProtocol.VLESS,
+                vlessEncryption = m["encryption"]?.toString().orEmpty(),
                 server = server,
                 serverPort = port,
                 uuid = m["uuid"]?.toString()?.trim() ?: return null,
@@ -2068,6 +2426,8 @@ object SubscriptionParser {
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
+                wsEarlyData = wsOpts?.get("max-early-data")?.toString()?.toIntOrNull() ?: 0,
+                wsEarlyDataHeader = wsOpts?.get("early-data-header-name")?.toString().orEmpty(),
                 tlsEnabled = tls || realityOpts != null,
                 sni = resolvedSni,
                 alpn = alpn,
@@ -2099,6 +2459,8 @@ object SubscriptionParser {
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
+                wsEarlyData = wsOpts?.get("max-early-data")?.toString()?.toIntOrNull() ?: 0,
+                wsEarlyDataHeader = wsOpts?.get("early-data-header-name")?.toString().orEmpty(),
                 tlsEnabled = tls || realityOpts != null,
                 sni = resolvedSni,
                 alpn = alpn,
@@ -2167,6 +2529,8 @@ object SubscriptionParser {
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
+                wsEarlyData = wsOpts?.get("max-early-data")?.toString()?.toIntOrNull() ?: 0,
+                wsEarlyDataHeader = wsOpts?.get("early-data-header-name")?.toString().orEmpty(),
                 tlsEnabled = true,
                 sni = resolvedSni.ifBlank { server },
                 alpn = alpn,
@@ -2298,10 +2662,13 @@ object SubscriptionParser {
                     if (!ipv6.isNullOrBlank()) add(if (ipv6.contains("/")) ipv6 else "$ipv6/128")
                 }.ifEmpty { listOf("10.0.0.2/32") }
                 val reserved = (m["reserved"] as? List<*>)?.mapNotNull { asInt(it) } ?: emptyList()
+                val (wgAmnezia, awgOk) = parseClashAmnezia(m["amnezia-wg-option"])
+                if (!awgOk) return null
                 ProxyConfig(
                     protocol = ProxyProtocol.WIREGUARD,
                     server = server,
                     serverPort = port,
+                    wgAmnezia = wgAmnezia,
                     wgPrivateKey = m["private-key"]?.toString()?.trim() ?: return null,
                     wgPeerPublicKey = m["public-key"]?.toString()?.trim() ?: return null,
                     wgPreSharedKey = m["pre-shared-key"]?.toString()?.trim() ?: "",

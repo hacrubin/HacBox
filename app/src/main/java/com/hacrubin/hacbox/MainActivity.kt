@@ -1215,12 +1215,23 @@ private fun HacBoxRoot(
                                         protocol = cfg.protocol.name,
                                         config = cfg,
                                     )
+                                    val fullSubIds = groups.filter { it.importMode.equals("FULL_CONFIG", ignoreCase = true) }.mapTo(HashSet()) { it.id }
+                                    val allEffectivePolicyGroups = policyGroups.filter { it.originGroupId == 0L || it.originGroupId in fullSubIds }
+                                    val scopedPolicyGroups = run {
+                                        val owned = if (targetGroupId in fullSubIds) {
+                                            policyGroups.filter { it.originGroupId == targetGroupId }
+                                        } else {
+                                            emptyList()
+                                        }
+                                        owned.ifEmpty { policyGroups.filter { it.originGroupId == 0L } }
+                                    }
                                     com.hacrubin.hacbox.service.CoreBridge.compileUrlTestTopology(
                                         request = com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
                                             activeProfileId = tempId,
                                             activeGroupId = targetGroupId,
                                             profiles = inputs,
-                                            policyGroups = policyGroups,
+                                            policyGroups = scopedPolicyGroups,
+                                            allPolicyGroups = allEffectivePolicyGroups,
                                             policyGroupsEnabled = false,
                                             serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,
                                             defaultUrlTestUrl = settings.urlTestUrl,
@@ -1277,12 +1288,23 @@ private fun HacBoxRoot(
                                         protocol = cfg.protocol.name,
                                         config = cfg,
                                     )
+                                    val fullSubIds = groups.filter { it.importMode.equals("FULL_CONFIG", ignoreCase = true) }.mapTo(HashSet()) { it.id }
+                                    val allEffectivePolicyGroups = policyGroups.filter { it.originGroupId == 0L || it.originGroupId in fullSubIds }
+                                    val scopedPolicyGroups = run {
+                                        val owned = if (targetGroupId in fullSubIds) {
+                                            policyGroups.filter { it.originGroupId == targetGroupId }
+                                        } else {
+                                            emptyList()
+                                        }
+                                        owned.ifEmpty { policyGroups.filter { it.originGroupId == 0L } }
+                                    }
                                     val comp = com.hacrubin.hacbox.service.CoreBridge.compileUrlTestTopology(
                                         request = com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
                                             activeProfileId = tempId,
                                             activeGroupId = targetGroupId,
                                             profiles = inputs,
-                                            policyGroups = policyGroups,
+                                            policyGroups = scopedPolicyGroups,
+                                            allPolicyGroups = allEffectivePolicyGroups,
                                             policyGroupsEnabled = false,
                                             serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,
                                             defaultUrlTestUrl = settings.urlTestUrl,

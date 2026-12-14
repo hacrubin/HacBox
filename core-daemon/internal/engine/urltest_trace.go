@@ -93,6 +93,20 @@ func probeFailure(stage string, err error) error {
 		reason = "certificate rejected"
 	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		reason = "connection closed"
+	default:
+		if stage == "configuration" {
+			low := strings.ToLower(err.Error())
+			switch {
+			case strings.Contains(low, "cycle detected") || strings.Contains(low, "circular outbound dependency"):
+				reason = "circular dependency"
+			case strings.Contains(low, "not found") || strings.Contains(low, "no available entry node"):
+				reason = "missing detour target"
+			case strings.Contains(low, "invalid include regex") || strings.Contains(low, "invalid exclude regex"):
+				reason = "invalid filter"
+			case strings.Contains(low, "has no hops") || strings.Contains(low, "invalid hop"):
+				reason = "invalid chain"
+			}
+		}
 	}
 	return &ProbeStageError{Stage: stage, Reason: reason}
 }
