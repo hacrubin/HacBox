@@ -60,7 +60,7 @@ jobs:
               [[ "${HINT}" == *"mac"* || "${HINT}" == *"darwin"* ]] && RUN_MAC="true" || RUN_MAC="false"
             fi
           fi
-          MATRIX="$(node -e "const w=process.argv[1]==='true', m=process.argv[2]==='true'; const out=[]; if(w) out.push({runner:'windows-latest',os_label:'Windows',target_os:'windows',label_arch:'x64'}); if(m) out.push({runner:'macos-15-intel',os_label:'macOS',target_os:'darwin',label_arch:'arm64+x64'}); console.log(JSON.stringify(out));" "${RUN_WIN}" "${RUN_MAC}")"
+          MATRIX="$(node -e "const w=process.argv[1]==='true', m=process.argv[2]==='true'; const out=[]; if(w) out.push({runner:'windows-latest',os_label:'Windows',target_os:'windows',label_arch:'x64'}); if(m) out.push({runner:'macos-15',os_label:'macOS',target_os:'darwin',label_arch:'arm64+x64'}); console.log(JSON.stringify(out));" "${RUN_WIN}" "${RUN_MAC}")"
           HAS="false"
           if [[ "${RUN_WIN}" == "true" || "${RUN_MAC}" == "true" ]]; then
             HAS="true"
