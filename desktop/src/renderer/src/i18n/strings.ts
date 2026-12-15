@@ -403,6 +403,14 @@ export interface DesktopStrings {
   launchAtLoginLabel: string
   autoConnectLabel: string
   closeToTrayLabel: string
+  autoLightweightLabel: string
+  lightweightModeLabel: string
+  lightweightTray: string
+  lightweightCore: string
+  lightweightDelayLabel: string
+  lightweightTrayHint: string
+  lightweightCoreHint: string
+  lightweightDelayRange: string
   startMinimizedLabel: string
   privServiceRowLabel: string
   coreVersionLabel: string
@@ -834,6 +842,14 @@ const ZH_CN: DesktopStrings = {
   launchAtLoginLabel: '开机自启',
   autoConnectLabel: '启动时自动连接',
   closeToTrayLabel: '关闭时最小化到托盘',
+  autoLightweightLabel: '自动进入轻量模式',
+  lightweightModeLabel: '轻量模式行为',
+  lightweightTray: '保留托盘',
+  lightweightCore: '仅保留核心',
+  lightweightDelayLabel: '启用延迟',
+  lightweightTrayHint: '最小化或隐藏后释放窗口，点击托盘图标恢复。',
+  lightweightCoreHint: '连接时退出界面和托盘，重新打开 HacBox 即可管理连接。未连接时保留托盘。',
+  lightweightDelayRange: '请输入 1 到 3600 之间的整数秒数',
   startMinimizedLabel: '静默启动',
   privServiceRowLabel: '系统权限服务',
   coreVersionLabel: '内置核心',
@@ -853,6 +869,14 @@ const ZH_CN: DesktopStrings = {
 
 const ZH_TW: DesktopStrings = {
   ...ZH_CN,
+  autoLightweightLabel: '自動進入輕量模式',
+  lightweightModeLabel: '輕量模式行為',
+  lightweightTray: '保留系統匣',
+  lightweightCore: '僅保留核心',
+  lightweightDelayLabel: '啟用延遲',
+  lightweightTrayHint: '最小化或隱藏後釋放視窗，點選系統匣圖示還原。',
+  lightweightCoreHint: '連線時關閉介面和系統匣，重新開啟 HacBox 即可管理連線。未連線時保留系統匣。',
+  lightweightDelayRange: '請輸入 1 到 3600 之間的整數秒數',
   controllerTitle: '外部控制',
   controllerPort: '控制連接埠',
   controllerPanel: '面板網址',
@@ -1381,6 +1405,14 @@ const EN: DesktopStrings = {
   launchAtLoginLabel: 'Launch at Login',
   autoConnectLabel: 'Auto-Connect',
   closeToTrayLabel: 'Minimize to Tray',
+  autoLightweightLabel: 'Auto Lightweight Mode',
+  lightweightModeLabel: 'Behavior',
+  lightweightTray: 'Keep Tray',
+  lightweightCore: 'Core Only',
+  lightweightDelayLabel: 'Activation Delay',
+  lightweightTrayHint: 'Release the window after minimizing or hiding it. Click the tray icon to reopen it.',
+  lightweightCoreHint: 'Close the window and tray while the proxy runs. Open HacBox again to manage it. The tray stays available when disconnected.',
+  lightweightDelayRange: 'Enter a whole number from 1 to 3600 seconds',
   startMinimizedLabel: 'Start Minimized',
   privServiceRowLabel: 'System Service',
   coreVersionLabel: 'Core',

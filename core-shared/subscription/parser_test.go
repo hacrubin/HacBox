@@ -72,6 +72,9 @@ rules:
 	if len(bundle.Proxies) != 5 {
 		t.Fatalf("expected 5 proxies, got %d", len(bundle.Proxies))
 	}
+	if backups := bundle.Proxies[0].Config.ServerDnsFallbacks; len(backups) != 1 || backups[0] != "https://doh-backup.example:44443/dns-query" {
+		t.Fatalf("backup DoH not preserved: %v", backups)
+	}
 	if bundle.Proxies[0].Config.ServerDns != "https://doh-proxy.example:44443/dns-query/tok" {
 		t.Fatalf("Node-Default ServerDns mismatch: %q", bundle.Proxies[0].Config.ServerDns)
 	}

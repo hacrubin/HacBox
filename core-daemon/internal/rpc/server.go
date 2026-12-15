@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -62,31 +61,6 @@ type RPCError struct {
 	Message string `json:"message"`
 }
 
-type ServiceEndpointFile struct {
-	Addr         string `json:"addr"`
-	Token        string `json:"token"`
-	PID          int    `json:"pid"`
-	StartedAt    int64  `json:"startedAt"`
-	BinaryPath   string `json:"binaryPath,omitempty"`
-	BinarySHA256 string `json:"binarySha256,omitempty"`
-}
-
-func fileSHA256Hex(path string) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", errors.New("empty executable path")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
 const (
 	clientNotifyQueueCap   = 64
 	clientWriteTimeout     = 2 * time.Second
@@ -112,12 +86,19 @@ type outboundFrame struct {
 }
 
 type clientConn struct {
+	// Only the original stdio owner may hand off the core. An installed
+	// system service never exposes these lifecycle operations.
+	prepareBackground func() error
+	cancelBackground  func()
+	exitBackground    func()
+
 	mu        sync.Mutex
 	writer    io.Writer
 	closer    io.Closer
 	broken    bool
 	authed    bool
 	logStream atomic.Bool
+	muted     atomic.Bool
 
 	stalled   atomic.Bool
 	queueMu   sync.Mutex
@@ -129,13 +110,13 @@ type clientConn struct {
 	closeOnce sync.Once
 }
 
-func (c *clientConn) writeRaw(raw []byte) error {
+func (c *clientConn) writeRaw(raw []byte, notification bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.broken {
 		return io.ErrClosedPipe
 	}
-	if c.writer == nil {
+	if c.writer == nil || (notification && c.muted.Load()) {
 		return nil
 	}
 	if conn, ok := c.closer.(net.Conn); ok {
@@ -166,7 +147,7 @@ func (c *clientConn) send(v any) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	return c.writeRaw(raw)
+	return c.writeRaw(raw, false)
 }
 
 func (c *clientConn) closeAsync() {
@@ -188,7 +169,7 @@ func (c *clientConn) closeAsync() {
 }
 
 func (c *clientConn) enqueueNotification(raw []byte, critical bool, serverStop <-chan struct{}, wantFlush bool) <-chan struct{} {
-	if c.writer == nil {
+	if c.writer == nil || c.muted.Load() {
 		return nil
 	}
 	c.queueMu.Lock()
@@ -279,7 +260,7 @@ func (c *clientConn) drainLoop(serverStop <-chan struct{}) {
 		}
 		c.queueMu.Unlock()
 
-		err := c.writeRaw(frame.raw)
+		err := c.writeRaw(frame.raw, true)
 		if frame.flushed != nil {
 			close(frame.flushed)
 		}
@@ -379,6 +360,9 @@ type Server struct {
 	refreshingGroups    map[int64]bool
 	autoUpdateAttemptMs map[int64]int64
 
+	endpointMu sync.Mutex
+	endpoint   *rpcEndpoint
+
 	clientsMu sync.RWMutex
 	clients   map[*clientConn]struct{}
 
@@ -443,64 +427,81 @@ func (s *Server) Shutdown() {
 		}
 		s.clientsMu.Unlock()
 		_ = s.stopCore()
-		_ = os.Remove(filepath.Join(s.dataDir, "service-endpoint.json"))
+		s.closeEndpoint()
 	})
 }
 
 func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
-	s.requireAuth = false
+	// Reserve the authenticated loopback endpoint before acknowledging the
+	// handoff. Only start accepting clients once all stdio RPCs have drained.
+	var listener net.Listener
+	path := filepath.Join(s.dataDir, "background-endpoint.json")
 	cc := &clientConn{writer: w, authed: true}
+	cc.prepareBackground = func() error {
+		if listener != nil {
+			return nil
+		}
+		s.opMu.Lock()
+		running := s.state == model.StateRunning
+		s.opMu.Unlock()
+		if !running {
+			return errors.New("background mode requires a running core")
+		}
+		var err error
+		listener, err = s.openEndpoint(path)
+		if err == nil {
+			s.muteNotifications(cc, true)
+		}
+		return err
+	}
+	cc.cancelBackground = func() {
+		if listener != nil {
+			s.closeEndpoint()
+			listener = nil
+			s.muteNotifications(cc, false)
+		}
+	}
+	defer cc.cancelBackground()
 	s.addClient(cc)
-	defer s.removeClient(cc)
-	return s.serveStream(cc, r)
+	err := s.serveStream(cc, r)
+	s.removeClient(cc)
+	if listener == nil {
+		return err
+	}
+	return s.serveListener(listener, nil, true)
 }
 
 func (s *Server) ServeTCPService(stopCh <-chan struct{}) error {
-	s.requireAuth = true
-	tokenBytes := make([]byte, 32)
-	_, _ = rand.Read(tokenBytes)
-	s.authToken = hex.EncodeToString(tokenBytes)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	path := filepath.Join(s.dataDir, "service-endpoint.json")
+	listener, err := s.openEndpoint(path)
 	if err != nil {
 		return err
 	}
-	defer ln.Close()
+	defer s.closeEndpoint()
+	return s.serveListener(listener, stopCh, false)
+}
 
-	binPath := strings.TrimSpace(s.execPath)
-	if binPath == "" {
-		binPath, _ = os.Executable()
-	}
-	binSHA, shaErr := fileSHA256Hex(binPath)
-	if shaErr != nil && binPath != "" {
-		s.LogDiagnostic(3, fmt.Sprintf("[service] failed to hash core executable %s: %v", binPath, shaErr))
-	}
+func (s *Server) serveListener(ln net.Listener, stopCh <-chan struct{}, background bool) error {
+	s.clientsMu.Lock()
+	s.requireAuth = true
+	s.clientsMu.Unlock()
 
-	ep := ServiceEndpointFile{
-		Addr:         ln.Addr().String(),
-		Token:        s.authToken,
-		PID:          os.Getpid(),
-		StartedAt:    model.NowMs(),
-		BinaryPath:   binPath,
-		BinarySHA256: binSHA,
+	if stopCh != nil {
+		go func() {
+			select {
+			case <-stopCh:
+				s.Shutdown()
+			case <-s.stopCh:
+			}
+		}()
 	}
-	epRaw, _ := json.MarshalIndent(ep, "", "  ")
-	epPath := filepath.Join(s.dataDir, "service-endpoint.json")
-	_ = os.WriteFile(epPath, epRaw, 0o600)
-	defer os.Remove(epPath)
-
-	go func() {
-		select {
-		case <-stopCh:
-			_ = ln.Close()
-		case <-s.stopCh:
-			_ = ln.Close()
-		}
-	}()
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			select {
 			case <-stopCh:
 				return nil
@@ -513,6 +514,9 @@ func (s *Server) ServeTCPService(stopCh <-chan struct{}) error {
 		go func(c net.Conn) {
 			defer c.Close()
 			cc := &clientConn{writer: c, closer: c, authed: false}
+			if background {
+				cc.exitBackground = s.Shutdown
+			}
 			s.addClient(cc)
 			defer s.removeClient(cc)
 			_ = s.serveStream(cc, c)
@@ -541,10 +545,17 @@ func (s *Server) setClientLogStream(c *clientConn, enabled bool) {
 	s.clientsMu.Unlock()
 }
 
+func (s *Server) muteNotifications(c *clientConn, muted bool) {
+	s.clientsMu.Lock()
+	c.muted.Store(muted)
+	s.syncLogStreamGateLocked()
+	s.clientsMu.Unlock()
+}
+
 func (s *Server) syncLogStreamGateLocked() {
 	anySubscribed := false
 	for c := range s.clients {
-		if (!s.requireAuth || c.authed) && c.logStream.Load() {
+		if (!s.requireAuth || c.authed) && c.logStream.Load() && !c.muted.Load() {
 			anySubscribed = true
 			break
 		}
@@ -568,7 +579,7 @@ func (s *Server) broadcastLog(entry model.CoreLogEntry) {
 	s.clientsMu.RLock()
 	var targets []*clientConn
 	for c := range s.clients {
-		if (!s.requireAuth || c.authed) && c.logStream.Load() {
+		if (!s.requireAuth || c.authed) && c.logStream.Load() && !c.muted.Load() {
 			targets = append(targets, c)
 		}
 	}
@@ -627,7 +638,11 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 						s.userSID = p.UserSID
 					}
 					s.clientsMu.Unlock()
-					_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"ok": true}})
+					_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
+						"ok":         true,
+						"background": cc.exitBackground != nil,
+						"pid":        os.Getpid(),
+					}})
 					continue
 				}
 			}
@@ -638,6 +653,30 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 			return fmt.Errorf("unauthorized client")
 		}
 
+		if req.Method == "core/prepareBackground" && cc.prepareBackground != nil {
+			wg.Wait()
+			resp := Response{JSONRPC: "2.0", ID: req.ID, Result: true}
+			if err := cc.prepareBackground(); err != nil {
+				resp.Result = nil
+				resp.Error = &RPCError{Code: -32000, Message: "cannot prepare background endpoint"}
+			}
+			if err := cc.send(resp); err != nil {
+				cc.cancelBackground()
+				return err
+			}
+			continue
+		}
+		if req.Method == "core/cancelBackground" && cc.cancelBackground != nil {
+			cc.cancelBackground()
+			_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: true})
+			continue
+		}
+		if req.Method == "core/exitBackground" && cc.exitBackground != nil {
+			wg.Wait()
+			_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: true})
+			cc.exitBackground()
+			return nil
+		}
 		if req.Method == "logs/setStream" {
 			// Handle synchronously inside the stream reader loop to preserve strict FIFO ordering
 			// across rapid toggle sequences (e.g. React StrictMode mount/unmount/remount).
@@ -2334,6 +2373,12 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		return elevate.Status(s.execPath), nil
 
 	case "privilege/uninstall":
+		// Migrate existing root-owned state before relaunching without setuid.
+		if os.Getuid() != os.Geteuid() {
+			if err := s.store.Flush(); err != nil {
+				return nil, err
+			}
+		}
 		if err := elevate.RequestUninstallService(s.execPath); err != nil {
 			return nil, err
 		}

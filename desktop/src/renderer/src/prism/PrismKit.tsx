@@ -219,6 +219,14 @@ export const PrismSettingRow: React.FC<{
 }) => (
   <div
     onClick={onClick}
+    role={onClick && !trailing ? 'button' : undefined}
+    tabIndex={onClick && !trailing ? 0 : undefined}
+    onKeyDown={(event) => {
+      if (onClick && !trailing && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault()
+        onClick()
+      }
+    }}
     className={`flex items-center justify-between gap-3.5 transition-colors ${
       inset ? 'px-[13px] py-[11px] rounded-[18px]' : 'px-[18px] py-[13.5px]'
     } ${
@@ -296,7 +304,7 @@ export const PrismSwitchRow: React.FC<{
     subtitle={subtitle}
     glyph={glyph}
     onClick={disabled ? undefined : () => onChange(!checked)}
-    trailing={<PrismSwitch checked={checked} disabled={disabled} onChange={onChange} />}
+    trailing={<PrismSwitch label={title} checked={checked} disabled={disabled} onChange={onChange} />}
   />
 )
 
@@ -319,10 +327,11 @@ export const SectionHeader: React.FC<{
 
 // Custom jelly-bouncy switch mirroring PrismUiKit.kt PrismSwitch (GPU-composited transform)
 export const PrismSwitch: React.FC<{
+  label?: string
   checked: boolean
   disabled?: boolean
   onChange: (checked: boolean) => void
-}> = ({ checked, disabled = false, onChange }) => {
+}> = ({ label, checked, disabled = false, onChange }) => {
   const [pressed, setPressed] = useState(false)
   const thumbW = pressed ? 26 : 22
   const trackW = 48
@@ -333,6 +342,7 @@ export const PrismSwitch: React.FC<{
     <button
       type="button"
       role="switch"
+      aria-label={label}
       aria-checked={checked}
       disabled={disabled}
       onMouseDown={() => setPressed(true)}
@@ -391,11 +401,11 @@ export const PrismCheckbox: React.FC<{
 
 // True spring-sliding capsule segmented control mirroring Android PrismSegmentedControl
 export const PrismSegmentedControl: React.FC<{
-  options: { value: string; label: string; icon?: React.ReactNode }[]
+  options: { value: string; label: string; icon?: React.ReactNode; hint?: string }[]
   value: string
   onChange: (val: string) => void
   fullWidth?: boolean
-  variant?: 'default' | 'glass'
+  variant?: 'default' | 'glass' | 'inset'
   className?: string
 }> = ({ options, value, onChange, fullWidth = false, variant = 'default', className = '' }) => {
   const activeIdx = Math.max(0, options.findIndex((o) => o.value === value))
@@ -415,7 +425,7 @@ export const PrismSegmentedControl: React.FC<{
               backdropFilter: 'blur(18px) saturate(1.35)',
               WebkitBackdropFilter: 'blur(18px) saturate(1.35)'
             }
-          : { backgroundColor: 'var(--hb-block)' }
+          : { backgroundColor: variant === 'inset' ? 'var(--hb-inset)' : 'var(--hb-block)' }
       }
       data-glass-track={isGlass ? '1' : undefined}
     >
@@ -436,14 +446,16 @@ export const PrismSegmentedControl: React.FC<{
         />
         {options.map((opt) => {
           const active = opt.value === value
-          return (
+          const button = (
             <button
               key={opt.value}
               type="button"
+              aria-description={opt.hint}
+              aria-pressed={active}
               onClick={() => onChange(opt.value)}
-              className={`relative z-10 px-2.5 py-[7px] ${
+              className={`relative z-10 ${opt.hint ? 'w-full' : ''} px-2.5 py-[7px] ${
                 isGlass ? 'rounded-full' : 'rounded-[12px]'
-              } text-[12.5px] text-center whitespace-nowrap truncate cursor-pointer outline-none focus:outline-none focus-visible:outline-none transition-colors duration-150 inline-flex items-center justify-center gap-1.5`}
+              } text-[12.5px] text-center whitespace-nowrap truncate cursor-pointer outline-none focus:outline-none focus-visible:outline-none transition-colors duration-150 flex items-center justify-center gap-1.5`}
               style={{
                 color: active ? 'var(--hb-primary)' : 'var(--hb-text-muted)',
                 fontWeight: active ? 600 : 500
@@ -452,6 +464,13 @@ export const PrismSegmentedControl: React.FC<{
               {opt.icon}
               <span>{opt.label}</span>
             </button>
+          )
+          return opt.hint ? (
+            <PrismTooltip key={opt.value} content={opt.hint} block>
+              {button}
+            </PrismTooltip>
+          ) : (
+            button
           )
         })}
       </div>

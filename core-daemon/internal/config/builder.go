@@ -69,9 +69,9 @@ func BuildRuntimeConfig(
 	directIPv6 := EffectiveDirectIPv6(settings.Ipv6Mode, hostIPv6)
 	clientInbounds := runtimeClientInbounds(settings.TunEnabled)
 
-	nodeDnsMap := map[string]string{}
+	nodeDnsMap := map[string][]string{}
 	if !isDirectOnly && strings.TrimSpace(cfg.ServerDns) != "" && !isIpLiteral(cfg.Server) {
-		nodeDnsMap["dns-node"] = strings.TrimSpace(cfg.ServerDns)
+		nodeDnsMap["dns-node"] = topology.NodeDNSResolvers(cfg.ServerDns, cfg.ServerDnsFallbacks)
 	}
 	serverStrat := domainStrategyValue(settings.ServerDomainStrategy)
 
@@ -493,7 +493,7 @@ func BuildUrlTestConfig(cfg model.ProxyConfig, settings model.AppSettings) (stri
 
 func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSettings) (string, error) {
 	serverStrat := domainStrategyValue(settings.ServerDomainStrategy)
-	extraNodeDns := map[string]string{}
+	extraNodeDns := map[string][]string{}
 	dnsIdx := 0
 	dnsByURL := map[string]string{}
 	var endpoints []any
@@ -506,14 +506,15 @@ func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSe
 			continue
 		}
 		var nodeDnsTag string
-		if dnsAddr := strings.TrimSpace(c.ServerDns); dnsAddr != "" && !isIpLiteral(c.Server) {
+		if servers := topology.NodeDNSResolvers(c.ServerDns, c.ServerDnsFallbacks); len(servers) > 0 && !isIpLiteral(c.Server) {
+			dnsAddr := strings.Join(servers, "\x00")
 			if existing, ok := dnsByURL[dnsAddr]; ok {
 				nodeDnsTag = existing
 			} else {
 				nodeDnsTag = fmt.Sprintf("dns-node-%d", dnsIdx)
 				dnsIdx++
 				dnsByURL[dnsAddr] = nodeDnsTag
-				extraNodeDns[nodeDnsTag] = dnsAddr
+				extraNodeDns[nodeDnsTag] = servers
 			}
 		}
 		if c.Protocol == model.ProtocolWireGuard || c.Protocol == model.ProtocolOpenVPN || c.Protocol == model.ProtocolOpenConnect {
@@ -583,7 +584,7 @@ func buildDnsObject(
 	includeRemote bool,
 	preferDualStack bool,
 	availableRuleSets map[string]bool,
-	extraNodeDnsServers map[string]string,
+	extraNodeDnsServers map[string][]string,
 	suppressHttpsSvcb bool,
 	enableOptimistic bool,
 ) map[string]any {
@@ -613,7 +614,7 @@ func buildDnsObjectWithDetour(
 	includeRemote bool,
 	preferDualStack bool,
 	availableRuleSets map[string]bool,
-	extraNodeDnsServers map[string]string,
+	extraNodeDnsServers map[string][]string,
 	suppressHttpsSvcb bool,
 	enableOptimistic bool,
 	proxyDetourTag string,
@@ -641,7 +642,7 @@ func buildDnsObjectWithOptions(
 	includeRemote bool,
 	preferDualStack bool,
 	availableRuleSets map[string]bool,
-	extraNodeDnsServers map[string]string,
+	extraNodeDnsServers map[string][]string,
 	suppressHttpsSvcb bool,
 	enableOptimistic bool,
 	proxyDetourTag string,
@@ -669,7 +670,25 @@ func buildDnsObjectWithOptions(
 		}
 		sort.Strings(extraTags)
 		for _, tag := range extraTags {
-			servers = append(servers, parseDnsServer(extraNodeDnsServers[tag], tag, "", "dns-direct"))
+			addresses := extraNodeDnsServers[tag]
+			if len(addresses) == 0 {
+				continue
+			}
+			if len(addresses) == 1 {
+				servers = append(servers, parseDnsServer(addresses[0], tag, "", "dns-direct"))
+				continue
+			}
+			var members []string
+			for i, address := range addresses {
+				member := fmt.Sprintf("%s-doh-%d", tag, i)
+				members = append(members, member)
+				servers = append(servers, parseDnsServer(address, member, "", "dns-direct"))
+			}
+			servers = append(servers, map[string]any{
+				"type":    "hacbox-doh-fallback",
+				"tag":     tag,
+				"servers": members,
+			})
 		}
 	}
 	servers = append(servers, map[string]any{

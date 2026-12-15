@@ -185,6 +185,11 @@ func main() {
 
 	// Default mode: --stdio (JSON-RPC 2.0 over stdin/stdout)
 	_ = *stdioMode
+	// Electron can close both output pipes during a background handoff.
+	// Keep failed writes local to the stream, including third-party stderr logs.
+	if runtime.GOOS != "windows" {
+		signal.Ignore(syscall.SIGPIPE)
+	}
 	var stdioPowerSub *elevate.PowerNotifier
 	if sub, err := elevate.StartPowerNotifier(func(ev string) {
 		srv.HandlePowerEvent(ev, "windows-powernotify")

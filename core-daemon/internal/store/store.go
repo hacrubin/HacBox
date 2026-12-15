@@ -128,7 +128,12 @@ func Open(dataDir string) (*Store, error) {
 	}
 	fp := filepath.Join(dataDir, "hacbox-state.json")
 	s := &Store{filePath: fp}
-	if raw, err := os.ReadFile(fp); err == nil && len(raw) > 0 {
+	// A read error after dropping privileges must never reset an existing store.
+	raw, err := os.ReadFile(fp)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if len(raw) > 0 {
 		var d persistedData
 		if err := json.Unmarshal(raw, &d); err == nil && d.Version > 0 {
 			s.data = d
@@ -241,6 +246,12 @@ func (s *Store) normalizeLocked() {
 		}
 		s.data.Rules = rules
 	}
+	if s.data.Settings.LightweightMode != "CORE" {
+		s.data.Settings.LightweightMode = "TRAY"
+	}
+	if delay := s.data.Settings.LightweightDelaySec; delay < 1 || delay > 3600 {
+		s.data.Settings.LightweightDelaySec = 60
+	}
 	if s.data.Settings.MixedPort < 1024 || s.data.Settings.MixedPort > 65535 {
 		s.data.Settings.MixedPort = 2080
 	}
@@ -330,26 +341,32 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.filePath + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	var f *os.File
+	setuid := os.Getuid() != os.Geteuid()
+	if setuid {
+		// Transfer ownership only on a new private file. A macOS setuid
+		// core writes on behalf of the desktop user who will reopen it.
+		f, err = os.CreateTemp(filepath.Dir(s.filePath), ".hacbox-state-*")
+	} else {
+		f, err = os.OpenFile(s.filePath+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	}
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
+	if _, err = f.Write(raw); err == nil && setuid {
+		err = f.Chown(os.Getuid(), -1)
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
-	if err := os.Rename(tmp, s.filePath); err != nil {
+	if err == nil {
+		err = os.Rename(f.Name(), s.filePath)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
 		return err
 	}
 	if s.onMutate != nil {
@@ -366,6 +383,7 @@ func (s *Store) Settings() model.AppSettings {
 
 func cloneProxyProfile(in model.ProxyProfile) model.ProxyProfile {
 	cp := in
+	cp.Config.ServerDnsFallbacks = append([]string(nil), in.Config.ServerDnsFallbacks...)
 	cp.Config.Alpn = append([]string(nil), in.Config.Alpn...)
 	cp.Config.ServerPorts = append([]string(nil), in.Config.ServerPorts...)
 	cp.Config.SshHostKey = append([]string(nil), in.Config.SshHostKey...)
@@ -654,7 +672,7 @@ func (s *Store) SaveProfile(p model.ProxyProfile) (model.ProxyProfile, error) {
 		p.CreatedAt = model.NowMs()
 		p.LatencyMs = -1
 		p.OrderIndex = s.countProfilesInGroupLocked(p.GroupID)
-		s.data.Profiles = append(s.data.Profiles, p)
+		s.data.Profiles = append(s.data.Profiles, cloneProxyProfile(p))
 		if s.data.Settings.SelectedProfileId <= 0 {
 			s.data.Settings.SelectedProfileId = p.ID
 			s.data.Settings.SelectedGroupId = p.GroupID
@@ -664,7 +682,7 @@ func (s *Store) SaveProfile(p model.ProxyProfile) (model.ProxyProfile, error) {
 		for i := range s.data.Profiles {
 			if s.data.Profiles[i].ID == p.ID {
 				p.CreatedAt = s.data.Profiles[i].CreatedAt
-				s.data.Profiles[i] = p
+				s.data.Profiles[i] = cloneProxyProfile(p)
 				updated = true
 				break
 			}
@@ -713,7 +731,7 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 		p.CreatedAt = now
 		p.LatencyMs = -1
 		added = append(added, p)
-		kept = append(kept, p)
+		kept = append(kept, cloneProxyProfile(p))
 	}
 	s.data.Profiles = kept
 	remap := BuildProfileIDRemap(oldGroup, added)
@@ -1096,7 +1114,7 @@ func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]mod
 		p.OrderIndex = baseOrder + i
 		p.CreatedAt = now
 		p.LatencyMs = -1
-		s.data.Profiles = append(s.data.Profiles, p)
+		s.data.Profiles = append(s.data.Profiles, cloneProxyProfile(p))
 		added = append(added, p)
 	}
 	if s.data.Settings.SelectedProfileId <= 0 && len(added) > 0 {

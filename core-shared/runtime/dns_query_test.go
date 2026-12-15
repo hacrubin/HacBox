@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,13 +59,19 @@ func TestBuildDoHDestinationURLPreservesQueryParameters(t *testing.T) {
 // sends the literal "?profile=A&edns=1" query string rather than percent-encoding "%3F".
 func TestDoHTransportPreservesQueryParamsOnWire(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		gotRequestURI  string
-		gotPath        string
-		gotRawQuery    string
+		mu              sync.Mutex
+		gotRequestURI   string
+		gotPath         string
+		gotRawQuery     string
 		gotProfileParam string
 	)
+	var unavailable atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/unavailable" {
+			unavailable.Add(1)
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		mu.Lock()
 		gotRequestURI = r.URL.RequestURI()
 		gotPath = r.URL.Path
@@ -118,6 +125,11 @@ func TestDoHTransportPreservesQueryParamsOnWire(t *testing.T) {
 		"log": map[string]any{"level": "error"},
 		"dns": map[string]any{
 			"servers": []map[string]any{
+				{"tag": "entry", "type": dohFallbackType, "servers": []string{"primary", "doh-query"}},
+				{
+					"tag": "primary", "type": "https", "server": host, "server_port": port,
+					"path": "/unavailable", "tls": map[string]any{"enabled": true, "insecure": true},
+				},
 				{
 					"tag":         "doh-query",
 					"type":        "https",
@@ -130,7 +142,7 @@ func TestDoHTransportPreservesQueryParamsOnWire(t *testing.T) {
 					},
 				},
 			},
-			"final": "doh-query",
+			"final": "entry",
 		},
 		"outbounds": []map[string]any{
 			{"type": "direct", "tag": "direct"},
@@ -182,6 +194,9 @@ func TestDoHTransportPreservesQueryParamsOnWire(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("DNSRouter.Lookup failed: %v", err)
+	}
+	if unavailable.Load() == 0 {
+		t.Fatal("primary DoH was not queried")
 	}
 	wantAddr := netip.MustParseAddr("198.51.100.42")
 	if len(addrs) == 0 || addrs[0] != wantAddr {

@@ -150,6 +150,7 @@ func toTopologyConfig(c model.ProxyConfig) topology.ProxyConfig {
 		OvpnLocalAddresses:       c.OvpnLocalAddresses,
 		OvpnMtu:                  c.OvpnMtu,
 		ServerDns:                c.ServerDns,
+		ServerDnsFallbacks:       c.ServerDnsFallbacks,
 		RawSingBoxJson:           c.RawSingBoxJson,
 		DetourRef:                c.DetourRef,
 		ChainHops:                c.ChainHops,
@@ -648,7 +649,7 @@ func BuildBatchUrlTestConfigWithTopologyDetailed(
 	seenTag := map[string]bool{}
 	var outbounds []any
 	var endpoints []any
-	extraNodeDns := map[string]string{}
+	extraNodeDns := map[string][]string{}
 	dnsTagByAddr := map[string]string{}
 	compileErrors := map[int64]error{}
 	var firstErr error
@@ -681,7 +682,8 @@ func BuildBatchUrlTestConfigWithTopologyDetailed(
 			sort.Strings(localTags)
 			tagRemap = make(map[string]string, len(localTags))
 			for _, localTag := range localTags {
-				addr := strings.TrimSpace(res.NodeDnsServers[localTag])
+				servers := res.NodeDnsServers[localTag]
+				addr := strings.Join(servers, "\x00")
 				if addr == "" {
 					continue
 				}
@@ -693,7 +695,7 @@ func BuildBatchUrlTestConfigWithTopologyDetailed(
 						batchTag = fmt.Sprintf("dns-node-%d", len(dnsTagByAddr)+1)
 					}
 					dnsTagByAddr[addr] = batchTag
-					extraNodeDns[batchTag] = addr
+					extraNodeDns[batchTag] = servers
 				}
 				tagRemap[localTag] = batchTag
 			}

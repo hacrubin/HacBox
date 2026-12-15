@@ -102,7 +102,7 @@ type ParsedBundle struct {
 	ProviderFetchFailures []string            `json:"providerFetchFailures,omitempty"`
 	ValidatedByCore       bool                `json:"validatedByCore,omitempty"`
 	DependencyError       string              `json:"dependencyError,omitempty"`
-	dnsCfg                clashDNSConfig
+	dnsCfg                ClashDNSConfig
 }
 
 // HasFullConfig reports whether the parsed subscription actually carries policy groups, rules, hosts, or providers.
@@ -226,15 +226,15 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	ExpandProviderGroups(bundle)
 }
 
-func mergeClashDNSConfig(parent, child clashDNSConfig) clashDNSConfig {
-	out := clashDNSConfig{
+func mergeClashDNSConfig(parent, child ClashDNSConfig) ClashDNSConfig {
+	out := ClashDNSConfig{
 		proxyServerDefault: parent.proxyServerDefault,
 	}
-	if child.proxyServerDefault != "" {
+	if len(child.proxyServerDefault) > 0 {
 		out.proxyServerDefault = child.proxyServerDefault
 	}
 	if len(parent.proxyServerPolicy) > 0 || len(child.proxyServerPolicy) > 0 {
-		out.proxyServerPolicy = make(map[string]string, len(parent.proxyServerPolicy)+len(child.proxyServerPolicy))
+		out.proxyServerPolicy = make(map[string][]string, len(parent.proxyServerPolicy)+len(child.proxyServerPolicy))
 		for k, v := range parent.proxyServerPolicy {
 			out.proxyServerPolicy[k] = v
 		}
@@ -243,7 +243,7 @@ func mergeClashDNSConfig(parent, child clashDNSConfig) clashDNSConfig {
 		}
 	}
 	if len(parent.nameserverPolicy) > 0 || len(child.nameserverPolicy) > 0 {
-		out.nameserverPolicy = make(map[string]string, len(parent.nameserverPolicy)+len(child.nameserverPolicy))
+		out.nameserverPolicy = make(map[string][]string, len(parent.nameserverPolicy)+len(child.nameserverPolicy))
 		for k, v := range parent.nameserverPolicy {
 			out.nameserverPolicy[k] = v
 		}
@@ -1566,7 +1566,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 	return bundle, len(bundle.Proxies) > 0
 }
 
-func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, bool) {
+func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool) {
 	t := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
 	name := strings.TrimSpace(strVal(m["name"]))
 	server := strings.TrimSpace(strVal(m["server"]))
@@ -1886,9 +1886,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (ParsedProxy, b
 		cfg.EchConfig = strVal(echOpts["config"])
 		cfg.EchQueryServerName = strVal(echOpts["query-server-name"])
 	}
-	if ns := resolveClashProxyServerDNS(cfg.Server, dnsCfg); ns != "" {
-		cfg.ServerDns = ns
-	}
+	cfg.ServerDns, cfg.ServerDnsFallbacks = dnsCfg.Resolvers(cfg.Server)
 	return ParsedProxy{
 		Name:            name,
 		Config:          cfg,
@@ -2771,10 +2769,11 @@ func extractClashXhttpExtra(xo map[string]any) string {
 	return NormalizeClashXhttpExtra(xo)
 }
 
-type clashDNSConfig struct {
-	proxyServerPolicy  map[string]string
-	nameserverPolicy   map[string]string
-	proxyServerDefault string
+// ClashDNSConfig keeps resolver order within each policy, including inherited provider settings.
+type ClashDNSConfig struct {
+	proxyServerPolicy  map[string][]string
+	nameserverPolicy   map[string][]string
+	proxyServerDefault []string
 }
 
 func cleanClashDNSCandidate(raw string) string {
@@ -2791,6 +2790,15 @@ func cleanClashDNSCandidate(raw string) string {
 	}
 	for _, prefix := range []string{"https://", "tls://", "tcp://", "udp://", "quic://", "h3://"} {
 		if strings.HasPrefix(lower, prefix) {
+			u, err := url.Parse(s)
+			if err != nil || u.Hostname() == "" || u.User != nil {
+				return ""
+			}
+			if port := u.Port(); port != "" {
+				if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+					return ""
+				}
+			}
 			return s
 		}
 	}
@@ -2808,20 +2816,14 @@ func cleanClashDNSCandidate(raw string) string {
 	return ""
 }
 
-func extractClashDNSPolicyMap(raw map[string]any) map[string]string {
+func extractClashDNSPolicyMap(raw map[string]any) map[string][]string {
 	if len(raw) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(raw))
+	out := make(map[string][]string, len(raw))
 	for pattern, val := range raw {
-		var chosen string
-		for _, cand := range anyToStringSlice(val) {
-			if cleaned := cleanClashDNSCandidate(cand); cleaned != "" {
-				chosen = cleaned
-				break
-			}
-		}
-		if chosen == "" {
+		chosen := clashDNSCandidates(val)
+		if len(chosen) == 0 {
 			continue
 		}
 		for _, tok := range strings.Split(pattern, ",") {
@@ -2834,36 +2836,46 @@ func extractClashDNSPolicyMap(raw map[string]any) map[string]string {
 	return out
 }
 
-func extractClashDNSConfig(raw map[string]any) clashDNSConfig {
+func extractClashDNSConfig(raw map[string]any) ClashDNSConfig {
 	dnsObj, ok := raw["dns"].(map[string]any)
 	if !ok {
-		return clashDNSConfig{}
+		return ClashDNSConfig{}
 	}
-	var cfg clashDNSConfig
-	if psp, ok := dnsObj["proxy-server-nameserver-policy"].(map[string]any); ok {
-		cfg.proxyServerPolicy = extractClashDNSPolicyMap(psp)
-	}
-	if nsp, ok := dnsObj["nameserver-policy"].(map[string]any); ok {
-		cfg.nameserverPolicy = extractClashDNSPolicyMap(nsp)
-	}
-	for _, cand := range anyToStringSlice(dnsObj["proxy-server-nameserver"]) {
-		if cleaned := cleanClashDNSCandidate(cand); cleaned != "" {
-			cfg.proxyServerDefault = cleaned
-			break
-		}
-	}
-	return cfg
+	proxyPolicy, _ := dnsObj["proxy-server-nameserver-policy"].(map[string]any)
+	policy, _ := dnsObj["nameserver-policy"].(map[string]any)
+	return NewClashDNSConfig(dnsObj["proxy-server-nameserver"], proxyPolicy, policy)
 }
 
-func matchNameserverPolicy(server string, policies map[string]string) string {
+func NewClashDNSConfig(servers any, proxyPolicy, policy map[string]any) ClashDNSConfig {
+	return ClashDNSConfig{
+		proxyServerDefault: clashDNSCandidates(servers),
+		proxyServerPolicy:  extractClashDNSPolicyMap(proxyPolicy),
+		nameserverPolicy:   extractClashDNSPolicyMap(policy),
+	}
+}
+
+func clashDNSCandidates(raw any) []string {
+	var servers []string
+	for _, candidate := range anyToStringSlice(raw) {
+		if addr := cleanClashDNSCandidate(candidate); addr != "" {
+			servers = append(servers, addr)
+		}
+	}
+	if len(servers) == 0 {
+		return nil
+	}
+	return topology.NodeDNSResolvers(servers[0], servers[1:])
+}
+
+func matchNameserverPolicy(server string, policies map[string][]string) []string {
 	if len(policies) == 0 || server == "" {
-		return ""
+		return nil
 	}
 	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(server)), ".")
 	if _, err := netip.ParseAddr(strings.Trim(s, "[]")); err == nil {
-		return ""
+		return nil
 	}
-	bestServer := ""
+	var bestServer []string
 	bestScore := -1
 	for k, v := range policies {
 		pat := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(k)), ".")
@@ -2900,21 +2912,23 @@ func matchNameserverPolicy(server string, policies map[string]string) string {
 	return bestServer
 }
 
-func resolveClashProxyServerDNS(server string, dnsCfg clashDNSConfig) string {
-	s := strings.TrimSpace(server)
-	if s == "" {
-		return ""
+// Resolvers never mix a matching domain policy with the subscription default.
+func (cfg ClashDNSConfig) Resolvers(server string) (string, []string) {
+	host := strings.TrimSpace(server)
+	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); host == "" || err == nil {
+		return "", nil
 	}
-	if _, err := netip.ParseAddr(strings.Trim(s, "[]")); err == nil {
-		return ""
+	servers := matchNameserverPolicy(host, cfg.proxyServerPolicy)
+	if len(servers) == 0 {
+		servers = matchNameserverPolicy(host, cfg.nameserverPolicy)
 	}
-	if ns := matchNameserverPolicy(s, dnsCfg.proxyServerPolicy); ns != "" {
-		return ns
+	if len(servers) == 0 {
+		servers = cfg.proxyServerDefault
 	}
-	if ns := matchNameserverPolicy(s, dnsCfg.nameserverPolicy); ns != "" {
-		return ns
+	if len(servers) == 0 {
+		return "", nil
 	}
-	return dnsCfg.proxyServerDefault
+	return servers[0], servers[1:]
 }
 
 func parseDurationSeconds(raw string, def int) int {

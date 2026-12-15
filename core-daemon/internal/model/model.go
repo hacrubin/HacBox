@@ -161,6 +161,7 @@ type ProxyConfig struct {
 	OvpnLocalAddresses       []string          `json:"ovpnLocalAddresses,omitempty"`
 	OvpnMtu                  int               `json:"ovpnMtu,omitempty"`
 	ServerDns                string            `json:"serverDns,omitempty"`
+	ServerDnsFallbacks       []string          `json:"serverDnsFallbacks,omitempty"`
 	RawSingBoxJson           string            `json:"rawSingBoxJson,omitempty"`
 	DetourRef                string            `json:"detourRef,omitempty"`
 	ChainHops                []string          `json:"chainHops,omitempty"`
@@ -339,6 +340,9 @@ type AppSettings struct {
 	OverrideJson           string          `json:"overrideJson,omitempty"` // Portable override.Config JSON surviving subscription updates
 	LaunchAtLogin          bool            `json:"launchAtLogin"`
 	StartMinimized         bool            `json:"startMinimized"`
+	AutoLightweight        bool            `json:"autoLightweight"`
+	LightweightMode        string          `json:"lightweightMode"` // TRAY | CORE
+	LightweightDelaySec    int             `json:"lightweightDelaySec"`
 	CloseToTray            bool            `json:"closeToTray"`
 	AutoConnect            bool            `json:"autoConnect"`
 	SyncProvider           string          `json:"syncProvider"` // NONE | WEBDAV
@@ -398,6 +402,8 @@ func DefaultAppSettings() AppSettings {
 		StripGroupEmojis:     true,
 		LaunchAtLogin:        false,
 		StartMinimized:       false,
+		LightweightMode:      "TRAY",
+		LightweightDelaySec:  60,
 		CloseToTray:          true,
 		AutoConnect:          false,
 		SyncProvider:         "NONE",

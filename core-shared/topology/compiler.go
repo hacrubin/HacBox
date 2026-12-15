@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -161,6 +162,7 @@ type ProxyConfig struct {
 	OvpnLocalAddresses   []string `json:"ovpnLocalAddresses,omitempty"`
 	OvpnMtu              int      `json:"ovpnMtu,omitempty"`
 	ServerDns            string   `json:"serverDns,omitempty"`
+	ServerDnsFallbacks   []string `json:"serverDnsFallbacks,omitempty"`
 	RawSingBoxJson       string   `json:"rawSingBoxJson,omitempty"`
 	// Phase 1: Per-node upstream proxy (Clash dialer-proxy compatible) and multi-hop CHAIN profiles.
 	// Refs use canonical format: "node:<id>", "pg:<tag>", or raw group tag.
@@ -218,18 +220,18 @@ type CompileRequest struct {
 
 // CompileResult is the unified output consumed identically by libcore (Android) and core-daemon (Desktop).
 type CompileResult struct {
-	Outbounds             []map[string]any  `json:"outbounds"`
-	Endpoints             []map[string]any  `json:"endpoints,omitempty"`
-	NodeDnsServers        map[string]string `json:"nodeDnsServers,omitempty"`
-	PrimaryTag            string            `json:"primaryTag"`
-	FinalOutbound         string            `json:"finalOutbound"`
-	RuleOutboundMap       map[string]string `json:"ruleOutboundMap,omitempty"`
-	TagToProfileID        map[string]int64  `json:"tagToProfileId,omitempty"`
-	DesiredSelections     map[string]string `json:"desiredSelections,omitempty"`
-	DefaultResolverServer string            `json:"defaultResolverServer"`
-	NeedsBlock            bool              `json:"needsBlock"`
-	MultiGroupMode        bool              `json:"multiGroupMode"`
-	Warnings              []string          `json:"warnings,omitempty"`
+	Outbounds             []map[string]any    `json:"outbounds"`
+	Endpoints             []map[string]any    `json:"endpoints,omitempty"`
+	NodeDnsServers        map[string][]string `json:"nodeDnsServers,omitempty"`
+	PrimaryTag            string              `json:"primaryTag"`
+	FinalOutbound         string              `json:"finalOutbound"`
+	RuleOutboundMap       map[string]string   `json:"ruleOutboundMap,omitempty"`
+	TagToProfileID        map[string]int64    `json:"tagToProfileId,omitempty"`
+	DesiredSelections     map[string]string   `json:"desiredSelections,omitempty"`
+	DefaultResolverServer string              `json:"defaultResolverServer"`
+	NeedsBlock            bool                `json:"needsBlock"`
+	MultiGroupMode        bool                `json:"multiGroupMode"`
+	Warnings              []string            `json:"warnings,omitempty"`
 }
 
 // NodeTag returns the deterministic compiled sing-box outbound tag for a profile ID.
@@ -343,7 +345,7 @@ type compilerState struct {
 	groundedDynamic      map[string][]int64
 	groundedCache        map[int64]map[string][]int64
 	groundedCacheMu      *sync.RWMutex
-	nodeDnsServers       map[string]string
+	nodeDnsServers       map[string][]string
 	dnsByAddr            map[string]string
 	tagToProfileID       map[string]int64
 	desiredSelect        map[string]string
@@ -360,7 +362,7 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 	res := &CompileResult{
 		Outbounds:             []map[string]any{},
 		Endpoints:             []map[string]any{},
-		NodeDnsServers:        map[string]string{},
+		NodeDnsServers:        map[string][]string{},
 		RuleOutboundMap:       map[string]string{},
 		TagToProfileID:        map[string]int64{},
 		DesiredSelections:     map[string]string{},
@@ -602,7 +604,7 @@ func (b *BatchUrlTestCompiler) CompileTarget(profileID int64, targetTag string, 
 		compiledGroupMembers: map[string][]string{},
 		groundedCache:        b.groundedByActiveGroup,
 		groundedCacheMu:      &b.groundedMu,
-		nodeDnsServers:       map[string]string{},
+		nodeDnsServers:       map[string][]string{},
 		dnsByAddr:            map[string]string{},
 		tagToProfileID:       make(map[string]int64, 4),
 		desiredSelect:        map[string]string{},
@@ -738,7 +740,7 @@ func newCompilerState(req CompileRequest) *compilerState {
 		emittedTags:          map[string]bool{},
 		compiledGroupMembers: map[string][]string{},
 		groundedDynamic:      map[string][]int64{},
-		nodeDnsServers:       map[string]string{},
+		nodeDnsServers:       map[string][]string{},
 		dnsByAddr:            map[string]string{},
 		tagToProfileID:       map[string]int64{},
 		desiredSelect:        map[string]string{},
@@ -1807,11 +1809,39 @@ func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []s
 	return "", fmt.Errorf("policy group %q has no available entry node", pg.Tag)
 }
 
+// NodeDNSResolvers preserves the legacy primary address. Only explicitly listed
+// DoH alternatives may receive a node lookup, never a plaintext fallback.
+func NodeDNSResolvers(primary string, backups []string) []string {
+	primary = strings.TrimSpace(primary)
+	if primary == "" {
+		return nil
+	}
+	isDoH := func(addr string) bool {
+		lower := strings.ToLower(addr)
+		return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "h3://")
+	}
+	servers := []string{primary}
+	if !isDoH(primary) {
+		return servers
+	}
+	for _, raw := range backups {
+		addr := strings.TrimSpace(raw)
+		if isDoH(addr) && !slices.Contains(servers, addr) {
+			servers = append(servers, addr)
+			if len(servers) >= 8 {
+				break
+			}
+		}
+	}
+	return servers
+}
+
 func (st *compilerState) registerNodeDns(c ProxyConfig) string {
-	dnsAddr := strings.TrimSpace(c.ServerDns)
-	if dnsAddr == "" || isIpLiteral(c.Server) {
+	servers := NodeDNSResolvers(c.ServerDns, c.ServerDnsFallbacks)
+	if len(servers) == 0 || isIpLiteral(c.Server) {
 		return ""
 	}
+	dnsAddr := strings.Join(servers, "\x00")
 	if existing, ok := st.dnsByAddr[dnsAddr]; ok {
 		return existing
 	}
@@ -1820,7 +1850,7 @@ func (st *compilerState) registerNodeDns(c ProxyConfig) string {
 		tag = fmt.Sprintf("dns-node-%d", len(st.dnsByAddr)+1)
 	}
 	st.dnsByAddr[dnsAddr] = tag
-	st.nodeDnsServers[tag] = dnsAddr
+	st.nodeDnsServers[tag] = servers
 	return tag
 }
 

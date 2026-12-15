@@ -133,7 +133,7 @@ data class TopologyCompileRequestDto(
 data class TopologyCompileResultDto(
     val outbounds: List<kotlinx.serialization.json.JsonObject> = emptyList(),
     val endpoints: List<kotlinx.serialization.json.JsonObject> = emptyList(),
-    val nodeDnsServers: Map<String, String> = emptyMap(),
+    val nodeDnsServers: Map<String, List<String>> = emptyMap(),
     val primaryTag: String = "proxy",
     val finalOutbound: String = "proxy",
     val ruleOutboundMap: Map<String, String> = emptyMap(),

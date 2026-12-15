@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -1508,27 +1507,16 @@ type clashDoc struct {
 	} `yaml:"dns"`
 }
 
-type clashDNSConfig struct {
-	proxyServerPolicy  map[string]string
-	nameserverPolicy   map[string]string
-	proxyServerDefault string
-}
-
 func parseClashYAML(raw string) []ParsedProxy {
 	var doc clashDoc
 	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil || len(doc.Proxies) == 0 {
 		return nil
 	}
-	dnsCfg := clashDNSConfig{
-		proxyServerPolicy: extractClashNameserverPolicy(doc.DNS.ProxyServerNameserverPolicy),
-		nameserverPolicy:  extractClashNameserverPolicy(doc.DNS.NameserverPolicy),
-	}
-	for _, cand := range anyToStringSlice(doc.DNS.ProxyServerNameserver) {
-		if cleaned := cleanClashDNSCandidate(cand); cleaned != "" {
-			dnsCfg.proxyServerDefault = cleaned
-			break
-		}
-	}
+	dnsCfg := subscription.NewClashDNSConfig(
+		doc.DNS.ProxyServerNameserver,
+		doc.DNS.ProxyServerNameserverPolicy,
+		doc.DNS.NameserverPolicy,
+	)
 	var out []ParsedProxy
 	for _, m := range doc.Proxies {
 		if p, ok := parseClashProxyMap(m, dnsCfg); ok {
@@ -1538,122 +1526,7 @@ func parseClashYAML(raw string) []ParsedProxy {
 	return out
 }
 
-func cleanClashDNSCandidate(raw string) string {
-	s, _, _ := strings.Cut(strings.TrimSpace(raw), "#")
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	lower := strings.ToLower(s)
-	if lower == "system" || lower == "fake-ip" ||
-		strings.HasPrefix(lower, "dhcp://") ||
-		strings.HasPrefix(lower, "rcode://") {
-		return ""
-	}
-	for _, prefix := range []string{"https://", "tls://", "tcp://", "udp://", "quic://", "h3://"} {
-		if strings.HasPrefix(lower, prefix) {
-			return s
-		}
-	}
-	host := s
-	if strings.HasPrefix(host, "[") {
-		if idx := strings.Index(host, "]"); idx > 1 {
-			host = host[1:idx]
-		}
-	} else if h, _, ok := strings.Cut(host, ":"); ok && strings.Count(host, ":") == 1 {
-		host = h
-	}
-	if _, err := netip.ParseAddr(host); err == nil {
-		return s
-	}
-	return ""
-}
-
-func extractClashNameserverPolicy(raw map[string]any) map[string]string {
-	out := make(map[string]string)
-	for k, v := range raw {
-		var dnsStr string
-		for _, cand := range anyToStringSlice(v) {
-			if cleaned := cleanClashDNSCandidate(cand); cleaned != "" {
-				dnsStr = cleaned
-				break
-			}
-		}
-		if dnsStr != "" {
-			for _, pat := range strings.Split(k, ",") {
-				p := strings.ToLower(strings.Trim(strings.TrimSpace(pat), `"'`))
-				if p != "" {
-					out[p] = dnsStr
-				}
-			}
-		}
-	}
-	return out
-}
-
-func matchNameserverPolicy(host string, policy map[string]string) string {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "" || len(policy) == 0 {
-		return ""
-	}
-	if _, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil {
-		return ""
-	}
-	bestServer := ""
-	bestScore := -1
-	for rawPat, v := range policy {
-		pat := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawPat)), ".")
-		if pat == "" || strings.HasPrefix(pat, "geosite:") || strings.HasPrefix(pat, "rule-set:") {
-			continue
-		}
-		score := -1
-		switch {
-		case strings.HasPrefix(pat, "+."):
-			suf := strings.TrimPrefix(pat, "+.")
-			if h == suf || strings.HasSuffix(h, "."+suf) {
-				score = len(suf)
-			}
-		case strings.HasPrefix(pat, "*."):
-			suf := strings.TrimPrefix(pat, "*.")
-			if strings.HasSuffix(h, "."+suf) {
-				score = len(suf)
-			}
-		case strings.HasPrefix(pat, "."):
-			suf := strings.TrimPrefix(pat, ".")
-			if strings.HasSuffix(h, "."+suf) {
-				score = len(suf)
-			}
-		default:
-			if h == pat {
-				score = len(pat) + 1000
-			}
-		}
-		if score > bestScore {
-			bestScore = score
-			bestServer = v
-		}
-	}
-	return bestServer
-}
-
-func resolveClashProxyServerDNS(server string, dnsCfg clashDNSConfig) string {
-	s := strings.TrimSpace(server)
-	if s == "" {
-		return ""
-	}
-	if _, err := netip.ParseAddr(strings.Trim(s, "[]")); err == nil {
-		return ""
-	}
-	if ns := matchNameserverPolicy(s, dnsCfg.proxyServerPolicy); ns != "" {
-		return ns
-	}
-	if ns := matchNameserverPolicy(s, dnsCfg.nameserverPolicy); ns != "" {
-		return ns
-	}
-	return dnsCfg.proxyServerDefault
-}
-
-func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (*ParsedProxy, bool) {
+func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*ParsedProxy, bool) {
 	t := strings.ToLower(strVal(m["type"]))
 	server := strVal(m["server"])
 	port := intVal(m["port"], 0)
@@ -1667,7 +1540,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg clashDNSConfig) (*ParsedProxy, 
 	cfg := model.DefaultProxyConfig()
 	cfg.Server = server
 	cfg.ServerPort = port
-	cfg.ServerDns = resolveClashProxyServerDNS(server, dnsCfg)
+	cfg.ServerDns, cfg.ServerDnsFallbacks = dnsCfg.Resolvers(server)
 	cfg.AllowInsecure = boolVal(m["skip-cert-verify"])
 	cfg.UtlsFingerprint = strVal(m["client-fingerprint"])
 	cfg.Alpn = anyToStringSlice(m["alpn"])

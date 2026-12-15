@@ -142,6 +142,7 @@ func fromTopologyProxyConfig(c topology.ProxyConfig) model.ProxyConfig {
 		OvpnLocalAddresses:       c.OvpnLocalAddresses,
 		OvpnMtu:                  c.OvpnMtu,
 		ServerDns:                c.ServerDns,
+		ServerDnsFallbacks:       c.ServerDnsFallbacks,
 		RawSingBoxJson:           c.RawSingBoxJson,
 		DetourRef:                c.DetourRef,
 		ChainHops:                c.ChainHops,

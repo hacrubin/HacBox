@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, nativeTheme, powerMonitor, shell } from 'electron'
+import { LightweightController, type LightweightMode } from './lightweight'
 import { CoreClient } from './core-client'
 import { getAppVersion } from './app-version'
 import { registerIpcHandlers } from './ipc'
@@ -20,6 +21,10 @@ let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null
 let isQuitting = false
 let quitCleanupStarted = false
 let closeToTray = true
+let updater: DesktopUpdater
+let windowReady = false
+let showRequested = false
+const lightweight = new LightweightController(enterLightweight)
 
 const DASHBOARD_PARTITION = 'singbox-dashboard'
 const dashboardStatusGuard = new SnapshotVersionGuard()
@@ -69,6 +74,15 @@ const tray = new TrayController(
   () => {
     isQuitting = true
     app.quit()
+  },
+  showMainWindow,
+  (snap) => {
+    closeToTray = snap.settings.closeToTray
+    const { themeMode, pureBlackDark } = snap.settings
+    if (themeMode !== lastThemeMode || pureBlackDark !== lastPureBlackDark) {
+      syncWindowThemeBg(mainWindow, themeMode, pureBlackDark)
+    }
+    lightweight.configure(snap.settings, snap.status.state === 'RUNNING')
   },
   sysProxy
 )
@@ -150,7 +164,12 @@ function createWindow(): BrowserWindow {
 
   win.on('maximize', () => win.webContents.send('hacbox:windowState', true))
   win.on('unmaximize', () => win.webContents.send('hacbox:windowState', false))
+  win.on('minimize', () => {
+    if (!isQuitting) lightweight.setHidden(true)
+  })
+  win.on('restore', () => lightweight.setHidden(false))
   win.on('hide', () => {
+    if (!isQuitting) lightweight.setHidden(true)
     if (hiddenTrimTimer) clearTimeout(hiddenTrimTimer)
     hiddenTrimTimer = setTimeout(() => {
       hiddenTrimTimer = null
@@ -160,12 +179,18 @@ function createWindow(): BrowserWindow {
     }, 30_000)
   })
   win.on('show', () => {
+    lightweight.setHidden(win.isMinimized())
     if (hiddenTrimTimer) {
       clearTimeout(hiddenTrimTimer)
       hiddenTrimTimer = null
     }
   })
   win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null
+      // macOS keeps the application alive even when close doesn't emit hide.
+      if (isMac && !isQuitting) lightweight.setHidden(true)
+    }
     if (hiddenTrimTimer) {
       clearTimeout(hiddenTrimTimer)
       hiddenTrimTimer = null
@@ -173,9 +198,14 @@ function createWindow(): BrowserWindow {
   })
 
   win.on('close', (e) => {
-    if (!isQuitting && closeToTray) {
+    if (isQuitting) return
+    if (closeToTray) {
       e.preventDefault()
       win.hide()
+    } else if (!isMac) {
+      // An explicit close still quits, even from a minimized taskbar window.
+      e.preventDefault()
+      app.quit()
     }
   })
 
@@ -211,22 +241,69 @@ app.on('web-contents-created', (_event, contents) => {
   })
 })
 
-app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore()
-    mainWindow.show()
-    mainWindow.focus()
+function showMainWindow(): void {
+  if (isQuitting) return
+  showRequested = true
+  lightweight.setHidden(false)
+  if (!windowReady) return
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createWindow()
+    const win = mainWindow
+    win.once('ready-to-show', () => {
+      if (mainWindow === win && !isQuitting && !lightweight.isHidden()) win.show()
+    })
+    return
   }
-})
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+async function enterLightweight(mode: LightweightMode, current: () => boolean): Promise<boolean> {
+  const idle = () =>
+    current() &&
+    !isQuitting &&
+    (!mainWindow?.isVisible() || mainWindow.isMinimized()) &&
+    !tray.isMenuOpen() &&
+    !['DOWNLOADING', 'INSTALLING'].includes(updater.getState().phase)
+  if (!idle()) return false
+
+  if (mainWindow) {
+    // Destroying a renderer does not run React's cleanup hooks.
+    mainWindow.destroy()
+    await core.call('logs/setStream', { enabled: false }, 2500).catch(() => undefined)
+  }
+  if (mode === 'TRAY') return true
+  if (!idle()) return false
+
+  const snap = await core.call<StateSnapshot>('state/get', {}, 4000)
+  if (!tray.updateState(snap) || !idle() || snap.status.state !== 'RUNNING') return false
+  if (!(await sysProxy.readyForBackground(snap)) || !idle()) return false
+  if (!(await core.prepareBackground())) return false
+  if (!idle() || !core.detachBackground()) {
+    core.cancelBackground()
+    return false
+  }
+
+  // Normal Quit stops the daemon and clears WinINet. Only the explicit
+  // core-only handoff leaves both running for the next desktop launch.
+  isQuitting = true
+  tray.destroy()
+  app.exit(0)
+  return true
+}
+
+app.on('second-instance', showMainWindow)
 
 app.whenReady().then(async () => {
+  if (!gotLock) return
   app.setAboutPanelOptions({
     applicationName: 'HacBox',
     applicationVersion: getAppVersion(),
     copyright: 'Copyright © 2026 hacrubin'
   })
 
-  const updater = new DesktopUpdater(
+  updater = new DesktopUpdater(
     core,
     () => mainWindow,
     () => {
@@ -251,6 +328,7 @@ app.whenReady().then(async () => {
   tray.init()
 
   core.on('event', (ev: { method: string; params: unknown }) => {
+    if (isQuitting) return
     if (ev.method === 'event/coreDisconnected') {
       tray.resetSnapshotGuard()
       dashboardStatusGuard.reset()
@@ -267,9 +345,7 @@ app.whenReady().then(async () => {
     if (ev.method === 'event/stateSync' && ev.params && typeof ev.params === 'object') {
       const snap = ev.params as StateSnapshot
       syncLiveDashboardStatus(snap.status)
-      if (tray.updateState(snap)) {
-        closeToTray = snap.settings.closeToTray
-      }
+      tray.updateState(snap)
     }
     if (ev.method === 'event/coreState' || ev.method === 'event/networkResumed' || ev.method === 'event/coreReconnected') {
       const forceProxyResync = ev.method === 'event/networkResumed'
@@ -277,12 +353,7 @@ app.whenReady().then(async () => {
         .call<StateSnapshot>('state/get')
         .then((snap) => {
           syncLiveDashboardStatus(snap.status)
-          if (tray.updateState(snap)) {
-            closeToTray = snap.settings.closeToTray
-            if (forceProxyResync) {
-              sysProxy.forceResync(snap)
-            }
-          }
+          if (tray.updateState(snap) && forceProxyResync) sysProxy.forceResync(snap)
         })
         .catch(() => undefined)
     }
@@ -316,7 +387,6 @@ app.whenReady().then(async () => {
         const snap = await core.call<StateSnapshot>('state/get', {}, 4000)
         syncLiveDashboardStatus(snap.status)
         if (tray.updateState(snap)) {
-          closeToTray = snap.settings.closeToTray
           sysProxy.forceResync(snap)
         }
       } catch {
@@ -324,8 +394,6 @@ app.whenReady().then(async () => {
       }
     })()
   })
-
-  mainWindow = createWindow()
 
   nativeTheme.on('updated', () => {
     syncWindowThemeBg(mainWindow)
@@ -336,9 +404,12 @@ app.whenReady().then(async () => {
     await core.connect()
     const snap = await core.call<StateSnapshot>('state/get')
     syncLiveDashboardStatus(snap.status)
-    closeToTray = snap.settings.closeToTray
-    startMinimized = snap.settings.startMinimized
-    syncWindowThemeBg(mainWindow, snap.settings.themeMode, snap.settings.pureBlackDark)
+    // A manual relaunch must restore the window even with silent startup enabled.
+    const resuming =
+      snap.settings.autoLightweight &&
+      snap.settings.lightweightMode === 'CORE' &&
+      snap.status.state === 'RUNNING'
+    startMinimized = snap.settings.startMinimized && !resuming
     tray.updateState(snap)
     if (
       snap.settings.autoConnect &&
@@ -352,28 +423,25 @@ app.whenReady().then(async () => {
     console.error('[main] failed to connect hacbox-core:', err)
   }
 
-  mainWindow.once('ready-to-show', () => {
-    if (!startMinimized) {
-      mainWindow?.show()
-    }
-  })
+  windowReady = true
+  if (!startMinimized || showRequested) {
+    showMainWindow()
+  } else {
+    mainWindow = createWindow()
+    lightweight.setHidden(true)
+  }
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createWindow()
-      mainWindow.show()
-    } else {
-      mainWindow?.show()
-      mainWindow?.focus()
-    }
-  })
+  app.on('activate', showMainWindow)
 })
 
 app.on('before-quit', async (e) => {
   isQuitting = true
+  lightweight.setHidden(false)
   if (!quitCleanupStarted) {
     quitCleanupStarted = true
     e.preventDefault()
+    // Stop the renderer's polling before closing its RPC transport.
+    mainWindow?.destroy()
     sysProxy.clearSync()
     tray.destroy()
     await core.shutdown()
@@ -382,7 +450,7 @@ app.on('before-quit', async (e) => {
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' && !closeToTray) {
+  if (process.platform !== 'darwin' && !closeToTray && !lightweight.isHidden() && !isQuitting) {
     app.quit()
   }
 })

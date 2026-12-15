@@ -180,6 +180,7 @@ data class ProxyConfig(
     val ovpnMtu: Int = 0,
     // Optional per-node entry DNS server extracted from Clash `dns.nameserver-policy`
     val serverDns: String = "",
+    val serverDnsFallbacks: List<String> = emptyList(),
     // Custom sing-box full JSON config
     val rawSingBoxJson: String = "",
     // Phase 1: Per-node upstream proxy (Clash dialer-proxy compatible) and multi-hop CHAIN profiles

@@ -19,15 +19,15 @@ import (
 	"golang.org/x/net/http2"
 )
 
-// WrapDNSTransportRegistry overrides sing-box's DoH (https) and DoH3 (h3) transport
-// constructors so that query parameters embedded in options.Path (for example
-// "/dns-query?profile=A") populate URL.RawQuery instead of being percent-encoded
-// into URL.Path as "%3F" by sHTTP.URLSetPath.
+// WrapDNSTransportRegistry registers hacbox-doh-fallback and overrides sing-box's
+// DoH (https) and DoH3 (h3) constructors. Query parameters in options.Path
+// populate URL.RawQuery instead of being escaped into URL.Path by sHTTP.URLSetPath.
 func WrapDNSTransportRegistry(registry *dns.TransportRegistry) *dns.TransportRegistry {
 	if registry == nil {
 		return nil
 	}
 	dns.RegisterTransport[option.RemoteHTTPSDNSServerOptions](registry, C.DNSTypeHTTPS, newQueryAwareHTTPS)
+	dns.RegisterTransport(registry, dohFallbackType, newDoHFallback)
 	registerQueryAwareHTTP3(registry)
 	return registry
 }

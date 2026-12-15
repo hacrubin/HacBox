@@ -18,6 +18,7 @@ export class TrayController {
   private popup: BrowserWindow | null = null
   private popupLoaded = false
   private popupMeasured = false
+  private nativeMenuOpen = false
   private pendingShow = false
   private popupShownAt = 0
   private clickId = 0
@@ -44,6 +45,8 @@ export class TrayController {
     private readonly core: CoreClient,
     private readonly getWindow: () => BrowserWindow | null,
     private readonly onQuit: () => void,
+    private readonly showMain: () => void,
+    private readonly onSnapshot: (snapshot: StateSnapshot) => void,
     private readonly sysProxy?: UserSessionSysProxy
   ) {}
 
@@ -93,14 +96,7 @@ export class TrayController {
     this.tray.setToolTip('HacBox')
     this.tray.on('click', () => {
       this.hidePopup()
-      const win = this.getWindow()
-      if (!win) return
-      if (win.isVisible()) {
-        win.focus()
-      } else {
-        win.show()
-        win.focus()
-      }
+      this.showMain()
     })
 
     if (process.platform === 'win32') {
@@ -504,6 +500,7 @@ export class TrayController {
       return false
     }
     this.lastSnapshot = snapshot
+    this.onSnapshot(snapshot)
     this.sysProxy?.syncFromSnapshot(snapshot)
     const running = snapshot.status.state === 'RUNNING'
     if (this.tray) {
@@ -568,9 +565,7 @@ export class TrayController {
     switch (action.type) {
       case 'showMain': {
         this.hidePopup()
-        const w = this.getWindow()
-        w?.show()
-        w?.focus()
+        this.showMain()
         return
       }
       case 'toggleCore': {
@@ -584,9 +579,7 @@ export class TrayController {
           const next = await this.core.call<StateSnapshot>(running ? 'core/stop' : 'core/start')
           pushState(next)
         } catch {
-          const w = this.getWindow()
-          w?.show()
-          w?.focus()
+          this.showMain()
         }
         return
       }
@@ -703,7 +696,13 @@ export class TrayController {
         click: () => void this.performAction({ type: 'quit' })
       }
     ])
+    menu.on('menu-will-show', () => { this.nativeMenuOpen = true })
+    menu.on('menu-will-close', () => { this.nativeMenuOpen = false })
     this.tray.setContextMenu(menu)
+  }
+
+  public isMenuOpen(): boolean {
+    return this.nativeMenuOpen || this.pendingShow || Boolean(this.popup && !this.popup.isDestroyed() && this.popup.isVisible())
   }
 
   public destroy(): void {

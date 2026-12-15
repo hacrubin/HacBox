@@ -129,6 +129,35 @@ class SubscriptionParserV2RayTest {
     }
 
     @Test
+    fun dohBackupsStayWithinTheMatchingPolicy() {
+        val nodes = SubscriptionParser.parseContent(
+            """
+            dns:
+              proxy-server-nameserver: [https://other.example/dns-query, https://other2.example/dns-query]
+              proxy-server-nameserver-policy:
+                "+.carrier.example":
+                  - https://one.example/query#DIRECT
+                  - https://one.example/query
+                  - 192.0.2.1
+                  - https://two.example:8443/query?profile=A
+            proxies:
+              - { name: Entry, type: anytls, server: a.carrier.example, port: 443, password: pw }
+            """.trimIndent(),
+            nodesOnly = true,
+        )
+        val config = nodes.single().config
+        assertEquals("https://one.example/query", config.serverDns)
+        assertEquals(listOf("https://two.example:8443/query?profile=A"), config.serverDnsFallbacks)
+        val runtime = Json.parseToJsonElement(SingBoxConfigBuilder.buildUrlTestConfig(config, AppSettings())).jsonObject
+        val servers = runtime["dns"]!!.jsonObject["servers"]!!.jsonArray.associate {
+            it.jsonObject["tag"]!!.jsonPrimitive.content to it.jsonObject
+        }
+        assertEquals("hacbox-doh-fallback", servers["dns-node"]!!["type"]!!.jsonPrimitive.content)
+        assertEquals(2, servers["dns-node"]!!["servers"]!!.jsonArray.size)
+        assertEquals("/query?profile=A", servers["dns-node-doh-1"]!!["path"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun clashProxyServerNameserverAndXhttpExtraAndJsonArray() {
         val clash = """
             dns:

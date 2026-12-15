@@ -1819,9 +1819,9 @@ object SubscriptionParser {
     }
 
     private data class ClashDnsConfig(
-        val proxyServerPolicy: Map<String, String> = emptyMap(),
-        val nameserverPolicy: Map<String, String> = emptyMap(),
-        val proxyServerDefault: String = "",
+        val proxyServerPolicy: Map<String, List<String>> = emptyMap(),
+        val nameserverPolicy: Map<String, List<String>> = emptyMap(),
+        val proxyServerDefault: List<String> = emptyList(),
     )
 
     private fun cleanClashDnsCandidate(raw: String): String? {
@@ -1837,6 +1837,8 @@ object SubscriptionParser {
             lower.startsWith("tls://") || lower.startsWith("https://") ||
             lower.startsWith("quic://") || lower.startsWith("h3://")
         ) {
+            val uri = runCatching { URI(noFrag) }.getOrNull() ?: return null
+            if (uri.host.isNullOrBlank() || uri.userInfo != null || uri.port == 0 || uri.port > 65535) return null
             return noFrag
         }
         val hostOnly = if (noFrag.startsWith("[")) {
@@ -1849,16 +1851,17 @@ object SubscriptionParser {
         return if (isIpLiteral(hostOnly)) noFrag else null
     }
 
-    private fun parseClashDnsPolicyMap(policyMap: Map<*, *>?): Map<String, String> {
+    private fun parseClashDnsPolicyMap(policyMap: Map<*, *>?): Map<String, List<String>> {
         if (policyMap == null || policyMap.isEmpty()) return emptyMap()
-        val out = linkedMapOf<String, String>()
+        val out = linkedMapOf<String, List<String>>()
         policyMap.forEach { (k, v) ->
             val keyStr = k?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEach
             val candidates = when (v) {
                 is List<*> -> v.mapNotNull { it?.toString() }
                 else -> listOfNotNull(v?.toString())
             }
-            val server = candidates.firstNotNullOfOrNull { cleanClashDnsCandidate(it) } ?: return@forEach
+            val server = nodeDnsResolvers(candidates.mapNotNull(::cleanClashDnsCandidate))
+            if (server.isEmpty()) return@forEach
             out[keyStr] = server
         }
         return out
@@ -1879,7 +1882,7 @@ object SubscriptionParser {
             is List<*> -> proxyServerRaw.mapNotNull { it?.toString() }
             else -> listOfNotNull(proxyServerRaw?.toString())
         }
-        val proxyServerDefault = proxyServerCandidates.firstNotNullOfOrNull { cleanClashDnsCandidate(it) }.orEmpty()
+        val proxyServerDefault = nodeDnsResolvers(proxyServerCandidates.mapNotNull(::cleanClashDnsCandidate))
         return ClashDnsConfig(
             proxyServerPolicy = proxyPolicy,
             nameserverPolicy = nameserverPolicy,
@@ -1887,19 +1890,19 @@ object SubscriptionParser {
         )
     }
 
-    private fun resolveClashProxyServerDns(server: String, dnsConfig: ClashDnsConfig): String {
-        if (server.isBlank() || isIpLiteral(server)) return ""
+    private fun resolveClashProxyServerDns(server: String, dnsConfig: ClashDnsConfig): List<String> {
+        if (server.isBlank() || isIpLiteral(server)) return emptyList()
         val byProxyPolicy = matchNameserverPolicy(server, dnsConfig.proxyServerPolicy)
-        if (byProxyPolicy.isNotBlank()) return byProxyPolicy
+        if (byProxyPolicy.isNotEmpty()) return byProxyPolicy
         val byPolicy = matchNameserverPolicy(server, dnsConfig.nameserverPolicy)
-        if (byPolicy.isNotBlank()) return byPolicy
+        if (byPolicy.isNotEmpty()) return byPolicy
         return dnsConfig.proxyServerDefault
     }
 
-    private fun matchNameserverPolicy(server: String, policies: Map<String, String>): String {
-        if (policies.isEmpty() || server.isBlank() || isIpLiteral(server)) return ""
+    private fun matchNameserverPolicy(server: String, policies: Map<String, List<String>>): List<String> {
+        if (policies.isEmpty() || server.isBlank() || isIpLiteral(server)) return emptyList()
         val host = server.trim().lowercase().trimEnd('.')
-        var bestServer = ""
+        var bestServer = emptyList<String>()
         var bestScore = -1
         for ((rawKey, dnsServer) in policies) {
             for (rawPat in rawKey.split(',')) {
@@ -2799,7 +2802,10 @@ object SubscriptionParser {
         val matchedServerDns = resolveClashProxyServerDns(config.server, clashDns)
         return ParsedProxy(
             name = name,
-            config = if (matchedServerDns.isNotBlank()) config.copy(serverDns = matchedServerDns) else config,
+            config = if (matchedServerDns.isEmpty()) config else config.copy(
+                serverDns = matchedServerDns.first(),
+                serverDnsFallbacks = matchedServerDns.drop(1),
+            ),
         )
     }
 }

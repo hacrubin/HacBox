@@ -25,6 +25,9 @@ export function registerIpcHandlers(
 
   ipcMain.handle('hacbox:rpc', async (_event, rawPayload) => {
     const parsed = rpcCallSchema.parse(rawPayload)
+    if (['core/prepareBackground', 'core/cancelBackground', 'core/exitBackground'].includes(parsed.method)) {
+      throw new Error('Reserved desktop lifecycle operation')
+    }
     const timeoutMs = longRunningRpcMethods.has(parsed.method) ? 90000 : 35000
     const result = await core.call(parsed.method, parsed.params, timeoutMs)
 

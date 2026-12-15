@@ -125,6 +125,16 @@ export class UserSessionSysProxy {
     this.syncFromSnapshot(snap)
   }
 
+  public async readyForBackground(snapshot: StateSnapshot): Promise<boolean> {
+    if (process.platform !== 'win32') return true
+    await this.queue
+    if (this.shuttingDown || this.activeChild || !this.hasConfirmed) return false
+    const expected = snapshot.settings.systemProxyEnabled
+      ? `127.0.0.1:${snapshot.settings.mixedPort}|${extractDirectBypassArg(snapshot.rules)}`
+      : null
+    return this.confirmedKey === expected
+  }
+
   public clearSync(): void {
     if (process.platform !== 'win32') return
     this.shuttingDown = true

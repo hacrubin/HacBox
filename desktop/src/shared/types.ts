@@ -150,6 +150,7 @@ export interface ProxyConfig {
   ovpnLocalAddresses?: string[]
   ovpnMtu?: number
   serverDns?: string
+  serverDnsFallbacks?: string[]
   rawSingBoxJson?: string
   detourRef?: string
   chainHops?: string[]
@@ -331,6 +332,9 @@ export interface AppSettings {
   overrideJson?: string
   launchAtLogin: boolean
   startMinimized: boolean
+  autoLightweight?: boolean
+  lightweightMode?: 'TRAY' | 'CORE'
+  lightweightDelaySec?: number
   closeToTray: boolean
   autoConnect: boolean
   syncProvider: 'NONE' | 'WEBDAV'

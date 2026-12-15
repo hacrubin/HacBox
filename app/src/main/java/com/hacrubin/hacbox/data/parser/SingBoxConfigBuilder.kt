@@ -100,7 +100,7 @@ object SingBoxConfigBuilder {
             add("mixed-in")
         }
         val nodeDnsMap = if (!isDirectOnly && config.serverDns.isNotBlank() && !isIpLiteral(config.server)) {
-            mapOf("dns-node" to config.serverDns)
+            mapOf("dns-node" to config.nodeDnsResolvers())
         } else {
             emptyMap()
         }
@@ -295,7 +295,7 @@ object SingBoxConfigBuilder {
         val isOpenConnect = config.protocol == ProxyProtocol.OPENCONNECT
         val isEndpoint = isWireGuard || isOpenVpn || isOpenConnect
         val nodeDnsMap = if (config.serverDns.isNotBlank() && !isIpLiteral(config.server)) {
-            mapOf("dns-node" to config.serverDns)
+            mapOf("dns-node" to config.nodeDnsResolvers())
         } else {
             emptyMap()
         }
@@ -364,16 +364,16 @@ object SingBoxConfigBuilder {
                 cfg.protocol == ProxyProtocol.OPENCONNECT
         }
 
-        val dnsUrlToTag = linkedMapOf<String, String>()
+        val dnsUrlToTag = linkedMapOf<List<String>, String>()
         entries.forEach { (_, cfg) ->
-            val dnsAddr = cfg.serverDns.trim()
+            val dnsAddr = cfg.nodeDnsResolvers()
             if (dnsAddr.isNotEmpty() && !isIpLiteral(cfg.server)) {
                 dnsUrlToTag.getOrPut(dnsAddr) { "dns-node-${dnsUrlToTag.size}" }
             }
         }
         val extraNodeDns = dnsUrlToTag.entries.associate { (url, tag) -> tag to url }
         fun nodeDnsTag(cfg: ProxyConfig): String? =
-            dnsUrlToTag[cfg.serverDns.trim()]?.takeUnless { isIpLiteral(cfg.server) }
+            dnsUrlToTag[cfg.nodeDnsResolvers()]?.takeUnless { isIpLiteral(cfg.server) }
 
         val root = buildJsonObject {
             putJsonObject("log") {
@@ -424,7 +424,7 @@ object SingBoxConfigBuilder {
         rules: List<RoutingRuleEntity>,
         includeRemote: Boolean,
         availableRuleSets: Set<String> = emptySet(),
-        extraNodeDnsServers: Map<String, String> = emptyMap(),
+        extraNodeDnsServers: Map<String, List<String>> = emptyMap(),
         suppressHttpsSvcb: Boolean = false,
         enableOptimistic: Boolean = false,
         remoteDetourTag: String = "proxy",
@@ -463,8 +463,22 @@ object SingBoxConfigBuilder {
                 // before they reach `dns-fakeip` / `dns-remote`.
                 add(parseDnsServer(settings.directDns, "dns-direct-eval", detour = null))
             }
-            extraNodeDnsServers.forEach { (tag, serverUrl) ->
-                add(parseDnsServer(serverUrl, tag, detour = null, bootstrapResolver = NODE_DEFAULT_DNS_TAG))
+            extraNodeDnsServers.forEach { (tag, addresses) ->
+                if (addresses.isEmpty()) return@forEach
+                if (addresses.size == 1) {
+                    add(parseDnsServer(addresses.first(), tag, detour = null, bootstrapResolver = NODE_DEFAULT_DNS_TAG))
+                } else {
+                    val members = addresses.mapIndexed { index, address ->
+                        val member = "$tag-doh-$index"
+                        add(parseDnsServer(address, member, detour = null, bootstrapResolver = NODE_DEFAULT_DNS_TAG))
+                        member
+                    }
+                    addJsonObject {
+                        put("type", "hacbox-doh-fallback")
+                        put("tag", tag)
+                        putJsonArray("servers") { members.forEach { add(it) } }
+                    }
+                }
             }
             addJsonObject {
                 put("type", "local")

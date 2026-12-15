@@ -26,6 +26,7 @@ interface TextEditorState {
   mono?: boolean
   type?: string
   placeholder?: string
+  validate?: (val: string) => string | undefined
   onApply: (val: string) => void
 }
 
@@ -49,6 +50,7 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   )
   const [privBusy, setPrivBusy] = useState(false)
   const [textEditor, setTextEditor] = useState<TextEditorState | null>(null)
+  const editorError = textEditor?.validate?.(textEditor.value)
   const [previewJson, setPreviewJson] = useState<string | null>(null)
   const [importOpen, setImportOpen] = useState(false)
   const [importRaw, setImportRaw] = useState('')
@@ -240,6 +242,51 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             checked={settings.startMinimized}
             onChange={(v) => void updateSettings({ startMinimized: v }, false)}
           />
+          <PrismHairlineDivider startIndent={52} />
+          <PrismSwitchRow
+            glyph="Tune"
+            title={strings.autoLightweightLabel}
+            checked={Boolean(settings.autoLightweight)}
+            onChange={(v) => void updateSettings({ autoLightweight: v }, false)}
+          />
+          {settings.autoLightweight && (
+            <div className="px-3 pb-3">
+              <div className="rounded-[16px] overflow-hidden" style={{ backgroundColor: 'var(--hb-block)' }}>
+                <PrismSettingRow
+                  title={strings.lightweightModeLabel}
+                  trailing={
+                    <PrismSegmentedControl
+                      variant="inset"
+                      value={settings.lightweightMode === 'CORE' ? 'CORE' : 'TRAY'}
+                      options={[
+                        { value: 'TRAY', label: strings.lightweightTray, hint: strings.lightweightTrayHint },
+                        { value: 'CORE', label: strings.lightweightCore, hint: strings.lightweightCoreHint }
+                      ]}
+                      onChange={(v) => void updateSettings({ lightweightMode: v === 'CORE' ? 'CORE' : 'TRAY' }, false)}
+                    />
+                  }
+                />
+                <PrismHairlineDivider startIndent={18} />
+                <PrismSettingRow
+                  title={strings.lightweightDelayLabel}
+                  valueText={`${settings.lightweightDelaySec || 60}s`}
+                  onClick={() =>
+                    setTextEditor({
+                      title: strings.lightweightDelayLabel,
+                      value: String(settings.lightweightDelaySec || 60),
+                      type: 'number',
+                      mono: true,
+                      validate: (v) =>
+                        /^\d+$/.test(v) && Number(v) >= 1 && Number(v) <= 3600
+                          ? undefined
+                          : strings.lightweightDelayRange,
+                      onApply: (v) => void updateSettings({ lightweightDelaySec: Number(v) }, false)
+                    })
+                  }
+                />
+              </div>
+            </div>
+          )}
           {privilege && (
             <>
               <PrismHairlineDivider startIndent={52} />
@@ -599,6 +646,7 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             className="space-y-4"
             onSubmit={(e) => {
               e.preventDefault()
+              if (editorError) return
               textEditor.onApply(textEditor.value)
               setTextEditor(null)
             }}
@@ -610,11 +658,16 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
               placeholder={textEditor.placeholder}
               onChange={(v) => setTextEditor({ ...textEditor, value: v })}
             />
+            {editorError && (
+              <div role="alert" className="text-[12.5px] pl-1" style={{ color: 'var(--hb-red)' }}>
+                {editorError}
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <PrismPillButton variant="ghost" onClick={() => setTextEditor(null)}>
                 {strings.cancel}
               </PrismPillButton>
-              <PrismPillButton type="submit" variant="primary">
+              <PrismPillButton type="submit" variant="primary" disabled={!!editorError}>
                 {strings.save}
               </PrismPillButton>
             </div>
