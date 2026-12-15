@@ -18,12 +18,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -95,6 +97,8 @@ fun ConnectionsScreen(
         }
     }
 
+    val listState = rememberLazyListState()
+    val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
     val headerHazeState = remember { HazeState() }
     val density = LocalDensity.current
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -133,6 +137,7 @@ fun ConnectionsScreen(
             } else {
                 val cardShape = RoundedCornerShape(20.dp)
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .fillMaxSize()
                         .prismVerticalOverscroll(),
@@ -222,6 +227,7 @@ fun ConnectionsScreen(
         PrismSecondaryHeader(
             title = strings.connectionsWithCount(filtered.size),
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             onHeaderHeightChanged = { headerHeightPx = it },

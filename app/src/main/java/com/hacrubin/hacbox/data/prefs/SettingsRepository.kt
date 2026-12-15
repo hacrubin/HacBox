@@ -38,6 +38,7 @@ class SettingsRepository(private val context: Context) {
         val SERVICE_MODE = stringPreferencesKey("service_mode")
         val MIXED_PORT = intPreferencesKey("mixed_port")
         val CONTROLLER_ENABLED = booleanPreferencesKey("controller_enabled")
+        val CONTROLLER_HOST = stringPreferencesKey("controller_host")
         val CONTROLLER_PORT = intPreferencesKey("controller_port")
         val CONTROLLER_SECRET = stringPreferencesKey("controller_secret")
         val CONTROLLER_PANEL_URL = stringPreferencesKey("controller_panel_url")
@@ -134,6 +135,8 @@ class SettingsRepository(private val context: Context) {
             mixedPort = prefs[Keys.MIXED_PORT] ?: 2080,
             externalController = ExternalControllerSettings(
                 enabled = controller[Keys.CONTROLLER_ENABLED] ?: false,
+                host = ExternalControllerSettings.normalizeHost(controller[Keys.CONTROLLER_HOST].orEmpty())
+                    ?: ExternalControllerSettings.DEFAULT_HOST,
                 port = controller[Keys.CONTROLLER_PORT] ?: 9090,
                 secret = controller[Keys.CONTROLLER_SECRET].orEmpty(),
                 panelUrl = controller[Keys.CONTROLLER_PANEL_URL] ?: ExternalControllerSettings.DEFAULT_PANEL,
@@ -234,6 +237,7 @@ class SettingsRepository(private val context: Context) {
         if (controller != previous.externalController) {
             controllerStore.edit { prefs ->
                 prefs[Keys.CONTROLLER_ENABLED] = controller.enabled
+                prefs[Keys.CONTROLLER_HOST] = controller.effectiveHost
                 prefs[Keys.CONTROLLER_PORT] = controller.port
                 prefs[Keys.CONTROLLER_SECRET] = controller.secret
                 prefs[Keys.CONTROLLER_PANEL_URL] = controller.panelUrl

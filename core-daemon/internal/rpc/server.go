@@ -969,11 +969,13 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 	if rev == 0 {
 		rev = 1
 	}
+	activeClashHost := ""
 	activeClashPort := 0
 	activeNativePort := 0
 	nativeDashReady := false
 	if s.state == model.StateRunning {
 		if s.activeController.Enabled {
+			activeClashHost = s.activeController.EffectiveHost()
 			activeClashPort = s.activeController.Port
 		}
 		if s.activeController.Native.Enabled {
@@ -999,6 +1001,7 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 		SingBoxVersion:       engine.SingBoxVersion(),
 		RunningAsService:     elevate.IsRunningAsService(),
 		PrivilegeAvailable:   priv.TunReady,
+		ActiveClashHost:      activeClashHost,
 		ActiveClashPort:      activeClashPort,
 		ActiveNativePort:     activeNativePort,
 		NativeDashboardReady: nativeDashReady,
@@ -1055,12 +1058,23 @@ func (s *Server) startCore() error {
 	return s.startCoreLocked()
 }
 
+type startCoreOptions struct {
+	allowControllerFallback bool
+	keepClashDegraded       bool
+	keepNativeDegraded      bool
+	preservedWarning        string
+}
+
 func (s *Server) startCoreLocked() error {
-	return s.startCoreWithConfigLocked(nil)
+	return s.startCoreWithOptionsLocked(nil, startCoreOptions{allowControllerFallback: true})
 }
 
 // A template reload must start the exact config validated against the staged groups.
 func (s *Server) startCoreWithConfigLocked(built *config.RuntimeBuildOutput) error {
+	return s.startCoreWithOptionsLocked(built, startCoreOptions{allowControllerFallback: true})
+}
+
+func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, opts startCoreOptions) error {
 	s.runtimeGen++
 	ownerGen := s.runtimeGen
 	s.deviceSuspended = false
@@ -1147,6 +1161,16 @@ func (s *Server) startCoreWithConfigLocked(built *config.RuntimeBuildOutput) err
 	}
 
 	effectiveController := settings.ExternalController
+	effectiveController.SuppressCustom = false
+	effectiveController.Native.SuppressCustom = false
+	if opts.keepClashDegraded && effectiveController.Enabled {
+		effectiveController.Enabled = false
+		effectiveController.SuppressCustom = true
+	}
+	if opts.keepNativeDegraded && effectiveController.Native.Enabled {
+		effectiveController.Native.Enabled = false
+		effectiveController.Native.SuppressCustom = true
+	}
 	nativeDashReady := false
 	if effectiveController.Native.Enabled && effectiveController.Native.Dashboard {
 		workDir := filepath.Join(s.dataDir, "runtime")
@@ -1161,8 +1185,43 @@ func (s *Server) startCoreWithConfigLocked(built *config.RuntimeBuildOutput) err
 			s.engine.LogHub().AppendSystem(3, "sing-box dashboard assets missing or incomplete; disabling built-in dashboard for this session")
 		}
 	}
-	if err := s.engine.StartWithController(built.ConfigJSON, effectiveController); err != nil {
-		err = tagControllerBindError(err, effectiveController)
+	controllerWarning := ""
+	if opts.keepClashDegraded || opts.keepNativeDegraded {
+		controllerWarning = opts.preservedWarning
+	}
+	startErr := s.engine.StartWithController(built.ConfigJSON, effectiveController)
+	if startErr != nil && opts.allowControllerFallback && (effectiveController.Enabled || effectiveController.Native.Enabled) {
+		firstMsg := startErr.Error()
+		hadClash := effectiveController.Enabled
+		hadNative := effectiveController.Native.Enabled
+		for _, candidate := range controller.BuildFallbackPlan(effectiveController, firstMsg) {
+			s.engine.LogHub().AppendSystem(3, fmt.Sprintf(
+				"external controller start failed (%s); retrying with clash=%t, native=%t",
+				firstMsg, candidate.Enabled, candidate.Native.Enabled,
+			))
+			if retryErr := s.engine.StartWithController(built.ConfigJSON, candidate); retryErr == nil {
+				effectiveController = candidate
+				if !candidate.Native.Enabled || !candidate.Native.Dashboard {
+					nativeDashReady = false
+				}
+				clashDropped := hadClash && !candidate.Enabled
+				nativeDropped := hadNative && !candidate.Native.Enabled
+				switch {
+				case clashDropped && !nativeDropped:
+					controllerWarning = "Clash API disabled for this session: " + firstMsg
+				case nativeDropped && !clashDropped:
+					controllerWarning = "sing-box API disabled for this session: " + firstMsg
+				default:
+					controllerWarning = "External API disabled for this session: " + firstMsg
+				}
+				s.engine.LogHub().AppendSystem(3, controllerWarning)
+				startErr = nil
+				break
+			}
+		}
+	}
+	if startErr != nil {
+		err := tagControllerBindError(startErr, effectiveController)
 		s.state = model.StateStopped
 		s.activeController = controller.Settings{}
 		s.activeNativeDashReady = false
@@ -1218,6 +1277,7 @@ func (s *Server) startCoreWithConfigLocked(built *config.RuntimeBuildOutput) err
 	s.activeConfigJSON = built.ConfigJSON
 	s.activeController = effectiveController
 	s.activeNativeDashReady = nativeDashReady
+	s.lastError = controllerWarning
 	s.controllerEpoch++
 	s.activeWinBridge = useWinBridge
 	s.activeSysProxy = settings.SystemProxyEnabled
@@ -1300,6 +1360,17 @@ func (s *Server) reloadCoreIfRunning() error {
 	return s.startCoreLocked()
 }
 
+func isAddrNotAvailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "cannot assign requested address") ||
+		strings.Contains(msg, "can't assign requested address") ||
+		strings.Contains(msg, "requested address is not valid") ||
+		strings.Contains(msg, "addrnotavail")
+}
+
 // A different process may claim the port after we probe it. Keep the old
 // listener settings and proxy available if the new controller cannot start.
 func tagControllerBindError(err error, next controller.Settings) error {
@@ -1307,7 +1378,9 @@ func tagControllerBindError(err error, next controller.Settings) error {
 		return nil
 	}
 	msg := strings.ToLower(err.Error())
-	isBind := strings.Contains(msg, "bind:") ||
+	addrUnavailable := isAddrNotAvailableError(err)
+	isBind := addrUnavailable ||
+		strings.Contains(msg, "bind:") ||
 		strings.Contains(msg, "address already in use") ||
 		strings.Contains(msg, "only one usage of each socket address")
 	if !isBind {
@@ -1316,10 +1389,16 @@ func tagControllerBindError(err error, next controller.Settings) error {
 	if next.Enabled && (strings.Contains(msg, strings.ToLower(next.Address())) ||
 		strings.Contains(msg, "external controller") ||
 		strings.Contains(msg, "clash")) {
+		if addrUnavailable {
+			return fmt.Errorf("controller_host_unavailable:clash:%s: %w", next.EffectiveHost(), err)
+		}
 		return fmt.Errorf("controller_port_busy:clash:%d: %w", next.Port, err)
 	}
 	if next.Native.Enabled && (strings.Contains(msg, strings.ToLower(next.Native.Address())) ||
 		strings.Contains(msg, "service/api")) {
+		if addrUnavailable {
+			return fmt.Errorf("controller_host_unavailable:native:%s: %w", controller.DefaultHost, err)
+		}
 		return fmt.Errorf("controller_port_busy:native:%d: %w", next.Native.Port, err)
 	}
 	return err
@@ -1461,8 +1540,28 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 	if s.state != model.StateRunning {
 		return nil
 	}
+	clashChanged := next.ExternalController.Enabled != previous.ExternalController.Enabled ||
+		next.ExternalController.EffectiveHost() != previous.ExternalController.EffectiveHost() ||
+		next.ExternalController.Port != previous.ExternalController.Port ||
+		next.ExternalController.Secret != previous.ExternalController.Secret ||
+		next.ExternalController.PanelURL != previous.ExternalController.PanelURL
+	nativeChanged := next.ExternalController.Native != previous.ExternalController.Native
+	// Keep any untouched controller that is already degraded in this session degraded across
+	// unrelated setting reloads (e.g. Sniff, DNS, or enabling the other API), while still
+	// strictly validating and rolling back any controller the user actively edited.
+	keepClashDegraded := !clashChanged && previous.ExternalController.Enabled && !s.activeController.Enabled
+	keepNativeDegraded := !nativeChanged && previous.ExternalController.Native.Enabled && !s.activeController.Native.Enabled
+	preservedWarning := ""
+	if keepClashDegraded || keepNativeDegraded {
+		preservedWarning = s.lastError
+	}
 	s.resetRecoveryCycleLocked()
-	startErr := s.startCoreLocked()
+	startErr := s.startCoreWithOptionsLocked(nil, startCoreOptions{
+		allowControllerFallback: false,
+		keepClashDegraded:       keepClashDegraded,
+		keepNativeDegraded:      keepNativeDegraded,
+		preservedWarning:        preservedWarning,
+	})
 	if startErr == nil {
 		return nil
 	}
@@ -1741,6 +1840,11 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			// Older clients know only the flat Clash API settings.
 			external.Native = prev.ExternalController.Native
 		}
+		if normHost, err := controller.NormalizeHost(external.Host); err == nil {
+			external.Host = normHost
+		}
+		external.SuppressCustom = false
+		external.Native.SuppressCustom = false
 		candidate.ExternalController = external
 		if err := external.Validate(candidate.MixedPort); err != nil {
 			return nil, err
@@ -1754,6 +1858,7 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 
 		ctrlChanged := external != prev.ExternalController
 		clashChanged := external.Enabled != prev.ExternalController.Enabled ||
+			external.EffectiveHost() != prev.ExternalController.EffectiveHost() ||
 			external.Port != prev.ExternalController.Port ||
 			external.Secret != prev.ExternalController.Secret ||
 			external.PanelURL != prev.ExternalController.PanelURL
@@ -1801,35 +1906,46 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		}
 
 		if ctrlChanged || overrideOrPolicyChanged || (isRunning && p.ReloadIfRun && (external.Enabled || external.Native.Enabled)) {
+			clashDegraded := isRunning && prev.ExternalController.Enabled && !activeCtrl.Enabled
+			nativeDegraded := isRunning && prev.ExternalController.Native.Enabled && !activeCtrl.Native.Enabled
 			type targetPort struct {
 				kind     string
 				isNative bool
+				host     string
 				port     int
 				addr     string
 				changed  bool
+				degraded bool
 			}
 			var targets []targetPort
 			if external.Enabled {
 				targets = append(targets, targetPort{
 					kind:     "clash",
 					isNative: false,
+					host:     external.EffectiveHost(),
 					port:     external.Port,
 					addr:     external.Address(),
 					changed:  clashChanged,
+					degraded: clashDegraded,
 				})
 			}
 			if external.Native.Enabled {
 				targets = append(targets, targetPort{
 					kind:     "native",
 					isNative: true,
+					host:     controller.DefaultHost,
 					port:     external.Native.Port,
 					addr:     external.Native.Address(),
 					changed:  nativeChanged,
+					degraded: nativeDegraded,
 				})
 			}
 			for _, t := range targets {
 				if isRunning {
-					if controller.IsLoopbackTCPPortHeldBySameKind(runningCfg, activeCtrl, t.port, t.isNative) {
+					if !t.changed && t.degraded {
+						continue
+					}
+					if controller.IsTCPPortHeldByRunningCore(runningCfg, activeCtrl, t.host, t.port) {
 						continue
 					}
 					if !t.changed && !p.ReloadIfRun {
@@ -1841,8 +1957,11 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 						continue
 					}
 				}
-				listener, err := net.Listen("tcp4", t.addr)
+				listener, err := net.Listen(controller.ProbeNetwork(t.host), t.addr)
 				if err != nil {
+					if isAddrNotAvailableError(err) {
+						return nil, fmt.Errorf("controller_host_unavailable:%s:%s: external controller: %w", t.kind, t.host, err)
+					}
 					return nil, fmt.Errorf("controller_port_busy:%s:%d: external controller: %w", t.kind, t.port, err)
 				}
 				_ = listener.Close()

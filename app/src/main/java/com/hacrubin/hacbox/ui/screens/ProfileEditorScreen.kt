@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -26,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -407,6 +409,9 @@ fun ProfileEditorScreen(
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
+    val listState = rememberLazyListState()
+    val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -419,6 +424,7 @@ fun ProfileEditorScreen(
                 .hazeSource(state = headerHazeState),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .imePadding()
@@ -1174,6 +1180,7 @@ fun ProfileEditorScreen(
         PrismSecondaryHeader(
             title = if (initialId == 0L) strings.newNodeTitle else strings.editNodeTitle,
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {

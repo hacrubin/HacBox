@@ -1,9 +1,10 @@
 package com.hacrubin.hacbox.ui.components
 
 import android.os.SystemClock
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
@@ -11,6 +12,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -41,9 +43,9 @@ import kotlin.math.sqrt
 object PrismOverscrollPhysics {
     const val DragDampingFactor = 0.4f // 2f / 5f
     const val OverFlingMaxRatio = 0.3731f
-    const val SpringBackStiffness = 209.93f
+    const val SpringBackStiffness = 260f
     const val MinOverFlingVelocityPxPerSec = 320f
-    const val MaxOverFlingPeakRatio = 0.14f
+    const val MaxOverFlingPeakRatio = 0.12f
 
     val SpringBackSpec = spring<Float>(
         dampingRatio = Spring.DampingRatioNoBouncy,
@@ -152,7 +154,7 @@ fun Modifier.prismVerticalOverscroll(
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     val hapticThresholdPx = with(LocalDensity.current) { 4.dp.toPx() }
-    val overscrollOffset = remember { Animatable(0f) }
+    val overscrollOffset = remember { mutableFloatStateOf(0f) }
     val stateHolder = remember {
         object {
             var viewportHeightPx: Float = 1600f
@@ -165,40 +167,47 @@ fun Modifier.prismVerticalOverscroll(
         val now = SystemClock.uptimeMillis()
         if (now - stateHolder.lastHapticTimeMs >= 180L) {
             stateHolder.lastHapticTimeMs = now
-            HacHaptics.overscrollEdge(view)
+            // Post past the active Choreographer draw frame so vibrator IPC never stalls impact rebound.
+            view.post { HacHaptics.overscrollEdge(view) }
         }
     }
 
     fun snapOffsetSync(target: Float) {
         stateHolder.reboundJob?.cancel()
         stateHolder.reboundJob = null
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            overscrollOffset.snapTo(target)
-        }
+        overscrollOffset.floatValue = target
     }
 
     fun launchRebound(initialVelocity: Float = 0f) {
         stateHolder.reboundJob?.cancel()
-        stateHolder.reboundJob = scope.launch {
+        var job: Job? = null
+        job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                overscrollOffset.animateTo(
+                animate(
+                    initialValue = overscrollOffset.floatValue,
                     targetValue = 0f,
-                    animationSpec = PrismOverscrollPhysics.SpringBackSpec,
                     initialVelocity = initialVelocity,
-                )
+                    animationSpec = PrismOverscrollPhysics.SpringBackSpec,
+                ) { value, _ ->
+                    overscrollOffset.floatValue = value
+                }
             } finally {
-                if (abs(overscrollOffset.value) < 0.5f && !overscrollOffset.isRunning) {
-                    overscrollOffset.snapTo(0f)
+                if (stateHolder.reboundJob == job) {
+                    if (abs(overscrollOffset.floatValue) < 0.5f) {
+                        overscrollOffset.floatValue = 0f
+                    }
+                    stateHolder.reboundJob = null
                 }
             }
         }
+        stateHolder.reboundJob = job
     }
 
     val connection = remember(scope, view, hapticThresholdPx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
-                val current = overscrollOffset.value
+                val current = overscrollOffset.floatValue
                 if (abs(current) <= 0.01f || available.y == 0f) return Offset.Zero
 
                 val (next, consumedY) = PrismOverscrollPhysics.applyDragDelta(
@@ -218,7 +227,7 @@ fun Modifier.prismVerticalOverscroll(
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
                 if (available.y == 0f) return Offset.Zero
 
-                val current = overscrollOffset.value
+                val current = overscrollOffset.floatValue
                 val damped = PrismOverscrollPhysics.calcRealOverScrollDist(
                     deltaPx = available.y,
                     currentOffsetPx = current,
@@ -231,7 +240,7 @@ fun Modifier.prismVerticalOverscroll(
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
-                val current = overscrollOffset.value
+                val current = overscrollOffset.floatValue
                 if (abs(current) > 0.5f) {
                     // Trigger tactile edge bounce feedback on release from overscroll
                     if (abs(current) >= hapticThresholdPx) {
@@ -253,7 +262,7 @@ fun Modifier.prismVerticalOverscroll(
             }
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                val current = overscrollOffset.value
+                val current = overscrollOffset.floatValue
                 if (abs(current) > 0.5f) {
                     if (stateHolder.reboundJob?.isActive != true) {
                         if (abs(current) >= hapticThresholdPx) {
@@ -289,7 +298,7 @@ fun Modifier.prismVerticalOverscroll(
             awaitPointerEventScope {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Final)
-                    val current = overscrollOffset.value
+                    val current = overscrollOffset.floatValue
                     if (event.changes.none { it.pressed } &&
                         abs(current) > 0.5f &&
                         stateHolder.reboundJob?.isActive != true
@@ -303,7 +312,7 @@ fun Modifier.prismVerticalOverscroll(
             }
         }
         .drawWithContent {
-            val dy = overscrollOffset.value
+            val dy = overscrollOffset.floatValue
             if (abs(dy) > 0.1f) {
                 translate(top = dy) {
                     this@drawWithContent.drawContent()
@@ -312,4 +321,8 @@ fun Modifier.prismVerticalOverscroll(
                 drawContent()
             }
         }
+        // Isolate the scrollable container in its own hardware RenderNode (identity transform so
+        // touch coordinates never shift) so 120Hz overscroll rebound replays a cached RenderNode
+        // instead of re-recording every child card's Skia display list.
+        .graphicsLayer()
 }

@@ -121,6 +121,7 @@ interface AppStoreState {
   ) => Promise<{
     ok: boolean
     busyPort?: boolean
+    hostUnavailable?: boolean
     busyKind?: 'clash' | 'native'
     busyPortNum?: number
     error?: string
@@ -852,13 +853,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const busyMatch = patch.externalController
         ? message.match(/controller_port_busy:(clash|native):(\d+)/i)
         : null
+      const hostUnavailableMatch = patch.externalController
+        ? message.match(/controller_host_unavailable:(clash|native):([^\s:]+(?::[^\s:]+)*)/i)
+        : null
       const busy = Boolean(busyMatch)
-      const busyKind = busyMatch ? (busyMatch[1].toLowerCase() as 'clash' | 'native') : undefined
+      const hostUnavailable = Boolean(hostUnavailableMatch)
+      const busyKind = busyMatch
+        ? (busyMatch[1].toLowerCase() as 'clash' | 'native')
+        : hostUnavailableMatch
+          ? (hostUnavailableMatch[1].toLowerCase() as 'clash' | 'native')
+          : undefined
       const busyPortNum = busyMatch ? Number(busyMatch[2]) : undefined
-      get().toast(busy ? resolveStrings(current.language).controllerBusy : message, 'error')
+      const toastMsg = hostUnavailable
+        ? resolveStrings(current.language).controllerHostUnavailable
+        : busy
+          ? resolveStrings(current.language).controllerBusy
+          : message
+      get().toast(toastMsg, 'error')
       const snap = await window.hacbox.rpc<StateSnapshot>('state/get').catch(() => null)
       if (snap) get().applySnapshot(snap)
-      return { ok: false, busyPort: busy, busyKind, busyPortNum, error: message }
+      return { ok: false, busyPort: busy, hostUnavailable, busyKind, busyPortNum, error: message }
     }
   },
 

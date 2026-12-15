@@ -54,6 +54,7 @@ export type HacGlyph =
   | 'QrCode'
   | 'Gallery'
   | 'Sidebar'
+  | 'Monitor'
   | 'Eye'
   | 'EyeOff'
 
@@ -521,6 +522,22 @@ export const HacIcon: React.FC<{
             {RRect(3.6, 4.6, 16.8, 14.8, 3.2, false)}
             <circle cx="8.6" cy="9.4" r="1.55" fill={color} />
             <path d="M4.6 17L9.4 12.6L12.6 15.4L15.6 11.8L19.6 16.6" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+          </>
+        )
+      case 'Monitor':
+        return (
+          <>
+            {RRect(2.8, 3.8, 18.4, 12.6, 3.2)}
+            <path
+              d="M6.6 10.6H9.1L10.6 7.8L12.7 13.0L14.3 9.8H17.4"
+              fill="none"
+              stroke={filled ? 'var(--hb-card)' : color}
+              strokeWidth={1.85}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <line x1="9.2" y1="20.0" x2="14.8" y2="20.0" stroke={color} strokeWidth={sw} strokeLinecap="round" />
+            <line x1="12.0" y1="16.4" x2="12.0" y2="20.0" stroke={color} strokeWidth={sw} strokeLinecap="round" />
           </>
         )
       case 'Eye':

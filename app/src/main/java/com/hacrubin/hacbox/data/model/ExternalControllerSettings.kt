@@ -24,6 +24,7 @@ import kotlinx.serialization.json.intOrNull
 @Immutable
 data class ActiveControllerStatus(
     val clashActive: Boolean = false,
+    val clashHost: String = "",
     val clashPort: Int = 0,
     val clashPanelOrigin: String = "",
     val nativeActive: Boolean = false,
@@ -43,6 +44,7 @@ enum class ControllerEndpointKind {
 data class ControllerExpectation(
     val kind: ControllerEndpointKind,
     val port: Int,
+    val host: String? = null,
     val panelOrigin: String? = null,
     val requireDashboard: Boolean = false,
 )
@@ -69,6 +71,7 @@ fun evaluateControllerReloadOutcome(
         ControllerEndpointKind.CLASH ->
             status.clashActive &&
                 status.clashPort == expectation.port &&
+                (expectation.host == null || status.clashHost == expectation.host) &&
                 (expectation.panelOrigin == null || status.clashPanelOrigin == expectation.panelOrigin)
         ControllerEndpointKind.NATIVE ->
             status.nativeActive &&
@@ -111,12 +114,16 @@ suspend fun awaitControllerReloadOutcome(
 @Serializable
 data class ExternalControllerSettings(
     val enabled: Boolean = false,
+    val host: String = DEFAULT_HOST,
     val port: Int = 9090,
     val secret: String = "",
     val panelUrl: String = DEFAULT_PANEL,
     val native: NativeApiSettings = NativeApiSettings(),
+    val suppressCustom: Boolean = false,
 ) {
-    val address: String get() = "127.0.0.1:$port"
+    val effectiveHost: String get() = normalizeHost(host) ?: DEFAULT_HOST
+    val address: String get() = formatHostPort(effectiveHost, port)
+    val localOrigin: String get() = localOriginFor(effectiveHost, port)
     val hasAnyEnabled: Boolean get() = enabled || native.enabled
 
     fun usesPort(value: Int): Boolean =
@@ -127,11 +134,12 @@ data class ExternalControllerSettings(
 
     /**
      * Disables only endpoints that collide with [mixedPort] or with each other,
-     * preserving saved secrets, ports, and panel URLs.
+     * preserving saved secrets, hosts, ports, and panel URLs.
      */
     fun withoutConflictingPort(mixedPort: Int): ExternalControllerSettings {
         val clashOk = !enabled || (
-            port in 1024..65535 &&
+            normalizeHost(host) != null &&
+                port in 1024..65535 &&
                 port != mixedPort &&
                 isValidSecret(secret) &&
                 isValidPanelUrl(panelUrl)
@@ -140,7 +148,7 @@ data class ExternalControllerSettings(
         val nativeOk = !native.enabled || (
             native.port in 1024..65535 &&
                 native.port != mixedPort &&
-                !(nextClashEnabled && native.port == port) &&
+                !(nextClashEnabled && native.port == port && listenAddrOverlapsLoopbackV4(effectiveHost, true)) &&
                 isValidSecret(native.secret)
             )
         return copy(
@@ -150,6 +158,7 @@ data class ExternalControllerSettings(
     }
 
     companion object {
+        const val DEFAULT_HOST = "127.0.0.1"
         const val DEFAULT_PANEL = "https://d.metacubex.one"
         const val DASHBOARD_PATH = "sb-dashboard"
 
@@ -176,6 +185,59 @@ data class ExternalControllerSettings(
             .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 
         fun isValidSecret(value: String): Boolean = secretPattern.matches(value)
+
+        /**
+         * Validates and canonicalizes a Clash API listen host with exact parity against
+         * Go `controller.NormalizeHost` and Desktop `normalizeControllerHost`.
+         * Blank or `localhost` defaults to `127.0.0.1`; IPv4 and IPv6 literals (with or without
+         * brackets, no zone ID) are accepted; IPv4-mapped IPv6 addresses unmap to IPv4.
+         */
+        fun normalizeHost(raw: String): String? {
+            var trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.equals("localhost", ignoreCase = true)) {
+                return DEFAULT_HOST
+            }
+            var bracketed = false
+            if (trimmed.startsWith('[') || trimmed.endsWith(']')) {
+                if (trimmed.length < 3 || !trimmed.startsWith('[') || !trimmed.endsWith(']')) {
+                    return null
+                }
+                trimmed = trimmed.substring(1, trimmed.length - 1)
+                bracketed = true
+            }
+            if (':' in trimmed) {
+                val v6 = canonicalizeIpv6(trimmed) ?: return null
+                if (v6.startsWith("::ffff:")) {
+                    val tail = v6.removePrefix("::ffff:").split(':')
+                    if (tail.size == 2) {
+                        val hi = tail[0].toIntOrNull(16)
+                        val lo = tail[1].toIntOrNull(16)
+                        if (hi != null && lo != null) {
+                            return "${(hi shr 8) and 0xff}.${hi and 0xff}.${(lo shr 8) and 0xff}.${lo and 0xff}"
+                        }
+                    }
+                }
+                return v6
+            }
+            if (bracketed) return null
+            return if (isStrictIpv4(trimmed)) trimmed else null
+        }
+
+        fun formatHostPort(host: String, port: Int): String =
+            if (':' in host) "[$host]:$port" else "$host:$port"
+
+        fun localOriginFor(host: String, port: Int): String {
+            val effective = normalizeHost(host) ?: DEFAULT_HOST
+            val connectHost = when (effective) {
+                "0.0.0.0" -> DEFAULT_HOST
+                "::" -> "::1"
+                else -> effective
+            }
+            return "http://${formatHostPort(connectHost, port)}"
+        }
+
+        fun addressesOverlap(a: String, b: String): Boolean =
+            listenAddrOverlaps(a, true, b, true)
 
         fun isValidPanelUrl(value: String): Boolean =
             if (value.isEmpty()) true else canonicalPanelOrigin(value) != null
@@ -292,14 +354,20 @@ data class ExternalControllerSettings(
          * explicitly detected. Pure UDP inbounds on the same port number are allowed.
          * Never throws on malformed or unexpected JSON field types.
          */
-        fun overrideDeclaresSameKindPort(overrideJson: String, port: Int, isNative: Boolean): Boolean {
+        fun overrideDeclaresSameKindPort(
+            overrideJson: String,
+            port: Int,
+            isNative: Boolean,
+            host: String = DEFAULT_HOST,
+        ): Boolean {
             if (port !in 1..65535) return false
             val doc = extractConfigObject(overrideJson) ?: return false
             val listeners = collectDocTcpListeners(doc)
             return if (isNative) {
                 listeners.any { it.kind == "api_service" && it.port == port && listenAddrOverlapsLoopbackV4(it.addr, it.emptyMeansLoopback) }
             } else {
-                listeners.any { it.kind == "clash" && it.port == port && listenAddrOverlapsLoopbackV4(it.addr, it.emptyMeansLoopback) }
+                val targetHost = normalizeHost(host) ?: DEFAULT_HOST
+                listeners.any { it.kind == "clash" && it.port == port && listenAddrOverlaps(it.addr, it.emptyMeansLoopback, targetHost, true) }
             }
         }
 
@@ -391,7 +459,9 @@ data class ExternalControllerSettings(
             allowLan: Boolean,
             external: ExternalControllerSettings,
         ): String? {
-            if (external.enabled && external.native.enabled && external.port == external.native.port) {
+            if (external.enabled && external.native.enabled && external.port == external.native.port &&
+                listenAddrOverlapsLoopbackV4(external.effectiveHost, true)
+            ) {
                 return "controller_port_busy:clash:${external.port}: external controllers cannot share a port"
             }
             val rawListeners = ArrayList<DocTcpListener>()
@@ -421,7 +491,9 @@ data class ExternalControllerSettings(
             configJson: String,
             external: ExternalControllerSettings,
         ): String? {
-            if (external.enabled && external.native.enabled && external.port == external.native.port) {
+            if (external.enabled && external.native.enabled && external.port == external.native.port &&
+                listenAddrOverlapsLoopbackV4(external.effectiveHost, true)
+            ) {
                 return "controller_port_busy:clash:${external.port}: external controllers cannot share a port"
             }
             val doc = runCatching { lenientJson.parseToJsonElement(configJson) as? JsonObject }.getOrNull()
@@ -435,7 +507,7 @@ data class ExternalControllerSettings(
         ): String? {
             val effective = ArrayList<DocTcpListener>(rawListeners.size + 2)
             if (external.enabled) {
-                effective.add(DocTcpListener(kind = "clash", managed = true, addr = "127.0.0.1", emptyMeansLoopback = true, port = external.port))
+                effective.add(DocTcpListener(kind = "clash", managed = true, addr = external.effectiveHost, emptyMeansLoopback = true, port = external.port))
             }
             if (external.native.enabled) {
                 effective.add(DocTcpListener(kind = "native", managed = true, addr = "127.0.0.1", emptyMeansLoopback = true, port = external.native.port))
@@ -491,12 +563,22 @@ data class ExternalControllerSettings(
                 "invalid external" in msg
             if (!isControllerFailure) return emptyList()
 
-            val disableBoth = ExternalControllerSettings()
+            val disableBoth = initial.copy(
+                enabled = false,
+                suppressCustom = initial.enabled,
+                native = initial.native.copy(
+                    enabled = false,
+                    suppressCustom = initial.native.enabled,
+                ),
+            )
             if (initial.enabled && initial.native.enabled) {
-                val disableClashOnly = initial.copy(enabled = false)
-                val disableNativeOnly = initial.copy(native = initial.native.copy(enabled = false))
+                val disableClashOnly = initial.copy(enabled = false, suppressCustom = true)
+                val disableNativeOnly = initial.copy(
+                    native = initial.native.copy(enabled = false, suppressCustom = true),
+                )
                 val blamesClash = "external controller" in msg ||
                     "clash" in msg ||
+                    initial.address.lowercase() in msg ||
                     "127.0.0.1:${initial.port}" in msg
                 val blamesNative = "service/api" in msg ||
                     "127.0.0.1:${initial.native.port}" in msg
@@ -777,4 +859,5 @@ data class NativeApiSettings(
     val port: Int = 9091,
     val secret: String = "",
     val dashboard: Boolean = true,
+    val suppressCustom: Boolean = false,
 )

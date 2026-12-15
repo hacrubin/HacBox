@@ -254,11 +254,11 @@ export const DashboardPage: React.FC = () => {
 
   const qMeta = qualityMeta(egressIp?.quality)
   const typeLabel = ipTypeText(egressIp?.ipType)
-  const orgSummary = egressIp ? [egressIp.org, egressIp.asn].filter(Boolean).join(' · ') : ''
+  const orgSummary = egressIp ? (egressIp.org || egressIp.asn || '') : ''
   const locationText = egressIp
     ? [egressIp.country || egressIp.countryCode, egressIp.city]
         .filter((v, i, arr) => Boolean(v) && (i === 0 || v?.toLowerCase() !== arr[0]?.toLowerCase()))
-        .join(' · ')
+        .join(', ')
     : ''
 
   return (
@@ -324,16 +324,21 @@ export const DashboardPage: React.FC = () => {
                   <PulsingStatusDot active={isRunning} color={dotColor} />
                   <h2 className="text-[19px] font-semibold tracking-tight">{statusText}</h2>
                 </div>
-                <div className="mt-1 pl-6 text-[11.5px] hb-mono truncate" style={{ color: 'var(--hb-text-muted)' }}>
-                  {!isDirectMode && (
-                    isRunning
-                      ? `${intakeSummary} · `
-                      : activeIntakeLabels.length > 0
-                        ? `${isEnglish ? 'Preset' : '已预设'} ${intakeSummary} · `
-                        : ''
+                <div className="mt-1.5 pl-6 flex items-center gap-2 min-w-0">
+                  {isDirectMode ? (
+                    <TinyTagPill text={modeLabel} />
+                  ) : isRunning ? (
+                    <TinyTagPill text={intakeSummary} />
+                  ) : activeIntakeLabels.length > 0 ? (
+                    <TinyTagPill text={intakeSummary} />
+                  ) : (
+                    <TinyTagPill text={modeLabel} />
                   )}
-                  {modeLabel}
-                  {isRunning ? ` · ${formatDuration(elapsedMs)}` : ''}
+                  {isRunning && (
+                    <span className="text-[11.5px] hb-mono tabular-nums" style={{ color: 'var(--hb-text-muted)' }}>
+                      {formatDuration(elapsedMs)}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -615,12 +620,22 @@ export const DashboardPage: React.FC = () => {
                           </div>
                           <div className="min-w-0 flex-1">
                             <div className="text-[14px] font-semibold truncate">{selectedProfile.name}</div>
-                            <div className="text-[11px] hb-mono truncate mt-0.5" style={{ color: 'var(--hb-text-muted)' }}>
-                              {selectedProfile.protocol === 'CHAIN'
-                                ? isEnglish
-                                  ? `CHAIN · ${(selectedProfile.config.chainHops || []).length} hops`
-                                  : `CHAIN · ${(selectedProfile.config.chainHops || []).length} 跳`
-                                : `${protocolShortTag(selectedProfile.protocol)} · ${selectedProfile.config.server}:${selectedProfile.config.serverPort}`}
+                            <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                              <span
+                                className="px-1.5 py-[1px] rounded-[5px] text-[10px] font-semibold hb-mono shrink-0"
+                                style={{ backgroundColor: 'var(--hb-block)', color: 'var(--hb-text-muted)' }}
+                              >
+                                {selectedProfile.protocol === 'CHAIN'
+                                  ? 'CHAIN'
+                                  : protocolShortTag(selectedProfile.protocol)}
+                              </span>
+                              <span className="text-[11px] hb-mono truncate" style={{ color: 'var(--hb-text-muted)' }}>
+                                {selectedProfile.protocol === 'CHAIN'
+                                  ? isEnglish
+                                    ? `${(selectedProfile.config.chainHops || []).length} hops`
+                                    : `${(selectedProfile.config.chainHops || []).length} 跳`
+                                  : `${selectedProfile.config.server}:${selectedProfile.config.serverPort}`}
+                              </span>
                             </div>
                           </div>
                         </div>

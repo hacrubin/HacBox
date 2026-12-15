@@ -449,6 +449,7 @@ type CoreStatus struct {
 	SingBoxVersion       string         `json:"singBoxVersion"`
 	RunningAsService     bool           `json:"runningAsService"`
 	PrivilegeAvailable   bool           `json:"privilegeAvailable"`
+	ActiveClashHost      string         `json:"activeClashHost,omitempty"`
 	ActiveClashPort      int            `json:"activeClashPort,omitempty"`
 	ActiveNativePort     int            `json:"activeNativePort,omitempty"`
 	NativeDashboardReady bool           `json:"nativeDashboardReady,omitempty"`

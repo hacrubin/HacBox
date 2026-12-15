@@ -78,6 +78,7 @@ enum class HacGlyph {
     QrCode,
     Gallery,
     Flash,
+    Monitor,
     Eye,
     EyeOff,
 }
@@ -715,6 +716,27 @@ private fun DrawScope.drawGlyph(
             } else {
                 drawPath(path, tint, style = Stroke(width = 2.0f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
+        }
+
+        HacGlyph.Monitor -> {
+            // Rounded telemetry monitor frame with live pulse waveform & sleek stand
+            rRect(2.8f, 3.8f, 18.4f, 12.6f, 3.2f, filled)
+            val pulseColor = if (filled) Color.White else tint
+            val pulsePath = Path().apply {
+                moveTo(6.6f * u, 10.6f * u)
+                lineTo(9.1f * u, 10.6f * u)
+                lineTo(10.6f * u, 7.8f * u)
+                lineTo(12.7f * u, 13.0f * u)
+                lineTo(14.3f * u, 9.8f * u)
+                lineTo(17.4f * u, 9.8f * u)
+            }
+            drawPath(
+                pulsePath,
+                pulseColor,
+                style = Stroke(width = 1.85f * u, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            drawLine(tint, Offset(9.2f * u, 20.0f * u), Offset(14.8f * u, 20.0f * u), stroke.width, StrokeCap.Round)
+            drawLine(tint, Offset(12.0f * u, 16.4f * u), Offset(12.0f * u, 20.0f * u), stroke.width, StrokeCap.Round)
         }
 
         HacGlyph.Eye -> {

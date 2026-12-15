@@ -246,3 +246,73 @@ func TestTransportAndAddressAwareConflicts(t *testing.T) {
 		t.Fatal("expected conflict for duplicate custom API services on same port")
 	}
 }
+
+func TestClashCustomHost(t *testing.T) {
+	validHosts := map[string]string{
+		"":                "127.0.0.1",
+		"  ":              "127.0.0.1",
+		"localhost":       "127.0.0.1",
+		"0.0.0.0":         "0.0.0.0",
+		"192.168.1.20":    "192.168.1.20",
+		"::1":             "::1",
+		"[::1]":           "::1",
+		"[0:0:0:0:0:0:0:0]": "::",
+		"::":              "::",
+	}
+	for raw, want := range validHosts {
+		got, err := NormalizeHost(raw)
+		if err != nil || got != want {
+			t.Errorf("NormalizeHost(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	for _, bad := range []string{"http://127.0.0.1", "127.0.0.1:9090", "example.com", "[127.0.0.1]", "fe80::1%eth0", "[::1"} {
+		if got, err := NormalizeHost(bad); err == nil {
+			t.Errorf("NormalizeHost(%q) unexpectedly accepted -> %q", bad, got)
+		}
+	}
+
+	s := Defaults()
+	s.Enabled = true
+	s.Host = "0.0.0.0"
+	s.Port = 9090
+	s.Secret = strings.Repeat("a", 16)
+	var opts option.Options
+	if err := s.Apply(&opts); err != nil {
+		t.Fatalf("Apply(0.0.0.0) failed: %v", err)
+	}
+	if opts.Experimental.ClashAPI.ExternalController != "0.0.0.0:9090" {
+		t.Fatalf("ExternalController = %q, want 0.0.0.0:9090", opts.Experimental.ClashAPI.ExternalController)
+	}
+	if opts.Experimental.ClashAPI.AccessControlAllowOrigin[0] != "http://127.0.0.1:9090" {
+		t.Fatalf("LocalOrigin for wildcard = %q", opts.Experimental.ClashAPI.AccessControlAllowOrigin[0])
+	}
+
+	sV6 := s
+	sV6.Host = "[::1]"
+	if sV6.Address() != "[::1]:9090" || sV6.LocalOrigin() != "http://[::1]:9090" {
+		t.Fatalf("IPv6 address/origin mismatch: addr=%q origin=%q", sV6.Address(), sV6.LocalOrigin())
+	}
+
+	// Same-kind reload from 127.0.0.1:9090 -> 0.0.0.0:9090 must recognize overlap as self-owned.
+	active := Defaults()
+	active.Enabled = true
+	active.Host = "127.0.0.1"
+	active.Port = 9090
+	if !IsTCPPortHeldBySameKind("", active, "0.0.0.0", 9090, false) {
+		t.Fatal("expected 0.0.0.0:9090 to overlap active 127.0.0.1:9090 Clash listener")
+	}
+
+	// Non-overlapping Clash host (::1:9091) should not conflict with Native on 127.0.0.1:9091.
+	nonOverlap := Defaults()
+	nonOverlap.Enabled = true
+	nonOverlap.Host = "::1"
+	nonOverlap.Port = 9091
+	nonOverlap.Secret = strings.Repeat("a", 16)
+	nonOverlap.Native = NativeSettings{Enabled: true, Port: 9091, Secret: strings.Repeat("b", 16)}
+	if err := nonOverlap.Validate(2080); err != nil {
+		t.Fatalf("non-overlapping IPv6 Clash host should not conflict with IPv4 loopback Native: %v", err)
+	}
+	if err := CheckEffectiveConflicts(`{}`, nonOverlap); err != nil {
+		t.Fatalf("CheckEffectiveConflicts rejected non-overlapping hosts: %v", err)
+	}
+}

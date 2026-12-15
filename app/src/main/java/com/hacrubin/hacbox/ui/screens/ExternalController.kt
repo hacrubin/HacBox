@@ -113,26 +113,33 @@ private fun ApiSection(
     val scope = rememberCoroutineScope()
     val control = settings.externalController
     val enabled = if (native) control.native.enabled else control.enabled
+    val host = if (native) ExternalControllerSettings.DEFAULT_HOST else control.effectiveHost
     val port = if (native) control.native.port else control.port
     val secret = if (native) control.native.secret else control.secret
-    val address = "127.0.0.1:$port"
+    val address = ExternalControllerSettings.formatHostPort(host, port)
     val name = if (native) "sing-box API" else "Clash API"
 
     var editor by remember { mutableStateOf<ControllerField?>(null) }
     var checking by remember { mutableStateOf(false) }
-    var busyPort by remember { mutableStateOf<Int?>(null) }
+    var busyEndpoint by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var unavailableHost by remember { mutableStateOf<String?>(null) }
 
-    fun conflict(value: Int): Boolean {
+    fun conflict(value: Int, targetHost: String): Boolean {
+        if (value == settings.mixedPort) return true
         val otherPort = if (native) control.port.takeIf { control.enabled }
         else control.native.port.takeIf { control.native.enabled }
-        return value == settings.mixedPort || value == otherPort
+        if (value == otherPort) {
+            val clashHost = if (native) control.effectiveHost else targetHost
+            return ExternalControllerSettings.addressesOverlap(clashHost, ExternalControllerSettings.DEFAULT_HOST)
+        }
+        return false
     }
 
-    fun candidateFor(turnOn: Boolean, newPort: Int): ExternalControllerSettings = if (native) {
+    fun candidateFor(turnOn: Boolean, newPort: Int, newHost: String = host): ExternalControllerSettings = if (native) {
         val key = if (turnOn && secret.isEmpty()) ExternalControllerSettings.newSecret() else secret
         control.copy(native = control.native.copy(enabled = turnOn, port = newPort, secret = key))
     } else {
-        control.copy(enabled = turnOn, port = newPort).withSecret()
+        control.copy(enabled = turnOn, host = newHost, port = newPort).withSecret()
     }
 
     fun effectiveConflict(next: ExternalControllerSettings): String? =
@@ -153,7 +160,8 @@ private fun ApiSection(
 
     fun save(next: ExternalControllerSettings) {
         editor = null
-        busyPort = null
+        busyEndpoint = null
+        unavailableHost = null
         if (control == next) return
         onUpdate(buildUpdateTransform(next))
     }
@@ -164,7 +172,8 @@ private fun ApiSection(
     ): ControllerApplyOutcome {
         if (control == next) {
             editor = null
-            busyPort = null
+            busyEndpoint = null
+            unavailableHost = null
             return ControllerApplyOutcome.APPLIED_LIVE
         }
         checking = true
@@ -175,7 +184,8 @@ private fun ApiSection(
         }
         if (outcome != ControllerApplyOutcome.DEGRADED_OR_FAILED) {
             editor = null
-            busyPort = null
+            busyEndpoint = null
+            unavailableHost = null
         }
         return outcome
     }
@@ -183,12 +193,19 @@ private fun ApiSection(
     fun setListener(
         turnOn: Boolean,
         newPort: Int,
+        newHost: String = host,
         awaitReload: Boolean = false,
         expectation: ControllerExpectation? = null,
         onAppliedLive: (() -> Unit)? = null,
     ) {
         if (checking) return
-        val next = candidateFor(turnOn, newPort)
+        val targetHost = if (native) ExternalControllerSettings.DEFAULT_HOST else {
+            ExternalControllerSettings.normalizeHost(newHost) ?: run {
+                editor = ControllerField.PORT
+                return
+            }
+        }
+        val next = candidateFor(turnOn, newPort, targetHost)
         fun commit() {
             if (awaitReload) {
                 scope.launch {
@@ -213,35 +230,39 @@ private fun ApiSection(
             commit()
             return
         }
+        val heldByOwnRunning = CoreBridge.isRunning() &&
+            enabled &&
+            newPort == port &&
+            ExternalControllerSettings.addressesOverlap(host, targetHost)
         val heldByOwnOverride = CoreBridge.isRunning() &&
             settings.policyGroupsEnabled &&
             (native || !control.enabled) &&
-            ExternalControllerSettings.overrideDeclaresSameKindPort(settings.overrideJson, newPort, native)
-        if (enabled && newPort == port) {
+            ExternalControllerSettings.overrideDeclaresSameKindPort(settings.overrideJson, newPort, native, targetHost)
+        if (enabled && newPort == port && targetHost == host) {
             if (effectiveConflict(next) != null) {
-                busyPort = newPort
+                busyEndpoint = targetHost to newPort
                 editor = ControllerField.PORT
             } else {
                 commit()
             }
-        } else if (conflict(newPort)) {
+        } else if (conflict(newPort, targetHost)) {
             editor = ControllerField.PORT
         } else if (effectiveConflict(next) != null) {
-            busyPort = newPort
+            busyEndpoint = targetHost to newPort
             editor = ControllerField.PORT
-        } else if (heldByOwnOverride) {
-            // Taking over a same-API port already held by this running core's own override JSON.
+        } else if (heldByOwnRunning || heldByOwnOverride) {
+            // Re-binding or taking over a same-API address already held by this running core.
             commit()
         } else {
             checking = true
             scope.launch {
-                val available = withContext(Dispatchers.IO) {
+                val probeErr = withContext(Dispatchers.IO) {
                     runCatching {
-                        ServerSocket(newPort, 1, InetAddress.getByName("127.0.0.1")).use { }
-                    }.isSuccess
+                        ServerSocket(newPort, 1, InetAddress.getByName(targetHost)).use { }
+                    }.exceptionOrNull()
                 }
                 checking = false
-                if (available) {
+                if (probeErr == null) {
                     if (awaitReload) {
                         when (saveAndAwait(next, expectation)) {
                             ControllerApplyOutcome.APPLIED_LIVE -> onAppliedLive?.invoke()
@@ -255,7 +276,14 @@ private fun ApiSection(
                         onAppliedLive?.invoke()
                     }
                 } else {
-                    busyPort = newPort
+                    val errMsg = probeErr.message.orEmpty().lowercase()
+                    if ("cannot assign requested address" in errMsg || "eaddrnotavail" in errMsg) {
+                        busyEndpoint = null
+                        unavailableHost = targetHost
+                    } else {
+                        unavailableHost = null
+                        busyEndpoint = targetHost to newPort
+                    }
                     editor = ControllerField.PORT
                 }
             }
@@ -281,7 +309,7 @@ private fun ApiSection(
         ) {
             Column {
                 PrismSettingRow(
-                    title = strings.controllerPort,
+                    title = if (native) strings.controllerPort else strings.controllerAddress,
                     valueText = address,
                     onClick = { editor = ControllerField.PORT },
                 )
@@ -312,10 +340,11 @@ private fun ApiSection(
 
     val field = editor ?: return
     val title = when (field) {
-        ControllerField.PORT -> strings.controllerPort
+        ControllerField.PORT -> if (native) strings.controllerPort else strings.controllerAddress
         ControllerField.SECRET -> strings.controllerSecret
         ControllerField.PANEL -> strings.controllerPanel
     }
+    var hostDraft by remember(field) { mutableStateOf(host) }
     var draft by remember(field) {
         mutableStateOf(
             when (field) {
@@ -326,25 +355,28 @@ private fun ApiSection(
         )
     }
     var visible by remember(field) { mutableStateOf(false) }
+    val normalizedHost = if (native) ExternalControllerSettings.DEFAULT_HOST else ExternalControllerSettings.normalizeHost(hostDraft)
     val candidate = draft.toIntOrNull() ?: 0
     val url = draft.trim().substringBefore('#')
     val error = when (field) {
         ControllerField.PORT -> when {
+            normalizedHost == null -> strings.controllerHostError
+            !native && unavailableHost == normalizedHost -> strings.controllerHostUnavailable
             candidate !in 1024..65535 -> strings.controllerPortError
-            conflict(candidate) -> strings.controllerConflict
-            effectiveConflict(candidateFor(turnOn = true, newPort = candidate)) != null -> strings.controllerBusy
-            busyPort == candidate -> strings.controllerBusy
+            conflict(candidate, normalizedHost) -> strings.controllerConflict
+            effectiveConflict(candidateFor(turnOn = true, newPort = candidate, newHost = normalizedHost)) != null -> strings.controllerBusy
+            busyEndpoint == (normalizedHost to candidate) -> strings.controllerBusy
             else -> null
         }
         ControllerField.SECRET -> if (ExternalControllerSettings.isValidSecret(draft)) null else strings.controllerSecretError
         ControllerField.PANEL -> when {
             !ExternalControllerSettings.isValidPanelUrl(url) -> strings.controllerUrlError
-            url.isNotEmpty() && ExternalControllerSettings.canonicalPanelOrigin(url) == "http://$address" ->
+            url.isNotEmpty() && ExternalControllerSettings.canonicalPanelOrigin(url) == ExternalControllerSettings.localOriginFor(host, port) ->
                 strings.controllerSameUrl
             else -> null
         }
     }
-    val portDirty = field == ControllerField.PORT && (!enabled || candidate != port)
+    val portDirty = field == ControllerField.PORT && (!enabled || candidate != port || (!native && normalizedHost != host))
     val secretDirty = field == ControllerField.SECRET && draft != secret
     val panelDirty = field == ControllerField.PANEL && url != control.panelUrl
 
@@ -363,17 +395,18 @@ private fun ApiSection(
     }
 
     PrismDialog(
-        title = "$name · $title",
+        title = title,
         onDismiss = {
             if (!checking) {
                 editor = null
-                busyPort = null
+                busyEndpoint = null
+                unavailableHost = null
             }
         },
         confirmEnabled = !checking && error == null,
         onConfirm = {
             when (field) {
-                ControllerField.PORT -> setListener(true, candidate)
+                ControllerField.PORT -> setListener(true, candidate, normalizedHost ?: ExternalControllerSettings.DEFAULT_HOST)
                 ControllerField.SECRET -> if (native) {
                     save(control.copy(native = control.native.copy(secret = draft)))
                 } else {
@@ -383,15 +416,63 @@ private fun ApiSection(
             }
         },
     ) {
+        if (field == ControllerField.PORT && !native) {
+            PrismTextField(
+                value = hostDraft,
+                onValueChange = { value ->
+                    if (!checking) {
+                        hostDraft = value
+                        busyEndpoint = null
+                        unavailableHost = null
+                    }
+                },
+                placeholder = strings.controllerHost,
+                enabled = !checking,
+                mono = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+            )
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                listOf("127.0.0.1", "0.0.0.0", "::1").forEach { preset ->
+                    DialogActionChip(
+                        label = preset,
+                        enabled = !checking,
+                        onClick = {
+                            hostDraft = preset
+                            busyEndpoint = null
+                            unavailableHost = null
+                        },
+                    )
+                }
+            }
+            if (normalizedHost != null && normalizedHost != "127.0.0.1" && normalizedHost != "::1") {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = strings.controllerNonLoopbackHint,
+                    color = androidx.compose.ui.graphics.Color(if (surfaces.isDark) 0xFFFFB340 else 0xFFB25E09),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(start = 4.dp),
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
         PrismTextField(
             value = draft,
             onValueChange = { value ->
                 if (!checking && (field != ControllerField.PORT || (value.length <= 5 && value.all { it in '0'..'9' }))) {
                     draft = value
-                    busyPort = null
+                    busyEndpoint = null
                 }
             },
-            placeholder = if (field == ControllerField.PANEL) strings.controllerEmpty else title,
+            placeholder = when (field) {
+                ControllerField.PORT -> strings.controllerPort
+                ControllerField.PANEL -> strings.controllerEmpty
+                ControllerField.SECRET -> title
+            },
             enabled = !checking,
             mono = true,
             visualTransformation = if (field == ControllerField.SECRET && !visible) {
@@ -443,25 +524,34 @@ private fun ApiSection(
         ) {
             when (field) {
                 ControllerField.PORT -> {
+                    val isWildcard = !native && (normalizedHost == "0.0.0.0" || normalizedHost == "::")
                     DialogActionChip(
-                        label = if (portDirty) strings.controllerSaveAndCopy else strings.controllerCopyAddress,
+                        label = when {
+                            portDirty -> strings.controllerSaveAndCopy
+                            isWildcard -> strings.controllerCopyLocalAddress
+                            else -> strings.controllerCopyAddress
+                        },
                         enabled = !checking && error == null,
                         onClick = {
+                            val submittedHost = normalizedHost ?: ExternalControllerSettings.DEFAULT_HOST
                             val submittedPort = candidate
+                            val copyUrl = ExternalControllerSettings.localOriginFor(submittedHost, submittedPort)
                             if (portDirty) {
                                 val expectation = ControllerExpectation(
                                     kind = if (native) ControllerEndpointKind.NATIVE else ControllerEndpointKind.CLASH,
                                     port = submittedPort,
+                                    host = if (native) null else submittedHost,
                                 )
                                 setListener(
                                     turnOn = true,
                                     newPort = submittedPort,
+                                    newHost = submittedHost,
                                     awaitReload = true,
                                     expectation = expectation,
-                                    onAppliedLive = { copy("http://127.0.0.1:$submittedPort") },
+                                    onAppliedLive = { copy(copyUrl) },
                                 )
                             } else {
-                                copy("http://127.0.0.1:$submittedPort")
+                                copy(copyUrl)
                             }
                         },
                     )

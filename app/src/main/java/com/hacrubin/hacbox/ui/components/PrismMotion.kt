@@ -11,6 +11,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -23,9 +24,12 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -47,7 +51,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
@@ -55,7 +58,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
@@ -64,6 +74,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -411,47 +424,146 @@ fun AnimatedContentScope.PrismSecondaryPageContainer(
     }
 }
 
+private object PrismRowIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode =
+        PrismRowIndicationNode(interactionSource)
+
+    override fun equals(other: Any?): Boolean = other === this
+    override fun hashCode(): Int = 0x51A2B3C4
+}
+
+private class PrismRowIndicationNode(
+    private val interactionSource: InteractionSource,
+) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
+    private var highlightAlpha = 0f
+    private var animJob: Job? = null
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            var pressCount = 0
+            interactionSource.interactions.collect { interaction ->
+                val wasPressed = pressCount > 0
+                when (interaction) {
+                    is PressInteraction.Press -> pressCount++
+                    is PressInteraction.Release, is PressInteraction.Cancel ->
+                        pressCount = (pressCount - 1).coerceAtLeast(0)
+                }
+                val isPressed = pressCount > 0
+                if (isPressed != wasPressed) {
+                    animJob?.cancel()
+                    animJob = coroutineScope.launch {
+                        animate(
+                            initialValue = highlightAlpha,
+                            targetValue = if (isPressed) 1f else 0f,
+                            animationSpec = tween(
+                                durationMillis = if (isPressed) PrismMotion.RowPressInMs else PrismMotion.RowPressOutMs,
+                                easing = FastOutSlowInEasing,
+                            ),
+                        ) { value, _ ->
+                            highlightAlpha = value
+                            invalidateDraw()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDetach() {
+        animJob = null
+        highlightAlpha = 0f
+    }
+
+    override fun ContentDrawScope.draw() {
+        if (highlightAlpha > 0.002f) {
+            val isDark = currentValueOf(LocalPrismSurfaces).isDark
+            val tint = if (isDark) {
+                Color.White.copy(alpha = 0.085f * highlightAlpha)
+            } else {
+                Color.Black.copy(alpha = 0.055f * highlightAlpha)
+            }
+            drawRect(tint)
+        }
+        drawContent()
+    }
+}
+
+internal data class PrismScaleIndication(
+    val scaleDown: Float,
+) : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode =
+        PrismScaleIndicationNode(interactionSource, scaleDown)
+}
+
+private class PrismScaleIndicationNode(
+    private val interactionSource: InteractionSource,
+    private val scaleDown: Float,
+) : Modifier.Node(), DrawModifierNode {
+    private var currentScale = 1f
+    private var animJob: Job? = null
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            var pressCount = 0
+            interactionSource.interactions.collect { interaction ->
+                val wasPressed = pressCount > 0
+                when (interaction) {
+                    is PressInteraction.Press -> pressCount++
+                    is PressInteraction.Release, is PressInteraction.Cancel ->
+                        pressCount = (pressCount - 1).coerceAtLeast(0)
+                }
+                val isPressed = pressCount > 0
+                if (isPressed != wasPressed) {
+                    animJob?.cancel()
+                    animJob = coroutineScope.launch {
+                        animate(
+                            initialValue = currentScale,
+                            targetValue = if (isPressed) scaleDown else 1f,
+                            animationSpec = PrismMotion.PressSpring,
+                        ) { value, _ ->
+                            currentScale = value
+                            invalidateDraw()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDetach() {
+        animJob = null
+        currentScale = 1f
+    }
+
+    override fun ContentDrawScope.draw() {
+        val s = currentScale
+        if (abs(s - 1f) > 0.0005f) {
+            scale(s, s) {
+                this@draw.drawContent()
+            }
+        } else {
+            drawContent()
+        }
+    }
+}
+
 /**
  * Instant soft press highlight for list rows (replaces harsh M3 ripple).
- * Draws directly in drawBehind so child Text/Icon composables never recompose on touch.
+ * Implemented via Compose 1.7 [IndicationNodeFactory] for zero subcomposition and zero idle animation overhead.
  */
 fun Modifier.prismRowClickable(
     enabled: Boolean = true,
     onClick: () -> Unit,
-): Modifier = composed {
-    val isDark = LocalPrismSurfaces.current.isDark
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val highlightColorState = animateColorAsState(
-        targetValue = if (pressed && enabled) {
-            if (isDark) Color.White.copy(alpha = 0.085f) else Color.Black.copy(alpha = 0.055f)
-        } else {
-            Color.Transparent
-        },
-        animationSpec = tween(
-            durationMillis = if (pressed) PrismMotion.RowPressInMs else PrismMotion.RowPressOutMs,
-            easing = FastOutSlowInEasing,
-        ),
-        label = "prismRowPress",
-    )
-
-    this
-        .drawBehind {
-            val c = highlightColorState.value
-            if (c.alpha > 0.002f) {
-                drawRect(c)
-            }
-        }
-        .clickable(
-            enabled = enabled,
-            interactionSource = interactionSource,
-            indication = null,
-            onClick = onClick,
-        )
-}
+): Modifier = this.clickable(
+    interactionSource = null,
+    indication = PrismRowIndication,
+    enabled = enabled,
+    onClick = onClick,
+)
 
 /**
- * Pure-GPU press scale feedback for combined tap + long-press cards (e.g., Proxies node grid).
+ * Spring press scale feedback for combined tap + long-press cards (e.g., Proxies node grid).
+ * Implemented via Compose 1.7 [IndicationNodeFactory] so idle cards allocate zero subcompositions or render layers.
  */
 @OptIn(ExperimentalFoundationApi::class)
 fun Modifier.prismCombinedPressable(
@@ -459,29 +571,13 @@ fun Modifier.prismCombinedPressable(
     scaleDown: Float = 0.968f,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
-): Modifier = composed {
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (pressed && enabled) scaleDown else 1f,
-        animationSpec = PrismMotion.PressSpring,
-        label = "prismCombinedScale",
-    )
-
-    this
-        .graphicsLayer {
-            val s = scaleState.value
-            scaleX = s
-            scaleY = s
-        }
-        .combinedClickable(
-            enabled = enabled,
-            interactionSource = interactionSource,
-            indication = null,
-            onClick = onClick,
-            onLongClick = onLongClick,
-        )
-}
+): Modifier = this.combinedClickable(
+    interactionSource = null,
+    indication = PrismScaleIndication(scaleDown),
+    enabled = enabled,
+    onClick = onClick,
+    onLongClick = onLongClick,
+)
 
 /**
  * Unified TopAppBar navigation/action icon button for secondary screens:

@@ -282,6 +282,7 @@ export interface ControllerEndpoint {
 }
 
 export interface ExternalControllerSettings extends ControllerEndpoint {
+  host?: string
   native: ControllerEndpoint & { dashboard: boolean }
   panelUrl: string
 }
@@ -422,6 +423,7 @@ export interface CoreStatus {
   winBridgeState?: WinBridgeState
   winBridgeMessage?: string
   mixedPort: number
+  activeClashHost?: string
   activeClashPort?: number
   activeNativePort?: number
   nativeDashboardReady?: boolean

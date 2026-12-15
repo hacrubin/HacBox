@@ -530,8 +530,7 @@ export const PolicyGroupsPanel: React.FC<{
       ? Boolean(testingProfileIds[cand.profile.id])
       : Boolean(testingGroupTags[group.tag]) && !cand.isBuiltIn
     const prof = cand.profile
-    const leftMeta =
-      preferredCols === 1 && cand.subLine ? `${cand.badgeText} · ${cand.subLine.replace(/^→\s*/, '')}` : cand.badgeText
+    const detailLine = preferredCols === 1 && cand.subLine ? cand.subLine.replace(/^→\s*/, '') : ''
     return (
       <div
         key={cand.targetTag}
@@ -590,12 +589,22 @@ export const PolicyGroupsPanel: React.FC<{
           )}
         </div>
         <div className="flex items-center justify-between gap-2 mt-2.5">
-          <span
-            className="text-[12px] font-medium truncate"
-            style={{ color: 'var(--hb-text-muted)' }}
-          >
-            {leftMeta}
-          </span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className="text-[11.5px] font-semibold shrink-0"
+              style={{ color: 'var(--hb-text-muted)' }}
+            >
+              {cand.badgeText}
+            </span>
+            {detailLine && (
+              <span
+                className="text-[11.5px] truncate opacity-80"
+                style={{ color: 'var(--hb-text-muted)' }}
+              >
+                {detailLine}
+              </span>
+            )}
+          </div>
           {cand.isBuiltIn ? (
             <span className="text-[12px] whitespace-nowrap" style={{ color: 'var(--hb-text-muted)' }}>
               {cand.isDirect ? (isEnglish ? 'Local' : '本地') : isEnglish ? 'Drop' : '丢弃'}

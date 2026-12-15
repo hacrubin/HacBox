@@ -18,12 +18,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -124,13 +126,16 @@ fun CloudSyncScreen(
             if (isEn) "Empty" else "暂无备份"
         } else {
             val base = if (isEn) {
-                "${meta.groupCount} groups · ${meta.profileCount} nodes"
+                "${meta.groupCount} groups, ${meta.profileCount} nodes"
             } else {
-                "${meta.groupCount} 分组 · ${meta.profileCount} 节点"
+                "${meta.groupCount} 分组，${meta.profileCount} 节点"
             }
-            if (meta.encrypted) "$base · AES-256" else base
+            if (meta.encrypted) "$base (AES-256)" else base
         }
     }
+
+    val listState = rememberLazyListState()
+    val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
 
     Box(
         modifier = Modifier
@@ -144,13 +149,14 @@ fun CloudSyncScreen(
                 .hazeSource(state = headerHazeState),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = statusBarTop + PrismHeaderDefaults.ContentHeight + 6.dp,
+                    top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
                     bottom = navBarBottom + 32.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -315,7 +321,7 @@ fun CloudSyncScreen(
                             title = if (isEn) "Last Sync" else "上次同步",
                             glyph = HacGlyph.Sync,
                             valueText = if (settings.syncLastAtMs > 0L) {
-                                val dev = settings.syncLastDevice.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                                val dev = settings.syncLastDevice.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
                                 "${formatSyncTime(settings.syncLastAtMs)}$dev"
                             } else {
                                 if (isEn) "Never" else "尚未同步"
@@ -363,6 +369,7 @@ fun CloudSyncScreen(
         PrismSecondaryHeader(
             title = strings.cloudSyncTitle,
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
@@ -380,7 +387,7 @@ fun CloudSyncScreen(
                                 val meta = app.cloudSync.inspectRemote()
                                 remoteMeta = meta
                                 val msg = if (meta.exists) {
-                                    if (isEn) "Snapshot ready · ${meta.profileCount} nodes" else "已读取云端快照 · ${meta.profileCount} 个节点"
+                                    if (isEn) "Snapshot ready (${meta.profileCount} nodes)" else "已读取云端快照（${meta.profileCount} 个节点）"
                                 } else {
                                     if (isEn) "No cloud backup yet" else "云端暂无备份"
                                 }
@@ -436,9 +443,9 @@ fun CloudSyncScreen(
                 val dev = meta.deviceName.ifBlank { meta.platform }
                 Text(
                     text = if (isEn) {
-                        "$dev · ${meta.groupCount} groups · ${meta.profileCount} nodes"
+                        "$dev (${meta.groupCount} groups, ${meta.profileCount} nodes)"
                     } else {
-                        "$dev · ${meta.groupCount} 分组 · ${meta.profileCount} 节点"
+                        "$dev（${meta.groupCount} 分组，${meta.profileCount} 节点）"
                     },
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

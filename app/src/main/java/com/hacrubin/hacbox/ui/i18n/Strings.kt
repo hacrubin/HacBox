@@ -206,6 +206,8 @@ interface HacBoxStrings {
     val ruleSetsUpdateFailed: (String) -> String
     val resetDefaultRules: String
     val defaultRulesRestored: String
+    val deleteRuleConfirmTitle: String
+    val deleteRuleConfirmDesc: (String) -> String
     val presetPrivateTitle: String
     val presetBlockAdsTitle: String
     val presetBlockQuicTitle: String
@@ -264,6 +266,8 @@ interface HacBoxStrings {
     val serviceModeLabelTitle: String
     val mixedProxyPort: String
     val controllerTitle: String
+    val controllerAddress: String
+    val controllerHost: String
     val controllerPort: String
     val controllerPanel: String
     val controllerNativePanel: String
@@ -277,9 +281,13 @@ interface HacBoxStrings {
     val controllerHide: String
     val controllerCopy: String
     val controllerCopyAddress: String
+    val controllerCopyLocalAddress: String
     val controllerEmpty: String
     val controllerNone: String
     val controllerOpenError: String
+    val controllerHostError: String
+    val controllerHostUnavailable: String
+    val controllerNonLoopbackHint: String
     val controllerPortError: String
     val controllerConflict: String
     val controllerBusy: String
@@ -671,6 +679,8 @@ object StringsZhCn : HacBoxStrings {
     override val ruleSetsUpdateFailed: (String) -> String = { "规则集更新失败：$it" }
     override val resetDefaultRules = "恢复默认规则"
     override val defaultRulesRestored = "已恢复默认路由规则"
+    override val deleteRuleConfirmTitle = "删除路由规则"
+    override val deleteRuleConfirmDesc: (String) -> String = { "确定要删除「$it」吗？删除后无法撤销。" }
     override val presetPrivateTitle = "局域网与私有网络直连"
     override val presetBlockAdsTitle = "拦截常见广告与追踪"
     override val presetBlockQuicTitle = "拦截 QUIC (UDP 443)"
@@ -726,6 +736,8 @@ object StringsZhCn : HacBoxStrings {
     override val serviceModeLabelTitle = "服务模式"
     override val mixedProxyPort = "Mixed 混合端口"
     override val controllerTitle = "外部控制"
+    override val controllerAddress = "监听地址"
+    override val controllerHost = "监听地址"
     override val controllerPort = "控制端口"
     override val controllerPanel = "面板网址"
     override val controllerNativePanel = "内嵌仪表板"
@@ -739,9 +751,13 @@ object StringsZhCn : HacBoxStrings {
     override val controllerHide = "隐藏"
     override val controllerCopy = "复制"
     override val controllerCopyAddress = "复制地址"
+    override val controllerCopyLocalAddress = "复制本机地址"
     override val controllerEmpty = "未设置"
     override val controllerNone = "不使用"
     override val controllerOpenError = "无法打开面板"
+    override val controllerHostError = "请输入有效的 IPv4、IPv6 地址或 localhost"
+    override val controllerHostUnavailable = "该地址不属于本机网卡，无法监听"
+    override val controllerNonLoopbackHint = "该地址允许其他设备访问控制接口，请妥善保管密钥。"
     override val controllerPortError = "请输入 1024 至 65535 之间的端口"
     override val controllerConflict = "两个 API 和混合端口需使用不同端口"
     override val controllerBusy = "端口不可用，请更换端口"
@@ -827,7 +843,7 @@ object StringsZhCn : HacBoxStrings {
     override val updateRuleSetsNowBtn = "立即更新规则集"
     override val directModeLockedHint = "当前为直连模式，请先切回规则或全局模式后再切换出站"
     override val egressDetecting = "正在检测出口 IP…"
-    override val egressTapToRetry = "出口检测失败 · 点此重试"
+    override val egressTapToRetry = "出口检测失败，点此重试"
     override val ipTypeResidential = "住宅"
     override val ipTypeBusiness = "商宽"
     override val ipTypeEducation = "教育"
@@ -857,8 +873,8 @@ object StringsZhCn : HacBoxStrings {
     override val cloudSyncInspectBtn = "检查云端"
     override val cloudSyncPushBtn = "上传到云端"
     override val cloudSyncPullBtn = "从云端拉取"
-    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "已上传到云端（$g 订阅组 · $p 节点 · $r 规则）" }
-    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "已同步到本地（$g 订阅组 · $p 节点 · $r 规则）" }
+    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "已上传到云端（$g 订阅组，$p 节点，$r 规则）" }
+    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "已同步到本地（$g 订阅组，$p 节点，$r 规则）" }
     override val cloudSyncTestOk = "连接测试通过"
     override val cloudSyncPullConfirmTitle = "从云端覆盖本地配置？"
     override val cloudSyncPullConfirmBody = "将使用云端快照替换当前设备上的订阅组、节点、分流规则及通用设置；本机端口、同步凭证与桌面端分应用列表不会互相覆盖。"
@@ -1075,6 +1091,8 @@ object StringsZhTw : HacBoxStrings {
     override val ruleSetsUpdateFailed: (String) -> String = { "規則集更新失敗：$it" }
     override val resetDefaultRules = "恢復預設規則"
     override val defaultRulesRestored = "已恢復預設路由規則"
+    override val deleteRuleConfirmTitle = "刪除路由規則"
+    override val deleteRuleConfirmDesc: (String) -> String = { "確定要刪除「$it」嗎？刪除後無法復原。" }
     override val presetPrivateTitle = "區域網路與私有網路直連"
     override val presetBlockAdsTitle = "封鎖常見廣告與追蹤"
     override val presetBlockQuicTitle = "封鎖 QUIC (UDP 443)"
@@ -1130,6 +1148,8 @@ object StringsZhTw : HacBoxStrings {
     override val serviceModeLabelTitle = "服務模式"
     override val mixedProxyPort = "Mixed 混合連接埠"
     override val controllerTitle = "外部控制"
+    override val controllerAddress = "監聽位址"
+    override val controllerHost = "監聽位址"
     override val controllerPort = "控制連接埠"
     override val controllerPanel = "面板網址"
     override val controllerNativePanel = "內嵌儀表板"
@@ -1143,9 +1163,13 @@ object StringsZhTw : HacBoxStrings {
     override val controllerHide = "隱藏"
     override val controllerCopy = "複製"
     override val controllerCopyAddress = "複製位址"
+    override val controllerCopyLocalAddress = "複製本機位址"
     override val controllerEmpty = "未設定"
     override val controllerNone = "不使用"
     override val controllerOpenError = "無法開啟面板"
+    override val controllerHostError = "請輸入有效的 IPv4、IPv6 位址或 localhost"
+    override val controllerHostUnavailable = "該位址不屬於本機網路卡，無法監聽"
+    override val controllerNonLoopbackHint = "該位址允許其他裝置存取控制介面，請妥善保管金鑰。"
     override val controllerPortError = "請輸入 1024 至 65535 之間的連接埠"
     override val controllerConflict = "兩個 API 和混合連接埠需使用不同連接埠"
     override val controllerBusy = "連接埠無法使用，請更換連接埠"
@@ -1231,7 +1255,7 @@ object StringsZhTw : HacBoxStrings {
     override val updateRuleSetsNowBtn = "立即更新規則集"
     override val directModeLockedHint = "目前為直連模式，請先切回規則或全域模式後再切換出站"
     override val egressDetecting = "正在偵測出口 IP…"
-    override val egressTapToRetry = "出口偵測失敗 · 點此重試"
+    override val egressTapToRetry = "出口偵測失敗，點此重試"
     override val ipTypeResidential = "住宅"
     override val ipTypeBusiness = "商寬"
     override val ipTypeEducation = "教育"
@@ -1261,8 +1285,8 @@ object StringsZhTw : HacBoxStrings {
     override val cloudSyncInspectBtn = "檢查雲端"
     override val cloudSyncPushBtn = "上傳到雲端"
     override val cloudSyncPullBtn = "從雲端拉取"
-    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "已上傳至雲端（$g 訂閱群組 · $p 節點 · $r 規則）" }
-    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "已同步至本機（$g 訂閱群組 · $p 節點 · $r 規則）" }
+    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "已上傳至雲端（$g 訂閱群組，$p 節點，$r 規則）" }
+    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "已同步至本機（$g 訂閱群組，$p 節點，$r 規則）" }
     override val cloudSyncTestOk = "連線測試通過"
     override val cloudSyncPullConfirmTitle = "從雲端覆寫本機設定？"
     override val cloudSyncPullConfirmBody = "將以雲端快照取代目前裝置的訂閱群組、節點、分流規則與通用設定；本機連接埠、同步憑證與桌面端分應用清單不會互相覆寫。"
@@ -1479,6 +1503,8 @@ object StringsEn : HacBoxStrings {
     override val ruleSetsUpdateFailed: (String) -> String = { "Rule-set update failed: $it" }
     override val resetDefaultRules = "Reset Default Rules"
     override val defaultRulesRestored = "Restored default routing rules"
+    override val deleteRuleConfirmTitle = "Delete Routing Rule"
+    override val deleteRuleConfirmDesc: (String) -> String = { "Delete \"$it\"? This action cannot be undone." }
     override val presetPrivateTitle = "Private & LAN Direct"
     override val presetBlockAdsTitle = "Block Ads & Trackers"
     override val presetBlockQuicTitle = "Block QUIC (UDP 443)"
@@ -1534,6 +1560,8 @@ object StringsEn : HacBoxStrings {
     override val serviceModeLabelTitle = "Service Mode"
     override val mixedProxyPort = "Mixed Proxy Port"
     override val controllerTitle = "External control"
+    override val controllerAddress = "Listen address"
+    override val controllerHost = "Listen host"
     override val controllerPort = "Control port"
     override val controllerPanel = "Panel URL"
     override val controllerNativePanel = "Embedded dashboard"
@@ -1547,9 +1575,13 @@ object StringsEn : HacBoxStrings {
     override val controllerHide = "Hide"
     override val controllerCopy = "Copy"
     override val controllerCopyAddress = "Copy address"
+    override val controllerCopyLocalAddress = "Copy local address"
     override val controllerEmpty = "Not set"
     override val controllerNone = "None"
     override val controllerOpenError = "Could not open dashboard"
+    override val controllerHostError = "Enter a valid IPv4/IPv6 address or localhost"
+    override val controllerHostUnavailable = "Address is not available on this device"
+    override val controllerNonLoopbackHint = "Allows other devices to access this API. Keep your secret safe."
     override val controllerPortError = "Enter a port from 1024 to 65535"
     override val controllerConflict = "Use separate ports for both APIs and the mixed proxy"
     override val controllerBusy = "Port unavailable. Choose another port"
@@ -1635,7 +1667,7 @@ object StringsEn : HacBoxStrings {
     override val updateRuleSetsNowBtn = "Update Rule-Sets Now"
     override val directModeLockedHint = "Direct mode is active — switch to Rule or Global to select an outbound"
     override val egressDetecting = "Detecting egress IP…"
-    override val egressTapToRetry = "Check failed · tap to retry"
+    override val egressTapToRetry = "Check failed, tap to retry"
     override val ipTypeResidential = "Residential"
     override val ipTypeBusiness = "Business"
     override val ipTypeEducation = "Education"
@@ -1665,8 +1697,8 @@ object StringsEn : HacBoxStrings {
     override val cloudSyncInspectBtn = "Inspect"
     override val cloudSyncPushBtn = "Push to Cloud"
     override val cloudSyncPullBtn = "Pull to Device"
-    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "Pushed to cloud ($g groups · $p nodes · $r rules)" }
-    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "Synced from cloud ($g groups · $p nodes · $r rules)" }
+    override val cloudSyncPushSuccess: (Int, Int, Int) -> String = { g, p, r -> "Pushed to cloud ($g groups, $p nodes, $r rules)" }
+    override val cloudSyncPullSuccess: (Int, Int, Int) -> String = { g, p, r -> "Synced from cloud ($g groups, $p nodes, $r rules)" }
     override val cloudSyncTestOk = "Connection verified"
     override val cloudSyncPullConfirmTitle = "Overwrite local config from cloud?"
     override val cloudSyncPullConfirmBody = "Your local subscription groups, nodes, routing rules, and shared settings will be replaced by the cloud snapshot. Local ports, sync credentials, and per-OS app lists remain isolated."

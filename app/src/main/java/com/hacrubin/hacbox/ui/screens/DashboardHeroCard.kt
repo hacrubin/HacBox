@@ -202,29 +202,31 @@ fun FusedDashboardHeroSection(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
-                    Spacer(Modifier.height(3.dp))
-                    val metaText = buildString {
-                        if (!isDirectMode) {
-                            append(strings.serviceModeLabel(settings.serviceMode))
-                            append(" · ")
-                        }
-                        append(strings.outboundModeLabel(settings.outboundMode))
+                    Spacer(Modifier.height(5.dp))
+                    val modeLabel = if (isDirectMode) {
+                        strings.outboundModeLabel(settings.outboundMode)
+                    } else {
+                        strings.serviceModeLabel(settings.serviceMode)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(start = 24.dp),
+                    ) {
+                        TinyTagPill(text = modeLabel)
                         if (isRunning) {
-                            append(" · ")
-                            append(FormatUtils.formatDuration(elapsedMs))
+                            Text(
+                                text = FormatUtils.formatDuration(elapsedMs),
+                                style = MonoMetricStyle.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
-                    Text(
-                        text = metaText,
-                        style = MonoMetricStyle.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(start = 24.dp),
-                    )
                 }
 
                 Spacer(Modifier.width(12.dp))
@@ -445,7 +447,7 @@ private fun EgressRowSection(
                         if (info.city.isNotBlank() && !info.city.equals(info.country, ignoreCase = true)) {
                             add(info.city)
                         }
-                    }.joinToString(" · ")
+                    }.joinToString(", ")
                     if (locationText.isNotEmpty()) {
                         EgressDetailRow(
                             label = strings.egressLocationLabel,
@@ -800,19 +802,27 @@ fun OutboundModeAndNodeCard(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    Spacer(Modifier.height(3.dp))
-                                    val subLine = if (selectedProfile.protocolEnum == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN) {
-                                        "CHAIN"
-                                    } else {
-                                        "${selectedProfile.protocolEnum.shortTag} · ${selectedProfile.server}:${selectedProfile.serverPort}"
+                                    Spacer(Modifier.height(4.dp))
+                                    val isChain = selectedProfile.protocolEnum == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        TinyTagPill(
+                                            text = if (isChain) "CHAIN" else selectedProfile.protocolEnum.shortTag,
+                                            accentTint = MaterialTheme.colorScheme.primary,
+                                        )
+                                        if (!isChain) {
+                                            Text(
+                                                text = "${selectedProfile.server}:${selectedProfile.serverPort}",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                        }
                                     }
-                                    Text(
-                                        text = subLine,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
                                 }
                             }
                             Spacer(Modifier.width(8.dp))

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -106,6 +108,7 @@ fun LogsScreen(
     val activeCount = logsByLevel[selectedLevel]?.size ?: 0
 
     val headerHazeState = remember { HazeState() }
+    var headerNeedsBlur by remember { mutableStateOf(false) }
     val density = LocalDensity.current
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -137,6 +140,16 @@ fun LogsScreen(
             ) { page ->
                 val level = levels[page]
                 val pageLogs = logsByLevel[level].orEmpty()
+                val pageListState = rememberLazyListState()
+                LaunchedEffect(page, pagerState.currentPage, pageLogs.isEmpty(), pageListState) {
+                    if (page == pagerState.currentPage) {
+                        if (pageLogs.isEmpty()) {
+                            headerNeedsBlur = false
+                        } else {
+                            snapshotFlow { pageListState.canScrollBackward }.collect { headerNeedsBlur = it }
+                        }
+                    }
+                }
                 if (pageLogs.isEmpty()) {
                     Box(
                         modifier = Modifier
@@ -152,6 +165,7 @@ fun LogsScreen(
                     }
                 } else {
                     LazyColumn(
+                        state = pageListState,
                         modifier = Modifier
                             .fillMaxSize()
                             .prismVerticalOverscroll(),
@@ -224,6 +238,7 @@ fun LogsScreen(
         PrismSecondaryHeader(
             title = "${strings.coreLogsPageTitle} ($activeCount)",
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             onHeaderHeightChanged = { headerHeightPx = it },

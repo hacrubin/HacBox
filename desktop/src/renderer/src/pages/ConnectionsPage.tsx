@@ -180,8 +180,9 @@ export const ConnectionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = f
                             {c.rule}
                           </span>
                         )}
-                        <span className="shrink-0">
-                          ↓ {formatBytes(c.download)} · ↑ {formatBytes(c.upload)}
+                        <span className="shrink-0 inline-flex items-center gap-2">
+                          <span>↓ {formatBytes(c.download)}</span>
+                          <span>↑ {formatBytes(c.upload)}</span>
                         </span>
                       </div>
                     </div>

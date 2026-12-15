@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -247,6 +249,9 @@ fun PolicyGroupEditorScreen(
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
+    val listState = rememberLazyListState()
+    val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -259,6 +264,7 @@ fun PolicyGroupEditorScreen(
                 .hazeSource(state = headerHazeState),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .prismVerticalOverscroll(),
@@ -537,6 +543,7 @@ fun PolicyGroupEditorScreen(
                 if (isEnglish) "Edit Group" else "编辑策略组"
             },
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {

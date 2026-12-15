@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -143,6 +144,7 @@ fun ProxiesScreen(
     var searchQuery by remember { mutableStateOf("") }
     var overflowExpanded by remember { mutableStateOf(false) }
     var policyHeaderNeedsBlur by remember { mutableStateOf(false) }
+    var nodesHeaderNeedsBlur by remember { mutableStateOf(false) }
     var expandedPolicyTags by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val viewedGroup = remember(groups, selectedGroupId) {
@@ -482,6 +484,17 @@ fun ProxiesScreen(
                         }
                     }
 
+                    val gridState = rememberLazyGridState()
+                    LaunchedEffect(page, pagerState.currentPage, displayedProfiles.isEmpty(), gridState) {
+                        if (page == pagerState.currentPage) {
+                            if (displayedProfiles.isEmpty()) {
+                                nodesHeaderNeedsBlur = false
+                            } else {
+                                snapshotFlow { gridState.canScrollBackward }.collect { nodesHeaderNeedsBlur = it }
+                            }
+                        }
+                    }
+
                     if (displayedProfiles.isEmpty()) {
                         Box(
                             modifier = Modifier
@@ -509,7 +522,9 @@ fun ProxiesScreen(
                             }
                         }
                     } else {
+                        val cardShape = remember { RoundedCornerShape(20.dp) }
                         LazyVerticalGrid(
+                            state = gridState,
                             columns = GridCells.Fixed(gridColumns.coerceIn(1, 2)),
                             contentPadding = PaddingValues(
                                 start = 16.dp,
@@ -527,7 +542,6 @@ fun ProxiesScreen(
                     var menuOpen by remember { mutableStateOf(false) }
                     val isSelected = !isDirectMode && profile.id == selectedProfileId
                     val isTesting = testingProfileIds.contains(profile.id)
-                    val cardShape = RoundedCornerShape(20.dp)
 
                     val cardBg by animateColorAsState(
                         targetValue = if (isSelected) {
@@ -766,7 +780,7 @@ fun ProxiesScreen(
         PrismFloatingHeader(
             hazeState = headerHazeState,
             hazeSourceKey = hazeSourceKey,
-            blurAllowed = isActiveTab && (!isPolicyView || policyHeaderNeedsBlur),
+            blurAllowed = isActiveTab && (if (isPolicyView) policyHeaderNeedsBlur else nodesHeaderNeedsBlur),
             modifier = Modifier.align(Alignment.TopCenter),
             onHeaderHeightChanged = { headerHeightPx = it },
             leading = {

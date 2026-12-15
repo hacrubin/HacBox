@@ -64,8 +64,8 @@ export const CloudSyncPage: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       toast(
         meta.exists
           ? isEn
-            ? `Snapshot ready · ${meta.profileCount} nodes`
-            : `已读取云端快照 · ${meta.profileCount} 个节点`
+            ? `Snapshot ready (${meta.profileCount} nodes)`
+            : `已读取云端快照（${meta.profileCount} 个节点）`
           : isEn
             ? 'No cloud backup yet'
             : '云端暂无备份',
@@ -162,8 +162,8 @@ export const CloudSyncPage: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       ? isEn
         ? 'Empty'
         : '暂无备份'
-      : `${remoteMeta.groupCount} ${isEn ? 'groups' : '分组'} · ${remoteMeta.profileCount} ${isEn ? 'nodes' : '节点'}${
-          remoteMeta.encrypted ? ' · AES-256' : ''
+      : `${remoteMeta.groupCount} ${isEn ? 'groups, ' : '分组，'}${remoteMeta.profileCount} ${isEn ? 'nodes' : '节点'}${
+          remoteMeta.encrypted ? ' (AES-256)' : ''
         }`
 
   return (
@@ -238,7 +238,7 @@ export const CloudSyncPage: React.FC<{ embedded?: boolean }> = ({ embedded = fal
             title={isEn ? 'Last Sync' : '上次同步'}
             valueText={
               settings.syncLastAtMs > 0
-                ? `${formatRelativeDate(settings.syncLastAtMs)}${settings.syncLastDevice ? ` · ${settings.syncLastDevice}` : ''}`
+                ? `${formatRelativeDate(settings.syncLastAtMs)}${settings.syncLastDevice ? ` (${settings.syncLastDevice})` : ''}`
                 : isEn
                   ? 'Never'
                   : '尚未同步'
@@ -300,8 +300,8 @@ export const CloudSyncPage: React.FC<{ embedded?: boolean }> = ({ embedded = fal
           </p>
           {remoteMeta?.exists && (
             <div className="text-[12px] hb-mono" style={{ color: 'var(--hb-text-muted)' }}>
-              {remoteMeta.deviceName || remoteMeta.platform} · {remoteMeta.groupCount}{' '}
-              {isEn ? 'groups' : '分组'} · {remoteMeta.profileCount} {isEn ? 'nodes' : '节点'}
+              {remoteMeta.deviceName || remoteMeta.platform} ({remoteMeta.groupCount}{' '}
+              {isEn ? 'groups, ' : '分组，'}{remoteMeta.profileCount} {isEn ? 'nodes' : '节点'})
             </div>
           )}
           <div className="flex justify-end gap-2">

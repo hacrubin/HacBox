@@ -6,8 +6,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,7 +42,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
@@ -150,6 +159,8 @@ fun SettingsScreen(
         }
     }
 
+    val listState = rememberLazyListState()
+    val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -168,13 +179,14 @@ fun SettingsScreen(
             // LazyColumn composes only visible setting sections on Frame 0 so push/pop transitions
             // stay locked at 120fps without composing all 35+ controls eagerly.
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = statusBarTop + PrismHeaderDefaults.ContentHeight + 6.dp,
+                    top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
                     bottom = navBarBottom + 36.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -736,6 +748,7 @@ fun SettingsScreen(
         PrismSecondaryHeader(
             title = strings.settingsTitle,
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
         )
@@ -775,7 +788,7 @@ private fun ThemeModePreviewTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val borderColor by animateColorAsState(
+    val borderColorState = animateColorAsState(
         targetValue = if (selected) accentColor else Color.Transparent,
         animationSpec = tween(200),
         label = "themeTileBorder",
@@ -790,25 +803,47 @@ private fun ThemeModePreviewTile(
         modifier = modifier.prismPressable(scaleDown = 0.95f, onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
+        Canvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(64.dp)
                 .clip(RoundedCornerShape(14.dp))
-                .then(
-                    if (selected || borderColor.alpha > 0.01f) {
-                        Modifier.border(2.dp, borderColor, RoundedCornerShape(14.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .drawWithContent {
+                    drawContent()
+                    val strokeColor = borderColorState.value
+                    if (strokeColor.alpha > 0.01f) {
+                        val strokePx = 2.dp.toPx()
+                        val half = strokePx / 2f
+                        val radius = (14.dp.toPx() - half).coerceAtLeast(0f)
+                        drawRoundRect(
+                            color = strokeColor,
+                            topLeft = Offset(half, half),
+                            size = Size(size.width - strokePx, size.height - strokePx),
+                            cornerRadius = CornerRadius(radius, radius),
+                            style = Stroke(width = strokePx),
+                        )
+                    }
+                },
         ) {
             when (mode) {
-                ThemeMode.LIGHT -> MiniScreenHalf(isDark = false, pureBlack = false, accentColor = accentColor, modifier = Modifier.fillMaxSize())
-                ThemeMode.DARK -> MiniScreenHalf(isDark = true, pureBlack = pureBlack, accentColor = accentColor, modifier = Modifier.fillMaxSize())
-                ThemeMode.SYSTEM -> Row(modifier = Modifier.fillMaxSize()) {
-                    MiniScreenHalf(isDark = false, pureBlack = false, accentColor = accentColor, modifier = Modifier.weight(1f).fillMaxHeight())
-                    MiniScreenHalf(isDark = true, pureBlack = pureBlack, accentColor = accentColor, modifier = Modifier.weight(1f).fillMaxHeight())
+                ThemeMode.LIGHT -> drawMiniScreenHalf(
+                    left = 0f,
+                    width = size.width,
+                    isDark = false,
+                    pureBlack = false,
+                    accentColor = accentColor,
+                )
+                ThemeMode.DARK -> drawMiniScreenHalf(
+                    left = 0f,
+                    width = size.width,
+                    isDark = true,
+                    pureBlack = pureBlack,
+                    accentColor = accentColor,
+                )
+                ThemeMode.SYSTEM -> {
+                    val half = size.width * 0.5f
+                    drawMiniScreenHalf(left = 0f, width = half, isDark = false, pureBlack = false, accentColor = accentColor)
+                    drawMiniScreenHalf(left = half, width = size.width - half, isDark = true, pureBlack = pureBlack, accentColor = accentColor)
                 }
             }
         }
@@ -824,12 +859,12 @@ private fun ThemeModePreviewTile(
     }
 }
 
-@Composable
-private fun MiniScreenHalf(
+private fun DrawScope.drawMiniScreenHalf(
+    left: Float,
+    width: Float,
     isDark: Boolean,
     pureBlack: Boolean,
     accentColor: Color,
-    modifier: Modifier = Modifier,
 ) {
     val bg = when {
         !isDark -> Color(0xFFE5E7EE)
@@ -841,63 +876,48 @@ private fun MiniScreenHalf(
         pureBlack -> Color(0xFF1A1A1A)
         else -> Color(0xFF1C1C1E)
     }
+    drawRect(color = bg, topLeft = Offset(left, 0f), size = Size(width, size.height))
+    val pad = 7.dp.toPx()
+    val innerW = (width - pad * 2f).coerceAtLeast(0f)
+    if (innerW <= 1f) return
 
-    Column(
-        modifier = modifier
-            .background(bg)
-            .padding(7.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(15.dp)
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(card),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 4.dp)
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(accentColor),
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.75f)
-                    .height(9.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(card),
-            )
-        }
-        // Miniature floating glass dock pill
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(11.dp)
-                .clip(CircleShape)
-                .background(card)
-                .padding(2.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.35f)
-                    .fillMaxHeight()
-                    .clip(CircleShape)
-                    .background(accentColor.copy(alpha = 0.28f)),
-            )
-        }
-    }
+    val topCardH = 15.dp.toPx()
+    val r5 = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+    drawRoundRect(color = card, topLeft = Offset(left + pad, pad), size = Size(innerW, topCardH), cornerRadius = r5)
+
+    val dotRadius = 4.dp.toPx()
+    drawCircle(
+        color = accentColor,
+        radius = dotRadius,
+        center = Offset(left + pad + innerW - 4.dp.toPx() - dotRadius, pad + topCardH * 0.5f),
+    )
+
+    val subH = 9.dp.toPx()
+    val subTop = pad + topCardH + 4.dp.toPx()
+    val r4 = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+    drawRoundRect(color = card, topLeft = Offset(left + pad, subTop), size = Size(innerW * 0.75f, subH), cornerRadius = r4)
+
+    val dockH = 11.dp.toPx()
+    val dockTop = size.height - pad - dockH
+    val dockR = CornerRadius(dockH * 0.5f, dockH * 0.5f)
+    drawRoundRect(color = card, topLeft = Offset(left + pad, dockTop), size = Size(innerW, dockH), cornerRadius = dockR)
+
+    val pillPad = 2.dp.toPx()
+    val pillH = (dockH - pillPad * 2f).coerceAtLeast(0f)
+    val pillW = ((innerW - pillPad * 2f) * 0.35f).coerceAtLeast(0f)
+    drawRoundRect(
+        color = accentColor.copy(alpha = 0.28f),
+        topLeft = Offset(left + pad + pillPad, dockTop + pillPad),
+        size = Size(pillW, pillH),
+        cornerRadius = CornerRadius(pillH * 0.5f, pillH * 0.5f),
+    )
 }
 
 /**
  * Faithful Compose recreation of FlClash `_ColorSwatch`:
- * 44dp touch cell, 32dp solid dot, animated 2.5dp standoff outer ring, spring pop-in checkmark,
+ * 44dp touch cell, 32dp solid dot, animated 2.4dp standoff outer ring, spring pop-in checkmark,
  * and optional subtle system badge for Material You dynamic color.
+ * Ring and dot draw in a single `drawBehind` pass so scrolling back to top incurs minimal layout work.
  */
 @Composable
 private fun FlClashColorSwatch(
@@ -907,7 +927,7 @@ private fun FlClashColorSwatch(
     onClick: () -> Unit,
 ) {
     val surfaces = LocalPrismSurfaces.current
-    val selectionProgress by animateFloatAsState(
+    val selectionProgressState = animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
         animationSpec = PrismMotion.DialogSpring,
         label = "swatchSelection",
@@ -918,36 +938,35 @@ private fun FlClashColorSwatch(
         modifier = Modifier
             .size(44.dp)
             .clip(CircleShape)
-            .prismPressable(scaleDown = 0.88f, onClick = onClick),
+            .prismPressable(scaleDown = 0.88f, onClick = onClick)
+            .drawBehind {
+                val progress = selectionProgressState.value.coerceIn(0f, 1f)
+                if (progress > 0.01f) {
+                    val strokePx = 2.4.dp.toPx()
+                    drawCircle(
+                        color = color.copy(alpha = progress),
+                        radius = (size.minDimension - strokePx) * 0.5f,
+                        style = Stroke(width = strokePx),
+                    )
+                }
+                drawCircle(
+                    color = color,
+                    radius = 16.dp.toPx(),
+                )
+            },
         contentAlignment = Alignment.Center,
     ) {
-        if (selectionProgress > 0.01f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .border(2.4.dp, color.copy(alpha = selectionProgress.coerceIn(0f, 1f)), CircleShape),
-            )
-        }
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .background(color),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (selectionProgress > 0.01f) {
-                HacIcon(
-                    glyph = HacGlyph.Check,
-                    size = 16.dp,
-                    tint = checkTint,
-                    modifier = Modifier.graphicsLayer {
-                        val s = selectionProgress.coerceAtLeast(0f)
-                        scaleX = s
-                        scaleY = s
-                    },
-                )
-            }
-        }
+        HacIcon(
+            glyph = HacGlyph.Check,
+            size = 16.dp,
+            tint = checkTint,
+            modifier = Modifier.graphicsLayer {
+                val s = selectionProgressState.value.coerceAtLeast(0f)
+                alpha = s.coerceIn(0f, 1f)
+                scaleX = s
+                scaleY = s
+            },
+        )
         if (isSystemBadge) {
             Surface(
                 shape = CircleShape,

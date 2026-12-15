@@ -774,6 +774,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         )
         val activeCtrlStatus = ActiveControllerStatus(
             clashActive = activeController.enabled,
+            clashHost = if (activeController.enabled) activeController.effectiveHost else "",
             clashPort = if (activeController.enabled) activeController.port else 0,
             clashPanelOrigin = appliedClashOrigin,
             nativeActive = activeController.native.enabled,
@@ -863,6 +864,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val nativeDashLive = lastGood.activeController.native.enabled && lastGood.activeController.native.dashboard && lastGood.assetsReady
         val restoredStatus = ActiveControllerStatus(
             clashActive = lastGood.activeController.enabled,
+            clashHost = if (lastGood.activeController.enabled) lastGood.activeController.effectiveHost else "",
             clashPort = if (lastGood.activeController.enabled) lastGood.activeController.port else 0,
             clashPanelOrigin = appliedClashOrigin,
             nativeActive = lastGood.activeController.native.enabled,

@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -258,6 +259,11 @@ fun UpdateScreen(
     }
     val appListState = rememberLazyListState()
     val coreListState = rememberLazyListState()
+    val headerNeedsBlur by remember(pagerState, appListState, coreListState) {
+        derivedStateOf {
+            if (pagerState.currentPage == 0) appListState.canScrollBackward else coreListState.canScrollBackward
+        }
+    }
     var glassBounceSeq by remember { mutableIntStateOf(0) }
     val appHeroChecking = checking || download.phase == DownloadPhase.VERIFYING
 
@@ -762,6 +768,7 @@ fun UpdateScreen(
         PrismSecondaryHeader(
             title = strings.updateCenterTitle,
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             onHeaderHeightChanged = { headerHeightPx = it },

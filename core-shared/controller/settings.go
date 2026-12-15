@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	DefaultHost       = "127.0.0.1"
 	DefaultPort       = 9090
 	DefaultNativePort = 9091
 	DefaultPanel      = "https://d.metacubex.one"
@@ -27,34 +28,108 @@ const (
 // a shared backup, or the JSON copied from the configuration preview.
 type Settings struct {
 	// Keep the original Clash fields at the top level for existing clients.
-	Native   NativeSettings `json:"native"`
-	Enabled  bool           `json:"enabled"`
-	Port     int            `json:"port"`
-	Secret   string         `json:"secret"`
-	PanelURL string         `json:"panelUrl"`
+	Native         NativeSettings `json:"native"`
+	Enabled        bool           `json:"enabled"`
+	Host           string         `json:"host,omitempty"`
+	Port           int            `json:"port"`
+	Secret         string         `json:"secret"`
+	PanelURL       string         `json:"panelUrl"`
+	SuppressCustom bool           `json:"suppressCustom,omitempty"`
 }
 
 type NativeSettings struct {
-	Enabled   bool   `json:"enabled"`
-	Port      int    `json:"port"`
-	Secret    string `json:"secret"`
-	Dashboard bool   `json:"dashboard"`
+	Enabled        bool   `json:"enabled"`
+	Port           int    `json:"port"`
+	Secret         string `json:"secret"`
+	Dashboard      bool   `json:"dashboard"`
+	SuppressCustom bool   `json:"suppressCustom,omitempty"`
 }
 
 func Defaults() Settings {
 	return Settings{
+		Host:     DefaultHost,
 		Port:     DefaultPort,
 		PanelURL: DefaultPanel,
 		Native:   NativeSettings{Port: DefaultNativePort, Dashboard: true},
 	}
 }
 
+// NormalizeHost validates and canonicalizes a Clash API listen host.
+// Empty input defaults to 127.0.0.1; localhost normalizes to 127.0.0.1;
+// IPv4 and IPv6 literals (with or without brackets, no zone ID) are accepted.
+func NormalizeHost(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultHost, nil
+	}
+	if strings.EqualFold(trimmed, "localhost") {
+		return DefaultHost, nil
+	}
+	bracketed := false
+	if strings.HasPrefix(trimmed, "[") || strings.HasSuffix(trimmed, "]") {
+		if len(trimmed) < 3 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+			return "", errors.New("invalid external controller host")
+		}
+		trimmed = trimmed[1 : len(trimmed)-1]
+		bracketed = true
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil || addr.Zone() != "" {
+		return "", errors.New("invalid external controller host")
+	}
+	if bracketed && !addr.Is6() {
+		return "", errors.New("invalid external controller host")
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return formatWHATWGIPv6(addr), nil
+	}
+	return addr.String(), nil
+}
+
+// ProbeNetwork selects the TCP address family matching sing-box's listener setup.
+func ProbeNetwork(host string) string {
+	norm, err := NormalizeHost(host)
+	if err != nil {
+		return "tcp"
+	}
+	addr, err := netip.ParseAddr(norm)
+	if err != nil {
+		return "tcp"
+	}
+	if addr.Is4() {
+		return "tcp4"
+	}
+	if addr.Is6() && !addr.IsUnspecified() {
+		return "tcp6"
+	}
+	return "tcp"
+}
+
+func (s Settings) EffectiveHost() string {
+	if norm, err := NormalizeHost(s.Host); err == nil {
+		return norm
+	}
+	return DefaultHost
+}
+
 func (s NativeSettings) Address() string {
-	return net.JoinHostPort("127.0.0.1", strconv.Itoa(s.Port))
+	return net.JoinHostPort(DefaultHost, strconv.Itoa(s.Port))
 }
 
 func (s Settings) Address() string {
-	return net.JoinHostPort("127.0.0.1", strconv.Itoa(s.Port))
+	return net.JoinHostPort(s.EffectiveHost(), strconv.Itoa(s.Port))
+}
+
+func (s Settings) LocalOrigin() string {
+	host := s.EffectiveHost()
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsUnspecified() {
+		if addr.Is6() {
+			return "http://" + net.JoinHostPort("::1", strconv.Itoa(s.Port))
+		}
+		return "http://" + net.JoinHostPort(DefaultHost, strconv.Itoa(s.Port))
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(s.Port))
 }
 
 func hasInvalidPercentEscape(raw string) bool {
@@ -238,6 +313,9 @@ func validateListener(port, mixedPort int, secret string) error {
 
 func (s Settings) Validate(mixedPort int) error {
 	if s.Enabled {
+		if _, err := NormalizeHost(s.Host); err != nil {
+			return err
+		}
 		if err := validateListener(s.Port, mixedPort, s.Secret); err != nil {
 			return err
 		}
@@ -246,7 +324,7 @@ func (s Settings) Validate(mixedPort int) error {
 		}
 	}
 	if s.Native.Enabled {
-		if s.Enabled && s.Port == s.Native.Port {
+		if s.Enabled && s.Port == s.Native.Port && listenAddrOverlapsLoopbackV4(s.EffectiveHost(), true) {
 			return errors.New("external controllers cannot share a port")
 		}
 		return validateListener(s.Native.Port, mixedPort, s.Native.Secret)
@@ -254,7 +332,9 @@ func (s Settings) Validate(mixedPort int) error {
 	return nil
 }
 
-// Apply after overrides. Disabled switches leave custom JSON untouched.
+// Apply after overrides. User-disabled switches leave custom JSON untouched,
+// whereas runtime fault degradation (SuppressCustom) removes the taken-over
+// custom listener so an override API cannot silently resurrect on bind failure.
 // The native API is a service, independent of experimental.clash_api.
 func (s Settings) Apply(opts *option.Options) error {
 	if err := s.Validate(0); err != nil {
@@ -262,8 +342,19 @@ func (s Settings) Apply(opts *option.Options) error {
 	}
 	if s.Native.Enabled {
 		s.Native.apply(opts)
+	} else if s.Native.SuppressCustom {
+		s.Native.suppress(opts)
 	}
 	if !s.Enabled {
+		if s.SuppressCustom && opts.Experimental != nil && opts.Experimental.ClashAPI != nil {
+			if opts.Experimental.ClashAPI.DefaultMode != "" {
+				opts.Experimental.ClashAPI = &option.ClashAPIOptions{
+					DefaultMode: opts.Experimental.ClashAPI.DefaultMode,
+				}
+			} else {
+				opts.Experimental.ClashAPI = nil
+			}
+		}
 		return nil
 	}
 	origin, _ := panelOrigin(s.PanelURL)
@@ -275,7 +366,7 @@ func (s Settings) Apply(opts *option.Options) error {
 	api := &option.ClashAPIOptions{
 		ExternalController:       s.Address(),
 		Secret:                   s.Secret,
-		AccessControlAllowOrigin: []string{"http://" + s.Address()},
+		AccessControlAllowOrigin: []string{s.LocalOrigin()},
 	}
 	if origin != "" {
 		api.AccessControlAllowOrigin = append(api.AccessControlAllowOrigin, origin)
@@ -314,6 +405,25 @@ func (s NativeSettings) apply(opts *option.Options) {
 		}
 	}
 	opts.Services = append(opts.Services, option.Service{Type: C.TypeAPI, Options: api})
+}
+
+func (s NativeSettings) suppress(opts *option.Options) {
+	if s.Port <= 0 || s.Port > 65535 {
+		return
+	}
+	for i, svc := range opts.Services {
+		current, ok := svc.Options.(*option.APIServiceOptions)
+		if svc.Type == C.TypeAPI && ok && current.ListenPort == uint16(s.Port) {
+			listenStr := ""
+			if current.Listen != nil {
+				listenStr = netip.Addr(*current.Listen).String()
+			}
+			if listenAddrOverlapsLoopbackV4(listenStr, true) {
+				opts.Services = append(opts.Services[:i], opts.Services[i+1:]...)
+				return
+			}
+		}
+	}
 }
 
 type parsedInbound struct {
@@ -488,19 +598,130 @@ func ConfigDeclaresNativePort(configJSON string, port int) bool {
 // base config runningCfg and applied activeCtrl already owns 127.0.0.1:port for
 // the same API kind (so a reload can re-bind it after stopping the running core).
 func IsLoopbackTCPPortHeldBySameKind(runningCfg string, activeCtrl Settings, port int, isNative bool) bool {
+	return IsTCPPortHeldBySameKind(runningCfg, activeCtrl, DefaultHost, port, isNative)
+}
+
+// IsTCPPortHeldBySameKind reports whether a currently running core with base
+// config runningCfg and applied activeCtrl already owns an overlapping TCP
+// listener for the same API kind at host:port.
+func IsTCPPortHeldBySameKind(runningCfg string, activeCtrl Settings, host string, port int, isNative bool) bool {
 	if port <= 0 || port > 65535 {
+		return false
+	}
+	targetHost, err := NormalizeHost(host)
+	if err != nil {
 		return false
 	}
 	if !isNative {
 		if activeCtrl.Enabled {
-			return activeCtrl.Port == port
+			return activeCtrl.Port == port && listenAddrOverlaps(activeCtrl.EffectiveHost(), true, targetHost, true)
 		}
-		return ConfigDeclaresClashPort(runningCfg, port)
+		doc, ok := parseListenerDoc(runningCfg)
+		if !ok {
+			return false
+		}
+		clashHost, clashPort, hasClash := clashListenerFromDoc(doc)
+		return hasClash && clashPort == port && listenAddrOverlaps(clashHost, false, targetHost, true)
 	}
 	if activeCtrl.Native.Enabled && activeCtrl.Native.Port == port {
-		return true
+		return listenAddrOverlapsLoopbackV4(targetHost, true)
 	}
 	return ConfigDeclaresNativePort(runningCfg, port)
+}
+
+// IsTCPPortHeldByRunningCore reports whether a currently running core with base
+// config runningCfg and applied activeCtrl already owns an overlapping TCP
+// listener for either controller API at host:port (so a reload will release it
+// before rebinding — e.g. atomically handing a port from Clash API to sing-box API).
+func IsTCPPortHeldByRunningCore(runningCfg string, activeCtrl Settings, host string, port int) bool {
+	if port <= 0 || port > 65535 {
+		return false
+	}
+	targetHost, err := NormalizeHost(host)
+	if err != nil {
+		return false
+	}
+	if activeCtrl.Enabled && activeCtrl.Port == port && listenAddrOverlaps(activeCtrl.EffectiveHost(), true, targetHost, true) {
+		return true
+	}
+	if activeCtrl.Native.Enabled && activeCtrl.Native.Port == port && listenAddrOverlapsLoopbackV4(targetHost, true) {
+		return true
+	}
+	doc, ok := parseListenerDoc(runningCfg)
+	if !ok {
+		return false
+	}
+	if !activeCtrl.Enabled && !activeCtrl.SuppressCustom {
+		if clashHost, clashPort, hasClash := clashListenerFromDoc(doc); hasClash && clashPort == port && listenAddrOverlaps(clashHost, false, targetHost, true) {
+			return true
+		}
+	}
+	for _, svc := range doc.Services {
+		if strings.EqualFold(svc.Type, C.TypeAPI) && svc.ListenPort == port && listenAddrOverlaps(svc.Listen, true, targetHost, true) {
+			if !activeCtrl.Native.Enabled && activeCtrl.Native.SuppressCustom && svc.ListenPort == activeCtrl.Native.Port && listenAddrOverlapsLoopbackV4(svc.Listen, true) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// BuildFallbackPlan returns an ordered single-endpoint-first degradation sequence
+// when core startup fails due to a controller bind error (for example after a
+// network change invalidates a saved LAN listen IP). It sets SuppressCustom on
+// degraded endpoints so taken-over override listeners never resurrect, and never
+// expands listen scope.
+func BuildFallbackPlan(initial Settings, errMsg string) []Settings {
+	if !initial.Enabled && !initial.Native.Enabled {
+		return nil
+	}
+	msg := strings.ToLower(errMsg)
+	isControllerFailure := strings.Contains(msg, "external controller") ||
+		strings.Contains(msg, "clash") ||
+		strings.Contains(msg, "service/api") ||
+		strings.Contains(msg, "bind:") ||
+		strings.Contains(msg, "address already in use") ||
+		strings.Contains(msg, "only one usage of each socket address") ||
+		strings.Contains(msg, "cannot assign requested address") ||
+		strings.Contains(msg, "can't assign requested address") ||
+		strings.Contains(msg, "requested address is not valid") ||
+		strings.Contains(msg, "invalid external")
+	if !isControllerFailure {
+		return nil
+	}
+	disableBoth := initial
+	if initial.Enabled {
+		disableBoth.Enabled = false
+		disableBoth.SuppressCustom = true
+	}
+	if initial.Native.Enabled {
+		disableBoth.Native.Enabled = false
+		disableBoth.Native.SuppressCustom = true
+	}
+	if initial.Enabled && initial.Native.Enabled {
+		disableClashOnly := initial
+		disableClashOnly.Enabled = false
+		disableClashOnly.SuppressCustom = true
+		disableNativeOnly := initial
+		disableNativeOnly.Native.Enabled = false
+		disableNativeOnly.Native.SuppressCustom = true
+		blamesClash := strings.Contains(msg, "external controller") ||
+			strings.Contains(msg, "clash") ||
+			strings.Contains(msg, strings.ToLower(initial.Address())) ||
+			strings.Contains(msg, fmt.Sprintf("127.0.0.1:%d", initial.Port))
+		blamesNative := strings.Contains(msg, "service/api") ||
+			strings.Contains(msg, strings.ToLower(initial.Native.Address()))
+		switch {
+		case blamesClash && !blamesNative:
+			return []Settings{disableClashOnly, disableBoth}
+		case blamesNative && !blamesClash:
+			return []Settings{disableNativeOnly, disableBoth}
+		default:
+			return []Settings{disableNativeOnly, disableClashOnly, disableBoth}
+		}
+	}
+	return []Settings{disableBoth}
 }
 
 // ConfigHasPortConflict reports whether enabling the specified managed API kind
@@ -545,7 +766,7 @@ func ConfigHasPortConflict(configJSON string, port int, isNative bool) bool {
 // orders (controller-then-override and override-then-controller), same-kind
 // takeover replacement, TCP vs UDP separation, and address overlap semantics.
 func CheckEffectiveConflicts(configJSON string, external Settings) error {
-	if external.Enabled && external.Native.Enabled && external.Port == external.Native.Port {
+	if external.Enabled && external.Native.Enabled && external.Port == external.Native.Port && listenAddrOverlapsLoopbackV4(external.EffectiveHost(), true) {
 		return fmt.Errorf("controller_port_busy:clash:%d: external controllers cannot share a port", external.Port)
 	}
 	doc, ok := parseListenerDoc(configJSON)
@@ -564,7 +785,7 @@ func CheckEffectiveConflicts(configJSON string, external Settings) error {
 		listeners = append(listeners, tcpListener{
 			kind:             "clash",
 			managed:          true,
-			addr:             "127.0.0.1",
+			addr:             external.EffectiveHost(),
 			emptyMeansLoopbk: true,
 			port:             external.Port,
 		})

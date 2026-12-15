@@ -53,7 +53,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -77,7 +76,6 @@ import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
 
 private sealed interface DashboardViewState {
     data object Loading : DashboardViewState
@@ -172,10 +170,12 @@ fun SingBoxDashboardScreen(
             .fillMaxSize()
             .background(surfaces.page),
     ) {
+        // Do NOT wrap AndroidView(WebView) in hazeSource: WebView is padded strictly below
+        // the header, and recording a live hardware-accelerated Chromium surface into an
+        // offscreen Haze GraphicsLayer causes continuous Vulkan/Skia flicker on Android.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .hazeSource(state = headerHazeState, key = "singbox_dashboard_content")
                 .padding(
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight,
                     bottom = navBarBottom,
@@ -232,7 +232,7 @@ fun SingBoxDashboardScreen(
                         runEpoch = activeControllerStatus.runEpoch,
                         secretEpoch = secretEpoch,
                         reloadNonce = reloadNonce,
-                        isReady = viewState == DashboardViewState.Ready,
+                        isDark = surfaces.isDark,
                         onWebViewCreated = { webViewRef = it },
                         onWebViewDisposed = {
                             if (webViewRef === it) webViewRef = null
@@ -286,7 +286,7 @@ fun SingBoxDashboardScreen(
         PrismSecondaryHeader(
             title = strings.singBoxDashboardTitle,
             hazeState = headerHazeState,
-            hazeSourceKey = "singbox_dashboard_content",
+            blurAllowed = false,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
@@ -313,7 +313,7 @@ private fun EmbeddedSingBoxWebView(
     runEpoch: Long,
     secretEpoch: Int,
     reloadNonce: Int,
-    isReady: Boolean,
+    isDark: Boolean,
     onWebViewCreated: (WebView?) -> Unit,
     onWebViewDisposed: (WebView) -> Unit,
     onCanGoBackChanged: (Boolean) -> Unit,
@@ -451,6 +451,7 @@ private fun EmbeddedSingBoxWebView(
                 }
 
                 webView.apply {
+                    setBackgroundColor(if (isDark) 0xFF1E1E1E.toInt() else 0xFFFAFAFA.toInt())
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -637,9 +638,9 @@ private fun EmbeddedSingBoxWebView(
                     }
                 }
             },
-            modifier = Modifier
-                .fillMaxSize()
-                .alpha(if (isReady) 1f else 0f),
+            // Keep WebView free of Compose alpha/layer modifiers (DashboardProgressCard overlays
+            // it opaquely until Ready) to avoid hardware compositing layer flicker on Android.
+            modifier = Modifier.fillMaxSize(),
         )
     }
 }

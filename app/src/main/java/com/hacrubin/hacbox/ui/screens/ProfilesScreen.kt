@@ -12,6 +12,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -116,7 +118,7 @@ import kotlin.math.roundToInt
  * - Long-press card: context Popover menu anchored at exact touch point (Update / Copy URL / Rename / Delete)
  * - Manage & Sort Drawer: bottom sheet with system-style "Checkbox + 全选", clean trash icon, and drag-to-reorder handles
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ProfilesScreen(
     groups: List<ProxyGroupEntity>,
@@ -429,23 +431,58 @@ fun ProfilesScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Spacer(Modifier.height(2.dp))
-                            val subtitleText = buildString {
-                                append(strings.nodesCount(count))
-                                append(" · ")
-                                append(if (isSub) strings.subscriptionTag else strings.localGroupTag)
+                            Spacer(Modifier.height(4.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = strings.nodesCount(count),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.align(Alignment.CenterVertically),
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = surfaces.block,
+                                    modifier = Modifier.align(Alignment.CenterVertically),
+                                ) {
+                                    Text(
+                                        text = if (isSub) strings.subscriptionTag else strings.localGroupTag,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
                                 if (isSub && group.autoUpdate) {
-                                    append(" · ")
-                                    append(strings.autoUpdateBadge(group.autoUpdateIntervalHours.coerceIn(1, 720)))
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = MaterialTheme.colorScheme.primary.copy(
+                                            alpha = if (surfaces.isDark) 0.16f else 0.10f,
+                                        ),
+                                        modifier = Modifier.align(Alignment.CenterVertically),
+                                    ) {
+                                        Text(
+                                            text = strings.autoUpdateBadge(group.autoUpdateIntervalHours.coerceIn(1, 720)),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            ),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
                                 }
                             }
-                            Text(
-                                text = subtitleText,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                     }
 
@@ -1395,13 +1432,35 @@ private fun ManageAndReorderProfilesSheet(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = "${strings.nodesCount(count)} · ${if (isSub) strings.subscriptionTag else strings.localGroupTag}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Spacer(Modifier.height(2.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = strings.nodesCount(count),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = surfaces.block,
+                                ) {
+                                    Text(
+                                        text = if (isSub) strings.subscriptionTag else strings.localGroupTag,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
                         }
 
                         // Dedicated drag handle for smooth live vertical reordering
@@ -1638,7 +1697,7 @@ private fun EditProfileGroupSheet(
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             PrismSwitchRow(
-                                title = if (autoUpdate) "${strings.autoUpdateTitle} · ${strings.autoUpdateBadge(parsedHours)}" else strings.autoUpdateTitle,
+                                title = strings.autoUpdateTitle,
                                 checked = autoUpdate,
                                 onCheckedChange = { autoUpdate = it },
                             )

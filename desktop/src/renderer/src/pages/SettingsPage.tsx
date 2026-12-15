@@ -247,10 +247,11 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             glyph="Tune"
             title={strings.autoLightweightLabel}
             checked={Boolean(settings.autoLightweight)}
+            detached={Boolean(settings.autoLightweight)}
             onChange={(v) => void updateSettings({ autoLightweight: v }, false)}
           />
           {settings.autoLightweight && (
-            <div className="px-3 pb-3">
+            <div className="px-3 pb-3 pt-0.5">
               <div className="rounded-[16px] overflow-hidden" style={{ backgroundColor: 'var(--hb-block)' }}>
                 <PrismSettingRow
                   title={strings.lightweightModeLabel}

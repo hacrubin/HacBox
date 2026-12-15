@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,12 +35,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -70,7 +72,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
@@ -106,6 +107,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
@@ -172,33 +174,19 @@ object HacHaptics {
 }
 
 /**
- * Tactile press scale spring feedback via GPU graphicsLayer (zero relayout).
+ * Tactile press scale spring feedback via Compose 1.7 [IndicationNodeFactory]
+ * (zero subcomposition, zero relayout, zero idle layer allocation).
  */
 fun Modifier.prismPressable(
     enabled: Boolean = true,
     scaleDown: Float = 0.968f,
     onClick: () -> Unit,
-): Modifier = composed {
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (pressed && enabled) scaleDown else 1f,
-        animationSpec = PrismMotion.PressSpring,
-        label = "prismPressScale",
-    )
-    this
-        .graphicsLayer {
-            val s = scaleState.value
-            scaleX = s
-            scaleY = s
-        }
-        .clickable(
-            enabled = enabled,
-            interactionSource = interactionSource,
-            indication = null,
-            onClick = onClick,
-        )
-}
+): Modifier = this.clickable(
+    interactionSource = null,
+    indication = PrismScaleIndication(scaleDown),
+    enabled = enabled,
+    onClick = onClick,
+)
 
 /**
  * Plush Q-bouncy liquid-capsule switch matching prism_ui/lib/switch.dart:
@@ -719,10 +707,17 @@ fun PrismFloatingHeader(
         }
     }
 
+    val backdropAlphaState = animateFloatAsState(
+        targetValue = if (blurAllowed) 1f else 0f,
+        animationSpec = tween(160),
+        label = "headerBackdropAlpha",
+    )
+
     Box(modifier = modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
                 .matchParentSize()
+                .graphicsLayer { alpha = backdropAlphaState.value }
                 .hazeEffect(state = hazeState, style = headerHazeStyle) {
                     blurEnabled = pageSettledState.value && blurAllowed
                     inputScale = HazeInputScale.Fixed(0.4f)
@@ -783,6 +778,7 @@ fun PrismSecondaryHeader(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     hazeSourceKey: Any? = null,
+    blurAllowed: Boolean = true,
     onHeaderHeightChanged: ((Int) -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     subHeader: (@Composable ColumnScope.() -> Unit)? = null,
@@ -791,6 +787,7 @@ fun PrismSecondaryHeader(
         hazeState = hazeState,
         modifier = modifier,
         hazeSourceKey = hazeSourceKey,
+        blurAllowed = blurAllowed,
         onHeaderHeightChanged = onHeaderHeightChanged,
         leading = {
             PrismTopIconButton(
@@ -1160,7 +1157,7 @@ fun <T> PrismSegmentedControl(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun PrismTextField(
     value: String,
@@ -1178,20 +1175,19 @@ fun PrismTextField(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val surfaces = LocalPrismSurfaces.current
-    val density = LocalDensity.current
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    val imeBottom = WindowInsets.ime.getBottom(density)
+    val imeVisible = WindowInsets.isImeVisible
     val borderColor by animateColorAsState(
         targetValue = if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
         animationSpec = tween(160),
         label = "inputBorder",
     )
 
-    // Keep focused inputs smoothly scrolled above the soft keyboard as IME opens or resizes.
-    LaunchedEffect(focused, imeBottom) {
-        if (focused) {
+    // Trigger bringIntoView only when IME opens on a focused field (never per-pixel during IME hide/swipe-back).
+    LaunchedEffect(focused, imeVisible) {
+        if (focused && imeVisible) {
             delay(80L)
             runCatching { bringIntoViewRequester.bringIntoView() }
         }
@@ -1762,6 +1758,7 @@ fun PrismDialog(
     cancelText: String = "",
     onConfirm: () -> Unit = onDismiss,
     confirmEnabled: Boolean = true,
+    confirmDestructive: Boolean = false,
     actionMode: PrismDialogActionMode = PrismDialogActionMode.HEADER_CHECK,
     scrollable: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
@@ -1771,35 +1768,55 @@ fun PrismDialog(
     val shape = RoundedCornerShape(26.dp)
     val maxDialogHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.86f)
 
-    Dialog(onDismissRequest = onDismiss) {
+    // Edge-to-edge dialog window avoids legacy WindowManager snap relayouts so imePadding()
+    // tracks native 120Hz WindowInsetsAnimation smoothly during keyboard open & swipe-back dismiss.
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
         val enterProgress = remember { Animatable(0f) }
         LaunchedEffect(Unit) {
             enterProgress.animateTo(1f, animationSpec = PrismMotion.DialogSpring)
         }
-        val p = enterProgress.value
+        val backdropInteraction = remember { MutableInteractionSource() }
+        val cardInteraction = remember { MutableInteractionSource() }
 
-        Surface(
-            shape = shape,
-            color = if (surfaces.isDark) Color(0xFF222224) else surfaces.card,
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxDialogHeight)
+                .fillMaxSize()
+                .clickable(interactionSource = backdropInteraction, indication = null, onClick = onDismiss)
+                .systemBarsPadding()
                 .imePadding()
-                .graphicsLayer {
-                    val s = 0.93f + 0.07f * p
-                    scaleX = s
-                    scaleY = s
-                    alpha = (p * 1.35f).coerceIn(0f, 1f)
-                    translationY = (12f * (1f - p).coerceAtLeast(0f)) * density
-                }
-                .shadow(
-                    elevation = 24.dp,
-                    shape = shape,
-                    clip = false,
-                    ambientColor = Color.Black.copy(alpha = 0.14f),
-                    spotColor = Color.Black.copy(alpha = 0.22f),
-                ),
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            contentAlignment = Alignment.Center,
         ) {
+            Surface(
+                shape = shape,
+                color = if (surfaces.isDark) Color(0xFF222224) else surfaces.card,
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .heightIn(max = maxDialogHeight)
+                    .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
+                    .graphicsLayer {
+                        val p = enterProgress.value
+                        val s = 0.93f + 0.07f * p
+                        scaleX = s
+                        scaleY = s
+                        alpha = (p * 1.35f).coerceIn(0f, 1f)
+                        translationY = (12f * (1f - p).coerceAtLeast(0f)) * density
+                    }
+                    .shadow(
+                        elevation = 24.dp,
+                        shape = shape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.14f),
+                        spotColor = Color.Black.copy(alpha = 0.22f),
+                    ),
+            ) {
             Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1895,12 +1912,22 @@ fun PrismDialog(
                                 )
                             }
                         }
+                        val confirmBaseColor = if (confirmDestructive) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                        val confirmOnColor = if (confirmDestructive) {
+                            MaterialTheme.colorScheme.onError
+                        } else {
+                            MaterialTheme.colorScheme.onPrimary
+                        }
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (confirmEnabled) {
-                                MaterialTheme.colorScheme.primary
+                                confirmBaseColor
                             } else {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                confirmBaseColor.copy(alpha = 0.35f)
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -1913,12 +1940,13 @@ fun PrismDialog(
                                     text = confirmText,
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    color = confirmOnColor,
                                 )
                             }
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -1941,7 +1969,6 @@ fun PrismToastHost(
         LaunchedEffect(data) {
             enterAnim.animateTo(1f, animationSpec = PrismMotion.DialogSpring)
         }
-        val p = enterAnim.value
         val shape = RoundedCornerShape(18.dp)
         val container = if (surfaces.isDark) Color(0xFF2A2A2C) else surfaces.card
         Surface(
@@ -1950,6 +1977,7 @@ fun PrismToastHost(
             modifier = Modifier
                 .padding(horizontal = 24.dp)
                 .graphicsLayer {
+                    val p = enterAnim.value
                     val s = 0.94f + 0.06f * p
                     scaleX = s
                     scaleY = s

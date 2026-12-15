@@ -15,11 +15,66 @@ import { useAppStore } from '@/store/useAppStore'
 import type { AppSettings, ControllerEndpoint, ExternalControllerSettings } from '@shared/types'
 
 const defaultPanel = 'https://d.metacubex.one'
+const defaultHost = '127.0.0.1'
 
 function newSecret(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, '0')
   ).join('')
+}
+
+function normalizeControllerHost(raw?: string): string | null {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return defaultHost
+  if (trimmed.toLowerCase() === 'localhost') return defaultHost
+  let host = trimmed
+  let bracketed = false
+  if (host.startsWith('[') || host.endsWith(']')) {
+    if (host.length < 3 || !host.startsWith('[') || !host.endsWith(']')) return null
+    host = host.slice(1, -1)
+    bracketed = true
+  }
+  if (/[\s@/?#%\\]/.test(host)) return null
+  if (!bracketed && isStrictIPv4(host)) return host
+  if (!host.includes(':')) return null
+  try {
+    const parsed = new URL(`http://[${host}]`)
+    const h = parsed.hostname.toLowerCase()
+    if (!h.startsWith('[') || !h.endsWith(']')) return null
+    const v6 = h.slice(1, -1)
+    // Match Go netip.Addr.Unmap() and Android ExternalControllerSettings.normalizeHost.
+    const mapped = v6.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+    if (mapped) {
+      const hi = parseInt(mapped[1], 16)
+      const lo = parseInt(mapped[2], 16)
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+    }
+    return v6
+  } catch {
+    return null
+  }
+}
+
+function isLoopbackHost(host: string): boolean {
+  return host === '127.0.0.1' || host === '::1'
+}
+
+function isWildcardHost(host: string): boolean {
+  return host === '0.0.0.0' || host === '::'
+}
+
+function formatHostPort(host: string, port: number): string {
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`
+}
+
+function localOriginFor(host: string, port: number): string {
+  if (host === '0.0.0.0') return `http://127.0.0.1:${port}`
+  if (host === '::') return `http://[::1]:${port}`
+  return `http://${formatHostPort(host, port)}`
+}
+
+function hostsOverlapLoopbackV4(host: string): boolean {
+  return host === '127.0.0.1' || host === '0.0.0.0' || host === '::'
 }
 
 function hasInvalidPercentEscape(raw: string): boolean {
@@ -158,6 +213,7 @@ const ApiSection: React.FC<{
     res: {
       ok: boolean
       busyPort?: boolean
+      hostUnavailable?: boolean
       busyKind?: 'clash' | 'native'
       busyPortNum?: number
       error?: string
@@ -169,55 +225,86 @@ const ApiSection: React.FC<{
   const toast = useAppStore((s) => s.toast)
   const [editor, setEditor] = useState<Editor | null>(null)
   const [draft, setDraft] = useState('')
+  const [hostDraft, setHostDraft] = useState(defaultHost)
   const [visible, setVisible] = useState(false)
   const [busyPort, setBusyPort] = useState<number>()
+  const [unavailableHost, setUnavailableHost] = useState<string>()
 
   const control = settings.externalController
   const api = native ? control.native : control
   const other = native ? control : control.native
-  const address = `127.0.0.1:${api.port}`
+  const currentHost = native ? defaultHost : (normalizeControllerHost(control.host) ?? defaultHost)
+  const address = formatHostPort(currentHost, api.port)
   const name = native ? 'sing-box API' : 'Clash API'
 
   const edit = (field: Editor, busy?: number) => {
     if (saving) return
     setVisible(false)
     setBusyPort(busy)
-    setDraft(field === 'port' ? String(api.port) : field === 'secret' ? api.secret : control.panelUrl)
+    setUnavailableHost(undefined)
+    if (field === 'port') {
+      setHostDraft(currentHost)
+      setDraft(String(api.port))
+    } else {
+      setDraft(field === 'secret' ? api.secret : control.panelUrl)
+    }
     setEditor(field)
   }
   const close = () => {
     setEditor(null)
     setDraft('')
+    setHostDraft(defaultHost)
     setVisible(false)
     setBusyPort(undefined)
+    setUnavailableHost(undefined)
   }
-  const conflict = (port: number) =>
-    port === settings.mixedPort || Boolean(other?.enabled && port === other.port)
+  const conflict = (port: number, host: string = currentHost) => {
+    if (port === settings.mixedPort) return true
+    if (!other?.enabled || port !== other.port) return false
+    const clashHost = native ? (normalizeControllerHost(control.host) ?? defaultHost) : host
+    return hostsOverlapLoopbackV4(clashHost)
+  }
 
   const apply = async (
-    patch: Partial<ControllerEndpoint> & { panelUrl?: string; dashboard?: boolean }
+    patch: Partial<ControllerEndpoint> & { host?: string; panelUrl?: string; dashboard?: boolean }
   ): Promise<boolean> => {
     if (saving) return false
     const next = native
       ? { ...control, native: { ...control.native, ...patch } }
       : { ...control, ...patch }
     const target = native ? next.native : next
-    if (target.enabled && conflict(target.port)) {
+    const targetHost = native ? defaultHost : (normalizeControllerHost(next.host) ?? defaultHost)
+    if (!native && patch.host !== undefined) {
+      next.host = targetHost
+    }
+    if (target.enabled && conflict(target.port, targetHost)) {
       edit('port')
       return false
     }
     if (target.enabled && !target.secret) target.secret = newSecret()
-    if (Object.entries(patch).every(([key, value]) => api[key as keyof typeof api] === value)) {
+    const unchanged = Object.entries(patch).every(([key, value]) => {
+      if (key === 'host' && !native) return currentHost === value
+      return api[key as keyof typeof api] === value
+    })
+    if (unchanged) {
       close()
       return true
     }
     const { res } = await save(next)
     if (!res.ok) {
-      // Only open the port-busy editor when the daemon reports a collision for this API.
+      // Only open the port/host editor when the daemon reports an error for this API.
       const expectedKind = native ? 'native' : 'clash'
-      if (res.busyPort && target.enabled && (!res.busyKind || res.busyKind === expectedKind)) {
+      if (res.hostUnavailable && target.enabled && (!res.busyKind || res.busyKind === expectedKind)) {
+        setBusyPort(undefined)
+        setUnavailableHost(targetHost)
+        setHostDraft(targetHost)
+        setDraft(String(target.port))
+        setEditor('port')
+      } else if (res.busyPort && target.enabled && (!res.busyKind || res.busyKind === expectedKind)) {
         const busyNum = res.busyPortNum ?? target.port
+        setUnavailableHost(undefined)
         setBusyPort(busyNum)
+        setHostDraft(targetHost)
         setDraft(String(busyNum))
         setEditor('port')
       }
@@ -236,30 +323,36 @@ const ApiSection: React.FC<{
     }
   }
 
+  const normalizedHost = native ? defaultHost : normalizeControllerHost(hostDraft)
   const port = Number(draft)
   const url = draft.trim().split('#')[0]
   const error = (() => {
     if (editor === 'port') {
+      if (!native && normalizedHost === null) return strings.controllerHostError
+      if (!native && normalizedHost && unavailableHost === normalizedHost) return strings.controllerHostUnavailable
       if (!/^\d{1,5}$/.test(draft) || port < 1024 || port > 65535) return strings.controllerPortError
-      if (conflict(port)) return strings.controllerConflict
+      if (conflict(port, normalizedHost ?? defaultHost)) return strings.controllerConflict
       if (busyPort === port) return strings.controllerBusy
     }
     if (editor === 'secret' && !/^[!-~]{8,128}$/.test(draft)) return strings.controllerSecretError
     if (editor === 'panel') {
       if (!isValidPanelUrl(url)) return strings.controllerUrlError
-      if (panelOrigin(url) === `http://${address}`) return strings.controllerSameUrl
+      if (panelOrigin(url) === localOriginFor(currentHost, api.port)) return strings.controllerSameUrl
     }
     return ''
   })()
 
   const title =
     editor === 'port'
-      ? strings.controllerPort
+      ? native
+        ? strings.controllerPort
+        : strings.controllerAddress
       : editor === 'secret'
         ? strings.controllerSecret
         : strings.controllerPanel
 
-  const portDirty = editor === 'port' && (!api.enabled || port !== api.port)
+  const portDirty =
+    editor === 'port' && (!api.enabled || port !== api.port || (!native && normalizedHost !== currentHost))
   const secretDirty = editor === 'secret' && draft !== api.secret
   const panelDirty = editor === 'panel' && url !== control.panelUrl
 
@@ -270,13 +363,14 @@ const ApiSection: React.FC<{
         title={name}
         checked={api.enabled}
         disabled={saving}
+        detached={api.enabled}
         onChange={(enabled) => void apply({ enabled })}
       />
       {api.enabled && (
-        <div className="px-3 pb-3">
+        <div className="px-3 pb-3 pt-0.5">
           <div className="rounded-[16px] overflow-hidden" style={{ backgroundColor: 'var(--hb-block)' }}>
             <PrismSettingRow
-              title={strings.controllerPort}
+              title={native ? strings.controllerPort : strings.controllerAddress}
               valueText={address}
               onClick={() => edit('port')}
             />
@@ -305,19 +399,61 @@ const ApiSection: React.FC<{
         </div>
       )}
       {editor && (
-        <PrismDialog open title={`${name} · ${title}`} onClose={close} widthClass="max-w-md">
+        <PrismDialog open title={title} onClose={close} widthClass="max-w-md">
           <form
             className="space-y-4"
             onSubmit={(event) => {
               event.preventDefault()
               if (error || saving) return
-              if (editor === 'port') void apply({ enabled: true, port })
+              if (editor === 'port') {
+                void apply(native ? { enabled: true, port } : { enabled: true, host: normalizedHost ?? defaultHost, port })
+              }
               if (editor === 'secret') void apply({ secret: draft })
               if (editor === 'panel') void apply({ panelUrl: url })
             }}
           >
             <div className="space-y-2.5">
+              {editor === 'port' && !native && (
+                <div className="space-y-2">
+                  <PrismTextField
+                    label={strings.controllerHost}
+                    value={hostDraft}
+                    disabled={saving}
+                    onChange={(value) => {
+                      if (saving) return
+                      setBusyPort(undefined)
+                      setUnavailableHost(undefined)
+                      setHostDraft(value)
+                    }}
+                    placeholder="127.0.0.1"
+                    mono
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {['127.0.0.1', '0.0.0.0', '::1'].map((preset) => (
+                      <PrismPillButton
+                        key={preset}
+                        size="sm"
+                        variant={normalizedHost === preset ? 'primary' : 'secondary'}
+                        disabled={saving}
+                        onClick={() => {
+                          setBusyPort(undefined)
+                          setUnavailableHost(undefined)
+                          setHostDraft(preset)
+                        }}
+                      >
+                        {preset}
+                      </PrismPillButton>
+                    ))}
+                  </div>
+                  {normalizedHost && !isLoopbackHost(normalizedHost) && (
+                    <p className="text-[12px] pl-0.5 leading-snug" style={{ color: 'var(--hb-amber)' }}>
+                      {strings.controllerNonLoopbackHint}
+                    </p>
+                  )}
+                </div>
+              )}
               <PrismTextField
+                label={editor === 'port' && !native ? strings.controllerPort : undefined}
                 value={draft}
                 disabled={saving}
                 onChange={(value) => {
@@ -327,7 +463,7 @@ const ApiSection: React.FC<{
                   setDraft(value)
                 }}
                 type={editor === 'secret' && !visible ? 'password' : 'text'}
-                placeholder={editor === 'panel' ? strings.controllerEmpty : title}
+                placeholder={editor === 'panel' ? strings.controllerEmpty : editor === 'port' ? '9090' : title}
                 mono
                 trailing={
                   editor === 'secret' ? (
@@ -357,10 +493,13 @@ const ApiSection: React.FC<{
                     disabled={!!error || saving}
                     onClick={() => {
                       const submittedPort = port
+                      const submittedHost = normalizedHost ?? defaultHost
                       const shouldSave = portDirty
                       void (async () => {
                         if (shouldSave) {
-                          const ok = await apply({ enabled: true, port: submittedPort })
+                          const ok = await apply(
+                            native ? { enabled: true, port: submittedPort } : { enabled: true, host: submittedHost, port: submittedPort }
+                          )
                           if (!ok) return
                           const st = useAppStore.getState().status
                           if (st?.state !== 'RUNNING') {
@@ -368,16 +507,20 @@ const ApiSection: React.FC<{
                             return
                           }
                           const livePort = native ? st.activeNativePort : st.activeClashPort
-                          if (livePort !== submittedPort) {
+                          if (livePort !== submittedPort || (!native && st.activeClashHost && st.activeClashHost !== submittedHost)) {
                             toast(strings.controllerOpenError, 'error')
                             return
                           }
                         }
-                        await copy(`http://127.0.0.1:${submittedPort}`)
+                        await copy(localOriginFor(submittedHost, submittedPort))
                       })()
                     }}
                   >
-                    {portDirty ? strings.controllerSaveAndCopy : strings.controllerCopyAddress}
+                    {portDirty
+                      ? strings.controllerSaveAndCopy
+                      : !native && normalizedHost && isWildcardHost(normalizedHost)
+                        ? strings.controllerCopyLocalAddress
+                        : strings.controllerCopyAddress}
                   </PrismPillButton>
                 )}
                 {editor === 'secret' && (

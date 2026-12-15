@@ -17,11 +17,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +40,8 @@ import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacIcon
 import com.hacrubin.hacbox.ui.components.PrismBarIconButton
+import com.hacrubin.hacbox.ui.components.PrismDialog
+import com.hacrubin.hacbox.ui.components.PrismDialogActionMode
 import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
@@ -84,7 +88,10 @@ fun RoutingScreen(
     }
     val profileById = remember(profiles) { profiles.associateBy { it.id } }
     var menuExpanded by remember { mutableStateOf(false) }
+    var pendingDeleteRule by remember { mutableStateOf<RoutingRuleEntity?>(null) }
 
+    val listState = rememberLazyListState()
+    val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -101,13 +108,14 @@ fun RoutingScreen(
                 .hazeSource(state = headerHazeState),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = statusBarTop + PrismHeaderDefaults.ContentHeight + 6.dp,
+                    top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
                     bottom = navBarBottom + 32.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -184,7 +192,7 @@ fun RoutingScreen(
                                     if (rule.ports.isNotBlank()) add("port: ${rule.ports}")
                                     if (rule.network.isNotBlank()) add("net: ${rule.network}")
                                     if (rule.packages.isNotBlank()) add("pkg: ${rule.packages}")
-                                }.joinToString(" · ")
+                                }.joinToString(", ")
                                 if (summary.isNotBlank()) {
                                     Spacer(Modifier.height(4.dp))
                                     Text(
@@ -199,7 +207,7 @@ fun RoutingScreen(
 
                             Spacer(Modifier.width(8.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                PrismBarIconButton(onClick = { onDeleteRule(rule) }) {
+                                PrismBarIconButton(onClick = { pendingDeleteRule = rule }) {
                                     HacIcon(
                                         glyph = HacGlyph.Delete,
                                         size = 18.dp,
@@ -226,6 +234,7 @@ fun RoutingScreen(
         PrismSecondaryHeader(
             title = strings.routingRulesPageTitle,
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
@@ -279,5 +288,26 @@ fun RoutingScreen(
                 }
             },
         )
+    }
+
+    pendingDeleteRule?.let { target ->
+        PrismDialog(
+            title = strings.deleteRuleConfirmTitle,
+            onDismiss = { pendingDeleteRule = null },
+            confirmText = strings.delete,
+            cancelText = strings.cancel,
+            actionMode = PrismDialogActionMode.FOOTER_CONFIRM,
+            confirmDestructive = true,
+            onConfirm = {
+                onDeleteRule(target)
+                pendingDeleteRule = null
+            },
+        ) {
+            Text(
+                text = strings.deleteRuleConfirmDesc(strings.presetRuleDisplayName(target.name)),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }

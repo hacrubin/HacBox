@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -216,6 +218,9 @@ fun ChainEditorScreen(
     val stemColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (surfaces.isDark) 0.28f else 0.20f)
     val activeStemColor = primary.copy(alpha = if (surfaces.isDark) 0.55f else 0.42f)
 
+    val listState = rememberLazyListState()
+    val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -228,6 +233,7 @@ fun ChainEditorScreen(
                 .hazeSource(state = headerHazeState),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .prismVerticalOverscroll(),
@@ -388,6 +394,7 @@ fun ChainEditorScreen(
         PrismSecondaryHeader(
             title = if (isEnglish) "Chain Proxy" else "链式代理",
             hazeState = headerHazeState,
+            blurAllowed = headerNeedsBlur,
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {

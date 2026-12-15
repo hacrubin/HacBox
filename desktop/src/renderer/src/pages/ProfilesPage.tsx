@@ -265,14 +265,6 @@ export const ProfilesPage: React.FC = () => {
             const remaining = hasQuota ? Math.max(0, total - used) : 0
             const isRefreshing = Boolean(refreshingIds[g.id])
 
-            const metaLine = [
-              strings.nodesCount(count),
-              isSub ? strings.subscriptionTag : strings.localGroupTag,
-              isSub && g.autoUpdate ? strings.autoUpdateEveryH(g.autoUpdateIntervalHr || 24) : null
-            ]
-              .filter(Boolean)
-              .join(' · ')
-
             return (
               <PrismCard
                 key={g.id}
@@ -299,10 +291,10 @@ export const ProfilesPage: React.FC = () => {
                 className="flex flex-col justify-between gap-4"
               >
                 {/* Header: 1:1 Android ProfilesScreen proportions */}
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
                     <div
-                      className="h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0"
+                      className="h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0 mt-0.5"
                       style={{
                         backgroundColor: isActive ? 'rgba(var(--hb-primary-rgb), 0.14)' : 'var(--hb-block)'
                       }}
@@ -316,8 +308,24 @@ export const ProfilesPage: React.FC = () => {
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="text-[15px] font-semibold truncate leading-snug">{g.name}</div>
-                      <div className="text-[12px] truncate mt-0.5" style={{ color: 'var(--hb-text-muted)' }}>
-                        {metaLine}
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 mt-1 min-w-0">
+                        <span className="text-[12px] whitespace-nowrap" style={{ color: 'var(--hb-text-muted)' }}>
+                          {strings.nodesCount(count)}
+                        </span>
+                        <span
+                          className="px-1.5 py-[1px] rounded-[6px] text-[10.5px] font-medium whitespace-nowrap"
+                          style={{ backgroundColor: 'var(--hb-block)', color: 'var(--hb-text-muted)' }}
+                        >
+                          {isSub ? strings.subscriptionTag : strings.localGroupTag}
+                        </span>
+                        {isSub && g.autoUpdate && (
+                          <span
+                            className="px-1.5 py-[1px] rounded-[6px] text-[10.5px] font-medium hb-mono whitespace-nowrap"
+                            style={{ backgroundColor: 'var(--hb-block)', color: 'var(--hb-text-muted)' }}
+                          >
+                            {strings.autoUpdateEveryH(g.autoUpdateIntervalHr || 24)}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>

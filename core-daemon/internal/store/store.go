@@ -258,7 +258,15 @@ func (s *Store) normalizeLocked() {
 	// Older stores do not have controller settings. Never recover an
 	// invalid or conflicting listener by enabling defaults or wiping saved secrets.
 	external := &s.data.Settings.ExternalController
+	external.SuppressCustom = false
+	external.Native.SuppressCustom = false
 	defaults := controller.Defaults()
+	if normHost, err := controller.NormalizeHost(external.Host); err == nil {
+		external.Host = normHost
+	} else {
+		external.Host = defaults.Host
+		external.Enabled = false
+	}
 	if external.Port == 0 && external.Secret == "" && external.PanelURL == "" {
 		external.Port = defaults.Port
 		external.PanelURL = defaults.PanelURL

@@ -61,8 +61,8 @@ export const ToolsPage: React.FC = () => {
   const tunPerAppSummary = !settings?.perAppEnabled
     ? strings.offLabel
     : settings?.perAppBypassMode
-      ? `${strings.appProxyBypass} · ${tunPerAppCount}`
-      : `${strings.appProxyAllowlist} · ${tunPerAppCount}`
+      ? `${strings.appProxyBypass} ${tunPerAppCount}`
+      : `${strings.appProxyAllowlist} ${tunPerAppCount}`
 
   const handleSelect = (key: ToolDetailKey, isSplit: boolean) => {
     setToolsDetail(key)
@@ -142,7 +142,7 @@ export const ToolsPage: React.FC = () => {
               ? [
                   {
                     id: 'singbox_dashboard',
-                    glyph: 'Dashboard' as HacGlyph,
+                    glyph: 'Monitor' as HacGlyph,
                     title: strings.navSingBoxDashboard,
                     valueText:
                       status?.state !== 'RUNNING'

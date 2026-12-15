@@ -202,6 +202,7 @@ export const PrismSettingRow: React.FC<{
   showChevron?: boolean
   selected?: boolean
   inset?: boolean
+  detached?: boolean
   destructive?: boolean
   trailing?: React.ReactNode
   onClick?: () => void
@@ -213,6 +214,7 @@ export const PrismSettingRow: React.FC<{
   showChevron = true,
   selected = false,
   inset = false,
+  detached = false,
   destructive = false,
   trailing,
   onClick
@@ -228,7 +230,11 @@ export const PrismSettingRow: React.FC<{
       }
     }}
     className={`flex items-center justify-between gap-3.5 transition-colors ${
-      inset ? 'px-[13px] py-[11px] rounded-[18px]' : 'px-[18px] py-[13.5px]'
+      inset
+        ? 'min-h-[44px] px-[13px] py-[8px] rounded-[16px]'
+        : detached
+          ? `${subtitle ? 'min-h-[54px]' : 'min-h-[46px]'} mx-1.5 my-1 px-[12px] py-[8px] rounded-[14px]`
+          : `${subtitle ? 'min-h-[58px]' : 'min-h-[54px]'} px-[18px] py-[10px]`
     } ${
       onClick && !selected
         ? 'cursor-pointer hover:bg-black/[0.028] dark:hover:bg-white/[0.035] active:bg-black/[0.05]'
@@ -297,12 +303,14 @@ export const PrismSwitchRow: React.FC<{
   glyph?: HacGlyph
   checked: boolean
   disabled?: boolean
+  detached?: boolean
   onChange: (checked: boolean) => void
-}> = ({ title, subtitle, glyph, checked, disabled, onChange }) => (
+}> = ({ title, subtitle, glyph, checked, disabled, detached = false, onChange }) => (
   <PrismSettingRow
     title={title}
     subtitle={subtitle}
     glyph={glyph}
+    detached={detached}
     onClick={disabled ? undefined : () => onChange(!checked)}
     trailing={<PrismSwitch label={title} checked={checked} disabled={disabled} onChange={onChange} />}
   />
@@ -1312,6 +1320,28 @@ export const PulsingStatusDot: React.FC<{ active: boolean; color: string }> = ({
   </span>
 )
 
+const openDialogPortals: HTMLElement[] = []
+const managedInertNodes = new WeakSet<HTMLElement>()
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+function syncModalInert() {
+  const topPortal = openDialogPortals[openDialogPortals.length - 1] ?? null
+  for (const child of Array.from(document.body.children)) {
+    if (!(child instanceof HTMLElement)) continue
+    if (child.tagName === 'SCRIPT' || child.tagName === 'STYLE') continue
+    if (topPortal && child !== topPortal) {
+      if (!child.inert) {
+        child.inert = true
+        managedInertNodes.add(child)
+      }
+    } else if (managedInertNodes.has(child)) {
+      child.inert = false
+      managedInertNodes.delete(child)
+    }
+  }
+}
+
 export const PrismDialog: React.FC<{
   open: boolean
   title: string
@@ -1319,24 +1349,84 @@ export const PrismDialog: React.FC<{
   children: React.ReactNode
   widthClass?: string
 }> = ({ open, title, onClose, children, widthClass = 'max-w-lg' }) => {
+  const backdropRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
   useEffect(() => {
     if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+    const portal = backdropRef.current
+    const panel = panelRef.current
+    if (!portal || !panel) return
+
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    openDialogPortals.push(portal)
+    syncModalInert()
+
+    if (!panel.contains(document.activeElement)) {
+      panel.focus({ preventScroll: true })
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+
+    const onKey = (e: KeyboardEvent) => {
+      if (openDialogPortals[openDialogPortals.length - 1] !== portal) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onCloseRef.current()
+        return
+      }
+      if (e.key === 'Tab') {
+        const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => el.offsetParent !== null || el.getClientRects().length > 0
+        )
+        if (focusables.length === 0) {
+          e.preventDefault()
+          panel.focus({ preventScroll: true })
+          return
+        }
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        const active = document.activeElement as HTMLElement | null
+        if (e.shiftKey) {
+          if (!active || active === panel || active === first || !panel.contains(active)) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else {
+          if (!active || active === last || !panel.contains(active)) {
+            e.preventDefault()
+            first.focus()
+          }
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+      const idx = openDialogPortals.lastIndexOf(portal)
+      if (idx !== -1) openDialogPortals.splice(idx, 1)
+      syncModalInert()
+      if (previousFocus && previousFocus.isConnected) {
+        previousFocus.focus({ preventScroll: true })
+      }
+    }
+  }, [open])
 
   if (!open) return null
   return createPortal(
     <div
+      ref={backdropRef}
       className="fixed inset-0 z-50 flex items-center justify-center p-4 hb-backdrop-enter"
       style={{ backgroundColor: 'rgba(0,0,0,0.38)', backdropFilter: 'blur(10px)' }}
       onClick={onClose}
     >
       <div
-        className={`hb-card hb-dialog-enter w-full ${widthClass} p-6 max-h-[86vh] overflow-y-auto`}
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
+        className={`hb-card hb-dialog-enter w-full ${widthClass} p-6 max-h-[86vh] overflow-y-auto outline-none`}
         style={{
           borderRadius: 26,
           boxShadow: 'var(--hb-popover-shadow)',

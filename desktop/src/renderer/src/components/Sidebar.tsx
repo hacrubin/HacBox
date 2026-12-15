@@ -141,7 +141,7 @@ export const Sidebar: React.FC = () => {
             <PrismTooltip
               content={
                 isRunning
-                  ? `${status?.activeProfileName || strings.statusConnected} · ↓ ${formatSpeed(stats.downlinkRate)}`
+                  ? `${status?.activeProfileName || strings.statusConnected} ↓ ${formatSpeed(stats.downlinkRate)}`
                   : strings.statusDisconnected
               }
             >
@@ -183,7 +183,7 @@ export const Sidebar: React.FC = () => {
                         : strings.statusDisconnected}
                   </div>
                   <div
-                    className="text-[10.5px] truncate mt-0.5"
+                    className="flex items-center gap-1.5 text-[10.5px] truncate mt-0.5"
                     style={{
                       color:
                         winBridgeState === 'FAILED'
@@ -193,20 +193,22 @@ export const Sidebar: React.FC = () => {
                             : 'var(--hb-text-faint)'
                     }}
                   >
-                    {settings?.tunEnabled
-                      ? 'TUN'
-                      : settings?.winBridgeEnabled
-                        ? winBridgeState === 'WAITING_NETWORK'
-                          ? `${strings.winBridgeShort} · ${strings.winBridgeWaitingTag}`
-                          : winBridgeState === 'RECOVERING'
-                            ? `${strings.winBridgeShort} · ${strings.winBridgeRecoveringTag}`
-                            : winBridgeState === 'FAILED'
-                              ? `${strings.winBridgeShort} · ${strings.winBridgeFailedTag}`
-                              : winBridgeState === 'STANDBY'
-                                ? `${strings.winBridgeShort} · ${strings.winBridgeStandbyTag}`
-                                : strings.winBridgeShort
-                        : strings.systemProxy}{' '}
-                    · {modeText}
+                    <span className="truncate">
+                      {settings?.tunEnabled
+                        ? 'TUN'
+                        : settings?.winBridgeEnabled
+                          ? winBridgeState === 'WAITING_NETWORK'
+                            ? `${strings.winBridgeShort} (${strings.winBridgeWaitingTag})`
+                            : winBridgeState === 'RECOVERING'
+                              ? `${strings.winBridgeShort} (${strings.winBridgeRecoveringTag})`
+                              : winBridgeState === 'FAILED'
+                                ? `${strings.winBridgeShort} (${strings.winBridgeFailedTag})`
+                                : winBridgeState === 'STANDBY'
+                                  ? `${strings.winBridgeShort} (${strings.winBridgeStandbyTag})`
+                                  : strings.winBridgeShort
+                          : strings.systemProxy}
+                    </span>
+                    <span className="shrink-0 opacity-70">{modeText}</span>
                   </div>
                 </div>
               </div>

@@ -2,9 +2,11 @@ package rpc
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
@@ -421,9 +423,21 @@ func TestStoppedCoreDoesNotClaimOccupiedPort(t *testing.T) {
 		t.Fatal("failed stopped-core update mutated stored secret")
 	}
 
-	// Direct startCore on an occupied controller port must also report structured controller_port_busy.
-	if err := s.startCore(); err == nil || !strings.Contains(err.Error(), "controller_port_busy:clash:") {
-		t.Fatalf("expected structured controller_port_busy:clash on startCore, got: %v", err)
+	// Direct cold-start on an occupied controller port degrades only the failing controller
+	// so the proxy core still comes up, while reporting a clear warning and preserving config.
+	if err := s.startCore(); err != nil {
+		t.Fatalf("expected cold start to degrade occupied Clash API and keep proxy running, got: %v", err)
+	}
+	defer s.stopCore()
+	stAfter := s.stateSnapshot().Status
+	if stAfter.State != model.StateRunning || stAfter.ActiveClashPort != 0 {
+		t.Fatalf("expected RUNNING with Clash API degraded, got state=%s clashPort=%d", stAfter.State, stAfter.ActiveClashPort)
+	}
+	if !strings.Contains(strings.ToLower(stAfter.LastError), "clash api disabled") {
+		t.Fatalf("expected degradation warning in LastError, got %q", stAfter.LastError)
+	}
+	if s.store.Settings().ExternalController.Port != busyPort || !s.store.Settings().ExternalController.Enabled {
+		t.Fatalf("cold-start degradation must preserve saved Clash settings")
 	}
 }
 
@@ -687,5 +701,276 @@ func TestStaleSnapshotPreservesPreDispatchCommitsAndTemplateValidation(t *testin
 	}
 	if !s.engine.IsRunning() {
 		t.Fatal("policy/applyTemplate validation failure stopped the running core")
+	}
+}
+
+func TestCustomHostColdStartFallbackLiveRejectAndAtomicPortHandoff(t *testing.T) {
+	s := newTestRPCServer(t)
+	s.sysProxy = &sysProxyDriver{
+		isActive: func() bool { return false },
+		enable:   func(string, int, []string, string) error { return nil },
+		disable:  func(string) error { return nil },
+	}
+	freePort := func() int {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		return p
+	}
+	clashPort := freePort()
+	nativePort := freePort()
+	// 203.0.113.254 (RFC 5737 TEST-NET-3) is guaranteed not bound on a local NIC.
+	staleLanIP := "203.0.113.254"
+
+	// 1. Cold start with stale LAN Clash IP + valid Native API must degrade ONLY Clash API,
+	// keep the proxy core + Native API running, preserve saved host, and report a warning.
+	if _, err := s.store.UpdateSettings(func(cur *model.AppSettings) {
+		cur.OutboundMode = "DIRECT"
+		cur.SystemProxyEnabled = false
+		cur.WinBridgeEnabled = false
+		cur.TunEnabled = false
+		cur.ExternalController = controller.Settings{
+			Enabled: true,
+			Host:    staleLanIP,
+			Port:    clashPort,
+			Secret:  "clash-secret-1234",
+			Native: controller.NativeSettings{
+				Enabled:   true,
+				Port:      nativePort,
+				Secret:    "native-secret-1234",
+				Dashboard: false,
+			},
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.startCore(); err != nil {
+		t.Fatalf("cold start with stale Clash IP should degrade Clash API and start core, got: %v", err)
+	}
+	defer s.stopCore()
+
+	st := s.stateSnapshot().Status
+	if st.State != model.StateRunning {
+		t.Fatalf("expected RUNNING state, got %s", st.State)
+	}
+	if st.ActiveClashPort != 0 || st.ActiveClashHost != "" {
+		t.Fatalf("expected Clash API degraded, got host=%q port=%d", st.ActiveClashHost, st.ActiveClashPort)
+	}
+	if st.ActiveNativePort != nativePort {
+		t.Fatalf("expected Native API to stay active on %d, got %d", nativePort, st.ActiveNativePort)
+	}
+	if !strings.Contains(strings.ToLower(st.LastError), "clash api disabled") {
+		t.Fatalf("expected clear warning when Clash API degrades, got %q", st.LastError)
+	}
+	if s.store.Settings().ExternalController.Host != staleLanIP {
+		t.Fatalf("cold-start degradation must preserve saved host %q, got %q", staleLanIP, s.store.Settings().ExternalController.Host)
+	}
+
+	// 2. Live settings/update with an unavailable host must be rejected as host-unavailable
+	// (never misclassified as port-busy) while keeping the running core alive.
+	next := s.store.Settings()
+	next.ExternalController.Host = "127.0.0.1"
+	next.ExternalController.Port = clashPort
+	next.ExternalController.Native.Enabled = false
+	params, _ := json.Marshal(map[string]any{"settings": next, "reloadIfRunning": true})
+	if _, err := s.dispatch("settings/update", params); err != nil {
+		t.Fatalf("switching Clash API to 127.0.0.1 failed: %v", err)
+	}
+	bad := s.store.Settings()
+	bad.ExternalController.Host = staleLanIP
+	badParams, _ := json.Marshal(map[string]any{"settings": bad, "reloadIfRunning": true})
+	_, err := s.dispatch("settings/update", badParams)
+	if err == nil {
+		t.Fatal("expected live update to unavailable IP to fail")
+	}
+	if !strings.Contains(err.Error(), "controller_host_unavailable:clash:") {
+		t.Fatalf("expected controller_host_unavailable error tag, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "controller_port_busy") {
+		t.Fatalf("unavailable IP must not be misclassified as port busy: %v", err)
+	}
+	if s.stateSnapshot().Status.ActiveClashHost != "127.0.0.1" {
+		t.Fatalf("failed live edit should preserve active Clash host 127.0.0.1, got %q", s.stateSnapshot().Status.ActiveClashHost)
+	}
+
+	// 3. Atomic same-port handoff: move Clash from 127.0.0.1:P to [::1]:P while enabling Native on 127.0.0.1:P.
+	if ln6, err6 := net.Listen("tcp6", "[::1]:0"); err6 == nil {
+		_ = ln6.Close()
+		swap := s.store.Settings()
+		swap.ExternalController.Enabled = true
+		swap.ExternalController.Host = "::1"
+		swap.ExternalController.Port = clashPort
+		swap.ExternalController.Native.Enabled = true
+		swap.ExternalController.Native.Port = clashPort
+		swap.ExternalController.Native.Secret = "native-secret-1234"
+		swap.ExternalController.Native.Dashboard = false
+		swapParams, _ := json.Marshal(map[string]any{"settings": swap, "reloadIfRunning": true})
+		if _, err := s.dispatch("settings/update", swapParams); err != nil {
+			t.Fatalf("atomic cross-API port handoff (Clash -> [::1]:%d, Native -> 127.0.0.1:%d) failed: %v", clashPort, clashPort, err)
+		}
+		after := s.stateSnapshot().Status
+		if after.ActiveClashHost != "::1" || after.ActiveClashPort != clashPort || after.ActiveNativePort != clashPort {
+			t.Fatalf("unexpected status after atomic swap: %+v", after)
+		}
+	}
+}
+
+func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testing.T) {
+	s := newTestRPCServer(t)
+	s.sysProxy = &sysProxyDriver{
+		isActive: func() bool { return false },
+		enable:   func(string, int, []string, string) error { return nil },
+		disable:  func(string) error { return nil },
+	}
+	freePort := func() int {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		return p
+	}
+	isListening := func(addr string) bool {
+		conn, err := net.DialTimeout("tcp4", addr, 200*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}
+
+	overrideClashPort := freePort()
+	managedClashPort := freePort()
+	nativePort := freePort()
+	staleLanIP := "203.0.113.254"
+
+	patchBytes, _ := json.Marshal(map[string]any{
+		"experimental": map[string]any{
+			"clash_api": map[string]any{
+				"external_controller": fmt.Sprintf("127.0.0.1:%d", overrideClashPort),
+				"secret":              "override-secret-1234",
+			},
+		},
+	})
+	ovBytes, _ := json.Marshal(map[string]any{
+		"enabled":        true,
+		"jsonMergePatch": string(patchBytes),
+	})
+
+	// Step 1: Normal managed Clash API takes over the override clash_api listener.
+	if _, err := s.store.UpdateSettings(func(cur *model.AppSettings) {
+		cur.OutboundMode = "DIRECT"
+		cur.PolicyGroupsEnabled = true
+		cur.OverrideJson = string(ovBytes)
+		cur.SniffEnabled = true
+		cur.SystemProxyEnabled = false
+		cur.WinBridgeEnabled = false
+		cur.TunEnabled = false
+		cur.ExternalController = controller.Settings{
+			Enabled: true,
+			Host:    "127.0.0.1",
+			Port:    managedClashPort,
+			Secret:  "managed-secret-1234",
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.startCore(); err != nil {
+		t.Fatalf("normal start failed: %v", err)
+	}
+	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+		t.Fatal("override clash_api port should not be listening while managed Clash API is active")
+	}
+	_ = s.stopCore()
+
+	// Step 2: Saved managed Clash IP becomes unavailable -> cold start degrades Clash API,
+	// AND must NOT resurrect the taken-over override clash_api listener.
+	if _, err := s.store.UpdateSettings(func(cur *model.AppSettings) {
+		cur.ExternalController.Host = staleLanIP
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.startCore(); err != nil {
+		t.Fatalf("degraded cold start failed: %v", err)
+	}
+	defer s.stopCore()
+
+	if st := s.stateSnapshot().Status; st.State != model.StateRunning || st.ActiveClashPort != 0 {
+		t.Fatalf("expected RUNNING with Clash degraded, got %+v", st)
+	}
+	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+		t.Fatal("degraded managed Clash API unexpectedly resurrected taken-over override clash_api listener")
+	}
+
+	// Step 3: While Clash API is degraded, toggling an unrelated setting (Sniff) MUST succeed
+	// and keep the override listener suppressed.
+	sniffEdit := s.store.Settings()
+	sniffEdit.SniffEnabled = false
+	sniffParams, _ := json.Marshal(map[string]any{"settings": sniffEdit, "reloadIfRunning": true})
+	if _, err := s.dispatch("settings/update", sniffParams); err != nil {
+		t.Fatalf("toggling SniffEnabled while Clash API is degraded failed: %v", err)
+	}
+	if s.store.Settings().SniffEnabled != false {
+		t.Fatal("SniffEnabled change was not persisted")
+	}
+	if st := s.stateSnapshot().Status; st.State != model.StateRunning || st.ActiveClashPort != 0 {
+		t.Fatalf("expected RUNNING with Clash still degraded after Sniff reload, got %+v", st)
+	}
+	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+		t.Fatal("override clash_api listener resurrected after unrelated Sniff reload")
+	}
+
+	// Step 4: While Clash API is degraded, enabling the other healthy sing-box API MUST succeed.
+	nativeEdit := s.store.Settings()
+	nativeEdit.ExternalController.Native.Enabled = true
+	nativeEdit.ExternalController.Native.Port = nativePort
+	nativeEdit.ExternalController.Native.Secret = "native-secret-1234"
+	nativeEdit.ExternalController.Native.Dashboard = false
+	nativeParams, _ := json.Marshal(map[string]any{"settings": nativeEdit, "reloadIfRunning": true})
+	if _, err := s.dispatch("settings/update", nativeParams); err != nil {
+		t.Fatalf("enabling healthy sing-box API while Clash API is degraded failed: %v", err)
+	}
+	if st := s.stateSnapshot().Status; st.State != model.StateRunning || st.ActiveNativePort != nativePort || st.ActiveClashPort != 0 {
+		t.Fatalf("expected Native active on %d with Clash still degraded, got %+v", nativePort, st)
+	}
+	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+		t.Fatal("override clash_api listener resurrected after enabling Native API")
+	}
+
+	// Step 5: Explicitly editing the degraded Clash API to another invalid IP MUST still reject.
+	badClashEdit := s.store.Settings()
+	badClashEdit.ExternalController.Host = "203.0.113.253"
+	badClashParams, _ := json.Marshal(map[string]any{"settings": badClashEdit, "reloadIfRunning": true})
+	if _, err := s.dispatch("settings/update", badClashParams); err == nil || !strings.Contains(err.Error(), "controller_host_unavailable:clash:") {
+		t.Fatalf("explicitly editing degraded Clash API to invalid IP must fail with controller_host_unavailable, got: %v", err)
+	}
+
+	// Step 6: Restoring a valid Clash IP brings managed Clash API back cleanly, still suppressing override.
+	fixClashEdit := s.store.Settings()
+	fixClashEdit.ExternalController.Host = "127.0.0.1"
+	fixClashParams, _ := json.Marshal(map[string]any{"settings": fixClashEdit, "reloadIfRunning": true})
+	if _, err := s.dispatch("settings/update", fixClashParams); err != nil {
+		t.Fatalf("restoring valid Clash IP failed: %v", err)
+	}
+	if st := s.stateSnapshot().Status; st.ActiveClashHost != "127.0.0.1" || st.ActiveClashPort != managedClashPort || st.ActiveNativePort != nativePort {
+		t.Fatalf("unexpected active controllers after restoring valid Clash IP: %+v", st)
+	}
+	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+		t.Fatal("override clash_api listener should stay suppressed after restoring managed Clash API")
+	}
+
+	// Step 7: User explicitly disabling managed Clash API respects the custom override listener again.
+	userDisable := s.store.Settings()
+	userDisable.ExternalController.Enabled = false
+	disableParams, _ := json.Marshal(map[string]any{"settings": userDisable, "reloadIfRunning": true})
+	if _, err := s.dispatch("settings/update", disableParams); err != nil {
+		t.Fatalf("user disabling managed Clash API failed: %v", err)
+	}
+	if !isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+		t.Fatal("user-disabled managed Clash API should allow custom override clash_api listener to run")
 	}
 }

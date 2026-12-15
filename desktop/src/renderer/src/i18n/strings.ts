@@ -333,7 +333,15 @@ export interface DesktopStrings {
   langSystem: string
   mixedPortLabel: string
   controllerTitle: string
+  controllerAddress: string
+  controllerHost: string
   controllerPort: string
+  controllerHostError: string
+  controllerHostUnavailable: string
+  controllerNonLoopbackHint: string
+  controllerCopyLocalAddress: string
+  deleteRuleConfirmTitle: string
+  deleteRuleConfirmDesc: (name: string) => string
   controllerPanel: string
   controllerNativePanel: string
   controllerOpen: string
@@ -555,7 +563,7 @@ const ZH_CN: DesktopStrings = {
   sortLatency: '按延迟排序',
   sortName: '按名称排序',
   columnsLabel: (c) => `${c} 列`,
-  columnsCycleTip: (cur, next, max) => `当前 ${cur} 列 · 点击切换为 ${next} 列（当前宽度最多 ${max} 列）`,
+  columnsCycleTip: (cur, next, max) => `当前 ${cur} 列，点击切换为 ${next} 列（最多 ${max} 列）`,
   columnsSingleOnlyTip: '当前窗口宽度仅支持单列显示，拉宽窗口可切换多列',
   clearTestResults: '清除测速',
   deleteTimedOutNodes: '清理超时',
@@ -592,7 +600,7 @@ const ZH_CN: DesktopStrings = {
   nodeWgLocalAddr: 'Local CIDR',
   nodeRawJsonLabel: 'sing-box JSON',
 
-  groupsSummary: (g, n) => `${g} 个分组 · ${n} 个节点`,
+  groupsSummary: (g, n) => `${g} 个分组，${n} 个节点`,
   addSubscription: '添加配置',
   newLocalGroup: '本地分组',
   refreshAllSubs: '全部更新',
@@ -772,7 +780,15 @@ const ZH_CN: DesktopStrings = {
   langSystem: '跟随系统',
   mixedPortLabel: '混合端口',
   controllerTitle: '外部控制',
+  controllerAddress: '监听地址',
+  controllerHost: '监听主机',
   controllerPort: '控制端口',
+  controllerHostError: '请输入有效的 IP 地址（如 127.0.0.1、0.0.0.0、::1）',
+  controllerHostUnavailable: '该地址不属于本机网卡，无法监听',
+  controllerNonLoopbackHint: '该地址允许其他设备访问控制接口，请妥善保管密钥。',
+  controllerCopyLocalAddress: '复制本机地址',
+  deleteRuleConfirmTitle: '删除路由规则',
+  deleteRuleConfirmDesc: (name) => `确定要删除规则“${name}”吗？删除后无法恢复。`,
   controllerPanel: '面板网址',
   controllerNativePanel: '内嵌仪表板',
   controllerOpen: '打开',
@@ -878,7 +894,15 @@ const ZH_TW: DesktopStrings = {
   lightweightCoreHint: '連線時關閉介面和系統匣，重新開啟 HacBox 即可管理連線。未連線時保留系統匣。',
   lightweightDelayRange: '請輸入 1 到 3600 之間的整數秒數',
   controllerTitle: '外部控制',
+  controllerAddress: '監聽位址',
+  controllerHost: '監聽主機',
   controllerPort: '控制連接埠',
+  controllerHostError: '請輸入有效的 IP 位址（如 127.0.0.1、0.0.0.0、::1）',
+  controllerHostUnavailable: '該位址不屬於本機網路卡，無法監聽',
+  controllerNonLoopbackHint: '該位址允許其他裝置存取控制介面，請妥善保管金鑰。',
+  controllerCopyLocalAddress: '複製本機位址',
+  deleteRuleConfirmTitle: '刪除路由規則',
+  deleteRuleConfirmDesc: (name) => `確定要刪除規則「${name}」嗎？刪除後無法還原。`,
   controllerPanel: '面板網址',
   controllerNativePanel: '內嵌儀表板',
   controllerOpen: '開啟',
@@ -1118,7 +1142,7 @@ const EN: DesktopStrings = {
   sortLatency: 'By Latency',
   sortName: 'By Name',
   columnsLabel: (c) => `${c} Cols`,
-  columnsCycleTip: (cur, next, max) => `${cur} Cols · Click to switch to ${next} (max ${max} at current width)`,
+  columnsCycleTip: (cur, next, max) => `${cur} Cols, click for ${next} (max ${max})`,
   columnsSingleOnlyTip: 'Current window width fits 1 column; widen window for multi-column',
   clearTestResults: 'Clear Tests',
   deleteTimedOutNodes: 'Prune Timeouts',
@@ -1155,7 +1179,7 @@ const EN: DesktopStrings = {
   nodeWgLocalAddr: 'Local CIDR',
   nodeRawJsonLabel: 'Full sing-box v1.14+ JSON',
 
-  groupsSummary: (g, n) => `${g} groups · ${n} nodes`,
+  groupsSummary: (g, n) => `${g} groups, ${n} nodes`,
   addSubscription: 'Add Profile',
   newLocalGroup: 'New Local Group',
   refreshAllSubs: 'Update All',
@@ -1335,7 +1359,15 @@ const EN: DesktopStrings = {
   langSystem: 'System',
   mixedPortLabel: 'Mixed Port',
   controllerTitle: 'External control',
-  controllerPort: 'Control port',
+  controllerAddress: 'Listen Address',
+  controllerHost: 'Listen Host',
+  controllerPort: 'Control Port',
+  controllerHostError: 'Enter a valid IP address (e.g. 127.0.0.1, 0.0.0.0, ::1)',
+  controllerHostUnavailable: 'Address is not available on this device',
+  controllerNonLoopbackHint: 'Allows other devices to access this API. Keep your secret safe.',
+  controllerCopyLocalAddress: 'Copy local address',
+  deleteRuleConfirmTitle: 'Delete Routing Rule',
+  deleteRuleConfirmDesc: (name) => `Delete rule "${name}"? This action cannot be undone.`,
   controllerPanel: 'Panel URL',
   controllerNativePanel: 'Embedded dashboard',
   controllerOpen: 'Open',

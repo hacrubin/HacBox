@@ -623,4 +623,95 @@ class ExternalControllerSettingsTest {
             ),
         )
     }
+
+    @Test
+    fun clashCustomHostNormalizationConflictAndFallback() {
+        assertEquals("127.0.0.1", ExternalControllerSettings.normalizeHost(""))
+        assertEquals("127.0.0.1", ExternalControllerSettings.normalizeHost("localhost"))
+        assertEquals("0.0.0.0", ExternalControllerSettings.normalizeHost("0.0.0.0"))
+        assertEquals("::1", ExternalControllerSettings.normalizeHost("[0:0:0:0:0:0:0:1]"))
+        assertEquals("::", ExternalControllerSettings.normalizeHost("::"))
+        assertEquals("127.0.0.1", ExternalControllerSettings.normalizeHost("::ffff:127.0.0.1"))
+        assertNull(ExternalControllerSettings.normalizeHost("example.com"))
+        assertNull(ExternalControllerSettings.normalizeHost("127.0.0.1:9090"))
+        assertNull(ExternalControllerSettings.normalizeHost("[127.0.0.1]"))
+        assertNull(ExternalControllerSettings.normalizeHost("fe80::1%eth0"))
+
+        val ipv6Clash = ExternalControllerSettings(
+            enabled = true,
+            host = "::1",
+            port = 9090,
+            secret = "aaaaaaaa",
+            native = NativeApiSettings(enabled = true, port = 9090, secret = "bbbbbbbb"),
+        )
+        assertEquals("[::1]:9090", ipv6Clash.address)
+        assertEquals("http://[::1]:9090", ipv6Clash.localOrigin)
+        // [::1]:9090 (IPv6 loopback) does not overlap 127.0.0.1:9090 (IPv4 loopback)
+        assertNull(
+            ExternalControllerSettings.effectiveSettingsConflictError(
+                overrideJson = "",
+                policyGroupsEnabled = false,
+                mixedPort = 2080,
+                allowLan = false,
+                external = ipv6Clash,
+            ),
+        )
+        assertTrue(ipv6Clash.withoutConflictingPort(2080).enabled)
+        assertTrue(ipv6Clash.withoutConflictingPort(2080).native.enabled)
+
+        // 0.0.0.0:9090 overlaps 127.0.0.1:9090 and maps LocalOrigin to http://127.0.0.1:9090
+        val anyV4Clash = ipv6Clash.copy(host = "0.0.0.0")
+        assertEquals("0.0.0.0:9090", anyV4Clash.address)
+        assertEquals("http://127.0.0.1:9090", anyV4Clash.localOrigin)
+        assertNotNull(
+            ExternalControllerSettings.effectiveSettingsConflictError(
+                overrideJson = "",
+                policyGroupsEnabled = false,
+                mixedPort = 2080,
+                allowLan = false,
+                external = anyV4Clash,
+            ),
+        )
+        val plan = ExternalControllerSettings.buildFallbackPlan(
+            anyV4Clash.copy(native = NativeApiSettings(enabled = true, port = 9091, secret = "bbbbbbbb")),
+            "listen tcp4 0.0.0.0:9090: bind: address already in use",
+        )
+        assertEquals(2, plan.size)
+        assertFalse(plan[0].enabled)
+        assertTrue(plan[0].suppressCustom)
+        assertTrue(plan[0].native.enabled)
+        assertFalse(plan[0].native.suppressCustom)
+        assertFalse(plan[1].hasAnyEnabled)
+        assertTrue(plan[1].suppressCustom)
+        assertTrue(plan[1].native.suppressCustom)
+        assertEquals(9091, plan[1].native.port)
+
+        val status = ActiveControllerStatus(
+            clashActive = true,
+            clashHost = "0.0.0.0",
+            clashPort = 9090,
+            settingsRevision = 5L,
+            runEpoch = 2L,
+        )
+        assertEquals(
+            ControllerApplyOutcome.APPLIED_LIVE,
+            evaluateControllerReloadOutcome(
+                status = status,
+                state = CoreState.RUNNING,
+                startEpoch = 1L,
+                targetRevision = 5L,
+                expectation = ControllerExpectation(ControllerEndpointKind.CLASH, port = 9090, host = "0.0.0.0"),
+            ),
+        )
+        assertEquals(
+            ControllerApplyOutcome.DEGRADED_OR_FAILED,
+            evaluateControllerReloadOutcome(
+                status = status,
+                state = CoreState.RUNNING,
+                startEpoch = 1L,
+                targetRevision = 5L,
+                expectation = ControllerExpectation(ControllerEndpointKind.CLASH, port = 9090, host = "127.0.0.1"),
+            ),
+        )
+    }
 }

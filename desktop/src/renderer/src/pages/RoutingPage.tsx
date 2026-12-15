@@ -84,6 +84,7 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
   const strings = resolveStrings(settings?.language || 'ZH_CN')
   const stripEmojis = settings?.stripGroupEmojis !== false
   const [editing, setEditing] = useState<RoutingRule | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<RoutingRule | null>(null)
   const [updatingSrs, setUpdatingSrs] = useState(false)
 
   const enabledCount = rules.filter((r) => r.enabled).length
@@ -179,7 +180,7 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
                     <TinyTagPill text={badge.label} accentColor={badge.color} />
                   </div>
                   <div className="text-[11.5px] hb-mono truncate mt-1" style={{ color: 'var(--hb-text-muted)' }}>
-                    {summaries.join(' · ') || strings.noMatchersHint}
+                    {summaries.join(', ') || strings.noMatchersHint}
                   </div>
                 </div>
 
@@ -203,7 +204,7 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
                     <button
                       type="button"
                       aria-label={strings.delete}
-                      onClick={() => void deleteRule(r.id)}
+                      onClick={() => setPendingDelete(r)}
                       className="h-8 w-8 rounded-full flex items-center justify-center cursor-pointer hb-interactive hover:opacity-85 active:scale-90"
                       style={{ backgroundColor: 'rgba(255,59,48,0.12)', color: 'var(--hb-red)' }}
                     >
@@ -295,7 +296,7 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
                           fontWeight: active ? 600 : 500
                         }}
                       >
-                        CHAIN · {stripLabel(n.name)}
+                        [CHAIN] {stripLabel(n.name)}
                       </button>
                     )
                   })}
@@ -395,6 +396,37 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
               </PrismPillButton>
             </div>
           </form>
+        )}
+      </PrismDialog>
+      <PrismDialog
+        open={Boolean(pendingDelete)}
+        title={strings.deleteRuleConfirmTitle}
+        onClose={() => setPendingDelete(null)}
+        widthClass="max-w-sm"
+      >
+        {pendingDelete && (
+          <div className="space-y-4">
+            <p className="text-[13.5px] leading-relaxed" style={{ color: 'var(--hb-text-muted)' }}>
+              {strings.deleteRuleConfirmDesc(
+                pendingDelete.name ? strings.presetRuleName(pendingDelete.name) : strings.unnamedRule
+              )}
+            </p>
+            <div className="flex justify-end gap-2">
+              <PrismPillButton variant="ghost" onClick={() => setPendingDelete(null)}>
+                {strings.cancel}
+              </PrismPillButton>
+              <PrismPillButton
+                variant="danger"
+                onClick={() => {
+                  const targetId = pendingDelete.id
+                  setPendingDelete(null)
+                  void deleteRule(targetId)
+                }}
+              >
+                {strings.delete}
+              </PrismPillButton>
+            </div>
+          </div>
         )}
       </PrismDialog>
       <OverridesDialog open={showOverrides} onClose={() => setShowOverrides(false)} />

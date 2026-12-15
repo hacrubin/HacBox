@@ -239,7 +239,7 @@ private fun LiveDiagnosticsCard(
             PrismHairlineDivider(startIndent = 52.dp)
             PrismSettingRow(
                 title = strings.singBoxDashboardTitle,
-                glyph = HacGlyph.Dashboard,
+                glyph = HacGlyph.Monitor,
                 valueText = when {
                     !isCoreRunning -> strings.sbDashStoppedTag
                     isSingBoxDashboardLive -> strings.sbDashRunningTag
