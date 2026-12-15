@@ -81,7 +81,7 @@ function fixture(fetch, platform = 'win32', arch = 'x64') {
     return exports
   }
   mocks['./update-network'] = load(network)
-  const { DesktopUpdater } = load(updater)
+  const { DesktopUpdater, buildWindowsApplyUpdateScript } = load(updater)
   const app = new DesktopUpdater(core, () => null, () => {})
   async function fire(ms) {
     await flush()
@@ -90,7 +90,7 @@ function fixture(fetch, platform = 'win32', arch = 'x64') {
     timers.delete(timer)
     timer.fn()
   }
-  return { app, snapshot, core, requests, timers, fire }
+  return { app, snapshot, core, requests, timers, fire, buildWindowsApplyUpdateScript }
 }
 
 function pendingBody() {
@@ -319,4 +319,20 @@ test('resumable downloads keep Range, stream once and respect user cancellation'
   await assert.rejects(app.fetchWithFallback('https://example.org/file', init, 8080), { name: 'AbortError' })
   assert.equal(requests.length, 1)
   assert.equal(timers.size, 0)
+})
+
+test('Windows apply-update script relaunches HacBox with --show', () => {
+  const { buildWindowsApplyUpdateScript } = fixture(() => new Response(listing()))
+  const script = buildWindowsApplyUpdateScript({
+    pidToWait: 1234,
+    sourceDir: 'C:\\stage',
+    installDir: 'C:\\Program Files\\HacBox',
+    stageDir: 'C:\\stage',
+    pkgPath: 'C:\\stage\\update.zip',
+    exePath: 'C:\\Program Files\\HacBox\\HacBox.exe',
+    logPath: 'C:\\stage\\apply-update.log',
+    restartScriptPath: 'C:\\stage\\restart-service.ps1',
+    endpointPath: 'C:\\stage\\service-endpoint.json'
+  })
+  assert.match(script, /Start-Process -FilePath \$exePath -ArgumentList '--show' -WorkingDirectory \$installDir/)
 })

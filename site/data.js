@@ -1,0 +1,278 @@
+// Exact 1:1 palettes from desktop/src/renderer/src/theme/palettes.ts & Theme.kt
+export const PALETTES = [
+  { name: 'Blue', labelZh: '海蓝', primaryLight: '#007AFF', primaryDark: '#2B90FF' },
+  { name: 'Purple', labelZh: '紫罗兰', primaryLight: '#CB30E0', primaryDark: '#D65EEB' },
+  { name: 'Pink', labelZh: '绯红', primaryLight: '#FF2D55', primaryDark: '#FF4F72' },
+  { name: 'Red', labelZh: '赤红', primaryLight: '#FF383C', primaryDark: '#FF5458' },
+  { name: 'Orange', labelZh: '琥珀橙', primaryLight: '#EB7C16', primaryDark: '#FF9B3D' },
+  { name: 'Yellow', labelZh: '金黄', primaryLight: '#D9A300', primaryDark: '#E5B31A' },
+  { name: 'Green', labelZh: '翠绿', primaryLight: '#28B84E', primaryDark: '#30C754' },
+  { name: 'Graphite', labelZh: '石墨灰', primaryLight: '#636366', primaryDark: '#B4B4BA' }
+]
+
+export const PROTOCOLS = [
+  // Proxy
+  { name: 'VLESS', cat: 'proxy', zh: '支持 XTLS Vision、REALITY、XHTTP 与 VLESS Encryption', en: 'XTLS Vision, REALITY, XHTTP, and VLESS Encryption' },
+  { name: 'VMess', cat: 'proxy', zh: '支持 AEAD、WS Early Data、gRPC 与 XHTTP 传输', en: 'AEAD, WS Early Data, gRPC, and XHTTP transport' },
+  { name: 'Shadowsocks', cat: 'proxy', zh: '支持 AEAD / 2022 加密与插件参数配置', en: 'AEAD / 2022 ciphers and SIP003 plugin options' },
+  { name: 'Trojan', cat: 'proxy', zh: '标准 TLS / uTLS 与多传输层支持', en: 'TLS / uTLS with multi-transport support' },
+  { name: 'Hysteria2', cat: 'proxy', zh: '支持端口跳跃、Salamander 混淆与 Realm 中转', en: 'Port hopping, Salamander obfs, and Realm relay' },
+  { name: 'TUIC', cat: 'proxy', zh: 'QUIC 拥塞控制与 UDP 中继，保留 ALPN 协商', en: 'QUIC congestion control, UDP relay, ALPN preservation' },
+  { name: 'NaiveProxy', cat: 'proxy', zh: '支持 HTTP/2、HTTP/3 与 UDP-over-TCP 转发', en: 'HTTP/2, HTTP/3, and UDP-over-TCP forwarding' },
+  { name: 'AnyTLS', cat: 'proxy', zh: '支持空闲会话检测与会话池参数精细调节', en: 'Idle session checks and connection pool tuning' },
+  { name: 'ShadowTLS', cat: 'proxy', zh: '兼容 v1 / v2 / v3 协议版本', en: 'ShadowTLS v1 / v2 / v3 protocol support' },
+  { name: 'MASQUE', cat: 'proxy', zh: '基于 HTTP/3 隧道的现代代理协议', en: 'Modern HTTP/3 capsule-based tunnel outbound' },
+  { name: 'Mieru', cat: 'proxy', zh: '支持官方多端口配置与前置代理串联', en: 'Multi-port configuration and upstream detouring' },
+  { name: 'TrustTunnel', cat: 'proxy', zh: '支持官方二维码、订阅链接与证书指纹校验', en: 'Official QR/subscription import & cert pinning' },
+  { name: 'Juicity', cat: 'proxy', zh: '轻量 QUIC 代理协议，双端编辑器完整配置', en: 'Lightweight QUIC proxy with full editor support' },
+  { name: 'Hysteria v1', cat: 'proxy', zh: '兼容旧版 Hysteria 服务端与速率参数', en: 'Legacy Hysteria v1 server compatibility' },
+  // VPN & Tunnel
+  { name: 'WireGuard', cat: 'vpn', zh: '支持 Reserved 字段与 MTU 调节', en: 'High-throughput tunnel with reserved bytes & MTU' },
+  { name: 'AmneziaWG', cat: 'vpn', zh: '扩展参数版 WireGuard 隧道协议', en: 'Extended-parameter WireGuard tunnel protocol' },
+  { name: 'OpenVPN', cat: 'vpn', zh: '直接导入 .ovpn 配置文件与证书指纹验证', en: 'Direct .ovpn profile import and cert verification' },
+  { name: 'OpenConnect', cat: 'vpn', zh: '支持 AnyConnect / ocserv 组认证与 Cookie 接入', en: 'AnyConnect / ocserv group auth and cookie login' },
+  // Legacy & Chain
+  { name: 'ShadowsocksR', cat: 'legacy', zh: '兼容经典混淆与协议插件参数', en: 'Classic SSR protocol and obfs compatibility' },
+  { name: 'SSH', cat: 'legacy', zh: '支持私钥口令、Host Key 校验与客户端标识', en: 'Private key passphrase & host key verification' },
+  { name: 'Snell', cat: 'legacy', zh: '支持 Snell v4 / v6 协议版本', en: 'Snell v4 / v6 outbound protocol support' },
+  { name: 'SOCKS / HTTP', cat: 'legacy', zh: '完整支持 SOCKS4 / 4a / 5 与 HTTP 代理', en: 'SOCKS4 / 4a / 5 and HTTP proxy outbounds' },
+  { name: '链式代理', nameEn: 'Proxy Chains', cat: 'legacy', zh: '可视化编排多跳入口、中继与出口节点/策略组', en: 'Visual multi-hop entry, relay, and exit builder' },
+  { name: '自定义 sing-box', nameEn: 'Custom sing-box', cat: 'legacy', zh: '支持原始 sing-box JSON 节点与全局配置覆写', en: 'Raw sing-box JSON outbounds & global overrides' },
+  // Transports & Security
+  { name: 'XHTTP (SplitHTTP)', cat: 'transport', zh: '支持独立下行分流与 xmux 连接复用', en: 'Separate download paths and xmux multiplexing' },
+  { name: 'WebSocket / gRPC / HTTPUpgrade', cat: 'transport', zh: '支持 WebSocket Early Data、gRPC 与 HTTPUpgrade', en: 'WebSocket Early Data, gRPC, and HTTPUpgrade' },
+  { name: 'REALITY & uTLS', cat: 'transport', zh: '支持多种浏览器 TLS 指纹与 REALITY 公钥短 ID', en: 'Browser uTLS fingerprints and REALITY Short IDs' },
+  { name: 'ECH & Multiplex', cat: 'transport', zh: '加密客户端问候与 h2mux / smux / yamux 复用', en: 'Encrypted Client Hello & h2mux/smux/yamux mux' }
+]
+
+// Public Windows bundle definitions from core-daemon/internal/appbundle/bundles.go.
+// The demo uses a fixed inventory. It never scans the visitor’s device.
+export const WINBRIDGE_BUNDLES = [
+  { id: 'antigravity', name: 'Antigravity', cat: 'ai_ide', hints: ['Antigravity.exe', 'language_server.exe', 'language_server_windows_x64.exe', 'language_server_windows_arm64.exe', 'agy.exe', 'antigravity-cli.exe'] },
+  { id: 'cursor', name: 'Cursor', cat: 'ai_ide', hints: ['Cursor.exe', 'cursor-tunnel.exe'] },
+  { id: 'vscode', name: 'VS Code', cat: 'ai_ide', hints: ['Code.exe', 'code-tunnel.exe', 'cloudcode_cli.exe'] },
+  { id: 'windsurf', name: 'Windsurf', cat: 'ai_ide', hints: ['Windsurf.exe'] },
+  { id: 'trae', name: 'Trae', cat: 'ai_ide', hints: ['Trae.exe'] },
+  { id: 'codex_claude', name: 'Codex / Claude / Gemini CLI', cat: 'ai_ide', hints: ['codex.exe', 'claude.exe', 'gemini.exe', 'opencode.exe'] },
+  { id: 'jetbrains', name: 'JetBrains IDE', cat: 'ai_ide', hints: ['idea64.exe', 'pycharm64.exe', 'goland64.exe', 'webstorm64.exe', 'clion64.exe', 'rider64.exe', 'datagrip64.exe', 'studio64.exe', 'jetbrains-toolbox.exe'] },
+  { id: 'git', name: 'Git', cat: 'dev_tools', hints: ['git.exe', 'git-remote-https.exe', 'git-remote-http.exe', 'ssh.exe'], sync: true },
+  { id: 'npm_pnpm', name: 'npm / pnpm / yarn', cat: 'dev_tools', hints: ['pnpm.exe', 'bun.exe', 'corepack.exe'], sync: true },
+  { id: 'python_uv', name: 'pip / uv', cat: 'dev_tools', hints: ['uv.exe', 'pip.exe', 'pip3.exe'], sync: true },
+  { id: 'docker', name: 'Docker Desktop', cat: 'dev_tools', hints: ['Docker Desktop.exe', 'com.docker.backend.exe', 'com.docker.proxy.exe', 'docker.exe'] },
+  { id: 'cargo_go', name: 'Cargo / Go', cat: 'dev_tools', hints: ['cargo.exe', 'rustup.exe', 'go.exe'], sync: true },
+  { id: 'telegram', name: 'Telegram', cat: 'chat_media', hints: ['Telegram.exe'] },
+  { id: 'discord', name: 'Discord', cat: 'chat_media', hints: ['Discord.exe', 'DiscordPTB.exe', 'DiscordCanary.exe'] },
+  { id: 'slack', name: 'Slack', cat: 'chat_media', hints: ['slack.exe'] },
+  { id: 'notion', name: 'Notion', cat: 'chat_media', hints: ['Notion.exe'] },
+  { id: 'chrome', name: 'Google Chrome', cat: 'browser', hints: ['chrome.exe'] },
+  { id: 'edge', name: 'Microsoft Edge', cat: 'browser', hints: ['msedge.exe'] },
+  { id: 'firefox', name: 'Firefox', cat: 'browser', hints: ['firefox.exe'] },
+  { id: 'brave_arc', name: 'Brave / Arc', cat: 'browser', hints: ['brave.exe', 'Arc.exe'] },
+  { id: 'steam', name: 'Steam', cat: 'gaming', hints: ['steam.exe', 'steamwebhelper.exe', 'steamservice.exe'] },
+  { id: 'epic', name: 'Epic Games', cat: 'gaming', hints: ['EpicGamesLauncher.exe', 'EpicWebHelper.exe'] },
+  { id: 'battlenet', name: 'Battle.net', cat: 'gaming', hints: ['Battle.net.exe', 'Agent.exe'] }
+]
+
+export const WINBRIDGE_INSTALLED = [
+  { id: 'vscode', name: 'Visual Studio Code', path: 'C:\\Apps\\VS Code\\Code.exe' },
+  { id: 'chrome', name: 'Google Chrome', path: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' },
+  { id: 'cursor', name: 'Cursor', path: 'C:\\Apps\\Cursor\\Cursor.exe' },
+  { id: 'docker', name: 'Docker Desktop', path: 'C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe' },
+  { id: 'discord', name: 'Discord', path: 'C:\\Apps\\Discord\\Discord.exe' },
+  { id: 'edge', name: 'Microsoft Edge', path: 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe' },
+  { id: 'git', name: 'Git', installDir: 'C:\\Program Files\\Git', path: 'C:\\Program Files\\Git\\bin\\git.exe' },
+  { id: 'antigravity', name: 'Antigravity', path: 'C:\\Apps\\Antigravity\\Antigravity.exe' }
+]
+
+export const WINBRIDGE_RUNNING = [
+  { id: 'cursor', pid: 18420 },
+  { id: 'chrome', pid: 9312 },
+  { id: 'vscode', pid: 22104 },
+  { id: 'edge', pid: 6048 },
+  { id: 'discord', pid: 7164 },
+  { id: 'docker', pid: 8296 }
+]
+
+export const RELEASES = [
+  {
+    version: 'v0.2.7',
+    badgeZh: '全平台',
+    badgeEn: 'All Platforms',
+    platform: 'all',
+    titleZh: '协议扩展、外部控制与轻量模式',
+    titleEn: 'New protocols, external control and lightweight mode',
+    notesZh: [
+      '<strong>更多协议与传输支持</strong>：新增 <strong>VLESS Encryption</strong>、<strong>XHTTP 独立下行与 xmux</strong>、<strong>WebSocket Early Data</strong>、<strong>AmneziaWG</strong>、<strong>OpenConnect</strong> 与 <strong>Hysteria2 Realm</strong> 支持，同时提升订阅刷新与节点测速的可靠性。',
+      '<strong>外部控制与内置仪表板</strong>：新增独立的 <strong>Clash API</strong>（支持自定义监听地址、端口、密钥与外部面板网址）与 <strong>sing-box API</strong>，并在「工具」页提供开箱即用的内置 <strong>sing-box 仪表板</strong>，默认关闭、按需开启。',
+      '<strong>多 DoH 服务器容灾</strong>：Android、Windows 与 macOS 均支持为节点保留多个 DoH 服务器，主服务器异常或响应偏慢时自动切换备用，不降级为明文 DNS。',
+      '<strong>桌面端轻量模式</strong>：支持主窗口隐藏后自动进入「保留托盘」或「仅保留内核」模式，大幅降低后台常驻占用，重新打开软件即可无缝恢复。',
+      '<strong>界面与交互打磨</strong>：统一并精简双端界面信息展示与弹窗动效。'
+    ],
+    notesEn: [
+      '<strong>Protocols and transports</strong> now include VLESS Encryption, separate downloads and xmux for XHTTP, WebSocket Early Data, AmneziaWG, OpenConnect and Hysteria2 Realm. Subscription refreshes and latency tests are more reliable.',
+      '<strong>External control and dashboard</strong> are off by default. Enable the Clash API or sing-box API independently. The Clash API supports a custom listen address, port, secret and panel URL. The built-in sing-box dashboard is available under Tools.',
+      '<strong>DoH failover</strong> on Android, Windows and macOS lets each node keep multiple DoH servers. If the primary is slow or fails, HacBox switches to a backup without falling back to plaintext DNS.',
+      '<strong>Desktop lightweight mode</strong> can automatically switch to Keep Tray or Core Only when the main window is hidden, reducing background memory use. Reopen HacBox to restore the window.',
+      '<strong>Interface refinements</strong> simplify the layout and make dialog animations more consistent across mobile and desktop.'
+    ]
+  },
+  {
+    version: 'v0.2.6.3',
+    badgeZh: 'Windows 专项修复',
+    badgeEn: 'Windows Hotfix',
+    platform: 'win',
+    titleZh: 'Windows 服务校验与更新重启',
+    titleEn: 'Service Binary SHA-256 Verification & In-App Service Restart',
+    notesZh: [
+      '<strong>精确识别过期后台服务</strong>：`service-endpoint.json` 新增二进制路径与 SHA-256 校验字段，不再受压缩包时间戳与时区误判影响。',
+      '<strong>无痛原地更新切换</strong>：仅当核心或 WinDivert 文件确有变更时发起一次提权服务重启并清理 `.old` 残留，纯界面更新保持零 UAC。',
+      '<strong>过期服务引导</strong>：跳过临时子进程自动连接，启动后一键更新服务并自动恢复代理。'
+    ],
+    notesEn: [
+      '<strong>Exact Stale Service Detection</strong>: Records `binaryPath` and `binarySha256` in `service-endpoint.json` instead of relying on ZIP mtime.',
+      '<strong>Seamless Service Upgrade</strong>: Runs a single elevated service restart and cleans `.old` files only when core/WinDivert binaries change; UI-only updates stay zero-UAC.',
+      '<strong>Smooth Recovery</strong>: Skips temporary stdio auto-connect on stale services and restores proxy immediately after service upgrade.'
+    ]
+  },
+  {
+    version: 'v0.2.6.2',
+    badgeZh: 'Windows 专项修复',
+    badgeEn: 'Windows Hotfix',
+    platform: 'win',
+    titleZh: 'Windows 待机恢复、DHCP 与托盘修复',
+    titleEn: 'Modern Standby Recovery, WinDivert DHCP Bypass & Tray Stability',
+    notesZh: [
+      '<strong>WinDivert 精确放行</strong>：按地址族精确放行 DHCPv4/DHCPv6、组播与广播流量，修复待机唤醒与 Wi-Fi 漫游断网问题。',
+      '<strong>独立会话与原生电源通知</strong>：重构 WinDivert 会话代际隔离与单所有权清理，注册 Windows 原生电源通知并新增 `logs/diagnostic.log`。',
+      '<strong>托盘弹窗加固</strong>：修复无节点时托盘右键菜单一闪即逝，优化首开定位、失焦二次确认与渲染失败自动重建。'
+    ],
+    notesEn: [
+      '<strong>WinDivert DHCP & Multicast Bypass</strong>: Explicitly exempts DHCPv4/v6 and multicast/broadcast traffic so Modern Standby and Wi-Fi roaming stay uninterrupted.',
+      '<strong>Session Isolation & Power Events</strong>: Generation-isolated WinDivert handles, native `PowerRegisterSuspendResumeNotification`, and rolling `logs/diagnostic.log`.',
+      '<strong>Tray Popover Hardening</strong>: Fixes null-profile crashes, first-open flicker, and auto-recovers on renderer failures.'
+    ]
+  },
+  {
+    version: 'v0.2.6.1',
+    badgeZh: '全平台',
+    badgeEn: 'All Platforms',
+    platform: 'all',
+    titleZh: '缩小安装包，更新文档',
+    titleEn: 'Android & Desktop Package Size Optimization',
+    notesZh: [
+      '<strong>Android APK 瘦身</strong>：移除未使用的图标库与非 `arm64-v8a` 动态库并开启 R8 裁剪，APK 由 65.8 MB 降至 54.2 MB。',
+      '<strong>桌面端包体精简</strong>：裁剪冗余语言包与打包依赖，Windows 安装包减少约 8–10 MB、解包占用减少近 40 MB。'
+    ],
+    notesEn: [
+      '<strong>Smaller Android APK</strong>: Removed unused icon assets and non-arm64 binaries with R8 shrinking (65.8 MB → 54.2 MB).',
+      '<strong>Smaller Desktop Packages</strong>: Trimmed unused locale packs and improved compression (~8–10 MB smaller installers, ~40 MB smaller unpacked).'
+    ]
+  },
+  {
+    version: 'v0.2.6',
+    badgeZh: '全平台',
+    badgeEn: 'All Platforms',
+    platform: 'all',
+    titleZh: '六大新协议与 Android 无感切网',
+    titleEn: 'Six New Protocols & Android Seamless Network Switching',
+    notesZh: [
+      '<strong>六大协议扩展</strong>：新增 MASQUE、ShadowsocksR、Mieru、TrustTunnel、Juicity、OpenVPN 全套导入、解析与编辑支持。',
+      '<strong>Android 无感切网</strong>：Wi-Fi 与移动网络切换时保持 VPN 在线与连接计时不断，自动适配 IPv6 能力并清理旧 DNS 缓存。'
+    ],
+    notesEn: [
+      '<strong>6 New Protocols</strong>: Added MASQUE, ShadowsocksR, Mieru, TrustTunnel, Juicity, and OpenVPN with full import and editor support.',
+      '<strong>Seamless Network Switching</strong>: Keeps Android VPN alive across Wi-Fi / cellular handoffs with adaptive IPv6 and DNS cache flush.'
+    ]
+  },
+  {
+    version: 'v0.2.5.1',
+    badgeZh: '全平台',
+    badgeEn: 'All Platforms',
+    platform: 'all',
+    titleZh: '订阅自动更新增强与 XHTTP 兼容修复',
+    titleEn: 'Subscription Reliability & XHTTP Compatibility',
+    notesZh: [
+      '<strong>订阅更新保护</strong>：支持自定义定时更新间隔与多 User-Agent 回退，更新无变化时不中断当前连接。',
+      '<strong>VMess + XHTTP 兼容</strong>：修复真实服务端握手兼容性及带查询参数的 DoH 解析，加速桌面剪贴板截图扫码。'
+    ],
+    notesEn: [
+      '<strong>Safer Auto-Updates</strong>: Custom update intervals, multi-UA fallback, and zero reconnect disruption when subscriptions are unchanged.',
+      '<strong>VMess + XHTTP Fixes</strong>: Improved real-server handshake compatibility, query-parameter DoH parsing, and faster screenshot QR decoding.'
+    ]
+  },
+  {
+    version: 'v0.2.5',
+    badgeZh: '全平台',
+    badgeEn: 'All Platforms',
+    platform: 'all',
+    titleZh: '双端扫码导入、NaiveProxy 与 XHTTP',
+    titleEn: 'Cross-Platform QR Import, NaiveProxy & XHTTP',
+    notesZh: [
+      '<strong>全场景扫码导入</strong>：Android 支持相机与相册选图；桌面端支持摄像头、图片拖拽与直接粘贴剪贴板截图。',
+      '<strong>NaiveProxy & XHTTP</strong>：新增 NaiveProxy（H2/H3/UoT）、XHTTP (SplitHTTP)、SOCKS4/4a，节点编辑器新增 ECH 与多路复用选项。'
+    ],
+    notesEn: [
+      '<strong>Universal QR Import</strong>: Camera and gallery on Android; webcam, drag-and-drop, and clipboard screenshot paste on Desktop.',
+      '<strong>NaiveProxy & XHTTP</strong>: Added NaiveProxy (H2/H3/UoT), XHTTP (SplitHTTP), SOCKS4/4a, plus ECH and Multiplex editor controls.'
+    ]
+  },
+  {
+    version: 'v0.2.4.1',
+    badgeZh: 'Android',
+    badgeEn: 'Android',
+    platform: 'android',
+    titleZh: '移动端切网恢复与内存稳定性修复',
+    titleEn: 'Android Wakeup Recovery & Memory Stability',
+    notesZh: [
+      '改善息屏唤醒或切换网络后的连接恢复，减少需要手动重连的情况；修复无效连接堆积占用内存并支持内网域名解析。'
+    ],
+    notesEn: [
+      'Improved reconnection after wakeup or network switches, prevented stale connection accumulation, and supported local network DNS resolution.'
+    ]
+  },
+  {
+    version: 'v0.2.4',
+    badgeZh: '全平台',
+    badgeEn: 'All Platforms',
+    platform: 'all',
+    titleZh: '双端内存专项瘦身与架构稳定性加固',
+    titleEn: 'Cross-Platform Memory Optimization & Stability',
+    notesZh: [
+      '<strong>核心内存大幅降低</strong>：移除重复挂载的 `trafficcontrol.Manager`，配置 Android `GOMEMLIMIT=40 MiB` 与桌面 `64 MiB` 软上限，日志改为按需采集与 O(1) 环形缓冲。',
+      '<strong>桌面渲染减负</strong>：拆分独立托盘入口包，窗口隐藏到托盘期间跳过高频遥测推送。'
+    ],
+    notesEn: [
+      '<strong>Lean Core Memory</strong>: Removed redundant `trafficcontrol.Manager`, tuned Go GC limits (`40 MiB` Android / `64 MiB` Desktop), and moved logs to on-demand O(1) ring buffers.',
+      '<strong>Lighter Desktop Renderer</strong>: Split standalone tray bundle and paused high-frequency telemetry while hidden.'
+    ]
+  },
+  {
+    version: 'v0.2.3',
+    badgeZh: '首个开源版',
+    badgeEn: 'Initial OSS Release',
+    platform: 'all',
+    titleZh: '策略组、可视化链式代理与 WebDAV 端到端云同步',
+    titleEn: 'Policy Groups, Visual Proxy Chains & E2E WebDAV Sync',
+    notesZh: [
+      '正式以 GPL-3.0 开源发布，内置策略组、可视化链式代理编辑器、高速并发测速、智能分流与可选 AES-256 加密的跨平台 WebDAV 云同步。'
+    ],
+    notesEn: [
+      'Initial GPL-3.0 open-source release featuring Policy Groups, visual Proxy Chain Builder, concurrent latency testing, smart routing, and AES-256 WebDAV sync.'
+    ]
+  }
+]
+
+export const ACKNOWLEDGEMENTS = [
+  { name: 'SagerNet/sing-box', url: 'https://github.com/SagerNet/sing-box' },
+  { name: 'SagerNet/sing-box-dashboard', url: 'https://github.com/SagerNet/sing-box-dashboard' },
+  { name: 'XTLS/Xray-core', url: 'https://github.com/XTLS/Xray-core' },
+  { name: 'enfein/mieru', url: 'https://github.com/enfein/mieru' },
+  { name: 'MetaCubeX/amneziawg-go', url: 'https://github.com/MetaCubeX/amneziawg-go' },
+  { name: 'basil00/WinDivert', url: 'https://github.com/basil00/WinDivert' },
+  { name: 'throneproj/Throne', url: 'https://github.com/throneproj/Throne' },
+  { name: 'clash-party', url: 'https://github.com/mihomo-party-org/clash-party' },
+  { name: 'NekoBoxForAndroid', url: 'https://github.com/MatsuriDayo/NekoBoxForAndroid' },
+  { name: 'FlClash', url: 'https://github.com/chen08209/FlClash' },
+  { name: 'chrisbanes/haze', url: 'https://github.com/chrisbanes/haze' },
+  { name: 'MetaCubeX/metacubexd', url: 'https://github.com/MetaCubeX/metacubexd' }
+]

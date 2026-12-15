@@ -425,7 +425,7 @@ try {
 
 if (Test-Path $exePath) {
   Log "Relaunching $exePath"
-  Start-Process -FilePath $exePath -WorkingDirectory $installDir
+  Start-Process -FilePath $exePath -ArgumentList '--show' -WorkingDirectory $installDir
 } else {
   Log "ERROR: exePath missing after update: $exePath"
 }
@@ -1062,7 +1062,7 @@ export class DesktopUpdater {
         `Start-Sleep -Milliseconds 400`,
         `$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', '${esc(pkgPath)}', '/passive', 'APPLICATIONFOLDER="${esc(installDir)}"' -Wait -PassThru`,
         `Log "msiexec exit=$($proc.ExitCode)"`,
-        `if (Test-Path '${esc(join(installDir, exeName))}') { Start-Process -FilePath '${esc(join(installDir, exeName))}' -WorkingDirectory '${esc(installDir)}' }`
+        `if (Test-Path '${esc(join(installDir, exeName))}') { Start-Process -FilePath '${esc(join(installDir, exeName))}' -ArgumentList '--show' -WorkingDirectory '${esc(installDir)}' }`
       ].join('\r\n')
       writeFileSync(scriptPath, '\uFEFF' + ps, 'utf-8')
       this.launchWindowsPowerShellDetached(scriptPath, false)
@@ -1185,7 +1185,7 @@ if mv "$CUR" "$BAK"; then
   if mv "$STAGED" "$CUR"; then
     rm -rf "$BAK" "$STAGE_DIR"
     xattr -rd com.apple.quarantine "$CUR" 2>/dev/null || true
-    open -a "$CUR"
+    open -a "$CUR" --args --show
   else
     mv "$BAK" "$CUR"
   fi

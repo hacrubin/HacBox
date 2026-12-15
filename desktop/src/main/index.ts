@@ -24,6 +24,7 @@ let closeToTray = true
 let updater: DesktopUpdater
 let windowReady = false
 let showRequested = false
+const forceShowOnLaunch = process.argv.includes('--show')
 const lightweight = new LightweightController(enterLightweight)
 
 const DASHBOARD_PARTITION = 'singbox-dashboard'
@@ -250,7 +251,10 @@ function showMainWindow(): void {
     mainWindow = createWindow()
     const win = mainWindow
     win.once('ready-to-show', () => {
-      if (mainWindow === win && !isQuitting && !lightweight.isHidden()) win.show()
+      if (mainWindow === win && !isQuitting && !lightweight.isHidden()) {
+        win.show()
+        win.focus()
+      }
     })
     return
   }
@@ -404,12 +408,12 @@ app.whenReady().then(async () => {
     await core.connect()
     const snap = await core.call<StateSnapshot>('state/get')
     syncLiveDashboardStatus(snap.status)
-    // A manual relaunch must restore the window even with silent startup enabled.
+    // A manual relaunch or post-update restart must restore the window even with silent startup enabled.
     const resuming =
       snap.settings.autoLightweight &&
       snap.settings.lightweightMode === 'CORE' &&
       snap.status.state === 'RUNNING'
-    startMinimized = snap.settings.startMinimized && !resuming
+    startMinimized = snap.settings.startMinimized && !resuming && !forceShowOnLaunch
     tray.updateState(snap)
     if (
       snap.settings.autoConnect &&

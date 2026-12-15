@@ -2,7 +2,7 @@
 
 Cross-platform desktop client for **Windows** and **macOS**, powered by `sing-box`.
 
-See the root [README](../README.md) ([简体中文](../README_ZH.md)) for full features and downloads.
+See the root [README](../README.md) ([English](../README.en.md)) for full features and downloads.
 
 ## Local Development
 

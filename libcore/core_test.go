@@ -609,7 +609,7 @@ func TestBundledRuleSetsValidAndMatchCNApps(t *testing.T) {
 			{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}
 		],
 		"outbounds": [
-			{"tag": "proxy", "type": "hysteria2", "server": "hy.entry.example.qpon", "server_port": 443, "password": "pw", "domain_resolver": "dns-node", "tls": {"enabled": true, "server_name": "hy.entry.example.qpon"}},
+			{"tag": "proxy", "type": "hysteria2", "server": "hy.entry.example.org", "server_port": 443, "password": "pw", "domain_resolver": "dns-node", "tls": {"enabled": true, "server_name": "hy.entry.example.org"}},
 			{"tag": "direct", "type": "direct"}
 		],
 		"route": {

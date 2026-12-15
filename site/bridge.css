@@ -1,0 +1,619 @@
+/* Embedded Windows App Bridge preview. Match PrismPageShell's embedded layout. */
+.bridge-demo {
+  --bridge-gap: 12px;
+  margin-top: 24px;
+  padding: 22px 22px 0;
+  border: 1px solid var(--hb-card-border);
+  border-radius: 26px;
+  background: var(--hb-page);
+  box-shadow: 0 0 0 6px var(--hb-card), var(--hb-elevated-shadow);
+  overflow: hidden;
+  container-type: inline-size;
+}
+
+.bridge-header,
+.bridge-title,
+.bridge-actions,
+.bridge-toolbar,
+.bridge-filters,
+.bridge-search,
+.bridge-rule,
+.bridge-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bridge-header, .bridge-toolbar {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bridge-title {
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--hb-text-muted);
+}
+
+.bridge-title h3, #wbDialog h3 {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--hb-text);
+}
+
+.spotlight svg {
+  flex-shrink: 0;
+}
+
+.spotlight button {
+  transition: background 160ms var(--hb-ease), color 160ms var(--hb-ease), transform 140ms var(--hb-ease);
+}
+
+.spotlight button:active {
+  transform: scale(0.98);
+}
+
+.bridge-actions button,
+.bridge-filters button,
+.bridge-sync,
+.bridge-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding-inline: 14px;
+  min-height: 34px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border: 1px solid var(--hb-card-border);
+  background: var(--hb-card);
+  color: var(--hb-text);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.bridge-actions [data-action="manual"], #wbSave {
+  background: var(--hb-primary);
+  color: var(--hb-on-primary);
+}
+
+.bridge-toolbar {
+  margin-block: 16px 12px;
+}
+
+#wbSubTabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  max-width: 100%;
+  padding: 3px;
+  border-radius: 15px;
+  background: var(--hb-block);
+}
+
+#wbSubTabs button {
+  padding: 7px 10px;
+  white-space: nowrap;
+  border-radius: 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--hb-text-muted);
+}
+
+#wbSubTabs button[aria-pressed="true"] {
+  background: var(--hb-card);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), inset 0 0 0 1px var(--hb-card-border);
+  color: var(--hb-primary);
+  font-weight: 600;
+}
+
+.bridge-filters {
+  margin-left: auto;
+}
+
+.bridge-filters button {
+  color: var(--hb-text-muted);
+  min-height: 36px;
+}
+
+#wbFilter[aria-pressed="false"] svg {
+  display: none;
+}
+
+#wbFilter[aria-pressed="true"] {
+  background: rgba(var(--hb-primary-rgb), 0.14);
+  border-color: rgba(var(--hb-primary-rgb), 0.22);
+  color: var(--hb-primary);
+}
+
+#wbRefresh, .bridge-delete {
+  width: 36px;
+  padding: 0;
+}
+
+.bridge-search {
+  width: 240px;
+  min-width: 0;
+  height: 38px;
+  padding-inline: 14px;
+  border: 1px solid var(--hb-card-border);
+  border-radius: 16px;
+  background: var(--hb-card);
+  color: var(--hb-text-muted);
+}
+
+.bridge-search:focus-within {
+  border-color: var(--hb-primary);
+  color: var(--hb-primary);
+}
+
+.bridge-search input {
+  outline: none;
+  border: none;
+  background: none;
+  color: var(--hb-text);
+  font: inherit;
+  font-size: 13px;
+  min-width: 0;
+  width: 100%;
+}
+
+#wbContent {
+  height: clamp(360px, 48vh, 460px);
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--hb-inset) transparent;
+  padding: 4px 8px 24px 4px;
+  margin-inline: -4px -8px;
+}
+
+/* Keep the desktop demo tall enough to show the first two application groups. */
+@container (min-width: 844px) {
+  #wbContent {
+    height: clamp(420px, 58vh, 548px);
+  }
+}
+
+.bridge-group {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--hb-text-muted);
+  margin: 0;
+  padding: 4px 14px 6px;
+}
+
+.bridge-grid + .bridge-group, .bridge-grid + .bridge-grid {
+  margin-top: 16px;
+}
+
+.bridge-grid {
+  display: grid;
+  gap: var(--bridge-gap);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.bridge-grid.installed {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.bridge-grid.custom {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.bridge-card {
+  position: relative;
+  min-width: 0;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+.bridge-toggle, .bridge-rule, .bridge-empty {
+  border: 1px solid var(--hb-card-border);
+  border-radius: 20px;
+  background: var(--hb-card);
+}
+
+.bridge-toggle {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 22px;
+  width: 100%;
+  height: 100%;
+  padding: 14px;
+  gap: 12px;
+  align-items: center;
+  text-align: left;
+}
+
+.bridge-toggle[aria-pressed="true"] {
+  border-color: rgba(var(--hb-primary-rgb), 0.22);
+  background: rgba(var(--hb-primary-rgb), 0.10);
+}
+
+.bridge-toggle[aria-pressed="true"] .bridge-name {
+  color: var(--hb-primary);
+}
+
+.bridge-toggle:has(+ .bridge-sync) .bridge-copy {
+  margin-right: 84px;
+}
+
+:lang(en) .bridge-toggle:has(+ .bridge-sync) .bridge-copy {
+  margin-right: 100px;
+}
+
+.bridge-copy {
+  display: block;
+  flex: 1;
+  min-width: 0;
+}
+
+.bridge-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.bridge-name > span:first-child,
+.bridge-hint {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bridge-hint {
+  font-size: 11px;
+  margin-top: 2px;
+  color: var(--hb-text-muted);
+}
+
+.bridge-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--hb-green);
+}
+
+.bridge-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--hb-block);
+  color: var(--hb-text-muted);
+  font-size: 11px;
+}
+
+.bridge-rule .bridge-tag {
+  background: rgba(var(--hb-primary-rgb), 0.10);
+  color: var(--hb-primary);
+}
+
+.bridge-check {
+  display: grid;
+  place-items: center;
+  height: 22px;
+  border: 1.8px solid var(--hb-text-faint);
+  border-radius: 50%;
+  color: transparent;
+  transform: scale(0.94);
+  transition: transform 200ms var(--hb-spring), background 140ms var(--hb-ease);
+}
+
+.bridge-toggle[aria-pressed="true"] .bridge-check {
+  background: var(--hb-primary);
+  border-color: var(--hb-primary);
+  color: var(--hb-on-primary);
+  transform: none;
+}
+
+.bridge-sync {
+  position: absolute;
+  right: 44px;
+  inset-block: 0;
+  margin-block: auto;
+  border: none;
+  padding-inline: 10px;
+  height: 28px;
+  min-height: 28px;
+  gap: 4px;
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--hb-text-muted);
+  background: var(--hb-block);
+}
+
+.bridge-sync[aria-pressed="true"] {
+  color: var(--hb-green);
+  background: rgba(40, 184, 78, 0.14);
+}
+
+/* The details popover is mounted outside the scrolling grid, like PrismTooltip. */
+.bridge-tooltip {
+  position: fixed;
+  z-index: 50;
+  display: grid;
+  gap: 8px;
+  width: min(320px, 100vw - 20px);
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--hb-card-border);
+  background: var(--hb-popover);
+  box-shadow: var(--hb-popover-shadow);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  backdrop-filter: blur(20px) saturate(1.4);
+  color: var(--hb-text);
+  font-size: 12px;
+  line-height: 1.5;
+  pointer-events: none;
+}
+
+.bridge-tooltip-title, .bridge-tooltip-proxy {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bridge-tooltip-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.bridge-tooltip-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 6px;
+  color: var(--hb-green);
+  background: rgba(40, 184, 78, 0.14);
+  border-radius: 6px;
+  font-size: 10.5px;
+}
+
+.bridge-tooltip-label {
+  color: var(--hb-text-muted);
+  font-size: 10.5px;
+}
+
+.bridge-tooltip-processes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.bridge-tooltip-processes span {
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--hb-block);
+}
+
+.bridge-tooltip .hb-mono {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.bridge-tooltip-path {
+  margin-top: 2px;
+  color: var(--hb-text-muted);
+  font-size: 11px;
+}
+
+.bridge-tooltip-proxy {
+  padding-top: 6px;
+  border-top: 1px solid var(--hb-divider);
+  color: var(--hb-green);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bridge-tooltip {
+    animation: bridge-tooltip-in 140ms var(--hb-ease);
+  }
+}
+
+@keyframes bridge-tooltip-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+
+.bridge-rule {
+  padding: 12px 16px;
+  gap: 10px;
+}
+
+.bridge-delete {
+  color: var(--hb-red);
+  border: none;
+  background: transparent;
+}
+
+.bridge-switch {
+  display: inline-flex;
+  width: 40px;
+  border-radius: 99px;
+  padding: 3px;
+  background: var(--hb-inset);
+}
+
+.bridge-switch::before {
+  content: '';
+  background: white;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  transition: transform 200ms var(--hb-spring);
+}
+
+.bridge-switch[aria-checked="true"] {
+  background: var(--hb-primary);
+}
+
+.bridge-switch[aria-checked="true"]::before {
+  transform: translateX(16px);
+}
+
+.bridge-empty {
+  padding: 48px 12px;
+  color: var(--hb-text-muted);
+  text-align: center;
+  font-size: 14px;
+}
+
+.bridge-caption {
+  margin-top: 22px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--hb-text-muted);
+}
+
+#wbDialog {
+  width: min(420px, calc(100% - 28px));
+  max-height: 85dvh;
+  border-radius: 24px;
+  background: var(--hb-card);
+  color: var(--hb-text);
+  border: 1px solid var(--hb-card-border);
+  box-shadow: var(--hb-elevated-shadow);
+  padding: 22px;
+}
+
+#wbDialog::backdrop {
+  background: rgba(10, 14, 23, 0.4);
+}
+
+#wbDialog h3 {
+  margin-bottom: 14px;
+}
+
+#wbDialog fieldset,
+#wbDialog label {
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  padding: 0;
+  min-width: 0;
+  border: none;
+}
+
+#wbDialog fieldset {
+  gap: 16px;
+}
+
+#wbDialog input, .spotlight select {
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--hb-text);
+  border: none;
+  border-radius: 12px;
+  min-width: 0;
+  background: var(--hb-block);
+}
+
+#wbDialog .bridge-actions {
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+
+.bridge-pick {
+  width: 100%;
+  border-radius: 14px;
+  text-align: left;
+  padding: 10px 12px;
+  gap: 12px;
+}
+
+@media (hover: hover) {
+  .bridge-toggle:hover, .bridge-actions button:hover, .bridge-filters button:hover {
+    border-color: rgba(var(--hb-primary-rgb), 0.45);
+  }
+
+  .bridge-pick:hover, .bridge-delete:hover {
+    background: var(--hb-block);
+  }
+}
+
+/* The desktop grid changes columns based on the width of the content pane. */
+@container (max-width: 995px) {
+  .bridge-grid.installed { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@container (max-width: 923px) {
+  .bridge-grid.picked, .bridge-grid.running { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bridge-grid.custom { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container (max-width: 843px) {
+  .bridge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container (max-width: 743px) {
+  .bridge-grid.installed { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bridge-filters { width: 100%; }
+  .bridge-search { flex: 1; }
+  #wbSubTabs { width: 100%; }
+}
+
+@container (max-width: 611px) {
+  .bridge-grid.picked, .bridge-grid.running { grid-template-columns: minmax(0, 1fr); }
+  .bridge-header { gap: 8px; }
+  .bridge-actions { flex-wrap: wrap; }
+  .bridge-actions button { padding-inline: 10px; }
+  .bridge-toolbar { margin-block: 12px 8px; }
+  #wbSubTabs button { padding-inline: 4px; }
+  :lang(en) #wbSubTabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container (max-width: 551px) {
+  .bridge-grid { grid-template-columns: minmax(0, 1fr); }
+  .bridge-toggle { padding: 12px; gap: 9px; }
+  .bridge-grid.custom .bridge-rule { flex-wrap: wrap; }
+  .custom .bridge-copy { flex-basis: 100%; }
+}
+
+@container (max-width: 491px) {
+  .bridge-grid.installed { grid-template-columns: minmax(0, 1fr); }
+  .bridge-actions { gap: 6px; }
+  .bridge-actions button { padding-inline: 8px; font-size: 12px; }
+  #wbSubTabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bridge-filters button { padding-inline: 10px; }
+  #wbRefresh { width: 36px; padding: 0; }
+}
+
+@container (max-width: 365px) {
+  .bridge-actions svg { display: none; }
+  .bridge-actions button { padding-inline: 9px; }
+  .bridge-filters { gap: 6px; }
+  .bridge-search { padding-inline: 8px; gap: 6px; }
+  .bridge-grid.custom .bridge-mode { flex: 1; }
+}
+
+@media (max-width: 640px) {
+  .bridge-demo {
+    --bridge-gap: 9px;
+    margin-inline: 4px;
+    margin-top: 20px;
+    padding: 14px 10px 0;
+    border-radius: 20px;
+    box-shadow: 0 0 0 4px var(--hb-card), var(--hb-elevated-shadow);
+  }
+}
+
+@media (pointer: coarse) {
+  .spotlight button, .bridge-search { min-height: 44px; }
+  .bridge-sync::before, .bridge-switch::after { content: ''; position: absolute; inset: -8px 0; }
+  .spotlight .bridge-sync { min-height: 28px; }
+  .spotlight .bridge-switch { position: relative; min-height: 24px; }
+  .bridge-search input, #wbDialog input { font-size: 16px; }
+}

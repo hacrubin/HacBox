@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 72 72" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="72" y2="72" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F2F3F7" />
+    </linearGradient>
+    <linearGradient id="cube" x1="16" y1="12" x2="60" y2="57" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#007AFF" stop-opacity="0.72" />
+      <stop offset="55%" stop-color="#007AFF" stop-opacity="1" />
+      <stop offset="100%" stop-color="#007AFF" stop-opacity="0.86" />
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="72" height="72" rx="18" fill="url(#bg)" />
+  <rect x="15" y="12" width="45" height="45" rx="11" fill="url(#cube)" />
+  <rect x="9" y="24" width="39" height="39" rx="10" fill="#FFFFFF" fill-opacity="0.82" />
+  <rect x="9.8" y="24.8" width="37.4" height="37.4" rx="9.5" stroke="#FFFFFF" stroke-opacity="0.95" stroke-width="1.6" />
+  <rect x="19" y="31" width="25" height="25" rx="6" fill="#007AFF" fill-opacity="0.28" />
+  <rect x="0.5" y="0.5" width="71" height="71" rx="17.5" stroke="#1C1C1E" stroke-opacity="0.08" stroke-width="1" />
+</svg>

@@ -1,84 +1,93 @@
 <div align="center">
   <h1>HacBox</h1>
-  <p><strong>A modern cross-platform proxy client for Android, Windows, and macOS</strong></p>
+  <p><strong>现代化跨平台代理客户端 · 支持 Android、Windows 与 macOS</strong></p>
   <p>
+    <a href="https://hacrubin.github.io/HacBox/"><img alt="Website" src="https://img.shields.io/badge/Website-HacBox-007AFF?style=flat-square" /></a>
     <a href="https://github.com/hacrubin/HacBox/releases"><img alt="Release" src="https://img.shields.io/github/v/release/hacrubin/HacBox?style=flat-square&color=007AFF" /></a>
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20macOS-34C759?style=flat-square" />
     <img alt="Core" src="https://img.shields.io/badge/Core-sing--box-5856D6?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square" /></a>
   </p>
   <p>
-    <strong>English</strong> &nbsp;|&nbsp; <a href="README_ZH.md">简体中文</a>
+    <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/">项目主页</a>
   </p>
 </div>
 
 <p align="center">
-  <img src="docs/preview.png" alt="HacBox Desktop & Android Preview" width="900" />
+  <img src="docs/preview.png" alt="HacBox 桌面端与移动端界面预览" width="900" />
 </p>
 
-**HacBox** is a clean, lightweight, cross-platform proxy client powered by **sing-box**, designed with a cohesive modern interface across **Android**, **Windows**, and **macOS**.
+**HacBox** 是一款基于 **sing-box** 内核打造的现代跨平台代理客户端，致力于在 **Android**、**Windows** 与 **macOS** 上提供简洁、统一、顺滑、低占用的使用体验。
 
 ---
 
-## Features
+## 核心特性
 
-### Modern Cross-Platform Design
-- **Clean & Adaptive Interface**: Unified card-based design language with smooth animations, responsive desktop layout, and floating translucent navigation on mobile.
-- **Themes & Personalization**: Light mode, neutral Dark mode, pure black OLED mode, 8 curated accent colors, and system dynamic colors on Android.
-- **Multi-Language Support**: Built-in English, Simplified Chinese, Traditional Chinese, and automatic system locale detection.
+### 现代统一的跨平台界面
+- **极简卡片与流畅动效**：统一的无边框圆角卡片设计、自适应桌面端布局、移动端悬浮毛玻璃底栏与轻量托盘菜单。
+- **主题与个性化**：内置浅色、深色、OLED 纯黑三种主题，提供 8 套精选强调色，Android 端支持系统动态取色。
+- **多语言支持**：内置简体中文、繁體中文、English，默认跟随系统语言自动切换。
 
-### Broad Protocol & Subscription Support
-- **Wide Protocol Coverage**: Supports `VLESS`, `VLESS Encryption`, `VMess`, `Shadowsocks`, `ShadowsocksR`, `Trojan`, `Hysteria`, `Hysteria2`, `Hysteria2 Realm`, `TUIC`, `NaiveProxy`, `MASQUE`, `Mieru`, `TrustTunnel`, `Juicity`, `WireGuard`, `AmneziaWG`, `OpenVPN`, `OpenConnect`, `AnyTLS`, `ShadowTLS`, `SSH`, `Snell`, `SOCKS4/4a/5`, `HTTP`, custom configurations, and visual **Proxy Chains** — with `XHTTP (SplitHTTP)` (including separate downloads and `xmux`), `WebSocket Early Data`, `ECH`, and `Multiplex` support.
-- **Flexible Subscription & QR Import**: Import single or batch share links, QR codes (camera, photo library, drag-and-drop, or clipboard screenshot), Base64 subscriptions, Clash / Mihomo YAML, sing-box JSON, TrustTunnel official QR/subscriptions, and OpenVPN `.ovpn` profiles — supporting both node-only and full-configuration import modes with traffic usage, expiration info, and customizable scheduled auto-updates.
-- **Global Config Overrides**: Customize injected nodes, prepended/appended routing rules, static hosts, and DNS overrides that persist cleanly across subscription updates.
+### 丰富的协议、订阅与 DNS 容灾
+- **全面协议支持**：支持 `VLESS`、`VLESS Encryption`、`VMess`、`Shadowsocks`、`ShadowsocksR`、`Trojan`、`Hysteria`、`Hysteria2`、`Hysteria2 Realm`、`TUIC`、`NaiveProxy`、`MASQUE`、`Mieru`、`TrustTunnel`、`Juicity`、`WireGuard`、`AmneziaWG`、`OpenVPN`、`OpenConnect`、`AnyTLS`、`ShadowTLS`、`SSH`、`Snell`、`SOCKS4/4a/5`、`HTTP`、自定义配置以及可视化 **链式代理**；支持 `XHTTP (SplitHTTP)`（含独立下行与 `xmux`）、`WebSocket Early Data`、`gRPC`、`HTTPUpgrade`、`REALITY`、`uTLS`、`ECH` 与多路复用。
+- **多 DoH 服务器容灾**：三端均支持为节点保留多个 DoH 服务器，主服务器异常或响应偏慢时自动切换备用，且不降级为明文 DNS。
+- **多格式订阅与扫码导入**：支持单条/批量分享链接、扫码导入（相机、相册、拖拽图片或粘贴截图）、Base64 订阅、Clash / Mihomo YAML、sing-box JSON、TrustTunnel 官方二维码/订阅及 OpenVPN `.ovpn` 配置；提供「仅导入节点」与「完整配置导入」双模式，支持流量/到期展示与定时自动更新。
+- **全局配置覆写**：支持自定义注入节点、前后置分流规则、静态 Hosts 与 DNS 覆写，订阅更新后自动保留个人配置。
 
-### Policy Groups, Smart Routing & Per-App Proxy
-- **Node Mode & Policy Group Mode**: Switch freely between simple direct node selection and flexible policy groups (`Manual Select`, `Auto Fastest`, `Fallback`).
-- **Smart Split Routing**: Built-in rule presets with one-tap online rule-set updates, plus customizable domain, IP CIDR, port, and application routing rules.
-- **Multi-Mode Traffic Intake**:
-  - **Android**: VPN Tunnel with seamless Wi-Fi / cellular network switching and adaptive IPv6 handling, Per-App Proxy (Bypass / Allowlist), Local Proxy, and Quick Settings Tile.
-  - **Windows**: System Proxy, Driver-based **Transparent Per-App Proxy** (no virtual network adapter required), and full **TUN Mode** with Per-App filtering.
-  - **macOS**: System Proxy and **TUN Mode** with Per-App filtering.
+### 策略组、透明代理与分应用路由
+- **节点模式与策略组模式**：支持单节点直选与策略组（手动选择 / 自动优选 / 故障转移）自由切换。
+- **智能分流与规则管理**：内置常用分流规则集并支持一键在线更新，支持按域名、IP、端口与应用/进程自定义规则。
+- **多平台流量接管**：
+  - **Windows**：支持系统代理、无需虚拟网卡的 **按应用透明代理**（内置常用应用包、进程/路径多方式选择与常用开发工具一键代理同步，休眠唤醒与切网自动恢复），以及支持分应用过滤的 **TUN 模式**。
+  - **Android**：支持 **VPN (TUN)**（Wi-Fi 与移动网络无感切换、自适应 IPv6）、**分应用代理**（绕过 / 仅代理模式）、本地混合代理与系统快捷设置磁贴。
+  - **macOS**：支持系统代理与按应用过滤的 **TUN 模式**。
 
-### Real-Time Diagnostics & WebDAV Cloud Sync
-- **External control** is available in Settings. Clash API and sing-box API are off by default. Turn either one on to reveal its port, secret and dashboard. Both work on this device while the core is running, even when LAN access is on. Use different ports for the two APIs and the mixed proxy.
-  - **Clash API** listens at `http://127.0.0.1:9090` by default. Set the panel URL to the trusted site you open in your browser, such as `https://d.metacubex.one`. Enter the API address and the copied secret in that panel. Choose None to use only native clients.
-  - **sing-box API** listens at `127.0.0.1:9091` by default. With **Embedded dashboard** enabled, release builds unpack the bundled `sing-box-dashboard` offline and expose an in-app **sing-box Dashboard** page under **Tools** (auto-connected to your local endpoint and secret). Disable it if you only need raw gRPC.
-  - Each API generates its own secret. Select Access secret to copy or change it. The settings stay on this device. The switches leave any API settings in custom JSON intact when off. To switch between nodes in a dashboard, enable Policy mode and use a selector group.
-- **Live Dashboard & Telemetry**: Monitor egress IP & network quality, real-time upload/download speed waveforms, active connections, and live logs.
-- **Fast Concurrent Latency Testing**: Test individual nodes, groups, or policy groups in parallel without interrupting your active connection.
-- **Cross-Platform WebDAV Sync**: Sync your subscriptions, nodes, routing rules, and preferences seamlessly across Android, Windows, and macOS using any WebDAV provider (Nextcloud, Jianguoyun, Alist, etc.) with optional **AES-256 end-to-end encryption**.
+### 轻量模式、外部控制与云同步
+- **桌面端轻量模式**：支持在主窗口隐藏后自动进入「保留托盘」或「仅保留内核」模式，大幅降低后台常驻占用，重新打开软件时无缝恢复使用。
+- **外部控制与内置仪表板**：默认关闭，按需在「设置 → 外部控制」中开启 Clash API（支持自定义监听地址、端口、密钥与外部面板网址）或 sing-box API，并可在「工具」页直接使用内置的 **sing-box 仪表板**。
+- **实时遥测与并发测速**：实时查看出口 IP 与质量评级、上下行速率波形、活跃连接与日志；支持单节点、分组与策略组高速并发测速，测速期间不中断当前连接。
+- **WebDAV 跨平台云同步**：支持坚果云、Nextcloud、Alist 等标准 WebDAV 服务，在 Android、Windows 与 macOS 间一键同步订阅、节点、规则与设置，可选 **AES-256 端到端加密**。
 
 ---
 
-## Downloads
+## 下载安装
 
-Download the latest installers and APKs from the [GitHub Releases](https://github.com/hacrubin/HacBox/releases) page:
+请前往 [GitHub Releases](https://github.com/hacrubin/HacBox/releases) 页面下载对应平台的安装包，或访问 [HacBox 项目主页](https://hacrubin.github.io/HacBox/) 浏览功能预览与历史更新日志：
 
-| Platform | Package | Notes |
+| 平台 | 安装包 | 说明 |
 | :--- | :--- | :--- |
-| **Android** | `HacBox-v*-arm64-v8a.apk` | Android 8.0+ (API 26+) |
-| **Windows** | `HacBox-v*-win-x64.msi` / `.zip` | Windows 10 / 11 (x64) |
-| **macOS** | `HacBox-v*-macos-arm64.dmg` / `x64.dmg` | Apple Silicon & Intel |
+| **Android** | `HacBox-v*-arm64-v8a.apk` | 支持 Android 8.0 及以上系统 |
+| **Windows** | `HacBox-v*-win-x64.msi` / `.zip` | 支持 Windows 10 / 11 (x64) |
+| **macOS** | `HacBox-v*-macos-arm64.dmg` / `x64.dmg` | 支持 Apple Silicon 与 Intel 芯片 |
 
-> **macOS Tip**: Because release builds are not notarized with a commercial Apple Developer certificate, if macOS reports the app cannot be opened on first launch, run the following command in Terminal after dragging **HacBox** to Applications:
+> **macOS 提示**：由于桌面版未购买商业开发者证书签名，首次打开若提示应用已损坏或无法验证开发者，请将 **HacBox** 拖入「应用程序」后在终端执行：
 > ```bash
 > sudo xattr -rd com.apple.quarantine /Applications/HacBox.app
 > ```
 
 ---
 
-## Acknowledgements
+## 致谢
 
-- [SagerNet/sing-box](https://github.com/SagerNet/sing-box) — Universal proxy platform core
-- [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) — Workflow and latency testing inspiration
-- [chen08209/FlClash](https://github.com/chen08209/FlClash) — Modern UI and theme design inspiration
+HacBox 的构建离不开以下优秀的开源项目与设计参考：
+
+- [SagerNet/sing-box](https://github.com/SagerNet/sing-box) — 现代化通用代理内核
+- [SagerNet/sing-box-dashboard](https://github.com/SagerNet/sing-box-dashboard) — 内置 sing-box 仪表板
+- [XTLS/Xray-core](https://github.com/XTLS/Xray-core) — XHTTP (SplitHTTP) 与 VLESS Encryption 协议支持
+- [enfein/mieru](https://github.com/enfein/mieru) & [MetaCubeX/amneziawg-go](https://github.com/MetaCubeX/amneziawg-go) — Mieru 与 AmneziaWG 协议支持
+- [basil00/WinDivert](https://github.com/basil00/WinDivert) — Windows 按应用透明代理支持
+- [throneproj/Throne](https://github.com/throneproj/Throne) — sing-box API 与内置仪表板交互参考
+- [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) — 桌面端轻量模式参考
+- [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) — 交互工作流与测速设计参考
+- [chen08209/FlClash](https://github.com/chen08209/FlClash) — 现代界面与主题配色参考
+- [chrisbanes/haze](https://github.com/chrisbanes/haze) — Android 渐进毛玻璃效果组件
+- [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd) — Clash API 兼容的外部 Web 面板
 
 ---
 
-## License
+## 开源协议
 
-HacBox is open-source software licensed under the [GNU General Public License v3.0](LICENSE), with additional brand and trademark terms pursuant to Section 7 of GPL-3.0 documented in [NOTICE](NOTICE):
+本项目基于 [GNU General Public License v3.0](LICENSE) 协议开源，并依据 GPL-3.0 第 7 条附带品牌与名称保护声明（详见 [NOTICE](NOTICE)）：
 
-- Redistributing or modifying HacBox (including commercial redistribution) requires releasing the complete corresponding source code under GPL-3.0.
-- The **HacBox** name, official app icons/logos, and brand identity are not granted for third-party derivative distributions or implied official affiliation without prior written consent.
+- 任何二次开发或再分发（包括商业分发）均须同样以 GPL-3.0 协议公开完整对应的源代码。
+- 未经版权方书面授权，衍生作品或第三方分发不得使用 **HacBox** 名称、官方应用图标/视觉标识，亦不得暗示与官方项目存在关联或背书。

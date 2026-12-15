@@ -708,15 +708,15 @@ class ParserAndBuilderTest {
             dns:
               enable: true
               nameserver-policy:
-                +.v51124-5.qpon: tcp://347466510bdd227e51c35c67095a29d295b37f19.9fe06a.fyi:8080
+                +.provider-5.example.org: tcp://resolver.example.net:8080
             proxies:
-              - {name: "HK IEPL", type: ss, server: hk01.entry.v51124-5.qpon, port: 19275, cipher: aes-256-gcm, password: pw}
+              - {name: "HK IEPL", type: ss, server: hk01.entry.provider-5.example.org, port: 19275, cipher: aes-256-gcm, password: pw}
               - {name: "JP HY2", type: hysteria2, server: jp.example.com, port: 443, password: pw}
         """.trimIndent()
         val parsed = SubscriptionParser.parseContent(clashYaml)
         assertEquals(2, parsed.size)
         assertEquals(
-            "tcp://347466510bdd227e51c35c67095a29d295b37f19.9fe06a.fyi:8080",
+            "tcp://resolver.example.net:8080",
             parsed[0].config.serverDns,
         )
         assertEquals("", parsed[1].config.serverDns)

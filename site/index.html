@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HacBox — 跨平台代理客户端</title>
+  <meta name="description" content="基于 sing-box 的跨平台代理客户端。下载适用于 Windows、Android 或 macOS 的 HacBox。" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./bridge.css" />
+</head>
+<body>
+  <!-- Sticky Progressive Frosted Header -->
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#top" class="brand-link" aria-label="HacBox">
+        <svg class="brand-icon" viewBox="0 0 72 72" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="hdr-bg" x1="0" y1="0" x2="72" y2="72" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="var(--hb-card)" />
+              <stop offset="100%" stop-color="var(--hb-block)" />
+            </linearGradient>
+            <linearGradient id="hdr-cube" x1="16" y1="12" x2="60" y2="57" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="var(--hb-primary)" stop-opacity="0.72" />
+              <stop offset="55%" stop-color="var(--hb-primary)" stop-opacity="1" />
+              <stop offset="100%" stop-color="var(--hb-primary)" stop-opacity="0.86" />
+            </linearGradient>
+          </defs>
+          <rect x="0" y="0" width="72" height="72" rx="18" fill="url(#hdr-bg)" />
+          <rect x="15" y="12" width="45" height="45" rx="11" fill="url(#hdr-cube)" />
+          <rect x="9" y="24" width="39" height="39" rx="10" fill="white" fill-opacity="0.80" />
+          <rect x="9.8" y="24.8" width="37.4" height="37.4" rx="9.5" stroke="white" stroke-opacity="0.92" stroke-width="1.6" />
+          <rect x="19" y="31" width="25" height="25" rx="6" fill="var(--hb-primary)" fill-opacity="0.28" />
+          <rect x="0.5" y="0.5" width="71" height="71" rx="17.5" stroke="var(--hb-divider)" stroke-width="1" />
+        </svg>
+        <span>HacBox</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#protocols" data-i18n="navProtocols">协议支持</a>
+        <a href="#highlights" data-i18n="navHighlights">亮点功能</a>
+        <a href="#changelog" data-i18n="navChangelog">更新日志</a>
+        <a href="#download" data-i18n="navDownload">下载</a>
+      </nav>
+
+      <div class="header-controls">
+        <div class="accent-wrap">
+          <button type="button" id="accentTrigger" class="ctrl-pill ctrl-icon-btn" title="强调色" aria-label="强调色" aria-controls="accentPopover" aria-expanded="false">
+            <span class="accent-dot"></span>
+          </button>
+          <div id="accentPopover" class="accent-popover" role="group">
+            <div class="accent-popover-title" data-i18n="accentTitle">强调色</div>
+            <div id="swatchGrid" class="swatch-grid"></div>
+          </div>
+        </div>
+
+        <button type="button" id="themeToggle" class="ctrl-pill" aria-label="Theme">
+          <span id="themeLabel">浅色</span>
+        </button>
+
+        <button type="button" id="langToggle" class="ctrl-pill" aria-label="Language">EN</button>
+
+        <a href="https://github.com/hacrubin/HacBox" target="_blank" rel="noopener" class="ctrl-pill ctrl-icon-btn" title="GitHub" aria-label="GitHub">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.53 2.87 8.37 6.84 9.73.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.05 1.53 1.05.9 1.57 2.36 1.12 2.94.86.09-.67.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.72 0 0 .84-.28 2.75 1.05A9.36 9.36 0 0 1 12 6.84c.85 0 1.7.12 2.5.35 1.9-1.33 2.74-1.05 2.74-1.05.55 1.42.2 2.46.1 2.72.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.26 10.26 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z" />
+          </svg>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero container">
+      <div class="hero-head">
+        <h1 class="wordmark">
+          <span class="sr-only">HacBox</span>
+          <svg viewBox="0 0 454 102" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="word-accent" x1="223" y1="94" x2="415" y2="5" gradientUnits="userSpaceOnUse">
+                <stop stop-color="var(--word-start)" />
+                <stop offset=".58" stop-color="var(--hb-primary)" />
+                <stop offset="1" stop-color="var(--word-end)" />
+              </linearGradient>
+            </defs>
+            <g transform="translate(7 0) skewX(-4)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+              <path stroke="currentColor" d="M12 13v76M69 13v76M12 51h57
+                M141 37v52M141 63a26 26 0 1 1-52 0 26 26 0 1 1 52 0
+                M206 42a26.5 26.5 0 1 0 0 42" />
+              <path stroke="url(#word-accent)" d="M232 13h30c30 0 30 36 0 36h-30m0 0h33c33 0 33 40 0 40h-33V13
+                M312 57q0-20 20-20h13q20 0 20 20v12q0 20-20 20h-13q-20 0-20-20Z
+                M386 37l49 52m0-52-49 52" />
+            </g>
+          </svg>
+        </h1>
+        <p data-i18n="heroSub">基于 sing-box 的跨平台代理客户端</p>
+        <div class="hero-actions">
+          <a id="heroDownload" href="#download" class="hb-pill-btn hb-pill-primary">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+            </svg>
+            <span id="heroDownloadLabel">选择下载版本</span>
+          </a>
+          <div id="macChoices" class="package-links" hidden>
+            <a href="#download" data-installer="macos-arm64.dmg">macOS · Apple Silicon</a>
+            <a href="#download" data-installer="macos-x64.dmg">macOS · Intel</a>
+          </div>
+          <a id="otherDownloads" href="#download" data-i18n="otherPlatforms" hidden>其他平台</a>
+        </div>
+      </div>
+      <div class="hero-preview">
+        <img src="./preview.png" width="1536" height="1024" fetchpriority="high" alt="HacBox 桌面端和 Android 仪表盘" />
+      </div>
+    </section>
+
+    <section id="protocols" class="section container">
+      <h2 data-i18n="navProtocols">协议支持</h2>
+      <div id="protocolGrid" class="row-list"></div>
+    </section>
+
+    <section id="highlights" class="section container spotlight">
+      <h2 data-i18n="navHighlights">亮点功能</h2>
+      <div class="bridge-demo">
+        <div class="bridge-header">
+          <div class="bridge-title">
+            <h3 data-i18n="wbTitle">透明代理</h3>
+            <span id="wbSelectedCount" aria-live="polite"></span>
+          </div>
+          <div class="bridge-actions">
+            <button type="button" data-action="file"><svg width="16" height="16" aria-hidden="true"><use href="./bridge-icons.svg#Code" /></svg><span data-i18n="wbFile">选择程序</span></button>
+            <button type="button" data-action="folder"><svg width="16" height="16" aria-hidden="true"><use href="./bridge-icons.svg#Folder" /></svg><span data-i18n="wbFolder">选择目录</span></button>
+            <button type="button" data-action="manual"><svg width="16" height="16" aria-hidden="true"><use href="./bridge-icons.svg#Add" /></svg><span data-i18n="wbManual">手动规则</span></button>
+          </div>
+        </div>
+        <div class="bridge-toolbar">
+          <div id="wbSubTabs" class="segmented">
+            <button type="button" data-wbtab="bundles"></button>
+            <button type="button" data-wbtab="installed"></button>
+            <button type="button" data-wbtab="running"></button>
+            <button type="button" data-wbtab="selected"></button>
+          </div>
+          <div class="bridge-filters">
+            <button type="button" id="wbFilter" aria-pressed="false">
+              <svg width="13" height="13" aria-hidden="true"><use href="./bridge-icons.svg#Check" /></svg><span data-i18n="wbFilter">仅看已选</span>
+            </button>
+            <label class="bridge-search">
+              <svg width="16" height="16" aria-hidden="true"><use href="./bridge-icons.svg#Search" /></svg>
+              <input id="wbSearch" type="search" autocomplete="off" />
+            </label>
+            <button type="button" id="wbRefresh"><svg width="18" height="18" aria-hidden="true"><use href="./bridge-icons.svg#Sync" /></svg></button>
+          </div>
+        </div>
+        <div id="wbContent" tabindex="0" role="region" aria-labelledby="wbDemoLabel"></div>
+      </div>
+      <p class="bridge-caption" id="wbDemoLabel" data-i18n="wbDesc">Windows 透明代理演示 · 按应用或进程代理，无需虚拟网卡。</p>
+
+      <dialog id="wbDialog" aria-labelledby="wbDialogTitle">
+        <form id="wbForm" autocomplete="off">
+          <h3 id="wbDialogTitle"></h3>
+          <div id="wbPathList"></div>
+          <fieldset id="wbManualFields">
+            <label><span data-i18n="wbName">显示名称</span><input name="label" maxlength="64" placeholder="Demo" /></label>
+            <label><span data-i18n="wbMode">匹配粒度</span><select name="mode"></select></label>
+            <label><span data-i18n="wbPattern">匹配内容 / 路径</span><input name="pattern" maxlength="256" placeholder="example.exe" required /></label>
+          </fieldset>
+          <div class="bridge-actions">
+            <button type="button" id="wbCancel" data-i18n="wbCancel">取消</button>
+            <button type="submit" id="wbSave" data-i18n="wbSave">保存</button>
+          </div>
+        </form>
+      </dialog>
+    </section>
+
+    <section id="changelog" class="section container">
+      <div class="section-head">
+        <h2 data-i18n="navChangelog">更新日志</h2>
+        <a href="https://github.com/hacrubin/HacBox/releases" target="_blank" rel="noopener">GitHub Releases ↗</a>
+      </div>
+      <div id="changelogList" class="row-list"></div>
+      <button type="button" id="changelogToggleBtn" aria-controls="changelogList" aria-expanded="false">更多版本</button>
+    </section>
+
+    <section id="download" class="section container">
+      <h2 data-i18n="dlTitle">下载 HacBox</h2>
+      <div class="row-list">
+        <div class="download-row">
+          <h3>Windows <span>10 / 11 · x64</span></h3>
+          <div class="package-links">
+            <a data-package="win-x64.msi" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.3/HacBox-v0.2.6.3-win-x64.msi">MSI</a>
+            <a data-package="win-x64.zip" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.3/HacBox-v0.2.6.3-win-x64.zip">ZIP</a>
+          </div>
+        </div>
+        <div class="download-row">
+          <h3>Android <span>8.0+ · arm64-v8a</span></h3>
+          <div class="package-links">
+            <a data-package="arm64-v8a.apk" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-arm64-v8a.apk">APK</a>
+          </div>
+        </div>
+        <div class="download-row">
+          <h3>macOS <span>Apple Silicon</span></h3>
+          <div class="package-links">
+            <a data-package="macos-arm64.dmg" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-macos-arm64.dmg">DMG</a>
+            <a data-package="macos-arm64.zip" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-macos-arm64.zip">ZIP</a>
+          </div>
+        </div>
+        <div class="download-row">
+          <h3>macOS <span>Intel</span></h3>
+          <div class="package-links">
+            <a data-package="macos-x64.dmg" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-macos-x64.dmg">DMG</a>
+            <a data-package="macos-x64.zip" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-macos-x64.zip">ZIP</a>
+          </div>
+        </div>
+      </div>
+      <details class="mac-tip">
+        <summary data-i18n="macTip">macOS 首次打开提示无法验证开发者？</summary>
+        <p data-i18n="macSteps">确认安装包来源后，将 HacBox 拖入「应用程序」，在终端执行以下命令。</p>
+        <div class="mac-command">
+          <code class="hb-mono">sudo xattr -rd com.apple.quarantine /Applications/HacBox.app</code>
+          <button type="button" id="copyMacCmd" class="ctrl-pill" data-i18n="copyBtn">复制</button>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>HacBox</span>
+      <details>
+        <summary data-i18n="ackLabel">致谢</summary>
+        <div id="ackWrap"></div>
+      </details>
+      <a href="https://github.com/hacrubin/HacBox" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/hacrubin/HacBox/blob/main/LICENSE" target="_blank" rel="noopener">GPL-3.0</a>
+      <a href="https://github.com/hacrubin/HacBox/blob/main/NOTICE" target="_blank" rel="noopener">NOTICE</a>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
