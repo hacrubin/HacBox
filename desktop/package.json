@@ -9,6 +9,7 @@
   "main": "./out/main/index.js",
   "scripts": {
     "build:icons": "node scripts/generate-icons.mjs",
+    "fetch:dashboard": "node ../scripts/fetch_singbox_dashboard.mjs --dest resources/sb-dashboard",
     "build:core": "node scripts/build-core.mjs",
     "dev": "electron-vite dev",
     "build": "electron-vite build",

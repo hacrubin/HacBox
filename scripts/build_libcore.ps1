@@ -72,7 +72,7 @@ Push-Location $libcoreDir
 try {
     & $goExe mod tidy
     $ldflags = "-X github.com/sagernet/sing-box/constant.Version=1.14.6 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsmlkem=0 -checklinkname=0 -s -w -buildid="
-    & $gomobileExe bind `
+    & $goExe run ../scripts/with_clash_names.go $gomobileExe bind `
         -v `
         -androidapi 26 `
         -target $Target `

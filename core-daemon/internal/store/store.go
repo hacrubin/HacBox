@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
@@ -241,6 +243,31 @@ func (s *Store) normalizeLocked() {
 	}
 	if s.data.Settings.MixedPort < 1024 || s.data.Settings.MixedPort > 65535 {
 		s.data.Settings.MixedPort = 2080
+	}
+	// Older stores do not have controller settings. Never recover an
+	// invalid or conflicting listener by enabling defaults or wiping saved secrets.
+	external := &s.data.Settings.ExternalController
+	defaults := controller.Defaults()
+	if external.Port == 0 && external.Secret == "" && external.PanelURL == "" {
+		external.Port = defaults.Port
+		external.PanelURL = defaults.PanelURL
+	} else if external.Port < 1024 || external.Port > 65535 {
+		external.Port = defaults.Port
+		external.Enabled = false
+	}
+	if external.Native.Port == 0 && external.Native.Secret == "" && !external.Native.Enabled {
+		external.Native = defaults.Native
+	} else if external.Native.Port < 1024 || external.Native.Port > 65535 {
+		external.Native.Port = defaults.Native.Port
+		external.Native.Enabled = false
+	}
+	clashOnly := *external
+	clashOnly.Native = controller.NativeSettings{Port: defaults.Native.Port, Dashboard: true}
+	if external.Enabled && clashOnly.Validate(s.data.Settings.MixedPort) != nil {
+		external.Enabled = false
+	}
+	if external.Native.Enabled && external.Validate(s.data.Settings.MixedPort) != nil {
+		external.Native.Enabled = false
 	}
 	if s.data.Settings.TunMtu < 1280 || s.data.Settings.TunMtu > 9000 {
 		s.data.Settings.TunMtu = 9000
@@ -1408,7 +1435,9 @@ func (s *Store) ResetDefaultRules() ([]model.RoutingRule, error) {
 func (s *Store) ExportBackupJSON() (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	raw, err := json.MarshalIndent(s.data, "", "  ")
+	backup := s.data
+	backup.Settings.ExternalController = controller.Defaults()
+	raw, err := json.MarshalIndent(backup, "", "  ")
 	if err != nil {
 		return "", err
 	}
@@ -1426,6 +1455,7 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
+	d.Settings.ExternalController = prev.Settings.ExternalController
 	s.data = d
 	s.normalizeLocked()
 	return s.commitLocked(prev)
@@ -1823,15 +1853,40 @@ func (s *Store) EffectiveRulesForSub(groupID int64) []model.RoutingRule {
 	return global
 }
 
-func (s *Store) ApplyDefaultPolicyGroups(language string) ([]model.PolicyGroup, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev := clonePersistedData(s.data)
+// PrepareDefaultPolicyGroups builds a private view for validation and startup.
+// Only publish the template after the new listeners have successfully bound.
+func (s *Store) PrepareDefaultPolicyGroups(language string) (*Store, func() error) {
+	s.mu.RLock()
+	before := clonePersistedData(s.data)
+	s.mu.RUnlock()
+
+	view := &Store{data: clonePersistedData(before)}
+	applyDefaultPolicyGroups(&view.data, language)
+	commit := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		// The core can take time to start. Keep independent settings writes and
+		// never replace rules or groups edited while the candidate was starting.
+		current := clonePersistedData(s.data)
+		if current.NextPolicyGroupID != before.NextPolicyGroupID ||
+			current.Settings.PolicyGroupsEnabled != before.Settings.PolicyGroupsEnabled ||
+			!reflect.DeepEqual(current.PolicyGroups, before.PolicyGroups) ||
+			!reflect.DeepEqual(current.Rules, before.Rules) {
+			return errors.New("policy groups or rules changed while applying the template")
+		}
+		applyDefaultPolicyGroups(&s.data, language)
+		return s.commitLocked(current)
+	}
+	return view, commit
+}
+
+func applyDefaultPolicyGroups(data *persistedData, language string) {
 	tpl := topology.DefaultPolicyGroups(language)
 	next := make([]model.PolicyGroup, 0, len(tpl))
 	for _, t := range tpl {
-		id := s.data.NextPolicyGroupID
-		s.data.NextPolicyGroupID++
+		id := data.NextPolicyGroupID
+		data.NextPolicyGroupID++
 		refs := append([]string(nil), t.MemberRefs...)
 		if refs == nil {
 			refs = []string{}
@@ -1859,15 +1914,15 @@ func (s *Store) ApplyDefaultPolicyGroups(language string) ([]model.PolicyGroup, 
 		})
 	}
 	// Preserve FULL_CONFIG subscription-owned policy groups (OriginGroupId > 0).
-	combined := make([]model.PolicyGroup, 0, len(next)+len(s.data.PolicyGroups))
+	combined := make([]model.PolicyGroup, 0, len(next)+len(data.PolicyGroups))
 	combined = append(combined, next...)
-	for _, pg := range s.data.PolicyGroups {
+	for _, pg := range data.PolicyGroups {
 		if pg.OriginGroupId > 0 {
 			combined = append(combined, pg)
 		}
 	}
-	s.data.PolicyGroups = combined
-	s.data.Settings.PolicyGroupsEnabled = true
+	data.PolicyGroups = combined
+	data.Settings.PolicyGroupsEnabled = true
 	// Bind the built-in AI routing rule (global OriginGroupId == 0 only) directly to the AI policy group.
 	aiTag := ""
 	for _, g := range next {
@@ -1877,18 +1932,14 @@ func (s *Store) ApplyDefaultPolicyGroups(language string) ([]model.PolicyGroup, 
 		}
 	}
 	if aiTag != "" {
-		for i := range s.data.Rules {
-			r := &s.data.Rules[i]
+		for i := range data.Rules {
+			r := &data.Rules[i]
 			if r.OriginGroupId == 0 && strings.Contains(r.RuleSets, "geosite-category-ai-!cn") &&
 				(strings.EqualFold(r.Outbound, "proxy") || r.Outbound == "pg:AI 服务" || r.Outbound == "pg:AI 服務" || strings.EqualFold(r.Outbound, "pg:AI")) {
 				r.Outbound = "pg:" + aiTag
 			}
 		}
 	}
-	if err := s.commitLocked(prev); err != nil {
-		return nil, err
-	}
-	return append([]model.PolicyGroup(nil), combined...), nil
 }
 
 func (s *Store) profileExistsLocked(id int64) bool {

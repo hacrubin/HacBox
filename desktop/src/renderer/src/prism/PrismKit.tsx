@@ -507,10 +507,12 @@ export const PrismTextField: React.FC<{
   placeholder?: string
   mono?: boolean
   type?: string
+  disabled?: boolean
   required?: boolean
   multiline?: boolean
   rows?: number
   surface?: 'block' | 'card'
+  trailing?: React.ReactNode
   className?: string
 }> = ({
   label,
@@ -519,10 +521,12 @@ export const PrismTextField: React.FC<{
   placeholder,
   mono = false,
   type = 'text',
+  disabled = false,
   required = false,
   multiline = false,
   rows = 5,
   surface = 'block',
+  trailing,
   className = ''
 }) => {
   const [focused, setFocused] = useState(false)
@@ -543,10 +547,14 @@ export const PrismTextField: React.FC<{
           {label}
         </label>
       )}
-      <div style={containerStyle} className={multiline ? 'px-3.5 py-2.5' : 'h-[40px] flex items-center px-3.5'}>
+      <div
+        style={containerStyle}
+        className={multiline ? 'px-3.5 py-2.5' : `h-[40px] flex items-center gap-2 ${trailing ? 'pl-3.5 pr-2' : 'px-3.5'}`}
+      >
         {multiline ? (
           <textarea
             rows={rows}
+            disabled={disabled}
             required={required}
             value={value}
             placeholder={placeholder}
@@ -557,17 +565,21 @@ export const PrismTextField: React.FC<{
             style={{ color: 'var(--hb-text)' }}
           />
         ) : (
-          <input
-            type={type}
-            required={required}
-            value={value}
-            placeholder={placeholder}
-            onFocus={() => setFocused(true)}
-            onBlur={() => setFocused(false)}
-            onChange={(e) => onChange(e.target.value)}
-            className={`w-full bg-transparent outline-none text-[13px] leading-none ${mono ? 'hb-mono' : ''}`}
-            style={{ color: 'var(--hb-text)' }}
-          />
+          <>
+            <input
+              type={type}
+              disabled={disabled}
+              required={required}
+              value={value}
+              placeholder={placeholder}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+              onChange={(e) => onChange(e.target.value)}
+              className={`min-w-0 flex-1 bg-transparent outline-none text-[13px] leading-none ${mono ? 'hb-mono' : ''}`}
+              style={{ color: 'var(--hb-text)' }}
+            />
+            {trailing && <div className="shrink-0 flex items-center">{trailing}</div>}
+          </>
         )}
       </div>
     </div>

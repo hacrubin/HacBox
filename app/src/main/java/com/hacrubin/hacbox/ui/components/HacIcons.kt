@@ -78,6 +78,8 @@ enum class HacGlyph {
     QrCode,
     Gallery,
     Flash,
+    Eye,
+    EyeOff,
 }
 
 @Composable
@@ -713,6 +715,38 @@ private fun DrawScope.drawGlyph(
             } else {
                 drawPath(path, tint, style = Stroke(width = 2.0f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
+        }
+
+        HacGlyph.Eye -> {
+            val eyePath = Path().apply {
+                moveTo(2.8f * u, 12f * u)
+                cubicTo(4.9f * u, 7.8f * u, 8.2f * u, 6.0f * u, 12.0f * u, 6.0f * u)
+                cubicTo(15.8f * u, 6.0f * u, 19.1f * u, 7.8f * u, 21.2f * u, 12.0f * u)
+                cubicTo(19.1f * u, 16.2f * u, 15.8f * u, 18.0f * u, 12.0f * u, 18.0f * u)
+                cubicTo(8.2f * u, 18.0f * u, 4.9f * u, 16.2f * u, 2.8f * u, 12.0f * u)
+                close()
+            }
+            drawPath(eyePath, softFill, style = Fill)
+            drawPath(eyePath, tint, style = stroke)
+            drawCircle(tint, 2.8f * u, Offset(12f * u, 12f * u), style = stroke)
+        }
+
+        HacGlyph.EyeOff -> {
+            val topArc = Path().apply {
+                moveTo(9.9f * u, 6.3f * u)
+                cubicTo(10.6f * u, 6.1f * u, 11.3f * u, 6.0f * u, 12.0f * u, 6.0f * u)
+                cubicTo(15.8f * u, 6.0f * u, 19.1f * u, 7.8f * u, 21.2f * u, 12.0f * u)
+                cubicTo(20.4f * u, 13.6f * u, 19.4f * u, 14.9f * u, 18.2f * u, 15.9f * u)
+            }
+            val bottomArc = Path().apply {
+                moveTo(14.3f * u, 17.7f * u)
+                cubicTo(13.5f * u, 17.9f * u, 12.8f * u, 18.0f * u, 12.0f * u, 18.0f * u)
+                cubicTo(8.2f * u, 18.0f * u, 4.9f * u, 16.2f * u, 2.8f * u, 12.0f * u)
+                cubicTo(3.9f * u, 9.8f * u, 5.4f * u, 8.2f * u, 7.1f * u, 7.2f * u)
+            }
+            drawPath(topArc, tint, style = stroke)
+            drawPath(bottomArc, tint, style = stroke)
+            drawLine(tint, Offset(4.2f * u, 4.2f * u), Offset(19.8f * u, 19.8f * u), stroke.width, StrokeCap.Round)
         }
     }
 }

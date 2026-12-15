@@ -10,7 +10,9 @@ export function registerIpcHandlers(
   core: CoreClient,
   getWindow: () => BrowserWindow | null,
   tray: TrayController,
-  updater: DesktopUpdater
+  updater: DesktopUpdater,
+  onSnapshot?: (snap: StateSnapshot) => void,
+  onResetSnapshotGuard?: () => void
 ): void {
   const longRunningRpcMethods = new Set([
     'policy/testGroup',
@@ -26,13 +28,17 @@ export function registerIpcHandlers(
     const timeoutMs = longRunningRpcMethods.has(parsed.method) ? 90000 : 35000
     const result = await core.call(parsed.method, parsed.params, timeoutMs)
 
-    // Keep tray state synchronized whenever core returns a StateSnapshot
+    // Keep tray and dashboard origin guards synchronized whenever core returns a StateSnapshot
     if (result && typeof result === 'object') {
       const obj = result as Record<string, unknown>
       if (obj.settings && obj.status) {
-        tray.updateState(result as StateSnapshot)
+        const snap = result as StateSnapshot
+        tray.updateState(snap)
+        onSnapshot?.(snap)
       } else if (obj.state && typeof obj.state === 'object' && (obj.state as Record<string, unknown>).settings) {
-        tray.updateState(obj.state as StateSnapshot)
+        const snap = obj.state as StateSnapshot
+        tray.updateState(snap)
+        onSnapshot?.(snap)
       }
     }
     return result
@@ -41,9 +47,11 @@ export function registerIpcHandlers(
   ipcMain.handle('hacbox:core:reconnect', async () => {
     const res = await core.reconnect()
     tray.resetSnapshotGuard()
+    onResetSnapshotGuard?.()
     try {
       const snap = await core.call<StateSnapshot>('state/get')
       tray.updateState(snap)
+      onSnapshot?.(snap)
     } catch {
       // ignore
     }

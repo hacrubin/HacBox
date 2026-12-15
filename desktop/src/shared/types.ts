@@ -274,12 +274,24 @@ export type OutboundMode = 'RULE' | 'GLOBAL' | 'DIRECT'
 export type ThemeMode = 'SYSTEM' | 'LIGHT' | 'DARK'
 export type AppLanguage = 'SYSTEM' | 'ZH_CN' | 'ZH_TW' | 'EN'
 
+export interface ControllerEndpoint {
+  enabled: boolean
+  port: number
+  secret: string
+}
+
+export interface ExternalControllerSettings extends ControllerEndpoint {
+  native: ControllerEndpoint & { dashboard: boolean }
+  panelUrl: string
+}
+
 export interface AppSettings {
   outboundMode: OutboundMode
   systemProxyEnabled: boolean
   tunEnabled: boolean
   winBridgeEnabled: boolean
   mixedPort: number
+  externalController: ExternalControllerSettings
   allowLan: boolean
   strictRoute: boolean
   ipv6Mode: 'DISABLE' | 'ENABLE' | 'PREFER' | 'ONLY'
@@ -406,6 +418,10 @@ export interface CoreStatus {
   winBridgeState?: WinBridgeState
   winBridgeMessage?: string
   mixedPort: number
+  activeClashPort?: number
+  activeNativePort?: number
+  nativeDashboardReady?: boolean
+  controllerEpoch?: number
   lastError?: string
   coreVersion: string
   singBoxVersion: string

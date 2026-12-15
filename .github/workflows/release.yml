@@ -146,7 +146,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libcore.aar
-          key: libcore-aar-arm64-v2-${{ hashFiles('libcore/go.mod', 'libcore/go.sum', 'libcore/*.go', 'core-shared/go.mod', 'core-shared/go.sum', 'core-shared/**/*.go', 'scripts/build_libcore.sh') }}
+          key: libcore-aar-arm64-v2-${{ hashFiles('libcore/go.mod', 'libcore/go.sum', 'libcore/*.go', 'core-shared/go.mod', 'core-shared/go.sum', 'core-shared/**/*.go', 'scripts/build_libcore.sh', 'scripts/with_clash_names.go') }}
 
       - name: Set up Go 1.26
         if: steps.libcore-cache.outputs.cache-hit != 'true'
@@ -217,6 +217,11 @@ jobs:
             exit 1
           }
           ls -lh app/libs/libcore.aar
+
+      - name: Fetch bundled sing-box dashboard
+        uses: ./.github/actions/sing-box-dashboard
+        with:
+          dest: app/src/main/assets/sb-dashboard
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4

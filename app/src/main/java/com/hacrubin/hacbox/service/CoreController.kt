@@ -7,12 +7,17 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.model.ActiveConnection
+import com.hacrubin.hacbox.data.model.ActiveControllerStatus
+import com.hacrubin.hacbox.data.model.ControllerApplyOutcome
 import com.hacrubin.hacbox.data.model.CoreLogEntry
 import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.CoreStatsSnapshot
 import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.PendingPolicyTemplate
+import com.hacrubin.hacbox.data.model.PolicyTemplate
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.TrafficSample
+import com.hacrubin.hacbox.data.model.awaitControllerReloadOutcome
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.repo.EgressIpInspector
 import com.hacrubin.hacbox.data.repo.EgressIpUiState
@@ -28,12 +33,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -145,9 +153,16 @@ class CoreController(
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val networkEventDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val settingsWriteMutex = Mutex()
+    private val settingsCommitSeq = AtomicLong(0L)
+    internal val pendingPolicyTemplate = PendingPolicyTemplate()
+
+    internal fun currentSettingsRevision(): Long = settingsCommitSeq.get()
 
     private val _coreState = MutableStateFlow(CoreState.STOPPED)
     val coreState: StateFlow<CoreState> = _coreState.asStateFlow()
+
+    private val _activeControllerStatus = MutableStateFlow(ActiveControllerStatus())
+    val activeControllerStatus: StateFlow<ActiveControllerStatus> = _activeControllerStatus.asStateFlow()
 
     private val _activeProfileId = MutableStateFlow(-1L)
     val activeProfileId: StateFlow<Long> = _activeProfileId.asStateFlow()
@@ -493,7 +508,27 @@ class CoreController(
         scope.launch(settingsWriteDispatcher) {
             settingsWriteMutex.withLock {
                 repository.settings.update(transform)
+                settingsCommitSeq.incrementAndGet()
             }
+        }
+    }
+
+    /**
+     * Serializes a core-affecting settings update under [settingsWriteMutex], bumps the monotonic
+     * commit revision, and reloads the running VPN so runtime rollback tracking always distinguishes
+     * prior revisions from subsequent attempts.
+     */
+    fun updateSettingsAndReload(
+        context: Context,
+        transform: (com.hacrubin.hacbox.data.model.AppSettings) -> com.hacrubin.hacbox.data.model.AppSettings,
+    ) {
+        val appCtx = context.applicationContext
+        scope.launch(settingsWriteDispatcher) {
+            settingsWriteMutex.withLock {
+                repository.settings.update(transform)
+                settingsCommitSeq.incrementAndGet()
+            }
+            reloadIfRunning(appCtx)
         }
     }
 
@@ -507,6 +542,34 @@ class CoreController(
                 reloadIfRunning(appCtx)
             }
         }
+    }
+
+    /**
+     * Persists a settings update and, if the core is running/starting, reloads it and waits until
+     * the VPN service publishes a newer runtime epoch at or after this commit revision AND confirms
+     * the expected controller endpoint/origin is actually active (never mistaking fallback/degraded
+     * VPN startup for a live endpoint).
+     */
+    suspend fun updateSettingsAndAwaitReload(
+        context: Context,
+        expectation: com.hacrubin.hacbox.data.model.ControllerExpectation? = null,
+        transform: (com.hacrubin.hacbox.data.model.AppSettings) -> com.hacrubin.hacbox.data.model.AppSettings,
+    ): com.hacrubin.hacbox.data.model.ControllerApplyOutcome {
+        val startEpoch = _activeControllerStatus.value.runEpoch
+        val wasRunning = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+        val targetRevision = settingsWriteMutex.withLock {
+            repository.settings.update(transform)
+            settingsCommitSeq.incrementAndGet()
+        }
+        if (!wasRunning) return com.hacrubin.hacbox.data.model.ControllerApplyOutcome.SAVED_STOPPED
+        reloadIfRunning(context)
+        return com.hacrubin.hacbox.data.model.awaitControllerReloadOutcome(
+            activeControllerStatusFlow = _activeControllerStatus,
+            coreStateFlow = _coreState,
+            startEpoch = startEpoch,
+            targetRevision = targetRevision,
+            expectation = expectation,
+        )
     }
 
     fun hasConnectionObservers(): Boolean = _connections.subscriptionCount.value > 0
@@ -1011,98 +1074,268 @@ class CoreController(
     fun checkSingBoxConfig(json: String): Result<Unit> = CoreBridge.checkConfig(json)
 
     /**
-     * Compiles the effective sing-box runtime config with [overrideJson] layered on top
-     * and validates it against the real embedded sing-box v1.14.6 engine via `CheckConfig`.
+     * Single unified candidate config compiler & validator shared by Override Preview,
+     * Override Save, and Policy-Groups Enable so all three paths enforce the exact same
+     * override syntax, sing-box CheckConfig, and post-Apply TCP listener conflict rules.
      */
-    suspend fun previewConfigWithOverride(
+    private suspend fun validateAndBuildCandidateConfig(
         context: Context,
-        overrideJson: String,
+        candidateSettings: com.hacrubin.hacbox.data.model.AppSettings,
+        requireNodeForPreview: Boolean = false,
+        template: PolicyTemplate? = null,
     ): Result<String> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         runCatching {
-            val settings = repository.settings.current().copy(overrideJson = overrideJson)
+            com.hacrubin.hacbox.data.model.ExternalControllerSettings
+                .validateOverrideStructure(candidateSettings.overrideJson)
+                ?.let { error(it) }
+
+            val settings = candidateSettings
             val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
             val profile = if (isDirectMode) {
                 null
             } else {
                 repository.getProfile(settings.selectedProfileId)
                     ?: repository.getAllProfiles().firstOrNull()
-                    ?: error("No proxy node available to validate config")
             }
-            val activeProfileId = if (isDirectMode) -1L else profile!!.id
-            val resolvedActiveGroupId = profile?.groupId?.takeIf { it > 0L }
-                ?: settings.selectedGroupId.takeIf { it > 0L }
-                ?: repository.getAllGroups().firstOrNull()?.id
-                ?: 0L
+            if (!isDirectMode && profile == null && requireNodeForPreview) {
+                error("No proxy node available to validate config")
+            }
+
             val policyMode = settings.policyGroupsEnabled
-            val rules = repository.effectiveEnabledRulesForSub(if (policyMode) resolvedActiveGroupId else 0L)
-            val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
-            val ruleSetPaths = com.hacrubin.hacbox.data.repo.RuleSetManager.resolveRuleSetPaths(context, requestedTags)
-            val config = if (isDirectMode) com.hacrubin.hacbox.data.model.ProxyConfig() else repository.decodeConfig(profile!!)
-            val policyGroups = if (policyMode) {
-                val (rawPolicyGroups, _) = repository.effectivePolicyGroupsForSub(resolvedActiveGroupId)
-                CoreBridge.applyPolicyGroupOverrides(rawPolicyGroups, overrideJson)
-            } else if (!isDirectMode && (config.protocol == ProxyProtocol.CHAIN || config.detourRef.isNotBlank())) {
-                // Keep PolicyGroupsEnabled=false while supplying scoped groups for explicit pg:<tag> detours.
-                repository.effectivePolicyGroupsForSub(resolvedActiveGroupId).first
+            val baseJson: String
+            val primaryTag: String
+            val subHostsJson: String
+
+            if (!isDirectMode && profile == null) {
+                // No proxy node imported yet: still validate override merge + mixed-in + managed
+                // external controller collisions against a minimal valid sing-box config.
+                val listenAddr = if (settings.allowLan) "0.0.0.0" else "127.0.0.1"
+                baseJson = """{"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"$listenAddr","listen_port":${settings.mixedPort}}],"outbounds":[{"type":"direct","tag":"direct"}]}"""
+                primaryTag = "direct"
+                subHostsJson = ""
             } else {
-                emptyList()
-            }
-            val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
-            val hasCustomRuleTargets = rules.any { r ->
-                val ob = r.outbound.trim().lowercase()
-                ob.startsWith("pg:") || ob.startsWith("node:")
-            }
-            val needsTopologyCompiler = !isDirectMode && (
-                usePolicyGroups ||
-                    config.protocol == ProxyProtocol.CHAIN ||
-                    config.detourRef.isNotBlank() ||
-                    hasCustomRuleTargets
-                )
-            var primaryTag = "proxy"
-            val baseJson = if (needsTopologyCompiler) {
-                val allProfiles = repository.getAllProfiles().map { p ->
-                    com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
-                        id = p.id,
-                        groupId = p.groupId,
-                        name = p.name,
-                        protocol = p.protocol,
-                        config = repository.decodeConfig(p),
-                        orderIndex = p.orderIndex,
-                    )
+                val activeProfileId = if (isDirectMode) -1L else profile!!.id
+                val resolvedActiveGroupId = profile?.groupId?.takeIf { it > 0L }
+                    ?: settings.selectedGroupId.takeIf { it > 0L }
+                    ?: repository.getAllGroups().firstOrNull()?.id
+                    ?: 0L
+                val baseRules = repository.effectiveEnabledRulesForSub(if (policyMode) resolvedActiveGroupId else 0L)
+                val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
+                val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
+                val ruleSetPaths = com.hacrubin.hacbox.data.repo.RuleSetManager.resolveRuleSetPaths(context, requestedTags)
+                val config = if (isDirectMode) com.hacrubin.hacbox.data.model.ProxyConfig() else repository.decodeConfig(profile!!)
+                val policyGroups = if (policyMode) {
+                    val (existingPolicyGroups, isSubOwned) = repository.effectivePolicyGroupsForSub(resolvedActiveGroupId)
+                    val rawPolicyGroups = if (isSubOwned) {
+                        existingPolicyGroups
+                    } else {
+                        template?.groups ?: existingPolicyGroups
+                    }
+                    CoreBridge.applyPolicyGroupOverrides(rawPolicyGroups, settings.overrideJson)
+                } else if (!isDirectMode && (config.protocol == ProxyProtocol.CHAIN || config.detourRef.isNotBlank())) {
+                    // Keep PolicyGroupsEnabled=false while supplying scoped groups for explicit pg:<tag> detours.
+                    repository.effectivePolicyGroupsForSub(resolvedActiveGroupId).first
+                } else {
+                    emptyList()
                 }
-                val allPolicyGroups = repository.allEffectivePolicyGroups()
-                val compiled = CoreBridge.compileTopology(
-                    com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
-                        activeProfileId = activeProfileId,
-                        activeGroupId = resolvedActiveGroupId,
-                        profiles = allProfiles,
-                        policyGroups = policyGroups,
-                        allPolicyGroups = allPolicyGroups,
-                        policyGroupsEnabled = usePolicyGroups,
-                        ruleOutbounds = rules.map { it.outbound },
-                        serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,
-                        defaultUrlTestUrl = settings.urlTestUrl,
-                        outboundMode = settings.outboundMode.name,
-                    ),
-                ).getOrThrow()
-                primaryTag = compiled.primaryTag.ifBlank { "proxy" }
-                SingBoxConfigBuilder.buildRuntimeConfigFromTopology(compiled, settings, rules, ruleSetPaths)
-            } else {
-                SingBoxConfigBuilder.buildRuntimeConfig(config, settings, rules, ruleSetPaths)
-            }
-            val finalJson = if (policyMode) {
-                val activeGrp = if (resolvedActiveGroupId > 0L) repository.getGroup(resolvedActiveGroupId) else null
-                val subHostsJson = if (activeGrp?.importMode.equals("FULL_CONFIG", ignoreCase = true)) {
+                val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
+                val hasCustomRuleTargets = rules.any { r ->
+                    val ob = r.outbound.trim().lowercase()
+                    ob.startsWith("pg:") || ob.startsWith("node:")
+                }
+                val needsTopologyCompiler = !isDirectMode && (
+                    usePolicyGroups ||
+                        config.protocol == ProxyProtocol.CHAIN ||
+                        config.detourRef.isNotBlank() ||
+                        hasCustomRuleTargets
+                    )
+                var resolvedPrimaryTag = "proxy"
+                baseJson = if (needsTopologyCompiler) {
+                    val allProfiles = repository.getAllProfiles().map { p ->
+                        com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
+                            id = p.id,
+                            groupId = p.groupId,
+                            name = p.name,
+                            protocol = p.protocol,
+                            config = repository.decodeConfig(p),
+                            orderIndex = p.orderIndex,
+                        )
+                    }
+                    val existingAllPolicyGroups = repository.allEffectivePolicyGroups()
+                    val allPolicyGroups = template?.allGroups(existingAllPolicyGroups) ?: existingAllPolicyGroups
+                    val compiled = CoreBridge.compileTopology(
+                        com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
+                            activeProfileId = activeProfileId,
+                            activeGroupId = resolvedActiveGroupId,
+                            profiles = allProfiles,
+                            policyGroups = policyGroups,
+                            allPolicyGroups = allPolicyGroups,
+                            policyGroupsEnabled = usePolicyGroups,
+                            ruleOutbounds = rules.map { it.outbound },
+                            serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,
+                            defaultUrlTestUrl = settings.urlTestUrl,
+                            outboundMode = settings.outboundMode.name,
+                        ),
+                    ).getOrThrow()
+                    resolvedPrimaryTag = compiled.primaryTag.ifBlank { "proxy" }
+                    SingBoxConfigBuilder.buildRuntimeConfigFromTopology(compiled, settings, rules, ruleSetPaths)
+                } else {
+                    SingBoxConfigBuilder.buildRuntimeConfig(config, settings, rules, ruleSetPaths)
+                }
+                primaryTag = resolvedPrimaryTag
+                val activeGrp = if (policyMode && resolvedActiveGroupId > 0L) repository.getGroup(resolvedActiveGroupId) else null
+                subHostsJson = if (activeGrp?.importMode.equals("FULL_CONFIG", ignoreCase = true)) {
                     activeGrp?.hostsJson.orEmpty()
                 } else {
                     ""
                 }
-                CoreBridge.applyConfigOverride(baseJson, overrideJson, subHostsJson, primaryTag).getOrThrow()
+            }
+
+            val finalJson = if (policyMode) {
+                CoreBridge.applyConfigOverride(baseJson, settings.overrideJson, subHostsJson, primaryTag).getOrThrow()
             } else {
                 baseJson
             }
             CoreBridge.checkConfig(finalJson).getOrThrow()
+            com.hacrubin.hacbox.data.model.ExternalControllerSettings
+                .validateCandidateConfig(settings, finalJson)
+                ?.let { conflictMsg -> error(conflictMsg) }
             finalJson
+        }
+    }
+
+    /**
+     * Compiles the effective sing-box runtime config with [overrideJson] layered on top
+     * and validates it against the real embedded sing-box v1.14.6 engine and managed controllers.
+     */
+    suspend fun previewConfigWithOverride(
+        context: Context,
+        overrideJson: String,
+    ): Result<String> {
+        val candidate = repository.settings.current().copy(overrideJson = overrideJson)
+        return validateAndBuildCandidateConfig(context, candidate, requireNodeForPreview = true)
+    }
+
+    /**
+     * Validates [overrideJson] through the exact same final-config pipeline as Preview BEFORE
+     * persisting to DataStore or reloading the running VPN. When the core is running, awaits the
+     * reload result so a late runtime bind failure and rollback surfaces as [Result.failure]
+     * (keeping the override editor open with the user's draft intact).
+     */
+    suspend fun saveOverrideAndReload(
+        context: Context,
+        overrideJson: String,
+    ): Result<Unit> {
+        val appCtx = context.applicationContext
+        var startEpoch = 0L
+        var wasRunning = false
+        val commit = settingsWriteMutex.withLock {
+            startEpoch = _activeControllerStatus.value.runEpoch
+            wasRunning = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+            val current = repository.settings.current()
+            val candidate = current.copy(overrideJson = overrideJson)
+            val check = validateAndBuildCandidateConfig(appCtx, candidate, requireNodeForPreview = false)
+            if (check.isFailure) return@withLock check.map { 0L }
+            repository.settings.update { it.copy(overrideJson = overrideJson) }
+            Result.success(settingsCommitSeq.incrementAndGet())
+        }
+        if (commit.isFailure) return commit.map { }
+        if (!wasRunning) return Result.success(Unit)
+        val targetRevision = commit.getOrThrow()
+        reloadIfRunning(appCtx)
+        val outcome = com.hacrubin.hacbox.data.model.awaitControllerReloadOutcome(
+            activeControllerStatusFlow = _activeControllerStatus,
+            coreStateFlow = _coreState,
+            startEpoch = startEpoch,
+            targetRevision = targetRevision,
+            expectation = null,
+        )
+        return if (outcome == com.hacrubin.hacbox.data.model.ControllerApplyOutcome.APPLIED_LIVE) {
+            Result.success(Unit)
+        } else {
+            val detail = _activeControllerStatus.value.warning
+                ?: _lastError.value
+                ?: "Failed to apply override to running core"
+            Result.failure(IllegalStateException(detail))
+        }
+    }
+
+    suspend fun setPolicyGroupsEnabledAndReload(context: Context, enabled: Boolean): Result<Unit> =
+        changePolicyMode(context, enabled, resetTemplate = false)
+
+    suspend fun applyDefaultPolicyTemplateAndReload(context: Context): Result<Unit> =
+        changePolicyMode(context, enabled = true, resetTemplate = true)
+
+    private suspend fun changePolicyMode(
+        context: Context,
+        enabled: Boolean,
+        resetTemplate: Boolean,
+    ): Result<Unit> = settingsWriteMutex.withLock {
+        val appCtx = context.applicationContext
+        val current = repository.settings.current()
+        val groups = if (enabled) repository.getAllPolicyGroups() else emptyList()
+        val template = if (enabled && (resetTemplate || groups.isEmpty())) {
+            val defaults = CoreBridge.defaultPolicyGroups(current.language.name)
+            if (defaults.isEmpty()) {
+                return@withLock Result.failure(IllegalStateException("Default policy groups unavailable"))
+            }
+            PolicyTemplate(settingsCommitSeq.get() + 1, defaults, groups.filter { it.originGroupId == 0L })
+        } else {
+            null
+        }
+        if (enabled) {
+            val check = validateAndBuildCandidateConfig(
+                context = appCtx,
+                candidateSettings = current.copy(policyGroupsEnabled = true),
+                template = template,
+            )
+            if (check.isFailure) return@withLock check.map { }
+        }
+
+        val running = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+        if (template == null) {
+            repository.settings.update { it.copy(policyGroupsEnabled = enabled) }
+        } else if (!running) {
+            try {
+                repository.applyDefaultPolicyGroups(template)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@withLock Result.failure(e)
+            }
+        }
+
+        // Keep the old Room rows and rule targets intact until the VPN has bound its listeners.
+        val result = if (!running) {
+            settingsCommitSeq.incrementAndGet()
+            Result.success(Unit)
+        } else if (template != null) {
+            pendingPolicyTemplate.stage(template) { reloadPolicyMode(appCtx) }
+        } else {
+            reloadPolicyMode(appCtx)
+        }
+        if (result.isSuccess) setEgressTargetGroup(null)
+        result
+    }
+
+    private suspend fun reloadPolicyMode(context: Context): Result<Unit> {
+        val startEpoch = _activeControllerStatus.value.runEpoch
+        val targetRevision = settingsCommitSeq.incrementAndGet()
+        reloadIfRunning(context)
+        val outcome = awaitControllerReloadOutcome(
+            activeControllerStatusFlow = _activeControllerStatus,
+            coreStateFlow = _coreState,
+            startEpoch = startEpoch,
+            targetRevision = targetRevision,
+            expectation = null,
+        )
+        return if (outcome == ControllerApplyOutcome.APPLIED_LIVE) {
+            Result.success(Unit)
+        } else {
+            val detail = _activeControllerStatus.value.warning
+                ?: _lastError.value
+                ?: "Failed to apply policy groups mode to running core"
+            Result.failure(IllegalStateException(detail))
         }
     }
 
@@ -1349,11 +1582,17 @@ class CoreController(
 
     internal fun onServiceStarting() {
         selectionCoordinator.onStarting()
+        _activeControllerStatus.value = ActiveControllerStatus()
         _coreState.value = CoreState.STARTING
     }
 
-    internal fun onServiceStarted(profileId: Long, profileName: String) {
-        coreEpoch.incrementAndGet()
+    internal fun onServiceStarted(
+        profileId: Long,
+        profileName: String,
+        controllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
+    ) {
+        val epoch = coreEpoch.incrementAndGet()
+        _activeControllerStatus.value = controllerStatus.copy(runEpoch = epoch)
         _coreState.value = CoreState.RUNNING
         _activeProfileId.value = profileId
         _activeProfileName.value = profileName
@@ -1378,6 +1617,7 @@ class CoreController(
     internal fun onServiceStopped() {
         selectionCoordinator.onStopped()
         val wasAlreadyStopped = _coreState.value == CoreState.STOPPED
+        _activeControllerStatus.value = ActiveControllerStatus()
         _coreState.value = CoreState.STOPPED
         _activeProfileName.value = ""
         _connectedSinceMs.value = 0L

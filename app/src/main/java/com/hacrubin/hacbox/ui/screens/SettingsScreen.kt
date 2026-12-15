@@ -1,6 +1,7 @@
 package com.hacrubin.hacbox.ui.screens
 
 import android.os.Build
+import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -96,6 +97,13 @@ fun SettingsScreen(
     coreVersion: String,
     onUpdateUiSettings: ((AppSettings) -> AppSettings) -> Unit,
     onUpdateCoreSettings: ((AppSettings) -> AppSettings) -> Unit,
+    onSaveAndAwaitCoreSettings: suspend (
+        com.hacrubin.hacbox.data.model.ControllerExpectation?,
+        (AppSettings) -> AppSettings,
+    ) -> com.hacrubin.hacbox.data.model.ControllerApplyOutcome = { _, transform ->
+        onUpdateCoreSettings(transform)
+        com.hacrubin.hacbox.data.model.ControllerApplyOutcome.SAVED_STOPPED
+    },
     onSetPolicyGroupsEnabled: (Boolean) -> Unit = {},
     onOpenUpdates: () -> Unit = {},
     onBack: () -> Unit,
@@ -430,7 +438,19 @@ fun SettingsScreen(
                             onClick = {
                                 openTextEditor(strings.mixedProxyPort, settings.mixedPort.toString()) { raw ->
                                     raw.toIntOrNull()?.coerceIn(1024, 65535)?.let { port ->
-                                        onUpdateCoreSettings { it.copy(mixedPort = port) }
+                                        val conflict = settings.externalController.usesPort(port) ||
+                                            com.hacrubin.hacbox.data.model.ExternalControllerSettings.effectiveSettingsConflictError(
+                                                overrideJson = settings.overrideJson,
+                                                policyGroupsEnabled = settings.policyGroupsEnabled,
+                                                mixedPort = port,
+                                                allowLan = settings.allowLan,
+                                                external = settings.externalController,
+                                            ) != null
+                                        if (conflict) {
+                                            Toast.makeText(context, strings.controllerConflict, Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            onUpdateCoreSettings { it.copy(mixedPort = port) }
+                                        }
                                     }
                                 }
                             },
@@ -445,10 +465,32 @@ fun SettingsScreen(
                         PrismSwitchRow(
                             title = strings.allowLanTitle,
                             checked = settings.allowLan,
-                            onCheckedChange = { v -> onUpdateCoreSettings { it.copy(allowLan = v) } },
+                            onCheckedChange = { v ->
+                                val conflict = v &&
+                                    com.hacrubin.hacbox.data.model.ExternalControllerSettings.effectiveSettingsConflictError(
+                                        overrideJson = settings.overrideJson,
+                                        policyGroupsEnabled = settings.policyGroupsEnabled,
+                                        mixedPort = settings.mixedPort,
+                                        allowLan = true,
+                                        external = settings.externalController,
+                                    ) != null
+                                if (conflict) {
+                                    Toast.makeText(context, strings.controllerConflict, Toast.LENGTH_SHORT).show()
+                                } else {
+                                    onUpdateCoreSettings { it.copy(allowLan = v) }
+                                }
+                            },
                         )
                     }
                 }
+            }
+
+            item(key = "externalControl") {
+                ExternalControllerRows(
+                    settings = settings,
+                    onUpdate = onUpdateCoreSettings,
+                    onSaveAndAwaitReload = onSaveAndAwaitCoreSettings,
+                )
             }
 
             // 4. Route Settings (NekoBox-aligned: Bypass LAN, Bypass LAN in Core, Sniff, Resolve Destination, IPv6 Mode, Rule-Set Source)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	box "github.com/sagernet/sing-box"
@@ -104,11 +105,30 @@ func parseSingBoxOptions(ctx context.Context, configJson string) (option.Options
 }
 
 func (e *Engine) CheckConfig(configJson string) error {
+	return e.CheckConfigWithController(configJson, controller.Settings{})
+}
+
+// CheckConfigWithController validates configJson with the managed external controllers
+// applied, including effective TCP listener conflict checks, without binding any sockets
+// or leaking device-local secrets into preview outputs.
+func (e *Engine) CheckConfigWithController(configJson string, external controller.Settings) error {
+	if err := external.Validate(0); err != nil {
+		return err
+	}
+	if err := controller.CheckEffectiveConflicts(configJson, external); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(e.newBaseContext())
 	defer cancel()
 
 	opts, err := parseSingBoxOptions(ctx, configJson)
 	if err != nil {
+		return err
+	}
+	effective := external
+	// Do not require offline dashboard static files to be unpacked just to validate config syntax.
+	effective.Native.Dashboard = false
+	if err := effective.Apply(&opts); err != nil {
 		return err
 	}
 	instance, err := box.New(box.Options{
@@ -123,6 +143,11 @@ func (e *Engine) CheckConfig(configJson string) error {
 }
 
 func (e *Engine) Start(configJson string) error {
+	return e.StartWithController(configJson, controller.Settings{})
+}
+
+// StartWithController keeps device-local credentials out of previews and probes.
+func (e *Engine) StartWithController(configJson string, external controller.Settings) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -151,6 +176,10 @@ func (e *Engine) Start(configJson string) error {
 	}
 	e.logHub.SetMaxLevel(maxLogLevel)
 
+	if err := external.Apply(&opts); err != nil {
+		cancel()
+		return err
+	}
 	coreruntime.EnsureImplicitCacheFile(&opts)
 
 	// Desktop runs without an Android PlatformInterface override so sing-box uses

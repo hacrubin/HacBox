@@ -595,6 +595,7 @@ export class TrayController {
         if (!snap) return
         const next = await this.core.call<StateSnapshot>('settings/update', {
           settings: { ...snap.settings, outboundMode: action.mode },
+          fields: ['outboundMode'],
           reloadIfRunning: true
         })
         pushState(next)
@@ -614,6 +615,7 @@ export class TrayController {
         if (action.key === 'tunEnabled' && nextVal) patch.winBridgeEnabled = false
         const next = await this.core.call<StateSnapshot>('settings/update', {
           settings: { ...snap.settings, ...patch },
+          fields: Object.keys(patch),
           reloadIfRunning: action.key !== 'systemProxyEnabled'
         })
         pushState(next)

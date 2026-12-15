@@ -1,0 +1,32 @@
+name: Fetch sing-box dashboard
+description: >-
+  Downloads the official SagerNet/sing-box-dashboard gh-pages build, lowers CSS
+  media range queries for older WebViews, subsets Noto Color Emoji to flags, and
+  installs it into the requested destination directory.
+inputs:
+  dest:
+    description: Target directory relative to repository root
+    required: true
+  ref:
+    description: Optional upstream commit SHA or ref override (defaults to pinned SHA in script)
+    required: false
+    default: ''
+  subset-fonts:
+    description: Trim noto-color-emoji woff2 to flag glyphs only
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Fetch and optimize sing-box dashboard
+      shell: bash
+      run: |
+        set -euo pipefail
+        ARGS=(--dest "${{ inputs.dest }}")
+        if [[ -n "${{ inputs.ref }}" ]]; then
+          ARGS+=(--ref "${{ inputs.ref }}")
+        fi
+        if [[ "${{ inputs.subset-fonts }}" == "true" ]]; then
+          ARGS+=(--subset-fonts)
+        fi
+        node scripts/fetch_singbox_dashboard.mjs "${ARGS[@]}"

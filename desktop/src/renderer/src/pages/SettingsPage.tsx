@@ -18,6 +18,7 @@ import {
 import { useAppStore } from '@/store/useAppStore'
 import { HACBOX_PALETTES } from '@/theme/palettes'
 import type { AppLanguage, AppSettings } from '@shared/types'
+import { ExternalControllerRows } from './ExternalController'
 
 interface TextEditorState {
   title: string
@@ -200,7 +201,9 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                   void (async () => {
                     const st = useAppStore.getState()
                     if (enabled && st.policyGroups.length === 0) {
-                      await st.applyPolicyTemplate()
+                      // Applying the preset also enables policy mode and reloads the running core.
+                      if (await st.applyPolicyTemplate()) st.setEgressTargetGroupTag(null)
+                      return
                     }
                     st.setEgressTargetGroupTag(null)
                     await updateSettings({ policyGroupsEnabled: enabled }, true)
@@ -374,6 +377,11 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                 type: 'number',
                 onApply: (v) => {
                   const port = Math.max(1024, Math.min(65535, Number(v) || 2080))
+                  const api = settings.externalController
+                  if ((api?.enabled && port === api.port) || (api?.native?.enabled && port === api.native.port)) {
+                    toast(strings.controllerConflict, 'error')
+                    return
+                  }
                   void updateSettings({ mixedPort: port }, true)
                 }
               })
@@ -477,6 +485,8 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
           />
         </PrismGroupedCard>
       </section>
+
+      <ExternalControllerRows settings={settings} />
 
       {/* 5. DNS & Test */}
       <section>

@@ -3,6 +3,7 @@ package com.hacrubin.hacbox.service
 import com.hacrubin.hacbox.data.model.ActiveConnection
 import com.hacrubin.hacbox.data.model.CoreLogEntry
 import com.hacrubin.hacbox.data.model.CoreStatsSnapshot
+import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.model.FullSubscriptionBundleDto
 import com.hacrubin.hacbox.data.model.OutboundGroupSnapshot
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
@@ -40,8 +41,13 @@ object CoreBridge {
         Libcore.checkConfig(configJson)
     }
 
-    fun start(configJson: String, tunFd: Int, platform: AndroidPlatform): Result<Unit> = runCatching {
-        Libcore.start(configJson, tunFd, platform)
+    fun start(
+        configJson: String,
+        tunFd: Int,
+        platform: AndroidPlatform,
+        externalController: ExternalControllerSettings,
+    ): Result<Unit> = runCatching {
+        Libcore.startWithController(configJson, tunFd, platform, json.encodeToString(externalController))
     }
 
     fun stop(): Result<Unit> = runCatching {

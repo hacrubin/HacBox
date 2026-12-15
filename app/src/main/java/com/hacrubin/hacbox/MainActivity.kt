@@ -83,6 +83,7 @@ import com.hacrubin.hacbox.ui.screens.ProxiesScreen
 import com.hacrubin.hacbox.ui.screens.QrScannerScreen
 import com.hacrubin.hacbox.ui.screens.RoutingScreen
 import com.hacrubin.hacbox.ui.screens.SettingsScreen
+import com.hacrubin.hacbox.ui.screens.SingBoxDashboardScreen
 import com.hacrubin.hacbox.ui.screens.ToolsScreen
 import com.hacrubin.hacbox.ui.screens.UpdateScreen
 import com.hacrubin.hacbox.ui.screens.UpdateTab
@@ -266,6 +267,7 @@ private fun HacBoxRoot(
         counts
     }
     val coreStateRoot by app.coreController.coreState.collectAsStateWithLifecycle()
+    val activeControllerStatusRoot by app.coreController.activeControllerStatus.collectAsStateWithLifecycle()
 
     // Single source of truth for all top-level tabs (mirrors FlClash's currentPageLabelProvider).
     var currentTab by rememberSaveable { mutableStateOf(TopTab.DASHBOARD) }
@@ -635,9 +637,12 @@ private fun HacBoxRoot(
                                         },
                                         onApplyPolicyTemplate = {
                                             scope.launch {
-                                                val tpl = com.hacrubin.hacbox.service.CoreBridge.defaultPolicyGroups(settings.language.name)
-                                                app.repository.applyDefaultPolicyGroups(tpl)
-                                                app.coreController.reloadIfRunning(context)
+                                                val res = app.coreController.applyDefaultPolicyTemplateAndReload(context)
+                                                if (res.isFailure) {
+                                                    snackbarHostState.showSnackbar(
+                                                        res.exceptionOrNull()?.message ?: "Failed to apply default policy groups",
+                                                    )
+                                                }
                                             }
                                         },
                                         onOpenPolicyGroupEditor = { dto ->
@@ -882,12 +887,15 @@ private fun HacBoxRoot(
                                         logCountFlow = app.coreController.logCount,
                                         rulesFlow = app.repository.rulesFlow,
                                         settings = settings,
+                                        coreState = coreStateRoot,
+                                        activeControllerStatus = activeControllerStatusRoot,
                                         coreVersion = app.coreController.coreVersion,
                                         hazeState = hazeState,
                                         hazeSourceKey = tabHazeKey,
                                         isActiveTab = isSelectedTab,
                                         onOpenConnections = { navigateSingleTop("connections") },
                                         onOpenLogs = { navigateSingleTop("logs") },
+                                        onOpenSingBoxDashboard = { navigateSingleTop("singbox_dashboard") },
                                         onOpenRouting = { navigateSingleTop("routing") },
                                         onOpenAppProxy = { navigateSingleTop("app_proxy") },
                                         onOpenSettings = { navigateSingleTop("settings") },
@@ -939,6 +947,19 @@ private fun HacBoxRoot(
                                 onDetachLogs = { app.coreController.detachLogObserver() },
                                 onClearLogs = { app.coreController.clearLogs() },
                                 onCopyLogs = { dump -> copyToClipboard("HacBox Logs", dump) },
+                                onBack = { navController.popBackStack() },
+                            )
+                        }
+                    }
+
+                    composable("singbox_dashboard") { entry ->
+                        PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
+                            SingBoxDashboardScreen(
+                                settings = settings,
+                                coreState = coreStateRoot,
+                                activeControllerStatus = activeControllerStatusRoot,
+                                onStartCore = ::toggleCore,
+                                onOpenSettings = { navigateSingleTop("settings") },
                                 onBack = { navController.popBackStack() },
                             )
                         }
@@ -1032,22 +1053,19 @@ private fun HacBoxRoot(
                                     }
                                 },
                                 onUpdateCoreSettings = { transform ->
-                                    scope.launch {
-                                        app.settingsRepository.update(transform)
-                                        app.coreController.reloadIfRunning(context)
-                                    }
+                                    app.coreController.updateSettingsAndReload(context, transform)
+                                },
+                                onSaveAndAwaitCoreSettings = { expectation, transform ->
+                                    app.coreController.updateSettingsAndAwaitReload(context, expectation, transform)
                                 },
                                 onSetPolicyGroupsEnabled = { enabled ->
                                     scope.launch {
-                                        if (enabled && app.repository.getAllPolicyGroups().isEmpty()) {
-                                            val tpl = com.hacrubin.hacbox.service.CoreBridge.defaultPolicyGroups(settings.language.name)
-                                            if (tpl.isNotEmpty()) {
-                                                app.repository.applyDefaultPolicyGroups(tpl)
-                                            }
+                                        val res = app.coreController.setPolicyGroupsEnabledAndReload(context, enabled)
+                                        if (res.isFailure) {
+                                            snackbarHostState.showSnackbar(
+                                                res.exceptionOrNull()?.message ?: "Failed to update policy groups mode",
+                                            )
                                         }
-                                        app.settingsRepository.update { it.copy(policyGroupsEnabled = enabled) }
-                                        app.coreController.setEgressTargetGroup(null)
-                                        app.coreController.reloadIfRunning(context)
                                     }
                                 },
                                 onOpenUpdates = { navigateSingleTop("updates/app") },
@@ -1139,11 +1157,15 @@ private fun HacBoxRoot(
                                 },
                                 onCopyText = ::copyToClipboard,
                                 onSave = { savedJson ->
-                                    scope.launch {
-                                        app.settingsRepository.update { it.copy(overrideJson = savedJson) }
-                                        app.coreController.reloadIfRunning(context)
+                                    val res = app.coreController.saveOverrideAndReload(context, savedJson)
+                                    if (res.isFailure) {
+                                        snackbarHostState.showSnackbar(
+                                            res.exceptionOrNull()?.message ?: "Override validation failed",
+                                        )
+                                    } else {
                                         navController.popBackStack()
                                     }
+                                    res
                                 },
                                 onBack = { navController.popBackStack() },
                             )

@@ -139,6 +139,31 @@ interface HacBoxStrings {
     val activeConnectionsSub: (Int) -> String
     val coreLogsTitle: String
     val coreLogsSub: (Int) -> String
+    val singBoxDashboardTitle: String
+    val sbDashRunningTag: String
+    val sbDashDegradedTag: String
+    val sbDashStoppedTag: String
+    val sbDashOffTitle: String
+    val sbDashOffDesc: String
+    val sbDashStoppedTitle: String
+    val sbDashStoppedDesc: String
+    val sbDashMissingTitle: String
+    val sbDashMissingDesc: String
+    val sbDashInactiveTitle: String
+    val sbDashInactiveDesc: String
+    val sbDashTimeoutDesc: String
+    val sbDashNoWebViewDesc: String
+    val sbDashOldWebViewTitle: String
+    val sbDashOldWebViewDesc: (Int, Int) -> String
+    val sbDashUpdateWebView: String
+    val sbDashOpenAnyway: String
+    val sbDashLoading: String
+    val sbDashRetry: String
+    val sbDashOpenSettings: String
+    val sbDashConnect: String
+    val sbDashReload: String
+    val sbDashHttpError: (Int) -> String
+    val sbDashUnreachable: (Int, String) -> String
     val routingRulesTitle: String
     val routingRulesSub: (Int, String) -> String
     val perAppProxyTitle: String
@@ -238,6 +263,29 @@ interface HacBoxStrings {
     val urlTestSection: String
     val serviceModeLabelTitle: String
     val mixedProxyPort: String
+    val controllerTitle: String
+    val controllerPort: String
+    val controllerPanel: String
+    val controllerNativePanel: String
+    val controllerOpen: String
+    val controllerSaveAndOpen: String
+    val controllerSaveAndCopy: String
+    val controllerSavedPendingStart: String
+    val controllerSecret: String
+    val controllerGenerate: String
+    val controllerShow: String
+    val controllerHide: String
+    val controllerCopy: String
+    val controllerCopyAddress: String
+    val controllerEmpty: String
+    val controllerNone: String
+    val controllerOpenError: String
+    val controllerPortError: String
+    val controllerConflict: String
+    val controllerBusy: String
+    val controllerUrlError: String
+    val controllerSameUrl: String
+    val controllerSecretError: String
     val appendHttpProxyTitle: String
     val strictRouteTitle: String
     val tunMtuLabel: String
@@ -555,6 +603,35 @@ object StringsZhCn : HacBoxStrings {
     override val activeConnectionsSub: (Int) -> String = { "$it" }
     override val coreLogsTitle = "日志"
     override val coreLogsSub: (Int) -> String = { "$it" }
+    override val singBoxDashboardTitle = "sing-box 仪表板"
+    override val sbDashRunningTag = "已连接"
+    override val sbDashDegradedTag = "未生效"
+    override val sbDashStoppedTag = "未启动"
+    override val sbDashOffTitle = "sing-box 仪表板未启用"
+    override val sbDashOffDesc = "前往设置开启 sing-box API 与内嵌仪表板，即可查看实时流量、连接与日志。"
+    override val sbDashStoppedTitle = "内核未运行"
+    override val sbDashStoppedDesc = "启动代理连接后，即可自动连接本地 sing-box 仪表板。"
+    override val sbDashMissingTitle = "未找到仪表板资源"
+    override val sbDashMissingDesc = "当前安装包未内置仪表板静态文件，或本地解包资源不完整。"
+    override val sbDashInactiveTitle = "sing-box API 未生效"
+    override val sbDashInactiveDesc = "当前核心未在配置端口上提供本机 sing-box 仪表板，为保护访问密钥已暂停自动连接。"
+    override val sbDashTimeoutDesc = "仪表板页面未完成初始化，可能缺少静态脚本资源，请重试或重新安装应用。"
+    override val sbDashNoWebViewDesc = "系统未安装或禁用了 Android System WebView。"
+    override val sbDashOldWebViewTitle = "WebView 版本较旧"
+    override val sbDashOldWebViewDesc: (Int, Int) -> String = { minVer, curVer ->
+        "仪表板推荐 Chromium $minVer 及以上（当前 $curVer），旧版可能导致排版异常。"
+    }
+    override val sbDashUpdateWebView = "更新 WebView"
+    override val sbDashOpenAnyway = "仍然打开"
+    override val sbDashLoading = "正在连接 sing-box 仪表板…"
+    override val sbDashRetry = "重试"
+    override val sbDashOpenSettings = "前往设置"
+    override val sbDashConnect = "启动连接"
+    override val sbDashReload = "刷新"
+    override val sbDashHttpError: (Int) -> String = { "加载失败（HTTP $it）" }
+    override val sbDashUnreachable: (Int, String) -> String = { port, detail ->
+        "无法连接 127.0.0.1:$port：$detail"
+    }
     override val routingRulesTitle = "路由规则"
     override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
     override val perAppProxyTitle = "分应用代理"
@@ -648,6 +725,29 @@ object StringsZhCn : HacBoxStrings {
     override val urlTestSection = "延迟测速"
     override val serviceModeLabelTitle = "服务模式"
     override val mixedProxyPort = "Mixed 混合端口"
+    override val controllerTitle = "外部控制"
+    override val controllerPort = "控制端口"
+    override val controllerPanel = "面板网址"
+    override val controllerNativePanel = "内嵌仪表板"
+    override val controllerOpen = "打开"
+    override val controllerSaveAndOpen = "保存并打开"
+    override val controllerSaveAndCopy = "保存并复制"
+    override val controllerSavedPendingStart = "已保存，启动核心后生效"
+    override val controllerSecret = "访问密钥"
+    override val controllerGenerate = "随机生成"
+    override val controllerShow = "显示"
+    override val controllerHide = "隐藏"
+    override val controllerCopy = "复制"
+    override val controllerCopyAddress = "复制地址"
+    override val controllerEmpty = "未设置"
+    override val controllerNone = "不使用"
+    override val controllerOpenError = "无法打开面板"
+    override val controllerPortError = "请输入 1024 至 65535 之间的端口"
+    override val controllerConflict = "两个 API 和混合端口需使用不同端口"
+    override val controllerBusy = "端口不可用，请更换端口"
+    override val controllerUrlError = "请输入 HTTPS 网址或本机 HTTP 网址"
+    override val controllerSameUrl = "请填写面板网址，不能使用控制端口"
+    override val controllerSecretError = "请输入 8 至 128 位可见英文字符、数字或符号，不含空格"
     override val appendHttpProxyTitle = "追加 HTTP 代理到 VPN"
     override val strictRouteTitle = "严格路由 (Strict Route)"
     override val tunMtuLabel = "TUN 网卡 MTU"
@@ -907,6 +1007,35 @@ object StringsZhTw : HacBoxStrings {
     override val activeConnectionsSub: (Int) -> String = { "$it" }
     override val coreLogsTitle = "日誌"
     override val coreLogsSub: (Int) -> String = { "$it" }
+    override val singBoxDashboardTitle = "sing-box 儀表板"
+    override val sbDashRunningTag = "已連線"
+    override val sbDashDegradedTag = "未生效"
+    override val sbDashStoppedTag = "未啟動"
+    override val sbDashOffTitle = "sing-box 儀表板未啟用"
+    override val sbDashOffDesc = "前往設定開啟 sing-box API 與內嵌儀表板，即可查看即時流量、連線與日誌。"
+    override val sbDashStoppedTitle = "核心未執行"
+    override val sbDashStoppedDesc = "啟動代理連線後，即可自動連線本機 sing-box 儀表板。"
+    override val sbDashMissingTitle = "找不到儀表板資源"
+    override val sbDashMissingDesc = "目前安裝包未內建儀表板靜態檔，或本機解包資源不完整。"
+    override val sbDashInactiveTitle = "sing-box API 未生效"
+    override val sbDashInactiveDesc = "目前核心未在設定連接埠上提供本機 sing-box 儀表板，為保護存取金鑰已暫停自動連線。"
+    override val sbDashTimeoutDesc = "儀表板頁面未完成初始化，可能缺少靜態腳本資源，請重試或重新安裝應用程式。"
+    override val sbDashNoWebViewDesc = "系統未安裝或已停用 Android System WebView。"
+    override val sbDashOldWebViewTitle = "WebView 版本較舊"
+    override val sbDashOldWebViewDesc: (Int, Int) -> String = { minVer, curVer ->
+        "儀表板建議 Chromium $minVer 及以上（目前 $curVer），舊版可能導致排版異常。"
+    }
+    override val sbDashUpdateWebView = "更新 WebView"
+    override val sbDashOpenAnyway = "仍然開啟"
+    override val sbDashLoading = "正在連線 sing-box 儀表板…"
+    override val sbDashRetry = "重試"
+    override val sbDashOpenSettings = "前往設定"
+    override val sbDashConnect = "啟動連線"
+    override val sbDashReload = "重新整理"
+    override val sbDashHttpError: (Int) -> String = { "載入失敗（HTTP $it）" }
+    override val sbDashUnreachable: (Int, String) -> String = { port, detail ->
+        "無法連線 127.0.0.1:$port：$detail"
+    }
     override val routingRulesTitle = "路由規則"
     override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
     override val perAppProxyTitle = "分應用程式代理"
@@ -1000,6 +1129,29 @@ object StringsZhTw : HacBoxStrings {
     override val urlTestSection = "延遲測速"
     override val serviceModeLabelTitle = "服務模式"
     override val mixedProxyPort = "Mixed 混合連接埠"
+    override val controllerTitle = "外部控制"
+    override val controllerPort = "控制連接埠"
+    override val controllerPanel = "面板網址"
+    override val controllerNativePanel = "內嵌儀表板"
+    override val controllerOpen = "開啟"
+    override val controllerSaveAndOpen = "儲存並開啟"
+    override val controllerSaveAndCopy = "儲存並複製"
+    override val controllerSavedPendingStart = "已儲存，啟動核心後生效"
+    override val controllerSecret = "存取金鑰"
+    override val controllerGenerate = "隨機產生"
+    override val controllerShow = "顯示"
+    override val controllerHide = "隱藏"
+    override val controllerCopy = "複製"
+    override val controllerCopyAddress = "複製位址"
+    override val controllerEmpty = "未設定"
+    override val controllerNone = "不使用"
+    override val controllerOpenError = "無法開啟面板"
+    override val controllerPortError = "請輸入 1024 至 65535 之間的連接埠"
+    override val controllerConflict = "兩個 API 和混合連接埠需使用不同連接埠"
+    override val controllerBusy = "連接埠無法使用，請更換連接埠"
+    override val controllerUrlError = "請輸入 HTTPS 網址或本機 HTTP 網址"
+    override val controllerSameUrl = "請填入面板網址，不能使用控制連接埠"
+    override val controllerSecretError = "請輸入 8 至 128 個可見英文字元、數字或符號，不含空白"
     override val appendHttpProxyTitle = "附加 HTTP 代理至 VPN"
     override val strictRouteTitle = "嚴格路由 (Strict Route)"
     override val tunMtuLabel = "TUN 介面 MTU"
@@ -1259,6 +1411,35 @@ object StringsEn : HacBoxStrings {
     override val activeConnectionsSub: (Int) -> String = { "$it" }
     override val coreLogsTitle = "Logs"
     override val coreLogsSub: (Int) -> String = { "$it" }
+    override val singBoxDashboardTitle = "sing-box Dashboard"
+    override val sbDashRunningTag = "Live"
+    override val sbDashDegradedTag = "Inactive"
+    override val sbDashStoppedTag = "Stopped"
+    override val sbDashOffTitle = "sing-box Dashboard Disabled"
+    override val sbDashOffDesc = "Enable sing-box API and Embedded Dashboard in Settings to inspect live traffic, connections, and logs."
+    override val sbDashStoppedTitle = "Core Stopped"
+    override val sbDashStoppedDesc = "Start the proxy connection to load the local sing-box Dashboard."
+    override val sbDashMissingTitle = "Dashboard Bundle Unavailable"
+    override val sbDashMissingDesc = "The bundled sing-box Dashboard assets are missing or incomplete."
+    override val sbDashInactiveTitle = "sing-box API Inactive"
+    override val sbDashInactiveDesc = "The running core is not serving the local sing-box Dashboard on the configured port. Auto-connect is paused to protect your secret."
+    override val sbDashTimeoutDesc = "The dashboard did not finish rendering, likely due to missing static script assets."
+    override val sbDashNoWebViewDesc = "No usable Android System WebView provider is available on this device."
+    override val sbDashOldWebViewTitle = "Outdated WebView"
+    override val sbDashOldWebViewDesc: (Int, Int) -> String = { minVer, curVer ->
+        "Chromium $minVer or newer is recommended (detected $curVer). Older WebViews may display layout glitches."
+    }
+    override val sbDashUpdateWebView = "Update WebView"
+    override val sbDashOpenAnyway = "Open Anyway"
+    override val sbDashLoading = "Connecting to sing-box Dashboard…"
+    override val sbDashRetry = "Retry"
+    override val sbDashOpenSettings = "Open Settings"
+    override val sbDashConnect = "Connect"
+    override val sbDashReload = "Reload"
+    override val sbDashHttpError: (Int) -> String = { "Failed to load (HTTP $it)" }
+    override val sbDashUnreachable: (Int, String) -> String = { port, detail ->
+        "Cannot reach 127.0.0.1:$port: $detail"
+    }
     override val routingRulesTitle = "Routing Rules"
     override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
     override val perAppProxyTitle = "Per-App Proxy"
@@ -1352,6 +1533,29 @@ object StringsEn : HacBoxStrings {
     override val urlTestSection = "URL Test"
     override val serviceModeLabelTitle = "Service Mode"
     override val mixedProxyPort = "Mixed Proxy Port"
+    override val controllerTitle = "External control"
+    override val controllerPort = "Control port"
+    override val controllerPanel = "Panel URL"
+    override val controllerNativePanel = "Embedded dashboard"
+    override val controllerOpen = "Open"
+    override val controllerSaveAndOpen = "Save & Open"
+    override val controllerSaveAndCopy = "Save & Copy"
+    override val controllerSavedPendingStart = "Saved. Takes effect after starting core."
+    override val controllerSecret = "Access secret"
+    override val controllerGenerate = "Generate"
+    override val controllerShow = "Show"
+    override val controllerHide = "Hide"
+    override val controllerCopy = "Copy"
+    override val controllerCopyAddress = "Copy address"
+    override val controllerEmpty = "Not set"
+    override val controllerNone = "None"
+    override val controllerOpenError = "Could not open dashboard"
+    override val controllerPortError = "Enter a port from 1024 to 65535"
+    override val controllerConflict = "Use separate ports for both APIs and the mixed proxy"
+    override val controllerBusy = "Port unavailable. Choose another port"
+    override val controllerUrlError = "Enter an HTTPS URL or a local HTTP URL"
+    override val controllerSameUrl = "Enter the panel URL, not the API address"
+    override val controllerSecretError = "Use 8–128 printable ASCII characters without spaces"
     override val appendHttpProxyTitle = "Append HTTP Proxy to VPN"
     override val strictRouteTitle = "Strict Route"
     override val tunMtuLabel = "TUN MTU"

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
 	"github.com/hacrubin/hacbox/core-shared/override"
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
@@ -189,6 +190,20 @@ func CheckConfig(configJson string) error {
 
 // Start launches a sing-box instance. Pass tunFd < 0 for proxy-only mode (no TUN inbound).
 func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
+	return startWithController(configJson, tunFd, platform, controller.Settings{})
+}
+
+// StartWithController passes local listener settings separately from the
+// shareable configuration. Only the long-lived box owns a control port.
+func StartWithController(configJson string, tunFd int32, platform AndroidPlatform, controllerJson string) error {
+	var external controller.Settings
+	if err := json.Unmarshal([]byte(controllerJson), &external); err != nil {
+		return E.New("invalid external controller settings")
+	}
+	return startWithController(configJson, tunFd, platform, external)
+}
+
+func startWithController(configJson string, tunFd int32, platform AndroidPlatform, external controller.Settings) error {
 	coreMu.Lock()
 	defer coreMu.Unlock()
 
@@ -226,6 +241,10 @@ func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
 	bridge := newPlatformBridge(activePlatform, tunFd)
 	ctx = service.ContextWith[adapter.PlatformInterface](ctx, bridge)
 
+	if err := external.Apply(&opts); err != nil {
+		cancel()
+		return err
+	}
 	coreruntime.EnsureImplicitCacheFile(&opts)
 
 	// Omit PlatformLogWriter from box.Options so sing-box does NOT spawn an unused duplicate

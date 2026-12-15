@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
 	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
+	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -310,12 +312,16 @@ type Server struct {
 
 	stateRev atomic.Uint64
 
+	settingsMu               sync.Mutex
 	opMu                     sync.Mutex
 	state                    model.CoreState
 	statusRev                uint64
 	activeProfileID          int64
 	activeProfile            string
 	activeConfigJSON         string
+	activeController         controller.Settings
+	activeNativeDashReady    bool
+	controllerEpoch          uint64
 	activeWinBridge          bool
 	activeSysProxy           bool
 	connectedSinceMs         int64
@@ -390,6 +396,9 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 	_ = rsm.EnsureBundled()
 
 	exe, _ := os.Executable()
+	if dashSrc := engine.ResolveBundledDashboardDir(rulesetDir, exe); dashSrc != "" {
+		engine.EnsureBundledDashboard(filepath.Join(dataDir, "runtime"), dashSrc)
+	}
 	instBytes := make([]byte, 16)
 	_, _ = rand.Read(instBytes)
 	srv := &Server{
@@ -921,24 +930,40 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 	if rev == 0 {
 		rev = 1
 	}
+	activeClashPort := 0
+	activeNativePort := 0
+	nativeDashReady := false
+	if s.state == model.StateRunning {
+		if s.activeController.Enabled {
+			activeClashPort = s.activeController.Port
+		}
+		if s.activeController.Native.Enabled {
+			activeNativePort = s.activeController.Native.Port
+			nativeDashReady = s.activeNativeDashReady
+		}
+	}
 	return model.CoreStatus{
-		State:              s.state,
-		StatusRevision:     rev,
-		ServerInstanceId:   s.instanceID,
-		ActiveProfileId:    s.activeProfileID,
-		ActiveProfileName:  s.activeProfile,
-		ConnectedSinceMs:   s.connectedSinceMs,
-		SystemProxyActive:  sysProxyActive,
-		TunActive:          s.tunActive,
-		WinBridgeActive:    winBridgeActive,
-		WinBridgeState:     winBridgeState,
-		WinBridgeMessage:   winBridgeMsg,
-		MixedPort:          settings.MixedPort,
-		LastError:          s.lastError,
-		CoreVersion:        engine.Version(),
-		SingBoxVersion:     engine.SingBoxVersion(),
-		RunningAsService:   elevate.IsRunningAsService(),
-		PrivilegeAvailable: priv.TunReady,
+		State:                s.state,
+		StatusRevision:       rev,
+		ServerInstanceId:     s.instanceID,
+		ActiveProfileId:      s.activeProfileID,
+		ActiveProfileName:    s.activeProfile,
+		ConnectedSinceMs:     s.connectedSinceMs,
+		SystemProxyActive:    sysProxyActive,
+		TunActive:            s.tunActive,
+		WinBridgeActive:      winBridgeActive,
+		WinBridgeState:       winBridgeState,
+		WinBridgeMessage:     winBridgeMsg,
+		MixedPort:            settings.MixedPort,
+		LastError:            s.lastError,
+		CoreVersion:          engine.Version(),
+		SingBoxVersion:       engine.SingBoxVersion(),
+		RunningAsService:     elevate.IsRunningAsService(),
+		PrivilegeAvailable:   priv.TunReady,
+		ActiveClashPort:      activeClashPort,
+		ActiveNativePort:     activeNativePort,
+		NativeDashboardReady: nativeDashReady,
+		ControllerEpoch:      s.controllerEpoch,
 	}
 }
 
@@ -992,6 +1017,11 @@ func (s *Server) startCore() error {
 }
 
 func (s *Server) startCoreLocked() error {
+	return s.startCoreWithConfigLocked(nil)
+}
+
+// A template reload must start the exact config validated against the staged groups.
+func (s *Server) startCoreWithConfigLocked(built *config.RuntimeBuildOutput) error {
 	s.runtimeGen++
 	ownerGen := s.runtimeGen
 	s.deviceSuspended = false
@@ -1066,16 +1096,37 @@ func (s *Server) startCoreLocked() error {
 	if !isDirect {
 		activeID = prof.ID
 	}
-	built, err := s.buildActiveRuntimeWithOverrides(activeID, coreSettings, settings.OverrideJson)
-	if err != nil {
-		s.state = model.StateStopped
-		s.lastError = err.Error()
-		s.broadcastStatus(s.commitStatusLocked())
-		return err
+	if built == nil {
+		var err error
+		built, err = s.buildActiveRuntimeWithOverrides(activeID, coreSettings, settings.OverrideJson)
+		if err != nil {
+			s.state = model.StateStopped
+			s.lastError = err.Error()
+			s.broadcastStatus(s.commitStatusLocked())
+			return err
+		}
 	}
 
-	if err := s.engine.Start(built.ConfigJSON); err != nil {
+	effectiveController := settings.ExternalController
+	nativeDashReady := false
+	if effectiveController.Native.Enabled && effectiveController.Native.Dashboard {
+		workDir := filepath.Join(s.dataDir, "runtime")
+		if dashSrc := engine.ResolveBundledDashboardDir(s.rulesetDir, s.execPath); dashSrc != "" {
+			nativeDashReady = engine.EnsureBundledDashboard(workDir, dashSrc)
+		} else {
+			nativeDashReady = engine.VerifyInstalledDashboardDir(workDir)
+		}
+		if !nativeDashReady {
+			// Keep native gRPC API running without enabling an incomplete/missing offline dashboard.
+			effectiveController.Native.Dashboard = false
+			s.engine.LogHub().AppendSystem(3, "sing-box dashboard assets missing or incomplete; disabling built-in dashboard for this session")
+		}
+	}
+	if err := s.engine.StartWithController(built.ConfigJSON, effectiveController); err != nil {
+		err = tagControllerBindError(err, effectiveController)
 		s.state = model.StateStopped
+		s.activeController = controller.Settings{}
+		s.activeNativeDashReady = false
 		s.lastError = err.Error()
 		s.broadcastStatus(s.commitStatusLocked())
 		return err
@@ -1126,6 +1177,9 @@ func (s *Server) startCoreLocked() error {
 	s.recoveryWantBridge = false
 	s.tunActive = settings.TunEnabled
 	s.activeConfigJSON = built.ConfigJSON
+	s.activeController = effectiveController
+	s.activeNativeDashReady = nativeDashReady
+	s.controllerEpoch++
 	s.activeWinBridge = useWinBridge
 	s.activeSysProxy = settings.SystemProxyEnabled
 	s.connectedSinceMs = model.NowMs()
@@ -1188,6 +1242,8 @@ func (s *Server) stopCore() error {
 	s.state = model.StateStopped
 	s.tunActive = false
 	s.activeConfigJSON = ""
+	s.activeController = controller.Settings{}
+	s.activeNativeDashReady = false
 	s.activeWinBridge = false
 	s.activeSysProxy = false
 	s.connectedSinceMs = 0
@@ -1203,6 +1259,224 @@ func (s *Server) reloadCoreIfRunning() error {
 	}
 	s.resetRecoveryCycleLocked()
 	return s.startCoreLocked()
+}
+
+// A different process may claim the port after we probe it. Keep the old
+// listener settings and proxy available if the new controller cannot start.
+func tagControllerBindError(err error, next controller.Settings) error {
+	if err == nil {
+		return nil
+	}
+	msg := strings.ToLower(err.Error())
+	isBind := strings.Contains(msg, "bind:") ||
+		strings.Contains(msg, "address already in use") ||
+		strings.Contains(msg, "only one usage of each socket address")
+	if !isBind {
+		return err
+	}
+	if next.Enabled && (strings.Contains(msg, strings.ToLower(next.Address())) ||
+		strings.Contains(msg, "external controller") ||
+		strings.Contains(msg, "clash")) {
+		return fmt.Errorf("controller_port_busy:clash:%d: %w", next.Port, err)
+	}
+	if next.Native.Enabled && (strings.Contains(msg, strings.ToLower(next.Native.Address())) ||
+		strings.Contains(msg, "service/api")) {
+		return fmt.Errorf("controller_port_busy:native:%d: %w", next.Native.Port, err)
+	}
+	return err
+}
+
+func settingsFieldEqual(a, b reflect.Value) bool {
+	if a.Kind() == reflect.Slice && b.Kind() == reflect.Slice && a.Len() == 0 && b.Len() == 0 {
+		return true
+	}
+	if a.Kind() == reflect.Map && b.Kind() == reflect.Map && a.Len() == 0 && b.Len() == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a.Interface(), b.Interface())
+}
+
+func cloneReflectValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Slice:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		cp := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		reflect.Copy(cp, v)
+		return cp
+	case reflect.Map:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		cp := reflect.MakeMapWithSize(v.Type(), v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			cp.SetMapIndex(iter.Key(), iter.Value())
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func isServerOwnedSettingsField(jsonName string) bool {
+	return jsonName == "syncLastAtMs" || jsonName == "syncLastDevice"
+}
+
+// projectAppSettingsFields builds a candidate AppSettings starting from base and copying ONLY
+// the JSON-tagged fields listed in fields from incoming (never touching server-owned metadata
+// such as syncLastAtMs/syncLastDevice), so stale full-settings snapshots cannot overwrite
+// independent commits made prior to settings/update dispatch.
+func projectAppSettingsFields(base, incoming model.AppSettings, fields []string) model.AppSettings {
+	out := base
+	if len(fields) == 0 {
+		return out
+	}
+	wanted := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f != "" && !isServerOwnedSettingsField(f) {
+			wanted[f] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return out
+	}
+	outVal := reflect.ValueOf(&out).Elem()
+	inVal := reflect.ValueOf(incoming)
+	t := outVal.Type()
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		tag := sf.Tag.Get("json")
+		if tag == "" || tag == "-" {
+			continue
+		}
+		name := strings.Split(tag, ",")[0]
+		if _, ok := wanted[name]; !ok {
+			continue
+		}
+		if outVal.Field(i).CanSet() {
+			outVal.Field(i).Set(cloneReflectValue(inVal.Field(i)))
+		}
+	}
+	return out
+}
+
+// applyAppSettingsDiff writes only fields where candidate differs from baseline onto current,
+// so independent concurrent store commits (e.g. cloud sync metadata or profile selection)
+// landing between snapshot read and store write are never overwritten.
+func applyAppSettingsDiff(current *model.AppSettings, baseline, candidate model.AppSettings) {
+	curVal := reflect.ValueOf(current).Elem()
+	baseVal := reflect.ValueOf(baseline)
+	candVal := reflect.ValueOf(candidate)
+	for i := 0; i < curVal.NumField(); i++ {
+		cf := curVal.Field(i)
+		if !cf.CanSet() {
+			continue
+		}
+		bf := baseVal.Field(i)
+		nf := candVal.Field(i)
+		if settingsFieldEqual(bf, nf) {
+			continue
+		}
+		cf.Set(cloneReflectValue(nf))
+	}
+}
+
+// rollbackAppSettingsFields reverts only fields modified by attempted (previous.F != attempted.F)
+// whose stored value still equals attempted.F. Any untouched field or independent concurrent
+// commit (e.g. SyncLastAtMs / SyncLastDevice) is preserved intact.
+func rollbackAppSettingsFields(current *model.AppSettings, previous, attempted model.AppSettings) {
+	curVal := reflect.ValueOf(current).Elem()
+	prevVal := reflect.ValueOf(previous)
+	attVal := reflect.ValueOf(attempted)
+	for i := 0; i < curVal.NumField(); i++ {
+		cf := curVal.Field(i)
+		if !cf.CanSet() {
+			continue
+		}
+		pf := prevVal.Field(i)
+		af := attVal.Field(i)
+		if settingsFieldEqual(pf, af) {
+			continue
+		}
+		if settingsFieldEqual(cf, af) {
+			cf.Set(cloneReflectValue(pf))
+		}
+	}
+}
+
+func (s *Server) reloadControllers(previous, next controller.Settings) error {
+	cur := s.store.Settings()
+	prevAll := cur
+	prevAll.ExternalController = previous
+	nextAll := cur
+	nextAll.ExternalController = next
+	return s.reloadSettingsWithRollback(prevAll, nextAll)
+}
+
+func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.state != model.StateRunning {
+		return nil
+	}
+	s.resetRecoveryCycleLocked()
+	startErr := s.startCoreLocked()
+	if startErr == nil {
+		return nil
+	}
+	taggedErr := tagControllerBindError(startErr, next.ExternalController)
+	_, restoreStoreErr := s.store.UpdateSettings(func(st *model.AppSettings) {
+		rollbackAppSettingsFields(st, previous, next)
+	})
+	if restoreStoreErr != nil {
+		return errors.Join(taggedErr, restoreStoreErr)
+	}
+	return errors.Join(taggedErr, s.startCoreLocked())
+}
+
+func (s *Server) buildCandidateRuntimeConfig(settings model.AppSettings, overrideJson string) (*config.RuntimeBuildOutput, bool, error) {
+	return s.buildCandidateFromStore(s.store, settings, overrideJson)
+}
+
+func (s *Server) buildCandidateFromStore(source *store.Store, settings model.AppSettings, overrideJson string) (*config.RuntimeBuildOutput, bool, error) {
+	isDirect := strings.EqualFold(settings.OutboundMode, "DIRECT")
+	activeID := int64(-1)
+	if !isDirect {
+		if prof, ok := source.GetProfile(settings.SelectedProfileId); ok {
+			activeID = prof.ID
+		} else if all := source.Profiles(); len(all) > 0 {
+			activeID = all[0].ID
+		} else {
+			return nil, false, fmt.Errorf("no proxy node selected")
+		}
+	}
+	eff := s.resolveTunPerApp(settings)
+	if runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect {
+		eff.PerAppEnabled = false
+	}
+	built, err := s.buildRuntimeFromStore(source, activeID, eff, overrideJson)
+	return built, true, err
+}
+
+func checkRawOverrideAgainstController(overrideJson string, external controller.Settings) error {
+	trimmed := strings.TrimSpace(overrideJson)
+	if trimmed == "" {
+		return nil
+	}
+	var wrapper struct {
+		Enabled        bool   `json:"enabled"`
+		JSONMergePatch string `json:"jsonMergePatch"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &wrapper); err != nil {
+		return fmt.Errorf("invalid override JSON: %w", err)
+	}
+	if !wrapper.Enabled || strings.TrimSpace(wrapper.JSONMergePatch) == "" {
+		return nil
+	}
+	return controller.CheckEffectiveConflicts(wrapper.JSONMergePatch, external)
 }
 
 // reloadCoreIfRunningIfChanged rebuilds the effective runtime config without stopping the live core;
@@ -1255,6 +1529,7 @@ func (s *Server) reloadCoreIfRunningIfChanged() (bool, error) {
 
 	if s.activeConfigJSON != "" &&
 		built.ConfigJSON == s.activeConfigJSON &&
+		settings.ExternalController == s.activeController &&
 		useWinBridge == s.activeWinBridge &&
 		settings.SystemProxyEnabled == s.activeSysProxy {
 		s.engine.SetPrimaryTag(built.PrimaryTag)
@@ -1271,13 +1546,51 @@ func (s *Server) reloadCoreIfRunningIfChanged() (bool, error) {
 		return false, nil
 	}
 
-	if err := s.engine.CheckConfig(built.ConfigJSON); err != nil {
+	if err := s.engine.CheckConfigWithController(built.ConfigJSON, settings.ExternalController); err != nil {
 		return false, fmt.Errorf("updated config validation failed: %w", err)
 	}
 	if err := s.startCoreLocked(); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func (s *Server) applyPolicyTemplate(language string) error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if language == "" {
+		language = s.store.Settings().Language
+	}
+	view, commit := s.store.PrepareDefaultPolicyGroups(language)
+	candidate := view.Settings()
+	built, hasNodeOrDirect, err := s.buildCandidateFromStore(view, candidate, candidate.OverrideJson)
+	if err != nil {
+		if hasNodeOrDirect || s.engine.IsRunning() {
+			return err
+		}
+		if err := checkRawOverrideAgainstController(candidate.OverrideJson, candidate.ExternalController); err != nil {
+			return err
+		}
+	} else if err := s.engine.CheckConfigWithController(built.ConfigJSON, candidate.ExternalController); err != nil {
+		return err
+	}
+	if !s.engine.IsRunning() {
+		return commit()
+	}
+
+	s.resetRecoveryCycleLocked()
+	err = s.startCoreWithConfigLocked(built)
+	if err == nil {
+		err = commit()
+	}
+	if err != nil {
+		// The live store still holds the previous groups, selections and rule targets.
+		return errors.Join(err, s.startCoreLocked())
+	}
+	return nil
 }
 
 func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error) {
@@ -1343,19 +1656,11 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if p.OverrideJson != nil {
 			ovJson = *p.OverrideJson
 		}
-		eff := s.resolveTunPerApp(settings)
-		if runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled {
-			eff.PerAppEnabled = false
-		}
-		activeID := settings.SelectedProfileId
-		if strings.EqualFold(settings.OutboundMode, "DIRECT") {
-			activeID = -1
-		}
-		built, err := s.buildActiveRuntimeWithOverrides(activeID, eff, ovJson)
+		built, _, err := s.buildCandidateRuntimeConfig(settings, ovJson)
 		if err != nil {
 			return map[string]any{"configJson": "", "valid": false, "error": err.Error()}, nil
 		}
-		checkErr := s.engine.CheckConfig(built.ConfigJSON)
+		checkErr := s.engine.CheckConfigWithController(built.ConfigJSON, settings.ExternalController)
 		errMsg := ""
 		if checkErr != nil {
 			errMsg = checkErr.Error()
@@ -1370,26 +1675,146 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 	case "settings/update":
 		var p struct {
 			Settings    model.AppSettings `json:"settings"`
+			Fields      []string          `json:"fields,omitempty"`
 			ReloadIfRun bool              `json:"reloadIfRunning"`
 		}
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+
 		prev := s.store.Settings()
-		// Keep TUN and WinDivert non-TUN bridge mutually exclusive
-		if !prev.WinBridgeEnabled && p.Settings.WinBridgeEnabled {
-			p.Settings.TunEnabled = false
-		} else if !prev.TunEnabled && p.Settings.TunEnabled {
-			p.Settings.WinBridgeEnabled = false
+		var candidate model.AppSettings
+		if len(p.Fields) > 0 {
+			candidate = projectAppSettingsFields(prev, p.Settings, p.Fields)
+		} else {
+			candidate = p.Settings
+			// Server-owned sync metadata is updated exclusively by cloud sync, never by stale snapshots.
+			candidate.SyncLastAtMs = prev.SyncLastAtMs
+			candidate.SyncLastDevice = prev.SyncLastDevice
 		}
+		external := candidate.ExternalController
+		if external == (controller.Settings{}) {
+			// Settings posted by an older desktop build omit this field.
+			external = prev.ExternalController
+		} else if external.Native == (controller.NativeSettings{}) {
+			// Older clients know only the flat Clash API settings.
+			external.Native = prev.ExternalController.Native
+		}
+		candidate.ExternalController = external
+		if err := external.Validate(candidate.MixedPort); err != nil {
+			return nil, err
+		}
+		// Keep TUN and WinDivert non-TUN bridge mutually exclusive before validating candidate config.
+		if !prev.WinBridgeEnabled && candidate.WinBridgeEnabled {
+			candidate.TunEnabled = false
+		} else if !prev.TunEnabled && candidate.TunEnabled {
+			candidate.WinBridgeEnabled = false
+		}
+
+		ctrlChanged := external != prev.ExternalController
+		clashChanged := external.Enabled != prev.ExternalController.Enabled ||
+			external.Port != prev.ExternalController.Port ||
+			external.Secret != prev.ExternalController.Secret ||
+			external.PanelURL != prev.ExternalController.PanelURL
+		nativeChanged := external.Native != prev.ExternalController.Native
+		overrideOrPolicyChanged := candidate.OverrideJson != prev.OverrideJson ||
+			candidate.PolicyGroupsEnabled != prev.PolicyGroupsEnabled
+		runtimeRelevantChange := ctrlChanged ||
+			overrideOrPolicyChanged ||
+			candidate.MixedPort != prev.MixedPort ||
+			candidate.AllowLan != prev.AllowLan ||
+			candidate.OutboundMode != prev.OutboundMode ||
+			candidate.SelectedProfileId != prev.SelectedProfileId ||
+			candidate.SelectedGroupId != prev.SelectedGroupId ||
+			candidate.TunEnabled != prev.TunEnabled ||
+			candidate.WinBridgeEnabled != prev.WinBridgeEnabled
+
+		if ctrlChanged {
+			p.ReloadIfRun = true
+		}
+
+		s.opMu.Lock()
+		isRunning := s.engine.IsRunning()
+		runningCfg := ""
+		activeCtrl := controller.Settings{}
+		if isRunning {
+			runningCfg = s.activeConfigJSON
+			activeCtrl = s.activeController
+		}
+		s.opMu.Unlock()
+
+		if runtimeRelevantChange {
+			built, hasNodeOrDirect, buildErr := s.buildCandidateRuntimeConfig(candidate, candidate.OverrideJson)
+			if buildErr != nil {
+				if hasNodeOrDirect {
+					return nil, buildErr
+				}
+				if candidate.PolicyGroupsEnabled {
+					if err := checkRawOverrideAgainstController(candidate.OverrideJson, external); err != nil {
+						return nil, err
+					}
+				}
+			} else if err := s.engine.CheckConfigWithController(built.ConfigJSON, external); err != nil {
+				return nil, err
+			}
+		}
+
+		if ctrlChanged || overrideOrPolicyChanged || (isRunning && p.ReloadIfRun && (external.Enabled || external.Native.Enabled)) {
+			type targetPort struct {
+				kind     string
+				isNative bool
+				port     int
+				addr     string
+				changed  bool
+			}
+			var targets []targetPort
+			if external.Enabled {
+				targets = append(targets, targetPort{
+					kind:     "clash",
+					isNative: false,
+					port:     external.Port,
+					addr:     external.Address(),
+					changed:  clashChanged,
+				})
+			}
+			if external.Native.Enabled {
+				targets = append(targets, targetPort{
+					kind:     "native",
+					isNative: true,
+					port:     external.Native.Port,
+					addr:     external.Native.Address(),
+					changed:  nativeChanged,
+				})
+			}
+			for _, t := range targets {
+				if isRunning {
+					if controller.IsLoopbackTCPPortHeldBySameKind(runningCfg, activeCtrl, t.port, t.isNative) {
+						continue
+					}
+					if !t.changed && !p.ReloadIfRun {
+						continue
+					}
+				} else {
+					// A stopped core owns zero sockets; never claim a saved port as held.
+					if !t.changed && !overrideOrPolicyChanged {
+						continue
+					}
+				}
+				listener, err := net.Listen("tcp4", t.addr)
+				if err != nil {
+					return nil, fmt.Errorf("controller_port_busy:%s:%d: external controller: %w", t.kind, t.port, err)
+				}
+				_ = listener.Close()
+			}
+		}
+
 		updated, err := s.store.UpdateSettings(func(st *model.AppSettings) {
-			*st = p.Settings
+			applyAppSettingsDiff(st, prev, candidate)
 		})
 		if err != nil {
 			return nil, err
-		}
-		if prev.MixedPort != updated.MixedPort {
-			go appbundle.ResyncActiveLocalTools(s.dataDir, updated.MixedPort)
 		}
 		// Live-toggle system proxy immediately if only systemProxyEnabled changed while running
 		if !p.ReloadIfRun && s.engine.IsRunning() && prev.SystemProxyEnabled != updated.SystemProxyEnabled {
@@ -1406,9 +1831,12 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			s.broadcastStatus(st)
 		}
 		if p.ReloadIfRun && s.engine.IsRunning() {
-			if err := s.reloadCoreIfRunning(); err != nil {
+			if err := s.reloadSettingsWithRollback(prev, candidate); err != nil {
 				return s.stateSnapshot(), err
 			}
+		}
+		if prev.MixedPort != updated.MixedPort {
+			go appbundle.ResyncActiveLocalTools(s.dataDir, updated.MixedPort)
 		}
 		return s.stateSnapshot(), nil
 
@@ -1997,21 +2425,10 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			Language string `json:"language"`
 		}
 		_ = json.Unmarshal(rawParams, &p)
-		lang := strings.TrimSpace(p.Language)
-		if lang == "" {
-			lang = s.store.Settings().Language
-		}
-		if _, err := s.store.ApplyDefaultPolicyGroups(lang); err != nil {
-			return nil, err
-		}
-		if err := s.reloadCoreIfRunning(); err != nil {
-			snap := s.stateSnapshot()
-			s.broadcast("event/stateSync", snap)
-			return snap, err
-		}
+		err := s.applyPolicyTemplate(strings.TrimSpace(p.Language))
 		snap := s.stateSnapshot()
 		s.broadcast("event/stateSync", snap)
-		return snap, nil
+		return snap, err
 
 	case "policy/select":
 		var p struct {

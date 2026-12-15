@@ -41,6 +41,10 @@
   - **macOS**: System Proxy and **TUN Mode** with Per-App filtering.
 
 ### Real-Time Diagnostics & WebDAV Cloud Sync
+- **External control** is available in Settings. Clash API and sing-box API are off by default. Turn either one on to reveal its port, secret and dashboard. Both work on this device while the core is running, even when LAN access is on. Use different ports for the two APIs and the mixed proxy.
+  - **Clash API** listens at `http://127.0.0.1:9090` by default. Set the panel URL to the trusted site you open in your browser, such as `https://d.metacubex.one`. Enter the API address and the copied secret in that panel. Choose None to use only native clients.
+  - **sing-box API** listens at `127.0.0.1:9091` by default. With **Embedded dashboard** enabled, release builds unpack the bundled `sing-box-dashboard` offline and expose an in-app **sing-box Dashboard** page under **Tools** (auto-connected to your local endpoint and secret). Disable it if you only need raw gRPC.
+  - Each API generates its own secret. Select Access secret to copy or change it. The settings stay on this device. The switches leave any API settings in custom JSON intact when off. To switch between nodes in a dashboard, enable Policy mode and use a selector group.
 - **Live Dashboard & Telemetry**: Monitor egress IP & network quality, real-time upload/download speed waveforms, active connections, and live logs.
 - **Fast Concurrent Latency Testing**: Test individual nodes, groups, or policy groups in parallel without interrupting your active connection.
 - **Cross-Platform WebDAV Sync**: Sync your subscriptions, nodes, routing rules, and preferences seamlessly across Android, Windows, and macOS using any WebDAV provider (Nextcloud, Jianguoyun, Alist, etc.) with optional **AES-256 end-to-end encryption**.

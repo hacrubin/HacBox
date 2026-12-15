@@ -10,6 +10,7 @@ import com.hacrubin.hacbox.data.model.GroupType
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto
 import com.hacrubin.hacbox.data.model.ParsedFullProxyDto
+import com.hacrubin.hacbox.data.model.PolicyTemplate
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.parser.ParsedProxy
 import com.hacrubin.hacbox.data.parser.SubscriptionParser
@@ -1462,32 +1463,24 @@ class HacBoxRepository(
         db.policyGroupDao().updateSelectedForOrigin(groupTag, targetRef, originGroupId.coerceAtLeast(0L))
     }
 
-    suspend fun applyDefaultPolicyGroups(dtos: List<com.hacrubin.hacbox.data.model.PolicyGroupDto>) = withContext(Dispatchers.IO) {
+    internal suspend fun applyDefaultPolicyGroups(template: PolicyTemplate) = withContext(Dispatchers.IO) {
         db.withTransaction {
-            db.policyGroupDao().deleteByOriginGroup(0L)
-            val entities = dtos.mapIndexed { idx, d ->
-                encodePolicyGroup(d.copy(id = 0L, orderIndex = idx, originGroupId = 0L))
+            val groups = db.policyGroupDao()
+            check(groups.getByOriginGroup(0L) == template.previous) {
+                "Policy groups changed while applying the template"
             }
-            if (entities.isNotEmpty()) {
-                db.policyGroupDao().insertAll(entities)
+            groups.deleteByOriginGroup(0L)
+            val entities = template.groups.mapIndexed { index, group ->
+                encodePolicyGroup(group.copy(id = 0L, orderIndex = index, originGroupId = 0L))
             }
-            val aiTag = dtos.firstOrNull {
-                it.tag == "AI 服务" || it.tag == "AI 服務" || it.tag.equals("AI", ignoreCase = true)
-            }?.tag
-            if (!aiTag.isNullOrBlank()) {
-                db.routingRuleDao().getByOriginGroup(0L).forEach { rule ->
-                    if (rule.ruleSets.contains("geosite-category-ai-!cn") &&
-                        (rule.outbound.equals("proxy", ignoreCase = true) ||
-                            rule.outbound == "pg:AI 服务" ||
-                            rule.outbound == "pg:AI 服務" ||
-                            rule.outbound.equals("pg:AI", ignoreCase = true))
-                    ) {
-                        db.routingRuleDao().update(rule.copy(outbound = "pg:$aiTag"))
-                    }
-                }
+            groups.insertAll(entities)
+            val rules = db.routingRuleDao()
+            rules.getByOriginGroup(0L).forEach { rule ->
+                val updated = template.bindRule(rule)
+                if (updated != rule) rules.update(updated)
             }
+            settings.update { it.copy(policyGroupsEnabled = true) }
         }
-        settings.update { it.copy(policyGroupsEnabled = dtos.isNotEmpty()) }
     }
 
     /**

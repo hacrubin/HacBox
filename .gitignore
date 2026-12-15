@@ -39,6 +39,7 @@ oauth-local.properties
 # Generated native core binary (rebuilt via scripts/build_libcore.{ps1,sh} or CI)
 app/libs/*.aar
 app/libs/*.jar
+app/src/main/assets/sb-dashboard/
 libcore/build/
 
 # OS
@@ -51,6 +52,7 @@ desktop/out/
 desktop/dist/
 desktop/resources/bin/
 desktop/resources/rulesets/
+desktop/resources/sb-dashboard/
 *.tsbuildinfo
 core-daemon/bin/
 

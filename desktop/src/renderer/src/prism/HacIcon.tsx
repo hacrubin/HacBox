@@ -54,6 +54,8 @@ export type HacGlyph =
   | 'QrCode'
   | 'Gallery'
   | 'Sidebar'
+  | 'Eye'
+  | 'EyeOff'
 
 export const HacIcon: React.FC<{
   glyph: HacGlyph
@@ -519,6 +521,34 @@ export const HacIcon: React.FC<{
             {RRect(3.6, 4.6, 16.8, 14.8, 3.2, false)}
             <circle cx="8.6" cy="9.4" r="1.55" fill={color} />
             <path d="M4.6 17L9.4 12.6L12.6 15.4L15.6 11.8L19.6 16.6" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+          </>
+        )
+      case 'Eye':
+        return (
+          <>
+            <path
+              d="M2.8 12C4.9 7.8 8.2 6 12 6C15.8 6 19.1 7.8 21.2 12C19.1 16.2 15.8 18 12 18C8.2 18 4.9 16.2 2.8 12Z"
+              fill={color}
+              fillOpacity={softOpacity}
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinejoin="round"
+            />
+            <circle cx="12" cy="12" r="2.8" fill="none" stroke={color} strokeWidth={sw} />
+          </>
+        )
+      case 'EyeOff':
+        return (
+          <>
+            <path
+              d="M9.9 6.3C10.6 6.1 11.3 6 12 6C15.8 6 19.1 7.8 21.2 12C20.4 13.6 19.4 14.9 18.2 15.9M14.3 17.7C13.5 17.9 12.8 18 12 18C8.2 18 4.9 16.2 2.8 12C3.9 9.8 5.4 8.2 7.1 7.2"
+              fill="none"
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <line x1="4.2" y1="4.2" x2="19.8" y2="19.8" stroke={color} strokeWidth={sw} strokeLinecap="round" />
           </>
         )
     }

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, chmodSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, chmodSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,9 +13,12 @@ const coreDir = resolve(repoRoot, 'core-daemon')
 const binOutDir = resolve(desktopDir, 'resources', 'bin')
 const rulesetSrcDir = resolve(repoRoot, 'app', 'src', 'main', 'assets', 'rulesets')
 const rulesetOutDir = resolve(desktopDir, 'resources', 'rulesets')
+const dashboardSrcDir = resolve(repoRoot, 'app', 'src', 'main', 'assets', 'sb-dashboard')
+const dashboardOutDir = resolve(desktopDir, 'resources', 'sb-dashboard')
 
 mkdirSync(binOutDir, { recursive: true })
 mkdirSync(rulesetOutDir, { recursive: true })
+mkdirSync(dashboardOutDir, { recursive: true })
 
 const targetOS = process.env.HACBOX_TARGET_OS || (process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux')
 const targetArch = process.env.HACBOX_TARGET_ARCH || (process.arch === 'arm64' ? 'arm64' : 'amd64')
@@ -30,10 +33,14 @@ console.log(`[build-core] Building hacbox-core (sing-box v${singBoxVersion}) for
 
 const env = {
   ...process.env,
-  GOOS: targetOS,
-  GOARCH: targetArch,
+  HACBOX_TARGET_OS: targetOS,
+  HACBOX_TARGET_ARCH: targetArch,
   CGO_ENABLED: '0'
 }
+// Keep `go run ../scripts/with_clash_names.go` compiled for the host machine;
+// the helper itself forwards HACBOX_TARGET_OS/ARCH to the inner `go build`.
+delete env.GOOS
+delete env.GOARCH
 
 const ldflagsParts = [
   '-s',
@@ -45,6 +52,9 @@ const ldflagsParts = [
 execFileSync(
   'go',
   [
+    'run',
+    '../scripts/with_clash_names.go',
+    'go',
     'build',
     '-trimpath',
     '-ldflags',
@@ -104,4 +114,13 @@ if (existsSync(rulesetSrcDir)) {
   console.log(`[build-core] Synced ${count} offline .srs rule-sets -> ${rulesetOutDir}`)
 } else {
   console.warn(`[build-core] Warning: rulesets directory not found at ${rulesetSrcDir}`)
+}
+
+if (existsSync(resolve(dashboardSrcDir, 'index.html'))) {
+  rmSync(dashboardOutDir, { recursive: true, force: true })
+  mkdirSync(dashboardOutDir, { recursive: true })
+  cpSync(dashboardSrcDir, dashboardOutDir, { recursive: true })
+  console.log(`[build-core] Synced bundled sing-box dashboard -> ${dashboardOutDir}`)
+} else if (!existsSync(resolve(dashboardOutDir, 'index.html'))) {
+  console.warn(`[build-core] Notice: bundled sing-box dashboard not found (run: node ../scripts/fetch_singbox_dashboard.mjs)`)
 }

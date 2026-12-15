@@ -293,6 +293,7 @@ data class AppSettings(
     val outboundMode: OutboundMode = OutboundMode.RULE,
     val serviceMode: ServiceMode = ServiceMode.VPN,
     val mixedPort: Int = 2080,
+    val externalController: ExternalControllerSettings = ExternalControllerSettings(),
     val appendHttpProxy: Boolean = false,
     val allowLan: Boolean = false,
     val strictRoute: Boolean = true,

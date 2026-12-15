@@ -18,6 +18,10 @@ extraResources:
     to: rulesets
     filter:
       - '*.srs'
+  - from: resources/sb-dashboard
+    to: sb-dashboard
+    filter:
+      - '**/*'
   - from: build
     to: icons
     filter:

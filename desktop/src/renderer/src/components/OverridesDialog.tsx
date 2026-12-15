@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { PrismDialog, PrismPillButton, PrismSelect, PrismSwitch, PrismTextField } from '@/prism/PrismKit'
 import { HacIcon } from '@/prism/HacIcon'
 import { useAppStore } from '@/store/useAppStore'
@@ -123,10 +123,18 @@ export const OverridesDialog: React.FC<{ open: boolean; onClose: () => void }> =
     warnings: string[]
     configJson: string
   } | null>(null)
+  const initializedForOpenRef = useRef(false)
 
+  // Initialize form state once when the dialog opens (never overwrite an active user draft
+  // when a failed save reverts store settings or a background snapshot refreshes).
   useEffect(() => {
-    if (!open) return
-    const parsed = parseOverrideJson(settings?.overrideJson)
+    if (!open) {
+      initializedForOpenRef.current = false
+      return
+    }
+    if (!settings || initializedForOpenRef.current) return
+    initializedForOpenRef.current = true
+    const parsed = parseOverrideJson(settings.overrideJson)
     setEnabled(parsed.enabled)
     setPrependText((parsed.prependRules || []).join('\n'))
     setAppendText((parsed.appendRules || []).join('\n'))
@@ -139,7 +147,7 @@ export const OverridesDialog: React.FC<{ open: boolean; onClose: () => void }> =
     setPickGroupTag('*')
     setPickNodeId('')
     setPreviewState(null)
-  }, [open, settings?.overrideJson])
+  }, [open, settings])
 
   const selectableProfiles = useMemo(
     () => profiles.filter((p) => p.protocol !== 'CUSTOM'),
@@ -249,7 +257,8 @@ export const OverridesDialog: React.FC<{ open: boolean; onClose: () => void }> =
         !payload.remoteDns &&
         !payload.appendNodeGroups?.length &&
         !payload.jsonMergePatch
-      await updateSettings({ overrideJson: isEmpty ? '' : JSON.stringify(payload) }, true)
+      const res = await updateSettings({ overrideJson: isEmpty ? '' : JSON.stringify(payload) }, true)
+      if (!res.ok) return
       toast(isEn ? 'Overrides saved' : '配置覆写已保存', 'success')
       onClose()
     } finally {

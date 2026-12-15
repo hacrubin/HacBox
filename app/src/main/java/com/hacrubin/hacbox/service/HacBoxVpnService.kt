@@ -32,6 +32,7 @@ import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.HacBoxApp
 import com.hacrubin.hacbox.MainActivity
 import com.hacrubin.hacbox.R
+import com.hacrubin.hacbox.data.model.ActiveControllerStatus
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.Ipv6Mode
@@ -39,9 +40,12 @@ import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ServiceMode
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
+import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.repo.RuleSetManager
+import com.hacrubin.hacbox.data.repo.SingBoxDashboardAssets
 import com.hacrubin.hacbox.libcore.AndroidPlatform
 import com.hacrubin.hacbox.ui.i18n.resolveStrings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -189,6 +193,23 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private var cachedPowerManager: PowerManager? = null
     private var cachedOpenPendingIntent: PendingIntent? = null
     private var cachedStopPendingIntent: PendingIntent? = null
+    private data class LastGoodRuntime(
+        val singBoxJson: String,
+        val activeController: ExternalControllerSettings,
+        val assetsReady: Boolean,
+        val desiredSelections: Map<String, String>,
+        val activeProfileId: Long,
+        val sessionTitle: String,
+        val serviceMode: ServiceMode,
+        val tunIpv6Enabled: Boolean,
+        val directIpv6: Boolean,
+        val validAllowedPackages: List<String>,
+        val settings: AppSettings,
+        val settingsRevision: Long,
+    )
+
+    @Volatile
+    private var lastGoodRuntime: LastGoodRuntime? = null
     @Volatile
     private var isScreenInteractive: Boolean = true
     @Volatile
@@ -449,7 +470,12 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         runCatching { tunPfd?.close() }
         tunPfd = null
 
-        val settings = repo.settings.current()
+        // Capture settingsCommitSeq BEFORE reading DataStore so settingsRevision >= targetRev
+        // establishes a strict happens-before guarantee that settings reflects that commit.
+        val observedSettingsRev = controller.currentSettingsRevision()
+        val template = controller.pendingPolicyTemplate.forRevision(observedSettingsRev)
+        val storedSettings = repo.settings.current()
+        val settings = if (template == null) storedSettings else storedSettings.copy(policyGroupsEnabled = true)
         val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
         val profile = if (isDirectMode) null else repo.getProfile(settings.selectedProfileId)
         if (!isDirectMode && profile == null) {
@@ -472,7 +498,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             ?: repo.getAllGroups().firstOrNull()?.id
             ?: 0L
         val policyMode = settings.policyGroupsEnabled
-        val rules = repo.effectiveEnabledRulesForSub(if (policyMode) resolvedActiveGroupId else 0L)
+        val baseRules = repo.effectiveEnabledRulesForSub(if (policyMode) resolvedActiveGroupId else 0L)
+        val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
         val hasPackageRules = rules.any { SingBoxConfigBuilder.splitTokens(it.packages).isNotEmpty() }
         CoreBridge.setEagerConnectionOwnerLookup(hasPackageRules)
         CoreBridge.setLogStreamEnabled(controller.hasLogObservers())
@@ -499,8 +526,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             settings
         }
         val policyGroups = if (policyMode) {
-            val (rawPolicyGroups, _) = repo.effectivePolicyGroupsForSub(resolvedActiveGroupId)
-            CoreBridge.applyPolicyGroupOverrides(rawPolicyGroups, effectiveSettings.overrideJson)
+            val (existing, isSubOwned) = repo.effectivePolicyGroupsForSub(resolvedActiveGroupId)
+            val groups = if (isSubOwned) existing else template?.groups ?: existing
+            CoreBridge.applyPolicyGroupOverrides(groups, effectiveSettings.overrideJson)
         } else if (!isDirectMode && (config.protocol == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN || config.detourRef.isNotBlank())) {
             // Keep PolicyGroupsEnabled=false while supplying scoped groups for explicit pg:<tag> detours.
             repo.effectivePolicyGroupsForSub(resolvedActiveGroupId).first
@@ -556,7 +584,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     orderIndex = p.orderIndex,
                 )
             }
-            val allPolicyGroups = repo.allEffectivePolicyGroups()
+            val existingGroups = repo.allEffectivePolicyGroups()
+            val allPolicyGroups = template?.allGroups(existingGroups) ?: existingGroups
             val compiledRes = CoreBridge.compileTopology(
                 com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
                     activeProfileId = activeProfileId,
@@ -573,6 +602,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             )
             if (compiledRes.isFailure) {
                 val msg = compiledRes.exceptionOrNull()?.message ?: "Topology compile error"
+                if (template != null && isReloadOnly &&
+                    tryRollbackToLastGoodLocked(cm, effectiveSettings, observedSettingsRev, "Config compile failed: $msg")
+                ) {
+                    return
+                }
                 controller.onServiceError("Config compile failed: $msg")
                 stopCoreAndSelfLocked()
                 return
@@ -613,6 +647,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             )
             if (overrideRes.isFailure) {
                 val msg = overrideRes.exceptionOrNull()?.message ?: "Override apply error"
+                if (isReloadOnly && tryRollbackToLastGoodLocked(cm, effectiveSettings, observedSettingsRev, "Config override failed: $msg")) {
+                    return
+                }
                 controller.onServiceError("Config override failed: $msg")
                 stopCoreAndSelfLocked()
                 return
@@ -654,9 +691,60 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 "physDns=${initialSnapshot?.dnsServers?.size ?: 0})",
         )
 
-        val startRes = CoreBridge.start(singBoxJson, tunFd, this)
+        val safeController = effectiveSettings.externalController.withoutConflictingPort(effectiveSettings.mixedPort)
+        val requestedDash = safeController.native.enabled && safeController.native.dashboard
+        val assetsReady = if (requestedDash) SingBoxDashboardAssets.ensureInstalled(this) else false
+        val initialController = if (requestedDash && !assetsReady) {
+            CoreBridge.appendLog(3, "sing-box dashboard assets missing or incomplete; disabling built-in dashboard for this session")
+            safeController.copy(native = safeController.native.copy(dashboard = false))
+        } else {
+            safeController
+        }
+
+        var activeController = initialController
+        var controllerWarning: String? = null
+        var startRes = CoreBridge.start(singBoxJson, tunFd, this, activeController)
+        if (startRes.isFailure && activeController.hasAnyEnabled) {
+            val firstMsg = startRes.exceptionOrNull()?.message.orEmpty()
+            val fallbacks = ExternalControllerSettings.buildFallbackPlan(activeController, firstMsg)
+            for (candidate in fallbacks) {
+                CoreBridge.appendLog(
+                    3,
+                    "external controller start failed ($firstMsg); retrying with clash=${candidate.enabled}, native=${candidate.native.enabled}",
+                )
+                val retryRes = CoreBridge.start(singBoxJson, tunFd, this, candidate)
+                if (retryRes.isSuccess) {
+                    activeController = candidate
+                    controllerWarning = when {
+                        candidate.enabled && !candidate.native.enabled ->
+                            "sing-box API disabled for this session: $firstMsg"
+                        !candidate.enabled && candidate.native.enabled ->
+                            "Clash API disabled for this session: $firstMsg"
+                        else ->
+                            "External API disabled for this session: $firstMsg"
+                    }
+                    startRes = retryRes
+                    break
+                }
+            }
+        }
+        if (startRes.isSuccess && template != null) {
+            // Do not publish RUNNING until the matching preset has also committed.
+            try {
+                check(controller.pendingPolicyTemplate.claim(template)) { "Policy template request expired" }
+                repo.applyDefaultPolicyGroups(template)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                CoreBridge.stop()
+                startRes = Result.failure(e)
+            }
+        }
         if (startRes.isFailure) {
             val msg = startRes.exceptionOrNull()?.message ?: "Unknown sing-box start error"
+            if (isReloadOnly && tryRollbackToLastGoodLocked(cm, effectiveSettings, observedSettingsRev, "sing-box start failed: $msg")) {
+                return
+            }
             controller.onServiceError("sing-box start failed: $msg")
             stopCoreAndSelfLocked()
             return
@@ -664,12 +752,134 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         CoreBridge.setDirectIpv6Enabled(initialDirectIpv6)
         controller.applyStartupSelections(desiredSelections)
 
+        val appliedClashOrigin = if (activeController.enabled) {
+            ExternalControllerSettings.canonicalPanelOrigin(activeController.panelUrl).orEmpty()
+        } else {
+            ""
+        }
+        val nativeDashLive = activeController.native.enabled && activeController.native.dashboard && assetsReady
+        lastGoodRuntime = LastGoodRuntime(
+            singBoxJson = singBoxJson,
+            activeController = activeController,
+            assetsReady = assetsReady,
+            desiredSelections = desiredSelections,
+            activeProfileId = activeProfileId,
+            sessionTitle = sessionTitle,
+            serviceMode = effectiveSettings.serviceMode,
+            tunIpv6Enabled = tunIpv6Enabled,
+            directIpv6 = initialDirectIpv6,
+            validAllowedPackages = validAllowedPackages,
+            settings = effectiveSettings,
+            settingsRevision = observedSettingsRev,
+        )
+        val activeCtrlStatus = ActiveControllerStatus(
+            clashActive = activeController.enabled,
+            clashPort = if (activeController.enabled) activeController.port else 0,
+            clashPanelOrigin = appliedClashOrigin,
+            nativeActive = activeController.native.enabled,
+            nativePort = if (activeController.native.enabled) activeController.native.port else 0,
+            nativeDashboardReady = nativeDashLive,
+            settingsRevision = observedSettingsRev,
+            warning = controllerWarning,
+        )
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
-        controller.onServiceStarted(activeProfileId, sessionTitle)
+        controller.onServiceStarted(activeProfileId, sessionTitle, activeCtrlStatus)
+        controllerWarning?.let { controller.onServiceError(it) }
         controller.refreshRuntimeGroups()
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(activeProfileId)
         HacBoxTileService.requestTileRefresh(this)
+    }
+
+    /**
+     * When a live reload fails after tearing down the previous instance (e.g. late runtime bind
+     * conflict on a custom override listener), rolls back ONLY the changed runtime config fields
+     * that still hold the attempted values and restores the last known good sing-box instance.
+     */
+    private suspend fun tryRollbackToLastGoodLocked(
+        cm: ConnectivityManager?,
+        attemptedSettings: AppSettings,
+        observedSettingsRev: Long,
+        failureMessage: String,
+    ): Boolean {
+        val lastGood = lastGoodRuntime ?: return false
+        val controller = app.coreController
+        val repo = app.repository
+        var rollbackTunFd = tunPfd?.fd ?: -1
+        if (lastGood.serviceMode == ServiceMode.VPN && rollbackTunFd < 0) {
+            val pfd = buildTunInterface(
+                lastGood.settings,
+                lastGood.sessionTitle,
+                lastGood.validAllowedPackages,
+                lastGood.tunIpv6Enabled,
+            ) ?: return false
+            tunPfd = pfd
+            rollbackTunFd = pfd.fd
+        }
+        val initialUnderlyingNet = resolvePhysicalInternetNetwork(cm)
+        val initialLinkProperties = initialUnderlyingNet?.let { runCatching { cm?.getLinkProperties(it) }.getOrNull() }
+        val initialSnapshot = initialUnderlyingNet?.let {
+            buildUnderlyingSnapshot(cm, it, initialLinkProperties, lastUnderlyingIpv6).first
+        }
+        if (initialUnderlyingNet != null && lastGood.serviceMode == ServiceMode.VPN) {
+            activeUnderlyingNetwork = initialUnderlyingNet
+            runCatching { setUnderlyingNetworks(arrayOf(initialUnderlyingNet)) }
+        }
+        syncDefaultInterfaceToCore(cm, initialUnderlyingNet, initialLinkProperties)
+        CoreBridge.setDirectIpv6Enabled(lastGood.directIpv6)
+        CoreBridge.setPhysicalDnsServers(
+            initialSnapshot?.handle ?: 0L,
+            initialSnapshot?.dnsServers?.joinToString(",").orEmpty(),
+        )
+        val restoreRes = CoreBridge.start(lastGood.singBoxJson, rollbackTunFd, this, lastGood.activeController)
+        if (restoreRes.isFailure) {
+            return false
+        }
+        // Field-level CAS rollback: revert only runtime fields changed by attemptedSettings
+        // that still hold attemptedSettings's value so independent commits stay intact.
+        repo.settings.update { cur ->
+            var next = cur
+            if (lastGood.settings.overrideJson != attemptedSettings.overrideJson && cur.overrideJson == attemptedSettings.overrideJson) {
+                next = next.copy(overrideJson = lastGood.settings.overrideJson)
+            }
+            if (lastGood.settings.policyGroupsEnabled != attemptedSettings.policyGroupsEnabled && cur.policyGroupsEnabled == attemptedSettings.policyGroupsEnabled) {
+                next = next.copy(policyGroupsEnabled = lastGood.settings.policyGroupsEnabled)
+            }
+            if (lastGood.settings.mixedPort != attemptedSettings.mixedPort && cur.mixedPort == attemptedSettings.mixedPort) {
+                next = next.copy(mixedPort = lastGood.settings.mixedPort)
+            }
+            if (lastGood.settings.externalController != attemptedSettings.externalController && cur.externalController == attemptedSettings.externalController) {
+                next = next.copy(externalController = lastGood.settings.externalController)
+            }
+            next
+        }
+        CoreBridge.setDirectIpv6Enabled(lastGood.directIpv6)
+        controller.applyStartupSelections(lastGood.desiredSelections)
+        val appliedClashOrigin = if (lastGood.activeController.enabled) {
+            ExternalControllerSettings.canonicalPanelOrigin(lastGood.activeController.panelUrl).orEmpty()
+        } else {
+            ""
+        }
+        val nativeDashLive = lastGood.activeController.native.enabled && lastGood.activeController.native.dashboard && lastGood.assetsReady
+        val restoredStatus = ActiveControllerStatus(
+            clashActive = lastGood.activeController.enabled,
+            clashPort = if (lastGood.activeController.enabled) lastGood.activeController.port else 0,
+            clashPanelOrigin = appliedClashOrigin,
+            nativeActive = lastGood.activeController.native.enabled,
+            nativePort = if (lastGood.activeController.native.enabled) lastGood.activeController.native.port else 0,
+            nativeDashboardReady = nativeDashLive,
+            settingsRevision = lastGood.settingsRevision,
+            rejectedRevision = observedSettingsRev,
+            warning = failureMessage,
+        )
+        registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
+        controller.onServiceStarted(lastGood.activeProfileId, lastGood.sessionTitle, restoredStatus)
+        controller.onServiceError(failureMessage)
+        controller.refreshRuntimeGroups()
+        updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
+        startMonitoringLoop(lastGood.activeProfileId)
+        HacBoxTileService.requestTileRefresh(this)
+        return true
     }
 
     private fun buildTunInterface(
@@ -975,6 +1185,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         isCoreDevicePaused.set(false)
         monitorJob?.cancel()
         monitorJob = null
+        lastGoodRuntime = null
         CoreBridge.stop()
         CoreBridge.setPlatform(null)
         runCatching { tunPfd?.close() }

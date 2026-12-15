@@ -16,6 +16,7 @@ import { ProfilesPage } from '@/pages/ProfilesPage'
 import { ProxiesPage } from '@/pages/ProxiesPage'
 import { RoutingPage } from '@/pages/RoutingPage'
 import { SettingsPage } from '@/pages/SettingsPage'
+import { SingBoxDashboardPage } from '@/pages/SingBoxDashboardPage'
 import { ToolsPage } from '@/pages/ToolsPage'
 import { UpdatePage } from '@/pages/UpdatePage'
 import { WinBridgePage } from '@/pages/WinBridgePage'
@@ -157,6 +158,7 @@ export default function App(): React.ReactElement {
     if (subPage === 'routing') return <RoutingPage />
     if (subPage === 'connections') return <ConnectionsPage />
     if (subPage === 'logs') return <LogsPage />
+    if (subPage === 'singbox_dashboard') return <SingBoxDashboardPage />
     if (subPage === 'cloud_sync') return <CloudSyncPage />
     if (subPage === 'updates') return <UpdatePage />
     if (subPage === 'settings') return <SettingsPage />

@@ -6,6 +6,7 @@ import com.hacrubin.hacbox.data.db.HacBoxDatabase
 import com.hacrubin.hacbox.data.prefs.SettingsRepository
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.data.repo.RuleSetManager
+import com.hacrubin.hacbox.data.repo.SingBoxDashboardAssets
 import com.hacrubin.hacbox.data.repo.UpdateCoordinator
 import com.hacrubin.hacbox.data.sync.CloudSyncManager
 import com.hacrubin.hacbox.service.CoreBridge
@@ -57,6 +58,7 @@ class HacBoxApp : Application() {
 
         appScope.launch {
             RuleSetManager.ensureBundledRuleSets(this@HacBoxApp)
+            SingBoxDashboardAssets.ensureInstalled(this@HacBoxApp)
             repository.ensureDefaults()
         }
 

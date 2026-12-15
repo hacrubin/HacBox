@@ -26,6 +26,7 @@ export type TopTab = 'dashboard' | 'proxies' | 'profiles' | 'tools'
 export type ToolDetailKey =
   | 'connections'
   | 'logs'
+  | 'singbox_dashboard'
   | 'routing'
   | 'win_bridge'
   | 'app_proxy'
@@ -52,6 +53,8 @@ export interface ToastItem {
 
 interface AppStoreState {
   ready: boolean
+  coreDisconnected: boolean
+  connectionEpoch: number
   activeTab: TopTab
   subPage: SubPage
   toolsDetail: ToolDetailKey
@@ -112,7 +115,16 @@ interface AppStoreState {
   applySnapshot: (snap: StateSnapshot) => void
   bootstrap: () => Promise<void>
   toggleCore: () => Promise<void>
-  updateSettings: (patch: Partial<AppSettings>, reloadIfRunning?: boolean) => Promise<void>
+  updateSettings: (
+    patch: Partial<AppSettings>,
+    reloadIfRunning?: boolean
+  ) => Promise<{
+    ok: boolean
+    busyPort?: boolean
+    busyKind?: 'clash' | 'native'
+    busyPortNum?: number
+    error?: string
+  }>
   selectProfile: (profileId: number) => Promise<void>
   activateGroup: (groupId: number) => Promise<ProxyProfile | null>
   saveProfile: (profile: ProxyProfile) => Promise<void>
@@ -140,7 +152,7 @@ interface AppStoreState {
   setEgressTargetGroupTag: (tag: string | null) => void
   savePolicyGroup: (group: PolicyGroup) => Promise<void>
   deletePolicyGroup: (id: number) => Promise<void>
-  applyPolicyTemplate: () => Promise<void>
+  applyPolicyTemplate: () => Promise<boolean>
   selectPolicyOutbound: (groupTag: string, targetTag: string, subGroupId?: number) => Promise<void>
   testPolicyGroup: (groupTag: string) => Promise<void>
   refreshRuntimeGroups: () => Promise<void>
@@ -429,6 +441,8 @@ export function resolveActiveGroupId(
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
   ready: false,
+  coreDisconnected: false,
+  connectionEpoch: 0,
   activeTab: 'dashboard',
   subPage: null,
   toolsDetail: 'connections',
@@ -544,6 +558,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     set({
       ready: true,
+      coreDisconnected: false,
+      connectionEpoch,
       settings: snap.settings,
       groups: snap.groups || [],
       profiles: snap.profiles || [],
@@ -594,7 +610,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           const nextCoreSig = `${st.state}:${st.connectedSinceMs || 0}`
           const coreMoved = lastCommittedCoreSig !== null && lastCommittedCoreSig !== nextCoreSig
           lastCommittedCoreSig = nextCoreSig
-          set({ status: st })
+          set({
+            status: st,
+            ...(coreDisconnected ? {} : { coreDisconnected: false, connectionEpoch })
+          })
           if (st.state === 'STOPPED') {
             connectionsReqSeq += 1
             set({ stats: emptyStats, connections: [] })
@@ -673,6 +692,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           snapshotResyncPromise = null
           snapshotResyncNeedsRetry = false
           snapshotGuard.reset()
+          set((prev) => ({
+            coreDisconnected: true,
+            connectionEpoch,
+            status: prev.status
+              ? {
+                  ...prev.status,
+                  activeClashPort: 0,
+                  activeNativePort: 0,
+                  nativeDashboardReady: false
+                }
+              : null
+          }))
           if (!coreDisconnectNotified) {
             coreDisconnectNotified = true
             const detail = (ev.params as { message?: string } | undefined)?.message
@@ -686,6 +717,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           snapshotResyncNeedsRetry = false
           snapshotGuard.reset()
           coreDisconnectNotified = false
+          // Keep coreDisconnected=true in store until the authoritative post-reconnect
+          // snapshot/status lands so embedded surfaces never race ahead of main's guard.
+          set({ connectionEpoch })
           // Actively hydrate the newly connected daemon's full state even if it stays idle.
           void scheduleSnapshotResync(get, connectionEpoch)
           if (logSubscriberCount > 0) {
@@ -776,7 +810,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   updateSettings: async (patch, reloadIfRunning = false) => {
-    if (coreDisconnected) return
+    if (coreDisconnected) return { ok: false, error: 'disconnected' }
     const startEpoch = connectionEpoch
     if (snapshotResyncPromise) {
       await snapshotResyncPromise
@@ -790,30 +824,41 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (!coreDisconnected && startEpoch === connectionEpoch) {
         get().toast('Core state is still syncing, please retry', 'error')
       }
-      return
+      return { ok: false, error: 'syncing' }
     }
     const current = get().settings
-    if (!current) return
+    if (!current) return { ok: false, error: 'missing settings' }
     const merged: AppSettings = { ...current, ...patch }
     set({ settings: merged })
     try {
       if (typeof patch.launchAtLogin === 'boolean') {
         await window.hacbox.setLaunchAtLogin(patch.launchAtLogin)
         if (coreDisconnected || !connectionSnapshotSynced || startEpoch !== connectionEpoch) {
-          return
+          return { ok: false, error: 'disconnected' }
         }
       }
+      const fields = Object.keys(patch).filter((k) => (patch as Record<string, unknown>)[k] !== undefined)
       const snap = await window.hacbox.rpc<StateSnapshot>('settings/update', {
         settings: merged,
+        fields,
         reloadIfRunning
       })
       if (startEpoch === connectionEpoch) {
         get().applySnapshot(snap)
       }
+      return { ok: true }
     } catch (err) {
-      get().toast((err as Error).message, 'error')
+      const message = (err as Error).message || ''
+      const busyMatch = patch.externalController
+        ? message.match(/controller_port_busy:(clash|native):(\d+)/i)
+        : null
+      const busy = Boolean(busyMatch)
+      const busyKind = busyMatch ? (busyMatch[1].toLowerCase() as 'clash' | 'native') : undefined
+      const busyPortNum = busyMatch ? Number(busyMatch[2]) : undefined
+      get().toast(busy ? resolveStrings(current.language).controllerBusy : message, 'error')
       const snap = await window.hacbox.rpc<StateSnapshot>('state/get').catch(() => null)
       if (snap) get().applySnapshot(snap)
+      return { ok: false, busyPort: busy, busyKind, busyPortNum, error: message }
     }
   },
 
@@ -1032,8 +1077,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const lang = get().settings?.language || 'ZH_CN'
       const snap = await window.hacbox.rpc<StateSnapshot>('policy/applyTemplate', { language: lang })
       get().applySnapshot(snap)
+      return true
     } catch (err) {
       get().toast((err as Error).message, 'error')
+      return false
     }
   },
 

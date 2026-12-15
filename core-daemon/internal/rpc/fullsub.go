@@ -791,18 +791,27 @@ func (s *Server) buildActiveRuntimeWithOverrides(
 	coreSettings model.AppSettings,
 	overrideJson string,
 ) (*config.RuntimeBuildOutput, error) {
+	return s.buildRuntimeFromStore(s.store, activeID, coreSettings, overrideJson)
+}
+
+func (s *Server) buildRuntimeFromStore(
+	source *store.Store,
+	activeID int64,
+	coreSettings model.AppSettings,
+	overrideJson string,
+) (*config.RuntimeBuildOutput, error) {
 	activeSubID := coreSettings.SelectedGroupId
 	if activeID > 0 {
-		if p, ok := s.store.GetProfile(activeID); ok && p.GroupID > 0 {
+		if p, ok := source.GetProfile(activeID); ok && p.GroupID > 0 {
 			activeSubID = p.GroupID
 		}
 	}
 	policyMode := coreSettings.PolicyGroupsEnabled
 	var rules []model.RoutingRule
 	if policyMode {
-		rules = s.store.EffectiveRulesForSub(activeSubID)
+		rules = source.EffectiveRulesForSub(activeSubID)
 	} else {
-		rules = s.store.EffectiveRulesForSub(0)
+		rules = source.EffectiveRulesForSub(0)
 	}
 	var reqTags []string
 	for _, r := range rules {
@@ -812,12 +821,12 @@ func (s *Server) buildActiveRuntimeWithOverrides(
 	}
 	rsPaths := s.rules.ResolvePaths(reqTags)
 
-	allProfiles := s.store.Profiles()
+	allProfiles := source.Profiles()
 	// Supply both the active subscription's scoped policy groups (driving PolicyGroupsEnabled
 	// selectors) and all effective subscription policy groups (so cross-subscription routing rules
 	// and chains resolve each node's pg:<tag> detour within that node's own subscription).
-	policyGroups, _ := s.store.EffectivePolicyGroupsForSub(activeSubID)
-	allPolicyGroups := s.store.AllEffectivePolicyGroups()
+	policyGroups, _ := source.EffectivePolicyGroupsForSub(activeSubID)
+	allPolicyGroups := source.AllEffectivePolicyGroups()
 	effSettings := coreSettings
 	if policyMode {
 		effSettings.OverrideJson = overrideJson
@@ -840,7 +849,7 @@ func (s *Server) buildActiveRuntimeWithOverrides(
 	}
 	if policyMode {
 		subHostsJson := ""
-		if grp, ok := s.store.GetGroup(activeSubID); ok && strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
+		if grp, ok := source.GetGroup(activeSubID); ok && strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
 			subHostsJson = grp.HostsJson
 		}
 		if err := config.ApplyOverridesToRuntimeBuild(built, overrideJson, subHostsJson); err != nil {

@@ -163,7 +163,7 @@ fun OverrideScreen(
     allProfiles: List<ProxyProfileEntity>,
     onValidateAndPreview: suspend (overrideJson: String) -> Result<String>,
     onCopyText: (label: String, text: String) -> Unit,
-    onSave: (overrideJson: String) -> Unit,
+    onSave: suspend (overrideJson: String) -> Result<Unit>,
     onBack: () -> Unit,
 ) {
     val surfaces = LocalPrismSurfaces.current
@@ -174,7 +174,9 @@ fun OverrideScreen(
     val stripEmojis = settings.stripGroupEmojis
     val showNodeInject = settings.policyGroupsEnabled
 
-    val initial = remember(settings.overrideJson) {
+    // Initialize form fields once when entering the screen so failed saves or background
+    // settings updates never discard an active user draft.
+    val initial = remember {
         if (settings.overrideJson.isBlank()) {
             OverrideConfigDto()
         } else {
@@ -183,16 +185,17 @@ fun OverrideScreen(
         }
     }
 
-    var enabled by remember(initial) { mutableStateOf(initial.enabled) }
-    var prependText by remember(initial) { mutableStateOf(initial.prependRules.joinToString("\n")) }
-    var appendText by remember(initial) { mutableStateOf(initial.appendRules.joinToString("\n")) }
-    var hostsText by remember(initial) { mutableStateOf(formatHostsLines(initial.hosts)) }
-    var directDns by remember(initial) { mutableStateOf(initial.directDns) }
-    var remoteDns by remember(initial) { mutableStateOf(initial.remoteDns) }
-    var jsonMergePatch by remember(initial) { mutableStateOf(initial.jsonMergePatch) }
-    val appendNodeGroups = remember(initial) {
+    var enabled by remember { mutableStateOf(initial.enabled) }
+    var prependText by remember { mutableStateOf(initial.prependRules.joinToString("\n")) }
+    var appendText by remember { mutableStateOf(initial.appendRules.joinToString("\n")) }
+    var hostsText by remember { mutableStateOf(formatHostsLines(initial.hosts)) }
+    var directDns by remember { mutableStateOf(initial.directDns) }
+    var remoteDns by remember { mutableStateOf(initial.remoteDns) }
+    var jsonMergePatch by remember { mutableStateOf(initial.jsonMergePatch) }
+    val appendNodeGroups = remember {
         mutableStateListOf<GroupNodeAppendDto>().apply { addAll(initial.appendNodeGroups) }
     }
+    var saving by remember { mutableStateOf(false) }
 
     var activeEditor by remember { mutableStateOf<OverrideEditorKind?>(null) }
     var draftText by remember { mutableStateOf("") }
@@ -459,8 +462,17 @@ fun OverrideScreen(
                     contentDescription = if (isEnglish) "Save" else "保存",
                     tint = primary,
                     onClick = {
+                        if (saving) return@PrismTopIconButton
                         HacHaptics.actionConfirm(view)
-                        onSave(buildOverrideJson())
+                        saving = true
+                        val candidateJson = buildOverrideJson()
+                        scope.launch {
+                            try {
+                                onSave(candidateJson)
+                            } finally {
+                                saving = false
+                            }
+                        }
                     },
                 )
             },

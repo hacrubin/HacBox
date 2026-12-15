@@ -11,6 +11,7 @@ export interface DesktopStrings {
   navRouting: string
   navConnections: string
   navLogs: string
+  navSingBoxDashboard: string
   navCloudSync: string
   navUpdates: string
   navSettings: string
@@ -331,6 +332,47 @@ export interface DesktopStrings {
   language: string
   langSystem: string
   mixedPortLabel: string
+  controllerTitle: string
+  controllerPort: string
+  controllerPanel: string
+  controllerNativePanel: string
+  controllerOpen: string
+  controllerSaveAndOpen: string
+  controllerSaveAndCopy: string
+  controllerSavedPendingStart: string
+  controllerSecret: string
+  controllerGenerate: string
+  controllerShow: string
+  controllerHide: string
+  controllerCopy: string
+  controllerCopyAddress: string
+  controllerEmpty: string
+  controllerNone: string
+  controllerOpenError: string
+  controllerPortError: string
+  controllerConflict: string
+  controllerBusy: string
+  controllerUrlError: string
+  controllerSameUrl: string
+  controllerSecretError: string
+  sbDashOffTitle: string
+  sbDashOffDesc: string
+  sbDashStoppedTitle: string
+  sbDashStoppedDesc: string
+  sbDashMissingTitle: string
+  sbDashMissingDesc: string
+  sbDashInactiveTitle: string
+  sbDashInactiveDesc: string
+  sbDashTimeoutDesc: string
+  sbDashLoading: string
+  sbDashRetry: string
+  sbDashOpenSettings: string
+  sbDashConnect: string
+  sbDashReload: string
+  sbDashOpenBrowser: string
+  sbDashRunningTag: string
+  sbDashDegradedTag: string
+  sbDashStoppedTag: string
   mixedPortSub: string
   allowLanLabel: string
   allowLanSub: string
@@ -410,6 +452,7 @@ const ZH_CN: DesktopStrings = {
   navRouting: '分流规则',
   navConnections: '活跃连接',
   navLogs: '内核日志',
+  navSingBoxDashboard: 'sing-box 仪表板',
   navCloudSync: '云端同步',
   navUpdates: '检查更新',
   navSettings: '设置',
@@ -720,6 +763,47 @@ const ZH_CN: DesktopStrings = {
   language: '语言',
   langSystem: '跟随系统',
   mixedPortLabel: '混合端口',
+  controllerTitle: '外部控制',
+  controllerPort: '控制端口',
+  controllerPanel: '面板网址',
+  controllerNativePanel: '内嵌仪表板',
+  controllerOpen: '打开',
+  controllerSaveAndOpen: '保存并打开',
+  controllerSaveAndCopy: '保存并复制',
+  controllerSavedPendingStart: '已保存，启动核心后生效',
+  controllerSecret: '访问密钥',
+  controllerGenerate: '随机生成',
+  controllerShow: '显示',
+  controllerHide: '隐藏',
+  controllerCopy: '复制',
+  controllerCopyAddress: '复制地址',
+  controllerEmpty: '未设置',
+  controllerNone: '不使用',
+  controllerOpenError: '无法打开面板',
+  controllerPortError: '请输入 1024 至 65535 之间的端口',
+  controllerConflict: '两个 API 和混合端口需使用不同端口',
+  controllerBusy: '端口不可用，请更换端口',
+  controllerUrlError: '请输入 HTTPS 网址或本机 HTTP 网址',
+  controllerSameUrl: '请填写面板网址，不能使用控制端口',
+  controllerSecretError: '请输入 8 至 128 位可见英文字符、数字或符号，不含空格',
+  sbDashOffTitle: 'sing-box 仪表板未启用',
+  sbDashOffDesc: '前往设置开启 sing-box API 与内嵌仪表板即可查看实时流量、连接与日志。',
+  sbDashStoppedTitle: '内核未运行',
+  sbDashStoppedDesc: '启动代理连接后，即可自动连接本地 sing-box 仪表板。',
+  sbDashMissingTitle: '未找到仪表板资源',
+  sbDashMissingDesc: '当前构建未内置仪表板静态文件，或本地解包资源不完整。',
+  sbDashInactiveTitle: 'sing-box API 未生效',
+  sbDashInactiveDesc: '当前核心未在配置端口上提供本机 sing-box 仪表板，为保护访问密钥已暂停自动连接。',
+  sbDashTimeoutDesc: '仪表板页面未完成初始化，可能缺少静态脚本资源，请重试或重新安装应用。',
+  sbDashLoading: '正在连接 sing-box 仪表板…',
+  sbDashRetry: '重试',
+  sbDashOpenSettings: '前往设置',
+  sbDashConnect: '启动连接',
+  sbDashReload: '刷新仪表板',
+  sbDashOpenBrowser: '在浏览器打开',
+  sbDashRunningTag: '已连接',
+  sbDashDegradedTag: '未生效',
+  sbDashStoppedTag: '未启动',
   mixedPortSub: '',
   allowLanLabel: '允许局域网连接',
   allowLanSub: '',
@@ -769,6 +853,47 @@ const ZH_CN: DesktopStrings = {
 
 const ZH_TW: DesktopStrings = {
   ...ZH_CN,
+  controllerTitle: '外部控制',
+  controllerPort: '控制連接埠',
+  controllerPanel: '面板網址',
+  controllerNativePanel: '內嵌儀表板',
+  controllerOpen: '開啟',
+  controllerSaveAndOpen: '儲存並開啟',
+  controllerSaveAndCopy: '儲存並複製',
+  controllerSavedPendingStart: '已儲存，啟動核心後生效',
+  controllerSecret: '存取金鑰',
+  controllerGenerate: '隨機產生',
+  controllerShow: '顯示',
+  controllerHide: '隱藏',
+  controllerCopy: '複製',
+  controllerCopyAddress: '複製位址',
+  controllerEmpty: '未設定',
+  controllerNone: '不使用',
+  controllerOpenError: '無法開啟面板',
+  controllerPortError: '請輸入 1024 至 65535 之間的連接埠',
+  controllerConflict: '兩個 API 和混合連接埠需使用不同連接埠',
+  controllerBusy: '連接埠無法使用，請更換連接埠',
+  controllerUrlError: '請輸入 HTTPS 網址或本機 HTTP 網址',
+  controllerSameUrl: '請填入面板網址，不能使用控制連接埠',
+  controllerSecretError: '請輸入 8 至 128 個可見英文字元、數字或符號，不含空白',
+  sbDashOffTitle: 'sing-box 儀表板未啟用',
+  sbDashOffDesc: '前往設定開啟 sing-box API 與內嵌儀表板即可查看即時流量、連線與日誌。',
+  sbDashStoppedTitle: '核心未執行',
+  sbDashStoppedDesc: '啟動代理連線後，即可自動連接本機 sing-box 儀表板。',
+  sbDashMissingTitle: '找不到儀表板資源',
+  sbDashMissingDesc: '目前版本未內建儀表板靜態檔，或本機解包資源不完整。',
+  sbDashInactiveTitle: 'sing-box API 未生效',
+  sbDashInactiveDesc: '目前核心未在設定連接埠上提供本機 sing-box 儀表板，為保護存取金鑰已暫停自動連線。',
+  sbDashTimeoutDesc: '儀表板頁面未完成初始化，可能缺少靜態腳本資源，請重試或重新安裝應用程式。',
+  sbDashLoading: '正在連線 sing-box 儀表板…',
+  sbDashRetry: '重試',
+  sbDashOpenSettings: '前往設定',
+  sbDashConnect: '啟動連線',
+  sbDashReload: '重新整理儀表板',
+  sbDashOpenBrowser: '在瀏覽器開啟',
+  sbDashRunningTag: '已連線',
+  sbDashDegradedTag: '未生效',
+  sbDashStoppedTag: '未啟動',
   navDashboard: '儀表板',
   navProxies: '代理節點',
   navProfiles: '訂閱設定',
@@ -778,6 +903,7 @@ const ZH_TW: DesktopStrings = {
   navRouting: '分流規則',
   navConnections: '活躍連線',
   navLogs: '核心日誌',
+  navSingBoxDashboard: 'sing-box 儀表板',
   navCloudSync: '雲端同步',
   navUpdates: '檢查更新',
   navSettings: '設定',
@@ -873,6 +999,7 @@ const EN: DesktopStrings = {
   navRouting: 'Routing',
   navConnections: 'Connections',
   navLogs: 'Logs',
+  navSingBoxDashboard: 'sing-box Dashboard',
   navCloudSync: 'Cloud Sync',
   navUpdates: 'Updates',
   navSettings: 'Settings',
@@ -1183,6 +1310,47 @@ const EN: DesktopStrings = {
   language: 'Language',
   langSystem: 'System',
   mixedPortLabel: 'Mixed Port',
+  controllerTitle: 'External control',
+  controllerPort: 'Control port',
+  controllerPanel: 'Panel URL',
+  controllerNativePanel: 'Embedded dashboard',
+  controllerOpen: 'Open',
+  controllerSaveAndOpen: 'Save & Open',
+  controllerSaveAndCopy: 'Save & Copy',
+  controllerSavedPendingStart: 'Saved. Takes effect after starting core.',
+  controllerSecret: 'Access secret',
+  controllerGenerate: 'Generate',
+  controllerShow: 'Show',
+  controllerHide: 'Hide',
+  controllerCopy: 'Copy',
+  controllerCopyAddress: 'Copy address',
+  controllerEmpty: 'Not set',
+  controllerNone: 'None',
+  controllerOpenError: 'Could not open dashboard',
+  controllerPortError: 'Enter a port from 1024 to 65535',
+  controllerConflict: 'Use separate ports for both APIs and the mixed proxy',
+  controllerBusy: 'Port unavailable. Choose another port',
+  controllerUrlError: 'Enter an HTTPS URL or a local HTTP URL',
+  controllerSameUrl: 'Enter the panel URL, not the API address',
+  controllerSecretError: 'Use 8–128 printable ASCII characters without spaces',
+  sbDashOffTitle: 'sing-box Dashboard Disabled',
+  sbDashOffDesc: 'Enable sing-box API and Embedded Dashboard in Settings to inspect live traffic, connections, and logs.',
+  sbDashStoppedTitle: 'Core Stopped',
+  sbDashStoppedDesc: 'Start the proxy connection to load the local sing-box Dashboard.',
+  sbDashMissingTitle: 'Dashboard Bundle Unavailable',
+  sbDashMissingDesc: 'The bundled sing-box Dashboard assets are missing or incomplete.',
+  sbDashInactiveTitle: 'sing-box API Inactive',
+  sbDashInactiveDesc: 'The running core is not serving the local sing-box Dashboard on the configured port. Auto-connect is paused to protect your secret.',
+  sbDashTimeoutDesc: 'The dashboard did not finish rendering, likely due to missing static script assets.',
+  sbDashLoading: 'Connecting to sing-box Dashboard…',
+  sbDashRetry: 'Retry',
+  sbDashOpenSettings: 'Open Settings',
+  sbDashConnect: 'Connect',
+  sbDashReload: 'Reload Dashboard',
+  sbDashOpenBrowser: 'Open in Browser',
+  sbDashRunningTag: 'Live',
+  sbDashDegradedTag: 'Inactive',
+  sbDashStoppedTag: 'Stopped',
   mixedPortSub: '',
   allowLanLabel: 'Allow LAN',
   allowLanSub: '',

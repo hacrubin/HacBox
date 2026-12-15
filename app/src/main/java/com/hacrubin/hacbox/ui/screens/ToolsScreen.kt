@@ -25,7 +25,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
+import com.hacrubin.hacbox.data.model.ActiveControllerStatus
 import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.PrismFloatingHeader
 import com.hacrubin.hacbox.ui.components.PrismGroupedCard
@@ -45,12 +47,15 @@ fun ToolsScreen(
     logCountFlow: StateFlow<Int>,
     rulesFlow: StateFlow<List<RoutingRuleEntity>>,
     settings: AppSettings,
+    coreState: CoreState = CoreState.STOPPED,
+    activeControllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
     coreVersion: String,
     hazeState: HazeState = remember { HazeState() },
     hazeSourceKey: Any? = "tab_tools",
     isActiveTab: Boolean = true,
     onOpenConnections: () -> Unit,
     onOpenLogs: () -> Unit,
+    onOpenSingBoxDashboard: () -> Unit = {},
     onOpenRouting: () -> Unit,
     onOpenAppProxy: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -99,11 +104,21 @@ fun ToolsScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
             item(key = "diagnostics") {
+                val nativePort = settings.externalController.native.port
+                val nativeLive = coreState == CoreState.RUNNING &&
+                    activeControllerStatus.nativeActive &&
+                    activeControllerStatus.nativeDashboardReady &&
+                    activeControllerStatus.nativePort == nativePort
                 LiveDiagnosticsCard(
                     activeConnectionCountFlow = activeConnectionCountFlow,
                     logCountFlow = logCountFlow,
+                    showSingBoxDashboard = settings.externalController.native.enabled &&
+                        settings.externalController.native.dashboard,
+                    isCoreRunning = coreState == CoreState.RUNNING,
+                    isSingBoxDashboardLive = nativeLive,
                     onOpenConnections = onOpenConnections,
                     onOpenLogs = onOpenLogs,
+                    onOpenSingBoxDashboard = onOpenSingBoxDashboard,
                 )
             }
 
@@ -195,8 +210,12 @@ fun ToolsScreen(
 private fun LiveDiagnosticsCard(
     activeConnectionCountFlow: StateFlow<Int>,
     logCountFlow: StateFlow<Int>,
+    showSingBoxDashboard: Boolean,
+    isCoreRunning: Boolean,
+    isSingBoxDashboardLive: Boolean,
     onOpenConnections: () -> Unit,
     onOpenLogs: () -> Unit,
+    onOpenSingBoxDashboard: () -> Unit,
 ) {
     val strings = LocalStrings.current
     val activeConnectionCount by activeConnectionCountFlow.collectAsStateWithLifecycle()
@@ -216,5 +235,18 @@ private fun LiveDiagnosticsCard(
             valueText = strings.coreLogsSub(logCount),
             onClick = onOpenLogs,
         )
+        if (showSingBoxDashboard) {
+            PrismHairlineDivider(startIndent = 52.dp)
+            PrismSettingRow(
+                title = strings.singBoxDashboardTitle,
+                glyph = HacGlyph.Dashboard,
+                valueText = when {
+                    !isCoreRunning -> strings.sbDashStoppedTag
+                    isSingBoxDashboardLive -> strings.sbDashRunningTag
+                    else -> strings.sbDashDegradedTag
+                },
+                onClick = onOpenSingBoxDashboard,
+            )
+        }
     }
 }

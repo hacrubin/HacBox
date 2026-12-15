@@ -7,6 +7,7 @@ import { ConnectionsPage } from '@/pages/ConnectionsPage'
 import { LogsPage } from '@/pages/LogsPage'
 import { RoutingPage } from '@/pages/RoutingPage'
 import { SettingsPage } from '@/pages/SettingsPage'
+import { SingBoxDashboardPage } from '@/pages/SingBoxDashboardPage'
 import { UpdatePage } from '@/pages/UpdatePage'
 import { WinBridgePage } from '@/pages/WinBridgePage'
 import { PrismPageShell, PrismSplitWorkspace } from '@/prism/PrismLayout'
@@ -24,6 +25,7 @@ export const ToolsPage: React.FC = () => {
   const stats = useAppStore((s) => s.stats)
   const logCount = useAppStore((s) => s.logCount)
   const status = useAppStore((s) => s.status)
+  const coreDisconnected = useAppStore((s) => s.coreDisconnected)
   const meta = useAppStore((s) => s.meta)
   const updateState = useAppStore((s) => s.updateState)
   const toolsDetail = useAppStore((s) => s.toolsDetail)
@@ -71,6 +73,8 @@ export const ToolsPage: React.FC = () => {
     switch (toolsDetail) {
       case 'logs':
         return <LogsPage embedded />
+      case 'singbox_dashboard':
+        return <SingBoxDashboardPage embedded />
       case 'routing':
         return <RoutingPage embedded />
       case 'win_bridge':
@@ -107,6 +111,16 @@ export const ToolsPage: React.FC = () => {
             onClick?: () => void
           }
 
+          const nativeDashboardEnabled = Boolean(
+            settings?.externalController?.native?.enabled && settings?.externalController?.native?.dashboard
+          )
+          const nativePort = settings?.externalController?.native?.port || 9091
+          const nativeLive = Boolean(
+            !coreDisconnected &&
+              status?.state === 'RUNNING' &&
+              status?.nativeDashboardReady &&
+              status?.activeNativePort === nativePort
+          )
           const diagRows: RailRow[] = [
             {
               id: 'connections',
@@ -123,7 +137,24 @@ export const ToolsPage: React.FC = () => {
               valueText: `${logCount}`,
               selected: isSplit && toolsDetail === 'logs',
               onClick: () => handleSelect('logs', isSplit)
-            }
+            },
+            ...(nativeDashboardEnabled
+              ? [
+                  {
+                    id: 'singbox_dashboard',
+                    glyph: 'Dashboard' as HacGlyph,
+                    title: strings.navSingBoxDashboard,
+                    valueText:
+                      status?.state !== 'RUNNING'
+                        ? strings.sbDashStoppedTag
+                        : nativeLive
+                          ? strings.sbDashRunningTag
+                          : strings.sbDashDegradedTag,
+                    selected: isSplit && toolsDetail === 'singbox_dashboard',
+                    onClick: () => handleSelect('singbox_dashboard', isSplit)
+                  }
+                ]
+              : [])
           ]
 
           const configRows: RailRow[] = [

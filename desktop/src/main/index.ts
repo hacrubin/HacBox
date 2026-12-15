@@ -1,13 +1,14 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { app, BrowserWindow, nativeTheme, powerMonitor } from 'electron'
+import { app, BrowserWindow, nativeTheme, powerMonitor, shell } from 'electron'
 import { CoreClient } from './core-client'
 import { getAppVersion } from './app-version'
 import { registerIpcHandlers } from './ipc'
 import { UserSessionSysProxy } from './sysproxy'
 import { TrayController } from './tray'
 import { DesktopUpdater } from './updater'
-import type { StateSnapshot } from '../shared/types'
+import type { CoreStatus, StateSnapshot } from '../shared/types'
+import { SnapshotVersionGuard } from '../shared/types'
 
 app.setName('HacBox')
 if (process.platform === 'win32') {
@@ -19,6 +20,41 @@ let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null
 let isQuitting = false
 let quitCleanupStarted = false
 let closeToTray = true
+
+const DASHBOARD_PARTITION = 'singbox-dashboard'
+const dashboardStatusGuard = new SnapshotVersionGuard()
+let liveNativeDashboardPort = 0
+
+function syncLiveDashboardStatus(status: CoreStatus | null | undefined): void {
+  if (!status || !dashboardStatusGuard.acceptStatus(status)) return
+  if (
+    status.state === 'RUNNING' &&
+    status.nativeDashboardReady === true &&
+    typeof status.activeNativePort === 'number' &&
+    status.activeNativePort >= 1024 &&
+    status.activeNativePort <= 65535
+  ) {
+    liveNativeDashboardPort = status.activeNativePort
+  } else {
+    liveNativeDashboardPort = 0
+  }
+}
+
+function isAllowedDashboardUrl(raw: string, allowBlank = false): boolean {
+  if (allowBlank && raw === 'about:blank') return true
+  if (liveNativeDashboardPort <= 0) return false
+  try {
+    const parsed = new URL(raw)
+    return (
+      parsed.protocol === 'http:' &&
+      parsed.hostname === '127.0.0.1' &&
+      parsed.port === String(liveNativeDashboardPort) &&
+      (parsed.pathname === '/dashboard' || parsed.pathname.startsWith('/dashboard/'))
+    )
+  } catch {
+    return false
+  }
+}
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
@@ -94,7 +130,21 @@ function createWindow(): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      webviewTag: true,
       backgroundThrottling: true
+    }
+  })
+
+  // Restrict embedded <webview> strictly to the live core-verified sing-box dashboard origin
+  // in an in-memory (non-persistent) partition with full sandbox isolation.
+  win.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload
+    webPreferences.nodeIntegration = false
+    webPreferences.contextIsolation = true
+    webPreferences.sandbox = true
+    webPreferences.webSecurity = true
+    if (params.partition !== DASHBOARD_PARTITION || !isAllowedDashboardUrl(params.src || '', false)) {
+      event.preventDefault()
     }
   })
 
@@ -138,6 +188,29 @@ function createWindow(): BrowserWindow {
   return win
 }
 
+app.on('web-contents-created', (_event, contents) => {
+  if (contents.getType() !== 'webview') return
+  contents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url)
+    }
+    return { action: 'deny' }
+  })
+  contents.on('will-navigate', (event, url) => {
+    if (!isAllowedDashboardUrl(url, true)) {
+      event.preventDefault()
+      if (/^https:\/\//i.test(url)) {
+        void shell.openExternal(url)
+      }
+    }
+  })
+  contents.on('will-redirect', (event, url) => {
+    if (!isAllowedDashboardUrl(url, false)) {
+      event.preventDefault()
+    }
+  })
+})
+
 app.on('second-instance', () => {
   if (mainWindow) {
     if (mainWindow.isMinimized()) mainWindow.restore()
@@ -162,18 +235,38 @@ app.whenReady().then(async () => {
     }
   )
 
-  registerIpcHandlers(core, () => mainWindow, tray, updater)
+  registerIpcHandlers(
+    core,
+    () => mainWindow,
+    tray,
+    updater,
+    (snap) => {
+      syncLiveDashboardStatus(snap.status)
+    },
+    () => {
+      dashboardStatusGuard.reset()
+      liveNativeDashboardPort = 0
+    }
+  )
   tray.init()
 
   core.on('event', (ev: { method: string; params: unknown }) => {
-    if (ev.method === 'event/coreDisconnected' || ev.method === 'event/coreReconnected') {
+    if (ev.method === 'event/coreDisconnected') {
       tray.resetSnapshotGuard()
+      dashboardStatusGuard.reset()
+      liveNativeDashboardPort = 0
+    } else if (ev.method === 'event/coreReconnected') {
+      tray.resetSnapshotGuard()
+      dashboardStatusGuard.reset()
     }
     if (ev.method === 'event/coreState') {
-      tray.observeStatusVersion(ev.params as StateSnapshot['status'])
+      const status = ev.params as CoreStatus
+      tray.observeStatusVersion(status)
+      syncLiveDashboardStatus(status)
     }
     if (ev.method === 'event/stateSync' && ev.params && typeof ev.params === 'object') {
       const snap = ev.params as StateSnapshot
+      syncLiveDashboardStatus(snap.status)
       if (tray.updateState(snap)) {
         closeToTray = snap.settings.closeToTray
       }
@@ -183,6 +276,7 @@ app.whenReady().then(async () => {
       void core
         .call<StateSnapshot>('state/get')
         .then((snap) => {
+          syncLiveDashboardStatus(snap.status)
           if (tray.updateState(snap)) {
             closeToTray = snap.settings.closeToTray
             if (forceProxyResync) {
@@ -220,6 +314,7 @@ app.whenReady().then(async () => {
       await core.call('core/powerEvent', { event: 'resume', source: 'electron' }, 5000).catch(() => undefined)
       try {
         const snap = await core.call<StateSnapshot>('state/get', {}, 4000)
+        syncLiveDashboardStatus(snap.status)
         if (tray.updateState(snap)) {
           closeToTray = snap.settings.closeToTray
           sysProxy.forceResync(snap)
@@ -240,6 +335,7 @@ app.whenReady().then(async () => {
   try {
     await core.connect()
     const snap = await core.call<StateSnapshot>('state/get')
+    syncLiveDashboardStatus(snap.status)
     closeToTray = snap.settings.closeToTray
     startMinimized = snap.settings.startMinimized
     syncWindowThemeBg(mainWindow, snap.settings.themeMode, snap.settings.pureBlackDark)

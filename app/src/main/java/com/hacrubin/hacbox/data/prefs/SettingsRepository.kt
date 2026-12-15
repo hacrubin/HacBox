@@ -2,6 +2,7 @@ package com.hacrubin.hacbox.data.prefs
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -14,15 +15,19 @@ import com.hacrubin.hacbox.data.model.AppLanguage
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.CloudSyncProvider
 import com.hacrubin.hacbox.data.model.DomainStrategyOption
+import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.model.Ipv6Mode
+import com.hacrubin.hacbox.data.model.NativeApiSettings
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxySortMode
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import com.hacrubin.hacbox.data.model.ServiceMode
 import com.hacrubin.hacbox.data.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private val Context.hacBoxDataStore: DataStore<Preferences> by preferencesDataStore(name = "hacbox_settings")
 
@@ -32,6 +37,14 @@ class SettingsRepository(private val context: Context) {
         val OUTBOUND_MODE = stringPreferencesKey("outbound_mode")
         val SERVICE_MODE = stringPreferencesKey("service_mode")
         val MIXED_PORT = intPreferencesKey("mixed_port")
+        val CONTROLLER_ENABLED = booleanPreferencesKey("controller_enabled")
+        val CONTROLLER_PORT = intPreferencesKey("controller_port")
+        val CONTROLLER_SECRET = stringPreferencesKey("controller_secret")
+        val CONTROLLER_PANEL_URL = stringPreferencesKey("controller_panel_url")
+        val NATIVE_API_ENABLED = booleanPreferencesKey("native_api_enabled")
+        val NATIVE_API_PORT = intPreferencesKey("native_api_port")
+        val NATIVE_API_SECRET = stringPreferencesKey("native_api_secret")
+        val NATIVE_API_DASHBOARD = booleanPreferencesKey("native_api_dashboard")
         val APPEND_HTTP_PROXY = booleanPreferencesKey("append_http_proxy")
         val ALLOW_LAN = booleanPreferencesKey("allow_lan")
         val STRICT_ROUTE = booleanPreferencesKey("strict_route")
@@ -92,7 +105,25 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    val settingsFlow: Flow<AppSettings> = context.hacBoxDataStore.data.map { prefs ->
+    // Auto Backup must not transfer local listeners or credentials to another device.
+    // DataStore allows only one active instance for a given file in this process.
+    private companion object {
+        val updateMutex = Mutex()
+        private var localControllers: DataStore<Preferences>? = null
+
+        @Synchronized
+        fun controllerStore(context: Context): DataStore<Preferences> {
+            val file = context.noBackupFilesDir.resolve("external_controller.preferences_pb")
+            return localControllers ?: PreferenceDataStoreFactory.create { file }.also { localControllers = it }
+        }
+    }
+
+    private val controllerStore = controllerStore(context)
+
+    val settingsFlow: Flow<AppSettings> = combine(
+        context.hacBoxDataStore.data,
+        controllerStore.data,
+    ) { prefs, controller ->
         AppSettings(
             outboundMode = prefs[Keys.OUTBOUND_MODE]
                 ?.let { runCatching { OutboundMode.valueOf(it) }.getOrNull() }
@@ -101,6 +132,18 @@ class SettingsRepository(private val context: Context) {
                 ?.let { runCatching { ServiceMode.valueOf(it) }.getOrNull() }
                 ?: ServiceMode.VPN,
             mixedPort = prefs[Keys.MIXED_PORT] ?: 2080,
+            externalController = ExternalControllerSettings(
+                enabled = controller[Keys.CONTROLLER_ENABLED] ?: false,
+                port = controller[Keys.CONTROLLER_PORT] ?: 9090,
+                secret = controller[Keys.CONTROLLER_SECRET].orEmpty(),
+                panelUrl = controller[Keys.CONTROLLER_PANEL_URL] ?: ExternalControllerSettings.DEFAULT_PANEL,
+                native = NativeApiSettings(
+                    enabled = controller[Keys.NATIVE_API_ENABLED] ?: false,
+                    port = controller[Keys.NATIVE_API_PORT] ?: 9091,
+                    secret = controller[Keys.NATIVE_API_SECRET].orEmpty(),
+                    dashboard = controller[Keys.NATIVE_API_DASHBOARD] ?: true,
+                ),
+            ),
             appendHttpProxy = prefs[Keys.APPEND_HTTP_PROXY] ?: false,
             allowLan = prefs[Keys.ALLOW_LAN] ?: false,
             strictRoute = prefs[Keys.STRICT_ROUTE] ?: true,
@@ -184,8 +227,23 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun current(): AppSettings = settingsFlow.first()
 
-    suspend fun update(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(current())
+    suspend fun update(transform: (AppSettings) -> AppSettings): Unit = updateMutex.withLock {
+        val previous = current()
+        val updated = transform(previous)
+        val controller = updated.externalController
+        if (controller != previous.externalController) {
+            controllerStore.edit { prefs ->
+                prefs[Keys.CONTROLLER_ENABLED] = controller.enabled
+                prefs[Keys.CONTROLLER_PORT] = controller.port
+                prefs[Keys.CONTROLLER_SECRET] = controller.secret
+                prefs[Keys.CONTROLLER_PANEL_URL] = controller.panelUrl
+                prefs[Keys.NATIVE_API_ENABLED] = controller.native.enabled
+                prefs[Keys.NATIVE_API_PORT] = controller.native.port
+                prefs[Keys.NATIVE_API_SECRET] = controller.native.secret
+                prefs[Keys.NATIVE_API_DASHBOARD] = controller.native.dashboard
+            }
+            if (previous.copy(externalController = controller) == updated) return@withLock
+        }
         context.hacBoxDataStore.edit { prefs ->
             prefs[Keys.OUTBOUND_MODE] = updated.outboundMode.name
             prefs[Keys.SERVICE_MODE] = updated.serviceMode.name

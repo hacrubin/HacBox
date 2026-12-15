@@ -54,7 +54,7 @@ pushd "${LIBCORE_DIR}" >/dev/null
 if [[ "${SKIP_GO_MOD_TIDY:-0}" != "1" ]]; then
   go mod tidy
 fi
-gomobile bind \
+go run ../scripts/with_clash_names.go gomobile bind \
   -v \
   -androidapi 26 \
   -target "${TARGET}" \

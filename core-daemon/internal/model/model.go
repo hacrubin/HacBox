@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"time"
+
+	"github.com/hacrubin/hacbox/core-shared/controller"
+)
 
 type ProxyProtocol string
 
@@ -345,6 +349,8 @@ type AppSettings struct {
 	WebdavUrl              string          `json:"webdavUrl"`
 	WebdavUsername         string          `json:"webdavUsername"`
 	WebdavPassword         string          `json:"webdavPassword"`
+
+	ExternalController controller.Settings `json:"externalController"`
 }
 
 func DefaultAppSettings() AppSettings {
@@ -353,6 +359,7 @@ func DefaultAppSettings() AppSettings {
 		SystemProxyEnabled:   true,
 		TunEnabled:           false,
 		MixedPort:            2080,
+		ExternalController:   controller.Defaults(),
 		AllowLan:             false,
 		StrictRoute:          true,
 		Ipv6Mode:             "ENABLE",
@@ -419,23 +426,27 @@ const (
 )
 
 type CoreStatus struct {
-	State              CoreState      `json:"state"`
-	StatusRevision     uint64         `json:"statusRevision"`
-	ServerInstanceId   string         `json:"serverInstanceId,omitempty"`
-	ActiveProfileId    int64          `json:"activeProfileId"`
-	ActiveProfileName  string         `json:"activeProfileName"`
-	ConnectedSinceMs   int64          `json:"connectedSinceMs"`
-	SystemProxyActive  bool           `json:"systemProxyActive"`
-	TunActive          bool           `json:"tunActive"`
-	WinBridgeActive    bool           `json:"winBridgeActive"`
-	WinBridgeState     WinBridgeState `json:"winBridgeState"`
-	WinBridgeMessage   string         `json:"winBridgeMessage,omitempty"`
-	MixedPort          int            `json:"mixedPort"`
-	LastError          string         `json:"lastError,omitempty"`
-	CoreVersion        string         `json:"coreVersion"`
-	SingBoxVersion     string         `json:"singBoxVersion"`
-	RunningAsService   bool           `json:"runningAsService"`
-	PrivilegeAvailable bool           `json:"privilegeAvailable"`
+	State                CoreState      `json:"state"`
+	StatusRevision       uint64         `json:"statusRevision"`
+	ServerInstanceId     string         `json:"serverInstanceId,omitempty"`
+	ActiveProfileId      int64          `json:"activeProfileId"`
+	ActiveProfileName    string         `json:"activeProfileName"`
+	ConnectedSinceMs     int64          `json:"connectedSinceMs"`
+	SystemProxyActive    bool           `json:"systemProxyActive"`
+	TunActive            bool           `json:"tunActive"`
+	WinBridgeActive      bool           `json:"winBridgeActive"`
+	WinBridgeState       WinBridgeState `json:"winBridgeState"`
+	WinBridgeMessage     string         `json:"winBridgeMessage,omitempty"`
+	MixedPort            int            `json:"mixedPort"`
+	LastError            string         `json:"lastError,omitempty"`
+	CoreVersion          string         `json:"coreVersion"`
+	SingBoxVersion       string         `json:"singBoxVersion"`
+	RunningAsService     bool           `json:"runningAsService"`
+	PrivilegeAvailable   bool           `json:"privilegeAvailable"`
+	ActiveClashPort      int            `json:"activeClashPort,omitempty"`
+	ActiveNativePort     int            `json:"activeNativePort,omitempty"`
+	NativeDashboardReady bool           `json:"nativeDashboardReady,omitempty"`
+	ControllerEpoch      uint64         `json:"controllerEpoch,omitempty"`
 }
 
 type CoreStatsSnapshot struct {
