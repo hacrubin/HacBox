@@ -17,9 +17,10 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { app, session, type BrowserWindow } from 'electron'
+import { app, type BrowserWindow } from 'electron'
 import { getAppVersion } from './app-version'
 import type { CoreClient } from './core-client'
+import { fetchUpdateMetadata, fetchUpdateResource, withUpdateDeadline } from './update-network'
 import type {
   DesktopReleaseInfo,
   DesktopUpdateState,
@@ -59,6 +60,36 @@ interface DesktopReleaseMetaJson {
   assets?: Record<string, { name?: string; size?: number; sha256?: string }>
 }
 
+function decodeReleases(text: string): RawGitHubRelease[] {
+  let releases: RawGitHubRelease[]
+  try {
+    releases = JSON.parse(text)
+  } catch {
+    // A proxy or captive portal can return HTML with a successful HTTP status.
+    throw new Error('GitHub Releases 响应格式无效')
+  }
+  if (!Array.isArray(releases)) throw new Error('GitHub Releases 响应格式无效')
+  for (const release of releases) {
+    if (release?.draft === true) continue
+    if (typeof release?.tag_name !== 'string' || !release.tag_name.trim()) {
+      throw new Error('GitHub Releases 缺少版本号')
+    }
+    const assets = release.assets ?? []
+    if (!Array.isArray(assets)) throw new Error('GitHub Releases 资源信息不完整')
+    for (const asset of assets) {
+      if (
+        typeof asset?.name !== 'string' ||
+        !asset.name.trim() ||
+        typeof asset.browser_download_url !== 'string' ||
+        !asset.browser_download_url.trim()
+      ) {
+        throw new Error('GitHub Releases 资源信息不完整')
+      }
+    }
+  }
+  return releases
+}
+
 function classifyDesktopAssetKey(name: string): string {
   const lower = String(name || '').toLowerCase()
   if (lower.includes('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi'
@@ -83,7 +114,8 @@ function parseSha256ForAsset(text: string, targetName: string): string {
   for (const line of text.split(/\r?\n/)) {
     const m = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/)
     if (!m) continue
-    if (!targetName || m[2].trim().toLowerCase().endsWith(targetName.toLowerCase())) {
+    const file = m[2].trim().split(/[\\/]/).pop()
+    if (!targetName || file?.toLowerCase() === targetName.toLowerCase()) {
       return m[1].toLowerCase()
     }
   }
@@ -405,6 +437,8 @@ export class DesktopUpdater {
   private readonly statePath: string
   private state: DesktopUpdateState
   private abortController: AbortController | null = null
+  private checking: Promise<DesktopUpdateState> | null = null
+  private downloading: Promise<DesktopUpdateState> | null = null
 
   constructor(
     private readonly core: CoreClient,
@@ -530,42 +564,16 @@ export class DesktopUpdater {
     init: RequestInit,
     proxyPort: number
   ): Promise<{ res: Response; viaProxy: boolean }> {
-    const trySession = async (useProxy: boolean): Promise<Response> => {
-      const partName = useProxy ? 'hacbox-updater-proxy' : 'hacbox-updater-direct'
-      const ses = session.fromPartition(partName, { cache: false })
-      if (useProxy && proxyPort > 0) {
-        await ses.setProxy({ proxyRules: `http://127.0.0.1:${proxyPort}` })
-      } else {
-        await ses.setProxy({ mode: 'direct' })
-      }
-      return ses.fetch(url, init)
-    }
-
     if (proxyPort > 0) {
       try {
-        const res = await trySession(true)
-        if (res.status < 500) return { res, viaProxy: true }
-      } catch {
-        // fallback to direct
+        const res = await fetchUpdateResource(url, init, proxyPort)
+        if (res.ok || res.status === 416) return { res, viaProxy: true }
+        void res.body?.cancel().catch(() => undefined)
+      } catch (error) {
+        if (init.signal?.aborted) throw error
       }
     }
-    return { res: await trySession(false), viaProxy: false }
-  }
-
-  private async fetchOptionalText(url: string, proxyPort: number): Promise<string> {
-    try {
-      const { res } = await this.fetchWithFallback(
-        url,
-        {
-          method: 'GET',
-          headers: { 'User-Agent': `HacBox-Desktop-Updater/${getAppVersion()}` }
-        },
-        proxyPort
-      )
-      return res.ok ? await res.text() : ''
-    } catch {
-      return ''
-    }
+    return { res: await fetchUpdateResource(url, init, 0), viaProxy: false }
   }
 
   private selectAssets(assets?: Record<string, ReleaseAssetInfo>): {
@@ -593,76 +601,142 @@ export class DesktopUpdater {
     return { updateAsset: null, installerAsset: null }
   }
 
-  public async check(): Promise<DesktopUpdateState> {
-    if (this.state.phase === 'CHECKING' || this.state.phase === 'DOWNLOADING') {
-      return this.getState()
-    }
+  private async fetchRelease(signal: AbortSignal): Promise<DesktopReleaseInfo | null> {
     const proxyPort = await this.getProxyPort()
+    const headers = { 'User-Agent': `HacBox-Desktop-Updater/${getAppVersion()}` }
+    const rawList = await fetchUpdateMetadata(
+      GITHUB_RELEASES_API_URL,
+      { ...headers, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+      proxyPort,
+      signal,
+      decodeReleases
+    )
+
+    const published = rawList.filter((r) => !r.draft)
+    const currentArch = process.arch === 'arm64' ? 'arm64' : 'x64'
+    const currentPlatformPrefix =
+      process.platform === 'win32'
+        ? 'win32-x64-'
+        : process.platform === 'darwin'
+          ? `darwin-${currentArch}-`
+          : ''
+    const withCurrentPlatform = currentPlatformPrefix
+      ? published.filter((r) =>
+          (r.assets || []).some((a) => classifyDesktopAssetKey(a.name || '').startsWith(currentPlatformPrefix))
+        )
+      : []
+    const withDesktop = published.filter((r) =>
+      (r.assets || []).some((a) => Boolean(classifyDesktopAssetKey(a.name || '')))
+    )
+    const chosen =
+      withCurrentPlatform.find((r) => !r.prerelease) ||
+      withCurrentPlatform[0] ||
+      withDesktop.find((r) => !r.prerelease) ||
+      withDesktop[0] ||
+      published.find((r) => !r.prerelease) ||
+      published[0] ||
+      null
+
+    if (!chosen?.tag_name) return null
+
+    const assets = chosen.assets || []
+    const metaAsset = assets.find((a) => a.name?.toLowerCase() === 'desktop-release-meta.json')
+    const shaAsset = assets.find((a) => a.name?.toLowerCase() === 'sha256sums-desktop.txt')
+    const readAsset = async <T>(asset: RawGitHubAsset, decode: (text: string) => T): Promise<T> => {
+      if (!asset.browser_download_url) throw new Error(`${asset.name} 缺少下载地址`)
+      try {
+        return await fetchUpdateMetadata(asset.browser_download_url, headers, proxyPort, signal, decode)
+      } catch (error) {
+        signal.throwIfAborted()
+        throw new Error(`无法读取 ${asset.name}，请重新检查更新`, { cause: error })
+      }
+    }
+
+    const classified: Record<string, ReleaseAssetInfo> = {}
+    for (const a of assets) {
+      const name = String(a.name || '')
+      const key = classifyDesktopAssetKey(name)
+      const downloadUrl = String(a.browser_download_url || '')
+      if (!key || !downloadUrl || classified[key]) continue
+      classified[key] = {
+        assetId: String(a.id || ''),
+        name,
+        size: Number(a.size || 0),
+        downloadUrl,
+        sha256: normalizeSha256(a.digest)
+      }
+    }
+
+    const { updateAsset, installerAsset } = this.selectAssets(classified)
+    // Older releases may only have a tag. Validate advertised metadata before
+    // accepting it so a partial proxy response can still fall back to direct.
+    const manifestSha = (meta: DesktopReleaseMetaJson, asset: ReleaseAssetInfo): string => {
+      const entry = meta.assets?.[classifyDesktopAssetKey(asset.name)]
+      return !entry?.name || entry.name === asset.name ? normalizeSha256(entry?.sha256) : ''
+    }
+    const deskMeta = metaAsset
+      ? await readAsset(metaAsset, (text) => {
+          const meta = JSON.parse(text) as DesktopReleaseMetaJson
+          if (typeof meta?.version !== 'string' || !meta.version.trim()) throw new Error('更新版本信息不完整')
+          if (updateAsset && !updateAsset.sha256 && !shaAsset && !manifestSha(meta, updateAsset)) {
+            throw new Error('未找到对应更新包的 SHA-256')
+          }
+          return meta
+        })
+      : null
+    if (deskMeta) {
+      for (const asset of Object.values(classified)) {
+        if (!asset.sha256) asset.sha256 = manifestSha(deskMeta, asset)
+      }
+    }
+
+    if (updateAsset && !updateAsset.sha256) {
+      if (shaAsset) {
+        const sums = await readAsset(shaAsset, (text) => {
+          if (!parseSha256ForAsset(text, updateAsset.name)) throw new Error('未找到对应更新包的 SHA-256')
+          return text
+        })
+        for (const asset of Object.values(classified)) {
+          if (!asset.sha256) asset.sha256 = parseSha256ForAsset(sums, asset.name)
+        }
+      } else if (metaAsset || assets.some((a) => a.name === updateAsset.name && a.digest)) {
+        throw new Error('更新包 SHA-256 校验信息无效，请重新检查更新')
+      }
+    }
+
+    const tag = chosen.tag_name.trim()
+    return {
+      latestTag: tag,
+      latestVersion: deskMeta?.version?.trim() || tag.replace(/^v/i, ''),
+      singBoxVersion: String(deskMeta?.singBoxVersion || ''),
+      publishedAt: String(chosen.published_at || ''),
+      prerelease: Boolean(chosen.prerelease),
+      releaseNotes: String(chosen.body || ''),
+      htmlUrl: String(chosen.html_url || GITHUB_RELEASES_URL),
+      updateAsset,
+      installerAsset
+    }
+  }
+
+  public check(): Promise<DesktopUpdateState> {
+    if (this.checking) return this.checking
+    if (this.downloading || ['DOWNLOADING', 'VERIFYING', 'INSTALLING'].includes(this.state.phase)) {
+      return Promise.resolve(this.getState())
+    }
+    this.checking = this.runCheck().finally(() => {
+      this.checking = null
+    })
+    return this.checking
+  }
+
+  private async runCheck(): Promise<DesktopUpdateState> {
     const prevPhase = this.state.phase
     const prevAsset = this.state.release?.updateAsset || null
     this.setState({ phase: 'CHECKING', error: null }, false)
 
     try {
-      const { res } = await this.fetchWithFallback(
-        GITHUB_RELEASES_API_URL,
-        {
-          method: 'GET',
-          headers: {
-            Accept: 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': `HacBox-Desktop-Updater/${getAppVersion()}`
-          }
-        },
-        proxyPort
-      )
-      const text = await res.text()
-      if (!res.ok) {
-        const msg =
-          res.status === 403 || res.status === 429
-            ? 'GitHub API 请求频率受限，请稍后重试或开启代理后再检查'
-            : res.status === 404
-              ? '暂未找到已发布的版本'
-              : `检查更新失败（HTTP ${res.status}）`
-        return this.setState({ phase: prevPhase === 'READY' ? 'READY' : 'FAILED', error: msg }, false)
-      }
-
-      let rawList: RawGitHubRelease[] = []
-      try {
-        const parsed = JSON.parse(text)
-        rawList = Array.isArray(parsed) ? (parsed as RawGitHubRelease[]) : []
-      } catch {
-        return this.setState(
-          { phase: prevPhase === 'READY' ? 'READY' : 'FAILED', error: 'GitHub Releases 响应格式无效' },
-          false
-        )
-      }
-
-      const published = rawList.filter((r) => !r.draft)
-      const currentArch = process.arch === 'arm64' ? 'arm64' : 'x64'
-      const currentPlatformPrefix =
-        process.platform === 'win32'
-          ? 'win32-x64-'
-          : process.platform === 'darwin'
-            ? `darwin-${currentArch}-`
-            : ''
-      const withCurrentPlatform = currentPlatformPrefix
-        ? published.filter((r) =>
-            (r.assets || []).some((a) => classifyDesktopAssetKey(a.name || '').startsWith(currentPlatformPrefix))
-          )
-        : []
-      const withDesktop = published.filter((r) =>
-        (r.assets || []).some((a) => Boolean(classifyDesktopAssetKey(a.name || '')))
-      )
-      const chosen =
-        withCurrentPlatform.find((r) => !r.prerelease) ||
-        withCurrentPlatform[0] ||
-        withDesktop.find((r) => !r.prerelease) ||
-        withDesktop[0] ||
-        published.find((r) => !r.prerelease) ||
-        published[0] ||
-        null
-
-      if (!chosen || !chosen.tag_name) {
+      const release = await withUpdateDeadline((signal) => this.fetchRelease(signal))
+      if (!release) {
         return this.setState(
           {
             phase: 'IDLE',
@@ -675,88 +749,37 @@ export class DesktopUpdater {
         )
       }
 
-      const assets = chosen.assets || []
-      const metaAsset = assets.find((a) => String(a.name || '').toLowerCase() === 'desktop-release-meta.json')
-      const shaAsset = assets.find((a) => String(a.name || '').toLowerCase() === 'sha256sums-desktop.txt')
-
-      const [metaText, shaText] = await Promise.all([
-        metaAsset?.browser_download_url ? this.fetchOptionalText(metaAsset.browser_download_url, proxyPort) : Promise.resolve(''),
-        shaAsset?.browser_download_url ? this.fetchOptionalText(shaAsset.browser_download_url, proxyPort) : Promise.resolve('')
-      ])
-
-      let deskMeta: DesktopReleaseMetaJson | null = null
-      if (metaText) {
-        try {
-          deskMeta = JSON.parse(metaText) as DesktopReleaseMetaJson
-        } catch {
-          deskMeta = null
-        }
-      }
-
-      const classified: Record<string, ReleaseAssetInfo> = {}
-      for (const a of assets) {
-        const name = String(a.name || '')
-        const key = classifyDesktopAssetKey(name)
-        const downloadUrl = String(a.browser_download_url || '')
-        if (!key || !downloadUrl || classified[key]) continue
-        const sha =
-          normalizeSha256(a.digest) ||
-          normalizeSha256(deskMeta?.assets?.[key]?.sha256) ||
-          parseSha256ForAsset(shaText, name)
-        classified[key] = {
-          assetId: String(a.id || ''),
-          name,
-          size: Number(a.size || 0),
-          downloadUrl,
-          sha256: sha
-        }
-      }
-
-      const { updateAsset, installerAsset } = this.selectAssets(classified)
-      const tag = String(chosen.tag_name || '').trim()
-      const latestVersion = String(deskMeta?.version || tag.replace(/^v/i, '')).trim()
-      const release: DesktopReleaseInfo = {
-        latestTag: tag,
-        latestVersion,
-        singBoxVersion: String(deskMeta?.singBoxVersion || ''),
-        publishedAt: String(chosen.published_at || ''),
-        prerelease: Boolean(chosen.prerelease),
-        releaseNotes: String(chosen.body || ''),
-        htmlUrl: String(chosen.html_url || GITHUB_RELEASES_URL),
-        updateAsset,
-        installerAsset
-      }
-
+      const { updateAsset } = release
       const hasUpdate = Boolean(updateAsset) && compareSemver(release.latestVersion, getAppVersion()) > 0
-      const sameAsset =
-        Boolean(updateAsset) &&
-        (!prevAsset ||
-          (prevAsset.name === updateAsset!.name &&
-            (!prevAsset.assetId || !updateAsset!.assetId || prevAsset.assetId === updateAsset!.assetId) &&
-            (!prevAsset.sha256 || !updateAsset!.sha256 || prevAsset.sha256 === updateAsset!.sha256)))
-      const keepReady =
-        prevPhase === 'READY' &&
-        hasUpdate &&
-        sameAsset &&
-        this.state.targetVersion === release.latestVersion &&
-        Boolean(this.state.readyFilePath) &&
-        existsSync(this.state.readyFilePath)
+      const sameAsset = Boolean(
+        updateAsset &&
+          prevAsset &&
+          prevAsset.name === updateAsset.name &&
+          (!prevAsset.assetId || !updateAsset.assetId || prevAsset.assetId === updateAsset.assetId) &&
+          prevAsset.sha256 === updateAsset.sha256
+      )
+      const sameTarget = hasUpdate && sameAsset && this.state.targetVersion === release.latestVersion
+      const keepReady = sameTarget && prevPhase === 'READY' && existsSync(this.state.readyFilePath)
+      const keepPaused = sameTarget && prevPhase === 'PAUSED' && existsSync(this.partialPath(release.latestVersion))
 
       return this.setState(
         {
-          phase: keepReady ? 'READY' : 'IDLE',
+          phase: keepReady ? 'READY' : keepPaused ? 'PAUSED' : 'IDLE',
           checkedAtMs: Date.now(),
           hasUpdate,
           release,
-          error: null,
-          ...(keepReady ? {} : { readyFilePath: '', downloadedBytes: 0, totalBytes: updateAsset?.size || 0 })
+          error: hasUpdate && updateAsset && !updateAsset.sha256 ? '此版本未提供 SHA-256 校验信息' : null,
+          sha256Verified: keepReady && Boolean(this.state.sha256Verified),
+          ...(keepReady || keepPaused
+            ? {}
+            : { readyFilePath: '', downloadedBytes: 0, totalBytes: updateAsset?.size || 0 })
         },
         true
       )
     } catch (err) {
       return this.setState(
         {
-          phase: prevPhase === 'READY' ? 'READY' : 'FAILED',
+          phase: prevPhase === 'READY' || prevPhase === 'PAUSED' ? prevPhase : 'FAILED',
           error: (err as Error).message || '检查更新失败'
         },
         false
@@ -764,10 +787,22 @@ export class DesktopUpdater {
     }
   }
 
-  public async download(): Promise<DesktopUpdateState> {
-    if (this.state.phase === 'DOWNLOADING' || this.state.phase === 'VERIFYING') {
-      return this.getState()
+  public download(): Promise<DesktopUpdateState> {
+    if (this.downloading) return this.downloading
+    if (this.checking || ['DOWNLOADING', 'VERIFYING', 'INSTALLING'].includes(this.state.phase)) {
+      return Promise.resolve(this.getState())
     }
+
+    // The core snapshot and a cached package check can both yield before DOWNLOADING.
+    this.downloading = this.runDownload()
+      .catch((error) => this.setState({ phase: 'FAILED', error: error?.message || '无法准备下载' }, false))
+      .finally(() => {
+        this.downloading = null
+      })
+    return this.downloading
+  }
+
+  private async runDownload(): Promise<DesktopUpdateState> {
     const release = this.state.release
     const asset = release?.updateAsset
     if (!release || !asset || !asset.downloadUrl) {

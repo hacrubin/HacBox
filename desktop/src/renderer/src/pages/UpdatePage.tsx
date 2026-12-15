@@ -765,6 +765,7 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
   const isEn = lang === 'EN'
   const phase = updateState?.phase || 'IDLE'
   const checking = phase === 'CHECKING'
+  const canCheck = !checking && phase !== 'DOWNLOADING' && phase !== 'VERIFYING' && phase !== 'INSTALLING'
   const release = updateState?.release || null
   const currentVersion = updateState?.currentVersion || meta?.appVersion || '0.2.4'
   const currentCoreVersion = status?.singBoxVersion || '1.14.6'
@@ -841,7 +842,7 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
           <PrismTopIconButton
             glyph="Sync"
             active
-            disabled={checking}
+            disabled={!canCheck}
             spinning={checking}
             title={isEn ? 'Check for Updates' : '检查更新'}
             onClick={handleRunCheck}
@@ -1023,7 +1024,7 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
                         {isEn ? 'Discard package' : '清除已下载缓存'}
                       </button>
                     </>
-                  ) : hasNewApp && release?.updateAsset ? (
+                  ) : !checking && hasNewApp && release?.updateAsset ? (
                     <PrismPillButton
                       size="lg"
                       variant="primary"
@@ -1041,7 +1042,7 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
                       size="lg"
                       variant="primary"
                       glyph="Sync"
-                      disabled={checking}
+                      disabled={!canCheck}
                       className="w-full h-[48px] justify-center"
                       onClick={handleRunCheck}
                     >

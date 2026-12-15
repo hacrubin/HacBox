@@ -188,13 +188,20 @@ class UpdateCoordinator(context: Context) {
     }
 
     fun check(proxyPort: Int?) {
-        if (_checking.value) return
-        _checking.value = true
+        if (state.value.download.active || !_checking.compareAndSet(expect = false, update = true)) return
         _error.value = null
         scope.launch {
             try {
                 UpdateManager.checkForUpdates(proxyPort = proxyPort).fold(
                     onSuccess = { result ->
+                        val hasNewUpdate = isAppUpdateAvailable(
+                            info = result.app,
+                            versionName = BuildConfig.VERSION_NAME,
+                            versionCode = BuildConfig.VERSION_CODE,
+                        )
+                        if (hasNewUpdate && result.app?.apk?.sha256?.isBlank() == true) {
+                            _error.value = "此版本未提供 SHA-256，安装前仍会检查应用签名"
+                        }
                         change { current ->
                             val resetDownload = shouldResetStaleDownload(
                                 download = current.download,
@@ -227,6 +234,7 @@ class UpdateCoordinator(context: Context) {
         asset: ApkAssetInfo,
         testDownload: Boolean = false,
     ) {
+        check(!_checking.value) { "正在检查更新" }
         check(!state.value.download.active) { "更新包正在下载" }
         val old = state.value.download
         val needsReset = old.asset != asset ||

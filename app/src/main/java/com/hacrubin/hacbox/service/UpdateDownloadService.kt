@@ -15,8 +15,8 @@ import androidx.core.content.ContextCompat
 import com.hacrubin.hacbox.HacBoxApp
 import com.hacrubin.hacbox.MainActivity
 import com.hacrubin.hacbox.R
-import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.repo.DownloadPhase
+import com.hacrubin.hacbox.data.repo.UpdateNetwork
 import com.hacrubin.hacbox.ui.i18n.HacBoxStrings
 import com.hacrubin.hacbox.ui.i18n.StringsZhCn
 import com.hacrubin.hacbox.ui.i18n.resolveStrings
@@ -84,9 +84,7 @@ class UpdateDownloadService : Service() {
                 promote()
                 transfer = scope.launch {
                     try {
-                        val proxyPort = settings.mixedPort
-                            .coerceIn(1024, 65535)
-                            .takeIf { app.coreController.coreState.value == CoreState.RUNNING }
+                        val proxyPort = UpdateNetwork.proxyPort(settings, app.coreController.coreState.value)
                         app.updates.transfer(proxyPort)
                     } catch (_: CancellationException) {
                         app.updates.pause()

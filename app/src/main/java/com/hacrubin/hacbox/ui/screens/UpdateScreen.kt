@@ -93,12 +93,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.HacBoxApp
 import com.hacrubin.hacbox.data.model.AppSettings
-import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.repo.ApkAssetInfo
 import com.hacrubin.hacbox.data.repo.DownloadPhase
 import com.hacrubin.hacbox.data.repo.DownloadProgress
 import com.hacrubin.hacbox.data.repo.InstallLaunchResult
 import com.hacrubin.hacbox.data.repo.UpdateManager
+import com.hacrubin.hacbox.data.repo.UpdateNetwork
 import com.hacrubin.hacbox.data.repo.isAppUpdateAvailable
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.service.UpdateDownloadService
@@ -200,9 +200,7 @@ fun UpdateScreen(
 
     fun runCheck() {
         errorMessage = null
-        val proxyPort = settings.mixedPort
-            .coerceIn(1024, 65535)
-            .takeIf { app.coreController.coreState.value == CoreState.RUNNING }
+        val proxyPort = UpdateNetwork.proxyPort(settings, app.coreController.coreState.value)
         updater.check(proxyPort)
     }
 
@@ -226,10 +224,16 @@ fun UpdateScreen(
     }
 
     fun startDownload(apk: ApkAssetInfo, testDownload: Boolean = false) {
+        if (checking || download.active) return
         errorMessage = null
-        runCatching {
-            val isTest = testDownload || (download.testDownload && download.asset == apk)
+        val isTest = testDownload || (download.testDownload && download.asset == apk)
+        try {
             updater.prepare(apk, isTest)
+        } catch (err: IllegalStateException) {
+            errorMessage = err.message ?: "Download failed"
+            return
+        }
+        runCatching {
             UpdateDownloadService.resume(context)
         }.onFailure { err ->
             val message = err.message ?: "Download failed"
@@ -497,6 +501,7 @@ fun UpdateScreen(
                                         download.asset != null -> {
                                         UpdateActionButton(
                                             label = strings.updateResume,
+                                            enabled = !checking,
                                             glyph = HacGlyph.Download,
                                             shape = CircleShape,
                                             onClick = { startDownload(download.asset) },
@@ -507,6 +512,7 @@ fun UpdateScreen(
                                     downloadedApk != null && download.testDownload && hasNewApp && appInfo?.apk != null -> {
                                         UpdateActionButton(
                                             label = strings.downloadAndInstallBtn,
+                                            enabled = !checking,
                                             glyph = HacGlyph.Download,
                                             shape = CircleShape,
                                             onClick = { startDownload(appInfo.apk) },
@@ -519,7 +525,7 @@ fun UpdateScreen(
                                             label = if (download.testDownload) strings.updateTestReady else strings.installDownloadedBtn,
                                             glyph = HacGlyph.Download,
                                             filled = true,
-                                            enabled = !installing && !download.testDownload,
+                                            enabled = !checking && !installing && !download.testDownload,
                                             shape = CircleShape,
                                             onClick = { launchInstall(downloadedApk) },
                                             modifier = heroCtaModifier,
@@ -529,6 +535,7 @@ fun UpdateScreen(
                                     hasNewApp && appInfo?.apk != null -> {
                                         UpdateActionButton(
                                             label = strings.downloadAndInstallBtn,
+                                            enabled = !checking,
                                             glyph = HacGlyph.Download,
                                             filled = true,
                                             shape = CircleShape,
@@ -546,7 +553,7 @@ fun UpdateScreen(
                                             label = if (checking) strings.checkingUpdates else strings.checkNowBtn,
                                             glyph = HacGlyph.Sync,
                                             filled = true,
-                                            enabled = !checking,
+                                            enabled = !checking && !download.active && !installing,
                                             shape = CircleShape,
                                             onClick = {
                                                 HacHaptics.actionConfirm(view)
@@ -568,6 +575,7 @@ fun UpdateScreen(
                             item(key = "debug_download_test") {
                                 UpdateActionButton(
                                     label = strings.updateTestDownload,
+                                    enabled = !checking,
                                     filled = false,
                                     shape = CircleShape,
                                     onClick = { startDownload(appInfo.apk, testDownload = true) },
@@ -789,7 +797,7 @@ fun UpdateScreen(
                     glyph = HacGlyph.Sync,
                     contentDescription = null,
                     tint = primary,
-                    enabled = !checking,
+                    enabled = !checking && !download.active && !installing,
                     loading = checking,
                     onClick = {
                         HacHaptics.actionConfirm(view)

@@ -9,8 +9,10 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -103,6 +105,7 @@ object UpdateManager {
     const val GITHUB_RELEASES_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
     const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=8"
 
+    private const val CHECK_TIMEOUT_MS = 30_000L
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
     private val json = Json {
@@ -118,108 +121,126 @@ object UpdateManager {
         proxyPort: Int? = null,
         apiUrl: String = GITHUB_RELEASES_API_URL,
     ): Result<AppUpdateResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder()
-                .url(apiUrl)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", "HacBox-Updater")
-                .get()
-                .build()
-
-            val releases = UpdateNetwork.executeFastGet(req, proxyPort).use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val fallbackMsg = when (resp.code) {
-                        403, 429 -> "GitHub API 请求频率受限，请稍后重试或开启代理后再检查"
-                        404 -> "暂未找到已发布的版本"
-                        502, 503 -> "GitHub 服务暂时不可用（HTTP ${resp.code}）"
-                        else -> "检查更新失败（HTTP ${resp.code}）"
-                    }
-                    error(fallbackMsg)
-                }
-                runCatching {
-                    decodeGitHubReleases(bodyStr)
-                }.getOrElse {
-                    error("GitHub Releases 响应格式无效")
-                }
-            }
-
-            val published = releases.filter { !it.draft }
-            val chosenRelease = selectAndroidRelease(published)
-                ?: return@runCatching AppUpdateResult(
-                    checkedAt = Instant.now().toString(),
-                    app = null,
-                )
-
-            val supportedAbis = runCatching { Build.SUPPORTED_ABIS.toList() }.getOrDefault(emptyList())
-            val apkDto = selectBestApkAsset(chosenRelease.assets, supportedAbis)
-            val metaAsset = chosenRelease.assets.firstOrNull {
-                it.name.equals("release-meta.json", ignoreCase = true)
-            }
-            val shaAsset = chosenRelease.assets.firstOrNull {
-                it.name.equals("SHA256SUMS.txt", ignoreCase = true)
-            } ?: chosenRelease.assets.firstOrNull {
-                val lower = it.name.lowercase()
-                lower.contains("sha256") && !lower.contains("desktop")
-            }
-
-            val metaDto = metaAsset?.browserDownloadUrl?.takeIf { it.isNotBlank() }?.let { url ->
-                fetchOptionalText(url, proxyPort)?.let { raw ->
-                    runCatching { json.decodeFromString<ReleaseMetaAssetDto>(raw) }.getOrNull()
-                }
-            }
-
-            val metaSha = metaDto?.takeIf { meta ->
-                apkDto != null && (meta.apkName.isBlank() || meta.apkName.equals(apkDto.name, ignoreCase = true))
-            }?.sha256.orEmpty()
-            var resolvedSha = extractSha256FromDigest(apkDto?.digest.orEmpty())
-                .ifBlank { normalizeSha256(metaSha) }
-            if (resolvedSha.isBlank() && apkDto != null && shaAsset?.browserDownloadUrl?.isNotBlank() == true) {
-                val sumsText = fetchOptionalText(shaAsset.browserDownloadUrl, proxyPort).orEmpty()
-                resolvedSha = parseSha256ForAsset(sumsText, apkDto.name)
-            }
-
-            val latestVersion = metaDto?.version?.trim()?.takeIf { it.isNotEmpty() }
-                ?: chosenRelease.tagName.trim().removePrefix("v").removePrefix("V")
-
-            val apkInfo = apkDto?.let {
-                ApkAssetInfo(
-                    assetId = it.id.toString(),
-                    name = it.name,
-                    size = it.size,
-                    downloadUrl = it.browserDownloadUrl,
-                    sha256 = resolvedSha,
-                )
-            }
-
-            AppUpdateResult(
-                checkedAt = Instant.now().toString(),
-                app = AppReleaseInfo(
-                    latestTag = chosenRelease.tagName.trim(),
-                    latestVersion = latestVersion,
-                    versionCode = metaDto?.versionCode ?: 0,
-                    name = chosenRelease.name.ifBlank { chosenRelease.tagName },
-                    publishedAt = chosenRelease.publishedAt,
-                    prerelease = chosenRelease.prerelease,
-                    releaseNotes = chosenRelease.body,
-                    htmlUrl = chosenRelease.htmlUrl.ifBlank { GITHUB_RELEASES_URL },
-                    apk = apkInfo,
-                ),
-            )
+        try {
+            val result = withTimeoutOrNull(CHECK_TIMEOUT_MS) {
+                fetchRelease(apiUrl, proxyPort)
+            } ?: error("检查更新超时，请稍后重试")
+            Result.success(result)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
         }
     }
 
-    private suspend fun fetchOptionalText(url: String, proxyPort: Int?): String? = runCatching {
+    private suspend fun fetchRelease(apiUrl: String, proxyPort: Int?): AppUpdateResult {
         val req = Request.Builder()
-            .url(url)
+            .url(apiUrl)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "HacBox-Updater")
             .get()
             .build()
-        UpdateNetwork.executeFastGet(req, proxyPort).use { resp ->
-            if (resp.isSuccessful) resp.body?.string() else null
+
+        val releases = UpdateNetwork.executeFastGet(req, proxyPort) { text ->
+            val parsed = runCatching { decodeGitHubReleases(text) }
+                .getOrElse { error("GitHub Releases 响应格式无效") }
+            check(parsed.all { it.draft || it.tagName.isNotBlank() }) { "GitHub Releases 缺少版本号" }
+            check(parsed.all { release ->
+                release.draft || release.assets.all { it.name.isNotBlank() && it.browserDownloadUrl.isNotBlank() }
+            }) { "GitHub Releases 资源信息不完整" }
+            parsed
         }
-    }.getOrNull()
+        val chosenRelease = selectAndroidRelease(releases.filterNot { it.draft })
+            ?: return AppUpdateResult(checkedAt = Instant.now().toString())
+
+        val supportedAbis = runCatching { Build.SUPPORTED_ABIS.toList() }.getOrDefault(emptyList())
+        val apkDto = selectBestApkAsset(chosenRelease.assets, supportedAbis)
+        val metaAsset = chosenRelease.assets.firstOrNull {
+            it.name.equals("release-meta.json", ignoreCase = true)
+        }
+        val shaAsset = chosenRelease.assets.firstOrNull {
+            it.name.equals("SHA256SUMS.txt", ignoreCase = true)
+        } ?: chosenRelease.assets.firstOrNull {
+            val lower = it.name.lowercase()
+            lower.contains("sha256") && !lower.contains("desktop")
+        }
+
+        // Older releases may only have a tag. A listed manifest must survive both
+        // transport and decoding before we replace the previously checked release.
+        val digest = extractSha256FromDigest(apkDto?.digest.orEmpty())
+        val metaDto = metaAsset?.let { asset ->
+            fetchMetadata(asset, proxyPort) { text ->
+                val meta = json.decodeFromString<ReleaseMetaAssetDto>(text)
+                check(meta.versionCode > 0 && meta.version.isNotBlank()) { "更新版本信息不完整" }
+                val matches = meta.apkName.isBlank() || meta.apkName.equals(apkDto?.name, ignoreCase = true)
+                val sha = if (matches) normalizeSha256(meta.sha256) else ""
+                if (apkDto != null && digest.isBlank() && shaAsset == null) {
+                    check(sha.isNotEmpty()) { "未找到对应安装包的 SHA-256" }
+                }
+                meta.copy(sha256 = sha)
+            }
+        }
+        var resolvedSha = digest.ifBlank { metaDto?.sha256.orEmpty() }
+        if (resolvedSha.isBlank() && apkDto != null && shaAsset != null) {
+            resolvedSha = fetchMetadata(shaAsset, proxyPort) { text ->
+                parseSha256ForAsset(text, apkDto.name).also {
+                    check(it.isNotEmpty()) { "未找到对应安装包的 SHA-256" }
+                }
+            }
+        }
+        if (apkDto != null && (apkDto.digest.isNotBlank() || metaAsset != null || shaAsset != null)) {
+            check(resolvedSha.isNotEmpty()) { "安装包 SHA-256 校验信息无效，请重新检查更新" }
+        }
+
+        val latestVersion = metaDto?.version?.trim()?.takeIf { it.isNotEmpty() }
+            ?: chosenRelease.tagName.trim().removePrefix("v").removePrefix("V")
+
+        val apkInfo = apkDto?.let {
+            ApkAssetInfo(
+                assetId = it.id.toString(),
+                name = it.name,
+                size = it.size,
+                downloadUrl = it.browserDownloadUrl,
+                sha256 = resolvedSha,
+            )
+        }
+
+        return AppUpdateResult(
+            checkedAt = Instant.now().toString(),
+            app = AppReleaseInfo(
+                latestTag = chosenRelease.tagName.trim(),
+                latestVersion = latestVersion,
+                versionCode = metaDto?.versionCode ?: 0,
+                name = chosenRelease.name.ifBlank { chosenRelease.tagName },
+                publishedAt = chosenRelease.publishedAt,
+                prerelease = chosenRelease.prerelease,
+                releaseNotes = chosenRelease.body,
+                htmlUrl = chosenRelease.htmlUrl.ifBlank { GITHUB_RELEASES_URL },
+                apk = apkInfo,
+            ),
+        )
+    }
+
+    private suspend fun <T : Any> fetchMetadata(
+        asset: GitHubAssetDto,
+        proxyPort: Int?,
+        decode: (String) -> T,
+    ): T {
+        check(asset.browserDownloadUrl.isNotBlank()) { "${asset.name} 缺少下载地址" }
+        val request = Request.Builder()
+            .url(asset.browserDownloadUrl)
+            .header("User-Agent", "HacBox-Updater")
+            .get()
+            .build()
+        return try {
+            UpdateNetwork.executeFastGet(request, proxyPort, decode)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            throw IllegalStateException("无法读取 ${asset.name}，请重新检查更新", error)
+        }
+    }
 
     internal fun selectAndroidRelease(releases: List<GitHubReleaseDto>): GitHubReleaseDto? {
         val withApk = releases.filter { r ->
