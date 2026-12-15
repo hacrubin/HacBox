@@ -302,7 +302,10 @@ async function main() {
     console.log(`[fetch-dashboard] Downloading ${tarballUrl} ...`)
     const bytes = await downloadTarball(tarballUrl, tgz)
     console.log(`[fetch-dashboard] Downloaded ${(bytes / 1024 / 1024).toFixed(2)} MiB, extracting...`)
-    execFileSync('tar', ['-xzf', tgz, '--strip-components=1', '-C', stage], { stdio: 'inherit' })
+    execFileSync('tar', ['-xzf', 'dashboard.tar.gz', '--strip-components=1', '-C', 'stage'], {
+      cwd: work,
+      stdio: 'inherit'
+    })
     sanitizeDashboardDir(stage)
     const lowered = lowerMediaRangesInDir(stage)
     console.log(`[fetch-dashboard] Lowered ${lowered} @media range queries for legacy WebView compatibility`)
