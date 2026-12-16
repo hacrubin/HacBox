@@ -19,12 +19,15 @@ import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.TrafficSample
 import com.hacrubin.hacbox.data.model.awaitControllerReloadOutcome
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
+import com.hacrubin.hacbox.data.parser.SubscriptionCompat
 import com.hacrubin.hacbox.data.repo.EgressIpInspector
 import com.hacrubin.hacbox.data.repo.EgressIpUiState
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
+import com.hacrubin.hacbox.data.repo.validateCandidateConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -851,7 +854,17 @@ class CoreController(
 
             val completedIds = ConcurrentHashMap.newKeySet<Long>()
             try {
-                val decodedList = profiles.map { it to repository.decodeConfig(it) }
+                // Do not let a known unsupported entry invalidate the whole shared test instance.
+                val decodedList = profiles.mapNotNull { profile ->
+                    val config = repository.decodeConfig(profile)
+                    if (SubscriptionCompat.canSelect(config)) {
+                        profile to config
+                    } else {
+                        repository.updateLatency(profile.id, 0)
+                        _testingProfileIds.update { it - profile.id }
+                        null
+                    }
+                }
                 val customProfiles = decodedList.filter { (_, cfg) ->
                     cfg.protocol == ProxyProtocol.CUSTOM ||
                         cfg.protocol == ProxyProtocol.CHAIN ||
@@ -1073,135 +1086,13 @@ class CoreController(
 
     fun checkSingBoxConfig(json: String): Result<Unit> = CoreBridge.checkConfig(json)
 
-    /**
-     * Single unified candidate config compiler & validator shared by Override Preview,
-     * Override Save, and Policy-Groups Enable so all three paths enforce the exact same
-     * override syntax, sing-box CheckConfig, and post-Apply TCP listener conflict rules.
-     */
     private suspend fun validateAndBuildCandidateConfig(
         context: Context,
         candidateSettings: com.hacrubin.hacbox.data.model.AppSettings,
         requireNodeForPreview: Boolean = false,
         template: PolicyTemplate? = null,
-    ): Result<String> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        runCatching {
-            com.hacrubin.hacbox.data.model.ExternalControllerSettings
-                .validateOverrideStructure(candidateSettings.overrideJson)
-                ?.let { error(it) }
-
-            val settings = candidateSettings
-            val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
-            val profile = if (isDirectMode) {
-                null
-            } else {
-                repository.getProfile(settings.selectedProfileId)
-                    ?: repository.getAllProfiles().firstOrNull()
-            }
-            if (!isDirectMode && profile == null && requireNodeForPreview) {
-                error("No proxy node available to validate config")
-            }
-
-            val policyMode = settings.policyGroupsEnabled
-            val baseJson: String
-            val primaryTag: String
-            val subHostsJson: String
-
-            if (!isDirectMode && profile == null) {
-                // No proxy node imported yet: still validate override merge + mixed-in + managed
-                // external controller collisions against a minimal valid sing-box config.
-                val listenAddr = if (settings.allowLan) "0.0.0.0" else "127.0.0.1"
-                baseJson = """{"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"$listenAddr","listen_port":${settings.mixedPort}}],"outbounds":[{"type":"direct","tag":"direct"}]}"""
-                primaryTag = "direct"
-                subHostsJson = ""
-            } else {
-                val activeProfileId = if (isDirectMode) -1L else profile!!.id
-                val resolvedActiveGroupId = profile?.groupId?.takeIf { it > 0L }
-                    ?: settings.selectedGroupId.takeIf { it > 0L }
-                    ?: repository.getAllGroups().firstOrNull()?.id
-                    ?: 0L
-                val baseRules = repository.effectiveEnabledRulesForSub(if (policyMode) resolvedActiveGroupId else 0L)
-                val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
-                val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
-                val ruleSetPaths = com.hacrubin.hacbox.data.repo.RuleSetManager.resolveRuleSetPaths(context, requestedTags)
-                val config = if (isDirectMode) com.hacrubin.hacbox.data.model.ProxyConfig() else repository.decodeConfig(profile!!)
-                val policyGroups = if (policyMode) {
-                    val (existingPolicyGroups, isSubOwned) = repository.effectivePolicyGroupsForSub(resolvedActiveGroupId)
-                    val rawPolicyGroups = if (isSubOwned) {
-                        existingPolicyGroups
-                    } else {
-                        template?.groups ?: existingPolicyGroups
-                    }
-                    CoreBridge.applyPolicyGroupOverrides(rawPolicyGroups, settings.overrideJson)
-                } else if (!isDirectMode && (config.protocol == ProxyProtocol.CHAIN || config.detourRef.isNotBlank())) {
-                    // Keep PolicyGroupsEnabled=false while supplying scoped groups for explicit pg:<tag> detours.
-                    repository.effectivePolicyGroupsForSub(resolvedActiveGroupId).first
-                } else {
-                    emptyList()
-                }
-                val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
-                val hasCustomRuleTargets = rules.any { r ->
-                    val ob = r.outbound.trim().lowercase()
-                    ob.startsWith("pg:") || ob.startsWith("node:")
-                }
-                val needsTopologyCompiler = !isDirectMode && (
-                    usePolicyGroups ||
-                        config.protocol == ProxyProtocol.CHAIN ||
-                        config.detourRef.isNotBlank() ||
-                        hasCustomRuleTargets
-                    )
-                var resolvedPrimaryTag = "proxy"
-                baseJson = if (needsTopologyCompiler) {
-                    val allProfiles = repository.getAllProfiles().map { p ->
-                        com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
-                            id = p.id,
-                            groupId = p.groupId,
-                            name = p.name,
-                            protocol = p.protocol,
-                            config = repository.decodeConfig(p),
-                            orderIndex = p.orderIndex,
-                        )
-                    }
-                    val existingAllPolicyGroups = repository.allEffectivePolicyGroups()
-                    val allPolicyGroups = template?.allGroups(existingAllPolicyGroups) ?: existingAllPolicyGroups
-                    val compiled = CoreBridge.compileTopology(
-                        com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
-                            activeProfileId = activeProfileId,
-                            activeGroupId = resolvedActiveGroupId,
-                            profiles = allProfiles,
-                            policyGroups = policyGroups,
-                            allPolicyGroups = allPolicyGroups,
-                            policyGroupsEnabled = usePolicyGroups,
-                            ruleOutbounds = rules.map { it.outbound },
-                            serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,
-                            defaultUrlTestUrl = settings.urlTestUrl,
-                            outboundMode = settings.outboundMode.name,
-                        ),
-                    ).getOrThrow()
-                    resolvedPrimaryTag = compiled.primaryTag.ifBlank { "proxy" }
-                    SingBoxConfigBuilder.buildRuntimeConfigFromTopology(compiled, settings, rules, ruleSetPaths)
-                } else {
-                    SingBoxConfigBuilder.buildRuntimeConfig(config, settings, rules, ruleSetPaths)
-                }
-                primaryTag = resolvedPrimaryTag
-                val activeGrp = if (policyMode && resolvedActiveGroupId > 0L) repository.getGroup(resolvedActiveGroupId) else null
-                subHostsJson = if (activeGrp?.importMode.equals("FULL_CONFIG", ignoreCase = true)) {
-                    activeGrp?.hostsJson.orEmpty()
-                } else {
-                    ""
-                }
-            }
-
-            val finalJson = if (policyMode) {
-                CoreBridge.applyConfigOverride(baseJson, settings.overrideJson, subHostsJson, primaryTag).getOrThrow()
-            } else {
-                baseJson
-            }
-            CoreBridge.checkConfig(finalJson).getOrThrow()
-            com.hacrubin.hacbox.data.model.ExternalControllerSettings
-                .validateCandidateConfig(settings, finalJson)
-                ?.let { conflictMsg -> error(conflictMsg) }
-            finalJson
-        }
+    ): Result<String> = withContext(Dispatchers.IO) {
+        repository.validateCandidateConfig(context, candidateSettings, requireNodeForPreview, template)
     }
 
     /**

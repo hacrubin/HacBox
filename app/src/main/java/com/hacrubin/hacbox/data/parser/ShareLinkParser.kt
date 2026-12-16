@@ -86,7 +86,7 @@ object ShareLinkParser {
                 uuid = uuid,
                 flow = normalizedFlow,
                 packetEncoding = query["packetEncoding"] ?: "xudp",
-                transport = normalizeTransport(type),
+                transport = SubscriptionCompat.transport(type),
                 transportPath = query["path"] ?: "",
                 wsEarlyData = wsEd,
                 wsEarlyDataHeader = wsEh,
@@ -150,7 +150,7 @@ object ShareLinkParser {
                     uuid = uuid,
                     alterId = alterId,
                     security = scy,
-                    transport = normalizeTransport(net),
+                    transport = SubscriptionCompat.transport(net),
                     transportPath = path,
                     transportHost = host,
                     grpcServiceName = if (net.equals("grpc", true)) path.ifBlank { obj.str("serviceName").orEmpty() } else "",
@@ -193,7 +193,7 @@ object ShareLinkParser {
                 serverPort = port,
                 uuid = percentDecode(uri.rawUserInfo),
                 security = query["encryption"] ?: "auto",
-                transport = normalizeTransport(query["type"] ?: query["net"] ?: query["network"] ?: "tcp"),
+                transport = SubscriptionCompat.transport(query["type"] ?: query["net"] ?: query["network"] ?: "tcp"),
                 transportPath = query["path"] ?: "",
                 wsEarlyData = wsEdUri,
                 wsEarlyDataHeader = wsEhUri,
@@ -260,14 +260,10 @@ object ShareLinkParser {
         }
 
         val pluginRaw = query["plugin"] ?: ""
-        val rawPluginName = pluginRaw.substringBefore(";", "").trim()
-        val pluginName = when (rawPluginName.lowercase()) {
-            "obfs", "obfs-local" -> "obfs-local"
-            "v2ray-plugin" -> "v2ray-plugin"
-            else -> rawPluginName
-        }
-        val pluginOpts = if (pluginRaw.contains(";")) pluginRaw.substringAfter(";") else ""
-        val normalizedMethod = if (method.equals("dummy", ignoreCase = true)) "none" else method
+        if (port !in 1..65535 || host.isBlank() || method.isBlank()) return null
+        val pluginName = SubscriptionCompat.plugin(pluginRaw.substringBefore(";"))
+        val pluginOpts = SubscriptionCompat.pluginOptions(pluginName, pluginRaw.substringAfter(";", ""))
+        val normalizedMethod = SubscriptionCompat.cipher(method)
 
         return ParsedProxy(
             name = rawName.ifBlank { "$host:$port" },
@@ -302,7 +298,7 @@ object ShareLinkParser {
                 server = host,
                 serverPort = port,
                 password = password,
-                transport = normalizeTransport(query["type"] ?: query["net"] ?: query["network"] ?: "tcp"),
+                transport = SubscriptionCompat.transport(query["type"] ?: query["net"] ?: query["network"] ?: "tcp"),
                 transportPath = query["path"] ?: "",
                 wsEarlyData = wsEd,
                 wsEarlyDataHeader = wsEh,
@@ -1812,9 +1808,20 @@ object ShareLinkParser {
                 "vmess://" + Base64.getEncoder().encodeToString(payload.toByteArray(Charsets.UTF_8))
             }
             ProxyProtocol.SHADOWSOCKS -> {
-                val userInfo = Base64.getUrlEncoder().withoutPadding()
-                    .encodeToString("${config.method}:${config.password}".toByteArray(Charsets.UTF_8))
-                "ss://$userInfo@$host:${config.serverPort}#$frag"
+                val method = SubscriptionCompat.cipher(config.method)
+                val userInfo = if (method.startsWith("2022-")) {
+                    "$method:${encodeUrl(config.password)}"
+                } else {
+                    Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString("$method:${config.password}".toByteArray(Charsets.UTF_8))
+                }
+                val plugin = SubscriptionCompat.plugin(config.plugin)
+                val query = if (plugin.isEmpty()) "" else {
+                    val options = SubscriptionCompat.pluginOptions(plugin, config.pluginOpts)
+                        .takeIf { it.isNotEmpty() }?.let { ";$it" }.orEmpty()
+                    "/?plugin=" + encodeUrl(plugin + options)
+                }
+                "ss://$userInfo@$host:${config.serverPort}$query#$frag"
             }
             ProxyProtocol.TROJAN -> {
                 val params = linkedMapOf<String, String>()
@@ -2105,16 +2112,6 @@ object ShareLinkParser {
             ProxyProtocol.CHAIN -> "hacbox-chain://${encodeUrl(name)}?hops=${encodeUrl(config.chainHops.joinToString(","))}"
             ProxyProtocol.CUSTOM -> config.rawSingBoxJson
         }
-    }
-
-    private fun normalizeTransport(raw: String): String = when (raw.lowercase()) {
-        "ws", "websocket" -> "ws"
-        "grpc" -> "grpc"
-        "http", "h2" -> "http"
-        "httpupgrade" -> "httpupgrade"
-        "xhttp", "splithttp" -> "xhttp"
-        "quic" -> "quic"
-        else -> "tcp"
     }
 
     private fun parseQuery(rawQuery: String?): Map<String, String> {

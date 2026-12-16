@@ -51,7 +51,7 @@ class HacBoxApp : Application() {
         database = HacBoxDatabase.build(this)
         settingsRepository = SettingsRepository(this)
         updates = UpdateCoordinator(this)
-        repository = HacBoxRepository(database, settingsRepository)
+        repository = HacBoxRepository(this, database, settingsRepository)
         coreController = CoreController(repository)
         coreController.bindNetworkMonitor(this)
         cloudSync = CloudSyncManager(repository, settingsRepository, coreController)

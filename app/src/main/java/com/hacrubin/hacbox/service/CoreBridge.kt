@@ -7,6 +7,7 @@ import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.model.FullSubscriptionBundleDto
 import com.hacrubin.hacbox.data.model.OutboundGroupSnapshot
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
+import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
 import com.hacrubin.hacbox.data.model.TopologyCompileResultDto
 import com.hacrubin.hacbox.libcore.AndroidPlatform
@@ -36,6 +37,15 @@ object CoreBridge {
     fun setPlatform(platform: AndroidPlatform?) {
         Libcore.setPlatform(platform)
     }
+
+    fun isCompatibleProxy(config: ProxyConfig): Boolean =
+        Libcore.isCompatibleProxyJson(json.encodeToString(config))
+
+    fun hasSubscriptionPolicies(rawContent: String): Boolean =
+        Libcore.hasSubscriptionPolicies(rawContent)
+
+    fun subscriptionValidationReason(error: Throwable): String =
+        Libcore.subscriptionValidationReason(error.message.orEmpty())
 
     fun checkConfig(configJson: String): Result<Unit> = runCatching {
         Libcore.checkConfig(configJson)

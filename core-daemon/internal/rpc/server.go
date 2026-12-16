@@ -2860,15 +2860,15 @@ func (s *Server) fetchSubscriptionWithFallback(
 	rawURL string,
 	proxyPort int,
 	userAgent string,
-	allowFullConfig bool,
+	allowFullConfig, requirePolicies bool,
 ) (*parser.SubscriptionFetchResult, error) {
 	primaryCtx, primaryCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	res, err := parser.FetchSubscriptionWithOptions(primaryCtx, rawURL, proxyPort, userAgent, allowFullConfig)
+	res, err := parser.FetchSubscriptionForGroup(primaryCtx, rawURL, proxyPort, userAgent, allowFullConfig, requirePolicies)
 	primaryCancel()
 	if err != nil && proxyPort > 0 {
 		// Use a fresh context so the direct fallback is never poisoned by an expired proxy timeout.
 		directCtx, directCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		res, err = parser.FetchSubscriptionWithOptions(directCtx, rawURL, 0, userAgent, allowFullConfig)
+		res, err = parser.FetchSubscriptionForGroup(directCtx, rawURL, 0, userAgent, allowFullConfig, requirePolicies)
 		directCancel()
 	}
 	return res, err
@@ -2895,7 +2895,7 @@ func (s *Server) importSubscriptionURLWithOptions(
 		autoUpdateIntervalHr = 720
 	}
 
-	res, err := s.fetchSubscriptionWithFallback(rawURL, proxyPort, cleanUA, mode == "FULL_CONFIG")
+	res, err := s.fetchSubscriptionWithFallback(rawURL, proxyPort, cleanUA, mode == "FULL_CONFIG", false)
 	if err != nil {
 		return nil, err
 	}
@@ -3001,7 +3001,7 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 	}
 	isFullMode := reqMode == "FULL_CONFIG"
 
-	res, err := s.fetchSubscriptionWithFallback(reqURL, proxyPort, reqUA, isFullMode)
+	res, err := s.fetchSubscriptionWithFallback(reqURL, proxyPort, reqUA, isFullMode, isFullMode && s.hasSubscriptionPolicies(grp))
 	if err != nil {
 		return nil, err
 	}
@@ -3088,8 +3088,18 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 	existingProfiles := s.groupProfiles(latest.ID)
 	count := len(existingProfiles)
 	if !profilesContentEqual(existingProfiles, profiles) {
-		added, err := s.store.ReplaceGroupProfiles(latest.ID, profiles)
+		candidate, commit := s.store.PrepareSubscription()
+		if _, err := verifyGroupUnchanged(); err != nil {
+			return nil, err
+		}
+		added, err := candidate.ReplaceGroupProfiles(latest.ID, profiles)
 		if err != nil {
+			return nil, err
+		}
+		if err := s.validateSubscriptionCandidate(candidate, latest.ID, added); err != nil {
+			return nil, err
+		}
+		if err := commit(); err != nil {
 			return nil, err
 		}
 		count = len(added)
@@ -3182,14 +3192,14 @@ func (s *Server) checkAndAutoUpdateDueSubscriptions() int {
 }
 
 func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
-	var targets []model.ProxyProfile
-	tagToID := make(map[string]int64)
+	targets := make([]model.ProxyProfile, 0, len(profileIDs))
+	byTag := make(map[string]*model.ProxyProfile)
 	var tags []string
 	for _, id := range profileIDs {
 		if prof, ok := s.store.GetProfile(id); ok && prof.Config.Protocol != model.ProtocolCustom {
 			targets = append(targets, prof)
 			tag := fmt.Sprintf("node-%d", prof.ID)
-			tagToID[tag] = prof.ID
+			byTag[tag] = &targets[len(targets)-1]
 			tags = append(tags, tag)
 		}
 	}
@@ -3228,14 +3238,15 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 		}
 	}
 
-	cfgJson, compileErrors, err := config.BuildBatchUrlTestConfigWithTopologyDetailed(targets, s.store.Profiles(), s.store.AllEffectivePolicyGroups(), settings)
+	profiles, groups := s.store.Profiles(), s.store.AllEffectivePolicyGroups()
+	cfgJson, compileErrors, err := config.BuildBatchUrlTestConfigWithTopologyDetailed(targets, profiles, groups, settings)
 
 	results := make(map[int64]int)
 	var resMu sync.Mutex
 	if len(compileErrors) > 0 {
 		filteredTags := make([]string, 0, len(tags))
 		for _, tag := range tags {
-			id := tagToID[tag]
+			id := byTag[tag].ID
 			if cerr, failed := compileErrors[id]; failed {
 				s.store.SetProfileLatencyMemory(id, 0)
 				if s.engine.IsRunning() {
@@ -3275,11 +3286,12 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 	defer cancel()
 
 	if len(tags) > 0 {
-		err = s.engine.UrlTestBatch(ctx, cfgJson, tags, settings.UrlTestUrl, settings.UrlTestConcurrency, 5000, func(r engine.UrlTestBatchResult) {
-			id := tagToID[r.Tag]
-			if id <= 0 {
+		report := func(r engine.UrlTestBatchResult) {
+			target := byTag[r.Tag]
+			if target == nil || target.ID <= 0 {
 				return
 			}
+			id := target.ID
 			s.store.SetProfileLatencyMemory(id, r.LatencyMs)
 			if s.engine.IsRunning() {
 				s.engine.SetOutboundDelay(topology.NodeTag(id), r.LatencyMs)
@@ -3292,7 +3304,23 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 				"latencyMs": r.LatencyMs,
 				"error":     r.Error,
 			})
-		})
+		}
+		run := func(part []string) error {
+			raw := cfgJson
+			if len(part) != len(tags) {
+				subset := make([]model.ProxyProfile, 0, len(part))
+				for _, tag := range part {
+					subset = append(subset, *byTag[tag])
+				}
+				var buildErr error
+				raw, _, buildErr = config.BuildBatchUrlTestConfigWithTopologyDetailed(subset, profiles, groups, settings)
+				if buildErr != nil {
+					return buildErr
+				}
+			}
+			return s.engine.UrlTestBatch(ctx, raw, part, settings.UrlTestUrl, settings.UrlTestConcurrency, 5000, report)
+		}
+		err = runProbePartitions(ctx, tags, run, report)
 	}
 	resMu.Lock()
 	hasResults := len(results) > 0
@@ -3307,6 +3335,45 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 		s.broadcast("event/stateSync", s.stateSnapshot())
 	}
 	return map[string]any{"tested": len(results), "results": results}, nil
+}
+
+// Split only failures raised before the first worker starts. Never repeat
+// completed network probes or extend the original cancellation deadline.
+func runProbePartitions(
+	ctx context.Context,
+	tags []string,
+	run func([]string) error,
+	report func(engine.UrlTestBatchResult),
+) error {
+	var probe func([]string) error
+	probe = func(part []string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := run(part)
+		var stage *engine.ProbeStageError
+		if err == nil || ctx.Err() != nil || !errors.As(err, &stage) {
+			return err
+		}
+		switch stage.Stage {
+		case "configuration", "core setup", "core startup":
+		default:
+			return err
+		}
+		if len(part) == 1 {
+			if len(tags) == 1 {
+				return err
+			}
+			report(engine.UrlTestBatchResult{Tag: part[0], Error: engine.SanitizeProbeError(err)})
+			return nil
+		}
+		mid := len(part) / 2
+		if err := probe(part[:mid]); err != nil {
+			return err
+		}
+		return probe(part[mid:])
+	}
+	return probe(tags)
 }
 
 func maxInt64(a, b int64) int64 {

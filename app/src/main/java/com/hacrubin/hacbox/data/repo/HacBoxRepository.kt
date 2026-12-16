@@ -1,11 +1,13 @@
 package com.hacrubin.hacbox.data.repo
 
+import android.content.Context
 import androidx.room.withTransaction
 import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.data.db.HacBoxDatabase
 import com.hacrubin.hacbox.data.db.ProxyGroupEntity
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
+import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.GroupType
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto
@@ -13,6 +15,7 @@ import com.hacrubin.hacbox.data.model.ParsedFullProxyDto
 import com.hacrubin.hacbox.data.model.PolicyTemplate
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.parser.ParsedProxy
+import com.hacrubin.hacbox.data.parser.SubscriptionCompat
 import com.hacrubin.hacbox.data.parser.SubscriptionParser
 import com.hacrubin.hacbox.data.prefs.SettingsRepository
 import com.hacrubin.hacbox.service.CoreBridge
@@ -29,6 +32,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -40,6 +46,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class HacBoxRepository(
+    private val appContext: Context,
     private val db: HacBoxDatabase,
     val settings: SettingsRepository,
 ) {
@@ -275,6 +282,35 @@ class HacBoxRepository(
         val profileIdRemap: Map<Long, Long> = emptyMap(),
     )
 
+    // Validate the incoming group and any active cross-subscription dependency
+    // before Room commits replacement rows, policies and remapped references.
+    private suspend fun validateSubscriptionCandidate(
+        groupId: Long,
+        remap: Map<Long, Long>,
+        checkDependencies: Boolean,
+    ) {
+        val current = settings.current()
+        val profiles = db.profileDao().getByGroup(groupId)
+        val active = if (current.selectedProfileId > 0 && current.selectedProfileId !in remap) {
+            db.profileDao().getById(current.selectedProfileId)
+        } else {
+            null
+        }
+        val incoming = pickDefaultProfile(profiles, remap[current.selectedProfileId])
+        for (candidate in subscriptionCandidates(current, groupId, incoming, active, checkDependencies, remap)) {
+            validateCandidateConfig(appContext, candidate, requireNodeForPreview = true).getOrElse { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                val reason = CoreBridge.subscriptionValidationReason(err)
+                error("Invalid subscription configuration ($reason). Existing profiles preserved.")
+            }
+        }
+    }
+
+    private suspend fun hasSubscriptionPolicies(groupId: Long): Boolean =
+        !db.groupDao().getById(groupId)?.hostsJson.isNullOrBlank() ||
+            db.policyGroupDao().getByOriginGroup(groupId).isNotEmpty() ||
+            db.routingRuleDao().getByOriginGroup(groupId).isNotEmpty()
+
     private suspend fun applyFullSubscriptionBody(
         groupId: Long,
         groupName: String,
@@ -286,11 +322,24 @@ class HacBoxRepository(
         isRefresh: Boolean = false,
         verifyBeforeWrite: (suspend () -> Unit)? = null,
     ): FullImportSummary? {
+        // A different User-Agent may receive just a node list. Preserve the old
+        // policy document when a refresh unexpectedly changes format.
+        suspend fun checkPolicyFallback() {
+            if (!isRefresh) return
+            check(!hasSubscriptionPolicies(groupId)) { "Subscription returned nodes without policies. Existing configuration preserved." }
+        }
+
         val bundle = CoreBridge.parseFullSubscription(rawBody, proxyPort, userAgent).getOrElse { err ->
-            if (isNonFullConfigFormatError(err)) return null
+            if (isNonFullConfigFormatError(err)) {
+                checkPolicyFallback()
+                return null
+            }
             throw IllegalStateException(err.message ?: "Full subscription validation failed", err)
         }
         verifyBeforeWrite?.invoke()
+        if (bundle.policyGroups.isEmpty() && bundle.rules.isEmpty() && bundle.hosts.isEmpty() && bundle.proxyProviders.isEmpty()) {
+            checkPolicyFallback()
+        }
         val existingProfiles = if (isRefresh) db.profileDao().getByGroup(groupId) else emptyList()
         if (bundle.providerFetchFailures.isNotEmpty()) {
             if (bundle.proxies.isEmpty() || (isRefresh && existingProfiles.isNotEmpty())) {
@@ -515,7 +564,9 @@ class HacBoxRepository(
             if (latest != null) {
                 db.groupDao().update(latest.copy(importMode = "FULL_CONFIG", hostsJson = hostsJson))
             }
+            if (isRefresh) validateSubscriptionCandidate(groupId, finalProfileIdMap, activeChainOrDetourAffected)
         }
+        publishOverrideRemap(finalProfileIdMap)
         return FullImportSummary(
             groupId = groupId,
             groupName = groupName,
@@ -610,6 +661,7 @@ class HacBoxRepository(
         preferredUserAgent: String,
         fallbackTitle: String,
         allowFullConfig: Boolean = false,
+        requirePolicies: Boolean = false,
     ): FetchedSubscription {
         val cleanedPreferred = normalizeStoredUserAgent(preferredUserAgent)
         val primaryUa = cleanedPreferred.ifBlank { DEFAULT_SUBSCRIPTION_UA }
@@ -678,7 +730,11 @@ class HacBoxRepository(
                             lastError = IllegalStateException("Subscription payload exceeds 16 MB safety limit")
                             return@use
                         }
-                        val body = respBody.string()
+                        val body = SubscriptionParser.unwrapSubscription(respBody.string())
+                        if (requirePolicies && !CoreBridge.hasSubscriptionPolicies(body)) {
+                            lastError = IllegalStateException("Subscription returned nodes without policies. Existing configuration preserved.")
+                            return@use
+                        }
                         val titleHeader = resp.header("profile-title") ?: resp.header("Profile-Title")
                         val cdHeader = resp.header("Content-Disposition") ?: resp.header("content-disposition")
                         val uiHeader = resp.header("Subscription-Userinfo") ?: resp.header("subscription-userinfo")
@@ -688,7 +744,9 @@ class HacBoxRepository(
                         // Always reject routing-only sing-box JSON skeletons during network subscription fetch
                         // (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents run instead of saving CUSTOM.
                         val parsed = SubscriptionParser.parseContent(body, resolvedTitle, nodesOnly = true)
-                        if (parsed.isEmpty() && !(allowFullConfig && looksLikeFullConfig(body))) {
+                        val mayHaveProviders = allowFullConfig && "proxy-providers:" in body
+                        val requiresFullParser = parsed.isEmpty() && allowFullConfig && looksLikeFullConfig(body)
+                        if (!requiresFullParser && !mayHaveProviders && parsed.none { SubscriptionCompat.canSelect(it.config) }) {
                             lastError = IllegalStateException("No supported proxy nodes found in subscription response")
                             return@use
                         }
@@ -856,6 +914,7 @@ class HacBoxRepository(
                         preferredUserAgent = reqUa,
                         fallbackTitle = currentGroup.name,
                         allowFullConfig = isFullMode,
+                        requirePolicies = isFullMode && hasSubscriptionPolicies(currentGroup.id),
                     )
                     suspend fun assertGroupUnchanged(): ProxyGroupEntity {
                         val latest = db.groupDao().getById(currentGroup.id)
@@ -947,7 +1006,9 @@ class HacBoxRepository(
                                     pid != null && pid in oldGroupIdSet
                                 }
                             }
+                            validateSubscriptionCandidate(currentGroup.id, profileIdRemap, activeChainOrDetourAffected)
                         }
+                        publishOverrideRemap(profileIdRemap)
                     }
 
                     val matchedRemembered = prevRememberedId?.let { profileIdRemap[it] }
@@ -1364,13 +1425,7 @@ class HacBoxRepository(
         profileIdMap: Map<Long, Long>,
         groupIdMap: Map<Long, Long> = emptyMap(),
     ) {
-        fun remapRef(raw: String): String {
-            val t = raw.trim()
-            if (!t.startsWith("node:")) return raw
-            val oldId = t.removePrefix("node:").toLongOrNull() ?: return raw
-            val newId = profileIdMap[oldId] ?: return raw
-            return if (newId == oldId) raw else "node:$newId"
-        }
+        fun remapRef(raw: String): String = remapNodeRef(raw, profileIdMap)
 
         if (profileIdMap.isNotEmpty()) {
             db.profileDao().getAll().forEach { p ->
@@ -1426,25 +1481,16 @@ class HacBoxRepository(
                 }
             }
         }
-        if (profileIdMap.isNotEmpty()) {
-            val rawOv = settings.current().overrideJson
-            if (rawOv.isNotBlank()) {
-                val parsed = runCatching {
-                    json.decodeFromString<com.hacrubin.hacbox.data.model.OverrideConfigDto>(rawOv)
-                }.getOrNull()
-                if (parsed != null && parsed.appendNodeGroups.isNotEmpty()) {
-                    var ovChanged = false
-                    val nextInjects = parsed.appendNodeGroups.map { entry ->
-                        val remapped = entry.memberRefs.map(::remapRef)
-                        if (remapped != entry.memberRefs) ovChanged = true
-                        entry.copy(memberRefs = remapped)
-                    }
-                    if (ovChanged) {
-                        val encodedOv = json.encodeToString(parsed.copy(appendNodeGroups = nextInjects))
-                        settings.update { it.copy(overrideJson = encodedOv) }
-                    }
-                }
-            }
+    }
+
+    // DataStore does not participate in Room rollbacks. Compute the candidate
+    // without publishing its node IDs until the database transaction succeeds.
+    private suspend fun publishOverrideRemap(remap: Map<Long, Long>) {
+        if (remap.isEmpty()) return
+        val current = settings.current().overrideJson
+        val next = remapOverrideJson(current, remap)
+        if (current != next) {
+            settings.update { if (it.overrideJson == current) it.copy(overrideJson = next) else it }
         }
     }
 
@@ -1495,6 +1541,7 @@ class HacBoxRepository(
     ) = withContext(Dispatchers.IO) {
         val insertedGroupIds = mutableListOf<Long>()
         val insertedProfileByGroup = LinkedHashMap<Long, MutableList<Long>>()
+        val profileIdMap = HashMap<Long, Long>(profiles.size)
 
         db.withTransaction {
             db.groupDao().deleteAll()
@@ -1532,7 +1579,6 @@ class HacBoxRepository(
                     orderIndex = if (p.orderIndex >= 0) p.orderIndex else idx,
                 )
             }
-            val profileIdMap = HashMap<Long, Long>(mappedProfiles.size)
             if (mappedProfiles.isNotEmpty()) {
                 val ids = db.profileDao().insertAll(mappedProfiles)
                 mappedProfiles.forEachIndexed { i, p ->
@@ -1578,6 +1624,7 @@ class HacBoxRepository(
             }
         }
 
+        publishOverrideRemap(profileIdMap)
         val allValidProfileIds = insertedProfileByGroup.values.flatten().toSet()
         settings.update { cur ->
             val nextGroupId = if (cur.selectedGroupId in insertedGroupIds) {
@@ -2312,7 +2359,11 @@ class HacBoxRepository(
                 profiles.firstOrNull { it.id == preferredProfileId }?.let { return it }
             }
 
-            val realNodes = profiles.filterNot { isLikelyInfoNode(it) }.ifEmpty { profiles }
+            val selectable = profiles.filter { profile ->
+                val config = runCatching { remapJson.decodeFromString<ProxyConfig>(profile.configJson) }.getOrNull()
+                config == null || SubscriptionCompat.canSelect(config)
+            }.ifEmpty { profiles }
+            val realNodes = selectable.filterNot { isLikelyInfoNode(it) }.ifEmpty { selectable }
 
             realNodes
                 .filter { it.latencyMs > 0 }
@@ -2324,6 +2375,56 @@ class HacBoxRepository(
                 ?.let { return it }
 
             return realNodes.first()
+        }
+
+        internal fun subscriptionCandidates(
+            current: AppSettings,
+            groupId: Long,
+            incoming: ProxyProfileEntity?,
+            active: ProxyProfileEntity?,
+            checkDependencies: Boolean,
+            remap: Map<Long, Long>,
+        ): List<AppSettings> {
+            val overrides = remapOverrideJson(current.overrideJson, remap)
+            val dependent = active?.takeIf { it.groupId != groupId && (checkDependencies || current.policyGroupsEnabled) }
+            return listOfNotNull(incoming, dependent).map { profile ->
+                current.copy(
+                    selectedProfileId = profile.id,
+                    selectedGroupId = profile.groupId,
+                    outboundMode = if (current.outboundMode == OutboundMode.DIRECT) OutboundMode.RULE else current.outboundMode,
+                    overrideJson = overrides,
+                )
+            }
+        }
+
+        private fun remapNodeRef(raw: String, remap: Map<Long, Long>): String {
+            val ref = raw.trim()
+            if (!ref.startsWith("node:")) return raw
+            val oldId = ref.removePrefix("node:").toLongOrNull() ?: return raw
+            val newId = remap[oldId] ?: return raw
+            return if (newId == oldId) raw else "node:$newId"
+        }
+
+        // Patch only node references. Re-encoding a typed override would discard
+        // fields added by a newer client during a cross-device sync.
+        internal fun remapOverrideJson(raw: String, remap: Map<Long, Long>): String {
+            if (raw.isBlank() || remap.isEmpty()) return raw
+            val root = runCatching { remapJson.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return raw
+            val groups = root["appendNodeGroups"] as? JsonArray ?: return raw
+            val updated = groups.map { item ->
+                val group = item as? JsonObject ?: return@map item
+                val refs = group["memberRefs"] as? JsonArray ?: return@map item
+                val next = refs.map { value ->
+                    if (value is JsonPrimitive && value.isString) {
+                        JsonPrimitive(remapNodeRef(value.content, remap))
+                    } else {
+                        value
+                    }
+                }
+                if (next == refs) group else JsonObject(group + ("memberRefs" to JsonArray(next)))
+            }
+            if (updated == groups) return raw
+            return JsonObject(root + ("appendNodeGroups" to JsonArray(updated))).toString()
         }
 
         private val remapJson = Json {

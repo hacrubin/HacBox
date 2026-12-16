@@ -37,6 +37,9 @@ import org.junit.Test
 class ParserAndBuilderTest {
     private val json = Json { ignoreUnknownKeys = true }
 
+    private fun realityTestKey(seed: Int): String = java.util.Base64.getUrlEncoder().withoutPadding()
+        .encodeToString(ByteArray(32) { (it + seed).toByte() })
+
     @Test
     fun vlessEncryptionAndEarlyDataSurviveImportAndExport() {
         val link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?" +
@@ -215,13 +218,13 @@ class ParserAndBuilderTest {
 
     @Test
     fun parseVlessRealityAndBuildSingBox114Config() {
-        val link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=TEST_PBK&sid=abcd&type=tcp#Tokyo-Reality"
+        val link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${realityTestKey(1)}&sid=abcd&type=tcp#Tokyo-Reality"
         val parsed = ShareLinkParser.parseLine(link)
         assertNotNull(parsed)
         assertEquals("Tokyo-Reality", parsed!!.name)
         assertEquals(ProxyProtocol.VLESS, parsed.config.protocol)
         assertTrue(parsed.config.realityEnabled)
-        assertEquals("TEST_PBK", parsed.config.realityPublicKey)
+        assertEquals(realityTestKey(1), parsed.config.realityPublicKey)
 
         val configStr = SingBoxConfigBuilder.buildRuntimeConfig(
             config = parsed.config,
@@ -1418,7 +1421,7 @@ class ParserAndBuilderTest {
         // 1. VLESS + XHTTP + REALITY + ECH share-link -> sing-box config -> export round-trip
         val xhttpLink = "vless://11111111-2222-3333-4444-555555555555@xhttp.example.com:443?" +
             "type=xhttp&mode=packet-up&path=%2Fsplit&host=cdn.example.com&security=reality&sni=www.example.com" +
-            "&fp=chrome&pbk=TEST_PBK&sid=12ab&flow=xtls-rprx-vision&ech=TEST_ECH_CONFIG#XHTTP-Node"
+            "&fp=chrome&pbk=${realityTestKey(1)}&sid=12ab&flow=xtls-rprx-vision&ech=TEST_ECH_CONFIG#XHTTP-Node"
         val parsedXhttp = ShareLinkParser.parseLine(xhttpLink)
         assertNotNull(parsedXhttp)
         assertEquals("xhttp", parsedXhttp!!.config.transport)
@@ -1694,14 +1697,14 @@ class ParserAndBuilderTest {
 
         // 6. Android VMess REALITY imported from sing-box JSON, V2Ray JSON, and Clash YAML must all retain
         //    REALITY in final SingBoxConfigBuilder runtime JSON.
-        val sbVmessReality = """{"outbounds":[{"type":"vmess","tag":"SB-VM-Real","server":"198.51.100.90","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","security":"aes-128-gcm","tls":{"enabled":true,"server_name":"real.example","utls":{"enabled":true,"fingerprint":"chrome"},"reality":{"enabled":true,"public_key":"SB_PUBKEY","short_id":"ab12"}}}]}"""
-        val v2VmessReality = """{"outbounds":[{"protocol":"vmess","tag":"V2-VM-Real","settings":{"vnext":[{"address":"198.51.100.91","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555","security":"aes-128-gcm"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"real2.example","fingerprint":"chrome","publicKey":"V2_PUBKEY","shortId":"cd34"}}}]}"""
-        val yamlVmessReality = "proxies:\n  - {name: \"Y-VM-Real\", type: vmess, server: 198.51.100.92, port: 443, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: aes-128-gcm, tls: true, servername: real3.example, client-fingerprint: chrome, reality-opts: {public-key: Y_PUBKEY, short-id: ef56}}\n"
+        val sbVmessReality = """{"outbounds":[{"type":"vmess","tag":"SB-VM-Real","server":"198.51.100.90","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","security":"aes-128-gcm","tls":{"enabled":true,"server_name":"real.example","utls":{"enabled":true,"fingerprint":"chrome"},"reality":{"enabled":true,"public_key":"${realityTestKey(2)}","short_id":"ab12"}}}]}"""
+        val v2VmessReality = """{"outbounds":[{"protocol":"vmess","tag":"V2-VM-Real","settings":{"vnext":[{"address":"198.51.100.91","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555","security":"aes-128-gcm"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"real2.example","fingerprint":"chrome","publicKey":"${realityTestKey(3)}","shortId":"cd34"}}}]}"""
+        val yamlVmessReality = "proxies:\n  - {name: \"Y-VM-Real\", type: vmess, server: 198.51.100.92, port: 443, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: aes-128-gcm, tls: true, servername: real3.example, client-fingerprint: chrome, reality-opts: {public-key: ${realityTestKey(4)}, short-id: ef56}}\n"
 
         listOf(
-            Triple(sbVmessReality, "SB_PUBKEY", "ab12"),
-            Triple(v2VmessReality, "V2_PUBKEY", "cd34"),
-            Triple(yamlVmessReality, "Y_PUBKEY", "ef56"),
+            Triple(sbVmessReality, realityTestKey(2), "ab12"),
+            Triple(v2VmessReality, realityTestKey(3), "cd34"),
+            Triple(yamlVmessReality, realityTestKey(4), "ef56"),
         ).forEach { (payload, wantPbk, wantSid) ->
             val items = SubscriptionParser.parseContent(payload)
             assertEquals(1, items.size)

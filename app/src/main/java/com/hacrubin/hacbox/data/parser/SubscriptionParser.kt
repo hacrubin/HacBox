@@ -2,6 +2,7 @@ package com.hacrubin.hacbox.data.parser
 
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.parser.SubscriptionCompat.hopInterval
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -16,6 +17,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
+import org.yaml.snakeyaml.nodes.MappingNode
+import org.yaml.snakeyaml.nodes.Node
+import org.yaml.snakeyaml.nodes.ScalarNode
+import org.yaml.snakeyaml.nodes.Tag
 
 import java.io.Reader
 import java.net.URI
@@ -175,6 +180,13 @@ object SubscriptionParser {
         val hasUnknownCustom: Boolean,
     )
 
+    internal fun unwrapSubscription(raw: String): String {
+        val text = raw.removePrefix("\uFEFF").trim()
+        if (text.length > 24 * 1024 * 1024 || ':' in text || text.startsWith("{") || text.startsWith("[")) return text
+        val decoded = ShareLinkParser.decodeBase64Flexible(text)?.removePrefix("\uFEFF")?.trim() ?: return text
+        return if (decoded.length <= 16 * 1024 * 1024 && ':' in decoded) decoded else text
+    }
+
     fun parseContent(
         raw: String,
         fallbackName: String = "Imported Config",
@@ -300,8 +312,9 @@ object SubscriptionParser {
             return parseSip008Array(element)
         }
         val obj = element as? JsonObject ?: return null
-        if (obj["servers"] is JsonArray) {
-            return parseSip008Array(obj["servers"]!!.jsonArray)
+        val servers = obj["servers"] as? JsonArray
+        if (servers != null && "outbounds" !in obj && "endpoints" !in obj) {
+            parseSip008Array(servers).takeIf { it.isNotEmpty() }?.let { return it }
         }
         parseTrustTunnelSubscriptionJson(obj)?.let { return listOf(it) }
 
@@ -552,7 +565,7 @@ object SubscriptionParser {
         val realityPbk = realObj?.get("publicKey")?.jsonPrimitive?.contentOrNull.orEmpty()
         val realitySid = realObj?.get("shortId")?.jsonPrimitive?.contentOrNull.orEmpty()
 
-        val trType = normalizeTransport(stream?.get("network")?.jsonPrimitive?.contentOrNull.orEmpty())
+        val trType = SubscriptionCompat.transport(stream?.get("network")?.jsonPrimitive?.contentOrNull.orEmpty())
         val wsObj = stream?.get("wsSettings") as? JsonObject
         val grpcObj = stream?.get("grpcSettings") as? JsonObject
         val upObj = stream?.get("httpupgradeSettings") as? JsonObject
@@ -941,6 +954,7 @@ object SubscriptionParser {
         }
         val echQueryServerName = (echObj?.get("query_server_name") as? JsonPrimitive)?.contentOrNull.orEmpty()
 
+        val plugin = SubscriptionCompat.plugin((ob["plugin"] as? JsonPrimitive)?.contentOrNull.orEmpty())
         val muxObj = ob["multiplex"] as? JsonObject
         val muxEnabled = (muxObj?.get("enabled") as? JsonPrimitive)?.booleanOrNull == true
         val muxProtocol = (muxObj?.get("protocol") as? JsonPrimitive)?.contentOrNull?.ifBlank { "h2mux" } ?: "h2mux"
@@ -950,9 +964,15 @@ object SubscriptionParser {
         val muxPadding = (muxObj?.get("padding") as? JsonPrimitive)?.booleanOrNull == true
 
         val trObj = ob["transport"] as? JsonObject
-        val trType = normalizeTransport((trObj?.get("type") as? JsonPrimitive)?.contentOrNull.orEmpty())
+        val trType = SubscriptionCompat.transport((trObj?.get("type") as? JsonPrimitive)?.contentOrNull.orEmpty())
         val trPath = (trObj?.get("path") as? JsonPrimitive)?.contentOrNull.orEmpty()
         val trHeaders = trObj?.get("headers") as? JsonObject
+        val extraHeaders = trHeaders.orEmpty().mapNotNull { (key, value) ->
+            if (key.equals("host", ignoreCase = true)) return@mapNotNull null
+            val items = if (value is JsonArray) value else listOf(value)
+            val values = items.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            if (values.isEmpty()) null else key to values
+        }.toMap()
         val hdrHostElem = trHeaders?.get("Host") ?: trHeaders?.get("host")
         val trHeaderHost = when (hdrHostElem) {
             is JsonPrimitive -> hdrHostElem.contentOrNull
@@ -981,6 +1001,8 @@ object SubscriptionParser {
                 transport = trType,
                 transportPath = trPath,
                 transportHost = trHost,
+                transportHeaders = extraHeaders,
+                httpMethod = (trObj?.get("method") as? JsonPrimitive)?.contentOrNull.orEmpty(),
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
@@ -1015,6 +1037,8 @@ object SubscriptionParser {
                 transport = trType,
                 transportPath = trPath,
                 transportHost = trHost,
+                transportHeaders = extraHeaders,
+                httpMethod = (trObj?.get("method") as? JsonPrimitive)?.contentOrNull.orEmpty(),
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
@@ -1045,8 +1069,9 @@ object SubscriptionParser {
                 serverPort = port,
                 method = normalizeSsCipher(ob["method"]?.jsonPrimitive?.contentOrNull ?: "aes-256-gcm"),
                 password = ob["password"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                plugin = ob["plugin"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                pluginOpts = ob["plugin_opts"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                plugin = plugin,
+                pluginOpts = SubscriptionCompat.pluginOptions(plugin, ob["plugin_opts"]?.jsonPrimitive?.contentOrNull.orEmpty()),
+                ssUotVersion = SubscriptionCompat.uotVersion(ob),
                 muxEnabled = muxEnabled,
                 muxProtocol = muxProtocol,
                 muxMaxConnections = muxMaxConns,
@@ -1062,6 +1087,8 @@ object SubscriptionParser {
                 transport = trType,
                 transportPath = trPath,
                 transportHost = trHost,
+                transportHeaders = extraHeaders,
+                httpMethod = (trObj?.get("method") as? JsonPrimitive)?.contentOrNull.orEmpty(),
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
@@ -1107,7 +1134,7 @@ object SubscriptionParser {
                     upMbps = ob["up_mbps"]?.jsonPrimitive?.intOrNull ?: 0,
                     downMbps = ob["down_mbps"]?.jsonPrimitive?.intOrNull ?: 0,
                     serverPorts = hoppingPorts,
-                    hopInterval = ob["hop_interval"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    hopInterval = ob.hopInterval(),
                 )
             }
             "hysteria" -> {
@@ -1128,7 +1155,7 @@ object SubscriptionParser {
                     upMbps = (ob["up_mbps"]?.jsonPrimitive?.intOrNull ?: parseMbps(ob["up"]?.jsonPrimitive?.contentOrNull, 50)).coerceAtLeast(1),
                     downMbps = (ob["down_mbps"]?.jsonPrimitive?.intOrNull ?: parseMbps(ob["down"]?.jsonPrimitive?.contentOrNull, 100)).coerceAtLeast(1),
                     serverPorts = sp,
-                    hopInterval = ob["hop_interval"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    hopInterval = ob.hopInterval(),
                 )
             }
             "anytls" -> ProxyConfig(
@@ -1611,21 +1638,22 @@ object SubscriptionParser {
 
     private fun parseSip008Array(arr: JsonArray): List<ParsedProxy> = arr.mapNotNull { item ->
         val obj = runCatching { item.jsonObject }.getOrNull() ?: return@mapNotNull null
-        val server = obj["server"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-        val port = obj["server_port"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
-        val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: "aes-256-gcm"
-        val password = obj["password"]?.jsonPrimitive?.contentOrNull ?: ""
-        val remarks = obj["remarks"]?.jsonPrimitive?.contentOrNull ?: "$server:$port"
+        val server = (obj["server"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val port = (obj["server_port"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 1..65535 } ?: return@mapNotNull null
+        val method = (obj["method"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val password = (obj["password"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val remarks = (obj["remarks"] as? JsonPrimitive)?.contentOrNull ?: "$server:$port"
+        val plugin = SubscriptionCompat.plugin((obj["plugin"] as? JsonPrimitive)?.contentOrNull.orEmpty())
         ParsedProxy(
             name = remarks,
             config = ProxyConfig(
                 protocol = ProxyProtocol.SHADOWSOCKS,
                 server = server,
                 serverPort = port,
-                method = method,
+                method = normalizeSsCipher(method),
                 password = password,
-                plugin = obj["plugin"]?.jsonPrimitive?.contentOrNull ?: "",
-                pluginOpts = obj["plugin_opts"]?.jsonPrimitive?.contentOrNull ?: "",
+                plugin = plugin,
+                pluginOpts = SubscriptionCompat.pluginOptions(plugin, (obj["plugin_opts"] as? JsonPrimitive)?.contentOrNull.orEmpty()),
             ),
         )
     }
@@ -1687,7 +1715,22 @@ object SubscriptionParser {
             codePointLimit = 50 * 1024 * 1024
             maxAliasesForCollections = 1000
         }
-        return Yaml(SafeConstructor(opts))
+        // Preserve leading zeroes in credentials and Reality short IDs before YAML
+        // turns an unquoted number into a decimal or octal integer.
+        return Yaml(object : SafeConstructor(opts) {
+            override fun constructObject(node: Node): Any? {
+                if (node is MappingNode) {
+                    for (item in node.value) {
+                        val key = (item.keyNode as? ScalarNode)?.value ?: continue
+                        val value = item.valueNode as? ScalarNode ?: continue
+                        if (value.tag != Tag.NULL && (key == "short-id" || key == "password" || key == "obfs-password")) {
+                            value.tag = Tag.STR
+                        }
+                    }
+                }
+                return super.constructObject(node)
+            }
+        })
     }
 
     private val globalFingerprintRegex = Regex("(?m)^\\s*global-client-fingerprint\\s*:\\s*['\"]?([a-zA-Z0-9_-]+)['\"]?")
@@ -1996,20 +2039,7 @@ object SubscriptionParser {
         else -> emptyList()
     }
 
-    private fun normalizeTransport(raw: String): String = when (raw.trim().lowercase()) {
-        "ws", "websocket" -> "ws"
-        "grpc" -> "grpc"
-        "http", "h2" -> "http"
-        "httpupgrade" -> "httpupgrade"
-        "xhttp", "splithttp" -> "xhttp"
-        "quic" -> "quic"
-        else -> "tcp"
-    }
-
-    private fun normalizeSsCipher(raw: String): String = when (raw.trim().lowercase()) {
-        "dummy" -> "none"
-        else -> raw.trim().ifBlank { "aes-256-gcm" }
-    }
+    private fun normalizeSsCipher(raw: String): String = SubscriptionCompat.cipher(raw)
 
     private fun normalizeVlessFlow(raw: String): String {
         val clean = raw.trim()
@@ -2355,11 +2385,18 @@ object SubscriptionParser {
         val httpHeaders = httpOpts?.get("headers") as? Map<String, Any?>
         val xhttpHeaders = xhttpOpts?.get("headers") as? Map<String, Any?>
 
+        val extraHeaders = when (explicitNetwork) {
+            "ws", "websocket" -> wsHeaders
+            "http" -> httpHeaders
+            else -> null
+        }.orEmpty().filterKeys { !it.equals("host", ignoreCase = true) }.mapValues { (_, value) ->
+            if (value is List<*>) value.mapNotNull { it?.toString() } else listOfNotNull(value?.toString())
+        }
         val isHttpUpgrade = asBool(wsOpts?.get("v2ray-http-upgrade"), false)
         val network = when {
             isHttpUpgrade -> "httpupgrade"
             explicitNetwork.isEmpty() && xhttpOpts != null -> "xhttp"
-            else -> normalizeTransport(explicitNetwork.ifBlank { "tcp" })
+            else -> SubscriptionCompat.transport(explicitNetwork)
         }
 
         fun firstString(v: Any?): String? = when (v) {
@@ -2426,6 +2463,8 @@ object SubscriptionParser {
                 transport = network,
                 transportPath = path,
                 transportHost = wsHost,
+                transportHeaders = extraHeaders,
+                httpMethod = firstString(httpOpts?.get("method")).orEmpty(),
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
@@ -2459,6 +2498,8 @@ object SubscriptionParser {
                 transport = network,
                 transportPath = path,
                 transportHost = wsHost,
+                transportHeaders = extraHeaders,
+                httpMethod = firstString(httpOpts?.get("method")).orEmpty(),
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,
@@ -2483,27 +2524,12 @@ object SubscriptionParser {
                 muxPadding = muxPadding,
             )
             "ss" -> {
-                val rawPlugin = m["plugin"]?.toString()?.trim().orEmpty()
-                val pluginOptsMap = m["plugin-opts"] as? Map<String, Any?>
-                val resolvedPlugin = when (rawPlugin.lowercase()) {
-                    "obfs", "obfs-local" -> "obfs-local"
-                    "v2ray-plugin" -> "v2ray-plugin"
-                    else -> "" // Only SIP003 plugins supported natively by sing-box shadowsocks outbound
-                }
-                val resolvedPluginOpts = when {
-                    resolvedPlugin.isEmpty() -> ""
-                    pluginOptsMap != null && resolvedPlugin == "obfs-local" -> buildList {
-                        pluginOptsMap["mode"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("obfs=$it") }
-                        pluginOptsMap["host"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("obfs-host=$it") }
-                    }.joinToString(";")
-                    pluginOptsMap != null && resolvedPlugin == "v2ray-plugin" -> buildList {
-                        pluginOptsMap["mode"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("mode=$it") }
-                        if (asBool(pluginOptsMap["tls"], false)) add("tls")
-                        pluginOptsMap["host"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("host=$it") }
-                        pluginOptsMap["path"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { add("path=$it") }
-                        if (asBool(pluginOptsMap["mux"], false)) add("mux=8")
-                    }.joinToString(";")
-                    else -> m["plugin-opts"]?.toString()?.trim().orEmpty()
+                val resolvedPlugin = SubscriptionCompat.plugin(m["plugin"]?.toString().orEmpty())
+                // Clash uses legacy UoT by default, native sing-box JSON uses v2.
+                val uotVersion = when {
+                    !asBool(m["udp-over-tcp"]) -> 0
+                    m["udp-over-tcp-version"]?.toString().isNullOrBlank() -> 1
+                    else -> asInt(m["udp-over-tcp-version"])?.let { if (it == 0) 1 else it } ?: -1
                 }
                 ProxyConfig(
                     protocol = ProxyProtocol.SHADOWSOCKS,
@@ -2512,7 +2538,10 @@ object SubscriptionParser {
                     method = normalizeSsCipher(m["cipher"]?.toString() ?: "aes-256-gcm"),
                     password = m["password"]?.toString() ?: "",
                     plugin = resolvedPlugin,
-                    pluginOpts = resolvedPluginOpts,
+                    pluginOpts = SubscriptionCompat.clashOptions(
+                        resolvedPlugin, m["plugin-opts"], m["client-fingerprint"]?.toString().orEmpty(),
+                    ),
+                    ssUotVersion = uotVersion,
                     muxEnabled = muxEnabled,
                     muxProtocol = muxProtocol,
                     muxMaxConnections = muxMaxConns,
@@ -2529,6 +2558,8 @@ object SubscriptionParser {
                 transport = network,
                 transportPath = path,
                 transportHost = wsHost,
+                transportHeaders = extraHeaders,
+                httpMethod = firstString(httpOpts?.get("method")).orEmpty(),
                 grpcServiceName = grpcService,
                 xhttpMode = xhttpMode,
                 xhttpExtra = xhttpExtra,

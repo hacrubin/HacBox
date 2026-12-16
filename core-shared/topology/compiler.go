@@ -26,65 +26,68 @@ const (
 // ProxyConfig matches the exact portable JSON shape of both core-daemon/internal/model.ProxyConfig
 // and Android ProxyConfig.kt.
 type ProxyConfig struct {
-	Protocol                 string            `json:"protocol"`
-	Server                   string            `json:"server"`
-	ServerPort               int               `json:"serverPort"`
-	UUID                     string            `json:"uuid,omitempty"`
-	Password                 string            `json:"password,omitempty"`
-	Username                 string            `json:"username,omitempty"`
-	Method                   string            `json:"method,omitempty"`
-	AlterID                  int               `json:"alterId,omitempty"`
-	Security                 string            `json:"security,omitempty"`
-	Flow                     string            `json:"flow,omitempty"`
-	PacketEncoding           string            `json:"packetEncoding,omitempty"`
-	Plugin                   string            `json:"plugin,omitempty"`
-	PluginOpts               string            `json:"pluginOpts,omitempty"`
-	Transport                string            `json:"transport,omitempty"`
-	TransportPath            string            `json:"transportPath,omitempty"`
-	TransportHost            string            `json:"transportHost,omitempty"`
-	GrpcServiceName          string            `json:"grpcServiceName,omitempty"`
-	XhttpMode                string            `json:"xhttpMode,omitempty"`
-	XhttpExtra               string            `json:"xhttpExtra,omitempty"`
-	VlessEncryption          string            `json:"vlessEncryption,omitempty"`
-	WsEarlyData              int               `json:"wsEarlyData,omitempty"`
-	WsEarlyDataHeader        string            `json:"wsEarlyDataHeader,omitempty"`
-	WgAmnezia                map[string]string `json:"wgAmnezia,omitempty"`
-	RealmUrl                 string            `json:"realmUrl,omitempty"`
-	RealmId                  string            `json:"realmId,omitempty"`
-	RealmToken               string            `json:"realmToken,omitempty"`
-	RealmStun                []string          `json:"realmStun,omitempty"`
-	RealmIpVersion           int               `json:"realmIpVersion,omitempty"`
-	OcFlavor                 string            `json:"ocFlavor,omitempty"`
-	OcPath                   string            `json:"ocPath,omitempty"`
-	OcAuthGroup              string            `json:"ocAuthGroup,omitempty"`
-	OcCookie                 string            `json:"ocCookie,omitempty"`
-	OcNoUdp                  bool              `json:"ocNoUdp,omitempty"`
-	OcFingerprint            string            `json:"ocFingerprint,omitempty"`
-	OcCa                     string            `json:"ocCa,omitempty"`
-	OcCertificate            string            `json:"ocCertificate,omitempty"`
-	OcKey                    string            `json:"ocKey,omitempty"`
-	TlsEnabled               bool              `json:"tlsEnabled,omitempty"`
-	Sni                      string            `json:"sni,omitempty"`
-	Alpn                     []string          `json:"alpn,omitempty"`
-	AllowInsecure            bool              `json:"allowInsecure,omitempty"`
-	TlsCertificate           string            `json:"tlsCertificate,omitempty"`
-	UtlsFingerprint          string            `json:"utlsFingerprint,omitempty"`
-	RealityEnabled           bool              `json:"realityEnabled,omitempty"`
-	RealityPublicKey         string            `json:"realityPublicKey,omitempty"`
-	RealityShortId           string            `json:"realityShortId,omitempty"`
-	EchEnabled               bool              `json:"echEnabled,omitempty"`
-	EchConfig                string            `json:"echConfig,omitempty"`
-	EchQueryServerName       string            `json:"echQueryServerName,omitempty"`
-	MuxEnabled               bool              `json:"muxEnabled,omitempty"`
-	MuxProtocol              string            `json:"muxProtocol,omitempty"`
-	MuxMaxConnections        int               `json:"muxMaxConnections,omitempty"`
-	MuxMinStreams            int               `json:"muxMinStreams,omitempty"`
-	MuxMaxStreams            int               `json:"muxMaxStreams,omitempty"`
-	MuxPadding               bool              `json:"muxPadding,omitempty"`
-	NaiveQuic                bool              `json:"naiveQuic,omitempty"`
-	NaiveUot                 bool              `json:"naiveUot,omitempty"`
-	NaiveInsecureConcurrency int               `json:"naiveInsecureConcurrency,omitempty"`
-	SocksVersion             string            `json:"socksVersion,omitempty"`
+	Protocol                 string              `json:"protocol"`
+	Server                   string              `json:"server"`
+	ServerPort               int                 `json:"serverPort"`
+	UUID                     string              `json:"uuid,omitempty"`
+	Password                 string              `json:"password,omitempty"`
+	Username                 string              `json:"username,omitempty"`
+	Method                   string              `json:"method,omitempty"`
+	AlterID                  int                 `json:"alterId,omitempty"`
+	Security                 string              `json:"security,omitempty"`
+	Flow                     string              `json:"flow,omitempty"`
+	PacketEncoding           string              `json:"packetEncoding,omitempty"`
+	Plugin                   string              `json:"plugin,omitempty"`
+	PluginOpts               string              `json:"pluginOpts,omitempty"`
+	SsUotVersion             int                 `json:"ssUotVersion,omitempty"`
+	Transport                string              `json:"transport,omitempty"`
+	TransportHeaders         map[string][]string `json:"transportHeaders,omitempty"`
+	HttpMethod               string              `json:"httpMethod,omitempty"`
+	TransportPath            string              `json:"transportPath,omitempty"`
+	TransportHost            string              `json:"transportHost,omitempty"`
+	GrpcServiceName          string              `json:"grpcServiceName,omitempty"`
+	XhttpMode                string              `json:"xhttpMode,omitempty"`
+	XhttpExtra               string              `json:"xhttpExtra,omitempty"`
+	VlessEncryption          string              `json:"vlessEncryption,omitempty"`
+	WsEarlyData              int                 `json:"wsEarlyData,omitempty"`
+	WsEarlyDataHeader        string              `json:"wsEarlyDataHeader,omitempty"`
+	WgAmnezia                map[string]string   `json:"wgAmnezia,omitempty"`
+	RealmUrl                 string              `json:"realmUrl,omitempty"`
+	RealmId                  string              `json:"realmId,omitempty"`
+	RealmToken               string              `json:"realmToken,omitempty"`
+	RealmStun                []string            `json:"realmStun,omitempty"`
+	RealmIpVersion           int                 `json:"realmIpVersion,omitempty"`
+	OcFlavor                 string              `json:"ocFlavor,omitempty"`
+	OcPath                   string              `json:"ocPath,omitempty"`
+	OcAuthGroup              string              `json:"ocAuthGroup,omitempty"`
+	OcCookie                 string              `json:"ocCookie,omitempty"`
+	OcNoUdp                  bool                `json:"ocNoUdp,omitempty"`
+	OcFingerprint            string              `json:"ocFingerprint,omitempty"`
+	OcCa                     string              `json:"ocCa,omitempty"`
+	OcCertificate            string              `json:"ocCertificate,omitempty"`
+	OcKey                    string              `json:"ocKey,omitempty"`
+	TlsEnabled               bool                `json:"tlsEnabled,omitempty"`
+	Sni                      string              `json:"sni,omitempty"`
+	Alpn                     []string            `json:"alpn,omitempty"`
+	AllowInsecure            bool                `json:"allowInsecure,omitempty"`
+	TlsCertificate           string              `json:"tlsCertificate,omitempty"`
+	UtlsFingerprint          string              `json:"utlsFingerprint,omitempty"`
+	RealityEnabled           bool                `json:"realityEnabled,omitempty"`
+	RealityPublicKey         string              `json:"realityPublicKey,omitempty"`
+	RealityShortId           string              `json:"realityShortId,omitempty"`
+	EchEnabled               bool                `json:"echEnabled,omitempty"`
+	EchConfig                string              `json:"echConfig,omitempty"`
+	EchQueryServerName       string              `json:"echQueryServerName,omitempty"`
+	MuxEnabled               bool                `json:"muxEnabled,omitempty"`
+	MuxProtocol              string              `json:"muxProtocol,omitempty"`
+	MuxMaxConnections        int                 `json:"muxMaxConnections,omitempty"`
+	MuxMinStreams            int                 `json:"muxMinStreams,omitempty"`
+	MuxMaxStreams            int                 `json:"muxMaxStreams,omitempty"`
+	MuxPadding               bool                `json:"muxPadding,omitempty"`
+	NaiveQuic                bool                `json:"naiveQuic,omitempty"`
+	NaiveUot                 bool                `json:"naiveUot,omitempty"`
+	NaiveInsecureConcurrency int                 `json:"naiveInsecureConcurrency,omitempty"`
+	SocksVersion             string              `json:"socksVersion,omitempty"`
 	// Hysteria2 / Hysteria v1 port hopping & obfs
 	UpMbps       int      `json:"upMbps,omitempty"`
 	DownMbps     int      `json:"downMbps,omitempty"`
@@ -1227,6 +1230,26 @@ func (st *compilerState) compilePolicyGroup(
 		memberTags = append(memberTags, tag)
 	}
 
+	// Omit only incompatible leaf candidates. Explicit routing, chain and
+	// selection dependencies must fail instead of changing their destination.
+	skipped := false
+	addProfile := func(p ProfileInput) error {
+		if err := CompatibilityError(p.Config); err != nil {
+			if selected, ok := parseNodeRefOrTag(pg.Selected); ok && selected == p.ID {
+				return fmt.Errorf("selected node %d: %w", p.ID, err)
+			}
+			skipped = true
+			st.warnings = append(st.warnings, fmt.Sprintf("group %q skipped node %d: %v", pg.Tag, p.ID, err))
+			return nil
+		}
+		tag, err := st.compileProfileCanonical(p, nextStack)
+		if err != nil {
+			return err
+		}
+		addMember(tag)
+		return nil
+	}
+
 	// 1. Explicit ordered MemberRefs
 	for _, ref := range pg.MemberRefs {
 		ref = strings.TrimSpace(ref)
@@ -1255,11 +1278,9 @@ func (st *compilerState) compilePolicyGroup(
 				addMember(sub.Tag)
 			} else if pid, isNode := parseNodeRef(ref); isNode {
 				if p, ok := st.profilesByID[pid]; ok && !isCustomProtocol(p) {
-					tag, err := st.compileProfileCanonical(p, nextStack)
-					if err != nil {
+					if err := addProfile(p); err != nil {
 						return err
 					}
-					addMember(tag)
 				}
 			}
 		}
@@ -1308,15 +1329,13 @@ func (st *compilerState) compilePolicyGroup(
 				continue
 			}
 			// Avoid compiling an invalid cycle if a node inside this dynamic filter detours back into pg.
-			tag, err := st.compileProfileCanonical(p, nextStack)
-			if err != nil {
+			if err := addProfile(p); err != nil {
 				if strings.Contains(err.Error(), "cycle detected") {
 					st.warnings = append(st.warnings, fmt.Sprintf("skipped %q from group %q to avoid cycle", p.Name, pg.Tag))
 					continue
 				}
 				return err
 			}
-			addMember(tag)
 		}
 	}
 
@@ -1331,7 +1350,7 @@ func (st *compilerState) compilePolicyGroup(
 				break
 			}
 		}
-		isScopedOrFiltered := pg.OriginGroupID > 0 ||
+		isScopedOrFiltered := skipped || pg.OriginGroupID > 0 ||
 			hasPositiveSource ||
 			strings.TrimSpace(pg.IncludeRegex) != "" ||
 			(strings.TrimSpace(pg.ExcludeRegex) != "" && pg.ExcludeRegex != DefaultInfoExcludeRegex)
@@ -1504,6 +1523,9 @@ func (st *compilerState) compileProfileAsTag(
 	nextStack := append(append([]string{}, stack...), nodeKey)
 
 	proto := effectiveProtocol(p)
+	if err := CompatibilityError(p.Config); err != nil {
+		return fmt.Errorf("node %d: %w", p.ID, err)
+	}
 	if proto == "CHAIN" {
 		hops := compactStrings(p.Config.ChainHops)
 		if len(hops) == 0 {
@@ -1771,6 +1793,9 @@ func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []s
 			if pid, ok := parseNodeRefOrTag(sel); ok {
 				norm := fmt.Sprintf("node:%d", pid)
 				if validExplicit[norm] || validDynamic[pid] {
+					if err := CompatibilityError(st.profilesByID[pid].Config); err != nil {
+						return "", fmt.Errorf("selected node %d: %w", pid, err)
+					}
 					if tag, err := st.resolveOrCompileDetourRef(norm, pg.OriginGroupID, nextStack); err == nil {
 						return tag, nil
 					}
@@ -1797,6 +1822,9 @@ func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []s
 		}
 	}
 	for _, p := range dynamicCandidates {
+		if CompatibilityError(p.Config) != nil {
+			continue
+		}
 		tag, err := st.compileProfileCanonical(p, nextStack)
 		if err != nil {
 			if strings.Contains(err.Error(), "cycle detected") || strings.Contains(err.Error(), "has no available entry node") {
@@ -2074,19 +2102,20 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		ob["type"] = "shadowsocks"
 		ob["server"] = c.Server
 		ob["server_port"] = c.ServerPort
-		m := c.Method
-		if m == "" {
-			m = "aes-256-gcm"
-		}
-		ob["method"] = m
+		ob["method"] = SSCipher(c.Method)
 		ob["password"] = c.Password
-		if c.Plugin != "" {
-			ob["plugin"] = c.Plugin
+		if plugin := SSPlugin(c.Plugin); plugin != "" {
+			ob["plugin"] = plugin
 			if c.PluginOpts != "" {
-				ob["plugin_opts"] = c.PluginOpts
+				ob["plugin_opts"] = SSPluginOptions(plugin, c.PluginOpts)
 			}
 		}
-		putMultiplexIfEnabled(ob, c)
+		if c.SsUotVersion > 0 {
+			ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": c.SsUotVersion}
+		} else {
+			// sing-box gives UDP over TCP precedence over outbound multiplexing.
+			putMultiplexIfEnabled(ob, c)
+		}
 	case "TROJAN":
 		ob["type"] = "trojan"
 		ob["server"] = c.Server
@@ -2103,8 +2132,13 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if ports := normalizeHysteriaPorts(c.ServerPorts); len(ports) > 0 {
 			ob["server_ports"] = ports
 		}
-		if hop := normalizeDurationString(c.HopInterval); hop != "" {
+		if hop, upper, err := hopIntervals(c.HopInterval); err != nil {
+			ob["hop_interval"] = c.HopInterval
+		} else if hop != "" {
 			ob["hop_interval"] = hop
+			if upper != "" {
+				ob["hop_interval_max"] = upper
+			}
 		}
 		if c.UpMbps > 0 {
 			ob["up_mbps"] = c.UpMbps
@@ -2124,6 +2158,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 			delete(ob, "server_port")
 			delete(ob, "server_ports")
 			delete(ob, "hop_interval")
+			delete(ob, "hop_interval_max")
 			stun := c.RealmStun
 			if len(stun) == 0 {
 				// The official Realm URI makes STUN optional, but sing-box requires an explicit list.
@@ -2153,8 +2188,13 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if ports := normalizeHysteriaPorts(c.ServerPorts); len(ports) > 0 {
 			ob["server_ports"] = ports
 		}
-		if hop := normalizeDurationString(c.HopInterval); hop != "" {
+		if hop, upper, err := hopIntervals(c.HopInterval); err != nil {
+			ob["hop_interval"] = c.HopInterval
+		} else if hop != "" {
 			ob["hop_interval"] = hop
+			if upper != "" {
+				ob["hop_interval_max"] = upper
+			}
 		}
 		up := c.UpMbps
 		if up <= 0 {
@@ -2642,8 +2682,15 @@ func putTransportIfNeeded(ob map[string]any, c ProxyConfig) {
 			tr["max_early_data"] = size
 			tr["early_data_header_name"] = header
 		}
-		if c.TransportHost != "" {
-			tr["headers"] = map[string]any{"Host": c.TransportHost}
+		if c.TransportHost != "" || len(c.TransportHeaders) > 0 {
+			headers := make(map[string]any)
+			for k, v := range c.TransportHeaders {
+				headers[k] = v
+			}
+			if c.TransportHost != "" {
+				headers["Host"] = c.TransportHost
+			}
+			tr["headers"] = headers
 		}
 		ob["transport"] = tr
 	case "grpc":
@@ -2654,6 +2701,12 @@ func putTransportIfNeeded(ob map[string]any, c ProxyConfig) {
 		ob["transport"] = tr
 	case "http", "h2":
 		tr := map[string]any{"type": "http"}
+		if c.HttpMethod != "" {
+			tr["method"] = c.HttpMethod
+		}
+		if len(c.TransportHeaders) > 0 {
+			tr["headers"] = c.TransportHeaders
+		}
 		if c.TransportPath != "" {
 			tr["path"] = c.TransportPath
 		}

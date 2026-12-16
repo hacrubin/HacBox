@@ -16,139 +16,7 @@ import (
 )
 
 func fromTopologyProxyConfig(c topology.ProxyConfig) model.ProxyConfig {
-	return model.ProxyConfig{
-		Protocol:                 model.ProxyProtocol(c.Protocol),
-		Server:                   c.Server,
-		ServerPort:               c.ServerPort,
-		UUID:                     c.UUID,
-		Password:                 c.Password,
-		Username:                 c.Username,
-		Method:                   c.Method,
-		AlterID:                  c.AlterID,
-		Security:                 c.Security,
-		Flow:                     c.Flow,
-		PacketEncoding:           c.PacketEncoding,
-		Plugin:                   c.Plugin,
-		PluginOpts:               c.PluginOpts,
-		Transport:                c.Transport,
-		TransportPath:            c.TransportPath,
-		TransportHost:            c.TransportHost,
-		GrpcServiceName:          c.GrpcServiceName,
-		XhttpMode:                c.XhttpMode,
-		XhttpExtra:               c.XhttpExtra,
-		VlessEncryption:          c.VlessEncryption,
-		WsEarlyData:              c.WsEarlyData,
-		WsEarlyDataHeader:        c.WsEarlyDataHeader,
-		WgAmnezia:                c.WgAmnezia,
-		RealmUrl:                 c.RealmUrl,
-		RealmId:                  c.RealmId,
-		RealmToken:               c.RealmToken,
-		RealmStun:                c.RealmStun,
-		RealmIpVersion:           c.RealmIpVersion,
-		OcFlavor:                 c.OcFlavor,
-		OcPath:                   c.OcPath,
-		OcAuthGroup:              c.OcAuthGroup,
-		OcCookie:                 c.OcCookie,
-		OcNoUdp:                  c.OcNoUdp,
-		OcFingerprint:            c.OcFingerprint,
-		OcCa:                     c.OcCa,
-		OcCertificate:            c.OcCertificate,
-		OcKey:                    c.OcKey,
-		TlsEnabled:               c.TlsEnabled,
-		Sni:                      c.Sni,
-		Alpn:                     c.Alpn,
-		AllowInsecure:            c.AllowInsecure,
-		TlsCertificate:           c.TlsCertificate,
-		UtlsFingerprint:          c.UtlsFingerprint,
-		RealityEnabled:           c.RealityEnabled,
-		RealityPublicKey:         c.RealityPublicKey,
-		RealityShortId:           c.RealityShortId,
-		EchEnabled:               c.EchEnabled,
-		EchConfig:                c.EchConfig,
-		EchQueryServerName:       c.EchQueryServerName,
-		MuxEnabled:               c.MuxEnabled,
-		MuxProtocol:              c.MuxProtocol,
-		MuxMaxConnections:        c.MuxMaxConnections,
-		MuxMinStreams:            c.MuxMinStreams,
-		MuxMaxStreams:            c.MuxMaxStreams,
-		MuxPadding:               c.MuxPadding,
-		NaiveQuic:                c.NaiveQuic,
-		NaiveUot:                 c.NaiveUot,
-		NaiveInsecureConcurrency: c.NaiveInsecureConcurrency,
-		SocksVersion:             c.SocksVersion,
-		UpMbps:                   c.UpMbps,
-		DownMbps:                 c.DownMbps,
-		ObfsType:                 c.ObfsType,
-		ObfsPassword:             c.ObfsPassword,
-		ServerPorts:              c.ServerPorts,
-		HopInterval:              c.HopInterval,
-		IdleSessionCheckInterval: c.IdleSessionCheckInterval,
-		IdleSessionTimeout:       c.IdleSessionTimeout,
-		MinIdleSession:           c.MinIdleSession,
-		ProtocolVersion:          c.ProtocolVersion,
-		SshPrivateKey:            c.SshPrivateKey,
-		SshPrivateKeyPassphrase:  c.SshPrivateKeyPassphrase,
-		SshHostKey:               c.SshHostKey,
-		SshClientVersion:         c.SshClientVersion,
-		SnellUserKey:             c.SnellUserKey,
-		SnellReuse:               c.SnellReuse,
-		SnellMode:                c.SnellMode,
-		CongestionControl:        c.CongestionControl,
-		UdpRelayMode:             c.UdpRelayMode,
-		ZeroRttHandshake:         c.ZeroRttHandshake,
-		WgPrivateKey:             c.WgPrivateKey,
-		WgPeerPublicKey:          c.WgPeerPublicKey,
-		WgPreSharedKey:           c.WgPreSharedKey,
-		WgLocalAddresses:         c.WgLocalAddresses,
-		WgReserved:               c.WgReserved,
-		WgMtu:                    c.WgMtu,
-		SsrProtocol:              c.SsrProtocol,
-		SsrProtocolParam:         c.SsrProtocolParam,
-		SsrObfs:                  c.SsrObfs,
-		SsrObfsParam:             c.SsrObfsParam,
-		JuicityPinnedCertSha256:  c.JuicityPinnedCertSha256,
-		MieruPortRange:           c.MieruPortRange,
-		MieruTransport:           c.MieruTransport,
-		MieruMultiplexing:        c.MieruMultiplexing,
-		MieruHandshakeMode:       c.MieruHandshakeMode,
-		MieruTrafficPattern:      c.MieruTrafficPattern,
-		MieruMtu:                 c.MieruMtu,
-		MieruDialerProtocol:      c.MieruDialerProtocol,
-		MieruDialerHost:          c.MieruDialerHost,
-		MieruDialerPort:          c.MieruDialerPort,
-		MieruDialerUdpAssociate:  c.MieruDialerUdpAssociate,
-		MieruDialerUsername:      c.MieruDialerUsername,
-		MieruDialerPassword:      c.MieruDialerPassword,
-		TrustTunnelQuic:          c.TrustTunnelQuic,
-		TrustTunnelHealthCheck:   c.TrustTunnelHealthCheck,
-		MasquePrivateKey:         c.MasquePrivateKey,
-		MasquePublicKey:          c.MasquePublicKey,
-		MasqueLocalAddresses:     c.MasqueLocalAddresses,
-		MasqueUri:                c.MasqueUri,
-		MasqueMtu:                c.MasqueMtu,
-		OvpnMode:                 c.OvpnMode,
-		OvpnNetwork:              c.OvpnNetwork,
-		OvpnCaCert:               c.OvpnCaCert,
-		OvpnPeerFingerprints:     c.OvpnPeerFingerprints,
-		OvpnClientCert:           c.OvpnClientCert,
-		OvpnClientKey:            c.OvpnClientKey,
-		OvpnStaticKey:            c.OvpnStaticKey,
-		OvpnTlsCryptType:         c.OvpnTlsCryptType,
-		OvpnTlsCryptKey:          c.OvpnTlsCryptKey,
-		OvpnKeyDirection:         c.OvpnKeyDirection,
-		OvpnCipher:               c.OvpnCipher,
-		OvpnDataCiphers:          c.OvpnDataCiphers,
-		OvpnAuth:                 c.OvpnAuth,
-		OvpnLocalAddresses:       c.OvpnLocalAddresses,
-		OvpnMtu:                  c.OvpnMtu,
-		ServerDns:                c.ServerDns,
-		ServerDnsFallbacks:       c.ServerDnsFallbacks,
-		RawSingBoxJson:           c.RawSingBoxJson,
-		DetourRef:                c.DetourRef,
-		ChainHops:                c.ChainHops,
-		SourceProvider:           c.SourceProvider,
-		SourceName:               c.SourceName,
-	}
+	return model.FromTopologyConfig(c)
 }
 
 func (s *Server) groupProfiles(groupID int64) []model.ProxyProfile {
@@ -289,6 +157,14 @@ func (s *Server) applyFullSubscriptionBody(
 	verifyBeforeWrite func() error,
 ) (int, int, int, []string, bool, error) {
 	bundle, err := subscription.ParseFullConfig(rawBody)
+	// A fallback User-Agent may return a plain link list instead of the full
+	// policy document. Never discard existing routes on a format change.
+	if isRefresh && (err == nil || err == subscription.ErrNotFullConfig) && !bundle.HasFullConfig() && s.hasSubscriptionPolicies(grp) {
+		return 0, 0, 0, nil, true, fmt.Errorf("subscription returned nodes without policies; existing configuration preserved")
+	}
+	if err == subscription.ErrNotFullConfig {
+		return 0, 0, 0, nil, false, nil
+	}
 	if err != nil || bundle == nil {
 		return 0, 0, 0, nil, false, err
 	}
@@ -344,6 +220,9 @@ func (s *Server) applyFullSubscriptionBody(
 		return 0, 0, 0, bundle.Warnings, true, err
 	}
 
+	if err := bundle.ValidateCompatibility(); err != nil {
+		return 0, 0, 0, bundle.Warnings, true, err
+	}
 	profiles := make([]model.ProxyProfile, 0, len(bundle.Proxies))
 	for _, p := range bundle.Proxies {
 		cfg := fromTopologyProxyConfig(p.Config)
@@ -420,7 +299,13 @@ func (s *Server) applyFullSubscriptionBody(
 		}
 	}
 
-	added, err := s.store.ReplaceGroupProfiles(grp.ID, profiles)
+	candidate, commit := s.store.PrepareSubscription()
+	if verifyBeforeWrite != nil {
+		if err := verifyBeforeWrite(); err != nil {
+			return 0, 0, 0, bundle.Warnings, true, err
+		}
+	}
+	added, err := candidate.ReplaceGroupProfiles(grp.ID, profiles)
 	if err != nil {
 		return 0, 0, 0, bundle.Warnings, true, err
 	}
@@ -446,7 +331,7 @@ func (s *Server) applyFullSubscriptionBody(
 		if ref != "proxy" && ref != "direct" && ref != "block" {
 			prof := added[i]
 			prof.Config.DetourRef = ref
-			if _, err := s.store.SaveProfile(prof); err != nil {
+			if _, err := candidate.SaveProfile(prof); err != nil {
 				return len(added), 0, 0, bundle.Warnings, true, err
 			}
 		}
@@ -456,10 +341,63 @@ func (s *Server) applyFullSubscriptionBody(
 	importedRules := buildImportedRules(grp.ID, bundle.Rules, groupTags, nameToID)
 	hostsJson := marshalHostsJSON(bundle.Hosts)
 
-	if err := s.store.ReplaceSubscriptionFullConfig(grp.ID, importedPGs, importedRules, hostsJson); err != nil {
+	if err := candidate.ReplaceSubscriptionFullConfig(grp.ID, importedPGs, importedRules, hostsJson); err != nil {
 		return len(added), 0, 0, bundle.Warnings, true, err
 	}
+	if isRefresh {
+		if err := s.validateSubscriptionCandidate(candidate, grp.ID, added); err != nil {
+			return 0, 0, 0, bundle.Warnings, true, err
+		}
+	}
+	if err := commit(); err != nil {
+		return 0, 0, 0, bundle.Warnings, true, err
+	}
 	return len(added), len(importedPGs), len(importedRules), bundle.Warnings, true, nil
+}
+
+// Validate before publishing remapped IDs, including when the daemon is stopped.
+// CheckConfig creates the actual outbounds without starting listeners or dialing.
+func (s *Server) validateSubscriptionCandidate(view *store.Store, groupID int64, profiles []model.ProxyProfile) error {
+	settings := view.Settings()
+	chosen, ok := store.PickDefaultProfile(profiles, settings.SelectedProfileId)
+	if !ok {
+		return fmt.Errorf("no subscription nodes; existing configuration preserved")
+	}
+	if strings.EqualFold(settings.OutboundMode, "DIRECT") {
+		settings.OutboundMode = "RULE"
+	}
+	targets := []int64{chosen.ID}
+	if current, ok := view.GetProfile(settings.SelectedProfileId); ok && current.GroupID != groupID &&
+		(current.Config.DetourRef != "" || current.Config.Protocol == model.ProtocolChain || settings.PolicyGroupsEnabled) {
+		targets = append(targets, current.ID)
+	}
+	for _, id := range targets {
+		built, err := s.buildRuntimeFromStore(view, id, settings, settings.OverrideJson)
+		if err != nil {
+			return fmt.Errorf("invalid subscription topology (%s); existing configuration preserved", subscription.ValidationReason(err.Error()))
+		}
+		if err := s.engine.CheckConfigWithController(built.ConfigJSON, settings.ExternalController); err != nil {
+			return fmt.Errorf("invalid subscription configuration (%s); existing configuration preserved", subscription.ValidationReason(err.Error()))
+		}
+	}
+	return nil
+}
+
+func (s *Server) hasSubscriptionPolicies(grp model.ProxyGroup) bool {
+	if strings.TrimSpace(grp.HostsJson) != "" {
+		return true
+	}
+	for _, pg := range s.store.PolicyGroups() {
+		if pg.OriginGroupId == grp.ID {
+			return true
+		}
+	}
+	for _, rule := range s.store.Rules() {
+		if rule.OriginGroupId == grp.ID {
+			return true
+		}
+	}
+	return false
 }
 
 func proxySourceProvider(bp subscription.ParsedProxy) string {

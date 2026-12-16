@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, nativeTheme, powerMonitor, shell } from 'electron'
-import { LightweightController, type LightweightMode } from './lightweight'
+import { LightweightController, type LightweightMode, type LightweightResult } from './lightweight'
 import { CoreClient } from './core-client'
 import { getAppVersion } from './app-version'
 import { registerIpcHandlers } from './ipc'
@@ -30,6 +30,13 @@ const lightweight = new LightweightController(enterLightweight)
 const DASHBOARD_PARTITION = 'singbox-dashboard'
 const dashboardStatusGuard = new SnapshotVersionGuard()
 let liveNativeDashboardPort = 0
+
+interface SnapshotRefresh {
+  forceProxyResync: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
+
+let pendingRefresh: SnapshotRefresh | null = null
 
 function syncLiveDashboardStatus(status: CoreStatus | null | undefined): void {
   if (!status || !dashboardStatusGuard.acceptStatus(status)) return
@@ -84,9 +91,48 @@ const tray = new TrayController(
       syncWindowThemeBg(mainWindow, themeMode, pureBlackDark)
     }
     lightweight.configure(snap.settings, snap.status.state === 'RUNNING')
+    finishSnapshotRefresh(snap)
   },
   sysProxy
 )
+
+// A pushed snapshot or an IPC reply can satisfy the same refresh. Only a
+// snapshot accepted by the tray's version guard may complete a pending resync.
+function finishSnapshotRefresh(snap?: StateSnapshot): void {
+  const refresh = pendingRefresh
+  if (!refresh) return
+  pendingRefresh = null
+  if (refresh.timer) clearTimeout(refresh.timer)
+  if (snap && refresh.forceProxyResync && !isQuitting) sysProxy.forceResync(snap)
+}
+
+function refreshCoreSnapshot(forceProxyResync = false): void {
+  if (isQuitting) return
+  const refresh: SnapshotRefresh = {
+    forceProxyResync: forceProxyResync || Boolean(pendingRefresh?.forceProxyResync)
+  }
+  finishSnapshotRefresh()
+  pendingRefresh = refresh
+
+  // A status event can outlive the renderer. Retry here so a failed state/get
+  // cannot leave a connected core in tray mode until the next settings change.
+  const fetchSnapshot = async (delay: number): Promise<void> => {
+    if (refresh !== pendingRefresh || isQuitting) return
+    try {
+      const snap = await core.call<StateSnapshot>('state/get', {}, 4000)
+      if (refresh !== pendingRefresh || isQuitting) return
+      if (tray.updateState(snap)) {
+        syncLiveDashboardStatus(snap.status)
+        return
+      }
+    } catch {
+      // The core may still be reloading or restoring its transport.
+    }
+    if (refresh !== pendingRefresh || isQuitting) return
+    refresh.timer = setTimeout(() => void fetchSnapshot(Math.min(delay * 2, 30_000)), delay)
+  }
+  void fetchSnapshot(1000)
+}
 
 function resolveWindowIcon(): string | undefined {
   const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png'
@@ -263,30 +309,32 @@ function showMainWindow(): void {
   mainWindow.focus()
 }
 
-async function enterLightweight(mode: LightweightMode, current: () => boolean): Promise<boolean> {
+async function enterLightweight(mode: LightweightMode, current: () => boolean): Promise<LightweightResult> {
   const idle = () =>
     current() &&
     !isQuitting &&
     (!mainWindow?.isVisible() || mainWindow.isMinimized()) &&
     !tray.isMenuOpen() &&
-    !['DOWNLOADING', 'INSTALLING'].includes(updater.getState().phase)
-  if (!idle()) return false
+    !updater.isPackageBusy()
+  if (!idle()) return 'busy'
 
   if (mainWindow) {
     // Destroying a renderer does not run React's cleanup hooks.
     mainWindow.destroy()
     await core.call('logs/setStream', { enabled: false }, 2500).catch(() => undefined)
   }
-  if (mode === 'TRAY') return true
-  if (!idle()) return false
+  if (mode === 'TRAY') return 'done'
+  if (!idle()) return 'busy'
 
   const snap = await core.call<StateSnapshot>('state/get', {}, 4000)
-  if (!tray.updateState(snap) || !idle() || snap.status.state !== 'RUNNING') return false
-  if (!(await sysProxy.readyForBackground(snap)) || !idle()) return false
-  if (!(await core.prepareBackground())) return false
-  if (!idle() || !core.detachBackground()) {
+  if (!idle()) return 'busy'
+  if (!tray.updateState(snap) || !current() || snap.status.state !== 'RUNNING') return 'blocked'
+  if (!(await sysProxy.readyForBackground(snap)) || pendingRefresh) return 'blocked'
+  if (!idle()) return 'busy'
+  if (!(await core.prepareBackground())) return 'blocked'
+  if (!idle() || pendingRefresh || !core.detachBackground()) {
     core.cancelBackground()
-    return false
+    return idle() ? 'blocked' : 'busy'
   }
 
   // Normal Quit stops the daemon and clears WinINet. Only the explicit
@@ -294,7 +342,7 @@ async function enterLightweight(mode: LightweightMode, current: () => boolean): 
   isQuitting = true
   tray.destroy()
   app.exit(0)
-  return true
+  return 'done'
 }
 
 app.on('second-instance', showMainWindow)
@@ -334,6 +382,7 @@ app.whenReady().then(async () => {
   core.on('event', (ev: { method: string; params: unknown }) => {
     if (isQuitting) return
     if (ev.method === 'event/coreDisconnected') {
+      finishSnapshotRefresh()
       tray.resetSnapshotGuard()
       dashboardStatusGuard.reset()
       liveNativeDashboardPort = 0
@@ -352,14 +401,7 @@ app.whenReady().then(async () => {
       tray.updateState(snap)
     }
     if (ev.method === 'event/coreState' || ev.method === 'event/networkResumed' || ev.method === 'event/coreReconnected') {
-      const forceProxyResync = ev.method === 'event/networkResumed'
-      void core
-        .call<StateSnapshot>('state/get')
-        .then((snap) => {
-          syncLiveDashboardStatus(snap.status)
-          if (tray.updateState(snap) && forceProxyResync) sysProxy.forceResync(snap)
-        })
-        .catch(() => undefined)
+      refreshCoreSnapshot(ev.method === 'event/networkResumed')
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
       // Keep the renderer asleep while hidden to tray by skipping high-frequency telemetry ticks;
@@ -387,15 +429,7 @@ app.whenReady().then(async () => {
         }
       }
       await core.call('core/powerEvent', { event: 'resume', source: 'electron' }, 5000).catch(() => undefined)
-      try {
-        const snap = await core.call<StateSnapshot>('state/get', {}, 4000)
-        syncLiveDashboardStatus(snap.status)
-        if (tray.updateState(snap)) {
-          sysProxy.forceResync(snap)
-        }
-      } catch {
-        // ignore transient errors while daemon reloads
-      }
+      refreshCoreSnapshot(true)
     })()
   })
 
@@ -406,7 +440,10 @@ app.whenReady().then(async () => {
   let startMinimized = false
   try {
     await core.connect()
-    const snap = await core.call<StateSnapshot>('state/get')
+    const snap = await core.call<StateSnapshot>('state/get').catch((err) => {
+      refreshCoreSnapshot()
+      throw err
+    })
     syncLiveDashboardStatus(snap.status)
     // A manual relaunch or post-update restart must restore the window even with silent startup enabled.
     const resuming =
@@ -440,6 +477,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', async (e) => {
   isQuitting = true
+  finishSnapshotRefresh()
   lightweight.setHidden(false)
   if (!quitCleanupStarted) {
     quitCleanupStarted = true

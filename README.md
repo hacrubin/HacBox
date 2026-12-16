@@ -30,6 +30,7 @@
 
 ### 丰富的协议、订阅与 DNS 容灾
 - **全面协议支持**：支持 `VLESS`、`VLESS Encryption`、`VMess`、`Shadowsocks`、`ShadowsocksR`、`Trojan`、`Hysteria`、`Hysteria2`、`Hysteria2 Realm`、`TUIC`、`NaiveProxy`、`MASQUE`、`Mieru`、`TrustTunnel`、`Juicity`、`WireGuard`、`AmneziaWG`、`OpenVPN`、`OpenConnect`、`AnyTLS`、`ShadowTLS`、`SSH`、`Snell`、`SOCKS4/4a/5`、`HTTP`、自定义配置以及可视化 **链式代理**；支持 `XHTTP (SplitHTTP)`（含独立下行与 `xmux`）、`WebSocket Early Data`、`gRPC`、`HTTPUpgrade`、`REALITY`、`uTLS`、`ECH` 与多路复用。
+- **Shadowsocks 插件** 支持 `obfs`、`v2ray-plugin`、`shadow-tls`（v1–v3）、`gost-plugin`（WebSocket、TLS、SMux）和 `restls`。
 - **多 DoH 服务器容灾**：三端均支持为节点保留多个 DoH 服务器，主服务器异常或响应偏慢时自动切换备用，且不降级为明文 DNS。
 - **多格式订阅与扫码导入**：支持单条/批量分享链接、扫码导入（相机、相册、拖拽图片或粘贴截图）、Base64 订阅、Clash / Mihomo YAML、sing-box JSON、TrustTunnel 官方二维码/订阅及 OpenVPN `.ovpn` 配置；提供「仅导入节点」与「完整配置导入」双模式，支持流量/到期展示与定时自动更新。
 - **全局配置覆写**：支持自定义注入节点、前后置分流规则、静态 Hosts 与 DNS 覆写，订阅更新后自动保留个人配置。
@@ -81,6 +82,7 @@ HacBox 的构建离不开以下优秀的开源项目与设计参考：
 - [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) — 交互工作流与测速设计参考
 - [chen08209/FlClash](https://github.com/chen08209/FlClash) — 现代界面与主题配色参考
 - [chrisbanes/haze](https://github.com/chrisbanes/haze) — Android 渐进毛玻璃效果组件
+- [MetaCubeX/restls-client-go](https://github.com/MetaCubeX/restls-client-go) — Shadowsocks 的 Restls 插件支持
 - [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd) — Clash API 兼容的外部 Web 面板
 
 ---

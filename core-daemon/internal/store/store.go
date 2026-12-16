@@ -32,10 +32,12 @@ type persistedData struct {
 }
 
 type Store struct {
-	mu       sync.RWMutex
-	filePath string
-	data     persistedData
-	onMutate func()
+	mu             sync.RWMutex
+	staged         bool
+	configRevision uint64
+	filePath       string
+	data           persistedData
+	onMutate       func()
 }
 
 type StoreSnapshot struct {
@@ -344,7 +346,44 @@ func (s *Store) normalizeLocked() {
 	}
 }
 
+// PrepareSubscription stages node replacement, reference remapping, groups
+// and rules in one isolated view. No file is written until validation succeeds.
+func (s *Store) PrepareSubscription() (*Store, func() error) {
+	s.mu.RLock()
+	revision := s.configRevision
+	view := &Store{data: clonePersistedData(s.data), staged: true}
+	s.mu.RUnlock()
+	return view, func() error {
+		next := clonePersistedData(view.data)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if revision != s.configRevision {
+			return errors.New("configuration changed during subscription validation; retry refresh")
+		}
+		// Measurements can change while CheckConfig runs. Carry them forward
+		// only for surviving IDs, never for replacement subscription rows.
+		live := make(map[int64]*model.ProxyProfile, len(s.data.Profiles))
+		for i := range s.data.Profiles {
+			profile := &s.data.Profiles[i]
+			live[profile.ID] = profile
+		}
+		for i := range next.Profiles {
+			profile := &next.Profiles[i]
+			if current := live[profile.ID]; current != nil {
+				profile.LatencyMs = current.LatencyMs
+				profile.TxBytes, profile.RxBytes = current.TxBytes, current.RxBytes
+			}
+		}
+		before := s.data
+		s.data = next
+		return s.commitLocked(before)
+	}
+}
+
 func (s *Store) saveLocked() error {
+	if s.staged {
+		return nil
+	}
 	raw, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
@@ -391,6 +430,12 @@ func (s *Store) Settings() model.AppSettings {
 
 func cloneProxyProfile(in model.ProxyProfile) model.ProxyProfile {
 	cp := in
+	if in.Config.TransportHeaders != nil {
+		cp.Config.TransportHeaders = make(map[string][]string, len(in.Config.TransportHeaders))
+		for key, values := range in.Config.TransportHeaders {
+			cp.Config.TransportHeaders[key] = append([]string(nil), values...)
+		}
+	}
 	cp.Config.ServerDnsFallbacks = append([]string(nil), in.Config.ServerDnsFallbacks...)
 	cp.Config.Alpn = append([]string(nil), in.Config.Alpn...)
 	cp.Config.ServerPorts = append([]string(nil), in.Config.ServerPorts...)
@@ -437,6 +482,15 @@ func clonePersistedData(in persistedData) persistedData {
 // commitLocked persists s.data and rolls back to prev atomically if disk write fails,
 // preserving memory/disk/revision consistency across all store mutations.
 func (s *Store) commitLocked(prev persistedData) error {
+	if err := s.saveOrRollbackLocked(prev); err != nil {
+		return err
+	}
+	// Flush, traffic counters and latency measurements do not edit configuration.
+	s.configRevision++
+	return nil
+}
+
+func (s *Store) saveOrRollbackLocked(prev persistedData) error {
 	if err := s.saveLocked(); err != nil {
 		s.data = prev
 		return err
@@ -1201,7 +1255,7 @@ func (s *Store) ClearGroupLatencies(groupID int64) error {
 			s.data.Profiles[i].LatencyMs = -1
 		}
 	}
-	return s.commitLocked(prev)
+	return s.saveOrRollbackLocked(prev)
 }
 
 func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
@@ -1257,6 +1311,17 @@ func PickDefaultProfile(profiles []model.ProxyProfile, preferredID int64) (model
 				return p, true
 			}
 		}
+	}
+	// Keep incompatible rows available for inspection without automatically
+	// selecting one on first import. An explicit remembered choice wins above.
+	selectable := make([]model.ProxyProfile, 0, len(profiles))
+	for _, p := range profiles {
+		if topology.CompatibilityError(p.Config.TopologyConfig()) == nil {
+			selectable = append(selectable, p)
+		}
+	}
+	if len(selectable) > 0 {
+		profiles = selectable
 	}
 	realNodes := make([]model.ProxyProfile, 0, len(profiles))
 	for _, p := range profiles {

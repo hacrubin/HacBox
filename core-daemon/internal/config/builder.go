@@ -172,7 +172,7 @@ func BuildRuntimeConfig(
 	if isWireGuard {
 		root["endpoints"] = []any{buildWireGuardEndpoint(cfg, "proxy")}
 	} else if isOpenConnect {
-		root["endpoints"] = []any{topology.BuildOpenConnectEndpoint(toTopologyConfig(cfg), "proxy", "")}
+		root["endpoints"] = []any{topology.BuildOpenConnectEndpoint(cfg.TopologyConfig(), "proxy", "")}
 	} else if isOpenVPN {
 		root["endpoints"] = []any{buildOpenVPNEndpoint(cfg, "proxy")}
 	}
@@ -522,7 +522,7 @@ func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSe
 			if c.Protocol == model.ProtocolWireGuard {
 				ep = buildWireGuardEndpoint(c, tag)
 			} else if c.Protocol == model.ProtocolOpenConnect {
-				ep = topology.BuildOpenConnectEndpoint(toTopologyConfig(c), tag, "")
+				ep = topology.BuildOpenConnectEndpoint(c.TopologyConfig(), tag, "")
 			} else {
 				ep = buildOpenVPNEndpoint(c, tag)
 			}
@@ -1151,15 +1151,15 @@ func parseDnsServer(raw, tag, detour, bootstrapResolver string) map[string]any {
 }
 
 func buildWireGuardEndpoint(c model.ProxyConfig, tag string) map[string]any {
-	return topology.BuildWireGuardEndpoint(toTopologyConfig(c), tag, "")
+	return topology.BuildWireGuardEndpoint(c.TopologyConfig(), tag, "")
 }
 
 func buildOpenVPNEndpoint(c model.ProxyConfig, tag string) map[string]any {
-	return topology.BuildOpenVPNEndpoint(toTopologyConfig(c), tag, "")
+	return topology.BuildOpenVPNEndpoint(c.TopologyConfig(), tag, "")
 }
 
 func buildProxyOutbound(c model.ProxyConfig, tag, domainResolverTag, domainResolverStrategy string) map[string]any {
-	return topology.BuildProxyOutbound(toTopologyConfig(c), string(c.Protocol), tag, domainResolverTag, domainResolverStrategy, "")
+	return topology.BuildProxyOutbound(c.TopologyConfig(), string(c.Protocol), tag, domainResolverTag, domainResolverStrategy, "")
 }
 
 func buildRouteRules(r model.RoutingRule, availableRuleSets map[string]bool) []any {

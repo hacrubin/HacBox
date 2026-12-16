@@ -10,6 +10,8 @@ files:
   - out/**/*
   - package.json
 extraResources:
+  - from: ../app/src/main/assets/licenses/ss-plugins.txt
+    to: licenses/ss-plugins.txt
   - from: resources/bin
     to: bin
     filter:

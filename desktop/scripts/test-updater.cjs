@@ -272,7 +272,12 @@ test('an active transfer or install cannot be overwritten by a check', async () 
   const { app, requests } = fixture(() => new Response(listing()))
   for (const phase of ['DOWNLOADING', 'VERIFYING', 'INSTALLING']) {
     app.setState({ phase })
+    assert.equal(app.isPackageBusy(), true)
     assert.equal((await app.check()).phase, phase)
+  }
+  for (const phase of ['IDLE', 'CHECKING', 'PAUSED', 'READY', 'FAILED']) {
+    app.setState({ phase })
+    assert.equal(app.isPackageBusy(), false)
   }
   assert.equal(requests.length, 0)
 })
@@ -296,6 +301,7 @@ test('download preparation owns the update state while the core snapshot is pend
   let reject
   core.call = () => new Promise((_, fail) => { reject = fail })
   const first = app.download()
+  assert.equal(app.isPackageBusy(), true)
   assert.equal(app.download(), first)
   assert.equal((await app.check()).phase, 'IDLE')
   assert.equal(requests.length, 1)
@@ -303,6 +309,7 @@ test('download preparation owns the update state while the core snapshot is pend
   const result = await first
   assert.equal(result.phase, 'FAILED')
   assert.match(result.error, /core offline/)
+  assert.equal(app.isPackageBusy(), false)
   core.call = async () => ({ status: { state: 'STOPPED' }, settings: {} })
   assert.equal((await app.check()).phase, 'IDLE')
 })

@@ -49,8 +49,11 @@ data class ProxyConfig(
     // Shadowsocks plugin
     val plugin: String = "",
     val pluginOpts: String = "",
+    val ssUotVersion: Int = 0,
     // Transport (tcp / ws / grpc / http / httpupgrade / xhttp / quic)
     val transport: String = "tcp",
+    val transportHeaders: Map<String, List<String>> = emptyMap(),
+    val httpMethod: String = "",
     val transportPath: String = "",
     val transportHost: String = "",
     val grpcServiceName: String = "",

@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -113,10 +114,13 @@ func (b *ParsedBundle) HasFullConfig() bool {
 	return len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0
 }
 
+// ErrNotFullConfig lets callers try a node list without hiding validation failures.
+var ErrNotFullConfig = errors.New("content is not a full Clash/Mihomo YAML or sing-box JSON config")
+
 // ParseFullConfig parses a complete Clash/Mihomo YAML or native sing-box JSON document.
 // Returns (nil, err) if the payload is neither valid sing-box JSON nor structured Clash/Mihomo YAML.
 func ParseFullConfig(raw string) (*ParsedBundle, error) {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+	trimmed := DecodeEnvelope(raw)
 	if trimmed == "" {
 		return nil, fmt.Errorf("empty subscription content")
 	}
@@ -128,7 +132,28 @@ func ParseFullConfig(raw string) (*ParsedBundle, error) {
 	if bundle, ok := parseClashYAML(trimmed); ok {
 		return bundle, nil
 	}
-	return nil, fmt.Errorf("content is not a full Clash/Mihomo YAML or sing-box JSON config")
+	return nil, ErrNotFullConfig
+}
+
+// ValidateCompatibility keeps unsupported nodes addressable for dependency
+// checks, but rejects a subscription with no usable candidates.
+func (b *ParsedBundle) ValidateCompatibility() error {
+	var first error
+	available := false
+	for i, node := range b.Proxies {
+		if err := topology.CompatibilityError(node.Config); err != nil {
+			if first == nil {
+				first = err
+			}
+			b.Warnings = append(b.Warnings, fmt.Sprintf("node %d: %v", i+1, err))
+		} else {
+			available = true
+		}
+	}
+	if !available && first != nil {
+		return fmt.Errorf("no compatible subscription nodes: %w", first)
+	}
+	return nil
 }
 
 // FetchAndMergeProxyProviders fetches remote HTTP proxy-providers best-effort and appends their nodes,
@@ -279,36 +304,59 @@ func mergeProviderProxiesDetailed(bundle *ParsedBundle, spec ProxyProviderSpec, 
 			return 0, 0, fmt.Errorf("invalid exclude-filter regex in proxy-provider %q: %w", spec.Name, err)
 		}
 	}
-	var root any
-	if err := yaml.Unmarshal([]byte(rawContent), &root); err != nil {
-		return 0, 0, fmt.Errorf("invalid YAML: %w", err)
+	rawContent = DecodeEnvelope(rawContent)
+	var entries []ParsedProxy
+	var first string
+	for line := range strings.SplitSeq(rawContent, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			first = line
+			break
+		}
 	}
-	if _, isMap := root.(map[string]any); !isMap {
-		return 0, 0, fmt.Errorf("expected YAML mapping")
-	}
-	var doc struct {
-		Proxies []map[string]any `yaml:"proxies"`
-		DNS     map[string]any   `yaml:"dns"`
-	}
-	if err := yaml.Unmarshal([]byte(rawContent), &doc); err != nil {
-		return 0, 0, fmt.Errorf("invalid provider schema: %w", err)
-	}
-	if len(doc.Proxies) == 0 {
-		return 0, 0, nil
-	}
-	effectiveDNS := bundle.dnsCfg
-	if len(doc.DNS) > 0 {
-		effectiveDNS = mergeClashDNSConfig(bundle.dnsCfg, extractClashDNSConfig(map[string]any{"dns": doc.DNS}))
+	if scheme, _, ok := strings.Cut(first, "://"); ok && !strings.ContainsAny(scheme, " :\t[{") {
+		for _, line := range strings.Split(rawContent, "\n") {
+			if node, ok := ParseProviderLink(line); ok {
+				node.Config.ServerDns, node.Config.ServerDnsFallbacks = bundle.dnsCfg.Resolvers(node.Config.Server)
+				entries = append(entries, *node)
+			}
+		}
+		if len(entries) == 0 {
+			return 0, 0, fmt.Errorf("no supported provider links")
+		}
+	} else {
+		var root any
+		if err := yaml.Unmarshal([]byte(rawContent), &root); err != nil {
+			return 0, 0, fmt.Errorf("invalid YAML: %w", err)
+		}
+		if _, isMap := root.(map[string]any); !isMap {
+			return 0, 0, fmt.Errorf("expected YAML mapping")
+		}
+		var doc struct {
+			Proxies []map[string]any `yaml:"proxies"`
+			DNS     map[string]any   `yaml:"dns"`
+		}
+		if err := DecodeClash(rawContent, &doc); err != nil {
+			return 0, 0, fmt.Errorf("invalid provider schema: %w", err)
+		}
+		if len(doc.Proxies) == 0 {
+			return 0, 0, nil
+		}
+		effectiveDNS := bundle.dnsCfg
+		if len(doc.DNS) > 0 {
+			effectiveDNS = mergeClashDNSConfig(bundle.dnsCfg, extractClashDNSConfig(map[string]any{"dns": doc.DNS}))
+		}
+		for _, m := range doc.Proxies {
+			if node, ok := parseClashProxyMap(m, effectiveDNS); ok {
+				entries = append(entries, node)
+			}
+		}
 	}
 	existing := make(map[string]bool, len(bundle.Proxies))
 	for _, p := range bundle.Proxies {
 		existing[p.Name] = true
 	}
-	for _, m := range doc.Proxies {
-		p, ok := parseClashProxyMap(m, effectiveDNS)
-		if !ok {
-			continue
-		}
+	for _, p := range entries {
 		validBeforeFilter++
 		if incRe != nil && !incRe.MatchString(p.Name) {
 			continue
@@ -1077,7 +1125,7 @@ func MapBuiltinRuleSetTag(kind, val string) string {
 
 func parseClashYAML(content string) (*ParsedBundle, bool) {
 	var raw map[string]any
-	if err := yaml.Unmarshal([]byte(content), &raw); err != nil || len(raw) == 0 {
+	if err := DecodeClash(content, &raw); err != nil || len(raw) == 0 {
 		return nil, false
 	}
 	_, hasProxies := raw["proxies"]
@@ -1610,7 +1658,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 			cfg.RealityPublicKey = strVal(ro["public-key"])
 			cfg.RealityShortId = strVal(ro["short-id"])
 		}
-		applyClashTransport(&cfg, m)
+		ApplyClashTransport(&cfg, m)
 	case "vmess":
 		cfg.Protocol = "VMESS"
 		cfg.UUID = strVal(m["uuid"])
@@ -1624,43 +1672,13 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 			cfg.RealityPublicKey = strVal(ro["public-key"])
 			cfg.RealityShortId = strVal(ro["short-id"])
 		}
-		applyClashTransport(&cfg, m)
+		ApplyClashTransport(&cfg, m)
 	case "ss", "shadowsocks":
 		cfg.Protocol = "SHADOWSOCKS"
 		cfg.Method = normalizeSsCipher(strVal(m["cipher"]))
 		cfg.Password = strVal(m["password"])
-		plugin := strings.TrimSpace(strVal(m["plugin"]))
-		if plugin == "obfs" {
-			plugin = "obfs-local"
-		}
-		cfg.Plugin = plugin
-		if po, ok := m["plugin-opts"].(map[string]any); ok {
-			var parts []string
-			if plugin == "obfs-local" {
-				if mode := strVal(po["mode"]); mode != "" {
-					parts = append(parts, "obfs="+mode)
-				}
-				if host := strVal(po["host"]); host != "" {
-					parts = append(parts, "obfs-host="+host)
-				}
-			} else if plugin == "v2ray-plugin" {
-				if mode := strVal(po["mode"]); mode != "" {
-					parts = append(parts, "mode="+mode)
-				}
-				if boolVal(po["tls"]) {
-					parts = append(parts, "tls")
-				}
-				if host := strVal(po["host"]); host != "" {
-					parts = append(parts, "host="+host)
-				}
-				if path := strVal(po["path"]); path != "" {
-					parts = append(parts, "path="+path)
-				}
-			}
-			cfg.PluginOpts = strings.Join(parts, ";")
-		} else if ps := strVal(m["plugin-opts"]); ps != "" {
-			cfg.PluginOpts = ps
-		}
+		cfg.Plugin, cfg.PluginOpts = ClashPlugin(m)
+		cfg.SsUotVersion = ClashUOTVersion(m["udp-over-tcp"], m["udp-over-tcp-version"])
 	case "trojan":
 		cfg.Protocol = "TROJAN"
 		cfg.Password = strVal(m["password"])
@@ -1671,7 +1689,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 			cfg.RealityPublicKey = strVal(ro["public-key"])
 			cfg.RealityShortId = strVal(ro["short-id"])
 		}
-		applyClashTransport(&cfg, m)
+		ApplyClashTransport(&cfg, m)
 	case "hysteria2", "hy2":
 		cfg.Protocol = "HYSTERIA2"
 		cfg.Password = strVal(m["password"])
@@ -2166,8 +2184,9 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.Protocol = "SHADOWSOCKS"
 		cfg.Method = normalizeSsCipher(strVal(ob["method"]))
 		cfg.Password = strVal(ob["password"])
-		cfg.Plugin = strVal(ob["plugin"])
-		cfg.PluginOpts = strVal(ob["plugin_opts"])
+		cfg.Plugin = topology.SSPlugin(strVal(ob["plugin"]))
+		cfg.PluginOpts = topology.SSPluginOptions(cfg.Plugin, strVal(ob["plugin_opts"]))
+		cfg.SsUotVersion = UOTVersion(ob["udp_over_tcp"])
 	case "trojan":
 		cfg.Protocol = "TROJAN"
 		cfg.Password = strVal(ob["password"])
@@ -2184,6 +2203,9 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.DownMbps = intVal(ob["down_mbps"], 0)
 		cfg.ServerPorts = anyToStringSlice(ob["server_ports"])
 		cfg.HopInterval = strVal(ob["hop_interval"])
+		if upper := strVal(ob["hop_interval_max"]); upper != "" && cfg.HopInterval != "" {
+			cfg.HopInterval += "-" + upper
+		}
 		cfg.TlsEnabled = true
 		if obfs, ok := ob["obfs"].(map[string]any); ok {
 			cfg.ObfsType = strVal(obfs["type"])
@@ -2203,6 +2225,9 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.ObfsPassword = strVal(ob["obfs"])
 		cfg.ServerPorts = anyToStringSlice(ob["server_ports"])
 		cfg.HopInterval = strVal(ob["hop_interval"])
+		if upper := strVal(ob["hop_interval_max"]); upper != "" && cfg.HopInterval != "" {
+			cfg.HopInterval += "-" + upper
+		}
 		cfg.TlsEnabled = true
 	case "tuic":
 		cfg.Protocol = "TUIC"
@@ -2357,19 +2382,17 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.MuxPadding = boolVal(muxMap["padding"])
 	}
 	if trMap, ok := ob["transport"].(map[string]any); ok {
-		cfg.Transport = normalizeTransport(strVal(trMap["type"]))
+		cfg.Transport = NormalizeTransport(strVal(trMap["type"]))
 		cfg.TransportPath = strVal(trMap["path"])
 		cfg.WsEarlyData = intVal(trMap["max_early_data"], 0)
 		cfg.WsEarlyDataHeader = strVal(trMap["early_data_header_name"])
 		cfg.GrpcServiceName = strVal(trMap["service_name"])
 		cfg.XhttpMode = strVal(trMap["mode"])
 		cfg.XhttpExtra = TransportExtra(trMap)
-		if h := strVal(trMap["host"]); h != "" {
-			cfg.TransportHost = h
-		} else if hs := anyToStringSlice(trMap["host"]); len(hs) > 0 {
-			cfg.TransportHost = hs[0]
-		} else if hdrs, ok := trMap["headers"].(map[string]any); ok {
-			cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
+		cfg.HttpMethod = strVal(trMap["method"])
+		cfg.TransportHost, cfg.TransportHeaders = TransportHeaders(trMap["headers"])
+		if hosts := anyToStringSlice(trMap["host"]); len(hosts) > 0 {
+			cfg.TransportHost = hosts[0]
 		}
 	}
 
@@ -2380,21 +2403,24 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	}, true
 }
 
-func applyClashTransport(cfg *topology.ProxyConfig, m map[string]any) {
+// ApplyClashTransport is shared by nodes-only and full subscriptions.
+func ApplyClashTransport(cfg *topology.ProxyConfig, m map[string]any) {
 	rawNet := strings.TrimSpace(strVal(m["network"]))
-	netType := normalizeTransport(rawNet)
+	netType := NormalizeTransport(rawNet)
 	if rawNet == "" && (m["xhttp-opts"] != nil || m["splithttp-opts"] != nil) {
 		netType = "xhttp"
 	}
 	cfg.Transport = netType
 	switch netType {
 	case "ws", "httpupgrade":
+		cfg.TransportPath = strVal(m["ws-path"])
+		cfg.TransportHost, cfg.TransportHeaders = TransportHeaders(m["ws-headers"])
 		if wo, ok := m["ws-opts"].(map[string]any); ok {
-			cfg.TransportPath = strVal(wo["path"])
+			cfg.TransportPath = firstNonEmpty(strVal(wo["path"]), cfg.TransportPath)
 			cfg.WsEarlyData = intVal(wo["max-early-data"], 0)
 			cfg.WsEarlyDataHeader = strVal(wo["early-data-header-name"])
-			if hdrs, ok := wo["headers"].(map[string]any); ok {
-				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
+			if headers, exists := wo["headers"]; exists {
+				cfg.TransportHost, cfg.TransportHeaders = TransportHeaders(headers)
 			}
 			if boolVal(wo["v2ray-http-upgrade"]) {
 				cfg.Transport = "httpupgrade"
@@ -2422,6 +2448,8 @@ func applyClashTransport(cfg *topology.ProxyConfig, m map[string]any) {
 				cfg.TransportHost = hosts[0]
 			}
 		} else if ho, ok := m["http-opts"].(map[string]any); ok {
+			cfg.TransportHost, cfg.TransportHeaders = TransportHeaders(ho["headers"])
+			cfg.HttpMethod = strVal(ho["method"])
 			if paths := anyToStringSlice(ho["path"]); len(paths) > 0 {
 				cfg.TransportPath = paths[0]
 			}
@@ -2945,31 +2973,27 @@ func parseDurationSeconds(raw string, def int) int {
 	return def
 }
 
-func normalizeTransport(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "ws", "websocket":
-		return "ws"
-	case "grpc":
-		return "grpc"
-	case "h2", "http":
-		return "http"
-	case "httpupgrade":
-		return "httpupgrade"
-	case "xhttp", "splithttp":
-		return "xhttp"
-	case "quic":
-		return "quic"
-	default:
+// NormalizeTransport keeps unknown network types visible for compatibility
+// checks instead of accidentally turning an unsupported transport into TCP.
+func NormalizeTransport(raw string) string {
+	switch name := strings.ToLower(strings.TrimSpace(raw)); name {
+	case "", "raw", "none":
 		return "tcp"
+	case "websocket":
+		return "ws"
+	case "gun":
+		return "grpc"
+	case "h2":
+		return "http"
+	case "splithttp":
+		return "xhttp"
+	default:
+		return name
 	}
 }
 
 func normalizeSsCipher(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "aes-256-gcm"
-	}
-	return s
+	return topology.SSCipher(raw)
 }
 
 func normalizeVlessFlow(raw string) string {

@@ -30,6 +30,7 @@
 
 ### Broad Protocol Coverage, Subscriptions & DNS Failover
 - **Wide Protocol Support**: Supports `VLESS`, `VLESS Encryption`, `VMess`, `Shadowsocks`, `ShadowsocksR`, `Trojan`, `Hysteria`, `Hysteria2`, `Hysteria2 Realm`, `TUIC`, `NaiveProxy`, `MASQUE`, `Mieru`, `TrustTunnel`, `Juicity`, `WireGuard`, `AmneziaWG`, `OpenVPN`, `OpenConnect`, `AnyTLS`, `ShadowTLS`, `SSH`, `Snell`, `SOCKS4/4a/5`, `HTTP`, custom configurations, and visual **Proxy Chains** — with `XHTTP (SplitHTTP)` (including separate downloads and `xmux`), `WebSocket Early Data`, `gRPC`, `HTTPUpgrade`, `REALITY`, `uTLS`, `ECH`, and `Multiplex`.
+- **Shadowsocks plugins** include `obfs`, `v2ray-plugin`, `shadow-tls` (v1–v3), `gost-plugin` (WebSocket, TLS, SMux), and `restls`.
 - **Multi-DoH Failover**: Retains multiple DoH servers per node across Android, Windows, and macOS, automatically switching to backups when the primary fails or slows down without falling back to plaintext DNS.
 - **Flexible Subscription & QR Import**: Import single or batch share links, QR codes (camera, gallery, drag-and-drop, or clipboard screenshot), Base64 subscriptions, Clash / Mihomo YAML, sing-box JSON, TrustTunnel official QR/subscriptions, and OpenVPN `.ovpn` profiles — supporting node-only and full-config modes, usage/expiry display, and scheduled auto-updates.
 - **Global Config Overrides**: Customize injected nodes, prepended/appended routing rules, static hosts, and DNS overrides that persist across subscription updates.
@@ -81,6 +82,7 @@ HacBox builds upon and draws inspiration from the following open-source projects
 - [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) — Workflow and latency testing inspiration
 - [chen08209/FlClash](https://github.com/chen08209/FlClash) — Modern UI and theme design inspiration
 - [chrisbanes/haze](https://github.com/chrisbanes/haze) — Progressive frosted glass blur for Jetpack Compose
+- [MetaCubeX/restls-client-go](https://github.com/MetaCubeX/restls-client-go) — Restls support for Shadowsocks
 - [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd) — Clash API compatible web dashboard
 
 ---

@@ -66,6 +66,10 @@ object SingBoxConfigBuilder {
             return config.rawSingBoxJson
         }
 
+        require(isDirectOnly || SubscriptionCompat.canSelect(config)) {
+            "Unsupported node settings. Refresh the subscription or select another node."
+        }
+
         val enabledRules = if (settings.outboundMode == OutboundMode.RULE) {
             rules.filter { it.enabled }
         } else {
@@ -286,6 +290,7 @@ object SingBoxConfigBuilder {
      * Minimal standalone sing-box JSON for concurrent single-node URLTest (no TUN, no local listen).
      */
     fun buildUrlTestConfig(config: ProxyConfig, settings: AppSettings): String {
+        require(SubscriptionCompat.canSelect(config)) { "Unsupported node settings." }
         if (config.protocol == ProxyProtocol.CUSTOM && config.rawSingBoxJson.isNotBlank()) {
             return config.rawSingBoxJson
         }
@@ -1059,13 +1064,21 @@ object SingBoxConfigBuilder {
                 put("type", "shadowsocks")
                 put("server", c.server)
                 put("server_port", c.serverPort)
-                put("method", c.method.ifBlank { "aes-256-gcm" })
+                put("method", SubscriptionCompat.cipher(c.method))
                 put("password", c.password)
                 if (c.plugin.isNotBlank()) {
-                    put("plugin", c.plugin)
-                    if (c.pluginOpts.isNotBlank()) put("plugin_opts", c.pluginOpts)
+                    val plugin = SubscriptionCompat.plugin(c.plugin)
+                    put("plugin", plugin)
+                    if (c.pluginOpts.isNotBlank()) put("plugin_opts", SubscriptionCompat.pluginOptions(plugin, c.pluginOpts))
                 }
-                putMultiplexIfEnabled(c)
+                if (c.ssUotVersion > 0) {
+                    putJsonObject("udp_over_tcp") {
+                        put("enabled", true)
+                        put("version", c.ssUotVersion)
+                    }
+                } else {
+                    putMultiplexIfEnabled(c)
+                }
             }
             ProxyProtocol.TROJAN -> {
                 put("type", "trojan")
@@ -1097,7 +1110,7 @@ object SingBoxConfigBuilder {
                     put("server_port", c.serverPort)
                     val ports = normalizeHysteriaPorts(c.serverPorts)
                     if (ports.isNotEmpty()) putJsonArray("server_ports") { ports.forEach { add(it) } }
-                    normalizeDurationString(c.hopInterval)?.let { put("hop_interval", it) }
+                    putHopInterval(c.hopInterval)
                 }
                 if (c.upMbps > 0) put("up_mbps", c.upMbps)
                 if (c.downMbps > 0) put("down_mbps", c.downMbps)
@@ -1116,7 +1129,7 @@ object SingBoxConfigBuilder {
                 put("server_port", c.serverPort)
                 val ports = normalizeHysteriaPorts(c.serverPorts)
                 if (ports.isNotEmpty()) putJsonArray("server_ports") { ports.forEach { add(it) } }
-                normalizeDurationString(c.hopInterval)?.let { put("hop_interval", it) }
+                putHopInterval(c.hopInterval)
                 put("up_mbps", if (c.upMbps > 0) c.upMbps else 50)
                 put("down_mbps", if (c.downMbps > 0) c.downMbps else 100)
                 if (c.password.isNotEmpty()) put("auth_str", c.password)
@@ -1322,6 +1335,15 @@ object SingBoxConfigBuilder {
         }
     }
 
+    private fun JsonObjectBuilder.putHopInterval(raw: String) {
+        if (raw.isBlank()) return
+        val lower = normalizeDurationString(raw.substringBefore('-'))
+        val upper = normalizeDurationString(raw.substringAfter('-', ""))
+        require(lower != null && ('-' !in raw || (upper != null && '-' !in upper))) { "Invalid hop interval" }
+        put("hop_interval", lower)
+        if (upper != null) put("hop_interval_max", upper)
+    }
+
     private fun normalizeDurationString(raw: String): String? {
         val s = raw.trim()
         if (s.isEmpty()) return null
@@ -1423,6 +1445,16 @@ object SingBoxConfigBuilder {
         }
     }
 
+    private fun JsonObjectBuilder.putTransportHeaders(c: ProxyConfig, includeHost: Boolean) {
+        if (c.transportHeaders.isEmpty() && (!includeHost || c.transportHost.isBlank())) return
+        putJsonObject("headers") {
+            c.transportHeaders.forEach { (name, values) ->
+                putJsonArray(name) { values.forEach { add(it) } }
+            }
+            if (includeHost && c.transportHost.isNotBlank()) put("Host", c.transportHost)
+        }
+    }
+
     private fun JsonObjectBuilder.putTransportIfNeeded(c: ProxyConfig) {
         when (c.transport.lowercase()) {
             "ws" -> putJsonObject("transport") {
@@ -1444,11 +1476,7 @@ object SingBoxConfigBuilder {
                     put("max_early_data", size)
                     put("early_data_header_name", header)
                 }
-                if (c.transportHost.isNotBlank()) {
-                    putJsonObject("headers") {
-                        put("Host", c.transportHost)
-                    }
-                }
+                putTransportHeaders(c, includeHost = true)
             }
             "grpc" -> putJsonObject("transport") {
                 put("type", "grpc")
@@ -1456,6 +1484,8 @@ object SingBoxConfigBuilder {
             }
             "http", "h2" -> putJsonObject("transport") {
                 put("type", "http")
+                if (c.httpMethod.isNotBlank()) put("method", c.httpMethod)
+                putTransportHeaders(c, includeHost = false)
                 if (c.transportPath.isNotBlank()) put("path", c.transportPath)
                 if (c.transportHost.isNotBlank()) {
                     putJsonArray("host") { add(c.transportHost) }

@@ -13,6 +13,7 @@ import (
 	"github.com/hacrubin/hacbox/core-shared/masqueoutbound"
 	"github.com/hacrubin/hacbox/core-shared/mieruoutbound"
 	"github.com/hacrubin/hacbox/core-shared/naiveoutbound"
+	_ "github.com/hacrubin/hacbox/core-shared/ssplugin" // Register the built-in SIP003 transports.
 	"github.com/hacrubin/hacbox/core-shared/ssroutbound"
 	"github.com/hacrubin/hacbox/core-shared/trusttunneloutbound"
 	"github.com/hacrubin/hacbox/core-shared/xhttp"

@@ -455,6 +455,11 @@ export class DesktopUpdater {
     return { ...this.state }
   }
 
+  public isPackageBusy(): boolean {
+    // Checking a cached package can start before the first progress event.
+    return this.downloading !== null || ['DOWNLOADING', 'VERIFYING', 'INSTALLING'].includes(this.state.phase)
+  }
+
   private emit(): void {
     const win = this.getWindow()
     if (win && !win.isDestroyed()) {
@@ -720,7 +725,7 @@ export class DesktopUpdater {
 
   public check(): Promise<DesktopUpdateState> {
     if (this.checking) return this.checking
-    if (this.downloading || ['DOWNLOADING', 'VERIFYING', 'INSTALLING'].includes(this.state.phase)) {
+    if (this.isPackageBusy()) {
       return Promise.resolve(this.getState())
     }
     this.checking = this.runCheck().finally(() => {
@@ -789,7 +794,7 @@ export class DesktopUpdater {
 
   public download(): Promise<DesktopUpdateState> {
     if (this.downloading) return this.downloading
-    if (this.checking || ['DOWNLOADING', 'VERIFYING', 'INSTALLING'].includes(this.state.phase)) {
+    if (this.checking || this.isPackageBusy()) {
       return Promise.resolve(this.getState())
     }
 

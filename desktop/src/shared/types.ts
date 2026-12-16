@@ -38,7 +38,10 @@ export interface ProxyConfig {
   packetEncoding?: string
   plugin?: string
   pluginOpts?: string
+  ssUotVersion?: number
   transport?: string
+  transportHeaders?: Record<string, string[]>
+  httpMethod?: string
   transportPath?: string
   transportHost?: string
   grpcServiceName?: string

@@ -475,6 +475,24 @@ func readMemoryUsageBytes() int64 {
 	return coreruntime.ReadMemoryUsageBytes()
 }
 
+// IsCompatibleProxyJson uses the same node-local checks as desktop imports,
+// policy selection and URL tests. Do not return the supplied credentials.
+func IsCompatibleProxyJson(configJson string) bool {
+	var cfg topology.ProxyConfig
+	return json.Unmarshal([]byte(configJson), &cfg) == nil && topology.CompatibilityError(cfg) == nil
+}
+
+// HasSubscriptionPolicies only inspects the document. Provider downloads
+// belong to the accepted response, not every User-Agent probe.
+func HasSubscriptionPolicies(rawContent string) bool {
+	return subscription.HasPolicies(rawContent)
+}
+
+// SubscriptionValidationReason exposes only the safe category of a failed preflight.
+func SubscriptionValidationReason(message string) string {
+	return subscription.ValidationReason(message)
+}
+
 // CompileTopologyJson compiles single-node, multi-hop CHAIN, per-node detourRef, and
 // multi-selector PolicyGroup topologies using the shared Go engine.
 func CompileTopologyJson(requestJson string) (string, error) {
@@ -648,6 +666,9 @@ func ParseFullSubscriptionWithProvidersJson(rawContent string, proxyPort int32, 
 	}
 	if valErr != nil {
 		bundle.DependencyError = valErr.Error()
+	}
+	if err := bundle.ValidateCompatibility(); err != nil && len(bundle.ProviderFetchFailures) == 0 {
+		return "", err
 	}
 	subscription.PopulateDynamicGroupMatches(bundle)
 	bundle.ValidatedByCore = true

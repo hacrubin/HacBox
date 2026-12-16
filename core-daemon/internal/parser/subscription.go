@@ -16,7 +16,6 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
-	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -66,9 +65,22 @@ func FetchSubscriptionWithOptions(
 	preferredUserAgent string,
 	allowFullConfig bool,
 ) (*SubscriptionFetchResult, error) {
+	return FetchSubscriptionForGroup(ctx, rawURL, proxyPort, preferredUserAgent, allowFullConfig, false)
+}
+
+// FetchSubscriptionForGroup keeps trying alternate User-Agents when a
+// refresh would otherwise replace existing policies with a plain node list.
+func FetchSubscriptionForGroup(
+	ctx context.Context,
+	rawURL string,
+	proxyPort int,
+	preferredUserAgent string,
+	allowFullConfig, requirePolicies bool,
+) (*SubscriptionFetchResult, error) {
 	transport := &http.Transport{
 		Proxy: nil,
 	}
+	defer transport.CloseIdleConnections()
 	if proxyPort > 0 {
 		if pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort)); err == nil {
 			transport.Proxy = http.ProxyURL(pu)
@@ -112,7 +124,8 @@ func FetchSubscriptionWithOptions(
 			// so the caller can immediately try proxy/direct fallback or surface the error.
 			break
 		}
-		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		const maxBody = 16 << 20
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 		resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			lastErr = fmt.Errorf("subscription HTTP %d", resp.StatusCode)
@@ -122,7 +135,14 @@ func FetchSubscriptionWithOptions(
 			lastErr = readErr
 			continue
 		}
-		rawBody := string(bodyBytes)
+		if len(bodyBytes) > maxBody {
+			return nil, fmt.Errorf("subscription exceeds the size limit")
+		}
+		rawBody := subscription.DecodeEnvelope(string(bodyBytes))
+		if requirePolicies && !subscription.HasPolicies(rawBody) {
+			lastErr = fmt.Errorf("subscription returned nodes without policies; existing configuration preserved")
+			continue
+		}
 		// Always reject routing-only sing-box JSON skeletons during network subscription fetch
 		// (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents are tried instead of saving
 		// a placeholder CUSTOM node.
@@ -130,6 +150,19 @@ func FetchSubscriptionWithOptions(
 		if len(proxies) == 0 && !(allowFullConfig && looksLikeFullSubscriptionPayload(rawBody)) {
 			lastErr = fmt.Errorf("no valid proxy nodes found in subscription")
 			continue
+		}
+		if len(proxies) > 0 && !(allowFullConfig && strings.Contains(rawBody, "proxy-providers:")) {
+			var incompatible error
+			for _, node := range proxies {
+				incompatible = topology.CompatibilityError(node.Config.TopologyConfig())
+				if incompatible == nil {
+					break
+				}
+			}
+			if incompatible != nil {
+				lastErr = fmt.Errorf("no compatible subscription nodes: %w", incompatible)
+				continue
+			}
 		}
 		title := extractSubscriptionTitle(resp.Header, rawURL)
 		userInfo := ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo"))
@@ -486,8 +519,8 @@ func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
 				cfg.ServerPort = port
 				cfg.Method = normalizeSsCipher(method)
 				cfg.Password = pass
-				cfg.Plugin = strVal(item["plugin"])
-				cfg.PluginOpts = strVal(item["plugin_opts"])
+				cfg.Plugin = topology.SSPlugin(strVal(item["plugin"]))
+				cfg.PluginOpts = topology.SSPluginOptions(cfg.Plugin, strVal(item["plugin_opts"]))
 				name := firstNonEmpty(strVal(item["remarks"]), fmt.Sprintf("SS %s:%d", server, port))
 				out = append(out, ParsedProxy{Name: name, Config: cfg})
 			}
@@ -498,6 +531,13 @@ func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
 		return nil
+	}
+	// SIP008 wraps the legacy server array in a versioned object.
+	if servers, ok := doc["servers"].([]any); ok && doc["outbounds"] == nil && doc["endpoints"] == nil {
+		raw, _ := json.Marshal(servers)
+		if nodes := parseJSONPayload(string(raw), nodesOnly); len(nodes) > 0 {
+			return nodes
+		}
 	}
 	extracted := extractOutboundsFromJSONDocWithMeta(doc)
 	if len(extracted.proxies) > 0 {
@@ -599,7 +639,7 @@ func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
 		}
 
 		netType := strings.ToLower(strVal(stream["network"]))
-		cfg.Transport = normalizeTransport(netType)
+		cfg.Transport = subscription.NormalizeTransport(netType)
 		switch cfg.Transport {
 		case "ws":
 			if wsMap, ok := stream["wsSettings"].(map[string]any); ok {
@@ -1006,8 +1046,9 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.Protocol = model.ProtocolShadowsocks
 		cfg.Method = normalizeSsCipher(strVal(ob["method"]))
 		cfg.Password = strVal(ob["password"])
-		cfg.Plugin = strVal(ob["plugin"])
-		cfg.PluginOpts = strVal(ob["plugin_opts"])
+		cfg.Plugin = topology.SSPlugin(strVal(ob["plugin"]))
+		cfg.PluginOpts = topology.SSPluginOptions(cfg.Plugin, strVal(ob["plugin_opts"]))
+		cfg.SsUotVersion = subscription.UOTVersion(ob["udp_over_tcp"])
 	case "trojan":
 		cfg.Protocol = model.ProtocolTrojan
 		cfg.Password = strVal(ob["password"])
@@ -1024,6 +1065,9 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.DownMbps = intVal(ob["down_mbps"], 0)
 		cfg.ServerPorts = anyToStringSlice(ob["server_ports"])
 		cfg.HopInterval = strVal(ob["hop_interval"])
+		if upper := strVal(ob["hop_interval_max"]); upper != "" && cfg.HopInterval != "" {
+			cfg.HopInterval += "-" + upper
+		}
 		cfg.TlsEnabled = true
 		if obfs, ok := ob["obfs"].(map[string]any); ok {
 			cfg.ObfsType = strVal(obfs["type"])
@@ -1043,6 +1087,9 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.ObfsPassword = strVal(ob["obfs"])
 		cfg.ServerPorts = anyToStringSlice(ob["server_ports"])
 		cfg.HopInterval = strVal(ob["hop_interval"])
+		if upper := strVal(ob["hop_interval_max"]); upper != "" && cfg.HopInterval != "" {
+			cfg.HopInterval += "-" + upper
+		}
 		cfg.TlsEnabled = true
 	case "anytls":
 		cfg.Protocol = model.ProtocolAnyTLS
@@ -1197,19 +1244,17 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.MuxPadding = boolVal(muxMap["padding"])
 	}
 	if trMap, ok := ob["transport"].(map[string]any); ok {
-		cfg.Transport = normalizeTransport(strVal(trMap["type"]))
+		cfg.Transport = subscription.NormalizeTransport(strVal(trMap["type"]))
 		cfg.TransportPath = strVal(trMap["path"])
 		cfg.WsEarlyData = intVal(trMap["max_early_data"], 0)
 		cfg.WsEarlyDataHeader = strVal(trMap["early_data_header_name"])
 		cfg.GrpcServiceName = strVal(trMap["service_name"])
 		cfg.XhttpMode = strVal(trMap["mode"])
 		cfg.XhttpExtra = subscription.TransportExtra(trMap)
-		if h := strVal(trMap["host"]); h != "" {
-			cfg.TransportHost = h
-		} else if hs := anyToStringSlice(trMap["host"]); len(hs) > 0 {
-			cfg.TransportHost = hs[0]
-		} else if hdrs, ok := trMap["headers"].(map[string]any); ok {
-			cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
+		cfg.HttpMethod = strVal(trMap["method"])
+		cfg.TransportHost, cfg.TransportHeaders = subscription.TransportHeaders(trMap["headers"])
+		if hosts := anyToStringSlice(trMap["host"]); len(hosts) > 0 {
+			cfg.TransportHost = hosts[0]
 		}
 	}
 	return &ParsedProxy{Name: name, Config: cfg}, true
@@ -1509,7 +1554,7 @@ type clashDoc struct {
 
 func parseClashYAML(raw string) []ParsedProxy {
 	var doc clashDoc
-	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil || len(doc.Proxies) == 0 {
+	if err := subscription.DecodeClash(raw, &doc); err != nil || len(doc.Proxies) == 0 {
 		return nil
 	}
 	dnsCfg := subscription.NewClashDNSConfig(
@@ -1579,7 +1624,8 @@ func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*
 		cfg.Protocol = model.ProtocolShadowsocks
 		cfg.Method = normalizeSsCipher(strVal(m["cipher"]))
 		cfg.Password = strVal(m["password"])
-		cfg.Plugin = strVal(m["plugin"])
+		cfg.Plugin, cfg.PluginOpts = subscription.ClashPlugin(m)
+		cfg.SsUotVersion = subscription.ClashUOTVersion(m["udp-over-tcp"], m["udp-over-tcp-version"])
 	case "trojan":
 		cfg.Protocol = model.ProtocolTrojan
 		cfg.Password = strVal(m["password"])
@@ -1810,67 +1856,18 @@ func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*
 }
 
 func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {
-	rawNet := strings.TrimSpace(strVal(m["network"]))
-	netType := normalizeTransport(rawNet)
-	if rawNet == "" && (m["xhttp-opts"] != nil || m["splithttp-opts"] != nil) {
-		netType = "xhttp"
-	}
-	cfg.Transport = netType
-	switch netType {
-	case "ws", "httpupgrade":
-		if opts, ok := m["ws-opts"].(map[string]any); ok {
-			cfg.TransportPath = strVal(opts["path"])
-			cfg.WsEarlyData = intVal(opts["max-early-data"], 0)
-			cfg.WsEarlyDataHeader = strVal(opts["early-data-header-name"])
-			if hdrs, ok := opts["headers"].(map[string]any); ok {
-				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
-			}
-			if boolVal(opts["v2ray-http-upgrade"]) {
-				cfg.Transport = "httpupgrade"
-			}
-		}
-		if opts, ok := m["httpupgrade-opts"].(map[string]any); ok {
-			cfg.Transport = "httpupgrade"
-			if p := strVal(opts["path"]); p != "" {
-				cfg.TransportPath = p
-			}
-			if h := strVal(opts["host"]); h != "" {
-				cfg.TransportHost = h
-			} else if hdrs, ok := opts["headers"].(map[string]any); ok {
-				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]), cfg.TransportHost)
-			}
-		}
-	case "grpc":
-		if opts, ok := m["grpc-opts"].(map[string]any); ok {
-			cfg.GrpcServiceName = strVal(opts["grpc-service-name"])
-		}
-	case "http":
-		if opts, ok := m["h2-opts"].(map[string]any); ok {
-			cfg.TransportPath = strVal(opts["path"])
-			if hs := anyToStringSlice(opts["host"]); len(hs) > 0 {
-				cfg.TransportHost = hs[0]
-			}
-		} else if opts, ok := m["http-opts"].(map[string]any); ok {
-			if ps := anyToStringSlice(opts["path"]); len(ps) > 0 {
-				cfg.TransportPath = ps[0]
-			}
-		}
-	case "xhttp":
-		xo, _ := m["xhttp-opts"].(map[string]any)
-		if xo == nil {
-			xo, _ = m["splithttp-opts"].(map[string]any)
-		}
-		if xo != nil {
-			cfg.TransportPath = strVal(xo["path"])
-			if h := strVal(xo["host"]); h != "" {
-				cfg.TransportHost = h
-			} else if hdrs, ok := xo["headers"].(map[string]any); ok {
-				cfg.TransportHost = firstNonEmpty(strVal(hdrs["Host"]), strVal(hdrs["host"]))
-			}
-			cfg.XhttpMode = strVal(xo["mode"])
-			cfg.XhttpExtra = extractClashXhttpExtra(xo)
-		}
-	}
+	var tr topology.ProxyConfig
+	subscription.ApplyClashTransport(&tr, m)
+	cfg.Transport = tr.Transport
+	cfg.TransportPath = tr.TransportPath
+	cfg.TransportHost = tr.TransportHost
+	cfg.TransportHeaders = tr.TransportHeaders
+	cfg.HttpMethod = tr.HttpMethod
+	cfg.WsEarlyData = tr.WsEarlyData
+	cfg.WsEarlyDataHeader = tr.WsEarlyDataHeader
+	cfg.GrpcServiceName = tr.GrpcServiceName
+	cfg.XhttpMode = tr.XhttpMode
+	cfg.XhttpExtra = tr.XhttpExtra
 }
 
 func extractClashXhttpExtra(xo map[string]any) string {
