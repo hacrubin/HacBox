@@ -1,8 +1,7 @@
-import { spawn, spawnSync, execFile } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  accessSync,
-  constants as fsConstants,
+  copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
@@ -12,7 +11,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -175,261 +173,26 @@ function sha256File(filePath: string): Promise<string> {
   })
 }
 
-function isDirWritable(dirPath: string): boolean {
-  try {
-    accessSync(dirPath, fsConstants.W_OK)
-    const probe = join(dirPath, `.hacbox-write-test-${Date.now()}`)
-    writeFileSync(probe, 'ok')
-    unlinkSync(probe)
-    return true
-  } catch {
-    return false
-  }
-}
-
-export interface WindowsApplyUpdateScriptOptions {
+export interface WindowsUpdatePlan {
   pidToWait: number
-  sourceDir: string
+  sourceDir?: string
   installDir: string
-  stageDir: string
-  pkgPath: string
+  stageDir?: string
+  pkgPath?: string
+  msiPath?: string
   exePath: string
   logPath: string
-  restartScriptPath: string
-  endpointPath: string
+  endpointPath?: string
+  relaunchArgs: string[]
 }
 
-export function buildWindowsServiceRestartScript(opts: {
-  logPath: string
-  binDir: string
-  endpointPath: string
-}): string {
-  const esc = (s: string) => s.replace(/'/g, "''")
-  return `
-param([string]$ExpectedHash = '')
-$ErrorActionPreference = 'Continue'
-$log = '${esc(opts.logPath)}'
-$binDir = '${esc(opts.binDir)}'
-$endpointPath = '${esc(opts.endpointPath)}'
-function Log($m) {
-  try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" | Out-File -FilePath $log -Append -Encoding utf8 } catch { }
-}
-
-Log "=== Elevated HacBoxCoreService restart start ==="
-try {
-  Stop-Service -Name 'HacBoxCoreService' -Force -ErrorAction SilentlyContinue
-  for ($i = 0; $i -lt 24; $i++) {
-    $s = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
-    if ($null -eq $s -or $s.Status -eq 'Stopped') { break }
-    Start-Sleep -Milliseconds 250
+export function buildWindowsUpdatePlan(
+  opts: Omit<WindowsUpdatePlan, 'relaunchArgs'> & { relaunchArgs?: string[] }
+): WindowsUpdatePlan {
+  return {
+    ...opts,
+    relaunchArgs: opts.relaunchArgs && opts.relaunchArgs.length > 0 ? opts.relaunchArgs : ['--show']
   }
-} catch {
-  Log "Stop-Service warning: $_"
-}
-
-if (Test-Path $binDir) {
-  Get-ChildItem -Path $binDir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
-  }
-}
-
-try {
-  Start-Service -Name 'HacBoxCoreService' -ErrorAction Stop
-  $ready = $false
-  for ($i = 0; $i -lt 32; $i++) {
-    $s = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
-    if ($null -ne $s -and $s.Status -eq 'Running') {
-      if (-not $ExpectedHash) {
-        $ready = $true
-        break
-      }
-      if (Test-Path $endpointPath) {
-        try {
-          $ep = Get-Content -Path $endpointPath -Raw -Encoding utf8 | ConvertFrom-Json
-          if ($ep.binarySha256 -and ($ep.binarySha256.ToLowerInvariant() -eq $ExpectedHash.ToLowerInvariant())) {
-            $ready = $true
-            break
-          }
-        } catch { }
-      }
-    }
-    Start-Sleep -Milliseconds 250
-  }
-  Log "Elevated HacBoxCoreService restart done ready=$ready"
-} catch {
-  Log "Start-Service failed: $_"
-  exit 1
-}
-`.trimStart()
-}
-
-export function buildWindowsApplyUpdateScript(opts: WindowsApplyUpdateScriptOptions): string {
-  const esc = (s: string) => s.replace(/'/g, "''")
-  return `
-$ErrorActionPreference = 'Continue'
-$log = '${esc(opts.logPath)}'
-function Log($m) {
-  try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" | Out-File -FilePath $log -Append -Encoding utf8 } catch { }
-}
-
-$pidToWait = ${opts.pidToWait}
-$sourceDir = '${esc(opts.sourceDir)}'
-$installDir = '${esc(opts.installDir)}'
-$stageDir = '${esc(opts.stageDir)}'
-$pkgPath = '${esc(opts.pkgPath)}'
-$exePath = '${esc(opts.exePath)}'
-$restartScriptPath = '${esc(opts.restartScriptPath)}'
-$endpointPath = '${esc(opts.endpointPath)}'
-
-Log "=== HacBox update start pid=$pidToWait installDir=$installDir ==="
-
-for ($i = 0; $i -lt 80; $i++) {
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-Get-Process -Name 'HacBox' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 500
-
-$binDir = Join-Path $installDir 'resources\\bin'
-$srcBinDir = Join-Path $sourceDir 'resources\\bin'
-$binExePath = Join-Path $binDir 'hacbox-core.exe'
-
-$svc = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$svcWasRunning = ($null -ne $svc -and $svc.Status -eq 'Running')
-$svcPointsHere = $false
-if ($null -ne $svc) {
-  try {
-    $qcOut = (& sc.exe qc HacBoxCoreService 2>$null) -join "\`n"
-    if ($qcOut -and ($qcOut.IndexOf($binExePath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
-      $svcPointsHere = $true
-    }
-  } catch { }
-}
-
-$skipFiles = @()
-$changedCoreFiles = @()
-foreach ($fname in @('hacbox-core.exe', 'WinDivert.dll', 'WinDivert64.sys')) {
-  $dstFile = Join-Path $binDir $fname
-  $srcFile = Join-Path $srcBinDir $fname
-  if (-not (Test-Path $srcFile)) { continue }
-  if (Test-Path $dstFile) {
-    try {
-      if ((Get-FileHash -Algorithm SHA256 -Path $dstFile).Hash -eq (Get-FileHash -Algorithm SHA256 -Path $srcFile).Hash) {
-        $skipFiles += $fname
-        continue
-      }
-    } catch { }
-  }
-  $changedCoreFiles += $fname
-}
-$coreFilesChanged = ($changedCoreFiles.Count -gt 0)
-Log "Service state running=$svcWasRunning pointsHere=$svcPointsHere isAdmin=$isAdmin coreChanged=$coreFilesChanged"
-
-if ($svcWasRunning -and $svcPointsHere -and $coreFilesChanged -and $isAdmin) {
-  Log "Stopping HacBoxCoreService (admin)"
-  Stop-Service -Name 'HacBoxCoreService' -Force -ErrorAction SilentlyContinue
-  for ($i = 0; $i -lt 24; $i++) {
-    $s = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
-    if ($null -eq $s -or $s.Status -eq 'Stopped') { break }
-    Start-Sleep -Milliseconds 250
-  }
-}
-
-if (Test-Path $binDir) {
-  Get-ChildItem -Path $binDir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
-  }
-}
-
-foreach ($fname in $changedCoreFiles) {
-  $dstFile = Join-Path $binDir $fname
-  if (Test-Path $dstFile) {
-    try {
-      Remove-Item -Path $dstFile -Force -ErrorAction Stop
-    } catch {
-      try {
-        Move-Item -Path $dstFile -Destination (Join-Path $binDir "$fname.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).old") -Force -ErrorAction Stop
-        Log "Renamed locked $fname -> .old"
-      } catch {
-        Log "Skipping locked $fname"
-        $skipFiles += $fname
-      }
-    }
-  }
-}
-
-$roboArgs = @($sourceDir, $installDir, '/E', '/R:3', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NC', '/NS')
-if ($skipFiles.Count -gt 0) {
-  $roboArgs += '/XF'
-  $roboArgs += $skipFiles
-}
-& robocopy @roboArgs | Out-Null
-$rc = $LASTEXITCODE
-Log "robocopy exit=$rc skipFiles=$($skipFiles -join ',')"
-
-if ($svcWasRunning -and $svcPointsHere -and $coreFilesChanged) {
-  $newCoreHash = ''
-  if (Test-Path $binExePath) {
-    try {
-      $newCoreHash = (Get-FileHash -Algorithm SHA256 -Path $binExePath).Hash.ToLowerInvariant()
-    } catch { }
-  }
-  if ($isAdmin) {
-    if (Test-Path $binDir) {
-      Get-ChildItem -Path $binDir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
-      }
-    }
-    Start-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
-    for ($i = 0; $i -lt 32; $i++) {
-      $s = Get-Service -Name 'HacBoxCoreService' -ErrorAction SilentlyContinue
-      if ($null -ne $s -and $s.Status -eq 'Running') {
-        if (-not $newCoreHash) { break }
-        if (Test-Path $endpointPath) {
-          try {
-            $ep = Get-Content -Path $endpointPath -Raw -Encoding utf8 | ConvertFrom-Json
-            if ($ep.binarySha256 -and ($ep.binarySha256.ToLowerInvariant() -eq $newCoreHash)) { break }
-          } catch { }
-        }
-      }
-      Start-Sleep -Milliseconds 250
-    }
-    Log "Restarted HacBoxCoreService (admin)"
-  } elseif (Test-Path $restartScriptPath) {
-    try {
-      $argStr = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \`"$restartScriptPath\`""
-      if ($newCoreHash) {
-        $argStr += " -ExpectedHash \`"$newCoreHash\`""
-      }
-      $rp = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList $argStr
-      Log "Elevated service restart exit=$($rp.ExitCode)"
-    } catch {
-      Log "Elevated service restart skipped or cancelled: $_"
-    }
-  }
-}
-
-Remove-Item -Path $restartScriptPath -Force -ErrorAction SilentlyContinue
-Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-if ($rc -lt 8 -and (Test-Path $pkgPath)) {
-  Remove-Item -Path $pkgPath -Force -ErrorAction SilentlyContinue
-}
-
-try {
-  Add-Type -Namespace HacBoxShell -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);' -ErrorAction SilentlyContinue
-  [HacBoxShell.Native]::SHChangeNotify(0x08000000, 0x0000, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
-  $ie4 = Join-Path $env:SystemRoot 'System32\\ie4uinit.exe'
-  if (Test-Path $ie4) { & $ie4 -show 2>$null }
-} catch { }
-
-if (Test-Path $exePath) {
-  Log "Relaunching $exePath"
-  Start-Process -FilePath $exePath -ArgumentList '--show' -WorkingDirectory $installDir
-} else {
-  Log "ERROR: exePath missing after update: $exePath"
-}
-`.trimStart()
 }
 
 export class DesktopUpdater {
@@ -439,6 +202,8 @@ export class DesktopUpdater {
   private abortController: AbortController | null = null
   private checking: Promise<DesktopUpdateState> | null = null
   private downloading: Promise<DesktopUpdateState> | null = null
+  private downloadSeq = 0
+  private downloadCancelled = false
 
   constructor(
     private readonly core: CoreClient,
@@ -723,24 +488,50 @@ export class DesktopUpdater {
     }
   }
 
-  public check(): Promise<DesktopUpdateState> {
-    if (this.checking) return this.checking
+  private checkSilentOnly = false
+  private checkSeq = 0
+
+  public check(opts?: { silent?: boolean }): Promise<DesktopUpdateState> {
+    const silent = Boolean(opts?.silent)
+    if (this.checking) {
+      if (!silent && this.checkSilentOnly) {
+        this.checkSilentOnly = false
+        this.setState({ phase: 'CHECKING', error: null }, false)
+      }
+      return this.checking
+    }
     if (this.isPackageBusy()) {
       return Promise.resolve(this.getState())
     }
-    this.checking = this.runCheck().finally(() => {
-      this.checking = null
+    const STARTUP_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000
+    if (silent && this.state.checkedAtMs > 0 && Date.now() - this.state.checkedAtMs < STARTUP_CHECK_COOLDOWN_MS) {
+      return Promise.resolve(this.getState())
+    }
+    const seq = ++this.checkSeq
+    this.checkSilentOnly = silent
+    const promise = this.runCheck(seq).finally(() => {
+      if (this.checking === promise) {
+        this.checking = null
+        this.checkSilentOnly = false
+      }
     })
-    return this.checking
+    this.checking = promise
+    return promise
   }
 
-  private async runCheck(): Promise<DesktopUpdateState> {
+  private async runCheck(seq: number): Promise<DesktopUpdateState> {
     const prevPhase = this.state.phase
+    const prevError = this.state.error
     const prevAsset = this.state.release?.updateAsset || null
-    this.setState({ phase: 'CHECKING', error: null }, false)
+    if (!this.checkSilentOnly) {
+      this.setState({ phase: 'CHECKING', error: null }, false)
+    }
 
     try {
       const release = await withUpdateDeadline((signal) => this.fetchRelease(signal))
+      if (seq !== this.checkSeq || this.isPackageBusy()) {
+        return this.getState()
+      }
       if (!release) {
         return this.setState(
           {
@@ -773,7 +564,7 @@ export class DesktopUpdater {
           checkedAtMs: Date.now(),
           hasUpdate,
           release,
-          error: hasUpdate && updateAsset && !updateAsset.sha256 ? '此版本未提供 SHA-256 校验信息' : null,
+          error: !this.checkSilentOnly && hasUpdate && updateAsset && !updateAsset.sha256 ? '此版本未提供 SHA-256 校验信息' : null,
           sha256Verified: keepReady && Boolean(this.state.sha256Verified),
           ...(keepReady || keepPaused
             ? {}
@@ -782,6 +573,18 @@ export class DesktopUpdater {
         true
       )
     } catch (err) {
+      if (seq !== this.checkSeq || this.isPackageBusy()) {
+        return this.getState()
+      }
+      if (this.checkSilentOnly) {
+        return this.setState(
+          {
+            phase: prevPhase === 'CHECKING' ? 'IDLE' : prevPhase,
+            error: prevError
+          },
+          false
+        )
+      }
       return this.setState(
         {
           phase: prevPhase === 'READY' || prevPhase === 'PAUSED' ? prevPhase : 'FAILED',
@@ -799,15 +602,26 @@ export class DesktopUpdater {
     }
 
     // The core snapshot and a cached package check can both yield before DOWNLOADING.
-    this.downloading = this.runDownload()
-      .catch((error) => this.setState({ phase: 'FAILED', error: error?.message || '无法准备下载' }, false))
+    const dlSeq = ++this.downloadSeq
+    this.downloadCancelled = false
+    this.downloading = this.runDownload(dlSeq)
+      .catch((error) => {
+        if (this.isDownloadStale(dlSeq)) {
+          return this.getState()
+        }
+        return this.setState({ phase: 'FAILED', error: error?.message || '无法准备下载' }, false)
+      })
       .finally(() => {
         this.downloading = null
       })
     return this.downloading
   }
 
-  private async runDownload(): Promise<DesktopUpdateState> {
+  private isDownloadStale(dlSeq: number): boolean {
+    return dlSeq !== this.downloadSeq || this.downloadCancelled
+  }
+
+  private async runDownload(dlSeq: number): Promise<DesktopUpdateState> {
     const release = this.state.release
     const asset = release?.updateAsset
     if (!release || !asset || !asset.downloadUrl) {
@@ -815,11 +629,17 @@ export class DesktopUpdater {
     }
 
     const proxyPort = await this.getProxyPort()
+    if (this.isDownloadStale(dlSeq)) {
+      return this.getState()
+    }
 
     const partFile = this.partialPath(release.latestVersion)
     const destFile = this.readyPath(release.latestVersion, asset.name)
     if (existsSync(destFile)) {
       if (!asset.sha256 || (await sha256File(destFile)) === asset.sha256.toLowerCase()) {
+        if (this.isDownloadStale(dlSeq)) {
+          return this.getState()
+        }
         return this.setState({
           phase: 'READY',
           readyFilePath: destFile,
@@ -834,13 +654,18 @@ export class DesktopUpdater {
       rmSync(destFile, { force: true })
     }
 
+    if (this.isDownloadStale(dlSeq)) {
+      return this.getState()
+    }
+
     let resumeFrom = existsSync(partFile) ? statSync(partFile).size : 0
     if (asset.size > 0 && resumeFrom >= asset.size) {
       resumeFrom = 0
       rmSync(partFile, { force: true })
     }
 
-    this.abortController = new AbortController()
+    const controller = new AbortController()
+    this.abortController = controller
     this.setState(
       {
         phase: 'DOWNLOADING',
@@ -866,10 +691,18 @@ export class DesktopUpdater {
         {
           method: 'GET',
           headers,
-          signal: this.abortController.signal
+          signal: controller.signal
         },
         proxyPort
       )
+      if (this.isDownloadStale(dlSeq)) {
+        try {
+          await res.body?.cancel()
+        } catch {
+          // ignore
+        }
+        return this.getState()
+      }
       this.setState({ viaProxy }, false)
 
       if (!res.ok && res.status !== 206) {
@@ -924,6 +757,11 @@ export class DesktopUpdater {
         await new Promise<void>((resolve) => ws.end(() => resolve()))
       }
 
+      if (this.isDownloadStale(dlSeq)) {
+        rmSync(partFile, { force: true })
+        return this.getState()
+      }
+
       this.setState(
         {
           phase: 'VERIFYING',
@@ -936,10 +774,19 @@ export class DesktopUpdater {
 
       if (asset.sha256) {
         const actual = await sha256File(partFile)
+        if (this.isDownloadStale(dlSeq)) {
+          rmSync(partFile, { force: true })
+          return this.getState()
+        }
         if (actual !== asset.sha256.toLowerCase()) {
           rmSync(partFile, { force: true })
           throw new Error('更新包 SHA-256 校验失败，已清理损坏文件，请重新下载')
         }
+      }
+
+      if (this.isDownloadStale(dlSeq)) {
+        rmSync(partFile, { force: true })
+        return this.getState()
       }
 
       this.cleanupUpdateFiles(partFile)
@@ -958,6 +805,12 @@ export class DesktopUpdater {
         true
       )
     } catch (err) {
+      if (this.isDownloadStale(dlSeq)) {
+        if (this.downloadCancelled) {
+          rmSync(partFile, { force: true })
+        }
+        return this.getState()
+      }
       const msg = (err as Error)?.name === 'AbortError' ? null : (err as Error)?.message || '下载中断'
       const curBytes = existsSync(partFile) ? statSync(partFile).size : 0
       return this.setState(
@@ -970,11 +823,14 @@ export class DesktopUpdater {
         true
       )
     } finally {
-      this.abortController = null
+      if (this.abortController === controller) {
+        this.abortController = null
+      }
     }
   }
 
   public pause(): DesktopUpdateState {
+    this.downloadCancelled = false
     if (this.abortController) {
       this.abortController.abort()
     }
@@ -982,6 +838,11 @@ export class DesktopUpdater {
   }
 
   public cancel(): DesktopUpdateState {
+    this.checkSeq++
+    this.downloadSeq++
+    this.downloadCancelled = true
+    this.checking = null
+    this.checkSilentOnly = false
     if (this.abortController) {
       this.abortController.abort()
     }
@@ -1007,70 +868,104 @@ export class DesktopUpdater {
       throw new Error('开发模式无法执行原地重启更新，请在打包安装版本中使用')
     }
 
+    const pkgPath = this.state.readyFilePath
+    const expectedSha = this.state.release?.updateAsset?.sha256?.trim().toLowerCase()
+
+    // Claim INSTALLING synchronously before any async I/O so concurrent clicks or an in-flight
+    // silent check cannot race with pre-install integrity verification or launch.
+    this.checkSeq++
+    this.checking = null
+    this.checkSilentOnly = false
     this.setState({ phase: 'INSTALLING', error: null }, false)
 
+    let corruptedPackage = false
     try {
+      if (expectedSha) {
+        const actualSha = await sha256File(pkgPath)
+        if (actualSha !== expectedSha) {
+          corruptedPackage = true
+          // Invalidate installable state BEFORE removing the file so an EBUSY/locked-file error
+          // can never leave the updater stuck in INSTALLING or allow reinstalling a damaged archive.
+          let errMsg = '安装包 SHA-256 复核失败，已清理损坏文件，请重新下载'
+          try {
+            rmSync(pkgPath, { force: true })
+          } catch (rmErr) {
+            errMsg = `安装包 SHA-256 复核失败，且清理损坏文件受阻（${(rmErr as Error)?.message || 'file busy'}），请重新下载`
+          }
+          this.setState(
+            {
+              phase: 'FAILED',
+              readyFilePath: '',
+              downloadedBytes: 0,
+              sha256Verified: false,
+              error: errMsg
+            },
+            true
+          )
+          throw new Error(errMsg)
+        }
+      }
       if (process.platform === 'win32') {
-        await this.applyWindowsUpdate(this.state.readyFilePath)
+        await this.applyWindowsUpdate(pkgPath)
       } else if (process.platform === 'darwin') {
-        await this.applyMacUpdate(this.state.readyFilePath)
+        await this.applyMacUpdate(pkgPath)
       } else {
         throw new Error('当前平台暂不支持自动重启更新')
       }
       this.onQuitForUpdate()
     } catch (err) {
-      this.setState({ phase: 'READY', error: (err as Error).message || '应用更新失败' }, false)
+      if (!corruptedPackage) {
+        this.setState({ phase: 'READY', error: (err as Error).message || '应用更新失败' }, false)
+      }
       throw err
     }
   }
 
-  private launchWindowsPowerShellDetached(scriptPath: string, elevate: boolean): void {
-    const vbsPath = join(this.updatesDir, 'launch-updater.vbs')
-    const psArgs = `-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "${scriptPath}"`
-    const vbsEsc = (s: string) => s.replace(/"/g, '""')
-    const vbs = elevate
-      ? `CreateObject("Shell.Application").ShellExecute "powershell.exe", "${vbsEsc(psArgs)}", "", "runas", 0\r\n`
-      : `CreateObject("WScript.Shell").Run "powershell.exe ${vbsEsc(psArgs)}", 0, False\r\n`
+  private async spawnNativeWindowsUpdater(coreSourceExe: string, plan: WindowsUpdatePlan): Promise<void> {
+    const updaterExe = join(this.updatesDir, 'hacbox-updater.exe')
+    const planPath = join(this.updatesDir, 'update-plan.json')
+    try {
+      rmSync(updaterExe, { force: true })
+    } catch {
+      // ignore if prior updater binary was already cleaned
+    }
+    copyFileSync(coreSourceExe, updaterExe)
+    writeFileSync(planPath, JSON.stringify(plan, null, 2), 'utf-8')
 
-    // Write ANSI/ASCII-safe VBScript (UTF-16LE with BOM handles arbitrary Unicode user paths on Windows WSH)
-    writeFileSync(vbsPath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(vbs, 'utf16le')]))
-
-    const res = spawnSync('wscript.exe', ['//B', '//NoLogo', vbsPath], {
-      windowsHide: true,
-      timeout: 8000
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(updaterExe, ['--apply-update', planPath], {
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore'
+      })
+      child.once('error', (err) => reject(new Error(`启动原生更新组件失败: ${err.message}`)))
+      child.once('spawn', () => {
+        child.unref()
+        resolve()
+      })
     })
-    if (res.error) {
-      throw new Error(`启动更新脚本失败: ${res.error.message}`)
-    }
-    if (typeof res.status === 'number' && res.status !== 0) {
-      throw new Error(`启动更新脚本失败 (exit ${res.status})`)
-    }
   }
 
   private async applyWindowsUpdate(pkgPath: string): Promise<void> {
     const installDir = dirname(app.getPath('exe'))
     const exeName = 'HacBox.exe'
-    const esc = (s: string) => s.replace(/'/g, "''")
+    const exePath = join(installDir, exeName)
+    const installedCoreExe = join(installDir, 'resources', 'bin', 'hacbox-core.exe')
     const logPath = join(this.updatesDir, 'apply-update.log')
 
-    // If downloaded package is an MSI directly, launch passive MSI upgrade preserving APPLICATIONFOLDER
+    // If downloaded package is an MSI directly, delegate to native hacbox-core.exe (zero PowerShell/VBS)
     if (pkgPath.toLowerCase().endsWith('.msi')) {
-      const scriptPath = join(this.updatesDir, 'apply-msi-update.ps1')
-      const ps = [
-        `$ErrorActionPreference = 'Continue'`,
-        `$log = '${esc(logPath)}'`,
-        `function Log($m) { "$(Get-Date -Format 'HH:mm:ss') $m" | Out-File -FilePath $log -Append -Encoding utf8 }`,
-        `Log "MSI update start pid=${process.pid} pkg=${esc(pkgPath)}"`,
-        `$pidToWait = ${process.pid}`,
-        `for ($i = 0; $i -lt 80; $i++) { if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 250 }`,
-        `Get-Process -Name 'HacBox' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue`,
-        `Start-Sleep -Milliseconds 400`,
-        `$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', '${esc(pkgPath)}', '/passive', 'APPLICATIONFOLDER="${esc(installDir)}"' -Wait -PassThru`,
-        `Log "msiexec exit=$($proc.ExitCode)"`,
-        `if (Test-Path '${esc(join(installDir, exeName))}') { Start-Process -FilePath '${esc(join(installDir, exeName))}' -ArgumentList '--show' -WorkingDirectory '${esc(installDir)}' }`
-      ].join('\r\n')
-      writeFileSync(scriptPath, '\uFEFF' + ps, 'utf-8')
-      this.launchWindowsPowerShellDetached(scriptPath, false)
+      if (!existsSync(installedCoreExe)) {
+        throw new Error('未找到本地更新组件 hacbox-core.exe')
+      }
+      const plan = buildWindowsUpdatePlan({
+        pidToWait: process.pid,
+        installDir,
+        msiPath: pkgPath,
+        exePath,
+        logPath
+      })
+      await this.spawnNativeWindowsUpdater(installedCoreExe, plan)
       return
     }
 
@@ -1085,19 +980,29 @@ export class DesktopUpdater {
       // ignore cleanup failure
     }
 
-    // ZIP in-place Restart & Update (works identically for custom MSI directories and Program Files)
+    // ZIP in-place Restart & Update: prefer our Zip-Slip-guarded Go extractor first;
+    // only fall back to tar.exe into a clean directory if installedCoreExe is missing or predates --extract-zip.
     const stageDir = join(this.updatesDir, `staged-${Date.now()}`)
     mkdirSync(stageDir, { recursive: true })
-    try {
-      await execFileAsync('tar.exe', ['-xf', pkgPath, '-C', stageDir])
-    } catch {
-      await execFileAsync('powershell.exe', [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        `Expand-Archive -LiteralPath '${esc(pkgPath)}' -DestinationPath '${esc(stageDir)}' -Force`
-      ])
+    if (existsSync(installedCoreExe)) {
+      try {
+        await execFileAsync(installedCoreExe, ['--extract-zip', pkgPath, '--extract-dest', stageDir], {
+          windowsHide: true
+        })
+      } catch (err) {
+        const e = err as NodeJS.ErrnoException & { stderr?: string }
+        const stderr = String(e?.stderr || e?.message || '')
+        const legacyFlagUnsupported =
+          e?.code === 'ENOENT' || /flag provided but not defined:\s*-extract-zip/i.test(stderr)
+        rmSync(stageDir, { recursive: true, force: true })
+        if (!legacyFlagUnsupported) {
+          throw err
+        }
+        mkdirSync(stageDir, { recursive: true })
+        await execFileAsync('tar.exe', ['-xf', pkgPath, '-C', stageDir], { windowsHide: true })
+      }
+    } else {
+      await execFileAsync('tar.exe', ['-xf', pkgPath, '-C', stageDir], { windowsHide: true })
     }
 
     // Find folder containing HacBox.exe
@@ -1114,33 +1019,26 @@ export class DesktopUpdater {
       throw new Error('更新包中未找到 HacBox.exe')
     }
 
-    const needsElevation = !isDirWritable(installDir)
-    const scriptPath = join(this.updatesDir, 'apply-update.ps1')
-    const restartScriptPath = join(this.updatesDir, 'restart-service.ps1')
-    const endpointPath = join(this.core.dataDir, 'service-endpoint.json')
-    const binDir = join(installDir, 'resources', 'bin')
+    // Prefer the brand-new PE-stamped hacbox-core.exe from the verified staged package so UAC (if needed)
+    // shows "HacBox Core" with HacBox's icon and runs the latest transactional applier logic.
+    const stagedCoreExe = join(sourceDir, 'resources', 'bin', 'hacbox-core.exe')
+    const helperSource = existsSync(stagedCoreExe) ? stagedCoreExe : installedCoreExe
+    if (!existsSync(helperSource)) {
+      rmSync(stageDir, { recursive: true, force: true })
+      throw new Error('更新包中未找到 hacbox-core.exe')
+    }
 
-    const restartScript = buildWindowsServiceRestartScript({
-      logPath,
-      binDir,
-      endpointPath
-    })
-    writeFileSync(restartScriptPath, '\uFEFF' + restartScript, 'utf-8')
-
-    const psScript = buildWindowsApplyUpdateScript({
+    const plan = buildWindowsUpdatePlan({
       pidToWait: process.pid,
       sourceDir,
       installDir,
       stageDir,
       pkgPath,
-      exePath: join(installDir, exeName),
+      exePath,
       logPath,
-      restartScriptPath,
-      endpointPath
+      endpointPath: join(this.core.dataDir, 'service-endpoint.json')
     })
-
-    writeFileSync(scriptPath, '\uFEFF' + psScript, 'utf-8')
-    this.launchWindowsPowerShellDetached(scriptPath, needsElevation)
+    await this.spawnNativeWindowsUpdater(helperSource, plan)
   }
 
   private async applyMacUpdate(pkgPath: string): Promise<void> {

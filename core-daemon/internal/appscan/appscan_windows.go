@@ -60,7 +60,7 @@ func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
 	// 2. Scan Start Menu .lnk shortcuts via a single hidden PowerShell pass (Base64 UTF-8 safe)
 	scanStartMenuShortcuts(dataDir, addCandidate)
 
-	// 3. Batch-extract missing app icons into disk cache (single hidden PowerShell invocation)
+	// 3. Batch-extract missing or stale app icons into disk cache (single hidden PowerShell invocation)
 	var missingIcons []struct {
 		Exec string `json:"exec"`
 		Out  string `json:"out"`
@@ -68,7 +68,7 @@ func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
 	apps := make([]model.InstalledAppInfo, 0, len(byExec))
 	for _, a := range byExec {
 		cacheFile := iconCachePath(iconDir, a.ExecPath)
-		if _, err := os.Stat(cacheFile); err != nil {
+		if isIconCacheStale(cacheFile, a.ExecPath) {
 			missingIcons = append(missingIcons, struct {
 				Exec string `json:"exec"`
 				Out  string `json:"out"`
@@ -112,6 +112,10 @@ func ListRunningProcesses(dataDir string) ([]model.RunningProcessInfo, error) {
 
 	seen := make(map[string]bool)
 	var out []model.RunningProcessInfo
+	var missingIcons []struct {
+		Exec string `json:"exec"`
+		Out  string `json:"out"`
+	}
 	for {
 		pid := entry.ProcessID
 		name := windows.UTF16ToString(entry.ExeFile[:])
@@ -123,17 +127,29 @@ func ListRunningProcesses(dataDir string) ([]model.RunningProcessInfo, error) {
 		if execPath != "" && !seen[key] && !isIgnoredWindowsHelper(strings.ToLower(name)) {
 			seen[key] = true
 			cacheFile := iconCachePath(iconDir, execPath)
+			if len(missingIcons) < 40 && isIconCacheStale(cacheFile, execPath) {
+				missingIcons = append(missingIcons, struct {
+					Exec string `json:"exec"`
+					Out  string `json:"out"`
+				}{Exec: execPath, Out: cacheFile})
+			}
 			out = append(out, model.RunningProcessInfo{
 				PID:      pid,
 				Name:     name,
 				ExecPath: execPath,
 				Dir:      filepath.Dir(execPath),
-				IconData: readCachedIconDataURI(cacheFile),
 			})
 		}
 		if err := windows.Process32Next(snap, &entry); err != nil {
 			break
 		}
+	}
+
+	if len(missingIcons) > 0 {
+		extractWindowsIconsBatch(missingIcons)
+	}
+	for i := range out {
+		out[i].IconData = readCachedIconDataURI(iconCachePath(iconDir, out[i].ExecPath))
 	}
 
 	sort.Slice(out, func(i, j int) bool {

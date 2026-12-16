@@ -132,16 +132,6 @@ fun FusedDashboardHeroSection(
         }
     }
 
-    DisposableEffect(coreController) {
-        onDispose {
-            coreController.setDashboardVisible(false)
-        }
-    }
-
-    LaunchedEffect(isActiveTab) {
-        coreController.setDashboardVisible(isActiveTab)
-    }
-
     val isRunning = coreState == CoreState.RUNNING
     val isTransitioning = coreState == CoreState.STARTING || coreState == CoreState.STOPPING
     val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
@@ -259,7 +249,7 @@ fun FusedDashboardHeroSection(
 }
 
 @Composable
-private fun EgressRowSection(
+internal fun EgressRowSection(
     egressState: EgressIpUiState,
     ipRevealed: Boolean,
     onToggleIpMask: () -> Unit,
@@ -900,7 +890,7 @@ fun OutboundModeAndNodeCard(
 }
 
 @Composable
-private fun TinyTagPill(
+internal fun TinyTagPill(
     text: String,
     accentTint: Color? = null,
 ) {
@@ -928,7 +918,7 @@ private fun TinyTagPill(
 }
 
 @Composable
-private fun IpRefreshMiniButton(
+internal fun IpRefreshMiniButton(
     loading: Boolean,
     onClick: () -> Unit,
 ) {
@@ -970,7 +960,7 @@ private fun IpRefreshMiniButton(
  *   motion rather than a clashing hardcoded green color.
  */
 @Composable
-private fun HeroPowerCapsuleButton(
+internal fun HeroPowerCapsuleButton(
     isRunning: Boolean,
     isTransitioning: Boolean,
     animate: Boolean,
@@ -1195,20 +1185,20 @@ private fun HeroPowerCapsuleButton(
 }
 
 @Composable
-private fun statusDotColor(coreState: CoreState): Color = when (coreState) {
+internal fun statusDotColor(coreState: CoreState): Color = when (coreState) {
     CoreState.RUNNING -> MaterialTheme.colorScheme.primary
     CoreState.STARTING, CoreState.STOPPING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
     CoreState.STOPPED -> MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
 }
 
-private fun statusText(coreState: CoreState, strings: HacBoxStrings): String = when (coreState) {
+internal fun statusText(coreState: CoreState, strings: HacBoxStrings): String = when (coreState) {
     CoreState.RUNNING -> strings.statusConnected
     CoreState.STARTING -> strings.statusConnecting
     CoreState.STOPPING -> strings.statusStopping
     CoreState.STOPPED -> strings.statusStandby
 }
 
-private fun ipTypeLabel(type: EgressIpType, strings: HacBoxStrings): String = when (type) {
+internal fun ipTypeLabel(type: EgressIpType, strings: HacBoxStrings): String = when (type) {
     EgressIpType.RESIDENTIAL -> strings.ipTypeResidential
     EgressIpType.BUSINESS -> strings.ipTypeBusiness
     EgressIpType.EDUCATION -> strings.ipTypeEducation
@@ -1216,7 +1206,7 @@ private fun ipTypeLabel(type: EgressIpType, strings: HacBoxStrings): String = wh
     EgressIpType.UNKNOWN -> ""
 }
 
-private fun qualityLabel(grade: EgressQualityGrade, strings: HacBoxStrings): String = when (grade) {
+internal fun qualityLabel(grade: EgressQualityGrade, strings: HacBoxStrings): String = when (grade) {
     EgressQualityGrade.EXCELLENT -> strings.ipQualityExcellent
     EgressQualityGrade.GOOD -> strings.ipQualityGood
     EgressQualityGrade.FAIR -> strings.ipQualityFair
@@ -1224,7 +1214,7 @@ private fun qualityLabel(grade: EgressQualityGrade, strings: HacBoxStrings): Str
     EgressQualityGrade.UNKNOWN -> ""
 }
 
-private fun qualityColor(grade: EgressQualityGrade, isDark: Boolean): Color = when (grade) {
+internal fun qualityColor(grade: EgressQualityGrade, isDark: Boolean): Color = when (grade) {
     EgressQualityGrade.EXCELLENT -> if (isDark) Color(0xFF34D399) else Color(0xFF15803D)
     EgressQualityGrade.GOOD -> if (isDark) Color(0xFF4ADE80) else Color(0xFF16A34A)
     EgressQualityGrade.FAIR -> if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
@@ -1232,7 +1222,7 @@ private fun qualityColor(grade: EgressQualityGrade, isDark: Boolean): Color = wh
     EgressQualityGrade.UNKNOWN -> Color.Gray
 }
 
-private fun formatOrgText(info: EgressIpInfo?): String {
+internal fun formatOrgText(info: EgressIpInfo?): String {
     if (info == null) return ""
     return info.org.ifBlank { info.asn }
 }

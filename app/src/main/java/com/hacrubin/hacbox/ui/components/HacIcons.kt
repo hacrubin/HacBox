@@ -81,6 +81,11 @@ enum class HacGlyph {
     Monitor,
     Eye,
     EyeOff,
+    Layout,
+    RuleSets,
+    Filter,
+    Reset,
+    BarChart,
 }
 
 @Composable
@@ -769,6 +774,79 @@ private fun DrawScope.drawGlyph(
             drawPath(topArc, tint, style = stroke)
             drawPath(bottomArc, tint, style = stroke)
             drawLine(tint, Offset(4.2f * u, 4.2f * u), Offset(19.8f * u, 19.8f * u), stroke.width, StrokeCap.Round)
+        }
+
+        HacGlyph.Layout -> {
+            // Crisp Prism dashboard-layout switcher glyph (top banner + two bottom cards)
+            rRect(3.2f, 3.4f, 17.6f, 7.0f, 2.8f, filled)
+            rRect(3.2f, 12.8f, 7.6f, 7.8f, 2.6f, filled)
+            rRect(13.2f, 12.8f, 7.6f, 7.8f, 2.6f, false)
+        }
+
+        HacGlyph.RuleSets -> {
+            // Three stacked isometric layers representing rule-set bundles
+            val topPlane = Path().apply {
+                moveTo(12.0f * u, 3.6f * u)
+                lineTo(20.2f * u, 8.1f * u)
+                lineTo(12.0f * u, 12.6f * u)
+                lineTo(3.8f * u, 8.1f * u)
+                close()
+            }
+            drawPath(topPlane, if (filled) tint else softFill, style = Fill)
+            drawPath(topPlane, tint, style = stroke)
+            val midLayer = Path().apply {
+                moveTo(4.0f * u, 12.4f * u)
+                lineTo(12.0f * u, 16.7f * u)
+                lineTo(20.0f * u, 12.4f * u)
+            }
+            drawPath(midLayer, tint, style = stroke)
+            val botLayer = Path().apply {
+                moveTo(4.0f * u, 16.4f * u)
+                lineTo(12.0f * u, 20.6f * u)
+                lineTo(20.0f * u, 16.4f * u)
+            }
+            drawPath(botLayer, tint, style = stroke)
+        }
+
+        HacGlyph.Filter -> {
+            // Rounded funnel for traffic/list filtering
+            val funnel = Path().apply {
+                moveTo(3.8f * u, 5.2f * u)
+                lineTo(20.2f * u, 5.2f * u)
+                lineTo(14.1f * u, 12.2f * u)
+                lineTo(14.1f * u, 17.6f * u)
+                lineTo(9.9f * u, 19.6f * u)
+                lineTo(9.9f * u, 12.2f * u)
+                close()
+            }
+            drawPath(funnel, if (filled) tint else softFill, style = Fill)
+            drawPath(funnel, tint, style = stroke)
+        }
+
+        HacGlyph.Reset -> {
+            // Counterclockwise restore arc with crisp arrowhead
+            drawArc(
+                color = tint,
+                startAngle = -145f,
+                sweepAngle = 295f,
+                useCenter = false,
+                topLeft = Offset(4.8f * u, 4.8f * u),
+                size = Size(14.4f * u, 14.4f * u),
+                style = stroke,
+            )
+            val head = Path().apply {
+                moveTo(4.6f * u, 4.6f * u)
+                lineTo(4.6f * u, 9.2f * u)
+                lineTo(9.2f * u, 9.2f * u)
+            }
+            drawPath(head, tint, style = stroke)
+        }
+
+        HacGlyph.BarChart -> {
+            // Three ascending capsule bars matching Prism Traffic Stats chart
+            rRect(4.2f, 12.6f, 3.8f, 7.6f, 1.9f, filled)
+            rRect(10.1f, 4.2f, 3.8f, 16.0f, 1.9f, filled)
+            rRect(16.0f, 8.8f, 3.8f, 11.4f, 1.9f, filled)
         }
     }
 }

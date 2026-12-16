@@ -258,6 +258,14 @@ enum class ProxySortMode {
     NAME_ASC,
 }
 
+@Serializable
+enum class DashboardStyle {
+    CLASSIC,
+    LANDMARK,
+    FOCUS,
+    COMPACT,
+}
+
 /**
  * Strips leading emoji, regional indicator flags, and separator symbols for clean Prism display.
  * Always keep the underlying raw tag untouched for sing-box routing, hot-switching, and CloudSync.
@@ -320,15 +328,22 @@ data class AppSettings(
     val perAppEnabled: Boolean = false,
     val perAppBypassMode: Boolean = true,
     val perAppPackages: Set<String> = emptySet(),
+    val perAppBypassPackages: Set<String> = emptySet(),
+    val perAppProxyPackages: Set<String> = emptySet(),
     val urlTestUrl: String = "https://www.google.com/generate_204",
     val urlTestConcurrency: Int = 20,
     val themeMode: ThemeMode = ThemeMode.LIGHT,
     val dynamicColor: Boolean = false,
     val pureBlackDark: Boolean = false,
     val seedColorIndex: Int = 0,
+    val dashboardStyle: DashboardStyle = DashboardStyle.LANDMARK,
+    val trafficIncludeProxy: Boolean = true,
+    val trafficIncludeDirect: Boolean = true,
+    val trafficMinBytes: Long = 0L,
     val language: AppLanguage = AppLanguage.SYSTEM,
     val selectedProfileId: Long = -1L,
     val selectedGroupId: Long = 1L,
+    val activeRoutingProfileId: String = "default",
     val lastProfileByGroup: Map<Long, Long> = emptyMap(),
     val expandedProfileGroupIds: Set<Long> = emptySet(),
     val proxyGridColumns: Int = 2,
@@ -338,6 +353,8 @@ data class AppSettings(
     val overrideJson: String = "",
     val proxyFloatingTestFab: Boolean = false,
     val navBarHapticsEnabled: Boolean = false,
+    val autoCheckUpdate: Boolean = true,
+    val dismissedUpdateVersion: String = "",
     // Cross-platform WebDAV cloud sync (local credentials excluded from synced payload)
     val syncProvider: CloudSyncProvider = CloudSyncProvider.NONE,
     val syncFileName: String = DEFAULT_SYNC_FILE_NAME,
@@ -350,6 +367,27 @@ data class AppSettings(
 ) {
     val ipv6Enabled: Boolean
         get() = ipv6Mode != Ipv6Mode.DISABLE
+
+    fun withPerAppBypassMode(bypassMode: Boolean): AppSettings {
+        val nextActive = if (bypassMode) perAppBypassPackages else perAppProxyPackages
+        return copy(
+            perAppBypassMode = bypassMode,
+            perAppPackages = nextActive,
+        )
+    }
+
+    fun withPerAppPackages(bypassMode: Boolean, packages: Set<String>): AppSettings =
+        if (bypassMode) {
+            copy(
+                perAppBypassPackages = packages,
+                perAppPackages = if (perAppBypassMode) packages else perAppPackages,
+            )
+        } else {
+            copy(
+                perAppProxyPackages = packages,
+                perAppPackages = if (!perAppBypassMode) packages else perAppPackages,
+            )
+        }
 
     companion object {
         const val DEFAULT_SYNC_FILE_NAME = "hacbox-sync-v1.json"

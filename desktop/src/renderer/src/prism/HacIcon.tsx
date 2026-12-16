@@ -57,6 +57,11 @@ export type HacGlyph =
   | 'Monitor'
   | 'Eye'
   | 'EyeOff'
+  | 'Layout'
+  | 'RuleSets'
+  | 'Filter'
+  | 'Reset'
+  | 'BarChart'
 
 export const HacIcon: React.FC<{
   glyph: HacGlyph
@@ -566,6 +571,85 @@ export const HacIcon: React.FC<{
               strokeLinejoin="round"
             />
             <line x1="4.2" y1="4.2" x2="19.8" y2="19.8" stroke={color} strokeWidth={sw} strokeLinecap="round" />
+          </>
+        )
+      case 'Layout':
+        return (
+          <>
+            {RRect(3.2, 3.4, 17.6, 7.0, 2.8)}
+            {RRect(3.2, 12.8, 7.6, 7.8, 2.6)}
+            {RRect(13.2, 12.8, 7.6, 7.8, 2.6, false)}
+          </>
+        )
+      case 'RuleSets':
+        return (
+          <>
+            <path
+              d="M12 3.6L20.2 8.1L12 12.6L3.8 8.1Z"
+              fill={color}
+              fillOpacity={filled ? 1 : softOpacity}
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M4 12.4L12 16.7L20 12.4"
+              fill="none"
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M4 16.4L12 20.6L20 16.4"
+              fill="none"
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </>
+        )
+      case 'Filter':
+        return (
+          <path
+            d="M3.8 5.2H20.2L14.1 12.2V17.6L9.9 19.6V12.2Z"
+            fill={color}
+            fillOpacity={filled ? 1 : softOpacity}
+            stroke={color}
+            strokeWidth={sw}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )
+      case 'Reset':
+        return (
+          <>
+            <path
+              d="M6.1 7.9A7.2 7.2 0 1 1 5.6 15.4"
+              fill="none"
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M4.6 4.6V9.2H9.2"
+              fill="none"
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </>
+        )
+      case 'BarChart':
+        return (
+          <>
+            {RRect(4.2, 12.6, 3.8, 7.6, 1.9)}
+            {RRect(10.1, 4.2, 3.8, 16.0, 1.9)}
+            {RRect(16.0, 8.8, 3.8, 11.4, 1.9)}
           </>
         )
     }

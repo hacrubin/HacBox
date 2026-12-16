@@ -53,3 +53,55 @@ func TestBuildBypassDomainsIncludesCustomManualDirectRulesOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildBypassDomainsRespectsHigherPriorityNonDirectRules(t *testing.T) {
+	rules := []model.RoutingRule{
+		{
+			ID:         1,
+			OrderIndex: 0,
+			Name:       "Proxy specific host",
+			Enabled:    true,
+			Domains:    "sub.demo.example, exact.example",
+			Outbound:   "proxy",
+		},
+		{
+			ID:             2,
+			OrderIndex:     1,
+			Name:           "Later direct catch-all",
+			Enabled:        true,
+			Domains:        "exact.example, safe.example",
+			DomainSuffixes: "demo.example",
+			Outbound:       "direct",
+		},
+	}
+	got := BuildBypassDomains(rules)
+	if slices.Contains(got, "exact.example") || slices.Contains(got, "demo.example") || slices.Contains(got, "*.demo.example") {
+		t.Fatalf("higher-priority proxy rules must shadow direct bypass, got %v", got)
+	}
+	if !slices.Contains(got, "safe.example") {
+		t.Fatalf("expected non-conflicting safe.example in bypass list, got %v", got)
+	}
+
+	// Keyword non-direct rule must block subsequent wildcard suffixes; opaque process/rule_set rules stop further bypasses.
+	kwRules := []model.RoutingRule{
+		{ID: 1, Enabled: true, DomainKeywords: "secure", Outbound: "block"},
+		{ID: 2, Enabled: true, DomainSuffixes: "example.org", Domains: "plain.local", Outbound: "direct"},
+	}
+	kwGot := BuildBypassDomains(kwRules)
+	if slices.Contains(kwGot, "*.example.org") || slices.Contains(kwGot, "example.org") {
+		t.Fatalf("keyword block rule must shadow subsequent wildcard suffix, got %v", kwGot)
+	}
+	if !slices.Contains(kwGot, "plain.local") {
+		t.Fatalf("non-matching exact domain plain.local should still bypass, got %v", kwGot)
+	}
+
+	opaqueRules := []model.RoutingRule{
+		{ID: 1, Enabled: true, Domains: "above.example", Outbound: "direct"},
+		{ID: 2, Enabled: true, ProcessNames: "demo.exe", Outbound: "proxy"},
+		{ID: 3, Enabled: true, Domains: "below.example", Outbound: "direct"},
+	}
+	opaqueGot := BuildBypassDomains(opaqueRules)
+	if !slices.Contains(opaqueGot, "above.example") || slices.Contains(opaqueGot, "below.example") {
+		t.Fatalf("opaque higher-priority proxy rule must stop later bypasses while preserving earlier ones, got %v", opaqueGot)
+	}
+}

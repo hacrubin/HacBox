@@ -14,8 +14,10 @@ import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.CoreStatsSnapshot
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.PendingPolicyTemplate
+import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.PolicyTemplate
 import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.model.TopologyCompileResultDto
 import com.hacrubin.hacbox.data.model.TrafficSample
 import com.hacrubin.hacbox.data.model.awaitControllerReloadOutcome
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
@@ -43,6 +45,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -58,6 +63,14 @@ private val urlTestFailurePattern = Regex(
 
 internal fun urlTestFailureDetail(message: String?): String =
     message?.takeIf(urlTestFailurePattern::matches) ?: "probe failed"
+
+// The compiler blocks an orphaned node at runtime. Reject the edit while the
+// user can still change the filter, without rejecting a deliberate block.
+internal fun losesSelectedProxy(group: PolicyGroupDto, compiled: TopologyCompileResultDto): Boolean {
+    val selected = group.selected.trim()
+    return (selected.startsWith("node:") || selected.startsWith("node_")) &&
+        compiled.desiredSelections[group.tag.trim()] == "block"
+}
 
 internal class StartupSelectionCoordinator {
     private val lock = Any()
@@ -504,6 +517,29 @@ class CoreController(
     }
 
     /**
+     * Triggers a live reload when the VPN service is active and waits for the service to confirm
+     * the new runtime epoch (or report rejection/stop) before callers release file backups.
+     */
+    suspend fun reloadAndAwaitIfRunning(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val wasRunning = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+        if (!wasRunning) return true
+        val startEpoch = _activeControllerStatus.value.runEpoch
+        val targetRevision = settingsWriteMutex.withLock {
+            settingsCommitSeq.incrementAndGet()
+        }
+        reloadIfRunning(appCtx)
+        val outcome = com.hacrubin.hacbox.data.model.awaitControllerReloadOutcome(
+            activeControllerStatusFlow = _activeControllerStatus,
+            coreStateFlow = _coreState,
+            startEpoch = startEpoch,
+            targetRevision = targetRevision,
+            expectation = null,
+        )
+        return outcome == com.hacrubin.hacbox.data.model.ControllerApplyOutcome.APPLIED_LIVE
+    }
+
+    /**
      * Serializes rapid UI settings updates (e.g. toggling multiple Per-App checkboxes)
      * on a single-lane FIFO dispatcher so writes never reorder ahead of or behind a subsequent VPN reload.
      */
@@ -586,27 +622,102 @@ class CoreController(
         }
     }
 
+    private val appTrafficFlushRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val appTrafficClearRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val appTrafficResetGen = java.util.concurrent.atomic.AtomicLong(0L)
+    internal val trafficDbMutex = kotlinx.coroutines.sync.Mutex()
+
+    fun flushAppTrafficNow() {
+        if (_coreState.value != CoreState.RUNNING) return
+        appTrafficFlushRequested.set(true)
+    }
+
+    internal fun consumeAppTrafficFlushRequest(): Boolean =
+        appTrafficFlushRequested.getAndSet(false)
+
+    fun notifyAppTrafficCleared() {
+        appTrafficResetGen.incrementAndGet()
+        appTrafficClearRequested.set(true)
+    }
+
+    internal fun consumeAppTrafficClearRequest(): Boolean =
+        appTrafficClearRequested.getAndSet(false)
+
     fun selectProfile(context: Context, profileId: Long, groupId: Long) {
-        scope.launch {
-            val cur = repository.settings.current()
-            if (cur.outboundMode == OutboundMode.DIRECT) return@launch
-            repository.settings.update {
-                it.copy(
+        val appCtx = context.applicationContext
+        scope.launch(settingsWriteDispatcher) {
+            var needsReload = false
+            val committed = settingsWriteMutex.withLock {
+                val latest = repository.settings.current()
+                if (latest.outboundMode == OutboundMode.DIRECT) return@withLock false
+                val prevProfile = if (latest.selectedProfileId > 0L) repository.getProfile(latest.selectedProfileId) else null
+                val prevGroupId = prevProfile?.groupId?.takeIf { it > 0L } ?: latest.selectedGroupId
+                val target = repository.getProfile(profileId) ?: return@withLock false
+                val targetGroupId = target.groupId.takeIf { it > 0L } ?: groupId
+                val sameGroup = prevGroupId > 0L && prevGroupId == targetGroupId
+
+                // 0ms selector hot-switch is evaluated strictly under settingsWriteMutex so overlapping
+                // switch requests never reuse a stale active subscription ID.
+                if (_coreState.value == CoreState.RUNNING && sameGroup && tryHotSwitchPrimaryNode(target, prevGroupId)) {
+                    repository.settings.update {
+                        it.copy(
+                            selectedProfileId = profileId,
+                            selectedGroupId = targetGroupId,
+                            lastProfileByGroup = it.lastProfileByGroup + (targetGroupId to profileId),
+                        )
+                    }
+                    settingsCommitSeq.incrementAndGet()
+                    needsReload = false
+                    return@withLock true
+                }
+
+                val candidate = latest.copy(
                     selectedProfileId = profileId,
-                    selectedGroupId = groupId,
-                    lastProfileByGroup = it.lastProfileByGroup + (groupId to profileId),
+                    selectedGroupId = targetGroupId,
+                    lastProfileByGroup = latest.lastProfileByGroup + (targetGroupId to profileId),
                 )
+                val selectorSyncRes = if (latest.policyGroupsEnabled) {
+                    resolvePrimarySelectorSyncTarget(candidate, target, targetGroupId, forceSelect = true)
+                } else {
+                    Result.success(null)
+                }
+                if (selectorSyncRes.isFailure) {
+                    onServiceError(selectorSyncRes.exceptionOrNull()?.message ?: "Node is excluded by policy group")
+                    return@withLock false
+                }
+                val selectorSync = selectorSyncRes.getOrNull()
+                val live = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+                if (live) {
+                    val check = validateAndBuildCandidateConfig(
+                        context = appCtx,
+                        candidateSettings = candidate,
+                        requireNodeForPreview = false,
+                        overridePolicySelection = selectorSync,
+                    )
+                    if (check.isFailure) {
+                        onServiceError(check.exceptionOrNull()?.message ?: "Failed to switch node")
+                        return@withLock false
+                    }
+                }
+                repository.settings.update {
+                    it.copy(
+                        selectedProfileId = profileId,
+                        selectedGroupId = targetGroupId,
+                        lastProfileByGroup = it.lastProfileByGroup + (targetGroupId to profileId),
+                    )
+                }
+                if (selectorSync != null) {
+                    repository.updatePolicyGroupSelection(selectorSync.first, selectorSync.second, selectorSync.third)
+                }
+                settingsCommitSeq.incrementAndGet()
+                needsReload = true
+                true
             }
+            if (!committed) return@launch
             routeEpoch.incrementAndGet()
             val curState = _coreState.value
-            if (curState == CoreState.RUNNING) {
-                val target = repository.getProfile(profileId)
-                val hotSwitched = target != null && tryHotSwitchPrimaryNode(target)
-                if (!hotSwitched) {
-                    HacBoxVpnService.startService(context, HacBoxVpnService.ACTION_RELOAD)
-                }
-            } else if (curState == CoreState.STARTING) {
-                HacBoxVpnService.startService(context, HacBoxVpnService.ACTION_RELOAD)
+            if (needsReload && (curState == CoreState.RUNNING || curState == CoreState.STARTING)) {
+                HacBoxVpnService.startService(appCtx, HacBoxVpnService.ACTION_RELOAD)
             }
         }
     }
@@ -614,38 +725,83 @@ class CoreController(
     /**
      * Activates a subscription/group from the Profiles page and binds the current outbound
      * using smart default selection (remembered node -> lowest-latency healthy node -> first real node).
-     * Reloads the running tunnel if the active outbound changed.
+     * Pre-validates the target group's effective config before persisting or reloading a running tunnel.
      */
     fun activateGroup(
         context: Context,
         groupId: Long,
+        onError: ((String) -> Unit)? = null,
         onResult: (ProxyProfileEntity?) -> Unit = {},
     ) {
-        scope.launch {
-            val cur = repository.settings.current()
-            if (cur.outboundMode == OutboundMode.DIRECT) return@launch
+        val appCtx = context.applicationContext
+        scope.launch(settingsWriteDispatcher) {
             val profiles = repository.getProfilesInGroup(groupId)
             if (profiles.isEmpty()) {
                 onResult(null)
                 return@launch
             }
-            val chosen = HacBoxRepository.pickDefaultProfile(profiles, cur.lastProfileByGroup[groupId])
-                ?: profiles.first()
-            val outboundChanged = cur.selectedProfileId != chosen.id || cur.selectedGroupId != groupId
-            repository.settings.update {
-                it.copy(
+            var chosenProfile: ProxyProfileEntity? = null
+            var outboundChanged = false
+            var validationError: String? = null
+            val committed = settingsWriteMutex.withLock {
+                val cur = repository.settings.current()
+                if (cur.outboundMode == OutboundMode.DIRECT) return@withLock false
+                val chosen = HacBoxRepository.pickDefaultProfile(profiles, cur.lastProfileByGroup[groupId])
+                    ?: profiles.first()
+                chosenProfile = chosen
+                outboundChanged = cur.selectedProfileId != chosen.id || cur.selectedGroupId != groupId
+                val candidate = cur.copy(
                     selectedProfileId = chosen.id,
                     selectedGroupId = groupId,
-                    lastProfileByGroup = it.lastProfileByGroup + (groupId to chosen.id),
+                    lastProfileByGroup = cur.lastProfileByGroup + (groupId to chosen.id),
                 )
+                val selectorSync = if (outboundChanged && cur.policyGroupsEnabled) {
+                    resolvePrimarySelectorSyncTarget(candidate, chosen, groupId, forceSelect = false).getOrNull()
+                } else {
+                    null
+                }
+                val live = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+                if (outboundChanged && live) {
+                    val check = validateAndBuildCandidateConfig(
+                        context = appCtx,
+                        candidateSettings = candidate,
+                        requireNodeForPreview = false,
+                        overridePolicySelection = selectorSync,
+                    )
+                    if (check.isFailure) {
+                        val msg = check.exceptionOrNull()?.message ?: "Failed to activate subscription"
+                        validationError = msg
+                        onServiceError(msg)
+                        return@withLock false
+                    }
+                }
+                repository.settings.update {
+                    it.copy(
+                        selectedProfileId = chosen.id,
+                        selectedGroupId = groupId,
+                        lastProfileByGroup = it.lastProfileByGroup + (groupId to chosen.id),
+                    )
+                }
+                if (selectorSync != null) {
+                    repository.updatePolicyGroupSelection(selectorSync.first, selectorSync.second, selectorSync.third)
+                }
+                settingsCommitSeq.incrementAndGet()
+                true
+            }
+            if (!committed) {
+                validationError?.let { onError?.invoke(it) }
+                if (validationError == null) {
+                    onResult(null)
+                }
+                return@launch
             }
             if (outboundChanged) {
                 routeEpoch.incrementAndGet()
             }
             if (outboundChanged && (_coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING)) {
-                HacBoxVpnService.startService(context, HacBoxVpnService.ACTION_RELOAD)
+                HacBoxVpnService.startService(appCtx, HacBoxVpnService.ACTION_RELOAD)
             }
-            onResult(chosen)
+            onResult(chosenProfile)
         }
     }
 
@@ -1091,8 +1247,87 @@ class CoreController(
         candidateSettings: com.hacrubin.hacbox.data.model.AppSettings,
         requireNodeForPreview: Boolean = false,
         template: PolicyTemplate? = null,
+        overridePolicySelection: Triple<String, String, Long>? = null,
+        overridePolicyGroup: PolicyGroupDto? = null,
     ): Result<String> = withContext(Dispatchers.IO) {
-        repository.validateCandidateConfig(context, candidateSettings, requireNodeForPreview, template)
+        repository.validateCandidateConfig(
+            context = context,
+            settings = candidateSettings,
+            requireNodeForPreview = requireNodeForPreview,
+            template = template,
+            overridePolicySelection = overridePolicySelection,
+            overridePolicyGroup = overridePolicyGroup,
+        )
+    }
+
+    /**
+     * Validates a candidate policy-group edit against the Go RE2 topology compiler (and the full
+     * runtime config when the VPN is running) BEFORE persisting to Room.
+     */
+    suspend fun validatePolicyGroupEdit(
+        context: Context,
+        dto: PolicyGroupDto,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val settings = repository.settings.current()
+        val allProfiles = repository.getAllProfiles().map { p ->
+            com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
+                id = p.id,
+                groupId = p.groupId,
+                name = p.name,
+                protocol = p.protocol,
+                config = repository.decodeConfig(p),
+                orderIndex = p.orderIndex,
+            )
+        }
+        val activeProfile = repository.getProfile(settings.selectedProfileId) ?: repository.getAllProfiles().firstOrNull()
+        val activeGroupId = activeProfile?.groupId?.takeIf { it > 0L } ?: settings.selectedGroupId
+        val editOrigin = dto.originGroupId.coerceAtLeast(0L)
+        val scopedBase = repository.getAllPolicyGroups()
+            .map(repository::decodePolicyGroup)
+            .filter { it.originGroupId == editOrigin }
+        val editedScoped = scopedBase.toMutableList().apply {
+            val idx = if (dto.id > 0L) indexOfFirst { it.id == dto.id } else -1
+            if (idx >= 0) this[idx] = dto else add(dto)
+        }
+        val allExisting = repository.allEffectivePolicyGroups().toMutableList().apply {
+            val idx = if (dto.id > 0L) indexOfFirst { it.id == dto.id } else -1
+            if (idx >= 0) this[idx] = dto else add(dto)
+        }
+        // Always compile in RULE mode for regex & topology validation so editing a policy group
+        // while in DIRECT mode cannot bypass Go RE2 regex checks (topology.Compile early-returns on DIRECT).
+        val topoRes = CoreBridge.compileTopology(
+            com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
+                activeProfileId = activeProfile?.id ?: -1L,
+                activeGroupId = if (editOrigin > 0L) editOrigin else activeGroupId,
+                profiles = allProfiles,
+                policyGroups = editedScoped,
+                allPolicyGroups = allExisting,
+                policyGroupsEnabled = true,
+                serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,
+                defaultUrlTestUrl = settings.urlTestUrl,
+                outboundMode = "RULE",
+            ),
+        )
+        val compiled = topoRes.getOrElse { return@withContext Result.failure(it) }
+        if (losesSelectedProxy(dto, compiled)) {
+            return@withContext Result.failure(
+                IllegalStateException("No selectable proxy node remains in policy group \"${dto.tag}\""),
+            )
+        }
+        val live = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+        if (live && settings.policyGroupsEnabled) {
+            val check = validateAndBuildCandidateConfig(
+                context = appCtx,
+                candidateSettings = settings,
+                requireNodeForPreview = false,
+                overridePolicyGroup = dto,
+            )
+            if (check.isFailure) {
+                return@withContext Result.failure(check.exceptionOrNull() ?: IllegalStateException("Policy group validation failed"))
+            }
+        }
+        Result.success(Unit)
     }
 
     /**
@@ -1257,25 +1492,62 @@ class CoreController(
             targetTag.startsWith("pg:") || targetTag.startsWith("node:") -> targetTag
             else -> "pg:$targetTag"
         }
-        val curSettings = repository.settings.current()
-        val activeSubId = if (curSettings.selectedProfileId > 0L) {
-            repository.getProfile(curSettings.selectedProfileId)?.groupId ?: curSettings.selectedGroupId
-        } else {
-            curSettings.selectedGroupId
-        }
-        val targetSubId = if (subGroupId > 0L) subGroupId else activeSubId
-        val originId = repository.effectiveOriginGroupIdForSub(targetSubId)
-
-        // Browsing a different subscription -> activate that subscription and reload core with new selection.
-        if (subGroupId > 0L && subGroupId != activeSubId) {
-            repository.updatePolicyGroupSelection(groupTag, persistedRef, originId)
-            val profiles = repository.getProfilesInGroup(subGroupId)
-            val explicitPid = persistedRef.takeIf { it.startsWith("node:") }
-                ?.removePrefix("node:")?.toLongOrNull()
-            val chosen = explicitPid?.let { pid -> profiles.firstOrNull { it.id == pid } }
-                ?: HacBoxRepository.pickDefaultProfile(profiles, curSettings.lastProfileByGroup[subGroupId])
-                ?: profiles.firstOrNull()
-            if (chosen != null) {
+        // Keep both cross-subscription and same-subscription selection+persistence inside the
+        // SAME settingsWriteMutex acquisition so concurrent same-group selects can never interleave
+        // their live CoreBridge.selectOutbound and Room updatePolicyGroupSelection writes.
+        var didCrossSubSwitch = false
+        var sameSubAppliedLive = false
+        var opError: Throwable? = null
+        settingsWriteMutex.withLock {
+            val latest = repository.settings.current()
+            val activeSubId = if (latest.selectedProfileId > 0L) {
+                repository.getProfile(latest.selectedProfileId)?.groupId ?: latest.selectedGroupId
+            } else {
+                latest.selectedGroupId
+            }
+            val targetSubId = if (subGroupId > 0L) subGroupId else activeSubId
+            val originId = repository.effectiveOriginGroupIdForSub(targetSubId)
+            if (subGroupId > 0L && subGroupId != activeSubId) {
+                val profiles = repository.getProfilesInGroup(subGroupId)
+                if (profiles.isEmpty()) {
+                    opError = IllegalStateException("Selected subscription has no nodes")
+                    return@withLock
+                }
+                val explicitPid = persistedRef.takeIf { it.startsWith("node:") }
+                    ?.removePrefix("node:")?.toLongOrNull()
+                val chosen = explicitPid?.let { pid -> profiles.firstOrNull { it.id == pid } }
+                    ?: HacBoxRepository.pickDefaultProfile(profiles, latest.lastProfileByGroup[subGroupId])
+                    ?: profiles.first()
+                val candidate = latest.copy(
+                    selectedProfileId = chosen.id,
+                    selectedGroupId = subGroupId,
+                    lastProfileByGroup = latest.lastProfileByGroup + (subGroupId to chosen.id),
+                )
+                // Verify targetTag is actually a compiled member of groupTag under the target subscription.
+                if (latest.policyGroupsEnabled) {
+                    val memberCheck = verifyCompiledPolicyGroupMember(candidate, chosen.id, subGroupId, groupTag, targetTag)
+                    if (memberCheck.isFailure) {
+                        opError = memberCheck.exceptionOrNull()
+                            ?: IllegalStateException("Target $targetTag is not a member of policy group $groupTag")
+                        onServiceError(opError!!.message ?: "Target is excluded by policy group")
+                        return@withLock
+                    }
+                }
+                val live = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+                if (live && context != null) {
+                    val check = validateAndBuildCandidateConfig(
+                        context = context.applicationContext ?: context,
+                        candidateSettings = candidate,
+                        requireNodeForPreview = false,
+                        overridePolicySelection = Triple(groupTag, persistedRef, originId),
+                    )
+                    if (check.isFailure) {
+                        opError = check.exceptionOrNull() ?: IllegalStateException("Failed to switch subscription")
+                        onServiceError(opError!!.message ?: "Failed to switch subscription")
+                        return@withLock
+                    }
+                }
+                repository.updatePolicyGroupSelection(groupTag, persistedRef, originId)
                 repository.settings.update {
                     it.copy(
                         selectedProfileId = chosen.id,
@@ -1283,9 +1555,43 @@ class CoreController(
                         lastProfileByGroup = it.lastProfileByGroup + (subGroupId to chosen.id),
                     )
                 }
-            } else {
-                repository.settings.update { it.copy(selectedGroupId = subGroupId) }
+                settingsCommitSeq.incrementAndGet()
+                didCrossSubSwitch = true
+                return@withLock
             }
+
+            // Same-subscription selection serialized inside settingsWriteMutex:
+            val preRes = selectionCoordinator.trySelectLiveBeforePersist(
+                groupTag = groupTag,
+                targetTag = targetTag,
+                coreState = { _coreState.value },
+                isRunning = CoreBridge::isRunning,
+                selectLive = CoreBridge::selectOutbound,
+            )
+            if (preRes.isFailure) {
+                opError = preRes.exceptionOrNull() ?: IllegalStateException("selectOutbound failed")
+                return@withLock
+            }
+            var appliedLive = preRes.getOrDefault(false)
+            repository.updatePolicyGroupSelection(groupTag, persistedRef, originId)
+            if (!appliedLive) {
+                val postRes = selectionCoordinator.recordPendingOrSelectLiveAfterPersist(
+                    groupTag = groupTag,
+                    targetTag = targetTag,
+                    coreState = { _coreState.value },
+                    isRunning = CoreBridge::isRunning,
+                    selectLive = CoreBridge::selectOutbound,
+                )
+                if (postRes.isFailure) {
+                    opError = postRes.exceptionOrNull() ?: IllegalStateException("selectOutbound failed")
+                    return@withLock
+                }
+                appliedLive = postRes.getOrDefault(false)
+            }
+            sameSubAppliedLive = appliedLive
+        }
+        opError?.let { return@withContext Result.failure(it) }
+        if (didCrossSubSwitch) {
             routeEpoch.incrementAndGet()
             val shouldReload = shouldReloadAfterCrossSubscriptionSwitch(
                 coreState = _coreState.value,
@@ -1296,33 +1602,7 @@ class CoreController(
             }
             return@withContext Result.success(Unit)
         }
-
-        val preRes = selectionCoordinator.trySelectLiveBeforePersist(
-            groupTag = groupTag,
-            targetTag = targetTag,
-            coreState = { _coreState.value },
-            isRunning = CoreBridge::isRunning,
-            selectLive = CoreBridge::selectOutbound,
-        )
-        if (preRes.isFailure) {
-            return@withContext Result.failure(preRes.exceptionOrNull() ?: IllegalStateException("selectOutbound failed"))
-        }
-        var appliedLive = preRes.getOrDefault(false)
-        repository.updatePolicyGroupSelection(groupTag, persistedRef, originId)
-        if (!appliedLive) {
-            val postRes = selectionCoordinator.recordPendingOrSelectLiveAfterPersist(
-                groupTag = groupTag,
-                targetTag = targetTag,
-                coreState = { _coreState.value },
-                isRunning = CoreBridge::isRunning,
-                selectLive = CoreBridge::selectOutbound,
-            )
-            if (postRes.isFailure) {
-                return@withContext Result.failure(postRes.exceptionOrNull() ?: IllegalStateException("selectOutbound failed"))
-            }
-            appliedLive = postRes.getOrDefault(false)
-        }
-        if (appliedLive) {
+        if (sameSubAppliedLive) {
             val snaps = CoreBridge.getOutboundGroups()
             _runtimeGroups.value = snaps
             val targetTagToWatch = _egressTargetGroupTag.value
@@ -1342,15 +1622,145 @@ class CoreController(
     }
 
     /**
-     * Fast-path 0ms hot-switch when selecting a node from Nodes view while policy groups are active
-     * and the node is already a member of the primary selector group.
+     * Verifies via the shared Go topology compiler (`CoreBridge.compileTopology` in RULE mode)
+     * that [targetTag] is an effective compiled member of [groupTag] under [targetGroupId].
      */
-    suspend fun tryHotSwitchPrimaryNode(profile: ProxyProfileEntity): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    private suspend fun verifyCompiledPolicyGroupMember(
+        candidateSettings: com.hacrubin.hacbox.data.model.AppSettings,
+        activeProfileId: Long,
+        targetGroupId: Long,
+        groupTag: String,
+        targetTag: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val (effectiveGroups, _) = repository.effectivePolicyGroupsForSub(targetGroupId)
+        if (effectiveGroups.isEmpty()) return@withContext Result.success(Unit)
+        val groupsWithOverrides = CoreBridge.applyPolicyGroupOverrides(effectiveGroups, candidateSettings.overrideJson)
+        val allProfiles = repository.getAllProfiles().map { p ->
+            com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
+                id = p.id,
+                groupId = p.groupId,
+                name = p.name,
+                protocol = p.protocol,
+                config = repository.decodeConfig(p),
+                orderIndex = p.orderIndex,
+            )
+        }
+        val compiledRes = CoreBridge.compileTopology(
+            com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
+                activeProfileId = activeProfileId,
+                activeGroupId = targetGroupId,
+                profiles = allProfiles,
+                policyGroups = groupsWithOverrides,
+                allPolicyGroups = repository.allEffectivePolicyGroups(),
+                policyGroupsEnabled = true,
+                serverDomainStrategy = candidateSettings.serverDomainStrategy.singBoxValue,
+                defaultUrlTestUrl = candidateSettings.urlTestUrl,
+                outboundMode = "RULE",
+            ),
+        )
+        if (compiledRes.isFailure) {
+            return@withContext Result.failure(compiledRes.exceptionOrNull() ?: IllegalStateException("Topology compile failed"))
+        }
+        val compiled = compiledRes.getOrThrow()
+        val grpOb = compiled.outbounds.firstOrNull { ob ->
+            ob["tag"]?.jsonPrimitive?.contentOrNull == groupTag
+        } ?: return@withContext Result.failure(IllegalStateException("Policy group \"$groupTag\" not found"))
+        val members = grpOb["outbounds"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+        if (targetTag !in members) {
+            return@withContext Result.failure(IllegalStateException("Target \"$targetTag\" is not a member of policy group \"$groupTag\""))
+        }
+        Result.success(Unit)
+    }
+
+    /**
+     * Uses the shared Go topology compiler (`CoreBridge.compileTopology`) so member resolution
+     * (including `sourceGroupIds = [-1]`, explicit source lists, `dynamicFilterName` regexes,
+     * cycle skips, and overrides) is 100% identical to runtime sing-box config generation.
+     * When [forceSelect] is true (explicit profile selection), rejects nodes excluded by the primary selector.
+     */
+    private suspend fun resolvePrimarySelectorSyncTarget(
+        candidateSettings: com.hacrubin.hacbox.data.model.AppSettings,
+        target: ProxyProfileEntity,
+        targetGroupId: Long,
+        forceSelect: Boolean,
+    ): Result<Triple<String, String, Long>?> = withContext(Dispatchers.IO) {
+        if (!candidateSettings.policyGroupsEnabled) return@withContext Result.success(null)
+        val (effectiveGroups, isSubOwned) = repository.effectivePolicyGroupsForSub(targetGroupId)
+        if (effectiveGroups.isEmpty()) return@withContext Result.success(null)
+        val groupsWithOverrides = CoreBridge.applyPolicyGroupOverrides(effectiveGroups, candidateSettings.overrideJson)
+        val allProfiles = repository.getAllProfiles().map { p ->
+            com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
+                id = p.id,
+                groupId = p.groupId,
+                name = p.name,
+                protocol = p.protocol,
+                config = repository.decodeConfig(p),
+                orderIndex = p.orderIndex,
+            )
+        }
+        val compiledRes = CoreBridge.compileTopology(
+            com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
+                activeProfileId = target.id,
+                activeGroupId = targetGroupId,
+                profiles = allProfiles,
+                policyGroups = groupsWithOverrides,
+                allPolicyGroups = repository.allEffectivePolicyGroups(),
+                policyGroupsEnabled = true,
+                serverDomainStrategy = candidateSettings.serverDomainStrategy.singBoxValue,
+                defaultUrlTestUrl = candidateSettings.urlTestUrl,
+                outboundMode = "RULE",
+            ),
+        )
+        if (compiledRes.isFailure) {
+            return@withContext Result.failure(compiledRes.exceptionOrNull() ?: IllegalStateException("Topology compile failed"))
+        }
+        val compiled = compiledRes.getOrThrow()
+
+        val primaryTag = compiled.primaryTag
+        val nodeTag = "node_${target.id}"
+        val primaryOb = compiled.outbounds.firstOrNull { ob ->
+            ob["tag"]?.jsonPrimitive?.contentOrNull == primaryTag &&
+                ob["type"]?.jsonPrimitive?.contentOrNull.equals("selector", ignoreCase = true)
+        } ?: return@withContext Result.success(null)
+        val members = primaryOb["outbounds"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+        if (nodeTag !in members) {
+            return@withContext if (forceSelect) {
+                Result.failure(IllegalStateException("Node \"${target.name}\" is excluded by policy group \"$primaryTag\""))
+            } else {
+                Result.success(null)
+            }
+        }
+        val primary = effectiveGroups.firstOrNull { it.tag == primaryTag } ?: return@withContext Result.success(null)
+        if (!primary.type.equals("selector", ignoreCase = true)) return@withContext Result.success(null)
+        if (!forceSelect) {
+            if (isSubOwned) return@withContext Result.success(null)
+            if (primary.selected.trim().startsWith("pg:")) return@withContext Result.success(null)
+        }
+        Result.success(Triple(primary.tag, "node:${target.id}", primary.originGroupId))
+    }
+
+    /**
+     * Fast-path 0ms hot-switch when selecting a node from Nodes view while policy groups are active,
+     * staying within the same active subscription/group, and the node is a member of the primary selector.
+     */
+    suspend fun tryHotSwitchPrimaryNode(
+        profile: ProxyProfileEntity,
+        expectedActiveGroupId: Long = profile.groupId,
+    ): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         if (!CoreBridge.isRunning()) return@withContext false
+        if (expectedActiveGroupId <= 0L || profile.groupId != expectedActiveGroupId) return@withContext false
         val settings = repository.settings.current()
         if (!settings.policyGroupsEnabled) return@withContext false
         val (effectiveGroups, _) = repository.effectivePolicyGroupsForSub(profile.groupId)
-        val primary = effectiveGroups.firstOrNull { !it.hidden } ?: effectiveGroups.firstOrNull() ?: return@withContext false
+        // Match topology.Compile's exact primary group (first group in (orderIndex, id) order,
+        // NEVER skipping hidden groups, and matching the running runtimeGroups[0] when present).
+        val runningPrimaryTag = CoreBridge.getOutboundGroups().firstOrNull()?.tag
+            ?: _runtimeGroups.value.firstOrNull()?.tag
+        val primary = if (!runningPrimaryTag.isNullOrBlank()) {
+            effectiveGroups.firstOrNull { it.tag == runningPrimaryTag }
+        } else {
+            effectiveGroups.minWithOrNull(compareBy({ it.orderIndex }, { it.id }))
+        } ?: return@withContext false
         if (!primary.type.equals("selector", ignoreCase = true)) return@withContext false
         val ok = selectionCoordinator.trySelectLiveBeforePersist(
             groupTag = primary.tag,
@@ -1491,6 +1901,16 @@ class CoreController(
         _lastError.value = null
         recordLocalLog(4, "HacBox started with profile: $profileName")
         refreshEgressIp(force = false, delayMs = 350L, evictPools = true)
+    }
+
+    internal fun onReloadRejected(
+        restoredStatus: ActiveControllerStatus,
+        failureMessage: String,
+    ) {
+        val epoch = coreEpoch.incrementAndGet()
+        _activeControllerStatus.value = restoredStatus.copy(runEpoch = epoch)
+        _coreState.value = CoreState.RUNNING
+        onServiceError(failureMessage)
     }
 
     internal fun onServiceError(message: String) {

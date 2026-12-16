@@ -57,20 +57,59 @@ import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import com.hacrubin.hacbox.ui.theme.MonoMetricStyle
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Surface
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import com.hacrubin.hacbox.data.model.PolicyGroupDto
+import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
+import com.hacrubin.hacbox.ui.components.HacHaptics
+import com.hacrubin.hacbox.ui.components.PrismDialog
+import com.hacrubin.hacbox.ui.components.PrismDialogActionMode
+import com.hacrubin.hacbox.ui.components.PrismSegmentedControl
+import com.hacrubin.hacbox.ui.components.prismPressable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
+data class QuickRouteRequest(
+    val matchByApp: Boolean,
+    val matchValue: String,
+    val ruleName: String,
+    val outbound: String,
+)
+
+// Match the exact normalized host rather than guessing a 2-label suffix
+// (which can collapse to public/private suffixes like com.br, co.in, or github.io).
+private fun extractDefaultDomainSuffix(rawHost: String): String {
+    val host = rawHost.trim().trimEnd('.').lowercase()
+    if (host.isEmpty() || host.contains(':')) return ""
+    val parts = host.split('.').filter { it.isNotEmpty() }
+    if (parts.size < 2) return ""
+    if (parts.all { it.all(Char::isDigit) }) return ""
+    return host
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConnectionsScreen(
     connectionsFlow: StateFlow<List<ActiveConnection>>,
+    policyGroups: List<PolicyGroupDto> = emptyList(),
+    stripGroupEmojis: Boolean = true,
     onRefreshConnections: () -> Unit = {},
+    onQuickRoute: ((QuickRouteRequest) -> Unit)? = null,
     onCloseConnection: (String) -> Unit,
     onCloseAll: () -> Unit,
     onBack: () -> Unit,
 ) {
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
+    val context = LocalContext.current
+    val view = LocalView.current
+    val primary = MaterialTheme.colorScheme.primary
     var query by remember { mutableStateOf("") }
+    var quickRouteTarget by remember { mutableStateOf<ActiveConnection?>(null) }
 
     // Render initial snapshot immediately on frame 0 without empty flash,
     // fetch fresh snapshot on entry, and suspend live 1s subscription automatically in background.
@@ -170,6 +209,20 @@ fun ConnectionsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
+                                val canQuickRoute = onQuickRoute != null &&
+                                    (conn.process.isNotBlank() || extractDefaultDomainSuffix(conn.domain).isNotBlank())
+                                if (canQuickRoute) {
+                                    IconButton(
+                                        onClick = { quickRouteTarget = conn },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        HacIcon(
+                                            glyph = HacGlyph.Route,
+                                            size = 15.dp,
+                                            tint = primary,
+                                        )
+                                    }
+                                }
                                 IconButton(
                                     onClick = { onCloseConnection(conn.id) },
                                     modifier = Modifier.size(28.dp),
@@ -249,6 +302,143 @@ fun ConnectionsScreen(
                 )
             },
         )
+    }
+
+    val routeConn = quickRouteTarget
+    if (routeConn != null && onQuickRoute != null) {
+        val pkgName = routeConn.process.trim()
+        val domainSuffix = remember(routeConn.domain) { extractDefaultDomainSuffix(routeConn.domain) }
+        val hasApp = pkgName.isNotBlank()
+        val hasDomain = domainSuffix.isNotBlank()
+        var matchByApp by remember(routeConn.id) { mutableStateOf(hasApp) }
+        var selectedOutbound by remember(routeConn.id) {
+            mutableStateOf(
+                if (routeConn.outbound.equals("direct", ignoreCase = true)) "proxy" else "direct",
+            )
+        }
+        val appFriendlyName = remember(pkgName) {
+            if (pkgName.isBlank()) {
+                ""
+            } else {
+                InstalledAppsCache.apps?.firstOrNull { it.packageName == pkgName }?.label
+                    ?: runCatching {
+                        val info = context.packageManager.getApplicationInfo(pkgName, 0)
+                        context.packageManager.getApplicationLabel(info)?.toString()?.takeIf { it.isNotBlank() }
+                    }.getOrNull()
+                    ?: pkgName
+            }
+        }
+        val matchValue = if (matchByApp) pkgName else domainSuffix
+        val ruleTitle = if (matchByApp) appFriendlyName else domainSuffix
+        val targets = remember(policyGroups, strings, stripGroupEmojis) {
+            buildList {
+                add("proxy" to strings.outboundProxyLabel)
+                add("direct" to strings.outboundDirectLabel)
+                add("block" to strings.outboundBlockLabel)
+                policyGroups.forEach { pg ->
+                    add("pg:${pg.tag}" to stripLeadingGroupEmoji(pg.tag, stripGroupEmojis))
+                }
+            }
+        }
+
+        PrismDialog(
+            title = strings.connRouteViaTitle,
+            onDismiss = { quickRouteTarget = null },
+            onConfirm = {
+                if (matchValue.isNotBlank()) {
+                    onQuickRoute(
+                        QuickRouteRequest(
+                            matchByApp = matchByApp,
+                            matchValue = matchValue,
+                            ruleName = ruleTitle,
+                            outbound = selectedOutbound,
+                        ),
+                    )
+                }
+                quickRouteTarget = null
+            },
+            confirmEnabled = matchValue.isNotBlank(),
+            actionMode = PrismDialogActionMode.HEADER_CHECK,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (hasApp && hasDomain) {
+                    PrismSegmentedControl(
+                        options = listOf(true, false),
+                        selected = matchByApp,
+                        labelOf = { if (it) strings.connRouteByApp else strings.connRouteByDomain },
+                        onSelect = { matchByApp = it },
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = surfaces.block,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
+                        Text(
+                            text = if (matchByApp) appFriendlyName else domainSuffix,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (matchByApp && appFriendlyName != pkgName) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = pkgName,
+                                style = MonoMetricStyle.copy(fontSize = 11.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = strings.connRouteTargetLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    targets.forEach { (value, label) ->
+                        val active = selectedOutbound == value
+                        Surface(
+                            shape = CircleShape,
+                            color = if (active) {
+                                primary.copy(alpha = if (surfaces.isDark) 0.24f else 0.13f)
+                            } else {
+                                surfaces.block
+                            },
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .prismPressable(scaleDown = 0.94f) {
+                                    HacHaptics.tabTick(view)
+                                    selectedOutbound = value
+                                },
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) primary else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

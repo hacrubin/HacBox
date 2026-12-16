@@ -210,6 +210,7 @@ type ProxyGroup struct {
 	OrderIndex           int       `json:"orderIndex"`
 	ImportMode           string    `json:"importMode,omitempty"` // "NODES_ONLY" (default) | "FULL_CONFIG"
 	HostsJson            string    `json:"hostsJson,omitempty"`  // Static DNS hosts imported from FULL_CONFIG subscription
+	RoutingProfileID     string    `json:"routingProfileId,omitempty"`
 }
 
 type ProxyProfile struct {
@@ -243,6 +244,18 @@ type RoutingRule struct {
 	ProcessPathRegexes string `json:"processPathRegexes"`
 	Outbound           string `json:"outbound"` // "direct" | "proxy" | "block" | "pg:<tag>" | "node:<id>"
 	OriginGroupId      int64  `json:"originGroupId,omitempty"`
+	ProfileID          string `json:"profileId,omitempty"`
+	UserManaged        bool   `json:"userManaged,omitempty"`
+}
+
+const DefaultRoutingProfileID = "default"
+
+type RoutingProfile struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	DefaultOutbound string `json:"defaultOutbound"` // "proxy" | "direct"
+	OrderIndex      int    `json:"orderIndex"`
+	OriginGroupId   int64  `json:"originGroupId,omitempty"`
 }
 
 type PolicyGroup struct {
@@ -322,8 +335,13 @@ type AppSettings struct {
 	EnableFakeDns          bool            `json:"enableFakeDns"`
 	PerAppEnabled          bool            `json:"perAppEnabled"`
 	PerAppBypassMode       bool            `json:"perAppBypassMode"` // TUN 分应用方向：true=绕过已选, false=仅代理已选
-	PerAppEntries          []PerAppEntry   `json:"perAppEntries"`    // TUN 自定义/已选应用规则
-	TunAppBundles          []string        `json:"tunAppBundles"`    // TUN 常用应用套件 ID
+	PerAppEntries          []PerAppEntry   `json:"perAppEntries"`    // TUN 当前激活模式的自定义/已选应用规则
+	PerAppBypassEntries    []PerAppEntry   `json:"perAppBypassEntries,omitempty"`
+	PerAppProxyEntries     []PerAppEntry   `json:"perAppProxyEntries,omitempty"`
+	TunAppBundles          []string        `json:"tunAppBundles"`    // TUN 当前激活模式的常用应用套件 ID
+	TunBypassBundles       []string        `json:"tunBypassBundles,omitempty"`
+	TunProxyBundles        []string        `json:"tunProxyBundles,omitempty"`
+	PerAppDualInit         bool            `json:"perAppDualInit,omitempty"`
 	WinBridgeBundles       []string        `json:"winBridgeBundles"` // Windows 无 TUN 透明代理（固定白名单）常用应用套件 ID
 	WinBridgeEntries       []PerAppEntry   `json:"winBridgeEntries"` // Windows 无 TUN 透明代理（固定白名单）自定义应用规则
 	UrlTestUrl             string          `json:"urlTestUrl"`
@@ -332,8 +350,10 @@ type AppSettings struct {
 	PureBlackDark          bool            `json:"pureBlackDark"`
 	SeedColorIndex         int             `json:"seedColorIndex"`
 	Language               string          `json:"language"` // SYSTEM | ZH_CN | ZH_TW | EN
-	SelectedProfileId      int64           `json:"selectedProfileId"`
-	SelectedGroupId        int64           `json:"selectedGroupId"`
+	SelectedProfileId       int64           `json:"selectedProfileId"`
+	SelectedGroupId         int64           `json:"selectedGroupId"`
+	ActiveRoutingProfileID  string          `json:"activeRoutingProfileId,omitempty"`
+	ResolvedDefaultOutbound string          `json:"-"` // Runtime-only resolved fallback outbound ("proxy" | "direct")
 	LastProfileByGroup     map[int64]int64 `json:"lastProfileByGroup,omitempty"`
 	ProxyGridColumns       int             `json:"proxyGridColumns"`
 	ProxySortMode          string          `json:"proxySortMode"` // DEFAULT | LATENCY_ASC | NAME_ASC
@@ -348,6 +368,8 @@ type AppSettings struct {
 	LightweightDelaySec    int             `json:"lightweightDelaySec"`
 	CloseToTray            bool            `json:"closeToTray"`
 	AutoConnect            bool            `json:"autoConnect"`
+	AutoCheckUpdate        bool            `json:"autoCheckUpdate"`
+	DismissedUpdateVersion string          `json:"dismissedUpdateVersion,omitempty"`
 	SyncProvider           string          `json:"syncProvider"` // NONE | WEBDAV
 	SyncFileName           string          `json:"syncFileName"`
 	SyncEncryptionPassword string          `json:"syncEncryptionPassword"`
@@ -387,7 +409,12 @@ func DefaultAppSettings() AppSettings {
 		PerAppEnabled:        false,
 		PerAppBypassMode:     true,
 		PerAppEntries:        []PerAppEntry{},
+		PerAppBypassEntries:  []PerAppEntry{},
+		PerAppProxyEntries:   []PerAppEntry{},
 		TunAppBundles:        []string{},
+		TunBypassBundles:     []string{},
+		TunProxyBundles:      []string{},
+		PerAppDualInit:       true,
 		WinBridgeBundles:     []string{},
 		WinBridgeEntries:     []PerAppEntry{},
 		UrlTestUrl:           "https://www.google.com/generate_204",
@@ -396,8 +423,9 @@ func DefaultAppSettings() AppSettings {
 		PureBlackDark:        false,
 		SeedColorIndex:       0,
 		Language:             "ZH_CN",
-		SelectedProfileId:    -1,
-		SelectedGroupId:      1,
+		SelectedProfileId:      -1,
+		SelectedGroupId:        1,
+		ActiveRoutingProfileID: DefaultRoutingProfileID,
 		ProxyGridColumns:     3,
 		ProxySortMode:        "DEFAULT",
 		PolicyGroupsEnabled:  false,
@@ -409,6 +437,7 @@ func DefaultAppSettings() AppSettings {
 		LightweightDelaySec:  60,
 		CloseToTray:          true,
 		AutoConnect:          false,
+		AutoCheckUpdate:      true,
 		SyncProvider:         "NONE",
 		SyncFileName:         "hacbox-sync-v1.json",
 	}
@@ -495,6 +524,77 @@ type ActiveConnection struct {
 	Download    int64  `json:"download"`
 }
 
+type AppTrafficDelta struct {
+	App         string `json:"app"`
+	ProcessPath string `json:"processPath,omitempty"`
+	ProxyUp     int64  `json:"proxyUp"`
+	ProxyDown   int64  `json:"proxyDown"`
+	DirectUp    int64  `json:"directUp"`
+	DirectDown  int64  `json:"directDown"`
+}
+
+type DomainTrafficDelta struct {
+	Domain     string `json:"domain"`
+	ProxyUp    int64  `json:"proxyUp"`
+	ProxyDown  int64  `json:"proxyDown"`
+	DirectUp   int64  `json:"directUp"`
+	DirectDown int64  `json:"directDown"`
+}
+
+type DomainTrafficRankItem struct {
+	Domain     string `json:"domain"`
+	ProxyUp    int64  `json:"proxyUp"`
+	ProxyDown  int64  `json:"proxyDown"`
+	DirectUp   int64  `json:"directUp"`
+	DirectDown int64  `json:"directDown"`
+	TotalBytes int64  `json:"totalBytes"`
+}
+
+type TrafficTimeBucket struct {
+	Key         string `json:"key"`
+	Label       string `json:"label"`
+	ProxyBytes  int64  `json:"proxyBytes"`
+	DirectBytes int64  `json:"directBytes"`
+	TotalBytes  int64  `json:"totalBytes"`
+}
+
+type AppTrafficRankItem struct {
+	AppID       string `json:"appId"`
+	Label       string `json:"label"`
+	ProcessPath string `json:"processPath,omitempty"`
+	ProxyUp     int64  `json:"proxyUp"`
+	ProxyDown   int64  `json:"proxyDown"`
+	DirectUp    int64  `json:"directUp"`
+	DirectDown  int64  `json:"directDown"`
+	TotalBytes  int64  `json:"totalBytes"`
+}
+
+type TrafficStatsResponse struct {
+	Range      string               `json:"range"` // "day" | "week" | "month"
+	TotalBytes int64                `json:"totalBytes"`
+	ProxyUp    int64                `json:"proxyUp"`
+	ProxyDown  int64                `json:"proxyDown"`
+	DirectUp   int64                `json:"directUp"`
+	DirectDown int64                `json:"directDown"`
+	Buckets    []TrafficTimeBucket     `json:"buckets"`
+	Apps       []AppTrafficRankItem    `json:"apps"`
+	Domains    []DomainTrafficRankItem `json:"domains"`
+}
+
+type RuleSetEntry struct {
+	Tag                   string `json:"tag"`
+	Name                  string `json:"name"`
+	SourceType            string `json:"sourceType"` // "BUNDLED" | "CATALOG" | "REMOTE_URL"
+	Format                string `json:"format"`     // "binary" | "source"
+	URL                   string `json:"url,omitempty"`
+	MirrorAware           bool   `json:"mirrorAware"`
+	AutoUpdateIntervalHr  int    `json:"autoUpdateIntervalHr"`
+	FileSizeBytes         int64  `json:"fileSizeBytes"`
+	LastUpdatedMs         int64  `json:"lastUpdatedMs"`
+	LastError             string `json:"lastError,omitempty"`
+	Ready                 bool   `json:"ready"`
+}
+
 type CoreLogEntry struct {
 	ID          int64  `json:"id"`
 	TimestampMs int64  `json:"timestampMs"`
@@ -568,8 +668,10 @@ type StateSnapshot struct {
 	Settings         AppSettings             `json:"settings"`
 	Groups           []ProxyGroup            `json:"groups"`
 	Profiles         []ProxyProfile          `json:"profiles"`
-	Rules            []RoutingRule           `json:"rules"`
-	PolicyGroups     []PolicyGroup           `json:"policyGroups"`
+	Rules                   []RoutingRule           `json:"rules"`
+	RoutingProfiles         []RoutingProfile        `json:"routingProfiles,omitempty"`
+	EffectiveSysProxyBypass []string                `json:"effectiveSysProxyBypass"`
+	PolicyGroups            []PolicyGroup           `json:"policyGroups"`
 	RuntimeGroups    []OutboundGroupSnapshot `json:"runtimeGroups"`
 	Status           CoreStatus              `json:"status"`
 	Privilege        PrivilegeStatus         `json:"privilege"`

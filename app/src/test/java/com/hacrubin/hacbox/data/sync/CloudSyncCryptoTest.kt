@@ -360,4 +360,78 @@ class CloudSyncCryptoTest {
             runCatching { server.close() }
         }
     }
+
+    @Test
+    fun groupRoutingProfileIdRoundTripsThroughSyncMapper() {
+        val group = ProxyGroupEntity(
+            id = 42L,
+            name = "Work Sub",
+            type = GroupType.SUBSCRIPTION.name,
+            subscriptionUrl = "https://sub.example.com/work",
+            routingProfileId = "rp-work-01",
+        )
+        val dto = CloudSyncMapper.toSyncGroup(group)
+        assertEquals("rp-work-01", dto.routingProfileId)
+        val restored = CloudSyncMapper.fromSyncGroup(dto)
+        assertEquals("rp-work-01", restored.routingProfileId)
+    }
+
+    @Test
+    fun subscriptionRuleOwnershipRoundTripsAcrossPlatforms() {
+        // Android imported FULL_CONFIG rule (profileId="default", originGroupId>0) exports with userManaged=false.
+        val imported = RoutingRuleEntity(
+            id = 100L,
+            name = "Old provider direct",
+            enabled = true,
+            domains = "demo.example",
+            outbound = "direct",
+            originGroupId = 7L,
+            profileId = "default",
+        )
+        val importedDto = CloudSyncMapper.toSyncRule(imported)
+        assertFalse(importedDto.userManaged)
+        assertEquals("", importedDto.profileId)
+
+        // Desktop manual quick rule (userManaged=true, profileId="default", originGroupId>0) maps to Android "__user__".
+        val desktopManualDto = SyncRoutingRuleDto(
+            id = 101L,
+            name = "User override",
+            enabled = true,
+            domains = "demo.example",
+            outbound = "block",
+            originGroupId = 7L,
+            profileId = "default",
+            userManaged = true,
+        )
+        val androidManual = CloudSyncMapper.fromSyncRuleOrNull(desktopManualDto)!!
+        assertEquals(RoutingRuleEntity.USER_SUB_OVERRIDE_PROFILE_ID, androidManual.profileId)
+        val reExported = CloudSyncMapper.toSyncRule(androidManual)
+        assertTrue(reExported.userManaged)
+        assertEquals(RoutingRuleEntity.USER_SUB_OVERRIDE_PROFILE_ID, reExported.profileId)
+
+        // Composite desktop rules (processNames / processPaths / processPathRegexes + domains/ports)
+        // must return null on Android so Android never broadens them locally and preserves them verbatim on push.
+        for (composite in listOf(
+            SyncRoutingRuleDto(id = 201L, name = "Proc+Domain", enabled = true, processNames = "demo.exe", domains = "api.example.org", outbound = "direct"),
+            SyncRoutingRuleDto(id = 202L, name = "Path+Port", enabled = true, processPaths = "C:\\Tools\\demo.exe", ports = "443", outbound = "direct"),
+            SyncRoutingRuleDto(id = 203L, name = "Regex+Suffix", enabled = true, processPathRegexes = ".*demo\\.exe$", domainSuffixes = "example.org", outbound = "block"),
+        )) {
+            assertNull("composite desktop rule ${composite.name} must not be broadened on Android", CloudSyncMapper.fromSyncRuleOrNull(composite))
+        }
+
+        // buildPayload must resolve ID collisions between newly created local rules and preserved desktop-only rules.
+        val collidingLocal = RoutingRuleEntity(id = 11L, name = "Mobile", enabled = true, domains = "m.example.org", outbound = "direct")
+        val preservedDesktop = SyncRoutingRuleDto(id = 11L, name = "Desktop", enabled = true, processNames = "demo.exe", domains = "d.example.org", outbound = "direct")
+        val payload = CloudSyncMapper.buildPayload(
+            settings = AppSettings(),
+            groups = emptyList(),
+            profiles = emptyList(),
+            rules = listOf(collidingLocal),
+            deviceName = "TestPhone",
+            existingDesktopOnlyRules = listOf(preservedDesktop),
+        )
+        assertEquals(2, payload.rules.size)
+        assertEquals(2, payload.rules.map { it.id }.toSet().size)
+        assertEquals(11L, payload.rules.first { it.name == "Desktop" }.id)
+    }
 }

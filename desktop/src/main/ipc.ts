@@ -166,7 +166,9 @@ export function registerIpcHandlers(
   })
 
   ipcMain.handle('hacbox:update:getState', () => updater.getState())
-  ipcMain.handle('hacbox:update:check', () => updater.check())
+  ipcMain.handle('hacbox:update:check', (_event, opts?: { silent?: boolean }) =>
+    updater.check(opts && typeof opts === 'object' ? { silent: Boolean(opts.silent) } : undefined)
+  )
   ipcMain.handle('hacbox:update:download', () => updater.download())
   ipcMain.handle('hacbox:update:pause', () => updater.pause())
   ipcMain.handle('hacbox:update:cancel', () => updater.cancel())

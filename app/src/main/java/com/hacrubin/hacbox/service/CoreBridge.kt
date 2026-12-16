@@ -1,6 +1,7 @@
 package com.hacrubin.hacbox.service
 
 import com.hacrubin.hacbox.data.model.ActiveConnection
+import com.hacrubin.hacbox.data.model.AppTrafficDelta
 import com.hacrubin.hacbox.data.model.CoreLogEntry
 import com.hacrubin.hacbox.data.model.CoreStatsSnapshot
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
@@ -128,6 +129,14 @@ object CoreBridge {
 
     fun getConnections(): List<ActiveConnection> = runCatching {
         json.decodeFromString<List<ActiveConnection>>(Libcore.getConnectionsJson())
+    }.getOrDefault(emptyList())
+
+    fun drainAppTraffic(): List<AppTrafficDelta> = runCatching {
+        json.decodeFromString<List<AppTrafficDelta>>(Libcore.drainAppTrafficJson())
+    }.getOrDefault(emptyList())
+
+    fun drainDomainTraffic(): List<com.hacrubin.hacbox.data.model.DomainTrafficDelta> = runCatching {
+        json.decodeFromString<List<com.hacrubin.hacbox.data.model.DomainTrafficDelta>>(Libcore.drainDomainTrafficJson())
     }.getOrDefault(emptyList())
 
     fun closeConnection(id: String): Boolean = runCatching {

@@ -40,6 +40,7 @@ class VpnRequestActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) return
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent == null) {
             (application as HacBoxApp).coreController.start(this)

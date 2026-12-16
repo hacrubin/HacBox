@@ -274,7 +274,7 @@ export const PrismSettingRow: React.FC<{
     </div>
 
     {trailing ? (
-      <div className="shrink-0">{trailing}</div>
+      <div className="shrink-0 flex items-center">{trailing}</div>
     ) : (
       <div className="flex items-center gap-1.5 shrink-0">
         {valueText && (
@@ -360,7 +360,7 @@ export const PrismSwitch: React.FC<{
         e.stopPropagation()
         if (!disabled) onChange(!checked)
       }}
-      className="relative shrink-0 rounded-full focus:outline-none disabled:opacity-45 cursor-pointer"
+      className="relative block shrink-0 rounded-full focus:outline-none disabled:opacity-45 cursor-pointer"
       style={{
         width: trackW,
         height: 28,
@@ -491,15 +491,20 @@ export const PrismSearchBar: React.FC<{
   value: string
   onChange: (v: string) => void
   placeholder: string
+  surface?: 'card' | 'block'
   className?: string
-}> = ({ value, onChange, placeholder, className = '' }) => {
+}> = ({ value, onChange, placeholder, surface = 'card', className = '' }) => {
   const [focused, setFocused] = useState(false)
   return (
     <div
       className={`flex items-center gap-2.5 px-3.5 h-[38px] rounded-[16px] hb-interactive ${className}`}
       style={{
-        backgroundColor: 'var(--hb-card)',
-        border: focused ? '1.3px solid var(--hb-primary)' : '1px solid var(--hb-card-border)'
+        backgroundColor: surface === 'block' ? 'var(--hb-block)' : 'var(--hb-card)',
+        border: focused
+          ? '1.35px solid var(--hb-primary)'
+          : surface === 'block'
+            ? '1px solid var(--hb-divider)'
+            : '1px solid var(--hb-card-border)'
       }}
     >
       <HacIcon glyph="Search" size={16} color={focused ? 'var(--hb-primary)' : 'var(--hb-text-muted)'} />
@@ -532,6 +537,7 @@ export const PrismTextField: React.FC<{
   value: string
   onChange: (v: string) => void
   placeholder?: string
+  keepPlaceholder?: boolean
   mono?: boolean
   type?: string
   disabled?: boolean
@@ -546,6 +552,7 @@ export const PrismTextField: React.FC<{
   value,
   onChange,
   placeholder,
+  keepPlaceholder = false,
   mono = false,
   type = 'text',
   disabled = false,
@@ -557,6 +564,7 @@ export const PrismTextField: React.FC<{
   className = ''
 }) => {
   const [focused, setFocused] = useState(false)
+  const effectivePlaceholder = !label || keepPlaceholder ? placeholder : undefined
   const containerStyle: React.CSSProperties = {
     backgroundColor: surface === 'card' ? 'var(--hb-card)' : 'var(--hb-block)',
     border: focused
@@ -584,7 +592,7 @@ export const PrismTextField: React.FC<{
             disabled={disabled}
             required={required}
             value={value}
-            placeholder={placeholder}
+            placeholder={effectivePlaceholder}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             onChange={(e) => onChange(e.target.value)}
@@ -598,7 +606,7 @@ export const PrismTextField: React.FC<{
               disabled={disabled}
               required={required}
               value={value}
-              placeholder={placeholder}
+              placeholder={effectivePlaceholder}
               onFocus={() => setFocused(true)}
               onBlur={() => setFocused(false)}
               onChange={(e) => onChange(e.target.value)}
@@ -987,7 +995,7 @@ export const PrismSelect: React.FC<{
 
 export const PrismPopoverMenu: React.FC<{
   trigger: React.ReactNode
-  actions: { label: string; glyph?: HacGlyph; danger?: boolean; onClick: () => void }[]
+  actions: { label: string; glyph?: HacGlyph; selected?: boolean; danger?: boolean; onClick: () => void }[]
 }> = ({ trigger, actions }) => {
   const [open, setOpen] = useState(false)
   const [closing, setClosing] = useState(false)
@@ -1044,11 +1052,20 @@ export const PrismPopoverMenu: React.FC<{
               requestClose()
               act.onClick()
             }}
-            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[12px] text-[12.5px] font-medium text-left transition-all duration-150 hover:bg-black/[0.045] dark:hover:bg-white/[0.065] active:scale-[0.985] cursor-pointer"
-            style={{ color: act.danger ? 'var(--hb-red)' : 'var(--hb-text)' }}
+            className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-[12px] text-[12.5px] font-medium text-left transition-all duration-150 hover:bg-black/[0.045] dark:hover:bg-white/[0.065] active:scale-[0.985] cursor-pointer"
+            style={{ color: act.danger ? 'var(--hb-red)' : act.selected ? 'var(--hb-primary)' : 'var(--hb-text)' }}
           >
-            {act.glyph && <HacIcon glyph={act.glyph} size={15} color={act.danger ? 'var(--hb-red)' : 'var(--hb-text-muted)'} />}
-            <span className="truncate">{act.label}</span>
+            <span className="flex items-center gap-2.5 min-w-0">
+              {act.glyph && (
+                <HacIcon
+                  glyph={act.glyph}
+                  size={15}
+                  color={act.danger ? 'var(--hb-red)' : act.selected ? 'var(--hb-primary)' : 'var(--hb-text-muted)'}
+                />
+              )}
+              <span className="truncate">{act.label}</span>
+            </span>
+            {act.selected && <HacIcon glyph="Check" size={13} color="var(--hb-primary)" />}
           </button>
         ))}
       </PrismFluidMenuPortal>
@@ -1342,13 +1359,23 @@ function syncModalInert() {
   }
 }
 
-export const PrismDialog: React.FC<{
+export const PrismModalPortal: React.FC<{
   open: boolean
-  title: string
+  ariaLabel: string
   onClose: () => void
-  children: React.ReactNode
   widthClass?: string
-}> = ({ open, title, onClose, children, widthClass = 'max-w-lg' }) => {
+  radius?: number
+  paddingClass?: string
+  children: React.ReactNode
+}> = ({
+  open,
+  ariaLabel,
+  onClose,
+  widthClass = 'max-w-lg',
+  radius = 26,
+  paddingClass = 'p-6',
+  children
+}) => {
   const backdropRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
@@ -1424,33 +1451,101 @@ export const PrismDialog: React.FC<{
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-label={ariaLabel}
         tabIndex={-1}
-        className={`hb-card hb-dialog-enter w-full ${widthClass} p-6 max-h-[86vh] overflow-y-auto outline-none`}
+        className={`hb-card hb-dialog-enter w-full ${widthClass} ${paddingClass} max-h-[86vh] overflow-y-auto outline-none`}
         style={{
-          borderRadius: 26,
+          borderRadius: radius,
           boxShadow: 'var(--hb-popover-shadow)',
           border: '1px solid var(--hb-tooltip-border)'
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between mb-4">
-          <h3 className="text-[16.5px] font-semibold tracking-tight">{title}</h3>
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-8 w-8 rounded-full flex items-center justify-center hb-interactive hover:opacity-80 active:scale-92 cursor-pointer"
-            style={{ backgroundColor: 'var(--hb-block)' }}
-          >
-            <HacIcon glyph="Close" size={14} color="var(--hb-text-muted)" />
-          </button>
-        </div>
         {children}
       </div>
     </div>,
     document.body
   )
 }
+
+export const PrismDialog: React.FC<{
+  open: boolean
+  title: string
+  onClose: () => void
+  children: React.ReactNode
+  widthClass?: string
+}> = ({ open, title, onClose, children, widthClass = 'max-w-lg' }) => (
+  <PrismModalPortal open={open} ariaLabel={title} onClose={onClose} widthClass={widthClass}>
+    <div className="flex items-center justify-between mb-4">
+      <h3 className="text-[16.5px] font-semibold tracking-tight">{title}</h3>
+      <button
+        type="button"
+        onClick={onClose}
+        className="h-8 w-8 rounded-full flex items-center justify-center hb-interactive hover:opacity-80 active:scale-92 cursor-pointer"
+        style={{ backgroundColor: 'var(--hb-block)' }}
+      >
+        <HacIcon glyph="Close" size={14} color="var(--hb-text-muted)" />
+      </button>
+    </div>
+    {children}
+  </PrismModalPortal>
+)
+
+export const PrismConfirmDialog: React.FC<{
+  open: boolean
+  title: string
+  glyph?: HacGlyph
+  confirmText: string
+  cancelText: string
+  destructive?: boolean
+  hint?: string
+  onConfirm: () => void
+  onClose: () => void
+  children?: React.ReactNode
+}> = ({
+  open,
+  title,
+  confirmText,
+  cancelText,
+  hint,
+  onConfirm,
+  onClose,
+  children
+}) => (
+  <PrismModalPortal
+    open={open}
+    ariaLabel={title}
+    onClose={onClose}
+    widthClass="max-w-[368px]"
+    radius={26}
+    paddingClass="p-5"
+  >
+    <div className="flex flex-col text-left">
+      <h3 className="text-[16.5px] font-semibold tracking-tight">{title}</h3>
+      {children && <div className="w-full mt-3.5">{children}</div>}
+      {hint && (
+        <p
+          className={`text-[12.5px] leading-relaxed ${children ? 'mt-2.5' : 'mt-2'}`}
+          style={{ color: 'var(--hb-text-muted)' }}
+        >
+          {hint}
+        </p>
+      )}
+      <div className="w-full flex items-center gap-2.5 mt-4.5">
+        <PrismPillButton variant="ghost" className="flex-1 h-[38px]" onClick={onClose}>
+          {cancelText}
+        </PrismPillButton>
+        <PrismPillButton
+          variant="primary"
+          className="flex-1 h-[38px] font-semibold"
+          onClick={onConfirm}
+        >
+          {confirmText}
+        </PrismPillButton>
+      </div>
+    </div>
+  </PrismModalPortal>
+)
 
 export const PrismToastHost: React.FC = () => {
   const toasts = useAppStore((s) => s.toasts)

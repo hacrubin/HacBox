@@ -735,9 +735,14 @@ fun SettingsScreen(
                         }
                         PrismSettingRow(
                             title = strings.updateCenterTitle,
-                            glyph = HacGlyph.Update,
                             valueText = updateStatusText,
                             onClick = onOpenUpdates,
+                        )
+                        PrismHairlineDivider()
+                        PrismSwitchRow(
+                            title = strings.autoCheckUpdateTitle,
+                            checked = settings.autoCheckUpdate,
+                            onCheckedChange = { v -> onUpdateUiSettings { it.copy(autoCheckUpdate = v) } },
                         )
                     }
                 }

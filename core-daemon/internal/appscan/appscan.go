@@ -14,6 +14,21 @@ func iconCachePath(iconDir, key string) string {
 	return filepath.Join(iconDir, hex.EncodeToString(h[:])+".png")
 }
 
+func isIconCacheStale(cacheFile, sourcePath string) bool {
+	cacheStat, err := os.Stat(cacheFile)
+	if err != nil || cacheStat.Size() == 0 {
+		return true
+	}
+	if strings.TrimSpace(sourcePath) == "" {
+		return false
+	}
+	srcStat, err := os.Stat(sourcePath)
+	if err != nil {
+		return false
+	}
+	return srcStat.ModTime().After(cacheStat.ModTime())
+}
+
 func readCachedIconDataURI(path string) string {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) == 0 {

@@ -2329,3 +2329,103 @@ func TestCheckConfigAcceptsNormalizedOpenVPNPeerFingerprint(t *testing.T) {
 		t.Fatalf("CheckConfig rejected OpenVPN endpoint built from colon/sha256 peer_fingerprint: %v\nconfig=%s", err, string(raw))
 	}
 }
+
+func TestTrafficTrackerAppDeltaConservation(t *testing.T) {
+	mock := &mockPowerPlatform{}
+	tracker := newTrafficTracker(mock)
+	meta := adapter.InboundContext{
+		Network:           "tcp",
+		Source:            M.SocksaddrFrom(netip.MustParseAddr("172.19.0.1"), 23456),
+		OriginDestination: M.SocksaddrFrom(netip.MustParseAddr("198.18.0.6"), 443),
+		Destination:       M.ParseSocksaddrHostPort("example.com", 443),
+	}
+	up := new(atomic.Int64)
+	down := new(atomic.Int64)
+	entry := tracker.buildEntry(meta, nil, nil, up, down, nil)
+	up.Add(100)
+	down.Add(500)
+
+	var first []AppTrafficDelta
+	if err := json.Unmarshal([]byte(tracker.DrainAppTrafficJson()), &first); err != nil {
+		t.Fatalf("first drain unmarshal: %v", err)
+	}
+	if len(first) != 1 || first[0].App != "com.example.testapp" || first[0].ProxyUp != 100 || first[0].ProxyDown != 500 {
+		t.Fatalf("unexpected first drain: %+v", first)
+	}
+
+	// Second drain with no new bytes must return empty list.
+	if got := tracker.DrainAppTrafficJson(); got != "[]" {
+		t.Fatalf("expected empty second drain, got %s", got)
+	}
+
+	// Additional traffic followed by connection close must be preserved on next drain.
+	up.Add(50)
+	down.Add(250)
+	tracker.removeEntry(entry)
+
+	var final []AppTrafficDelta
+	if err := json.Unmarshal([]byte(tracker.DrainAppTrafficJson()), &final); err != nil {
+		t.Fatalf("final drain unmarshal: %v", err)
+	}
+	if len(final) != 1 || final[0].App != "com.example.testapp" || final[0].ProxyUp != 50 || final[0].ProxyDown != 250 {
+		t.Fatalf("unexpected final drain after close: %+v", final)
+	}
+}
+
+func TestTrafficTrackerDomainRootAggregationAndDrain(t *testing.T) {
+	if got := normalizeRootDomain("r3---sn-test.googlevideo.com."); got != "googlevideo.com" {
+		t.Fatalf("normalizeRootDomain googlevideo = %q, want googlevideo.com", got)
+	}
+	if got := normalizeRootDomain("news.bbc.co.uk"); got != "bbc.co.uk" {
+		t.Fatalf("normalizeRootDomain co.uk = %q, want bbc.co.uk", got)
+	}
+	if got := normalizeRootDomain("1.1.1.1"); got != "" {
+		t.Fatalf("normalizeRootDomain IPv4 = %q, want empty", got)
+	}
+	if got := normalizeRootDomain("2606:4700::1111"); got != "" {
+		t.Fatalf("normalizeRootDomain IPv6 = %q, want empty", got)
+	}
+
+	tracker := newTrafficTracker(nil)
+	up1, down1 := new(atomic.Int64), new(atomic.Int64)
+	up2, down2 := new(atomic.Int64), new(atomic.Int64)
+	up3, down3 := new(atomic.Int64), new(atomic.Int64)
+
+	e1 := tracker.buildEntry(adapter.InboundContext{
+		Network: "tcp",
+		Domain:  "r1---sn-a.googlevideo.com",
+	}, nil, nil, up1, down1, nil)
+	e2 := tracker.buildEntry(adapter.InboundContext{
+		Network: "tcp",
+		Domain:  "www.googlevideo.com",
+	}, nil, nil, up2, down2, nil)
+	e3 := tracker.buildEntry(adapter.InboundContext{
+		Network:     "tcp",
+		Destination: M.ParseSocksaddrHostPort("1.1.1.1", 443),
+	}, nil, nil, up3, down3, nil)
+
+	up1.Add(100)
+	down1.Add(1000)
+	up2.Add(200)
+	down2.Add(500)
+	up3.Add(50)
+	down3.Add(50)
+
+	// Drain app traffic first — domain pending deltas must remain intact.
+	_ = tracker.DrainAppTrafficJson()
+
+	var drained []DomainTrafficDelta
+	if err := json.Unmarshal([]byte(tracker.DrainDomainTrafficJson()), &drained); err != nil {
+		t.Fatalf("unmarshal domain deltas: %v", err)
+	}
+	if len(drained) != 1 || drained[0].Domain != "googlevideo.com" || drained[0].ProxyUp != 300 || drained[0].ProxyDown != 1500 {
+		t.Fatalf("unexpected domain deltas: %+v", drained)
+	}
+	if got := tracker.DrainDomainTrafficJson(); got != "[]" {
+		t.Fatalf("expected empty second domain drain, got %s", got)
+	}
+
+	tracker.removeEntry(e1)
+	tracker.removeEntry(e2)
+	tracker.removeEntry(e3)
+}

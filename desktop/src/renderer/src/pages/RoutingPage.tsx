@@ -1,22 +1,28 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { OverridesDialog } from '@/components/OverridesDialog'
+import { RuleSetsDialog } from '@/components/RuleSetsDialog'
 import { PrismFluidGrid, PrismPageShell } from '@/prism/PrismLayout'
 import {
   PrismCard,
+  PrismConfirmDialog,
   PrismDialog,
+  PrismHairlineDivider,
   PrismPillButton,
+  PrismPopoverMenu,
+  PrismSearchBar,
   PrismSegmentedControl,
+  PrismSelect,
   PrismSwitch,
   PrismTextField,
   PrismTooltip,
   TinyTagPill
 } from '@/prism/PrismKit'
 import { useAppStore } from '@/store/useAppStore'
-import type { RoutingRule } from '@shared/types'
+import type { RoutingProfile, RoutingRule } from '@shared/types'
 
-function emptyRule(orderIndex: number): RoutingRule {
+function emptyRule(orderIndex: number, profileId = 'default'): RoutingRule {
   return {
     id: 0,
     name: '',
@@ -32,7 +38,8 @@ function emptyRule(orderIndex: number): RoutingRule {
     processNames: '',
     processPaths: '',
     processPathRegexes: '',
-    outbound: 'direct'
+    outbound: 'direct',
+    profileId
   }
 }
 
@@ -40,11 +47,22 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
   const settings = useAppStore((s) => s.settings)
   const groups = useAppStore((s) => s.groups)
   const allRules = useAppStore((s) => s.rules)
+  const routingProfiles = useAppStore((s) => s.routingProfiles)
+  const ruleSetEntries = useAppStore((s) => s.ruleSetEntries)
+  const loadRuleSets = useAppStore((s) => s.loadRuleSets)
   const allPolicyGroups = useAppStore((s) => s.policyGroups)
   const profiles = useAppStore((s) => s.profiles)
+  const installedApps = useAppStore((s) => s.installedApps)
+  const runningProcesses = useAppStore((s) => s.runningProcesses)
+  const loadInstalledApps = useAppStore((s) => s.loadInstalledApps)
+  const loadRunningProcesses = useAppStore((s) => s.loadRunningProcesses)
   const saveRule = useAppStore((s) => s.saveRule)
   const deleteRule = useAppStore((s) => s.deleteRule)
   const resetDefaultRules = useAppStore((s) => s.resetDefaultRules)
+  const saveRoutingProfile = useAppStore((s) => s.saveRoutingProfile)
+  const duplicateRoutingProfile = useAppStore((s) => s.duplicateRoutingProfile)
+  const deleteRoutingProfile = useAppStore((s) => s.deleteRoutingProfile)
+  const selectRoutingProfile = useAppStore((s) => s.selectRoutingProfile)
   const updateRuleSets = useAppStore((s) => s.updateRuleSets)
   const goBack = useAppStore((s) => s.goBack)
 
@@ -58,19 +76,47 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
   const policyMode = Boolean(settings?.policyGroupsEnabled)
   const activeGroup = groups.find((g) => g.id === activeGroupId) || null
   const isFullSub = policyMode && activeGroup?.importMode === 'FULL_CONFIG'
+  const effectiveProfiles = useMemo<RoutingProfile[]>(
+    () =>
+      routingProfiles.length > 0
+        ? routingProfiles
+        : [{ id: 'default', name: '', defaultOutbound: 'proxy', orderIndex: 0 }],
+    [routingProfiles]
+  )
+  const activeRoutingProfileId = settings?.activeRoutingProfileId || 'default'
+  const boundRoutingProfile = useMemo(() => {
+    const bid = (activeGroup?.routingProfileId || '').trim()
+    if (!bid) return null
+    return effectiveProfiles.find((p) => p.id === bid) || null
+  }, [activeGroup?.routingProfileId, effectiveProfiles])
+  const [viewedProfileId, setViewedProfileId] = useState<string | null>(null)
+  useEffect(() => {
+    setViewedProfileId(null)
+  }, [activeGroupId, boundRoutingProfile?.id])
+  const effectiveDefaultProfileId = boundRoutingProfile ? boundRoutingProfile.id : activeRoutingProfileId
+  const currentProfile = useMemo(() => {
+    const targetId = viewedProfileId || effectiveDefaultProfileId
+    return effectiveProfiles.find((p) => p.id === targetId) || effectiveProfiles[0]
+  }, [effectiveProfiles, viewedProfileId, effectiveDefaultProfileId])
+  const isFullSubOwned = Boolean(
+    isFullSub && activeGroup && allRules.some((r) => (r.originGroupId || 0) === activeGroup.id)
+  )
   const rules = useMemo(() => {
-    if (isFullSub && activeGroup) {
-      const owned = allRules.filter((r) => (r.originGroupId || 0) === activeGroup.id)
-      if (owned.length > 0) return owned
+    if (isFullSubOwned && activeGroup) {
+      return allRules.filter((r) => (r.originGroupId || 0) === activeGroup.id)
     }
-    return allRules.filter((r) => (r.originGroupId || 0) === 0)
-  }, [allRules, isFullSub, activeGroup])
-  const activeRuleOriginId = useMemo(() => {
-    if (isFullSub && activeGroup && allRules.some((r) => (r.originGroupId || 0) === activeGroup.id)) {
-      return activeGroup.id
+    return allRules.filter((r) => (r.originGroupId || 0) === 0 && (r.profileId || 'default') === currentProfile.id)
+  }, [allRules, isFullSubOwned, activeGroup, currentProfile.id])
+  const ruleCountByProfile = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const r of allRules) {
+      if ((r.originGroupId || 0) !== 0) continue
+      const pid = r.profileId || 'default'
+      counts[pid] = (counts[pid] || 0) + 1
     }
-    return 0
-  }, [allRules, isFullSub, activeGroup])
+    return counts
+  }, [allRules])
+  const activeRuleOriginId = isFullSubOwned && activeGroup ? activeGroup.id : 0
   const policyGroups = useMemo(() => {
     if (!policyMode) return []
     if (isFullSub && activeGroup) {
@@ -107,7 +153,119 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
   }
 
   const [showOverrides, setShowOverrides] = useState(false)
+  const [showRuleSets, setShowRuleSets] = useState(false)
+  const [manageProfilesOpen, setManageProfilesOpen] = useState(false)
+  const [editingProfile, setEditingProfile] = useState<RoutingProfile | null>(null)
+  const [editProfileName, setEditProfileName] = useState('')
+  const [editProfileFallback, setEditProfileFallback] = useState<'proxy' | 'direct'>('proxy')
+  const [editProfileSeedDefaults, setEditProfileSeedDefaults] = useState(true)
+  const [pendingDeleteProfile, setPendingDeleteProfile] = useState<RoutingProfile | null>(null)
+  const [appPickerOpen, setAppPickerOpen] = useState(false)
+  const [appPickerQuery, setAppPickerQuery] = useState('')
   const isEn = (settings?.language || '').toUpperCase().startsWith('EN')
+
+  const displayProfileName = (p: RoutingProfile) =>
+    p.id === 'default' && !p.name.trim()
+      ? strings.routingProfileDefaultName
+      : p.name.trim() || strings.routingProfileDefaultName
+
+  const openProfileEditor = (target: RoutingProfile) => {
+    const isNew = !target.id
+    setEditingProfile(target)
+    setEditProfileName(isNew ? '' : displayProfileName(target))
+    setEditProfileFallback(target.defaultOutbound === 'direct' ? 'direct' : 'proxy')
+    setEditProfileSeedDefaults(isNew)
+  }
+
+  useEffect(() => {
+    void loadRuleSets()
+  }, [loadRuleSets])
+
+  const selectedRuleSetList = useMemo(
+    () =>
+      (editing?.ruleSets || '')
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [editing?.ruleSets]
+  )
+  const selectedRuleSetSet = useMemo(() => new Set(selectedRuleSetList), [selectedRuleSetList])
+
+  const toggleRuleSetTag = (tag: string) => {
+    if (!editing) return
+    const next = selectedRuleSetSet.has(tag)
+      ? selectedRuleSetList.filter((t) => t !== tag)
+      : [...selectedRuleSetList, tag]
+    setEditing({ ...editing, ruleSets: next.join(', ') })
+  }
+
+  const appMetaByExe = useMemo(() => {
+    const map = new Map<string, { exe: string; label: string; iconData?: string }>()
+    const extractExe = (raw: string) => {
+      const norm = raw.replace(/\\/g, '/').trim()
+      const idx = norm.lastIndexOf('/')
+      return idx >= 0 ? norm.slice(idx + 1) : norm
+    }
+    for (const app of installedApps) {
+      const exe = extractExe(app.execPath || '')
+      if (!exe) continue
+      const key = exe.toLowerCase()
+      if (!map.has(key)) {
+        map.set(key, { exe, label: app.name || exe, iconData: app.iconData })
+      }
+    }
+    for (const proc of runningProcesses) {
+      const exe = extractExe(proc.name || proc.execPath || '')
+      if (!exe) continue
+      const key = exe.toLowerCase()
+      if (!map.has(key)) {
+        map.set(key, { exe, label: exe, iconData: proc.iconData })
+      }
+    }
+    return map
+  }, [installedApps, runningProcesses])
+
+  const pickableApps = useMemo(() => {
+    const q = appPickerQuery.trim().toLowerCase()
+    return Array.from(appMetaByExe.values())
+      .filter((item) => !q || item.label.toLowerCase().includes(q) || item.exe.toLowerCase().includes(q))
+      .sort((a, b) => a.label.localeCompare(b.label))
+  }, [appMetaByExe, appPickerQuery])
+
+  const selectedProcList = useMemo(
+    () =>
+      (editing?.processNames || '')
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [editing?.processNames]
+  )
+  const selectedProcLower = useMemo(
+    () => new Set(selectedProcList.map((s) => s.toLowerCase())),
+    [selectedProcList]
+  )
+
+  useEffect(() => {
+    if (editing && selectedProcList.length > 0 && installedApps.length === 0) {
+      void loadInstalledApps()
+    }
+  }, [editing, selectedProcList.length, installedApps.length, loadInstalledApps])
+
+  const openAppPicker = () => {
+    setAppPickerQuery('')
+    setAppPickerOpen(true)
+    if (installedApps.length === 0) void loadInstalledApps()
+    void loadRunningProcesses()
+  }
+
+  const togglePickedProcess = (exe: string) => {
+    if (!editing) return
+    const key = exe.toLowerCase()
+    const next = selectedProcLower.has(key)
+      ? selectedProcList.filter((s) => s.toLowerCase() !== key)
+      : [...selectedProcList, exe]
+    setEditing({ ...editing, processNames: next.join(', ') })
+  }
 
   return (
     <PrismPageShell
@@ -123,9 +281,12 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
               {isEn ? 'Overrides' : '配置覆写'}
             </PrismPillButton>
           )}
+          <PrismPillButton size="sm" glyph="RuleSets" onClick={() => setShowRuleSets(true)}>
+            {strings.ruleSetsManagerTitle}
+          </PrismPillButton>
           <PrismPillButton
             size="sm"
-            glyph="Download"
+            glyph="Sync"
             disabled={updatingSrs}
             onClick={async () => {
               setUpdatingSrs(true)
@@ -135,20 +296,98 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
           >
             {updatingSrs ? strings.updatingRulesets : strings.updateRulesets}
           </PrismPillButton>
-          <PrismPillButton size="sm" glyph="Sync" onClick={() => void resetDefaultRules()}>
-            {strings.resetDefaults}
-          </PrismPillButton>
+          {!isFullSubOwned && (
+            <PrismPillButton
+              size="sm"
+              glyph="Reset"
+              onClick={() => void resetDefaultRules(currentProfile.id)}
+            >
+              {strings.resetDefaults}
+            </PrismPillButton>
+          )}
           <PrismPillButton
             size="sm"
             variant="primary"
             glyph="Add"
-            onClick={() => setEditing({ ...emptyRule(0), originGroupId: activeRuleOriginId })}
+            onClick={() =>
+              setEditing({
+                ...emptyRule(0, isFullSubOwned ? 'default' : currentProfile.id),
+                originGroupId: activeRuleOriginId
+              })
+            }
           >
             {strings.addRule}
           </PrismPillButton>
         </div>
       }
     >
+      {!isFullSubOwned && (
+        <PrismCard padding="px-5 py-3" radius={22} className="mb-3.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[14px] font-medium whitespace-nowrap">
+                {strings.routingProfileLabel}
+              </span>
+              {boundRoutingProfile && (
+                <button
+                  type="button"
+                  onClick={() => setViewedProfileId(null)}
+                  className="text-[11px] font-medium px-2 py-0.5 rounded-full truncate cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--hb-primary-soft)',
+                    color: 'var(--hb-primary)'
+                  }}
+                >
+                  {currentProfile.id === boundRoutingProfile.id
+                    ? isEn
+                      ? 'Subscription bound'
+                      : '当前订阅绑定'
+                    : isEn
+                      ? `Active: ${displayProfileName(boundRoutingProfile)}`
+                      : `当前生效：${displayProfileName(boundRoutingProfile)}`}
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2 min-w-0">
+              <PrismPopoverMenu
+                trigger={
+                  <button
+                    type="button"
+                    className="h-8 px-2.5 rounded-[10px] inline-flex items-center gap-1.5 text-[13.5px] font-medium cursor-pointer hb-interactive hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors min-w-0"
+                    style={{ color: 'var(--hb-text-muted)' }}
+                  >
+                    <span className="truncate">{displayProfileName(currentProfile)}</span>
+                    <HacIcon glyph="ChevronDown" size={14} color="var(--hb-text-faint)" className="shrink-0" />
+                  </button>
+                }
+                actions={effectiveProfiles.map((p) => ({
+                  label: displayProfileName(p),
+                  selected: p.id === currentProfile.id,
+                  onClick: () => {
+                    if (boundRoutingProfile) {
+                      setViewedProfileId(p.id === boundRoutingProfile.id ? null : p.id)
+                    } else {
+                      setViewedProfileId(null)
+                      void selectRoutingProfile(p.id)
+                    }
+                  }
+                }))}
+              />
+              <PrismTooltip content={strings.routingProfileManageTitle}>
+                <button
+                  type="button"
+                  aria-label={strings.routingProfileManageTitle}
+                  onClick={() => setManageProfilesOpen(true)}
+                  className="h-8 w-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer hb-interactive hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-90 transition-all"
+                  style={{ backgroundColor: 'var(--hb-block)', color: 'var(--hb-text-muted)' }}
+                >
+                  <HacIcon glyph="Tune" size={15} />
+                </button>
+              </PrismTooltip>
+            </div>
+          </div>
+        </PrismCard>
+      )}
       <PrismFluidGrid minItemWidth={440} maxCols={2} gap={12}>
         {rules.map((r) => {
           const badge = outboundBadgeMeta(r.outbound)
@@ -320,6 +559,29 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
               />
             </div>
 
+            {ruleSetEntries.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {ruleSetEntries.map((rs) => {
+                  const active = selectedRuleSetSet.has(rs.tag)
+                  return (
+                    <button
+                      key={rs.tag}
+                      type="button"
+                      onClick={() => toggleRuleSetTag(rs.tag)}
+                      className="px-2.5 py-1 rounded-[9px] text-[11px] hb-mono cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: active ? 'rgba(var(--hb-primary-rgb), 0.15)' : 'var(--hb-block)',
+                        color: active ? 'var(--hb-primary)' : 'var(--hb-text-muted)',
+                        fontWeight: active ? 600 : 500
+                      }}
+                    >
+                      {rs.tag}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <PrismTextField
                 label={strings.ruleDomainsLabel}
@@ -354,29 +616,70 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
-              <div>
-                <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
-                  {strings.ruleNetworkLabel}
-                </label>
-                <PrismSegmentedControl
-                  fullWidth
-                  value={editing.network}
-                  options={[
-                    { value: '', label: strings.ruleNetworkAny },
-                    { value: 'tcp', label: 'TCP' },
-                    { value: 'udp', label: 'UDP' }
-                  ]}
-                  onChange={(v) => setEditing({ ...editing, network: v })}
-                />
-              </div>
-              <PrismTextField
-                label={strings.ruleProcessNameLabel}
-                mono
-                value={editing.processNames}
-                onChange={(v) => setEditing({ ...editing, processNames: v })}
-                placeholder="chrome.exe"
+            <div>
+              <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                {strings.ruleNetworkLabel}
+              </label>
+              <PrismSegmentedControl
+                fullWidth
+                value={editing.network}
+                options={[
+                  { value: '', label: strings.ruleNetworkAny },
+                  { value: 'tcp', label: 'TCP' },
+                  { value: 'udp', label: 'UDP' }
+                ]}
+                onChange={(v) => setEditing({ ...editing, network: v })}
               />
+            </div>
+
+            <div className="rounded-[16px] overflow-hidden" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <button
+                type="button"
+                onClick={openAppPicker}
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-black/[0.03] dark:hover:bg-white/[0.04] transition-colors"
+              >
+                <span className="text-[13px] font-medium">{strings.rulePickAppsBtn}</span>
+                <span className="flex items-center gap-1 text-[12px]" style={{ color: 'var(--hb-text-muted)' }}>
+                  {selectedProcList.length > 0 ? `${selectedProcList.length}` : strings.ruleNetworkAny}
+                  <HacIcon glyph="ChevronRight" size={12} color="var(--hb-text-faint)" />
+                </span>
+              </button>
+              {selectedProcList.length > 0 && (
+                <>
+                  <PrismHairlineDivider startIndent={12} endIndent={12} />
+                  <div className="px-3 py-2.5 flex flex-wrap gap-1.5">
+                    {selectedProcList.map((proc) => {
+                      const meta = appMetaByExe.get(proc.toLowerCase())
+                      return (
+                        <button
+                          key={proc.toLowerCase()}
+                          type="button"
+                          onClick={() => togglePickedProcess(proc)}
+                          className="inline-flex items-center gap-1.5 pl-1.5 pr-2 py-1 rounded-[10px] text-[12px] font-medium cursor-pointer transition-opacity hover:opacity-80"
+                          style={{
+                            backgroundColor: 'var(--hb-card)',
+                            border: '1px solid var(--hb-divider)',
+                            color: 'var(--hb-text)'
+                          }}
+                        >
+                          <span
+                            className="h-4 w-4 rounded-[5px] flex items-center justify-center overflow-hidden shrink-0"
+                            style={{ backgroundColor: 'var(--hb-block)' }}
+                          >
+                            {meta?.iconData ? (
+                              <img src={meta.iconData} alt="" className="h-3.5 w-3.5 object-contain" />
+                            ) : (
+                              <HacIcon glyph="Apps" size={10} color="var(--hb-text-muted)" />
+                            )}
+                          </span>
+                          <span className="max-w-[140px] truncate">{meta?.label || proc}</span>
+                          <HacIcon glyph="Close" size={10} color="var(--hb-text-muted)" />
+                        </button>
+                      )
+                    })}
+                  </div>
+                </>
+              )}
             </div>
 
             <PrismTextField
@@ -398,38 +701,360 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
           </form>
         )}
       </PrismDialog>
-      <PrismDialog
+      <PrismConfirmDialog
         open={Boolean(pendingDelete)}
         title={strings.deleteRuleConfirmTitle}
+        glyph="Delete"
+        confirmText={strings.delete}
+        cancelText={strings.cancel}
+        destructive
+        hint={strings.deleteRuleConfirmHint}
         onClose={() => setPendingDelete(null)}
+        onConfirm={() => {
+          if (!pendingDelete) return
+          const targetId = pendingDelete.id
+          setPendingDelete(null)
+          void deleteRule(targetId)
+        }}
+      >
+        {pendingDelete && (() => {
+          const badge = outboundBadgeMeta(pendingDelete.outbound)
+          const summaries = [
+            pendingDelete.ruleSets && `rule_set: ${pendingDelete.ruleSets}`,
+            pendingDelete.domainSuffixes && `suffix: ${pendingDelete.domainSuffixes}`,
+            pendingDelete.domains && `domain: ${pendingDelete.domains}`,
+            pendingDelete.domainKeywords && `keyword: ${pendingDelete.domainKeywords}`,
+            pendingDelete.ipCidrs && `ip_cidr: ${pendingDelete.ipCidrs}`,
+            pendingDelete.ports && `port: ${pendingDelete.ports}`,
+            pendingDelete.network && `net: ${pendingDelete.network.toUpperCase()}`,
+            pendingDelete.processNames && `process: ${pendingDelete.processNames}`,
+            pendingDelete.processPathRegexes && `proc_regex: ${pendingDelete.processPathRegexes}`
+          ].filter(Boolean)
+          return (
+            <div
+              className="rounded-[16px] px-3.5 py-3"
+              style={{ backgroundColor: 'var(--hb-block)' }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13.5px] font-semibold truncate">
+                  {pendingDelete.name ? strings.presetRuleName(pendingDelete.name) : strings.unnamedRule}
+                </span>
+                <TinyTagPill text={badge.label} accentColor={badge.color} />
+              </div>
+              {summaries.length > 0 && (
+                <div
+                  className="text-[11.5px] hb-mono mt-1.5 line-clamp-2 break-all"
+                  style={{ color: 'var(--hb-text-muted)' }}
+                >
+                  {summaries.join(', ')}
+                </div>
+              )}
+            </div>
+          )
+        })()}
+      </PrismConfirmDialog>
+      <OverridesDialog open={showOverrides} onClose={() => setShowOverrides(false)} />
+      <RuleSetsDialog open={showRuleSets} onClose={() => setShowRuleSets(false)} />
+      <PrismDialog
+        open={manageProfilesOpen}
+        title={strings.routingProfileManageTitle}
+        onClose={() => setManageProfilesOpen(false)}
+        widthClass="max-w-md"
+      >
+        <div className="space-y-3.5">
+          {boundRoutingProfile && (
+            <div className="text-[12px] px-1" style={{ color: 'var(--hb-text-muted)' }}>
+              {isEn
+                ? 'Tap a profile to change the global default for unbound subscriptions. Subscription binding is configured in Profiles.'
+                : '点击方案可更改未绑定订阅的全局默认方案；当前订阅的独立绑定请在订阅编辑中修改。'}
+            </div>
+          )}
+          <div
+            className="rounded-[18px] overflow-hidden"
+            style={{ backgroundColor: 'var(--hb-block)' }}
+          >
+            {effectiveProfiles.map((rp, idx) => {
+              const isGlobalActive = rp.id === activeRoutingProfileId
+              const isBoundHere = boundRoutingProfile?.id === rp.id
+              const isHighlighted = isGlobalActive || isBoundHere
+              const isDefault = rp.id === 'default'
+              const fallbackLabel =
+                rp.defaultOutbound === 'direct' ? strings.outboundDirect : strings.outboundProxy
+              const count = ruleCountByProfile[rp.id] || 0
+              return (
+                <React.Fragment key={rp.id}>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => void selectRoutingProfile(rp.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        void selectRoutingProfile(rp.id)
+                      }
+                    }}
+                    className="flex items-center justify-between gap-3 px-3.5 py-3 cursor-pointer hover:bg-black/[0.03] dark:hover:bg-white/[0.04] transition-colors"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                        <span
+                          className="text-[13.5px] font-semibold truncate"
+                          style={{ color: isHighlighted ? 'var(--hb-primary)' : 'var(--hb-text)' }}
+                        >
+                          {displayProfileName(rp)}
+                        </span>
+                        {isBoundHere && (
+                          <TinyTagPill
+                            text={isEn ? 'Sub bound' : '订阅绑定'}
+                            accentColor="var(--hb-primary)"
+                          />
+                        )}
+                        {isGlobalActive && (
+                          <TinyTagPill
+                            text={
+                              boundRoutingProfile
+                                ? isEn
+                                  ? 'Global default'
+                                  : '全局默认'
+                                : strings.activeProfileBadge
+                            }
+                            accentColor="var(--hb-primary)"
+                          />
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 mt-1 text-[11.5px]" style={{ color: 'var(--hb-text-muted)' }}>
+                        <span>{strings.routingProfileRuleCount(count)}</span>
+                        <span>
+                          {strings.routingProfileDefaultOutbound} {fallbackLabel}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      <PrismTooltip content={strings.edit}>
+                        <button
+                          type="button"
+                          aria-label={strings.edit}
+                          onClick={() => openProfileEditor(rp)}
+                          className="h-7 w-7 rounded-full flex items-center justify-center cursor-pointer hb-interactive hover:opacity-85 active:scale-90"
+                          style={{ backgroundColor: 'var(--hb-card)', color: 'var(--hb-text-muted)' }}
+                        >
+                          <HacIcon glyph="Edit" size={13} />
+                        </button>
+                      </PrismTooltip>
+                      <PrismTooltip content={strings.routingProfileDuplicate}>
+                        <button
+                          type="button"
+                          aria-label={strings.routingProfileDuplicate}
+                          onClick={async () => {
+                            const created = await duplicateRoutingProfile(rp.id, `${displayProfileName(rp)} 2`)
+                            if (created?.id) await selectRoutingProfile(created.id)
+                          }}
+                          className="h-7 w-7 rounded-full flex items-center justify-center cursor-pointer hb-interactive hover:opacity-85 active:scale-90"
+                          style={{ backgroundColor: 'var(--hb-card)', color: 'var(--hb-text-muted)' }}
+                        >
+                          <HacIcon glyph="Copy" size={13} />
+                        </button>
+                      </PrismTooltip>
+                      {!isDefault && (
+                        <PrismTooltip content={strings.delete}>
+                          <button
+                            type="button"
+                            aria-label={strings.delete}
+                            onClick={() => setPendingDeleteProfile(rp)}
+                            className="h-7 w-7 rounded-full flex items-center justify-center cursor-pointer hb-interactive hover:opacity-85 active:scale-90"
+                            style={{ backgroundColor: 'var(--hb-card)', color: 'var(--hb-text-muted)' }}
+                          >
+                            <HacIcon glyph="Delete" size={13} />
+                          </button>
+                        </PrismTooltip>
+                      )}
+                    </div>
+                  </div>
+                  {idx < effectiveProfiles.length - 1 && <PrismHairlineDivider startIndent={14} endIndent={14} />}
+                </React.Fragment>
+              )
+            })}
+          </div>
+          <div className="flex justify-end">
+            <PrismPillButton
+              variant="primary"
+              glyph="Add"
+              onClick={() =>
+                openProfileEditor({
+                  id: '',
+                  name: '',
+                  defaultOutbound: 'proxy',
+                  orderIndex: effectiveProfiles.length
+                })
+              }
+            >
+              {strings.routingProfileNewTitle}
+            </PrismPillButton>
+          </div>
+        </div>
+      </PrismDialog>
+      <PrismDialog
+        open={Boolean(editingProfile)}
+        title={editingProfile?.id ? strings.routingProfileEditTitle : strings.routingProfileNewTitle}
+        onClose={() => setEditingProfile(null)}
         widthClass="max-w-sm"
       >
-        {pendingDelete && (
-          <div className="space-y-4">
-            <p className="text-[13.5px] leading-relaxed" style={{ color: 'var(--hb-text-muted)' }}>
-              {strings.deleteRuleConfirmDesc(
-                pendingDelete.name ? strings.presetRuleName(pendingDelete.name) : strings.unnamedRule
-              )}
-            </p>
-            <div className="flex justify-end gap-2">
-              <PrismPillButton variant="ghost" onClick={() => setPendingDelete(null)}>
+        {editingProfile && (
+          <form
+            className="space-y-3.5"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              const trimmed = editProfileName.trim()
+              if (!trimmed) return
+              const isNew = !editingProfile.id
+              const saved = await saveRoutingProfile(
+                {
+                  ...editingProfile,
+                  name: trimmed,
+                  defaultOutbound: editProfileFallback
+                },
+                isNew && editProfileSeedDefaults
+              )
+              if (isNew && saved?.id) {
+                await selectRoutingProfile(saved.id)
+              }
+              setEditingProfile(null)
+            }}
+          >
+            <PrismTextField
+              label={strings.ruleNameLabel}
+              required
+              value={editProfileName}
+              onChange={setEditProfileName}
+            />
+            <div>
+              <label className="block text-[12px] font-medium mb-1.5 pl-1" style={{ color: 'var(--hb-text-muted)' }}>
+                {strings.routingProfileDefaultOutbound}
+              </label>
+              <PrismSegmentedControl
+                fullWidth
+                value={editProfileFallback}
+                options={[
+                  { value: 'proxy', label: strings.outboundProxy },
+                  { value: 'direct', label: strings.outboundDirect }
+                ]}
+                onChange={(v) => setEditProfileFallback(v as 'proxy' | 'direct')}
+              />
+            </div>
+            {!editingProfile.id && (
+              <div
+                className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-[14px]"
+                style={{ backgroundColor: 'var(--hb-block)' }}
+              >
+                <span className="text-[13px] font-medium">{strings.resetDefaults}</span>
+                <PrismSwitch checked={editProfileSeedDefaults} onChange={setEditProfileSeedDefaults} />
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <PrismPillButton variant="ghost" onClick={() => setEditingProfile(null)}>
                 {strings.cancel}
               </PrismPillButton>
-              <PrismPillButton
-                variant="danger"
-                onClick={() => {
-                  const targetId = pendingDelete.id
-                  setPendingDelete(null)
-                  void deleteRule(targetId)
-                }}
-              >
-                {strings.delete}
+              <PrismPillButton type="submit" variant="primary" disabled={!editProfileName.trim()}>
+                {strings.save}
               </PrismPillButton>
+            </div>
+          </form>
+        )}
+      </PrismDialog>
+      <PrismConfirmDialog
+        open={Boolean(pendingDeleteProfile)}
+        title={strings.routingProfileDeleteTitle}
+        confirmText={strings.delete}
+        cancelText={strings.cancel}
+        hint={strings.routingProfileDeleteHint}
+        onClose={() => setPendingDeleteProfile(null)}
+        onConfirm={() => {
+          if (!pendingDeleteProfile) return
+          const targetId = pendingDeleteProfile.id
+          setPendingDeleteProfile(null)
+          if (viewedProfileId === targetId) {
+            setViewedProfileId(null)
+          }
+          void deleteRoutingProfile(targetId)
+        }}
+      >
+        {pendingDeleteProfile && (
+          <div className="rounded-[14px] px-3.5 py-2.5" style={{ backgroundColor: 'var(--hb-block)' }}>
+            <div className="text-[13.5px] font-semibold truncate">
+              {displayProfileName(pendingDeleteProfile)}
+            </div>
+            <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--hb-text-muted)' }}>
+              {strings.routingProfileRuleCount(ruleCountByProfile[pendingDeleteProfile.id] || 0)}
             </div>
           </div>
         )}
+      </PrismConfirmDialog>
+      <PrismDialog
+        open={appPickerOpen}
+        title={strings.rulePickerTitle}
+        onClose={() => setAppPickerOpen(false)}
+        widthClass="max-w-md"
+      >
+        <div className="space-y-3">
+          <PrismSearchBar
+            value={appPickerQuery}
+            onChange={setAppPickerQuery}
+            placeholder={strings.searchPlaceholder}
+            surface="block"
+            className="w-full"
+          />
+          <div className="max-h-[340px] overflow-y-auto space-y-1.5 pr-0.5">
+            {pickableApps.length === 0 ? (
+              <div className="py-10 text-center text-[12.5px]" style={{ color: 'var(--hb-text-muted)' }}>
+                {strings.searchPlaceholder}
+              </div>
+            ) : (
+              pickableApps.map((item) => {
+                const selected = selectedProcLower.has(item.exe.toLowerCase())
+                return (
+                  <button
+                    key={item.exe.toLowerCase()}
+                    type="button"
+                    onClick={() => togglePickedProcess(item.exe)}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[13px] text-left cursor-pointer transition-colors"
+                    style={{
+                      backgroundColor: selected ? 'rgba(var(--hb-primary-rgb), 0.14)' : 'var(--hb-block)'
+                    }}
+                  >
+                    <div
+                      className="h-7 w-7 rounded-[8px] shrink-0 flex items-center justify-center overflow-hidden"
+                      style={{ backgroundColor: 'var(--hb-card)' }}
+                    >
+                      {item.iconData ? (
+                        <img src={item.iconData} alt="" className="h-5 w-5 object-contain" />
+                      ) : (
+                        <HacIcon glyph="Apps" size={14} color="var(--hb-text-muted)" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className="text-[12.5px] font-medium truncate"
+                        style={{ color: selected ? 'var(--hb-primary)' : 'var(--hb-text)' }}
+                      >
+                        {item.label}
+                      </div>
+                      <div className="text-[11px] hb-mono truncate" style={{ color: 'var(--hb-text-muted)' }}>
+                        {item.exe}
+                      </div>
+                    </div>
+                    {selected && <HacIcon glyph="Check" size={15} color="var(--hb-primary)" />}
+                  </button>
+                )
+              })
+            )}
+          </div>
+          <div className="flex justify-end pt-1">
+            <PrismPillButton size="sm" variant="primary" onClick={() => setAppPickerOpen(false)}>
+              {strings.done}
+            </PrismPillButton>
+          </div>
+        </div>
       </PrismDialog>
-      <OverridesDialog open={showOverrides} onClose={() => setShowOverrides(false)} />
     </PrismPageShell>
   )
 }

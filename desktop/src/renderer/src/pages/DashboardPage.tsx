@@ -1,5 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { CountryFlagSvg } from '@/components/CountryFlagSvg'
+import {
+  DesktopCompactBody,
+  DesktopFocusBody,
+  DesktopLandmarkBody,
+  DesktopStylePickerDialog,
+  loadDesktopDashboardStyle,
+  saveDesktopDashboardStyle,
+  type DesktopDashboardStyle,
+  type DesktopIntakeItem
+} from '@/components/DashboardStylesDesktop'
 import { buildDesktopPolicyModels } from '@/components/PolicyGroupsPanel'
 import { TrafficChart } from '@/components/TrafficChart'
 import { resolveStrings } from '@/i18n/strings'
@@ -8,9 +18,14 @@ import { PrismFluidGrid, PrismMasonryColumns, PrismPageShell } from '@/prism/Pri
 import {
   HeroPowerCapsule,
   PrismCard,
+  PrismDialog,
+  PrismHairlineDivider,
+  PrismPillButton,
   PrismPopoverMenu,
   PrismSegmentedControl,
   PrismSwitch,
+  PrismSwitchRow,
+  PrismTextField,
   PrismTooltip,
   PrismTopIconButton,
   PulsingStatusDot,
@@ -55,6 +70,27 @@ export const DashboardPage: React.FC = () => {
   const [ipRevealed, setIpRevealed] = useState(false)
   const [detailsExpanded, setDetailsExpanded] = useState(false)
   const [elapsedMs, setElapsedMs] = useState(0)
+  const [dashboardStyle, setDashboardStyle] = useState<DesktopDashboardStyle>(() => loadDesktopDashboardStyle())
+  const [stylePickerOpen, setStylePickerOpen] = useState(false)
+  const [systemDark, setSystemDark] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : false
+  )
+  const [localProxyOpen, setLocalProxyOpen] = useState(false)
+  const [proxyPortInput, setProxyPortInput] = useState('')
+  const [proxyAllowLan, setProxyAllowLan] = useState(false)
+  const [proxySaveError, setProxySaveError] = useState<string | null>(null)
+  const [proxySaving, setProxySaving] = useState(false)
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  const isDark =
+    settings?.themeMode === 'DARK' || (settings?.themeMode === 'SYSTEM' && systemDark)
 
   useEffect(() => {
     setDashboardVisible(true)
@@ -261,11 +297,239 @@ export const DashboardPage: React.FC = () => {
         .join(', ')
     : ''
 
+  const openLocalProxyDialog = () => {
+    setProxyPortInput(String(settings?.mixedPort || 2080))
+    setProxyAllowLan(Boolean(settings?.allowLan))
+    setProxySaveError(null)
+    setLocalProxyOpen(true)
+  }
+
+  const handleSelectStyle = (next: DesktopDashboardStyle) => {
+    setDashboardStyle(next)
+    saveDesktopDashboardStyle(next)
+  }
+
+  const intakeItems: DesktopIntakeItem[] = [
+    {
+      id: 'sys_proxy',
+      glyph: 'LocalProxy',
+      title: strings.systemProxy,
+      active: isRunning && Boolean(settings?.systemProxyEnabled),
+      armed: !isRunning && Boolean(settings?.systemProxyEnabled),
+      checked: Boolean(settings?.systemProxyEnabled),
+      badge: !isRunning && settings?.systemProxyEnabled ? (isEnglish ? 'Standby' : '待机') : undefined,
+      onChange: (v) => void handleToggleSysProxy(v)
+    },
+    ...(isWindows
+      ? [
+          {
+            id: 'win_bridge',
+            glyph: 'Apps' as const,
+            title: strings.winBridgeShort,
+            active: winBridgeActuallyActive,
+            armed: !isRunning && !winBridgeDegraded && Boolean(settings?.winBridgeEnabled),
+            checked: isRunning ? Boolean(settings?.winBridgeEnabled) : false,
+            statusTone: (winBridgeRuntimeState === 'FAILED'
+              ? 'danger'
+              : winBridgeRuntimeState === 'WAITING_NETWORK' || winBridgeRuntimeState === 'RECOVERING'
+                ? 'warning'
+                : 'normal') as 'normal' | 'warning' | 'danger',
+            badge: winBridgeStatusTag
+              ? winBridgeStatusTag
+              : winBridgeTotal > 0
+                ? `${strings.outboundProxy} ${winBridgeTotal}`
+                : !isRunning && settings?.winBridgeEnabled
+                  ? strings.winBridgeStandbyTag
+                  : undefined,
+            badgeColor:
+              winBridgeRuntimeState === 'FAILED'
+                ? 'var(--hb-red)'
+                : winBridgeRuntimeState === 'WAITING_NETWORK' || winBridgeRuntimeState === 'RECOVERING'
+                  ? 'var(--hb-amber)'
+                  : winBridgeActuallyActive
+                    ? 'var(--hb-primary)'
+                    : undefined,
+            onLabelClick: () => openSubPage('win_bridge'),
+            onChange: (v: boolean) => void handleToggleWinBridge(v)
+          }
+        ]
+      : []),
+    {
+      id: 'tun',
+      glyph: 'Bolt',
+      title: strings.tunMode,
+      active: isRunning && Boolean(settings?.tunEnabled),
+      armed: !isRunning && Boolean(settings?.tunEnabled),
+      checked: Boolean(settings?.tunEnabled),
+      badge:
+        privilege && !privilege.tunReady
+          ? strings.tunNeedAuthTag
+          : settings?.perAppEnabled && tunPerAppTotal > 0
+            ? settings.perAppBypassMode
+              ? `${strings.outboundDirect} ${tunPerAppTotal}`
+              : `${strings.outboundProxy} ${tunPerAppTotal}`
+            : !isRunning && settings?.tunEnabled
+              ? isEnglish
+                ? 'Standby'
+                : '待机'
+              : undefined,
+      badgeColor:
+        privilege && !privilege.tunReady
+          ? 'var(--hb-amber)'
+          : isRunning && settings?.tunEnabled
+            ? 'var(--hb-primary)'
+            : undefined,
+      onLabelClick: () => openSubPage('app_proxy'),
+      onChange: (v) => void handleToggleTun(v)
+    }
+  ]
+
+  const intakeStripNode = (
+    <PrismFluidGrid minItemWidth={205} maxCols={isWindows ? 3 : 2} gap={12}>
+      <IntakeSwitchTile
+        glyph="LocalProxy"
+        title={strings.systemProxy}
+        active={isRunning && Boolean(settings?.systemProxyEnabled)}
+        armed={!isRunning && Boolean(settings?.systemProxyEnabled)}
+        badge={!isRunning && settings?.systemProxyEnabled ? (isEnglish ? 'Standby' : '待机') : undefined}
+        onChange={(v) => void handleToggleSysProxy(v)}
+      />
+      {isWindows && (
+        <IntakeSwitchTile
+          glyph="Apps"
+          title={strings.winBridgeShort}
+          active={winBridgeActuallyActive}
+          switchChecked={isRunning ? Boolean(settings?.winBridgeEnabled) : false}
+          statusTone={
+            winBridgeRuntimeState === 'FAILED'
+              ? 'danger'
+              : winBridgeRuntimeState === 'WAITING_NETWORK' || winBridgeRuntimeState === 'RECOVERING'
+                ? 'warning'
+                : 'normal'
+          }
+          armed={!isRunning && !winBridgeDegraded && Boolean(settings?.winBridgeEnabled)}
+          badge={
+            winBridgeStatusTag
+              ? winBridgeStatusTag
+              : winBridgeTotal > 0
+                ? `${strings.outboundProxy} ${winBridgeTotal}`
+                : !isRunning && settings?.winBridgeEnabled
+                  ? strings.winBridgeStandbyTag
+                  : undefined
+          }
+          badgeColor={
+            winBridgeRuntimeState === 'FAILED'
+              ? 'var(--hb-red)'
+              : winBridgeRuntimeState === 'WAITING_NETWORK' || winBridgeRuntimeState === 'RECOVERING'
+                ? 'var(--hb-amber)'
+                : winBridgeActuallyActive
+                  ? 'var(--hb-primary)'
+                  : undefined
+          }
+          onLabelClick={() => openSubPage('win_bridge')}
+          onChange={(v) => void handleToggleWinBridge(v)}
+        />
+      )}
+      <IntakeSwitchTile
+        glyph="Bolt"
+        title={strings.tunMode}
+        active={isRunning && Boolean(settings?.tunEnabled)}
+        armed={!isRunning && Boolean(settings?.tunEnabled)}
+        badge={
+          privilege && !privilege.tunReady
+            ? strings.tunNeedAuthTag
+            : settings?.perAppEnabled && tunPerAppTotal > 0
+              ? settings.perAppBypassMode
+                ? `${strings.outboundDirect} ${tunPerAppTotal}`
+                : `${strings.outboundProxy} ${tunPerAppTotal}`
+              : !isRunning && settings?.tunEnabled
+                ? isEnglish
+                  ? 'Standby'
+                  : '待机'
+                : undefined
+        }
+        badgeColor={
+          privilege && !privilege.tunReady
+            ? 'var(--hb-amber)'
+            : isRunning && settings?.tunEnabled
+              ? 'var(--hb-primary)'
+              : undefined
+        }
+        onLabelClick={() => openSubPage('app_proxy')}
+        onChange={(v) => void handleToggleTun(v)}
+      />
+    </PrismFluidGrid>
+  )
+
+  const sharedStyleProps = {
+    strings,
+    isDark,
+    isEnglish,
+    settings,
+    stats,
+    history,
+    isRunning,
+    isTransitioning,
+    isDirectMode,
+    isPolicyMode,
+    dotColor,
+    statusText,
+    elapsedMs,
+    intakeSummary,
+    intakeItems,
+    selectedProfile,
+    activePolicyGroup: activeEgressGroup || primaryPolicy,
+    policyModels,
+    testingIds,
+    testingGroupTags,
+    egressIp,
+    egressLoading,
+    ipRevealed,
+    detailsExpanded,
+    typeLabel,
+    qMeta,
+    orgSummary,
+    locationText,
+    onToggleCore: () => void toggleCore(),
+    onSelectOutboundMode: (mode: OutboundMode) => void updateSettings({ outboundMode: mode }, true),
+    onOpenProxies: () => {
+      if (activeGroupId > 0) setViewingGroupId(activeGroupId)
+      setTab('proxies')
+    },
+    onOpenPolicyGroup: (tag: string) => {
+      setFocusedPolicyGroupTag(tag)
+      setTab('proxies')
+    },
+    onSwitchPolicyGroup: (tag: string) => setEgressTargetGroupTag(tag),
+    onTestSelected: () => {
+      const grp = activeEgressGroup || primaryPolicy
+      if (isPolicyMode && grp) {
+        if (isRunning) void testPolicyGroup(grp.tag)
+      } else if (selectedProfile) {
+        void testProfiles([selectedProfile.id])
+      }
+    },
+    onToggleIpReveal: () => setIpRevealed((v) => !v),
+    onToggleDetailsExpanded: () => setDetailsExpanded((v) => !v),
+    onRefreshEgressIp: () => void inspectEgressIp({ force: true }),
+    onCopyIp: (ip: string) => {
+      void window.hacbox.writeClipboard(ip).then(() => toast(strings.copied, 'success'))
+    },
+    onOpenTrafficStats: () => openSubPage('traffic_stats'),
+    onOpenConnections: () => openSubPage('connections'),
+    onOpenLocalProxy: openLocalProxyDialog
+  }
+
   return (
     <PrismPageShell
       title={strings.navDashboard}
       actions={
         <div className="flex items-center gap-2">
+          <PrismTopIconButton
+            glyph="Layout"
+            title={strings.dashboardStyleTitle}
+            onClick={() => setStylePickerOpen(true)}
+          />
           <PrismTopIconButton glyph="Help" title={strings.usageGuideTip} onClick={openGuide} />
           <PrismTopIconButton
             glyph="Settings"
@@ -309,6 +573,12 @@ export const DashboardPage: React.FC = () => {
             </div>
           )}
 
+        {dashboardStyle === 'LANDMARK' && <DesktopLandmarkBody {...sharedStyleProps} />}
+        {dashboardStyle === 'FOCUS' && <DesktopFocusBody {...sharedStyleProps} />}
+        {dashboardStyle === 'COMPACT' && <DesktopCompactBody {...sharedStyleProps} />}
+
+        {dashboardStyle === 'CLASSIC' && (
+          <>
         {/* Top Row: Adaptive 7:5 Bento -> 1-col stack on compact windows */}
         <PrismMasonryColumns
           breakpoint={740}
@@ -803,35 +1073,167 @@ export const DashboardPage: React.FC = () => {
           <TrafficChart history={history} height={124} />
         </PrismCard>
 
-        {/* Adaptive 2 -> 4-column Telemetry Tiles */}
+        {/* Adaptive 2 -> 4-column Telemetry Tiles (quiet 2-level typography, zero small-text clutter) */}
         <PrismFluidGrid minItemWidth={185} maxCols={4} gap={14}>
           <MetricTile
             glyph="Traffic"
             title={strings.sessionTraffic}
-            primary={`↓ ${formatBytes(stats.downlinkTotal)}`}
-            secondary={`↑ ${formatBytes(stats.uplinkTotal)}`}
+            primary={formatBytes(stats.downlinkTotal + stats.uplinkTotal)}
+            onClick={() => openSubPage('traffic_stats')}
           />
           <MetricTile
             glyph="Connections"
             title={strings.activeConnections}
             primary={`${stats.activeConnections}`}
-            secondary={strings.tapToInspect}
             onClick={() => openSubPage('connections')}
           />
           <MetricTile
             glyph="Memory"
             title={strings.coreMemory}
             primary={stats.memoryBytes > 0 ? formatBytes(stats.memoryBytes) : '--'}
-            secondary={stats.goroutines > 0 ? `${stats.goroutines} ${strings.goroutinesSuffix}` : strings.coreIdle}
           />
           <MetricTile
             glyph="LocalProxy"
             title={strings.localProxy}
             primary={`:${settings?.mixedPort || 2080}`}
-            secondary={settings?.allowLan ? strings.lanExposed : strings.localOnly}
+            inlineTag={settings?.allowLan ? 'LAN' : undefined}
+            onClick={openLocalProxyDialog}
           />
         </PrismFluidGrid>
+          </>
+        )}
       </div>
+
+      <DesktopStylePickerDialog
+        open={stylePickerOpen}
+        currentStyle={dashboardStyle}
+        isDark={isDark}
+        strings={strings}
+        onSelect={handleSelectStyle}
+        onClose={() => setStylePickerOpen(false)}
+      />
+
+      {/* Quick Local Proxy Settings Dialog */}
+      <PrismDialog
+        open={localProxyOpen}
+        title={strings.localProxyDialogTitle}
+        onClose={() => {
+          if (!proxySaving) setLocalProxyOpen(false)
+        }}
+        widthClass="max-w-md"
+      >
+        {(() => {
+          const trimmed = proxyPortInput.trim()
+          const parsedPort = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN
+          const validPort = Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535
+          const api = settings?.externalController
+          const hasControllerConflict =
+            validPort &&
+            Boolean(
+              (api?.enabled && parsedPort === api.port) || (api?.native?.enabled && parsedPort === api.native.port)
+            )
+          const inlineError = !validPort
+            ? strings.controllerPortError
+            : hasControllerConflict
+              ? strings.controllerConflict
+              : proxySaveError
+          const displayPort = validPort ? parsedPort : settings?.mixedPort || 2080
+          const copyUrl = async (url: string) => {
+            await window.hacbox.writeClipboard(url)
+            toast(strings.copied, 'success')
+          }
+
+          return (
+            <form
+              className="space-y-4"
+              onSubmit={async (e) => {
+                e.preventDefault()
+                if (!validPort || hasControllerConflict || proxySaving) return
+                setProxySaving(true)
+                setProxySaveError(null)
+                const res = await updateSettings({ mixedPort: parsedPort, allowLan: proxyAllowLan }, true)
+                setProxySaving(false)
+                if (res.ok) {
+                  setLocalProxyOpen(false)
+                  toast(strings.localProxySaved, 'success')
+                } else {
+                  setProxySaveError(res.error || strings.controllerBusy)
+                }
+              }}
+            >
+              <PrismTextField
+                label={strings.mixedPortLabel}
+                value={proxyPortInput}
+                mono
+                type="number"
+                placeholder="2080"
+                onChange={(v) => {
+                  setProxyPortInput(v)
+                  setProxySaveError(null)
+                }}
+              />
+
+              <div className="rounded-[18px] overflow-hidden" style={{ backgroundColor: 'var(--hb-block)' }}>
+                <PrismSwitchRow
+                  title={strings.allowLanLabel}
+                  checked={proxyAllowLan}
+                  onChange={(v) => {
+                    setProxyAllowLan(v)
+                    setProxySaveError(null)
+                  }}
+                />
+                <PrismHairlineDivider startIndent={18} />
+                <button
+                  type="button"
+                  onClick={() => void copyUrl(`http://127.0.0.1:${displayPort}`)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer hover:bg-black/[0.03] dark:hover:bg-white/[0.03] transition-colors"
+                >
+                  <span className="text-[13.5px]">HTTP</span>
+                  <span className="flex items-center gap-1.5 text-[12.5px] hb-mono" style={{ color: 'var(--hb-text-muted)' }}>
+                    127.0.0.1:{displayPort}
+                    <HacIcon glyph="Copy" size={13} color="var(--hb-text-faint)" />
+                  </span>
+                </button>
+                <PrismHairlineDivider startIndent={18} />
+                <button
+                  type="button"
+                  onClick={() => void copyUrl(`socks5://127.0.0.1:${displayPort}`)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer hover:bg-black/[0.03] dark:hover:bg-white/[0.03] transition-colors"
+                >
+                  <span className="text-[13.5px]">SOCKS5</span>
+                  <span className="flex items-center gap-1.5 text-[12.5px] hb-mono" style={{ color: 'var(--hb-text-muted)' }}>
+                    127.0.0.1:{displayPort}
+                    <HacIcon glyph="Copy" size={13} color="var(--hb-text-faint)" />
+                  </span>
+                </button>
+              </div>
+
+              {inlineError && (
+                <div role="alert" className="text-[12.5px] pl-1" style={{ color: 'var(--hb-red)' }}>
+                  {inlineError}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <PrismPillButton
+                  variant="ghost"
+                  disabled={proxySaving}
+                  onClick={() => setLocalProxyOpen(false)}
+                >
+                  {strings.cancel}
+                </PrismPillButton>
+                <PrismPillButton
+                  type="submit"
+                  variant="primary"
+                  disabled={!validPort || hasControllerConflict || proxySaving}
+                >
+                  {strings.save}
+                </PrismPillButton>
+              </div>
+            </form>
+          )
+        })()}
+      </PrismDialog>
     </PrismPageShell>
   )
 }
@@ -848,6 +1250,7 @@ const DetailLine: React.FC<{ label: string; value: string; mono?: boolean }> = (
 const IntakeSwitchTile: React.FC<{
   glyph: 'LocalProxy' | 'Apps' | 'Bolt'
   title: string
+  tonal?: boolean
   active: boolean
   switchChecked?: boolean
   statusTone?: 'normal' | 'warning' | 'danger'
@@ -856,7 +1259,7 @@ const IntakeSwitchTile: React.FC<{
   badgeColor?: string
   onLabelClick?: () => void
   onChange: (next: boolean) => void
-}> = ({ glyph, title, active, switchChecked, statusTone = 'normal', armed, badge, badgeColor, onLabelClick, onChange }) => {
+}> = ({ glyph, title, tonal = false, active, switchChecked, statusTone = 'normal', armed, badge, badgeColor, onLabelClick, onChange }) => {
   const iconBg =
     statusTone === 'danger'
       ? 'rgba(255, 59, 48, 0.14)'
@@ -864,7 +1267,9 @@ const IntakeSwitchTile: React.FC<{
         ? 'rgba(245, 158, 11, 0.16)'
         : active
           ? 'rgba(var(--hb-primary-rgb), 0.13)'
-          : 'var(--hb-block)'
+          : tonal
+            ? 'var(--hb-card)'
+            : 'var(--hb-block)'
   const iconColor =
     statusTone === 'danger'
       ? 'var(--hb-red)'
@@ -873,30 +1278,40 @@ const IntakeSwitchTile: React.FC<{
         : active
           ? 'var(--hb-primary)'
           : 'var(--hb-text-muted)'
+  const inner = (
+    <div className="flex items-center justify-between gap-2.5" style={{ opacity: !active && armed ? 0.78 : 1 }}>
+      <div
+        onClick={onLabelClick}
+        className={`flex items-center gap-2.5 min-w-0 flex-1 ${
+          onLabelClick ? 'cursor-pointer hover:opacity-80 transition-opacity' : ''
+        }`}
+      >
+        <div
+          className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0 transition-colors"
+          style={{
+            backgroundColor: iconBg,
+            color: iconColor
+          }}
+        >
+          <HacIcon glyph={glyph} size={16} />
+        </div>
+        <span className="text-[13.5px] font-semibold truncate">{title}</span>
+        {badge && <TinyTagPill text={badge} accentColor={badgeColor} />}
+        {onLabelClick && <HacIcon glyph="ChevronRight" size={12} color="var(--hb-text-faint)" className="shrink-0" />}
+      </div>
+      <PrismSwitch checked={switchChecked ?? active} onChange={onChange} />
+    </div>
+  )
+  if (tonal) {
+    return (
+      <div className="px-3.5 py-2.5 rounded-[18px]" style={{ backgroundColor: 'var(--hb-block)' }}>
+        {inner}
+      </div>
+    )
+  }
   return (
     <PrismCard padding="px-4 py-3" radius={22}>
-      <div className="flex items-center justify-between gap-2.5" style={{ opacity: !active && armed ? 0.78 : 1 }}>
-        <div
-          onClick={onLabelClick}
-          className={`flex items-center gap-2.5 min-w-0 flex-1 ${
-            onLabelClick ? 'cursor-pointer hover:opacity-80 transition-opacity' : ''
-          }`}
-        >
-          <div
-            className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0 transition-colors"
-            style={{
-              backgroundColor: iconBg,
-              color: iconColor
-            }}
-          >
-            <HacIcon glyph={glyph} size={16} />
-          </div>
-          <span className="text-[13.5px] font-semibold truncate">{title}</span>
-          {badge && <TinyTagPill text={badge} accentColor={badgeColor} />}
-          {onLabelClick && <HacIcon glyph="ChevronRight" size={12} color="var(--hb-text-faint)" className="shrink-0" />}
-        </div>
-        <PrismSwitch checked={switchChecked ?? active} onChange={onChange} />
-      </div>
+      {inner}
     </PrismCard>
   )
 }
@@ -905,19 +1320,22 @@ const MetricTile: React.FC<{
   glyph: 'Traffic' | 'Connections' | 'Memory' | 'LocalProxy'
   title: string
   primary: string
-  secondary: string
+  inlineTag?: string
   onClick?: () => void
-}> = ({ glyph, title, primary, secondary, onClick }) => (
-  <PrismCard padding="p-4" radius={24} onClick={onClick}>
-    <div className="flex items-center gap-1.5">
-      <HacIcon glyph={glyph} size={15} color="var(--hb-text-muted)" />
-      <span className="text-[12px] font-medium" style={{ color: 'var(--hb-text-muted)' }}>
-        {title}
-      </span>
+}> = ({ glyph, title, primary, inlineTag, onClick }) => (
+  <PrismCard padding="px-4 py-3.5" radius={22} onClick={onClick}>
+    <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center gap-1.5 min-w-0">
+        <HacIcon glyph={glyph} size={15} color="var(--hb-text-muted)" />
+        <span className="text-[12px] font-medium truncate" style={{ color: 'var(--hb-text-muted)' }}>
+          {title}
+        </span>
+      </div>
+      {onClick && <HacIcon glyph="ChevronRight" size={12} color="var(--hb-text-faint)" className="shrink-0" />}
     </div>
-    <div className="mt-2.5 text-[18px] font-semibold hb-mono truncate">{primary}</div>
-    <div className="mt-0.5 text-[11px] truncate" style={{ color: 'var(--hb-text-muted)' }}>
-      {secondary}
+    <div className="mt-2.5 flex items-center gap-1.5 min-w-0">
+      <span className="text-[20px] font-semibold hb-mono truncate">{primary}</span>
+      {inlineTag && <TinyTagPill text={inlineTag} accentColor="var(--hb-primary)" />}
     </div>
   </PrismCard>
 )

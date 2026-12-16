@@ -1350,7 +1350,8 @@ func (st *compilerState) compilePolicyGroup(
 				break
 			}
 		}
-		isScopedOrFiltered := skipped || pg.OriginGroupID > 0 ||
+		_, selectedNode := parseNodeRefOrTag(pg.Selected)
+		isScopedOrFiltered := selectedNode || skipped || pg.OriginGroupID > 0 ||
 			hasPositiveSource ||
 			strings.TrimSpace(pg.IncludeRegex) != "" ||
 			(strings.TrimSpace(pg.ExcludeRegex) != "" && pg.ExcludeRegex != DefaultInfoExcludeRegex)
@@ -1442,6 +1443,17 @@ func (st *compilerState) compilePolicyGroup(
 
 	default: // selector
 		defaultTag := st.resolveRefToTag(pg.Selected, memberTags)
+		if _, wasNodeRef := parseNodeRefOrTag(pg.Selected); defaultTag == "" && wasNodeRef {
+			defaultTag = st.pickFallbackProxyMember(memberTags)
+			if defaultTag == "" {
+				// An empty default selects the first member, which may be direct.
+				// Keep the saved node reference so a later refresh can restore it.
+				st.needsBlock = true
+				addMember("block")
+				defaultTag = "block"
+				st.warnings = append(st.warnings, fmt.Sprintf("group %q lost its selected node and has no replacement, defaulted to block", pg.Tag))
+			}
+		}
 		obj := map[string]any{
 			"type":      GroupTypeSelector,
 			"tag":       pg.Tag,
@@ -1461,6 +1473,26 @@ func (st *compilerState) compilePolicyGroup(
 	st.compiledGroupMembers[key] = append([]string(nil), memberTags...)
 	*order = append(*order, pg.Tag)
 	return nil
+}
+
+// pickFallbackProxyMember selects a valid proxy node member when a selector's explicitly
+// persisted node:<id> is no longer present in allowed (e.g., deleted or filtered out),
+// preventing sing-box from silently falling back to a leading "direct" member.
+func (st *compilerState) pickFallbackProxyMember(allowed []string) string {
+	if st.req.ActiveProfileID > 0 {
+		activeTag := NodeTag(st.req.ActiveProfileID)
+		for _, m := range allowed {
+			if m == activeTag {
+				return activeTag
+			}
+		}
+	}
+	for _, m := range allowed {
+		if _, isNode := ParseProfileIDFromTag(m); isNode {
+			return m
+		}
+	}
+	return ""
 }
 
 func (st *compilerState) resolveRefToTag(ref string, allowed []string) string {
@@ -1679,8 +1711,7 @@ func (st *compilerState) resolveOrCompileDetourRef(ref string, ownerGroupID int6
 
 // compileGroupFallbackNode resolves a policy group entry hop to its selected (or first) leaf profile
 // when compiling outside multi-group mode (e.g. single-node connection, standalone URLTest, or
-// cross-subscription routing rule/chain detour). Stale selections no longer present in the group's
-// effective member set are ignored.
+// cross-subscription routing rule/chain detour). A lost node still requires a proxy entry hop.
 func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []string) (string, error) {
 	key := pgStackKey(pg)
 	if idx := indexOf(stack, key); idx >= 0 {
@@ -1815,11 +1846,18 @@ func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []s
 		}
 	}
 
-	// 4. Otherwise pick the first resolvable explicit member, then first non-cyclic dynamic member.
+	// A direct detour omits the entry hop entirely. Only a concrete node can
+	// replace a saved node when this group has no live selector.
+	_, selectedNode := parseNodeRefOrTag(pg.Selected)
 	for _, ref := range explicitCandidates {
-		if tag, err := st.resolveOrCompileDetourRef(ref, pg.OriginGroupID, nextStack); err == nil {
-			return tag, nil
+		tag, err := st.resolveOrCompileDetourRef(ref, pg.OriginGroupID, nextStack)
+		if err != nil {
+			continue
 		}
+		if _, isNode := ParseProfileIDFromTag(tag); selectedNode && !isNode {
+			continue
+		}
+		return tag, nil
 	}
 	for _, p := range dynamicCandidates {
 		if CompatibilityError(p.Config) != nil {
@@ -2775,6 +2813,7 @@ func parseNodeRef(ref string) (int64, bool) {
 }
 
 func parseNodeRefOrTag(ref string) (int64, bool) {
+	ref = strings.TrimSpace(ref)
 	if id, ok := parseNodeRef(ref); ok {
 		return id, true
 	}

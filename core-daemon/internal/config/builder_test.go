@@ -505,3 +505,120 @@ func TestBatchUrlTestMixedDnsTagIsolationAndOrderIndependence(t *testing.T) {
 		}
 	}
 }
+
+func TestMissingNonDirectRuleSetFailsClosedUnderDirectFallback(t *testing.T) {
+	s := model.DefaultAppSettings()
+	s.OutboundMode = "RULE"
+	s.ResolvedDefaultOutbound = "direct"
+	p := model.ProxyProfile{
+		ID:       1,
+		GroupID:  1,
+		Name:     "Demo",
+		Protocol: model.ProtocolSOCKS5,
+		Config:   model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "198.51.100.10", ServerPort: 1080},
+	}
+	rules := []model.RoutingRule{
+		{Name: "Office Proxy", Enabled: true, RuleSets: "office", ProcessNames: "demo.exe", Outbound: "proxy"},
+	}
+	if _, err := config.BuildRuntimeConfigWithScopedTopology(1, []model.ProxyProfile{p}, nil, nil, s, rules, nil, ""); err == nil {
+		t.Fatal("expected missing non-direct rule-set under direct fallback to fail closed")
+	}
+	if _, err := config.BuildRuntimeConfig(p.Config, s, rules, nil, ""); err == nil {
+		t.Fatal("expected BuildRuntimeConfig to reject missing non-direct rule-set under direct fallback")
+	}
+
+	// Even with final=proxy, a missing proxy rule-set before a lower-priority direct rule must fail closed.
+	s.ResolvedDefaultOutbound = "proxy"
+	mixedRules := []model.RoutingRule{
+		{Name: "Office Proxy", Enabled: true, RuleSets: "office", ProcessNames: "demo.exe", Outbound: "proxy"},
+		{Name: "Rest of App Direct", Enabled: true, ProcessNames: "demo.exe", Outbound: "direct"},
+	}
+	if _, err := config.BuildRuntimeConfigWithScopedTopology(1, []model.ProxyProfile{p}, nil, nil, s, mixedRules, nil, ""); err == nil {
+		t.Fatal("expected missing proxy rule-set before lower-priority direct rule to fail closed under final=proxy")
+	}
+
+	// Disjoint later rules (e.g. TCP missing rule-set vs UDP direct, or disjoint ports/processes) must NOT be over-rejected.
+	disjointNetRules := []model.RoutingRule{
+		{Name: "Office TCP Proxy", Enabled: true, RuleSets: "office", Network: "tcp", Outbound: "proxy"},
+		{Name: "UDP Direct", Enabled: true, Network: "udp", Outbound: "direct"},
+	}
+	if _, err := config.BuildRuntimeConfigWithScopedTopology(1, []model.ProxyProfile{p}, nil, nil, s, disjointNetRules, nil, ""); err != nil {
+		t.Fatalf("expected disjoint TCP/UDP rules to succeed under final=proxy, got %v", err)
+	}
+	if _, err := config.BuildRuntimeConfig(p.Config, s, disjointNetRules, nil, ""); err != nil {
+		t.Fatalf("expected BuildRuntimeConfig disjoint TCP/UDP rules to succeed, got %v", err)
+	}
+	overlapNetRules := []model.RoutingRule{
+		{Name: "Office TCP Proxy", Enabled: true, RuleSets: "office", Network: "tcp", Outbound: "proxy"},
+		{Name: "TCP Direct", Enabled: true, Network: "tcp", Outbound: "direct"},
+	}
+	if _, err := config.BuildRuntimeConfigWithScopedTopology(1, []model.ProxyProfile{p}, nil, nil, s, overlapNetRules, nil, ""); err == nil {
+		t.Fatal("expected overlapping TCP direct rule to reject missing TCP proxy rule-set")
+	}
+
+	disjointPortRules := []model.RoutingRule{
+		{Name: "Office 443 Proxy", Enabled: true, RuleSets: "office", Ports: "443", Outbound: "proxy"},
+		{Name: "DNS 53 Direct", Enabled: true, Ports: "53", Outbound: "direct"},
+	}
+	if _, err := config.BuildRuntimeConfig(p.Config, s, disjointPortRules, nil, ""); err != nil {
+		t.Fatalf("expected disjoint port rules to succeed under final=proxy, got %v", err)
+	}
+
+	// Android-only package+domain rules synced to desktop must be skipped rather than broadened across all processes.
+	androidOnlyRule := []model.RoutingRule{
+		{Name: "Android App Direct", Enabled: true, Packages: "com.example.app", Domains: "android-only.example.org", Outbound: "direct"},
+	}
+	outJSON, err := config.BuildRuntimeConfig(p.Config, s, androidOnlyRule, nil, "")
+	if err != nil {
+		t.Fatalf("build config with android-only package rule: %v", err)
+	}
+	if strings.Contains(outJSON, "android-only.example.org") {
+		t.Fatalf("expected Android-only package+domain rule not to be broadened on desktop: %s", outJSON)
+	}
+
+	// A package/process-scoped UDP:443 block rule must never expand into a global QUIC block in GLOBAL mode.
+	globalSettings := s
+	globalSettings.OutboundMode = "GLOBAL"
+	scopedQuic := []model.RoutingRule{
+		{Name: "Single App QUIC", Enabled: true, Packages: "com.example.mobile", Network: "udp", Ports: "443", Outbound: "block"},
+	}
+	singleGlobal, err := config.BuildRuntimeConfig(p.Config, globalSettings, scopedQuic, nil, "")
+	if err != nil {
+		t.Fatalf("build GLOBAL single config: %v", err)
+	}
+	if strings.Contains(singleGlobal, `"action": "reject"`) {
+		t.Fatalf("scoped UDP:443 rule must not emit global QUIC reject in single GLOBAL mode: %s", singleGlobal)
+	}
+	topoGlobal, err := config.BuildRuntimeConfigWithScopedTopology(1, []model.ProxyProfile{p}, nil, nil, globalSettings, scopedQuic, nil, "")
+	if err != nil {
+		t.Fatalf("build GLOBAL topology config: %v", err)
+	}
+	if strings.Contains(topoGlobal.ConfigJSON, `"action": "reject"`) {
+		t.Fatalf("scoped UDP:443 rule must not emit global QUIC reject in topology GLOBAL mode: %s", topoGlobal.ConfigJSON)
+	}
+
+	// PrimarySelectorContainsNode must resolve sourceGroupIds=-1 and explicit source lists identically to topology.Compile.
+	p2 := model.ProxyProfile{
+		ID:       2,
+		GroupID:  2,
+		Name:     "Sub2 Node",
+		Protocol: model.ProtocolSOCKS5,
+		Config:   model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "198.51.100.20", ServerPort: 1080},
+	}
+	pgSettings := s
+	pgSettings.PolicyGroupsEnabled = true
+	activeSourcePG := []model.PolicyGroup{
+		{ID: 1, Tag: "Main", Type: "selector", Selected: "direct", MemberRefs: []string{"direct"}, SourceGroupIds: []int64{-1}, IncludeAllNodes: true},
+	}
+	tag, ok, err := config.PrimarySelectorContainsNode(2, 2, []model.ProxyProfile{p, p2}, activeSourcePG, activeSourcePG, pgSettings, 2)
+	if err != nil || !ok || tag != "Main" {
+		t.Fatalf("expected active-source (-1) selector to contain node 2, got tag=%q ok=%v err=%v", tag, ok, err)
+	}
+	explicitSourcePG := []model.PolicyGroup{
+		{ID: 1, Tag: "Both", Type: "selector", Selected: "node:1", SourceGroupIds: []int64{1, 2}, IncludeAllNodes: false},
+	}
+	tag, ok, err = config.PrimarySelectorContainsNode(2, 2, []model.ProxyProfile{p, p2}, explicitSourcePG, explicitSourcePG, pgSettings, 2)
+	if err != nil || !ok || tag != "Both" {
+		t.Fatalf("expected explicit-source selector (IncludeAllNodes=false) to contain node 2, got tag=%q ok=%v err=%v", tag, ok, err)
+	}
+}

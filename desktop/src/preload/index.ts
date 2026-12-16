@@ -56,7 +56,8 @@ const api = {
   },
 
   updateGetState: (): Promise<DesktopUpdateState> => ipcRenderer.invoke('hacbox:update:getState'),
-  updateCheck: (): Promise<DesktopUpdateState> => ipcRenderer.invoke('hacbox:update:check'),
+  updateCheck: (opts?: { silent?: boolean }): Promise<DesktopUpdateState> =>
+    ipcRenderer.invoke('hacbox:update:check', opts),
   updateDownload: (): Promise<DesktopUpdateState> => ipcRenderer.invoke('hacbox:update:download'),
   updatePause: (): Promise<DesktopUpdateState> => ipcRenderer.invoke('hacbox:update:pause'),
   updateCancel: (): Promise<DesktopUpdateState> => ipcRenderer.invoke('hacbox:update:cancel'),

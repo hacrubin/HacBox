@@ -37,12 +37,16 @@ type trackedConnection struct {
 	startTimeMs int64
 	upload      *atomic.Int64
 	download    *atomic.Int64
+	drainedUp   atomic.Int64
+	drainedDown atomic.Int64
 	closer      io.Closer
 }
 
 type TrafficTracker struct {
 	mu                 sync.RWMutex
 	active             map[string]*trackedConnection
+	pendingApp         map[string]*model.AppTrafficDelta
+	pendingDomain      map[string]*model.DomainTrafficDelta
 	closedProxyUpload  atomic.Int64
 	closedProxyDown    atomic.Int64
 	closedDirectUpload atomic.Int64
@@ -51,8 +55,40 @@ type TrafficTracker struct {
 
 func NewTrafficTracker() *TrafficTracker {
 	return &TrafficTracker{
-		active: make(map[string]*trackedConnection),
+		active:        make(map[string]*trackedConnection),
+		pendingApp:    make(map[string]*model.AppTrafficDelta),
+		pendingDomain: make(map[string]*model.DomainTrafficDelta),
 	}
+}
+
+func normalizeRootDomain(raw string) string {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if host == "" || strings.ContainsAny(host, ":/\\ ") {
+		return ""
+	}
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	for _, p := range parts {
+		if p == "" {
+			return ""
+		}
+	}
+	if len(parts) >= 3 {
+		last2 := parts[len(parts)-2] + "." + parts[len(parts)-1]
+		switch last2 {
+		case "co.uk", "org.uk", "ac.uk", "gov.uk",
+			"co.jp", "ne.jp", "or.jp", "ac.jp",
+			"com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+			"com.hk", "com.tw", "com.au", "co.kr", "com.sg", "com.br", "co.in":
+			return parts[len(parts)-3] + "." + last2
+		}
+	}
+	return parts[len(parts)-2] + "." + parts[len(parts)-1]
 }
 
 func (t *TrafficTracker) buildEntry(
@@ -123,10 +159,104 @@ func isDirectOutbound(tag string) bool {
 	return strings.EqualFold(tag, "direct")
 }
 
+func (t *TrafficTracker) recordEntryDeltaLocked(entry *trackedConnection) {
+	curUp := entry.upload.Load()
+	curDown := entry.download.Load()
+	prevUp := entry.drainedUp.Swap(curUp)
+	prevDown := entry.drainedDown.Swap(curDown)
+	upDelta := curUp - prevUp
+	downDelta := curDown - prevDown
+	if upDelta < 0 {
+		upDelta = 0
+	}
+	if downDelta < 0 {
+		downDelta = 0
+	}
+	if upDelta == 0 && downDelta == 0 {
+		return
+	}
+	key := strings.TrimSpace(entry.processName)
+	if key == "" && entry.process != "" {
+		key = filepath.Base(entry.process)
+	}
+	bucket, ok := t.pendingApp[key]
+	if !ok {
+		bucket = &model.AppTrafficDelta{
+			App:         key,
+			ProcessPath: entry.process,
+		}
+		t.pendingApp[key] = bucket
+	} else if bucket.ProcessPath == "" && entry.process != "" {
+		bucket.ProcessPath = entry.process
+	}
+	if entry.isDirect || isDirectOutbound(entry.outbound) {
+		bucket.DirectUp += upDelta
+		bucket.DirectDown += downDelta
+	} else {
+		bucket.ProxyUp += upDelta
+		bucket.ProxyDown += downDelta
+	}
+	if rootDom := normalizeRootDomain(entry.domain); rootDom != "" {
+		db, ok := t.pendingDomain[rootDom]
+		if !ok {
+			db = &model.DomainTrafficDelta{Domain: rootDom}
+			t.pendingDomain[rootDom] = db
+		}
+		if entry.isDirect || isDirectOutbound(entry.outbound) {
+			db.DirectUp += upDelta
+			db.DirectDown += downDelta
+		} else {
+			db.ProxyUp += upDelta
+			db.ProxyDown += downDelta
+		}
+	}
+}
+
+func (t *TrafficTracker) DrainDomainTrafficDeltas() []model.DomainTrafficDelta {
+	t.mu.Lock()
+	for _, entry := range t.active {
+		t.recordEntryDeltaLocked(entry)
+	}
+	if len(t.pendingDomain) == 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	out := make([]model.DomainTrafficDelta, 0, len(t.pendingDomain))
+	for _, d := range t.pendingDomain {
+		if d.ProxyUp > 0 || d.ProxyDown > 0 || d.DirectUp > 0 || d.DirectDown > 0 {
+			out = append(out, *d)
+		}
+	}
+	t.pendingDomain = make(map[string]*model.DomainTrafficDelta)
+	t.mu.Unlock()
+	return out
+}
+
+func (t *TrafficTracker) DrainAppTrafficDeltas() []model.AppTrafficDelta {
+	t.mu.Lock()
+	for _, entry := range t.active {
+		t.recordEntryDeltaLocked(entry)
+	}
+	if len(t.pendingApp) == 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	out := make([]model.AppTrafficDelta, 0, len(t.pendingApp))
+	for _, d := range t.pendingApp {
+		if d.ProxyUp > 0 || d.ProxyDown > 0 || d.DirectUp > 0 || d.DirectDown > 0 {
+			out = append(out, *d)
+		}
+	}
+	t.pendingApp = make(map[string]*model.AppTrafficDelta)
+	t.mu.Unlock()
+	return out
+}
+
 func (t *TrafficTracker) removeEntry(entry *trackedConnection) {
 	t.mu.Lock()
 	_, existed := t.active[entry.id]
 	if existed {
+		t.recordEntryDeltaLocked(entry)
 		delete(t.active, entry.id)
 	}
 	t.mu.Unlock()

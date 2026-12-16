@@ -3,6 +3,7 @@ import { resolveStrings } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { PrismPageShell, PrismToolbar } from '@/prism/PrismLayout'
 import {
+  PrismDialog,
   PrismGroupedCard,
   PrismHairlineDivider,
   PrismPillButton,
@@ -13,22 +14,121 @@ import {
 } from '@/prism/PrismKit'
 import { useAppStore } from '@/store/useAppStore'
 import { formatBytes } from '@/utils/format'
-import type { PerAppEntry, PerAppMatchMode } from '@shared/types'
+import type { ActiveConnection, PerAppEntry, PerAppMatchMode, RoutingRule } from '@shared/types'
+
+// Preserve exact normalized host instead of naively stripping to the last 2 labels
+// (which wrongly produces public/private suffixes like com.br, co.in, or github.io).
+function extractDomainSuffix(rawHost?: string): string {
+  const host = (rawHost || '').trim().replace(/\.+$/, '').toLowerCase()
+  if (!host || host.includes(':')) return ''
+  const parts = host.split('.').filter(Boolean)
+  if (parts.length < 2) return ''
+  if (parts.every((p) => /^\d+$/.test(p))) return ''
+  return host
+}
+
+function extractExeName(procName?: string, procPath?: string): string {
+  const raw = (procName || procPath || '').replace(/\\/g, '/').trim()
+  if (!raw) return ''
+  const idx = raw.lastIndexOf('/')
+  return idx >= 0 ? raw.slice(idx + 1) : raw
+}
 
 export const ConnectionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const settings = useAppStore((s) => s.settings)
+  const groups = useAppStore((s) => s.groups)
+  const profiles = useAppStore((s) => s.profiles)
+  const allRules = useAppStore((s) => s.rules)
+  const allPolicyGroups = useAppStore((s) => s.policyGroups)
   const connections = useAppStore((s) => s.connections)
   const refreshConnections = useAppStore((s) => s.refreshConnections)
   const clearConnections = useAppStore((s) => s.clearConnections)
   const closeConnection = useAppStore((s) => s.closeConnection)
   const closeAllConnections = useAppStore((s) => s.closeAllConnections)
+  const saveRule = useAppStore((s) => s.saveRule)
   const updateSettings = useAppStore((s) => s.updateSettings)
   const goBack = useAppStore((s) => s.goBack)
   const toast = useAppStore((s) => s.toast)
 
   const strings = resolveStrings(settings?.language || 'ZH_CN')
+  const stripEmojis = settings?.stripGroupEmojis !== false
   const [query, setQuery] = useState('')
   const [outboundFilter, setOutboundFilter] = useState<'all' | 'proxy' | 'direct'>('all')
+  const [routeTarget, setRouteTarget] = useState<ActiveConnection | null>(null)
+  const [routeByApp, setRouteByApp] = useState(true)
+  const [routeOutbound, setRouteOutbound] = useState('proxy')
+
+  const activeGroupId = useMemo(() => {
+    const sel = profiles.find((p) => p.id === settings?.selectedProfileId)
+    if (sel && groups.some((g) => g.id === sel.groupId)) return sel.groupId
+    if (settings?.selectedGroupId && groups.some((g) => g.id === settings.selectedGroupId)) return settings.selectedGroupId
+    return groups[0]?.id ?? 0
+  }, [groups, profiles, settings?.selectedProfileId, settings?.selectedGroupId])
+
+  const policyMode = Boolean(settings?.policyGroupsEnabled)
+  const activeGroup = groups.find((g) => g.id === activeGroupId) || null
+  const isFullSub = policyMode && activeGroup?.importMode === 'FULL_CONFIG'
+  const activeRuleOriginId = useMemo(() => {
+    if (isFullSub && activeGroup && allRules.some((r) => (r.originGroupId || 0) === activeGroup.id)) {
+      return activeGroup.id
+    }
+    return 0
+  }, [allRules, isFullSub, activeGroup])
+  const scopedPolicyGroups = useMemo(() => {
+    if (!policyMode) return []
+    if (isFullSub && activeGroup) {
+      const owned = allPolicyGroups.filter((pg) => (pg.originGroupId || 0) === activeGroup.id)
+      if (owned.length > 0) return owned
+    }
+    return allPolicyGroups.filter((pg) => (pg.originGroupId || 0) === 0)
+  }, [policyMode, allPolicyGroups, isFullSub, activeGroup])
+
+  const stripLabel = (raw: string) =>
+    stripEmojis
+      ? raw.replace(/^[\p{Emoji_Presentation}\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\uFE0F\uFE0E\u200D\s|｜\-–—•·]+/gu, '').trim() || raw
+      : raw
+
+  const openQuickRoute = (c: ActiveConnection) => {
+    const exe = extractExeName(c.processName, c.process)
+    setRouteTarget(c)
+    setRouteByApp(Boolean(exe))
+    setRouteOutbound(c.outbound.toLowerCase() === 'direct' ? 'proxy' : 'direct')
+  }
+
+  const submitQuickRoute = async () => {
+    if (!routeTarget) return
+    const exe = extractExeName(routeTarget.processName, routeTarget.process)
+    const suffix = extractDomainSuffix(routeTarget.domain)
+    const byApp = routeByApp && Boolean(exe)
+    const value = byApp ? exe : suffix
+    if (!value) return
+    const targetProfileId =
+      activeRuleOriginId !== 0
+        ? 'default'
+        : (activeGroup?.routingProfileId || '').trim() || settings?.activeRoutingProfileId || 'default'
+    const rule: RoutingRule = {
+      id: 0,
+      name: value,
+      enabled: true,
+      orderIndex: 0,
+      domains: byApp ? '' : value,
+      domainSuffixes: '',
+      domainKeywords: '',
+      ipCidrs: '',
+      ruleSets: '',
+      ports: '',
+      network: '',
+      processNames: byApp ? value : '',
+      processPaths: '',
+      processPathRegexes: '',
+      outbound: routeOutbound,
+      originGroupId: activeRuleOriginId,
+      profileId: targetProfileId
+    }
+    setRouteTarget(null)
+    await saveRule(rule)
+    toast(strings.connRouteAdded(value), 'success')
+  }
 
   useEffect(() => {
     let disposed = false
@@ -188,6 +288,17 @@ export const ConnectionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = f
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
+                      {(extractExeName(c.processName, c.process) || extractDomainSuffix(c.domain)) && (
+                        <button
+                          type="button"
+                          onClick={() => openQuickRoute(c)}
+                          className="h-7 px-2.5 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer hb-interactive hover:opacity-85 active:scale-95"
+                          style={{ backgroundColor: 'var(--hb-block)', color: 'var(--hb-primary)' }}
+                        >
+                          <HacIcon glyph="Route" size={12} color="var(--hb-primary)" />
+                          {strings.connRouteViaBtn}
+                        </button>
+                      )}
                       {c.process && (
                         <PrismTooltip
                           rich
@@ -235,6 +346,91 @@ export const ConnectionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = f
           </div>
         )}
       </PrismGroupedCard>
+
+      <PrismDialog
+        open={Boolean(routeTarget)}
+        title={strings.connRouteViaTitle}
+        onClose={() => setRouteTarget(null)}
+        widthClass="max-w-[400px]"
+      >
+        {routeTarget && (() => {
+          const exe = extractExeName(routeTarget.processName, routeTarget.process)
+          const suffix = extractDomainSuffix(routeTarget.domain)
+          const hasBoth = Boolean(exe && suffix)
+          const byApp = routeByApp && Boolean(exe)
+          const matchValue = byApp ? exe : suffix
+          const targets = [
+            { value: 'proxy', label: strings.outboundProxy },
+            { value: 'direct', label: strings.outboundDirect },
+            { value: 'block', label: strings.outboundBlock },
+            ...scopedPolicyGroups.map((pg) => ({ value: `pg:${pg.tag}`, label: stripLabel(pg.tag) }))
+          ]
+          return (
+            <div className="space-y-3.5">
+              {hasBoth && (
+                <PrismSegmentedControl
+                  fullWidth
+                  value={byApp ? 'app' : 'domain'}
+                  options={[
+                    { value: 'app', label: strings.connRouteByApp },
+                    { value: 'domain', label: strings.connRouteByDomain }
+                  ]}
+                  onChange={(v) => setRouteByApp(v === 'app')}
+                />
+              )}
+
+              <div className="rounded-[14px] px-3.5 py-2.5" style={{ backgroundColor: 'var(--hb-block)' }}>
+                <div className="text-[13px] font-medium hb-mono truncate">{matchValue}</div>
+                {byApp && routeTarget.process && routeTarget.process !== exe && (
+                  <div className="text-[11px] hb-mono truncate mt-0.5" style={{ color: 'var(--hb-text-muted)' }}>
+                    {routeTarget.process}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="text-[12px] font-medium mb-2 pl-0.5" style={{ color: 'var(--hb-text-muted)' }}>
+                  {strings.connRouteTargetLabel}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {targets.map((t) => {
+                    const active = routeOutbound === t.value
+                    return (
+                      <button
+                        key={t.value}
+                        type="button"
+                        onClick={() => setRouteOutbound(t.value)}
+                        className="px-3 py-1.5 rounded-full text-[12px] cursor-pointer transition-colors"
+                        style={{
+                          backgroundColor: active ? 'rgba(var(--hb-primary-rgb), 0.16)' : 'var(--hb-block)',
+                          color: active ? 'var(--hb-primary)' : 'var(--hb-text)',
+                          fontWeight: active ? 600 : 500
+                        }}
+                      >
+                        {t.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <PrismPillButton size="sm" variant="ghost" onClick={() => setRouteTarget(null)}>
+                  {strings.cancel}
+                </PrismPillButton>
+                <PrismPillButton
+                  size="sm"
+                  variant="primary"
+                  disabled={!matchValue}
+                  onClick={() => void submitQuickRoute()}
+                >
+                  {strings.save}
+                </PrismPillButton>
+              </div>
+            </div>
+          )
+        })()}
+      </PrismDialog>
     </PrismPageShell>
   )
 }

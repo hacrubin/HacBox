@@ -1,15 +1,33 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import type { TrafficPoint } from '@/store/useAppStore'
 
 // Exact recreation of Android TrafficBeatChart (TrafficChart.kt):
 // - Smooth dual cubic Bezier curves with vertical area gradients
 // - Download in primary accent (#007AFF / theme seed), Upload in calm neutral secondary
 // - Only 2 crisp subtle horizontal gridlines (1/3 and 2/3)
-export const TrafficChart: React.FC<{ history: TrafficPoint[]; height?: number }> = ({
+export const TrafficChart: React.FC<{ history: TrafficPoint[]; height?: number; fill?: boolean }> = ({
   history,
-  height = 122
+  height = 122,
+  fill = false
 }) => {
+  const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 0, h: height })
+
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el) return
+    const measure = () => {
+      const rect = el.getBoundingClientRect()
+      const nextW = Math.round(rect.width)
+      const nextH = fill ? Math.max(height, Math.round(rect.height)) : height
+      setBoxSize((prev) => (prev.w === nextW && prev.h === nextH ? prev : { w: nextW, h: nextH }))
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [fill, height])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -19,8 +37,8 @@ export const TrafficChart: React.FC<{ history: TrafficPoint[]; height?: number }
 
     const dpr = window.devicePixelRatio || 1
     const rect = canvas.getBoundingClientRect()
-    const w = Math.max(100, rect.width)
-    const h = height
+    const w = Math.max(100, boxSize.w || rect.width)
+    const h = fill ? Math.max(height, boxSize.h || rect.height) : height
     canvas.width = Math.round(w * dpr)
     canvas.height = Math.round(h * dpr)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -110,7 +128,15 @@ export const TrafficChart: React.FC<{ history: TrafficPoint[]; height?: number }
       'rgba(142, 142, 147, 0.01)',
       1.8
     )
-  }, [history, height])
+  }, [history, height, fill, boxSize])
 
-  return <canvas ref={canvasRef} style={{ width: '100%', height }} className="block" />
+  return (
+    <div
+      ref={wrapRef}
+      className={fill ? 'w-full h-full' : 'w-full'}
+      style={fill ? { minHeight: height } : { height }}
+    >
+      <canvas ref={canvasRef} className="block w-full h-full" />
+    </div>
+  )
 }

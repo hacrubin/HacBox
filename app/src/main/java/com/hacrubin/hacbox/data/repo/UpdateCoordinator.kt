@@ -19,6 +19,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.Call
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 @Serializable
@@ -102,6 +103,8 @@ class UpdateCoordinator(context: Context) {
     @Volatile
     private var activeCall: Call? = null
     private var lastDiskWrite = 0L
+    private val startupCheckAttempted = AtomicBoolean(false)
+    private val activeCheckSilent = AtomicBoolean(false)
 
     val hasUpdate: Boolean
         get() = isAppUpdateAvailable(
@@ -187,9 +190,28 @@ class UpdateCoordinator(context: Context) {
         }
     }
 
-    fun check(proxyPort: Int?) {
-        if (state.value.download.active || !_checking.compareAndSet(expect = false, update = true)) return
-        _error.value = null
+    fun checkOnStartupIfDue(proxyPort: Int?) {
+        if (!startupCheckAttempted.compareAndSet(false, true)) return
+        val lastChecked = state.value.checkedAt
+        if (lastChecked > 0L && System.currentTimeMillis() - lastChecked < STARTUP_CHECK_COOLDOWN_MS) {
+            return
+        }
+        check(proxyPort = proxyPort, silent = true)
+    }
+
+    fun check(proxyPort: Int?, silent: Boolean = false) {
+        if (state.value.download.active) return
+        if (!_checking.compareAndSet(expect = false, update = true)) {
+            if (!silent) {
+                activeCheckSilent.set(false)
+                _error.value = null
+            }
+            return
+        }
+        activeCheckSilent.set(silent)
+        if (!silent) {
+            _error.value = null
+        }
         scope.launch {
             try {
                 UpdateManager.checkForUpdates(proxyPort = proxyPort).fold(
@@ -199,7 +221,7 @@ class UpdateCoordinator(context: Context) {
                             versionName = BuildConfig.VERSION_NAME,
                             versionCode = BuildConfig.VERSION_CODE,
                         )
-                        if (hasNewUpdate && result.app?.apk?.sha256?.isBlank() == true) {
+                        if (!activeCheckSilent.get() && hasNewUpdate && result.app?.apk?.sha256?.isBlank() == true) {
                             _error.value = "此版本未提供 SHA-256，安装前仍会检查应用签名"
                         }
                         change { current ->
@@ -221,10 +243,13 @@ class UpdateCoordinator(context: Context) {
                         }
                     },
                     onFailure = { err ->
-                        _error.value = err.message ?: "检查更新失败"
+                        if (!activeCheckSilent.get()) {
+                            _error.value = err.message ?: "检查更新失败"
+                        }
                     },
                 )
             } finally {
+                activeCheckSilent.set(false)
                 _checking.value = false
             }
         }
@@ -382,6 +407,7 @@ class UpdateCoordinator(context: Context) {
     }
 
     companion object {
+        private const val STARTUP_CHECK_COOLDOWN_MS = 6L * 60L * 60L * 1000L
         private val SAFE_TOKEN_REGEX = Regex("[^A-Za-z0-9._-]+")
 
         /**

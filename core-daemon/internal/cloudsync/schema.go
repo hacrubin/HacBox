@@ -58,6 +58,7 @@ type SyncPayload struct {
 	Groups            []model.ProxyGroup          `json:"groups"`
 	Profiles          []model.ProxyProfile        `json:"profiles"`
 	Rules             []model.RoutingRule         `json:"rules"`
+	RoutingProfiles   []model.RoutingProfile      `json:"routingProfiles,omitempty"`
 	PolicyGroups      []model.PolicyGroup         `json:"policyGroups,omitempty"`
 	SharedSettings    SharedSettings              `json:"sharedSettings"`
 	PlatformSnapshots map[string]json.RawMessage  `json:"platformSnapshots,omitempty"`
@@ -92,17 +93,22 @@ type SharedSettings struct {
 	Language             string `json:"language"`
 	ProxySortMode        string `json:"proxySortMode"`
 	PolicyGroupsEnabled  bool   `json:"policyGroupsEnabled,omitempty"`
-	StripGroupEmojis     *bool  `json:"stripGroupEmojis,omitempty"`
-	OverrideJson         string `json:"overrideJson,omitempty"`
+	StripGroupEmojis       *bool  `json:"stripGroupEmojis,omitempty"`
+	OverrideJson           string `json:"overrideJson,omitempty"`
+	ActiveRoutingProfileID string `json:"activeRoutingProfileId,omitempty"`
 }
 
 type DesktopPlatformSnapshot struct {
-	PerAppEnabled    bool                `json:"perAppEnabled"`
-	PerAppBypassMode bool                `json:"perAppBypassMode"`
-	PerAppEntries    []model.PerAppEntry `json:"perAppEntries"`
-	TunAppBundles    []string            `json:"tunAppBundles"`
-	WinBridgeBundles []string            `json:"winBridgeBundles,omitempty"`
-	WinBridgeEntries []model.PerAppEntry `json:"winBridgeEntries,omitempty"`
+	PerAppEnabled       bool                 `json:"perAppEnabled"`
+	PerAppBypassMode    bool                 `json:"perAppBypassMode"`
+	PerAppEntries       []model.PerAppEntry  `json:"perAppEntries"`
+	PerAppBypassEntries *[]model.PerAppEntry `json:"perAppBypassEntries,omitempty"`
+	PerAppProxyEntries  *[]model.PerAppEntry `json:"perAppProxyEntries,omitempty"`
+	TunAppBundles       []string             `json:"tunAppBundles"`
+	TunBypassBundles    *[]string            `json:"tunBypassBundles,omitempty"`
+	TunProxyBundles     *[]string            `json:"tunProxyBundles,omitempty"`
+	WinBridgeBundles    *[]string            `json:"winBridgeBundles,omitempty"`
+	WinBridgeEntries    *[]model.PerAppEntry `json:"winBridgeEntries,omitempty"`
 }
 
 type RemoteMeta struct {

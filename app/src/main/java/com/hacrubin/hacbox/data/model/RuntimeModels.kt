@@ -55,6 +55,24 @@ data class ActiveConnection(
 }
 
 @Serializable
+data class AppTrafficDelta(
+    val app: String = "",
+    val proxyUp: Long = 0L,
+    val proxyDown: Long = 0L,
+    val directUp: Long = 0L,
+    val directDown: Long = 0L,
+)
+
+@Serializable
+data class DomainTrafficDelta(
+    val domain: String = "",
+    val proxyUp: Long = 0L,
+    val proxyDown: Long = 0L,
+    val directUp: Long = 0L,
+    val directDown: Long = 0L,
+)
+
+@Serializable
 data class CoreLogEntry(
     val id: Long = 0L,
     val timestampMs: Long = 0L,

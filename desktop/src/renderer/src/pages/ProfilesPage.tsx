@@ -5,9 +5,11 @@ import { PrismFluidGrid, PrismPageShell } from '@/prism/PrismLayout'
 import {
   PrismCard,
   PrismDialog,
+  PrismHairlineDivider,
   PrismPillButton,
   PrismPopoverMenu,
   PrismSegmentedControl,
+  PrismSelect,
   PrismSwitch,
   PrismTextField,
   PrismTooltip,
@@ -24,6 +26,7 @@ export const ProfilesPage: React.FC = () => {
   const settings = useAppStore((s) => s.settings)
   const groups = useAppStore((s) => s.groups)
   const profiles = useAppStore((s) => s.profiles)
+  const routingProfiles = useAppStore((s) => s.routingProfiles)
   const addSubscription = useAppStore((s) => s.addSubscription)
   const importRawFullConfig = useAppStore((s) => s.importRawFullConfig)
   const refreshSubscription = useAppStore((s) => s.refreshSubscription)
@@ -49,12 +52,14 @@ export const ProfilesPage: React.FC = () => {
   const [refreshingAll, setRefreshingAll] = useState(false)
   const [editingGroup, setEditingGroup] = useState<ProxyGroup | null>(null)
   const [editIntervalDraft, setEditIntervalDraft] = useState('24')
+  const [editCustomUa, setEditCustomUa] = useState(false)
   const [addAutoUpdate, setAddAutoUpdate] = useState(true)
   const [addIntervalDraft, setAddIntervalDraft] = useState('24')
   const [importMode, setImportMode] = useState<'NODES_ONLY' | 'FULL_CONFIG'>('NODES_ONLY')
   const [showOverrides, setShowOverrides] = useState(false)
   const [qrTargetGroupId, setQrTargetGroupId] = useState<number | null>(null)
   const isEn = (settings?.language || '').toUpperCase().startsWith('EN')
+  const isZhTw = (settings?.language || '').toUpperCase() === 'ZH_TW'
   const policyGroupsEnabled = Boolean(settings?.policyGroupsEnabled)
   const intervalPresets = [1, 6, 12, 24, 72, 168]
   const uaPresets = [
@@ -63,6 +68,15 @@ export const ProfilesPage: React.FC = () => {
     { label: 'NekoBox', value: 'NekoBox/Android/1.3.8 (Prefer ClashMeta Format)' },
     { label: 'sing-box', value: 'sing-box/1.14.6' }
   ]
+  const customOptionLabel = isEn ? 'Custom' : isZhTw ? '自訂' : '自定义'
+  const effectiveRoutingProfiles =
+    routingProfiles.length > 0
+      ? routingProfiles
+      : [{ id: 'default', name: '', defaultOutbound: 'proxy' as const, orderIndex: 0 }]
+  const displayRoutingProfileName = (id: string, name: string) =>
+    id === 'default' && !name.trim()
+      ? strings.routingProfileDefaultName
+      : name.trim() || strings.routingProfileDefaultName
 
   const clampIntervalHr = (raw: string, fallback = 24): number => {
     const n = Number.parseInt(raw.trim(), 10)
@@ -73,7 +87,9 @@ export const ProfilesPage: React.FC = () => {
   const openEditGroup = (g: ProxyGroup) => {
     const copy = structuredClone(g)
     const hr = Math.max(1, Math.min(720, copy.autoUpdateIntervalHr || 24))
+    const ua = (copy.userAgent || '').trim()
     setEditIntervalDraft(String(hr))
+    setEditCustomUa(ua !== '' && !uaPresets.some((p) => p.value === ua))
     setEditingGroup(copy)
   }
 
@@ -671,120 +687,190 @@ export const ProfilesPage: React.FC = () => {
               setEditingGroup(null)
             }}
           >
-            <PrismTextField
-              label={strings.groupNameLabel}
-              required
-              value={editingGroup.name}
-              onChange={(v) => setEditingGroup({ ...editingGroup, name: v })}
-            />
-            {editingGroup.type === 'SUBSCRIPTION' && (
-              <>
-                <PrismTextField
-                  label={strings.subUrlLabel}
-                  mono
-                  value={editingGroup.subscriptionUrl || ''}
-                  onChange={(v) => setEditingGroup({ ...editingGroup, subscriptionUrl: v })}
-                />
-                {policyGroupsEnabled && (
-                  <div className="space-y-1.5">
-                    <span className="text-[12px] font-medium pl-1" style={{ color: 'var(--hb-text-muted)' }}>
-                      {isEn ? 'Import Mode (refresh to apply)' : '导入模式（刷新订阅生效）'}
-                    </span>
-                    <PrismSegmentedControl
-                      fullWidth
-                      value={editingGroup.importMode === 'FULL_CONFIG' ? 'FULL_CONFIG' : 'NODES_ONLY'}
-                      options={[
-                        { value: 'NODES_ONLY', label: isEn ? 'Nodes Only' : '仅节点' },
-                        { value: 'FULL_CONFIG', label: isEn ? 'Full Config' : '完整配置' }
-                      ]}
-                      onChange={(v) =>
-                        setEditingGroup({ ...editingGroup, importMode: v as 'NODES_ONLY' | 'FULL_CONFIG' })
-                      }
-                    />
-                  </div>
-                )}
-                <div
-                  className="rounded-[14px] p-3 space-y-2.5"
-                  style={{ backgroundColor: 'var(--hb-surface-subtle, rgba(128,128,128,0.08))' }}
+            {/* Unified Prism grouped identity card matching the settings card below */}
+            <div className="rounded-[18px] overflow-hidden" style={{ backgroundColor: 'var(--hb-block)' }}>
+              <label className="block px-3.5 py-2.5 focus-within:[&>span]:text-[var(--hb-primary)]">
+                <span
+                  className="block text-[11.5px] font-medium mb-1 transition-colors"
+                  style={{ color: 'var(--hb-text-muted)' }}
                 >
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-[13.5px] font-medium">{strings.autoUpdateLabel}</div>
-                      {editingGroup.autoUpdate && (
-                        <div className="text-[11.5px]" style={{ color: 'var(--hb-text-muted)' }}>
-                          {strings.autoUpdateEveryH(clampIntervalHr(editIntervalDraft, editingGroup.autoUpdateIntervalHr || 24))}
-                        </div>
-                      )}
-                    </div>
-                    <PrismSwitch
-                      checked={editingGroup.autoUpdate}
-                      onChange={(v) => setEditingGroup({ ...editingGroup, autoUpdate: v })}
+                  {strings.groupNameLabel}
+                </span>
+                <input
+                  required
+                  value={editingGroup.name}
+                  onChange={(e) => setEditingGroup({ ...editingGroup, name: e.target.value })}
+                  className="w-full bg-transparent outline-none text-[14px] font-medium"
+                  style={{ color: 'var(--hb-text)' }}
+                />
+              </label>
+              {editingGroup.type === 'SUBSCRIPTION' && (
+                <>
+                  <PrismHairlineDivider startIndent={14} endIndent={14} />
+                  <label className="block px-3.5 py-2.5 focus-within:[&>span]:text-[var(--hb-primary)]">
+                    <span
+                      className="block text-[11.5px] font-medium mb-1 transition-colors"
+                      style={{ color: 'var(--hb-text-muted)' }}
+                    >
+                      {strings.subUrlLabel}
+                    </span>
+                    <textarea
+                      rows={2}
+                      value={editingGroup.subscriptionUrl || ''}
+                      onChange={(e) => setEditingGroup({ ...editingGroup, subscriptionUrl: e.target.value })}
+                      className="w-full bg-transparent outline-none text-[12.5px] hb-mono resize-none leading-relaxed break-all"
+                      style={{ color: 'var(--hb-text)' }}
                     />
-                  </div>
-                  {editingGroup.autoUpdate && (
-                    <div className="space-y-2 pt-1">
-                      <div className="flex flex-wrap gap-1.5">
-                        {intervalPresets.map((hr) => {
-                          const selected = Number.parseInt(editIntervalDraft.trim(), 10) === hr
-                          const label = hr >= 24 && hr % 24 === 0 ? `${hr / 24}d` : `${hr}h`
-                          return (
-                            <button
-                              key={hr}
-                              type="button"
-                              onClick={() => setEditIntervalDraft(String(hr))}
-                              className="px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer transition-colors"
-                              style={{
-                                backgroundColor: selected ? 'var(--hb-primary)' : 'var(--hb-card)',
-                                color: selected ? 'var(--hb-on-primary)' : 'var(--hb-text)'
-                              }}
-                            >
-                              {label}
-                            </button>
-                          )
-                        })}
+                  </label>
+                </>
+              )}
+            </div>
+
+            {/* Unified Prism grouped settings card (matches Android EditProfileGroupSheet) */}
+            <div className="rounded-[18px] overflow-hidden" style={{ backgroundColor: 'var(--hb-block)' }}>
+              {/* Bound Routing Profile */}
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <span className="text-[13.5px] font-medium">{strings.subRoutingProfileLabel}</span>
+                <PrismSelect
+                  size="compact"
+                  surface="card"
+                  align="right"
+                  value={
+                    editingGroup.routingProfileId &&
+                    effectiveRoutingProfiles.some((rp) => rp.id === editingGroup.routingProfileId)
+                      ? editingGroup.routingProfileId
+                      : ''
+                  }
+                  options={[
+                    { value: '', label: strings.routingProfileFollowGlobal },
+                    ...effectiveRoutingProfiles.map((rp) => ({
+                      value: rp.id,
+                      label: displayRoutingProfileName(rp.id, rp.name)
+                    }))
+                  ]}
+                  onChange={(v) => setEditingGroup({ ...editingGroup, routingProfileId: v })}
+                />
+              </div>
+
+              {editingGroup.type === 'SUBSCRIPTION' && (
+                <>
+                  {policyGroupsEnabled && (
+                    <>
+                      <PrismHairlineDivider startIndent={14} endIndent={14} />
+                      <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                        <span className="text-[13.5px] font-medium">
+                          {isEn ? 'Import Mode' : isZhTw ? '匯入模式' : '导入模式'}
+                        </span>
+                        <PrismSelect
+                          size="compact"
+                          surface="card"
+                          align="right"
+                          value={editingGroup.importMode === 'FULL_CONFIG' ? 'FULL_CONFIG' : 'NODES_ONLY'}
+                          options={[
+                            { value: 'NODES_ONLY', label: isEn ? 'Nodes Only' : isZhTw ? '僅節點' : '仅节点' },
+                            { value: 'FULL_CONFIG', label: isEn ? 'Full Config' : isZhTw ? '完整配置' : '完整配置' }
+                          ]}
+                          onChange={(v) =>
+                            setEditingGroup({ ...editingGroup, importMode: v as 'NODES_ONLY' | 'FULL_CONFIG' })
+                          }
+                        />
                       </div>
-                      <PrismTextField
-                        mono
-                        label={strings.autoUpdateIntervalLabel}
-                        placeholder={strings.autoUpdateIntervalHint}
-                        value={editIntervalDraft}
-                        onChange={(v) => setEditIntervalDraft(v.replace(/\D/g, '').slice(0, 3))}
+                    </>
+                  )}
+
+                  <PrismHairlineDivider startIndent={14} endIndent={14} />
+                  <div className="px-3.5 py-2.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[13.5px] font-medium">{strings.autoUpdateLabel}</div>
+                        {editingGroup.autoUpdate && (
+                          <div className="text-[11.5px]" style={{ color: 'var(--hb-text-muted)' }}>
+                            {strings.autoUpdateEveryH(
+                              clampIntervalHr(editIntervalDraft, editingGroup.autoUpdateIntervalHr || 24)
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      <PrismSwitch
+                        checked={editingGroup.autoUpdate}
+                        onChange={(v) => setEditingGroup({ ...editingGroup, autoUpdate: v })}
                       />
                     </div>
-                  )}
-                </div>
-                <div className="space-y-2">
-                  <PrismTextField
-                    mono
-                    label={strings.customUserAgentLabel}
-                    placeholder={strings.defaultUaPlaceholder}
-                    value={editingGroup.userAgent || ''}
-                    onChange={(v) => setEditingGroup({ ...editingGroup, userAgent: v })}
-                  />
-                  <div className="flex flex-wrap gap-1.5">
-                    {uaPresets.map((preset) => {
-                      const selected = (editingGroup.userAgent || '').trim() === preset.value
-                      return (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() => setEditingGroup({ ...editingGroup, userAgent: preset.value })}
-                          className="px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer transition-colors"
-                          style={{
-                            backgroundColor: selected
-                              ? 'color-mix(in srgb, var(--hb-primary) 16%, transparent)'
-                              : 'var(--hb-surface-subtle, rgba(128,128,128,0.10))',
-                            color: selected ? 'var(--hb-primary)' : 'var(--hb-text-muted)'
-                          }}
-                        >
-                          {preset.label}
-                        </button>
-                      )
-                    })}
+                    {editingGroup.autoUpdate && (
+                      <div className="space-y-2 pt-0.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          {intervalPresets.map((hr) => {
+                            const selected = Number.parseInt(editIntervalDraft.trim(), 10) === hr
+                            const label = hr >= 24 && hr % 24 === 0 ? `${hr / 24}d` : `${hr}h`
+                            return (
+                              <button
+                                key={hr}
+                                type="button"
+                                onClick={() => setEditIntervalDraft(String(hr))}
+                                className="px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer transition-colors"
+                                style={{
+                                  backgroundColor: selected ? 'var(--hb-primary)' : 'var(--hb-card)',
+                                  color: selected ? 'var(--hb-on-primary)' : 'var(--hb-text)'
+                                }}
+                              >
+                                {label}
+                              </button>
+                            )
+                          })}
+                        </div>
+                        <PrismTextField
+                          surface="card"
+                          mono
+                          label={strings.autoUpdateIntervalLabel}
+                          value={editIntervalDraft}
+                          onChange={(v) => setEditIntervalDraft(v.replace(/\D/g, '').slice(0, 3))}
+                        />
+                      </div>
+                    )}
                   </div>
-                </div>
-              </>
-            )}
+
+                  <PrismHairlineDivider startIndent={14} endIndent={14} />
+                  <div className="px-3.5 py-2.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[13.5px] font-medium">User-Agent</span>
+                      <PrismSelect
+                        size="compact"
+                        surface="card"
+                        align="right"
+                        value={
+                          editCustomUa
+                            ? '__custom__'
+                            : uaPresets.some((p) => p.value === (editingGroup.userAgent || '').trim())
+                              ? (editingGroup.userAgent || '').trim()
+                              : '__custom__'
+                        }
+                        options={[
+                          ...uaPresets.map((p) => ({ value: p.value, label: p.label })),
+                          { value: '__custom__', label: customOptionLabel }
+                        ]}
+                        onChange={(v) => {
+                          if (v === '__custom__') {
+                            setEditCustomUa(true)
+                          } else {
+                            setEditCustomUa(false)
+                            setEditingGroup({ ...editingGroup, userAgent: v })
+                          }
+                        }}
+                      />
+                    </div>
+                    {editCustomUa && (
+                      <PrismTextField
+                        surface="card"
+                        mono
+                        label={strings.customUserAgentLabel}
+                        value={editingGroup.userAgent || ''}
+                        onChange={(v) => setEditingGroup({ ...editingGroup, userAgent: v })}
+                      />
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
             <div className="flex justify-end gap-2 pt-1">
               <PrismPillButton variant="ghost" onClick={() => setEditingGroup(null)}>
                 {strings.cancel}

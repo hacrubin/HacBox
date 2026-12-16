@@ -44,7 +44,55 @@ type trackedConnection struct {
 	startTimeMs  int64
 	upload       *atomic.Int64
 	download     *atomic.Int64
+	drainedUp    atomic.Int64
+	drainedDown  atomic.Int64
 	closer       io.Closer
+}
+
+type AppTrafficDelta struct {
+	App        string `json:"app"`
+	ProxyUp    int64  `json:"proxyUp"`
+	ProxyDown  int64  `json:"proxyDown"`
+	DirectUp   int64  `json:"directUp"`
+	DirectDown int64  `json:"directDown"`
+}
+
+type DomainTrafficDelta struct {
+	Domain     string `json:"domain"`
+	ProxyUp    int64  `json:"proxyUp"`
+	ProxyDown  int64  `json:"proxyDown"`
+	DirectUp   int64  `json:"directUp"`
+	DirectDown int64  `json:"directDown"`
+}
+
+func normalizeRootDomain(raw string) string {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if host == "" || strings.ContainsAny(host, ":/\\ ") {
+		return ""
+	}
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	for _, p := range parts {
+		if p == "" {
+			return ""
+		}
+	}
+	if len(parts) >= 3 {
+		last2 := parts[len(parts)-2] + "." + parts[len(parts)-1]
+		switch last2 {
+		case "co.uk", "org.uk", "ac.uk", "gov.uk",
+			"co.jp", "ne.jp", "or.jp", "ac.jp",
+			"com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+			"com.hk", "com.tw", "com.au", "co.kr", "com.sg", "com.br", "co.in":
+			return parts[len(parts)-3] + "." + last2
+		}
+	}
+	return parts[len(parts)-2] + "." + parts[len(parts)-1]
 }
 
 type ConnectionSnapshot struct {
@@ -66,6 +114,8 @@ type trafficTracker struct {
 	android            AndroidPlatform
 	mu                 sync.RWMutex
 	active             map[string]*trackedConnection
+	pendingApp         map[string]*AppTrafficDelta
+	pendingDomain      map[string]*DomainTrafficDelta
 	nextID             atomic.Uint64
 	closedProxyUpload  atomic.Int64
 	closedProxyDown    atomic.Int64
@@ -75,8 +125,10 @@ type trafficTracker struct {
 
 func newTrafficTracker(android AndroidPlatform) *trafficTracker {
 	return &trafficTracker{
-		android: android,
-		active:  make(map[string]*trackedConnection),
+		android:       android,
+		active:        make(map[string]*trackedConnection),
+		pendingApp:    make(map[string]*AppTrafficDelta),
+		pendingDomain: make(map[string]*DomainTrafficDelta),
 	}
 }
 
@@ -150,10 +202,56 @@ func isDirectOutbound(tag string) bool {
 	return strings.EqualFold(tag, "direct")
 }
 
+func (t *trafficTracker) recordEntryDeltaLocked(entry *trackedConnection) {
+	curUp := entry.upload.Load()
+	curDown := entry.download.Load()
+	prevUp := entry.drainedUp.Swap(curUp)
+	prevDown := entry.drainedDown.Swap(curDown)
+	upDelta := curUp - prevUp
+	downDelta := curDown - prevDown
+	if upDelta < 0 {
+		upDelta = 0
+	}
+	if downDelta < 0 {
+		downDelta = 0
+	}
+	if upDelta == 0 && downDelta == 0 {
+		return
+	}
+	key := entry.process
+	bucket, ok := t.pendingApp[key]
+	if !ok {
+		bucket = &AppTrafficDelta{App: key}
+		t.pendingApp[key] = bucket
+	}
+	if entry.isDirect || isDirectOutbound(entry.outbound) {
+		bucket.DirectUp += upDelta
+		bucket.DirectDown += downDelta
+	} else {
+		bucket.ProxyUp += upDelta
+		bucket.ProxyDown += downDelta
+	}
+	if rootDom := normalizeRootDomain(entry.domain); rootDom != "" {
+		db, ok := t.pendingDomain[rootDom]
+		if !ok {
+			db = &DomainTrafficDelta{Domain: rootDom}
+			t.pendingDomain[rootDom] = db
+		}
+		if entry.isDirect || isDirectOutbound(entry.outbound) {
+			db.DirectUp += upDelta
+			db.DirectDown += downDelta
+		} else {
+			db.ProxyUp += upDelta
+			db.ProxyDown += downDelta
+		}
+	}
+}
+
 func (t *trafficTracker) removeEntry(entry *trackedConnection) {
 	t.mu.Lock()
 	_, existed := t.active[entry.id]
 	if existed {
+		t.recordEntryDeltaLocked(entry)
 		delete(t.active, entry.id)
 	}
 	t.mu.Unlock()
@@ -248,6 +346,14 @@ func networkToIPProto(network string) int32 {
 }
 
 func (t *trafficTracker) resolveMissingOwners() {
+	t.resolveMissingOwnersFiltered(false)
+}
+
+func (t *trafficTracker) resolveMissingOwnersWithTraffic() {
+	t.resolveMissingOwnersFiltered(true)
+}
+
+func (t *trafficTracker) resolveMissingOwnersFiltered(onlyWithTraffic bool) {
 	if t.android == nil {
 		return
 	}
@@ -261,6 +367,9 @@ func (t *trafficTracker) resolveMissingOwners() {
 	t.mu.RLock()
 	for _, entry := range t.active {
 		if entry.ownerChecked || entry.process != "" {
+			continue
+		}
+		if onlyWithTraffic && entry.upload.Load()+entry.download.Load() == 0 {
 			continue
 		}
 		proto := networkToIPProto(entry.network)
@@ -300,6 +409,61 @@ func (t *trafficTracker) resolveMissingOwners() {
 		}
 	}
 	t.mu.Unlock()
+}
+
+func (t *trafficTracker) DrainAppTrafficJson() string {
+	t.resolveMissingOwnersWithTraffic()
+	t.mu.Lock()
+	for _, entry := range t.active {
+		t.recordEntryDeltaLocked(entry)
+	}
+	if len(t.pendingApp) == 0 {
+		t.mu.Unlock()
+		return "[]"
+	}
+	out := make([]AppTrafficDelta, 0, len(t.pendingApp))
+	for _, d := range t.pendingApp {
+		if d.ProxyUp > 0 || d.ProxyDown > 0 || d.DirectUp > 0 || d.DirectDown > 0 {
+			out = append(out, *d)
+		}
+	}
+	t.pendingApp = make(map[string]*AppTrafficDelta)
+	t.mu.Unlock()
+	if len(out) == 0 {
+		return "[]"
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		return "[]"
+	}
+	return string(data)
+}
+
+func (t *trafficTracker) DrainDomainTrafficJson() string {
+	t.mu.Lock()
+	for _, entry := range t.active {
+		t.recordEntryDeltaLocked(entry)
+	}
+	if len(t.pendingDomain) == 0 {
+		t.mu.Unlock()
+		return "[]"
+	}
+	out := make([]DomainTrafficDelta, 0, len(t.pendingDomain))
+	for _, d := range t.pendingDomain {
+		if d.ProxyUp > 0 || d.ProxyDown > 0 || d.DirectUp > 0 || d.DirectDown > 0 {
+			out = append(out, *d)
+		}
+	}
+	t.pendingDomain = make(map[string]*DomainTrafficDelta)
+	t.mu.Unlock()
+	if len(out) == 0 {
+		return "[]"
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		return "[]"
+	}
+	return string(data)
 }
 
 func (t *trafficTracker) ConnectionsJson() string {

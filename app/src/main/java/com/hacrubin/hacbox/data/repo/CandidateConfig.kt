@@ -1,9 +1,11 @@
 package com.hacrubin.hacbox.data.repo
 
 import android.content.Context
+import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.PolicyTemplate
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
@@ -19,6 +21,9 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
     settings: AppSettings,
     requireNodeForPreview: Boolean = false,
     template: PolicyTemplate? = null,
+    overrideRouting: Pair<List<RoutingRuleEntity>, String>? = null,
+    overridePolicySelection: Triple<String, String, Long>? = null,
+    overridePolicyGroup: PolicyGroupDto? = null,
 ): Result<String> = runCatching {
     ExternalControllerSettings.validateOverrideStructure(settings.overrideJson)
         ?.let { error(it) }
@@ -52,22 +57,59 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
             ?: settings.selectedGroupId.takeIf { it > 0L }
             ?: getAllGroups().firstOrNull()?.id
             ?: 0L
-        val baseRules = effectiveEnabledRulesForSub(if (policyMode) resolvedActiveGroupId else 0L)
+        val (baseRules, defaultFinalOutbound) = overrideRouting ?: effectiveRoutingForGroup(
+            subGroupId = resolvedActiveGroupId,
+            policyMode = policyMode,
+            globalProfileId = settings.activeRoutingProfileId,
+        )
         val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
         val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
         val ruleSetPaths = RuleSetManager.resolveRuleSetPaths(context, requestedTags)
         val config = if (isDirectMode) ProxyConfig() else decodeConfig(profile!!)
+        fun applyCandidatePolicyEdits(groups: List<PolicyGroupDto>, scopeOriginId: Long?): List<PolicyGroupDto> {
+            var next = groups
+            if (overridePolicyGroup != null) {
+                val editOrigin = overridePolicyGroup.originGroupId.coerceAtLeast(0L)
+                if (scopeOriginId == null || scopeOriginId == editOrigin) {
+                    val idx = if (overridePolicyGroup.id > 0L) {
+                        next.indexOfFirst { it.id == overridePolicyGroup.id }
+                    } else {
+                        -1
+                    }
+                    next = if (idx >= 0) {
+                        next.toMutableList().apply { this[idx] = overridePolicyGroup }
+                    } else {
+                        next + overridePolicyGroup
+                    }
+                }
+            }
+            if (overridePolicySelection != null) {
+                val (selTag, selRef, selOrigin) = overridePolicySelection
+                next = next.map { g ->
+                    if (g.tag == selTag && (selOrigin < 0L || g.originGroupId == selOrigin)) {
+                        g.copy(selected = selRef)
+                    } else {
+                        g
+                    }
+                }
+            }
+            return next
+        }
+
         val policyGroups = if (policyMode) {
             val (existingPolicyGroups, isSubOwned) = effectivePolicyGroupsForSub(resolvedActiveGroupId)
-            val rawPolicyGroups = if (isSubOwned) {
+            val baseGroups = if (isSubOwned) {
                 existingPolicyGroups
             } else {
                 template?.groups ?: existingPolicyGroups
             }
-            CoreBridge.applyPolicyGroupOverrides(rawPolicyGroups, settings.overrideJson)
+            val scopeOrigin = if (isSubOwned) resolvedActiveGroupId else 0L
+            val editedGroups = applyCandidatePolicyEdits(baseGroups, scopeOrigin)
+            CoreBridge.applyPolicyGroupOverrides(editedGroups, settings.overrideJson)
         } else if (!isDirectMode && (config.protocol == ProxyProtocol.CHAIN || config.detourRef.isNotBlank())) {
             // Keep PolicyGroupsEnabled=false while supplying scoped groups for explicit pg:<tag> detours.
-            effectivePolicyGroupsForSub(resolvedActiveGroupId).first
+            val (scoped, isSubOwned) = effectivePolicyGroupsForSub(resolvedActiveGroupId)
+            applyCandidatePolicyEdits(scoped, if (isSubOwned) resolvedActiveGroupId else 0L)
         } else {
             emptyList()
         }
@@ -95,7 +137,10 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
                 )
             }
             val existingAllPolicyGroups = allEffectivePolicyGroups()
-            val allPolicyGroups = template?.allGroups(existingAllPolicyGroups) ?: existingAllPolicyGroups
+            val allPolicyGroups = applyCandidatePolicyEdits(
+                template?.allGroups(existingAllPolicyGroups) ?: existingAllPolicyGroups,
+                null,
+            )
             val compiled = CoreBridge.compileTopology(
                 TopologyCompileRequestDto(
                     activeProfileId = activeProfileId,
@@ -111,9 +156,21 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
                 ),
             ).getOrThrow()
             resolvedPrimaryTag = compiled.primaryTag.ifBlank { "proxy" }
-            SingBoxConfigBuilder.buildRuntimeConfigFromTopology(compiled, settings, rules, ruleSetPaths)
+            SingBoxConfigBuilder.buildRuntimeConfigFromTopology(
+                compiled,
+                settings,
+                rules,
+                ruleSetPaths,
+                defaultFinalOutbound = defaultFinalOutbound,
+            )
         } else {
-            SingBoxConfigBuilder.buildRuntimeConfig(config, settings, rules, ruleSetPaths)
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config,
+                settings,
+                rules,
+                ruleSetPaths,
+                defaultFinalOutbound = defaultFinalOutbound,
+            )
         }
         primaryTag = resolvedPrimaryTag
         val activeGrp = if (policyMode && resolvedActiveGroupId > 0L) getGroup(resolvedActiveGroupId) else null

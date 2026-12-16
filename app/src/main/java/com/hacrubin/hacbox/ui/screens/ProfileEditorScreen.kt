@@ -123,6 +123,15 @@ fun ProfileEditorScreen(
     var password by remember { mutableStateOf(initialConfig.password) }
     var username by remember { mutableStateOf(initialConfig.username) }
     var method by remember { mutableStateOf(initialConfig.method) }
+    var ssPlugin by remember { mutableStateOf(initialConfig.plugin) }
+    var ssPluginOpts by remember { mutableStateOf(initialConfig.pluginOpts) }
+    var ssPluginMenuOpen by remember { mutableStateOf(false) }
+    var ssCustomPluginMode by remember {
+        mutableStateOf(
+            initialConfig.plugin.isNotBlank() &&
+                initialConfig.plugin.lowercase() !in setOf("obfs-local", "obfs", "simple-obfs", "v2ray-plugin", "shadow-tls", "shadowtls", "gost-plugin", "restls"),
+        )
+    }
     var flow by remember { mutableStateOf(initialConfig.flow) }
     var transport by remember { mutableStateOf(initialConfig.transport) }
     var transportPath by remember { mutableStateOf(initialConfig.transportPath) }
@@ -292,6 +301,8 @@ fun ProfileEditorScreen(
             password = password,
             username = username.trim(),
             method = method.trim(),
+            plugin = if (protocol == ProxyProtocol.SHADOWSOCKS) ssPlugin.trim() else "",
+            pluginOpts = if (protocol == ProxyProtocol.SHADOWSOCKS && ssPlugin.isNotBlank()) ssPluginOpts.trim() else "",
             flow = flow.trim(),
             vlessEncryption = if (protocol == ProxyProtocol.VLESS) vlessEncryption.trim() else "",
             wsEarlyData = if (supportsWs) (wsEarlyData.toIntOrNull() ?: 0).coerceAtLeast(0) else 0,
@@ -557,9 +568,9 @@ fun ProfileEditorScreen(
                                     PrismTextField(uuid, { uuid = it }, "UUID", label = "UUID")
                                 }
                                 ProxyProtocol.SHADOWSOCKS -> {
-                                    PrismTextField(method, { method = it }, "2022-blake3-aes-128-gcm", label = "Method")
+                                    PrismTextField(method, { method = it }, "", label = "Method")
                                     Spacer(Modifier.height(10.dp))
-                                    PrismTextField(password, { password = it }, "Password", label = "Password")
+                                    PrismTextField(password, { password = it }, "", label = "Password")
                                 }
                                 ProxyProtocol.TROJAN -> {
                                     PrismTextField(password, { password = it }, "Password", label = "Password")
@@ -933,6 +944,82 @@ fun ProfileEditorScreen(
                                     PrismTextField(password, { password = it }, "Password", label = "Password")
                                 }
                                 ProxyProtocol.CHAIN, ProxyProtocol.CUSTOM -> Unit
+                            }
+                        }
+                    }
+                }
+
+                if (protocol == ProxyProtocol.SHADOWSOCKS) {
+                    item(key = "ss_plugin") {
+                        val normalizedPlugin = when (ssPlugin.trim().lowercase()) {
+                            "obfs", "simple-obfs" -> "obfs-local"
+                            "shadowtls" -> "shadow-tls"
+                            else -> ssPlugin.trim().lowercase()
+                        }
+                        val presetPlugins = listOf(
+                            "" to (if (isEnglish) "None" else "无"),
+                            "obfs-local" to "obfs-local",
+                            "v2ray-plugin" to "v2ray-plugin",
+                            "shadow-tls" to "shadow-tls",
+                            "gost-plugin" to "gost-plugin",
+                            "restls" to "restls",
+                        )
+                        val pluginValueText = when {
+                            ssCustomPluginMode -> if (isEnglish) "Custom" else "自定义"
+                            normalizedPlugin.isEmpty() -> if (isEnglish) "None" else "无"
+                            else -> presetPlugins.firstOrNull { it.first == normalizedPlugin }?.second ?: ssPlugin
+                        }
+                        Column {
+                            PrismGroupLabel(if (isEnglish) "Plugin" else "插件")
+                            PrismGroupedCard {
+                                PrismDropdownRow(
+                                    title = if (isEnglish) "Plugin" else "插件类型",
+                                    valueText = pluginValueText,
+                                    expanded = ssPluginMenuOpen,
+                                    onExpandedChange = { ssPluginMenuOpen = it },
+                                    actions = {
+                                        presetPlugins.map { (key, label) ->
+                                            PrismMenuAction(
+                                                title = label,
+                                                selected = !ssCustomPluginMode && normalizedPlugin == key,
+                                                onClick = {
+                                                    ssCustomPluginMode = false
+                                                    ssPlugin = key
+                                                    if (key.isEmpty()) ssPluginOpts = ""
+                                                },
+                                            )
+                                        } + PrismMenuAction(
+                                            title = if (isEnglish) "Custom" else "自定义",
+                                            selected = ssCustomPluginMode,
+                                            onClick = { ssCustomPluginMode = true },
+                                        )
+                                    },
+                                )
+                                if (ssCustomPluginMode || ssPlugin.isNotBlank()) {
+                                    PrismHairlineDivider()
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        if (ssCustomPluginMode) {
+                                            PrismTextField(
+                                                value = ssPlugin,
+                                                onValueChange = { ssPlugin = it },
+                                                label = if (isEnglish) "Plugin Name" else "插件名称",
+                                                mono = true,
+                                            )
+                                        }
+                                        PrismTextField(
+                                            value = ssPluginOpts,
+                                            onValueChange = { ssPluginOpts = it },
+                                            label = if (isEnglish) "Plugin Options" else "插件参数",
+                                            mono = true,
+                                            singleLine = false,
+                                            minLines = 2,
+                                            maxLines = 4,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

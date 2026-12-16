@@ -143,3 +143,69 @@ func TestWebDAVRoundTrip(t *testing.T) {
 		t.Fatalf("WebDAVDownload = %q, want %q", string(got), string(payload))
 	}
 }
+
+func TestMergeSettingsClearsExplicitEmptyPerAppListsAndProjectsMode(t *testing.T) {
+	local := model.DefaultAppSettings()
+	local.PerAppEnabled = true
+	local.PerAppBypassMode = true
+	local.PerAppEntries = []model.PerAppEntry{{ID: "a", Name: "A", Pattern: "a.exe"}}
+	local.PerAppBypassEntries = []model.PerAppEntry{{ID: "a", Name: "A", Pattern: "a.exe"}}
+	local.PerAppProxyEntries = []model.PerAppEntry{{ID: "b", Name: "B", Pattern: "b.exe"}}
+	local.TunAppBundles = []string{"browser"}
+	local.TunBypassBundles = []string{"browser"}
+	local.TunProxyBundles = []string{"dev_tools"}
+
+	// Remote explicitly switches to proxy-only mode with BOTH lists cleared to empty.
+	remoteSettings := model.DefaultAppSettings()
+	remoteSettings.PerAppEnabled = true
+	remoteSettings.PerAppBypassMode = false
+	remoteSettings.PerAppEntries = nil
+	remoteSettings.PerAppBypassEntries = nil
+	remoteSettings.PerAppProxyEntries = nil
+	remoteSettings.TunAppBundles = nil
+	remoteSettings.TunBypassBundles = nil
+	remoteSettings.TunProxyBundles = nil
+
+	payload := BuildPayload(remoteSettings, nil, nil, nil, nil)
+	merged := MergePayloadIntoSettings(local, &payload)
+
+	if merged.PerAppBypassMode {
+		t.Fatalf("expected PerAppBypassMode=false after merge")
+	}
+	if len(merged.PerAppEntries) != 0 || len(merged.PerAppBypassEntries) != 0 || len(merged.PerAppProxyEntries) != 0 {
+		t.Fatalf("expected all per-app entry lists cleared, got active=%v bypass=%v proxy=%v",
+			merged.PerAppEntries, merged.PerAppBypassEntries, merged.PerAppProxyEntries)
+	}
+	if len(merged.TunAppBundles) != 0 || len(merged.TunBypassBundles) != 0 || len(merged.TunProxyBundles) != 0 {
+		t.Fatalf("expected all tun bundle lists cleared, got active=%v bypass=%v proxy=%v",
+			merged.TunAppBundles, merged.TunBypassBundles, merged.TunProxyBundles)
+	}
+}
+
+func TestLegacyNullSnapshotProjectsTargetModeList(t *testing.T) {
+	bypassList := []model.PerAppEntry{{ID: "b", Name: "bypass-app", Enabled: true, Pattern: "bypass.exe"}}
+	proxyList := []model.PerAppEntry{{ID: "p", Name: "proxy-app", Enabled: true, Pattern: "proxy.exe"}}
+	local := model.DefaultAppSettings()
+	local.PerAppEnabled = true
+	local.PerAppBypassMode = true
+	local.PerAppDualInit = true
+	local.PerAppEntries = bypassList
+	local.PerAppBypassEntries = bypassList
+	local.PerAppProxyEntries = proxyList
+	local.TunAppBundles = []string{"bypass-bundle"}
+	local.TunBypassBundles = []string{"bypass-bundle"}
+	local.TunProxyBundles = []string{"proxy-bundle"}
+
+	payload := BuildPayload(local, nil, nil, nil, nil)
+	payload.PlatformSnapshots[runtime.GOOS] = json.RawMessage(`{"perAppEnabled":true,"perAppBypassMode":false,"perAppEntries":null,"tunAppBundles":null}`)
+	merged := MergePayloadIntoSettings(local, &payload)
+	if merged.PerAppBypassMode {
+		t.Fatal("expected PerAppBypassMode=false")
+	}
+	if len(merged.PerAppEntries) != 1 || merged.PerAppEntries[0].Name != "proxy-app" {
+		t.Fatalf("expected proxy-app projected, got %+v", merged.PerAppEntries)
+	}
+	if len(merged.TunAppBundles) != 1 || merged.TunAppBundles[0] != "proxy-bundle" {
+		t.Fatalf("expected proxy-bundle projected, got %+v", merged.TunAppBundles)
+	}
+}

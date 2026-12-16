@@ -52,6 +52,10 @@ func main() {
 		serviceMode      = flag.Bool("service", false, "Run as Windows Service (or standalone local TCP daemon)")
 		installService   = flag.Bool("install-service", false, "Install and start HacBoxCoreService (requires elevation)")
 		uninstallService = flag.Bool("uninstall-service", false, "Stop and uninstall HacBoxCoreService")
+		applyUpdate      = flag.String("apply-update", "", "Apply Windows desktop update plan JSON natively (no PowerShell)")
+		applyUpdatePriv  = flag.String("apply-update-privileged", "", "Execute privileged Windows update mirror/service restart step")
+		extractZip       = flag.String("extract-zip", "", "Extract a ZIP archive natively into --extract-dest")
+		extractDest      = flag.String("extract-dest", "", "Destination directory for --extract-zip")
 		setSysProxy      = flag.String("set-sysproxy", "", "Enable OS system proxy (host:port) in current user session and exit")
 		sysProxyBypass   = flag.String("sysproxy-bypass", "", "Extra semicolon-separated bypass domains for --set-sysproxy")
 		clearSysProxy    = flag.Bool("clear-sysproxy", false, "Disable OS system proxy in current user session and exit")
@@ -89,6 +93,34 @@ func main() {
 	if *clearSysProxy {
 		if err := sysproxy.Disable(*userSID); err != nil {
 			fmt.Fprintln(os.Stderr, "clear-sysproxy failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *extractZip != "" {
+		if *extractDest == "" {
+			fmt.Fprintln(os.Stderr, "--extract-dest is required with --extract-zip")
+			os.Exit(1)
+		}
+		if err := elevate.ExtractZip(*extractZip, *extractDest); err != nil {
+			fmt.Fprintln(os.Stderr, "extract-zip failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *applyUpdatePriv != "" {
+		if err := elevate.ApplyWindowsUpdate(*applyUpdatePriv, true); err != nil {
+			fmt.Fprintln(os.Stderr, "apply-update-privileged failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *applyUpdate != "" {
+		if err := elevate.ApplyWindowsUpdate(*applyUpdate, false); err != nil {
+			fmt.Fprintln(os.Stderr, "apply-update failed:", err)
 			os.Exit(1)
 		}
 		return

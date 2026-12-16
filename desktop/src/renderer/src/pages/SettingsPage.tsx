@@ -358,6 +358,13 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             onClick={() => openSubPage('updates')}
           />
           <PrismHairlineDivider startIndent={52} />
+          <PrismSwitchRow
+            glyph="Sync"
+            title={strings.autoCheckUpdateLabel}
+            checked={settings.autoCheckUpdate !== false}
+            onChange={(v) => void updateSettings({ autoCheckUpdate: v }, false)}
+          />
+          <PrismHairlineDivider startIndent={52} />
           <PrismSettingRow
             glyph="Help"
             title={strings.usageGuideTitle}

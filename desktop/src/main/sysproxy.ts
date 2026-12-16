@@ -2,8 +2,85 @@ import { execFile, execFileSync, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type { RoutingRule, StateSnapshot } from '../shared/types'
 
-function extractDirectBypassArg(rules: RoutingRule[] | undefined): string {
-  if (!rules || rules.length === 0) return ''
+function resolveActiveScopedRules(snap: StateSnapshot): RoutingRule[] {
+  const all = snap.rules || []
+  if (all.length === 0) return []
+  const settings = snap.settings
+  const groups = snap.groups || []
+  const profiles = snap.profiles || []
+  const routingProfiles = snap.routingProfiles || []
+
+  let activeGroupId = 0
+  if (settings.selectedProfileId) {
+    const sel = profiles.find((p) => p.id === settings.selectedProfileId)
+    if (sel && sel.groupId && groups.some((g) => g.id === sel.groupId)) {
+      activeGroupId = sel.groupId
+    }
+  }
+  if (!activeGroupId && settings.selectedGroupId && groups.some((g) => g.id === settings.selectedGroupId)) {
+    activeGroupId = settings.selectedGroupId
+  }
+  if (!activeGroupId && groups.length > 0) {
+    activeGroupId = groups[0].id
+  }
+
+  const activeGroup = groups.find((g) => g.id === activeGroupId)
+  if (
+    settings.policyGroupsEnabled &&
+    activeGroup &&
+    (activeGroup.importMode || '').toUpperCase() === 'FULL_CONFIG'
+  ) {
+    const owned = all.filter((r) => (r.originGroupId || 0) === activeGroup.id)
+    if (owned.length > 0) {
+      return owned
+    }
+  }
+
+  const knownProfileIds = new Set(routingProfiles.map((rp) => (rp.id || '').trim()).filter(Boolean))
+  const boundId = (activeGroup?.routingProfileId || '').trim()
+  const globalId = (settings.activeRoutingProfileId || '').trim()
+  let targetProfileId = 'default'
+  if (boundId && (knownProfileIds.size === 0 || knownProfileIds.has(boundId))) {
+    targetProfileId = boundId
+  } else if (globalId && (knownProfileIds.size === 0 || knownProfileIds.has(globalId))) {
+    targetProfileId = globalId
+  }
+
+  return all
+    .filter((r) => (r.originGroupId || 0) === 0 && ((r.profileId || '').trim() || 'default') === targetProfileId)
+    .slice()
+    .sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0) || (a.id ?? 0) - (b.id ?? 0))
+}
+
+function extractDirectBypassArg(snap: StateSnapshot): string {
+  const mode = (snap.settings?.outboundMode || 'RULE').trim().toUpperCase()
+  if (mode !== 'RULE') return ''
+  if (Array.isArray(snap.effectiveSysProxyBypass)) {
+    return snap.effectiveSysProxyBypass
+      .map((s) => (s || '').trim())
+      .filter(Boolean)
+      .join(';')
+  }
+
+  const rules = resolveActiveScopedRules(snap)
+  if (rules.length === 0) return ''
+
+  const shadowedExact = new Set<string>()
+  const shadowedSuffixes: string[] = []
+  const shadowedKeywords: string[] = []
+  const isShadowed = (host: string) => {
+    const h = host.trim().replace(/^\.+/, '').toLowerCase()
+    if (!h) return true
+    if (shadowedExact.has(h)) return true
+    for (const sfx of shadowedSuffixes) {
+      if (h === sfx || h.endsWith(`.${sfx}`)) return true
+    }
+    for (const kw of shadowedKeywords) {
+      if (h.includes(kw)) return true
+    }
+    return false
+  }
+
   const seen = new Set<string>()
   const out: string[] = []
   const add = (raw: string) => {
@@ -21,12 +98,43 @@ function extractDirectBypassArg(rules: RoutingRule[] | undefined): string {
       .filter(Boolean)
 
   for (const r of rules) {
-    if (!r.enabled || (r.outbound || '').trim().toLowerCase() !== 'direct') continue
+    if (!r.enabled) continue
+    if ((r.outbound || '').trim().toLowerCase() !== 'direct') {
+      // Stop emitting OS bypass exceptions once an earlier non-direct rule relies on matchers
+      // that WinINet/OS proxy exceptions cannot evaluate safely.
+      if (
+        r.ruleSets?.trim() ||
+        r.ports?.trim() ||
+        r.network?.trim() ||
+        r.ipCidrs?.trim() ||
+        r.packages?.trim() ||
+        r.processNames?.trim() ||
+        r.processPaths?.trim() ||
+        r.processPathRegexes?.trim()
+      ) {
+        break
+      }
+      for (const d of splitTokens(r.domains)) {
+        const clean = d.replace(/^\.+/, '').toLowerCase()
+        if (clean) shadowedExact.add(clean)
+      }
+      for (const s of splitTokens(r.domainSuffixes)) {
+        const clean = s.replace(/^\.+/, '').toLowerCase()
+        if (clean) shadowedSuffixes.push(clean)
+      }
+      for (const kw of splitTokens(r.domainKeywords)) {
+        const clean = kw.toLowerCase()
+        if (clean) shadowedKeywords.push(clean)
+      }
+      continue
+    }
     if (
       r.originGroupId ||
       r.ruleSets?.trim() ||
       r.ports?.trim() ||
       r.network?.trim() ||
+      r.ipCidrs?.trim() ||
+      r.packages?.trim() ||
       r.processNames?.trim() ||
       r.processPaths?.trim() ||
       r.processPathRegexes?.trim()
@@ -34,11 +142,32 @@ function extractDirectBypassArg(rules: RoutingRule[] | undefined): string {
       continue
     }
     for (const d of splitTokens(r.domains)) {
-      add(d)
+      const clean = d.replace(/^\.+/, '')
+      if (clean && !isShadowed(clean)) {
+        add(clean)
+      }
     }
     for (const s of splitTokens(r.domainSuffixes)) {
       const clean = s.replace(/^\.+/, '')
-      if (clean) {
+      if (!clean || isShadowed(clean)) continue
+      if (shadowedKeywords.length > 0) continue
+      const lc = clean.toLowerCase()
+      let subShadowed = false
+      for (const ex of shadowedExact) {
+        if (ex === lc || ex.endsWith(`.${lc}`)) {
+          subShadowed = true
+          break
+        }
+      }
+      if (!subShadowed) {
+        for (const sfx of shadowedSuffixes) {
+          if (sfx === lc || sfx.endsWith(`.${lc}`)) {
+            subShadowed = true
+            break
+          }
+        }
+      }
+      if (!subShadowed) {
         add(clean)
         add(`*.${clean}`)
       }
@@ -75,7 +204,7 @@ export class UserSessionSysProxy {
       snap.settings.mixedPort > 0
 
     const target = wantEnable ? `127.0.0.1:${snap.settings.mixedPort}` : null
-    const extraBypass = wantEnable ? extractDirectBypassArg(snap.rules) : ''
+    const extraBypass = wantEnable ? extractDirectBypassArg(snap) : ''
     const key = target ? `${target}|${extraBypass}` : null
     if (!this.appliedOnce && !this.ownedProxy && key === null) {
       // Do not disturb existing OS proxy on cold startup while HacBox core is stopped
@@ -130,7 +259,7 @@ export class UserSessionSysProxy {
     await this.queue
     if (this.shuttingDown || this.activeChild || !this.hasConfirmed) return false
     const expected = snapshot.settings.systemProxyEnabled
-      ? `127.0.0.1:${snapshot.settings.mixedPort}|${extractDirectBypassArg(snapshot.rules)}`
+      ? `127.0.0.1:${snapshot.settings.mixedPort}|${extractDirectBypassArg(snapshot)}`
       : null
     return this.confirmedKey === expected
   }

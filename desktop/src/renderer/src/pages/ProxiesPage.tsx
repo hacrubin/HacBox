@@ -5,6 +5,7 @@ import { PrismFluidGrid, PrismPageShell, PrismToolbar } from '@/prism/PrismLayou
 import {
   PrismCard,
   PrismDialog,
+  PrismHairlineDivider,
   PrismPillButton,
   PrismPopoverMenu,
   PrismSearchBar,
@@ -716,7 +717,8 @@ export const ProxiesPage: React.FC = () => {
           const nextTag = g.tag.trim()
           const firstVisible = scopedPolicyGroups.find((x) => !x.hidden)
           const isPrimary = Boolean(firstVisible) && (firstVisible!.id === g.id || firstVisible!.tag === prevTag || firstVisible!.tag === nextTag)
-          await savePolicyGroup(g)
+          const ok = await savePolicyGroup(g)
+          if (!ok) return false
           const targetRef = `pg:${nextTag}`
           const boundSet = new Set(boundRuleIds)
           for (const r of scopedRules) {
@@ -734,6 +736,7 @@ export const ProxiesPage: React.FC = () => {
               await saveRule({ ...r, outbound: isPrimary ? 'direct' : 'proxy' })
             }
           }
+          return true
         }}
       />
       <QrImportDialog
@@ -765,6 +768,12 @@ const NodeEditorForm: React.FC<{
     Object.entries(profile.config.wgAmnezia || {}).map(([k, v]) => `${k} = ${v}`).join('\n')
   )
   const [realmStun, setRealmStun] = useState((profile.config.realmStun || []).join(', '))
+  const [ssCustomPluginMode, setSsCustomPluginMode] = useState(() => {
+    const raw = (profile.config.plugin || '').trim().toLowerCase()
+    if (!raw) return false
+    const norm = raw === 'obfs' || raw === 'simple-obfs' ? 'obfs-local' : raw === 'shadowtls' ? 'shadow-tls' : raw
+    return !['obfs-local', 'v2ray-plugin', 'shadow-tls', 'gost-plugin', 'restls'].includes(norm)
+  })
   const patch = (p: Partial<ProxyConfig>) => setCfg((c) => ({ ...c, ...p }))
   const otherNodes = useMemo(
     () => allProfiles.filter((p) => p.id !== profile.id && p.protocol !== 'CUSTOM'),
@@ -834,6 +843,13 @@ const NodeEditorForm: React.FC<{
           delete config.realmToken
           delete config.realmStun
           delete config.realmIpVersion
+        }
+        if (cfg.protocol === 'SHADOWSOCKS') {
+          config.plugin = (cfg.plugin || '').trim() || undefined
+          config.pluginOpts = config.plugin ? (cfg.pluginOpts || '').trim() || undefined : undefined
+        } else {
+          delete config.plugin
+          delete config.pluginOpts
         }
         if (cfg.protocol !== 'OPENCONNECT') {
           delete config.ocFlavor
@@ -1047,6 +1063,80 @@ const NodeEditorForm: React.FC<{
               />
             </div>
           )}
+
+          {cfg.protocol === 'SHADOWSOCKS' && (() => {
+            const rawPlugin = (cfg.plugin || '').trim()
+            const normPlugin =
+              rawPlugin.toLowerCase() === 'obfs' || rawPlugin.toLowerCase() === 'simple-obfs'
+                ? 'obfs-local'
+                : rawPlugin.toLowerCase() === 'shadowtls'
+                  ? 'shadow-tls'
+                  : rawPlugin.toLowerCase()
+            const builtInPlugins = ['obfs-local', 'v2ray-plugin', 'shadow-tls', 'gost-plugin', 'restls']
+            const isCustom = ssCustomPluginMode || (rawPlugin !== '' && !builtInPlugins.includes(normPlugin))
+            const selectVal = isCustom ? '__custom__' : rawPlugin === '' ? '' : normPlugin
+            return (
+              <div className="rounded-[18px] overflow-hidden" style={{ backgroundColor: 'var(--hb-block)' }}>
+                <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                  <span className="text-[13.5px] font-medium">{isEnglish ? 'Plugin' : '插件'}</span>
+                  <PrismSelect
+                    size="compact"
+                    surface="card"
+                    align="right"
+                    value={selectVal}
+                    options={[
+                      { value: '', label: isEnglish ? 'None' : '无' },
+                      { value: 'obfs-local', label: 'obfs-local' },
+                      { value: 'v2ray-plugin', label: 'v2ray-plugin' },
+                      { value: 'shadow-tls', label: 'shadow-tls' },
+                      { value: 'gost-plugin', label: 'gost-plugin' },
+                      { value: 'restls', label: 'restls' },
+                      { value: '__custom__', label: isEnglish ? 'Custom' : '自定义' }
+                    ]}
+                    onChange={(v) => {
+                      if (v === '') {
+                        setSsCustomPluginMode(false)
+                        patch({ plugin: '', pluginOpts: '' })
+                      } else if (v === '__custom__') {
+                        setSsCustomPluginMode(true)
+                        if (builtInPlugins.includes(normPlugin)) {
+                          patch({ plugin: '' })
+                        }
+                      } else {
+                        setSsCustomPluginMode(false)
+                        patch({ plugin: v })
+                      }
+                    }}
+                  />
+                </div>
+                {(isCustom || rawPlugin !== '') && (
+                  <>
+                    <PrismHairlineDivider startIndent={16} endIndent={16} />
+                    <div className="p-4 space-y-3">
+                      {isCustom && (
+                        <PrismTextField
+                          surface="card"
+                          mono
+                          label={isEnglish ? 'Plugin Name' : '插件名称'}
+                          value={cfg.plugin || ''}
+                          onChange={(v) => patch({ plugin: v })}
+                        />
+                      )}
+                      <PrismTextField
+                        surface="card"
+                        mono
+                        multiline
+                        rows={2}
+                        label={isEnglish ? 'Plugin Options' : '插件参数'}
+                        value={cfg.pluginOpts || ''}
+                        onChange={(v) => patch({ pluginOpts: v })}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            )
+          })()}
 
           {cfg.protocol === 'SHADOWSOCKSR' && (
             <div className="rounded-[18px] p-4 space-y-3" style={{ backgroundColor: 'var(--hb-block)' }}>

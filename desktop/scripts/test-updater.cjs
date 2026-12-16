@@ -1,8 +1,10 @@
 // Run with node scripts/test-updater.cjs. Sessions, update storage and deadlines
 // are isolated so the suite never contacts GitHub or changes the system proxy.
 const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
+const { Readable } = require('node:stream')
 const { test } = require('node:test')
 const { setImmediate: flush } = require('node:timers/promises')
 const vm = require('node:vm')
@@ -15,7 +17,8 @@ function compile(name) {
 
 const network = compile('update-network')
 const updater = compile('updater')
-const hash = 'a1'.repeat(32)
+const mockPackageBytes = Buffer.from('hacbox-mock-release-package')
+const hash = crypto.createHash('sha256').update(mockPackageBytes).digest('hex')
 const zip = 'HacBox-win-x64.zip'
 const meta = 'desktop-release-meta.json'
 const sums = 'SHA256SUMS-desktop.txt'
@@ -29,13 +32,13 @@ function listing(names = [zip], digest = 'sha256:' + hash, tag = 'v1.2.3') {
   return JSON.stringify([{ tag_name: tag, assets }])
 }
 
-function fixture(fetch, platform = 'win32', arch = 'x64') {
+function fixture(fetch, platform = 'win32', arch = 'x64', opts = {}) {
   const requests = []
   const timers = new Set()
   const snapshot = { status: { state: 'RUNNING' }, settings: { outboundMode: 'RULE', mixedPort: 8080 } }
   const core = { call: async () => snapshot }
   const electron = {
-    app: { getPath: () => 'mock' },
+    app: { getPath: () => 'mock', ...(opts.isPackaged ? { isPackaged: true } : {}) },
     session: {
       fromPartition(name) {
         const proxy = name === 'hacbox-updater-proxy'
@@ -59,6 +62,10 @@ function fixture(fetch, platform = 'win32', arch = 'x64') {
     'node:fs': {
       mkdirSync() {},
       writeFileSync() {},
+      rmSync() { if (opts.rmSyncError) throw opts.rmSyncError },
+      readdirSync: () => [],
+      statSync: () => ({ size: mockPackageBytes.length }),
+      createReadStream: () => Readable.from([mockPackageBytes]),
       existsSync: (file) => file === 'ready.zip' || file.endsWith('pending-1.2.3.part')
     }
   }
@@ -81,7 +88,7 @@ function fixture(fetch, platform = 'win32', arch = 'x64') {
     return exports
   }
   mocks['./update-network'] = load(network)
-  const { DesktopUpdater, buildWindowsApplyUpdateScript } = load(updater)
+  const { DesktopUpdater, buildWindowsUpdatePlan } = load(updater)
   const app = new DesktopUpdater(core, () => null, () => {})
   async function fire(ms) {
     await flush()
@@ -90,7 +97,7 @@ function fixture(fetch, platform = 'win32', arch = 'x64') {
     timers.delete(timer)
     timer.fn()
   }
-  return { app, snapshot, core, requests, timers, fire, buildWindowsApplyUpdateScript }
+  return { app, snapshot, core, requests, timers, fire, buildWindowsUpdatePlan }
 }
 
 function pendingBody() {
@@ -328,9 +335,9 @@ test('resumable downloads keep Range, stream once and respect user cancellation'
   assert.equal(timers.size, 0)
 })
 
-test('Windows apply-update script relaunches HacBox with --show', () => {
-  const { buildWindowsApplyUpdateScript } = fixture(() => new Response(listing()))
-  const script = buildWindowsApplyUpdateScript({
+test('Windows native update plan relaunches HacBox with --show and contains no PowerShell', () => {
+  const { buildWindowsUpdatePlan } = fixture(() => new Response(listing()))
+  const plan = buildWindowsUpdatePlan({
     pidToWait: 1234,
     sourceDir: 'C:\\stage',
     installDir: 'C:\\Program Files\\HacBox',
@@ -338,8 +345,99 @@ test('Windows apply-update script relaunches HacBox with --show', () => {
     pkgPath: 'C:\\stage\\update.zip',
     exePath: 'C:\\Program Files\\HacBox\\HacBox.exe',
     logPath: 'C:\\stage\\apply-update.log',
-    restartScriptPath: 'C:\\stage\\restart-service.ps1',
     endpointPath: 'C:\\stage\\service-endpoint.json'
   })
-  assert.match(script, /Start-Process -FilePath \$exePath -ArgumentList '--show' -WorkingDirectory \$installDir/)
+  assert.deepEqual(Array.from(plan.relaunchArgs), ['--show'])
+  const updaterSource = fs.readFileSync(path.join(__dirname, '../src/main/updater.ts'), 'utf8')
+  assert.equal(/powershell\.exe|wscript\.exe|\.ps1\b|\.vbs\b/i.test(updaterSource), false)
+})
+
+test('silent check cannot overwrite newer INSTALLING or cancelled IDLE state', async () => {
+  // 1) Silent check resolves after install begins
+  let held1 = false
+  let releaseOk
+  const f1 = fixture(() => {
+    if (!held1) {
+      held1 = true
+      return new Promise((resolve) => { releaseOk = resolve })
+    }
+    return new Response('', { status: 404 })
+  })
+  f1.app.setState({ phase: 'READY', readyFilePath: 'ready.zip', targetVersion: '1.2.3', checkedAtMs: 0 })
+  const pending1 = f1.app.check({ silent: true })
+  await flush()
+  f1.app.setState({ phase: 'INSTALLING' })
+  releaseOk(new Response(listing()))
+  await pending1
+  assert.equal(f1.app.getState().phase, 'INSTALLING')
+
+  // 2) Silent check rejects after user cancels ready package
+  let held2 = false
+  let rejectCheck
+  const f2 = fixture(() => {
+    if (!held2) {
+      held2 = true
+      return new Promise((_, reject) => { rejectCheck = reject })
+    }
+    return Promise.reject(new Error('network reset'))
+  })
+  f2.app.setState({ phase: 'READY', readyFilePath: 'ready.zip', targetVersion: '1.2.3', checkedAtMs: 0 })
+  const pending2 = f2.app.check({ silent: true })
+  await flush()
+  f2.app.cancel()
+  assert.equal(f2.app.getState().phase, 'IDLE')
+  rejectCheck(new Error('network reset'))
+  await pending2
+  assert.equal(f2.app.getState().phase, 'IDLE')
+  assert.equal(f2.app.getState().readyFilePath, '')
+})
+
+test('cancel while awaiting download headers stays IDLE while pause transitions to PAUSED', async () => {
+  const f1 = fixture(() => new Response(listing()))
+  await f1.app.check()
+  let signalReady1
+  const ready1 = new Promise((r) => { signalReady1 = r })
+  f1.app.fetchWithFallback = async (_url, init) => new Promise((_res, reject) => {
+    init.signal.addEventListener('abort', () => reject(new DOMException('cancel', 'AbortError')))
+    signalReady1()
+  })
+  const dl1 = f1.app.download()
+  await ready1
+  assert.equal(f1.app.getState().phase, 'DOWNLOADING')
+  assert.equal(f1.app.cancel().phase, 'IDLE')
+  await dl1
+  assert.equal(f1.app.getState().phase, 'IDLE')
+
+  const f2 = fixture(() => new Response(listing()))
+  await f2.app.check()
+  let signalReady2
+  const ready2 = new Promise((r) => { signalReady2 = r })
+  f2.app.fetchWithFallback = async (_url, init) => new Promise((_res, reject) => {
+    init.signal.addEventListener('abort', () => reject(new DOMException('pause', 'AbortError')))
+    signalReady2()
+  })
+  const dl2 = f2.app.download()
+  await ready2
+  f2.app.pause()
+  await dl2
+  assert.equal(f2.app.getState().phase, 'PAUSED')
+})
+
+test('corrupted package transitions to FAILED even if rmSync throws EBUSY', async () => {
+  const { app } = fixture(() => new Response(listing()), 'win32', 'x64', {
+    isPackaged: true,
+    rmSyncError: new Error('EBUSY')
+  })
+  await app.check()
+  const release = app.getState().release
+  app.setState({
+    phase: 'READY',
+    readyFilePath: 'ready.zip',
+    targetVersion: '1.2.3',
+    release: { ...release, updateAsset: { ...release.updateAsset, sha256: 'ff'.repeat(32) } }
+  })
+  app.applyWindowsUpdate = async () => { throw new Error('must not install corrupted package') }
+  await assert.rejects(app.installAndRestart(), /EBUSY|SHA-256/)
+  assert.equal(app.getState().phase, 'FAILED')
+  assert.equal(app.getState().readyFilePath, '')
 })

@@ -289,7 +289,7 @@ func (s *Server) applyFullSubscriptionBody(
 			}
 			var ownedRules []model.RoutingRule
 			for _, r := range s.store.Rules() {
-				if r.OriginGroupId == grp.ID {
+				if r.OriginGroupId == grp.ID && !r.UserManaged && strings.TrimSpace(r.ProfileID) != "__user__" {
 					ownedRules = append(ownedRules, r)
 				}
 			}
@@ -341,10 +341,33 @@ func (s *Server) applyFullSubscriptionBody(
 	importedRules := buildImportedRules(grp.ID, bundle.Rules, groupTags, nameToID)
 	hostsJson := marshalHostsJSON(bundle.Hosts)
 
+	prevSubSelected := make(map[string]string)
+	if isRefresh {
+		for _, pg := range candidate.PolicyGroups() {
+			if pg.OriginGroupId == grp.ID && strings.TrimSpace(pg.Selected) != "" {
+				prevSubSelected[pg.Tag] = pg.Selected
+			}
+		}
+	}
+
 	if err := candidate.ReplaceSubscriptionFullConfig(grp.ID, importedPGs, importedRules, hostsJson); err != nil {
 		return len(added), 0, 0, bundle.Warnings, true, err
 	}
 	if isRefresh {
+		lostSelections := make(map[string]string)
+		for _, pg := range candidate.PolicyGroups() {
+			if pg.OriginGroupId != grp.ID || strings.TrimSpace(pg.Selected) != "" {
+				continue
+			}
+			if prevSel, ok := prevSubSelected[pg.Tag]; ok {
+				if _, wasNodeRef := parsePolicyNodeSelectionID(prevSel); wasNodeRef {
+					lostSelections[pg.Tag] = prevSel
+				}
+			}
+		}
+		if err := s.repairPolicySelections(candidate, grp.ID, lostSelections); err != nil {
+			return 0, 0, 0, bundle.Warnings, true, err
+		}
 		if err := s.validateSubscriptionCandidate(candidate, grp.ID, added); err != nil {
 			return 0, 0, 0, bundle.Warnings, true, err
 		}
@@ -746,12 +769,11 @@ func (s *Server) buildRuntimeFromStore(
 		}
 	}
 	policyMode := coreSettings.PolicyGroupsEnabled
-	var rules []model.RoutingRule
-	if policyMode {
-		rules = source.EffectiveRulesForSub(activeSubID)
-	} else {
-		rules = source.EffectiveRulesForSub(0)
-	}
+	rules, defaultFinalOutbound := source.EffectiveRoutingForGroup(
+		activeSubID,
+		policyMode,
+		coreSettings.ActiveRoutingProfileID,
+	)
 	var reqTags []string
 	for _, r := range rules {
 		if r.Enabled {
@@ -767,6 +789,7 @@ func (s *Server) buildRuntimeFromStore(
 	policyGroups, _ := source.EffectivePolicyGroupsForSub(activeSubID)
 	allPolicyGroups := source.AllEffectivePolicyGroups()
 	effSettings := coreSettings
+	effSettings.ResolvedDefaultOutbound = defaultFinalOutbound
 	if policyMode {
 		effSettings.OverrideJson = overrideJson
 	} else {

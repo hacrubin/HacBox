@@ -358,16 +358,20 @@ export const PerAppScopeView: React.FC<{ scope: PerAppScope; embedded?: boolean 
                 <span className="text-[14px] font-semibold truncate">{strings.tunPerAppEnabled}</span>
               </div>
 
-              <PrismSegmentedControl
-                value={settings?.perAppBypassMode ? 'bypass' : 'allowlist'}
-                options={[
-                  { value: 'bypass', label: strings.appProxyBypass },
-                  { value: 'allowlist', label: strings.appProxyAllowlist }
-                ]}
-                onChange={(v) =>
-                  void updateSettings({ perAppBypassMode: v === 'bypass' }, Boolean(settings?.tunEnabled))
-                }
-              />
+              <div
+                className={settings?.perAppEnabled ? 'transition-opacity' : 'opacity-45 pointer-events-none select-none transition-opacity'}
+              >
+                <PrismSegmentedControl
+                  value={settings?.perAppBypassMode ? 'bypass' : 'allowlist'}
+                  options={[
+                    { value: 'bypass', label: strings.appProxyBypass },
+                    { value: 'allowlist', label: strings.appProxyAllowlist }
+                  ]}
+                  onChange={(v) =>
+                    void updateSettings({ perAppBypassMode: v === 'bypass' }, Boolean(settings?.tunEnabled))
+                  }
+                />
+              </div>
             </div>
           </PrismCard>
         )}
@@ -414,7 +418,14 @@ export const PerAppScopeView: React.FC<{ scope: PerAppScope; embedded?: boolean 
           </PrismCard>
         )}
 
-        {/* Unified Adaptive Filter Bar */}
+        {/* Unified Adaptive Filter Bar & Selection Area (grayed out when TUN Per-App is disabled) */}
+        <div
+          className={
+            !isWinBridge && !settings?.perAppEnabled
+              ? 'space-y-4 opacity-45 pointer-events-none select-none transition-opacity'
+              : 'space-y-4 transition-opacity'
+          }
+        >
         <PrismToolbar
           left={
             <PrismSegmentedControl
@@ -810,6 +821,7 @@ export const PerAppScopeView: React.FC<{ scope: PerAppScope; embedded?: boolean 
             )}
           </>
         )}
+        </div>
       </div>
 
       <PrismDialog open={showManual} title={strings.addManualRule} onClose={() => setShowManual(false)}>

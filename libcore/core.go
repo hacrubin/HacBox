@@ -781,6 +781,28 @@ func GetConnectionsJson() string {
 	return tracker.ConnectionsJson()
 }
 
+// DrainAppTrafficJson atomically drains incremental per-app traffic deltas since the previous drain.
+func DrainAppTrafficJson() string {
+	instanceMu.RLock()
+	tracker := mainTracker
+	instanceMu.RUnlock()
+	if tracker == nil {
+		return "[]"
+	}
+	return tracker.DrainAppTrafficJson()
+}
+
+// DrainDomainTrafficJson atomically drains incremental root-domain traffic deltas since the previous drain.
+func DrainDomainTrafficJson() string {
+	instanceMu.RLock()
+	tracker := mainTracker
+	instanceMu.RUnlock()
+	if tracker == nil {
+		return "[]"
+	}
+	return tracker.DrainDomainTrafficJson()
+}
+
 // CloseConnection closes a specific tracked connection by its UUID string.
 func CloseConnection(id string) bool {
 	instanceMu.RLock()

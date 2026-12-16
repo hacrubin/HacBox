@@ -595,8 +595,17 @@ export class TrayController {
         return
       }
       case 'selectProfile': {
-        const next = await this.core.call<StateSnapshot>('profile/select', { profileId: action.profileId })
-        pushState(next)
+        try {
+          const next = await this.core.call<StateSnapshot>('profile/select', { profileId: action.profileId })
+          pushState(next)
+        } catch {
+          try {
+            const fresh = await this.core.call<StateSnapshot>('state/get')
+            if (fresh) pushState(fresh)
+          } catch {
+            // ignore secondary refresh error
+          }
+        }
         return
       }
       case 'toggleFlag': {
@@ -629,13 +638,49 @@ export class TrayController {
     const running = snap?.status.state === 'RUNNING'
     const outboundMode: OutboundMode = snap?.settings.outboundMode || 'RULE'
 
-    const recentNodes = (snap?.profiles || []).slice(0, 10)
+    const allNodes = snap?.profiles || []
+    const policyMode = Boolean(snap?.settings.policyGroupsEnabled)
+    // topology.Compile emits the compiled primary group (st.orderedGroups[0]) first even when hidden.
+    const primaryRuntime = policyMode && running ? (snap?.runtimeGroups || [])[0] : undefined
+    const activeSubId =
+      allNodes.find((p) => p.id === snap?.settings.selectedProfileId)?.groupId ??
+      snap?.settings.selectedGroupId ??
+      0
+    const primaryPolicyCfg = policyMode
+      ? (snap?.policyGroups || []).find((g) => g.tag === primaryRuntime?.tag && (g.originGroupId || 0) === activeSubId) ||
+        (snap?.policyGroups || []).find((g) => g.tag === primaryRuntime?.tag && (g.originGroupId || 0) === 0)
+      : undefined
+    const selectableNodes = (() => {
+      if (!primaryRuntime || !primaryRuntime.selectable || primaryRuntime.type !== 'selector') {
+        return allNodes
+      }
+      const memberIds = new Set<number>()
+      for (const m of primaryRuntime.all || []) {
+        const match = /^node_(\d+)$/.exec(m)
+        if (match) memberIds.add(Number(match[1]))
+      }
+      const tracksActiveSub = Boolean(primaryPolicyCfg?.sourceGroupIds?.includes(-1))
+      if (!tracksActiveSub) {
+        return allNodes.filter((p) => memberIds.has(p.id))
+      }
+      return allNodes.filter((p) => p.groupId !== activeSubId || memberIds.has(p.id))
+    })()
+    const checkedProfileId = (() => {
+      if (primaryRuntime) {
+        // Use resolved effective target so nested sub-groups resolving to direct/block never highlight a stale node.
+        const effectiveTarget = primaryRuntime.resolved || primaryRuntime.selected || ''
+        const m = /^node_(\d+)$/.exec(effectiveTarget)
+        return m ? Number(m[1]) : -1
+      }
+      return snap?.settings.selectedProfileId ?? -1
+    })()
+    const recentNodes = selectableNodes.slice(0, 10)
     const nodeSubmenu: Electron.MenuItemConstructorOptions[] =
       recentNodes.length > 0
         ? recentNodes.map((p) => ({
             label: p.latencyMs > 0 ? `${p.name} (${p.latencyMs}ms)` : p.name,
             type: 'radio' as const,
-            checked: p.id === snap?.settings.selectedProfileId,
+            checked: p.id === checkedProfileId,
             click: () => void this.performAction({ type: 'selectProfile', profileId: p.id })
           }))
         : [{ label: isZh ? '暂无节点' : 'No nodes', enabled: false }]

@@ -2,14 +2,30 @@ package com.hacrubin.hacbox.data.repo
 
 import android.content.Context
 import com.hacrubin.hacbox.BuildConfig
+import com.hacrubin.hacbox.data.db.CustomRuleSetEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
 import java.util.concurrent.TimeUnit
+import java.util.zip.InflaterInputStream
+import com.hacrubin.hacbox.service.CoreBridge
 
 /**
  * Manages bundled & updatable sing-box binary rule-sets (.srs) in filesDir/rulesets.
@@ -19,6 +35,105 @@ import java.util.concurrent.TimeUnit
 object RuleSetManager {
     private const val ASSETS_DIR = "rulesets"
     private const val LOCAL_DIR = "rulesets"
+    // Matches locked sing-box@v1.14.6 constant.RuleSetVersionCurrent = 5 (supports v1..v5).
+    private const val MAX_RULE_SET_VERSION = 5
+
+    sealed interface FileBackupState {
+        data class Present(val backupFile: File) : FileBackupState
+        data object Absent : FileBackupState
+        data class Unreadable(val reason: String) : FileBackupState
+    }
+
+    data class RuleSetFileBackup(
+        val tag: String,
+        val srsState: FileBackupState,
+        val jsonState: FileBackupState,
+    )
+
+    suspend fun backupLocalFiles(context: Context, rawTag: String): Result<RuleSetFileBackup> = withContext(Dispatchers.IO) {
+        val tag = validateTag(rawTag) ?: return@withContext Result.failure(IllegalArgumentException("Invalid rule-set tag: $rawTag"))
+        val dir = rulesetDir(context)
+        fun stageOne(src: File): FileBackupState {
+            if (!src.exists()) return FileBackupState.Absent
+            if (!src.isFile) return FileBackupState.Unreadable("${src.name} is not a regular file")
+            val bak = File(dir, "${src.name}.${System.nanoTime()}.bak")
+            return runCatching {
+                src.inputStream().use { input ->
+                    bak.outputStream().use { output -> input.copyTo(output) }
+                }
+                FileBackupState.Present(bak)
+            }.getOrElse { err ->
+                bak.delete()
+                FileBackupState.Unreadable(err.message ?: "read failed")
+            }
+        }
+        val srsState = stageOne(File(dir, "$tag.srs"))
+        val jsonState = stageOne(File(dir, "$tag.json"))
+        val backup = RuleSetFileBackup(tag = tag, srsState = srsState, jsonState = jsonState)
+        val unreadable = buildList {
+            if (srsState is FileBackupState.Unreadable) add("$tag.srs: ${srsState.reason}")
+            if (jsonState is FileBackupState.Unreadable) add("$tag.json: ${jsonState.reason}")
+        }
+        if (unreadable.isNotEmpty()) {
+            cleanupBackup(backup)
+            Result.failure(IllegalStateException("Failed to back up rule-set $tag: ${unreadable.joinToString("; ")}"))
+        } else {
+            Result.success(backup)
+        }
+    }
+
+    suspend fun restoreLocalFiles(context: Context, backup: RuleSetFileBackup): Result<Unit> = withContext(Dispatchers.IO) {
+        val tag = validateTag(backup.tag) ?: return@withContext Result.failure(IllegalArgumentException("Invalid rule-set tag"))
+        val dir = rulesetDir(context)
+        val errors = mutableListOf<String>()
+        fun restoreOne(dest: File, state: FileBackupState) {
+            when (state) {
+                is FileBackupState.Unreadable -> {
+                    // Never delete or alter a file whose pre-change contents could not be read.
+                    errors += "refused to alter ${dest.name} (${state.reason})"
+                }
+                is FileBackupState.Present -> {
+                    val tmp = File(dir, "${dest.name}.${System.nanoTime()}.restore")
+                    val restored = runCatching {
+                        state.backupFile.inputStream().use { input ->
+                            tmp.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        if (!tmp.renameTo(dest)) {
+                            // Windows/FAT/scoped fallback: copy directly only if atomic rename fails
+                            dest.outputStream().use { out ->
+                                tmp.inputStream().use { inp -> inp.copyTo(out) }
+                            }
+                            tmp.delete()
+                        }
+                        true
+                    }.getOrDefault(false)
+                    if (restored) {
+                        state.backupFile.delete()
+                    } else {
+                        tmp.delete()
+                        errors += "failed to restore ${dest.name} (backup kept at ${state.backupFile.name})"
+                    }
+                }
+                is FileBackupState.Absent -> {
+                    if (dest.exists() && !dest.delete()) {
+                        errors += "failed to remove newly created ${dest.name}"
+                    }
+                }
+            }
+        }
+        restoreOne(File(dir, "$tag.srs"), backup.srsState)
+        restoreOne(File(dir, "$tag.json"), backup.jsonState)
+        if (errors.isNotEmpty()) {
+            Result.failure(IllegalStateException("Rule-set restore incomplete for $tag: ${errors.joinToString("; ")}"))
+        } else {
+            Result.success(Unit)
+        }
+    }
+
+    suspend fun cleanupBackup(backup: RuleSetFileBackup) = withContext(Dispatchers.IO) {
+        if (backup.srsState is FileBackupState.Present) backup.srsState.backupFile.delete()
+        if (backup.jsonState is FileBackupState.Present) backup.jsonState.backupFile.delete()
+    }
 
     val BUNDLED_GEOSITE_TAGS: List<String> = listOf(
         "geosite-private",
@@ -34,6 +149,47 @@ object RuleSetManager {
     )
 
     val ALL_BUNDLED_TAGS: List<String> = BUNDLED_GEOSITE_TAGS + BUNDLED_GEOIP_TAGS
+
+    data class CatalogRuleSet(
+        val tag: String,
+        val name: String,
+        val category: String,
+    )
+
+    val RECOMMENDED_CATALOG: List<CatalogRuleSet> = listOf(
+        CatalogRuleSet("geosite-openai", "OpenAI", "AI"),
+        CatalogRuleSet("geosite-anthropic", "Anthropic / Claude", "AI"),
+        CatalogRuleSet("geosite-google", "Google", "Global"),
+        CatalogRuleSet("geosite-youtube", "YouTube", "Media"),
+        CatalogRuleSet("geosite-netflix", "Netflix", "Media"),
+        CatalogRuleSet("geosite-disney", "Disney+", "Media"),
+        CatalogRuleSet("geosite-spotify", "Spotify", "Media"),
+        CatalogRuleSet("geosite-github", "GitHub", "Dev"),
+        CatalogRuleSet("geosite-apple", "Apple", "Global"),
+        CatalogRuleSet("geosite-microsoft", "Microsoft", "Global"),
+        CatalogRuleSet("geosite-bilibili", "Bilibili", "CN"),
+        CatalogRuleSet("geosite-steam", "Steam", "Gaming"),
+    )
+
+    private const val MAX_RULE_SET_BYTES = 32 * 1024 * 1024
+    private val VALID_TAG_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9._!-]{0,63}$")
+    private val jsonParser = Json { ignoreUnknownKeys = true }
+
+    fun isBundledTag(tag: String): Boolean = tag.trim().lowercase() in ALL_BUNDLED_TAGS
+
+    fun validateTag(raw: String): String? {
+        val tag = raw.trim().lowercase()
+        if (tag.isEmpty() || tag.contains("..") || !VALID_TAG_REGEX.matches(tag)) return null
+        return tag
+    }
+
+    fun normalizeFormat(format: String, url: String = ""): String {
+        val f = format.trim().lowercase()
+        if (f == "source" || f == "json") return "source"
+        if (f == "binary" || f == "srs") return "binary"
+        val cleanUrl = url.trim().lowercase().substringBefore('?').substringBefore('#')
+        return if (cleanUrl.endsWith(".json")) "source" else "binary"
+    }
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -75,51 +231,174 @@ object RuleSetManager {
     }
 
     /**
-     * Returns tag -> absolute path for every requested tag that exists as a valid .srs binary on disk.
+     * Returns tag -> absolute path for every requested tag that exists as a valid .srs or .json
+     * rule-set on disk. All custom rule-sets are passed as type="local" for offline-safe startup.
      */
     fun resolveRuleSetPaths(context: Context, tags: Collection<String>): Map<String, String> {
         val dir = ensureBundledRuleSets(context)
         val result = linkedMapOf<String, String>()
         for (rawTag in tags) {
-            val tag = rawTag.trim()
-            if (tag.isEmpty() || result.containsKey(tag)) continue
-            val file = File(dir, "$tag.srs")
-            if (isValidSrsFile(file)) {
-                result[tag] = file.absolutePath
+            val tag = validateTag(rawTag) ?: continue
+            if (result.containsKey(tag)) continue
+            val srsFile = File(dir, "$tag.srs")
+            if (isValidSrsFile(srsFile)) {
+                result[tag] = srsFile.absolutePath
+                continue
+            }
+            val jsonFile = File(dir, "$tag.json")
+            if (isValidJsonRuleSetFile(jsonFile)) {
+                result[tag] = jsonFile.absolutePath
             }
         }
         return result
     }
 
+    fun inspectLocalFile(context: Context, tag: String, format: String): Pair<Long, Boolean> {
+        val safeTag = validateTag(tag) ?: return 0L to false
+        val dir = rulesetDir(context)
+        val isJson = normalizeFormat(format) == "source"
+        val file = File(dir, if (isJson) "$safeTag.json" else "$safeTag.srs")
+        if (!file.exists() || !file.isFile) return 0L to false
+        val valid = if (isJson) isValidJsonRuleSetFile(file) else isValidSrsFile(file)
+        return file.length() to valid
+    }
+
+    fun deleteLocalRuleSet(context: Context, tag: String): Result<Unit> {
+        val safeTag = validateTag(tag)
+            ?: return Result.failure(IllegalArgumentException("Invalid rule-set tag"))
+        if (isBundledTag(safeTag)) {
+            return Result.failure(IllegalArgumentException("Cannot delete bundled rule-set $safeTag"))
+        }
+        val dir = rulesetDir(context)
+        val errs = mutableListOf<String>()
+        for (ext in listOf("srs", "json")) {
+            val file = File(dir, "$safeTag.$ext")
+            if (file.exists() && !file.delete() && file.exists()) {
+                errs += "failed to delete ${file.name}"
+            }
+        }
+        if (errs.isNotEmpty()) {
+            return Result.failure(java.io.IOException("Delete rule-set $safeTag failed: ${errs.joinToString("; ")}"))
+        }
+        return Result.success(Unit)
+    }
+
+    suspend fun downloadCustomRuleSet(
+        context: Context,
+        entry: CustomRuleSetEntity,
+        source: RuleSetSource = RuleSetSource.JSDELIVR_FIRST,
+    ): Result<CustomRuleSetEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val tag = validateTag(entry.tag) ?: error("Invalid rule-set tag")
+            val sourceType = entry.sourceType.trim().uppercase().ifBlank {
+                if (entry.url.isBlank()) "CATALOG" else "REMOTE_URL"
+            }
+            val format = if (sourceType == "CATALOG") {
+                "binary"
+            } else {
+                normalizeFormat(entry.format, entry.url)
+            }
+            val urls = if (sourceType == "CATALOG") {
+                sagerNetUrls(tag, source)
+            } else {
+                val rawUrl = entry.url.trim()
+                val uri = runCatching { URI(rawUrl) }.getOrNull()
+                val scheme = uri?.scheme?.lowercase()
+                if (uri == null || (scheme != "https" && scheme != "http") || uri.host.isNullOrBlank()) {
+                    error("Invalid rule-set URL: must be http(s)")
+                }
+                listOf(rawUrl)
+            }
+            val bytes = downloadFirstValid(urls, format)
+                ?: error(
+                    if (format == "source") "Failed to download valid JSON rule-set"
+                    else "Failed to download valid binary (.srs) rule-set",
+                )
+            val dir = rulesetDir(context)
+            val ext = if (format == "source") ".json" else ".srs"
+            val altExt = if (format == "source") ".srs" else ".json"
+            val dest = File(dir, "$tag$ext")
+            val tmp = File(dir, "$tag.${System.nanoTime()}$ext.tmp")
+            tmp.writeBytes(bytes)
+            val coreErr = validateTempRuleSetWithCore(tmp, format)
+            if (coreErr != null) {
+                tmp.delete()
+                error(coreErr)
+            }
+            val backup = if (dest.exists()) File(dir, "$tag.${System.nanoTime()}$ext.bak") else null
+            if (backup != null && !dest.renameTo(backup)) {
+                tmp.delete()
+                error("Failed to stage previous rule-set backup")
+            }
+            if (!tmp.renameTo(dest)) {
+                tmp.delete()
+                backup?.renameTo(dest)
+                error("Failed to save rule-set file")
+            }
+            backup?.delete()
+            File(dir, "$tag$altExt").delete()
+            entry.copy(
+                tag = tag,
+                name = entry.name.trim().ifBlank { tag },
+                sourceType = sourceType,
+                format = format,
+                fileSizeBytes = bytes.size.toLong(),
+                lastUpdatedMs = System.currentTimeMillis(),
+                lastError = "",
+            )
+        }
+    }
+
     /**
-     * Downloads fresh official SagerNet binary .srs rule-sets (trying jsDelivr CDN first, then GitHub raw).
+     * Downloads fresh official SagerNet binary .srs rule-sets (trying jsDelivr CDN first, then GitHub raw)
+     * plus any installed custom rule-sets.
      */
     suspend fun updateAllRuleSets(
         context: Context,
         source: RuleSetSource = RuleSetSource.JSDELIVR_FIRST,
+        customEntries: List<CustomRuleSetEntity> = emptyList(),
+        onCustomUpdated: (suspend (CustomRuleSetEntity) -> Unit)? = null,
+        failedTagsOut: MutableList<String>? = null,
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val dir = rulesetDir(context)
             var updated = 0
             for (tag in ALL_BUNDLED_TAGS) {
-                val repo = if (tag.startsWith("geoip-")) "sing-geoip" else "sing-geosite"
-                val jsDelivrUrl = "https://cdn.jsdelivr.net/gh/SagerNet/$repo@rule-set/$tag.srs"
-                val githubUrl = "https://raw.githubusercontent.com/SagerNet/$repo/rule-set/$tag.srs"
-                val urls = when (source) {
-                    RuleSetSource.JSDELIVR_FIRST -> listOf(jsDelivrUrl, githubUrl)
-                    RuleSetSource.GITHUB_FIRST -> listOf(githubUrl, jsDelivrUrl)
-                }
-                val bytes = downloadFirstValidSrs(urls)
+                var succeeded = false
+                val bytes = downloadFirstValid(sagerNetUrls(tag, source), "binary")
                 if (bytes != null) {
                     val dest = File(dir, "$tag.srs")
-                    val tmp = File(dir, "$tag.srs.tmp")
+                    val tmp = File(dir, "$tag.${System.nanoTime()}.srs.tmp")
                     tmp.writeBytes(bytes)
-                    if (dest.exists()) dest.delete()
-                    if (tmp.renameTo(dest)) {
-                        updated++
-                    } else {
+                    if (validateTempRuleSetWithCore(tmp, "binary") != null) {
                         tmp.delete()
+                    } else {
+                        val backup = if (dest.exists()) File(dir, "$tag.${System.nanoTime()}.srs.bak") else null
+                        if (backup != null && !dest.renameTo(backup)) {
+                            tmp.delete()
+                        } else if (tmp.renameTo(dest)) {
+                            backup?.delete()
+                            updated++
+                            succeeded = true
+                        } else {
+                            tmp.delete()
+                            backup?.renameTo(dest)
+                        }
                     }
+                }
+                if (!succeeded) {
+                    failedTagsOut?.add(tag)
+                }
+            }
+            for (entry in customEntries) {
+                if (isBundledTag(entry.tag)) continue
+                val res = downloadCustomRuleSet(context, entry, source)
+                res.onSuccess { fresh ->
+                    updated++
+                    onCustomUpdated?.invoke(fresh)
+                }.onFailure { err ->
+                    failedTagsOut?.add(entry.tag)
+                    onCustomUpdated?.invoke(entry.copy(lastError = err.message.orEmpty()))
                 }
             }
             if (updated == 0) {
@@ -129,7 +408,17 @@ object RuleSetManager {
         }
     }
 
-    private fun downloadFirstValidSrs(urls: List<String>): ByteArray? {
+    private fun sagerNetUrls(tag: String, source: RuleSetSource): List<String> {
+        val repo = if (tag.startsWith("geoip-")) "sing-geoip" else "sing-geosite"
+        val jsDelivrUrl = "https://cdn.jsdelivr.net/gh/SagerNet/$repo@rule-set/$tag.srs"
+        val githubUrl = "https://raw.githubusercontent.com/SagerNet/$repo/rule-set/$tag.srs"
+        return when (source) {
+            RuleSetSource.JSDELIVR_FIRST -> listOf(jsDelivrUrl, githubUrl)
+            RuleSetSource.GITHUB_FIRST -> listOf(githubUrl, jsDelivrUrl)
+        }
+    }
+
+    private fun downloadFirstValid(urls: List<String>, format: String): ByteArray? {
         for (url in urls) {
             val bytes = runCatching {
                 val req = Request.Builder()
@@ -138,8 +427,12 @@ object RuleSetManager {
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
-                    val data = resp.body?.bytes() ?: return@use null
-                    if (hasSrsMagic(data)) data else null
+                    val body = resp.body ?: return@use null
+                    val contentLength = body.contentLength()
+                    if (contentLength > MAX_RULE_SET_BYTES) return@use null
+                    val data = readBoundedBytes(body.byteStream(), MAX_RULE_SET_BYTES) ?: return@use null
+                    val valid = if (format == "source") isValidJsonRuleSetBytes(data) else isValidSrsBytes(data)
+                    if (valid) data else null
                 }
             }.getOrNull()
             if (bytes != null) return bytes
@@ -147,19 +440,104 @@ object RuleSetManager {
         return null
     }
 
+    private fun readBoundedBytes(stream: java.io.InputStream, limit: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > limit) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Probes the candidate temporary rule-set file using the real locked libcore sing-box engine
+     * whenever native JNI is available; skips gracefully on host JVM unit tests where libcore.so
+     * is not loaded (strict Kotlin zlib/JSON validation still enforces structural integrity).
+     */
+    private fun validateTempRuleSetWithCore(tmpFile: File, format: String): String? {
+        val probeConfig = buildJsonObject {
+            putJsonObject("dns") {
+                put("final", "dns-local")
+                putJsonArray("servers") {
+                    addJsonObject {
+                        put("tag", "dns-local")
+                        put("type", "local")
+                    }
+                }
+            }
+            putJsonArray("outbounds") {
+                addJsonObject {
+                    put("tag", "direct")
+                    put("type", "direct")
+                }
+            }
+            putJsonObject("route") {
+                put("final", "direct")
+                putJsonArray("rule_set") {
+                    addJsonObject {
+                        put("tag", "__hacbox_probe__")
+                        put("type", "local")
+                        put("format", if (format == "source") "source" else "binary")
+                        put("path", tmpFile.absolutePath)
+                    }
+                }
+            }
+        }.toString()
+        val res = try {
+            CoreBridge.checkConfig(probeConfig)
+        } catch (_: LinkageError) {
+            return null
+        }
+        val err = res.exceptionOrNull() ?: return null
+        if (err is LinkageError) return null
+        return err.message ?: "sing-box failed to parse rule-set"
+    }
+
     private fun isValidSrsFile(file: File): Boolean {
-        if (!file.exists() || file.length() < 8L) return false
+        if (!file.exists() || !file.isFile || file.length() < 8L || file.length() > MAX_RULE_SET_BYTES) return false
+        return runCatching { isValidSrsBytes(file.readBytes()) }.getOrDefault(false)
+    }
+
+    fun isValidSrsBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 8 || bytes.size > MAX_RULE_SET_BYTES) return false
+        if (bytes[0] != 'S'.code.toByte() || bytes[1] != 'R'.code.toByte() || bytes[2] != 'S'.code.toByte()) {
+            return false
+        }
+        val version = bytes[3].toInt() and 0xFF
+        if (version !in 1..MAX_RULE_SET_VERSION) return false
         return runCatching {
-            val header = ByteArray(3)
-            file.inputStream().use { it.read(header) == 3 } && hasSrsMagic(header)
+            InflaterInputStream(ByteArrayInputStream(bytes, 4, bytes.size - 4)).use { zin ->
+                val out = readBoundedBytes(zin, MAX_RULE_SET_BYTES * 2) ?: return@use false
+                out.isNotEmpty()
+            }
         }.getOrDefault(false)
     }
 
-    private fun hasSrsMagic(bytes: ByteArray): Boolean =
-        bytes.size >= 3 &&
-            bytes[0] == 'S'.code.toByte() &&
-            bytes[1] == 'R'.code.toByte() &&
-            bytes[2] == 'S'.code.toByte()
+    private fun isValidJsonRuleSetFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < 2L || file.length() > MAX_RULE_SET_BYTES) {
+            return false
+        }
+        return runCatching { isValidJsonRuleSetBytes(file.readBytes()) }.getOrDefault(false)
+    }
+
+    fun isValidJsonRuleSetBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 2 || bytes.size > MAX_RULE_SET_BYTES) return false
+        val elem = runCatching { jsonParser.parseToJsonElement(bytes.decodeToString()) }.getOrNull()
+            ?: return false
+        val obj = elem as? JsonObject ?: return false
+        val versionElem = obj["version"]
+        if (versionElem != null) {
+            val v = (versionElem as? JsonPrimitive)?.intOrNull ?: return false
+            if (v !in 1..MAX_RULE_SET_VERSION) return false
+        }
+        val rules = obj["rules"] as? JsonArray ?: return false
+        return rules.isNotEmpty() && rules.all { it is JsonObject }
+    }
 
     /**
      * Comprehensive NekoBox-grade out-of-the-box default routing rules.

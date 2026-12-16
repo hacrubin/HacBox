@@ -1,9 +1,13 @@
 package com.hacrubin.hacbox.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,16 +19,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,10 +41,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
@@ -57,6 +69,7 @@ import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
+import com.hacrubin.hacbox.ui.components.PrismSearchBar
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
@@ -68,23 +81,29 @@ import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Full-page secondary Routing Rule editor mirroring [ProfileEditorScreen]:
  * PrismGroupedCard + PrismDropdownRow selectors, labeled PrismTextFields inside FlCard,
  * zero segmented tab clutter, and unified white-circle primary Check button.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RuleEditorScreen(
     initial: RoutingRuleEntity,
     settings: AppSettings,
     policyGroups: List<PolicyGroupDto>,
     profiles: List<ProxyProfileEntity>,
+    availableRuleSetTags: List<String> = RuleSetManager.ALL_BUNDLED_TAGS,
+    onRemoveFromPerAppBypass: ((List<String>) -> Unit)? = null,
     onSave: (RoutingRuleEntity) -> Unit,
     onBack: () -> Unit,
 ) {
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
+    val context = LocalContext.current
     val view = LocalView.current
     val primary = MaterialTheme.colorScheme.primary
     val isEnglish = isEnglishLanguage(settings.language)
@@ -96,6 +115,7 @@ fun RuleEditorScreen(
     var name by remember(initial) { mutableStateOf(initialDisplayName) }
     var outbound by remember(initial) { mutableStateOf(initial.outbound.ifBlank { "direct" }) }
     var ruleSets by remember(initial) { mutableStateOf(initial.ruleSets) }
+    var packages by remember(initial) { mutableStateOf(initial.packages) }
     var domainSuffixes by remember(initial) { mutableStateOf(initial.domainSuffixes) }
     var domains by remember(initial) { mutableStateOf(initial.domains) }
     var domainKeywords by remember(initial) { mutableStateOf(initial.domainKeywords) }
@@ -107,6 +127,37 @@ fun RuleEditorScreen(
     var outboundMenuOpen by remember { mutableStateOf(false) }
     var networkMenuOpen by remember { mutableStateOf(false) }
     var ruleSetPickerOpen by remember { mutableStateOf(false) }
+    var appPickerOpen by remember { mutableStateOf(false) }
+
+    val selectedPackageList = remember(packages) {
+        SingBoxConfigBuilder.splitTokens(packages).distinct()
+    }
+    val selectedPackageSet = remember(selectedPackageList) { selectedPackageList.toSet() }
+    val bypassedSelectedPackages = remember(selectedPackageList, settings.perAppEnabled, settings.perAppBypassMode, settings.perAppPackages) {
+        if (settings.perAppEnabled && settings.perAppBypassMode) {
+            selectedPackageList.filter { it in settings.perAppPackages }
+        } else {
+            emptyList()
+        }
+    }
+
+    var installedApps by remember { mutableStateOf(InstalledAppsCache.apps ?: emptyList()) }
+    var appsLoading by remember { mutableStateOf(false) }
+    LaunchedEffect(context, appPickerOpen, selectedPackageList) {
+        if (installedApps.isEmpty()) {
+            val disk = withContext(Dispatchers.IO) { InstalledAppsCache.readDiskCache(context) }
+            if (!disk.isNullOrEmpty()) installedApps = disk
+        }
+        if (appPickerOpen && installedApps.isEmpty()) {
+            appsLoading = true
+            val res = InstalledAppsCache.refreshIncremental(context)
+            installedApps = res.apps
+            appsLoading = false
+        }
+    }
+    val appLabelByPkg = remember(installedApps) {
+        installedApps.associate { it.packageName to it.label }
+    }
 
     val profileById = remember(profiles) { profiles.associateBy { it.id } }
     val chainProfiles = remember(profiles) {
@@ -160,6 +211,7 @@ fun RuleEditorScreen(
                 name = savedName,
                 outbound = outbound,
                 ruleSets = ruleSets.trim(),
+                packages = packages.trim(),
                 domainSuffixes = domainSuffixes.trim(),
                 domains = domains.trim(),
                 domainKeywords = domainKeywords.trim(),
@@ -289,12 +341,162 @@ fun RuleEditorScreen(
                     }
                 }
 
+                item(key = "apps") {
+                    Column {
+                        PrismGroupLabel(strings.ruleAppsSection)
+                        PrismGroupedCard {
+                            val appSummary = if (selectedPackageList.isEmpty()) {
+                                strings.ruleNoAppsSelected
+                            } else {
+                                strings.ruleSelectedAppsCount(selectedPackageList.size)
+                            }
+                            PrismSettingRow(
+                                title = strings.ruleSelectApps,
+                                valueText = appSummary,
+                                onClick = { appPickerOpen = true },
+                            )
+                            if (selectedPackageList.isNotEmpty()) {
+                                PrismHairlineDivider(startIndent = 16.dp, endIndent = 16.dp)
+                                FlowRow(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    selectedPackageList.forEach { pkg ->
+                                        val label = appLabelByPkg[pkg] ?: pkg
+                                        var chipIcon by remember(pkg) {
+                                            mutableStateOf<ImageBitmap?>(InstalledAppsCache.icons.get(pkg))
+                                        }
+                                        LaunchedEffect(pkg) {
+                                            if (chipIcon == null) {
+                                                chipIcon = InstalledAppsCache.loadIcon(context, pkg)
+                                            }
+                                        }
+                                        val pillShape = RoundedCornerShape(12.dp)
+                                        val pillBorder = if (surfaces.isDark) {
+                                            Color.White.copy(alpha = 0.08f)
+                                        } else {
+                                            Color.Black.copy(alpha = 0.06f)
+                                        }
+                                        Surface(
+                                            shape = pillShape,
+                                            color = surfaces.block,
+                                            modifier = Modifier
+                                                .clip(pillShape)
+                                                .border(0.7.dp, pillBorder, pillShape)
+                                                .prismPressable(scaleDown = 0.95f) {
+                                                    HacHaptics.tabTick(view)
+                                                    packages = selectedPackageList
+                                                        .filterNot { it == pkg }
+                                                        .joinToString(", ")
+                                                },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(start = 6.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(22.dp)
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(surfaces.card),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    val bmp = chipIcon
+                                                    if (bmp != null) {
+                                                        Image(
+                                                            bitmap = bmp,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.fillMaxSize(),
+                                                        )
+                                                    } else {
+                                                        HacIcon(
+                                                            glyph = HacGlyph.Apps,
+                                                            size = 13.dp,
+                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = label,
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontSize = 12.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(16.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                                                alpha = if (surfaces.isDark) 0.16f else 0.10f,
+                                                            ),
+                                                        ),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    HacIcon(
+                                                        glyph = HacGlyph.Close,
+                                                        size = 9.dp,
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (bypassedSelectedPackages.isNotEmpty() && onRemoveFromPerAppBypass != null) {
+                                PrismHairlineDivider(startIndent = 16.dp, endIndent = 16.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = strings.ruleAppBypassWarning,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.12f),
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .prismPressable(scaleDown = 0.95f) {
+                                                HacHaptics.actionConfirm(view)
+                                                onRemoveFromPerAppBypass(bypassedSelectedPackages)
+                                            },
+                                    ) {
+                                        Text(
+                                            text = strings.ruleRemoveFromBypass,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = primary,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 item(key = "rulesets") {
                     Column {
                         PrismGroupLabel(if (isEnglish) "Rule Sets" else "规则集")
                         PrismGroupedCard {
                             PrismSettingRow(
-                                title = if (isEnglish) "Bundled Rule Sets" else "内置规则集",
+                                title = strings.ruleSetsManagerTitle,
                                 valueText = ruleSetSummary(),
                                 onClick = { ruleSetPickerOpen = true },
                             )
@@ -391,7 +593,7 @@ fun RuleEditorScreen(
 
     if (ruleSetPickerOpen) {
         PrismDialog(
-            title = if (isEnglish) "Bundled Rule Sets" else "内置规则集",
+            title = strings.ruleSetsManagerTitle,
             onDismiss = { ruleSetPickerOpen = false },
             onConfirm = { ruleSetPickerOpen = false },
             actionMode = PrismDialogActionMode.HEADER_CHECK,
@@ -400,7 +602,7 @@ fun RuleEditorScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                RuleSetManager.ALL_BUNDLED_TAGS.forEach { tag ->
+                availableRuleSetTags.forEach { tag ->
                     val on = tag in selectedTagSet
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -440,6 +642,208 @@ fun RuleEditorScreen(
                             )
                             if (on) {
                                 HacIcon(glyph = HacGlyph.Check, size = 16.dp, tint = primary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (appPickerOpen) {
+        var appQuery by remember { mutableStateOf("") }
+        var showSystemApps by remember { mutableStateOf(false) }
+        val filteredApps = remember(installedApps, appQuery, showSystemApps, selectedPackageSet) {
+            val q = appQuery.trim().lowercase()
+            installedApps
+                .filter { app ->
+                    (showSystemApps || !app.isSystem || app.packageName in selectedPackageSet) &&
+                        (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
+                }
+                .sortedWith(
+                    compareByDescending<InstalledAppItem> { it.packageName in selectedPackageSet }
+                        .thenBy { it.label.lowercase() },
+                )
+        }
+        PrismDialog(
+            title = strings.ruleSelectApps,
+            onDismiss = { appPickerOpen = false },
+            onConfirm = { appPickerOpen = false },
+            actionMode = PrismDialogActionMode.HEADER_CHECK,
+            scrollable = false,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                PrismSearchBar(
+                    value = appQuery,
+                    onValueChange = { appQuery = it },
+                    placeholder = strings.searchAppsPlaceholder,
+                    tonal = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (selectedPackageList.isEmpty()) {
+                            strings.ruleNoAppsSelected
+                        } else {
+                            strings.ruleSelectedAppsCount(selectedPackageList.size)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val sysBorder = when {
+                        showSystemApps -> primary.copy(alpha = if (surfaces.isDark) 0.50f else 0.38f)
+                        surfaces.isDark -> Color.White.copy(alpha = 0.14f)
+                        else -> Color.Black.copy(alpha = 0.10f)
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = if (showSystemApps) {
+                            primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.11f)
+                        } else {
+                            surfaces.block
+                        },
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .border(0.9.dp, sysBorder, CircleShape)
+                            .prismPressable(scaleDown = 0.94f) { showSystemApps = !showSystemApps },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 8.dp, end = 11.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(13.dp)
+                                    .clip(CircleShape)
+                                    .background(if (showSystemApps) primary else Color.Transparent)
+                                    .border(
+                                        width = 1.2.dp,
+                                        color = if (showSystemApps) primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                        shape = CircleShape,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (showSystemApps) {
+                                    HacIcon(
+                                        glyph = HacGlyph.Check,
+                                        size = 8.5.dp,
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = strings.showSystemApps,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (showSystemApps) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (showSystemApps) primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+                if (appsLoading && installedApps.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(26.dp))
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 340.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(filteredApps, key = { it.packageName }) { app ->
+                            val selected = app.packageName in selectedPackageSet
+                            var iconBmp by remember(app.packageName) {
+                                mutableStateOf<ImageBitmap?>(InstalledAppsCache.icons.get(app.packageName))
+                            }
+                            LaunchedEffect(app.packageName) {
+                                if (iconBmp == null) {
+                                    iconBmp = InstalledAppsCache.loadIcon(context, app.packageName)
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) {
+                                    primary.copy(alpha = if (surfaces.isDark) 0.20f else 0.11f)
+                                } else {
+                                    surfaces.block
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .prismPressable(scaleDown = 0.98f) {
+                                        HacHaptics.tabTick(view)
+                                        val next = if (selected) {
+                                            selectedPackageList.filterNot { it == app.packageName }
+                                        } else {
+                                            selectedPackageList + app.packageName
+                                        }
+                                        packages = next.joinToString(", ")
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(surfaces.card),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        val bmp = iconBmp
+                                        if (bmp != null) {
+                                            Image(
+                                                bitmap = bmp,
+                                                contentDescription = null,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        } else {
+                                            HacIcon(
+                                                glyph = HacGlyph.Apps,
+                                                size = 16.dp,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = app.label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) primary else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = app.packageName,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (selected) {
+                                        HacIcon(glyph = HacGlyph.Check, size = 16.dp, tint = primary)
+                                    }
+                                }
                             }
                         }
                     }

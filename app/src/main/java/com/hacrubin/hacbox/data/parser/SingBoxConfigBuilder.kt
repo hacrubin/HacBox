@@ -60,6 +60,7 @@ object SingBoxConfigBuilder {
         rules: List<RoutingRuleEntity>,
         ruleSetPaths: Map<String, String> = emptyMap(),
         underlyingIpv6Available: Boolean = true,
+        defaultFinalOutbound: String = "proxy",
     ): String {
         val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
         if (!isDirectOnly && config.protocol == ProxyProtocol.CUSTOM && config.rawSingBoxJson.isNotBlank()) {
@@ -75,19 +76,25 @@ object SingBoxConfigBuilder {
         } else {
             emptyList()
         }
-        val blockQuicEnabled = rules.any { r ->
-            r.enabled &&
-                r.outbound.equals("block", ignoreCase = true) &&
-                r.network.equals("udp", ignoreCase = true) &&
-                splitTokens(r.ports).contains("443")
-        }
+        val blockQuicEnabled = rules.any(::isGlobalQuicBlockRule)
+        val normalizedRuleSetPaths = ruleSetPaths.entries.associate { (k, v) -> k.trim().lowercase() to v }
         val activeRuleSetTags = linkedSetOf<String>()
         enabledRules.forEach { r ->
-            splitTokens(r.ruleSets).forEach { tag ->
-                if (ruleSetPaths.containsKey(tag)) {
+            splitTokens(r.ruleSets).forEach { rawTag ->
+                val tag = rawTag.trim().lowercase()
+                if (normalizedRuleSetPaths.containsKey(tag)) {
                     activeRuleSetTags += tag
                 }
             }
+        }
+
+        val resolvedFinal = when {
+            settings.outboundMode == OutboundMode.DIRECT -> "direct"
+            settings.outboundMode == OutboundMode.RULE && defaultFinalOutbound.equals("direct", ignoreCase = true) -> "direct"
+            else -> "proxy"
+        }
+        if (settings.outboundMode == OutboundMode.RULE) {
+            validateRuleSetDependencies(enabledRules, activeRuleSetTags, resolvedFinal, primaryTag = "proxy")
         }
 
         val isWireGuard = !isDirectOnly && config.protocol == ProxyProtocol.WIREGUARD
@@ -213,15 +220,16 @@ object SingBoxConfigBuilder {
                     else -> NODE_DEFAULT_DNS_TAG
                 }
                 putDomainResolver("default_domain_resolver", defaultResolverServer, serverStrat)
-                put("final", if (settings.outboundMode == OutboundMode.DIRECT) "direct" else "proxy")
+                put("final", resolvedFinal)
                 if (activeRuleSetTags.isNotEmpty()) {
                     putJsonArray("rule_set") {
                         activeRuleSetTags.forEach { tag ->
-                            val path = ruleSetPaths[tag] ?: return@forEach
+                            val path = normalizedRuleSetPaths[tag] ?: return@forEach
+                            val format = if (path.endsWith(".json", ignoreCase = true)) "source" else "binary"
                             addJsonObject {
                                 put("type", "local")
                                 put("tag", tag)
-                                put("format", "binary")
+                                put("format", format)
                                 put("path", path)
                             }
                         }
@@ -593,9 +601,10 @@ object SingBoxConfigBuilder {
                     val hasPortOrNetFilter = splitTokens(r.ports).isNotEmpty() ||
                         r.network.equals("tcp", ignoreCase = true) ||
                         r.network.equals("udp", ignoreCase = true)
-                    val domainRuleSets = splitTokens(r.ruleSets).filter { tag ->
-                        tag in availableRuleSets && !tag.startsWith("geoip-", ignoreCase = true)
-                    }
+                    val requestedRuleSets = splitTokens(r.ruleSets)
+                    val domainRuleSets = requestedRuleSets
+                        .map { it.trim().lowercase() }
+                        .filter { tag -> tag in availableRuleSets && !tag.startsWith("geoip-") }
                     val d = splitTokens(r.domains)
                     val s = splitTokens(r.domainSuffixes)
                     val k = splitTokens(r.domainKeywords)
@@ -664,7 +673,8 @@ object SingBoxConfigBuilder {
                         }
                     }
                     // Package-only direct rule (e.g. user routes an entire app to direct): resolve via dns-direct directly.
-                    if (isDirect && pkgs.isNotEmpty() && domainRuleSets.isEmpty() && d.isEmpty() && s.isEmpty() && k.isEmpty() && !hasPortOrNetFilter && splitTokens(r.ipCidrs).isEmpty()) {
+                    // Never widen a rule that declared rule_set constraints whose tags were unavailable.
+                    if (isDirect && pkgs.isNotEmpty() && requestedRuleSets.isEmpty() && d.isEmpty() && s.isEmpty() && k.isEmpty() && !hasPortOrNetFilter && splitTokens(r.ipCidrs).isEmpty()) {
                         if (!directIpv6Enabled) {
                             val suppressed = if (tunIpv6Enabled) listOf("AAAA", "HTTPS", "SVCB") else listOf("HTTPS", "SVCB")
                             addClientQuerySuppression(queryTypes = suppressed, packages = pkgs)
@@ -1513,6 +1523,91 @@ object SingBoxConfigBuilder {
         }
     }
 
+    private fun resolveEffectiveRuleOutbound(
+        rawOutbound: String,
+        primaryTag: String,
+        outboundMap: Map<String, String>,
+    ): String {
+        val trimmed = rawOutbound.trim()
+        if (trimmed.isEmpty() || trimmed.equals("direct", ignoreCase = true)) return "direct"
+        if (trimmed.equals("block", ignoreCase = true)) return "block"
+        outboundMap[trimmed]?.takeIf { it.isNotBlank() }?.let { return it }
+        if (trimmed.equals("proxy", ignoreCase = true)) return primaryTag.ifBlank { "proxy" }
+        return trimmed
+    }
+
+    private fun isGlobalQuicBlockRule(r: RoutingRuleEntity): Boolean =
+        r.enabled &&
+            r.outbound.equals("block", ignoreCase = true) &&
+            r.network.trim().equals("udp", ignoreCase = true) &&
+            splitTokens(r.ports).contains("443") &&
+            splitTokens(r.domains).isEmpty() &&
+            splitTokens(r.domainSuffixes).isEmpty() &&
+            splitTokens(r.domainKeywords).isEmpty() &&
+            splitTokens(r.ipCidrs).isEmpty() &&
+            splitTokens(r.ruleSets).isEmpty() &&
+            splitTokens(r.packages).isEmpty()
+
+    private fun rulesCanOverlap(a: RoutingRuleEntity, b: RoutingRuleEntity): Boolean {
+        val netA = a.network.trim().lowercase()
+        val netB = b.network.trim().lowercase()
+        if ((netA == "tcp" || netA == "udp") && (netB == "tcp" || netB == "udp") && netA != netB) {
+            return false
+        }
+        val portsA = splitTokens(a.ports).mapNotNull { it.toIntOrNull()?.takeIf { p -> p in 1..65535 } }.toSet()
+        val portsB = splitTokens(b.ports).mapNotNull { it.toIntOrNull()?.takeIf { p -> p in 1..65535 } }.toSet()
+        if (portsA.isNotEmpty() && portsB.isNotEmpty() && portsA.none { it in portsB }) {
+            return false
+        }
+        val pkgsA = splitTokens(a.packages).map { it.lowercase() }.toSet()
+        val pkgsB = splitTokens(b.packages).map { it.lowercase() }.toSet()
+        if (pkgsA.isNotEmpty() && pkgsB.isNotEmpty() && pkgsA.none { it in pkgsB }) {
+            return false
+        }
+        return true
+    }
+
+    private fun validateRuleSetDependencies(
+        enabledRules: List<RoutingRuleEntity>,
+        availableRuleSets: Set<String>,
+        finalOutbound: String,
+        primaryTag: String = "proxy",
+        outboundMap: Map<String, String> = emptyMap(),
+    ) {
+        val finalOut = resolveEffectiveRuleOutbound(finalOutbound, primaryTag, outboundMap)
+        for (i in enabledRules.indices) {
+            val rule = enabledRules[i]
+            if (!rule.enabled) continue
+            val ruleOut = resolveEffectiveRuleOutbound(rule.outbound, primaryTag, outboundMap)
+            if (ruleOut.equals("direct", ignoreCase = true)) continue
+            val missing = splitTokens(rule.ruleSets)
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() && it !in availableRuleSets }
+                .distinct()
+            if (missing.isEmpty()) continue
+            var canAlterOutbound = !ruleOut.equals(finalOut, ignoreCase = true)
+            if (!canAlterOutbound) {
+                for (j in (i + 1) until enabledRules.size) {
+                    val later = enabledRules[j]
+                    if (!later.enabled) continue
+                    val laterOut = resolveEffectiveRuleOutbound(later.outbound, primaryTag, outboundMap)
+                    if (laterOut.equals(ruleOut, ignoreCase = true)) continue
+                    if (!rulesCanOverlap(rule, later)) continue
+                    if (buildRouteRules(later, availableRuleSets).isNotEmpty()) {
+                        canAlterOutbound = true
+                        break
+                    }
+                }
+            }
+            if (canAlterOutbound) {
+                val label = rule.name.trim().ifBlank { "#${rule.id}" }
+                throw IllegalStateException(
+                    "Missing required rule-set(s) [${missing.joinToString(", ")}] for rule \"$label\"; download the rule-set or disable the rule",
+                )
+            }
+        }
+    }
+
     private fun buildRouteRules(
         rule: RoutingRuleEntity,
         availableRuleSets: Set<String>,
@@ -1521,7 +1616,8 @@ object SingBoxConfigBuilder {
         val suffixes = splitTokens(rule.domainSuffixes)
         val keywords = splitTokens(rule.domainKeywords)
         val cidrs = splitTokens(rule.ipCidrs)
-        val ruleSets = splitTokens(rule.ruleSets).filter { it in availableRuleSets }
+        val requestedRuleSets = splitTokens(rule.ruleSets)
+        val ruleSets = requestedRuleSets.map { it.trim().lowercase() }.filter { it in availableRuleSets }
         val ports = splitTokens(rule.ports).mapNotNull { it.toIntOrNull() }
         val pkgs = splitTokens(rule.packages)
         val net = rule.network.trim().lowercase()
@@ -1565,7 +1661,9 @@ object SingBoxConfigBuilder {
                 putCommonFiltersAndAction()
             }
         }
-        if (!hasRuleSets && !hasManualTargets && hasFilters) {
+        // Never silently strip missing rule_set constraints and emit a broadened filters-only rule
+        // (e.g., package_name + missing rule_set must NOT become package_name-only direct).
+        if (requestedRuleSets.isEmpty() && !hasRuleSets && !hasManualTargets && hasFilters) {
             out += buildJsonObject {
                 putCommonFiltersAndAction()
             }
@@ -1579,6 +1677,7 @@ object SingBoxConfigBuilder {
         rules: List<RoutingRuleEntity>,
         ruleSetPaths: Map<String, String> = emptyMap(),
         underlyingIpv6Available: Boolean = true,
+        defaultFinalOutbound: String = "proxy",
     ): String {
         val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
         val enabledRules = if (settings.outboundMode == OutboundMode.RULE) {
@@ -1586,16 +1685,13 @@ object SingBoxConfigBuilder {
         } else {
             emptyList()
         }
-        val blockQuicEnabled = rules.any { r ->
-            r.enabled &&
-                r.outbound.equals("block", ignoreCase = true) &&
-                r.network.equals("udp", ignoreCase = true) &&
-                splitTokens(r.ports).contains("443")
-        }
+        val blockQuicEnabled = rules.any(::isGlobalQuicBlockRule)
+        val normalizedRuleSetPaths = ruleSetPaths.entries.associate { (k, v) -> k.trim().lowercase() to v }
         val activeRuleSetTags = linkedSetOf<String>()
         enabledRules.forEach { r ->
-            splitTokens(r.ruleSets).forEach { tag ->
-                if (ruleSetPaths.containsKey(tag)) {
+            splitTokens(r.ruleSets).forEach { rawTag ->
+                val tag = rawTag.trim().lowercase()
+                if (normalizedRuleSetPaths.containsKey(tag)) {
                     activeRuleSetTags += tag
                 }
             }
@@ -1611,6 +1707,20 @@ object SingBoxConfigBuilder {
         }
         val serverStrat = settings.serverDomainStrategy.singBoxValue
         val primaryTag = compiled.primaryTag.ifBlank { "proxy" }
+        val resolvedFinal = when {
+            isDirectOnly -> "direct"
+            settings.outboundMode == OutboundMode.RULE && defaultFinalOutbound.equals("direct", ignoreCase = true) -> "direct"
+            else -> compiled.finalOutbound.ifBlank { primaryTag }
+        }
+        if (settings.outboundMode == OutboundMode.RULE) {
+            validateRuleSetDependencies(
+                enabledRules = enabledRules,
+                availableRuleSets = activeRuleSetTags,
+                finalOutbound = resolvedFinal,
+                primaryTag = primaryTag,
+                outboundMap = compiled.ruleOutboundMap,
+            )
+        }
 
         val root = buildJsonObject {
             putJsonObject("log") {
@@ -1697,15 +1807,16 @@ object SingBoxConfigBuilder {
                     .ifBlank { NODE_DEFAULT_DNS_TAG }
                     .let { if (it == "dns-direct" && !isDirectOnly) NODE_DEFAULT_DNS_TAG else it }
                 putDomainResolver("default_domain_resolver", defaultResolverServer, serverStrat)
-                put("final", if (isDirectOnly) "direct" else compiled.finalOutbound.ifBlank { primaryTag })
+                put("final", resolvedFinal)
                 if (activeRuleSetTags.isNotEmpty()) {
                     putJsonArray("rule_set") {
                         activeRuleSetTags.forEach { tag ->
-                            val path = ruleSetPaths[tag] ?: return@forEach
+                            val path = normalizedRuleSetPaths[tag] ?: return@forEach
+                            val format = if (path.endsWith(".json", ignoreCase = true)) "source" else "binary"
                             addJsonObject {
                                 put("type", "local")
                                 put("tag", tag)
-                                put("format", "binary")
+                                put("format", format)
                                 put("path", path)
                             }
                         }

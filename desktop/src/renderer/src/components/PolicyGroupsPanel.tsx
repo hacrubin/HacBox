@@ -773,7 +773,7 @@ export const PolicyGroupEditorDialog: React.FC<{
   stripEmojis: boolean
   isEnglish: boolean
   onClose: () => void
-  onSave: (group: PolicyGroup, boundRuleIds: number[]) => Promise<void>
+  onSave: (group: PolicyGroup, boundRuleIds: number[]) => Promise<boolean>
 }> = ({ initial, allPolicyGroups, subscriptionGroups, profiles, rules = [], stripEmojis, isEnglish, onClose, onSave }) => {
   const [form, setForm] = useState<PolicyGroup | null>(initial)
   const [sourceMode, setSourceMode] = useState<'active' | 'subs' | 'all' | 'manual'>('active')
@@ -872,7 +872,7 @@ export const PolicyGroupEditorDialog: React.FC<{
                     ? selectedSubIds
                     : [-1]
                   : []
-            await onSave(
+            const ok = await onSave(
               {
                 ...form,
                 tag: form.tag.trim(),
@@ -883,7 +883,7 @@ export const PolicyGroupEditorDialog: React.FC<{
               },
               selectedRuleIds
             )
-            onClose()
+            if (ok) onClose()
           }}
         >
           {/* 1. Name, Type & Node Source (dropdowns aligned with Node Editor) */}

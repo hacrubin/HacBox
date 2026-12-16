@@ -17,17 +17,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.ActiveControllerStatus
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.CoreState
+import com.hacrubin.hacbox.data.repo.HacBoxRepository
+import com.hacrubin.hacbox.data.repo.RuleSetManager
+import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.PrismFloatingHeader
 import com.hacrubin.hacbox.ui.components.PrismGroupedCard
@@ -40,9 +43,12 @@ import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.flow.StateFlow
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
 @Composable
 fun ToolsScreen(
+    repository: HacBoxRepository,
     activeConnectionCountFlow: StateFlow<Int>,
     logCountFlow: StateFlow<Int>,
     rulesFlow: StateFlow<List<RoutingRuleEntity>>,
@@ -50,13 +56,16 @@ fun ToolsScreen(
     coreState: CoreState = CoreState.STOPPED,
     activeControllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
     coreVersion: String,
+    hasAppUpdate: Boolean = false,
     hazeState: HazeState = remember { HazeState() },
     hazeSourceKey: Any? = "tab_tools",
     isActiveTab: Boolean = true,
+    onOpenTrafficStats: () -> Unit = {},
     onOpenConnections: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenSingBoxDashboard: () -> Unit = {},
     onOpenRouting: () -> Unit,
+    onOpenRuleSets: () -> Unit = {},
     onOpenAppProxy: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenCloudSync: () -> Unit = {},
@@ -66,7 +75,15 @@ fun ToolsScreen(
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
     val rules by rulesFlow.collectAsStateWithLifecycle()
-    val enabledRuleCount = remember(rules) { rules.count { it.enabled } }
+    val customRuleSets by repository.customRuleSetsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val activeProfileId = settings.activeRoutingProfileId.ifBlank { "default" }
+    val enabledRuleCount = remember(rules, activeProfileId) {
+        rules.count { it.originGroupId == 0L && it.profileId == activeProfileId && it.enabled }
+    }
+    val totalRuleSetsCount = remember(customRuleSets) {
+        (RuleSetManager.ALL_BUNDLED_TAGS + customRuleSets.map { it.tag }).distinct().size
+    }
+
     val listState = rememberLazyListState()
     val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
     val headerHazeState = hazeState
@@ -103,86 +120,96 @@ fun ToolsScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-            item(key = "diagnostics") {
-                val nativePort = settings.externalController.native.port
-                val nativeLive = coreState == CoreState.RUNNING &&
-                    activeControllerStatus.nativeActive &&
-                    activeControllerStatus.nativeDashboardReady &&
-                    activeControllerStatus.nativePort == nativePort
-                LiveDiagnosticsCard(
-                    activeConnectionCountFlow = activeConnectionCountFlow,
-                    logCountFlow = logCountFlow,
-                    showSingBoxDashboard = settings.externalController.native.enabled &&
-                        settings.externalController.native.dashboard,
-                    isCoreRunning = coreState == CoreState.RUNNING,
-                    isSingBoxDashboardLive = nativeLive,
-                    onOpenConnections = onOpenConnections,
-                    onOpenLogs = onOpenLogs,
-                    onOpenSingBoxDashboard = onOpenSingBoxDashboard,
-                )
-            }
-
-            item(key = "routing_and_settings") {
-                val perAppValue = if (!settings.perAppEnabled) {
-                    strings.perAppDisabledSub
-                } else if (settings.perAppBypassMode) {
-                    strings.perAppBypassSub(settings.perAppPackages.size)
-                } else {
-                    strings.perAppAllowSub(settings.perAppPackages.size)
+                // Group 1: Live Observation (Traffic Stats, Active Connections, Logs, optional sing-box Dashboard)
+                item(key = "diagnostics") {
+                    val nativePort = settings.externalController.native.port
+                    val nativeLive = coreState == CoreState.RUNNING &&
+                        activeControllerStatus.nativeActive &&
+                        activeControllerStatus.nativeDashboardReady &&
+                        activeControllerStatus.nativePort == nativePort
+                    LiveDiagnosticsCard(
+                        repository = repository,
+                        activeConnectionCountFlow = activeConnectionCountFlow,
+                        logCountFlow = logCountFlow,
+                        showSingBoxDashboard = settings.externalController.native.enabled &&
+                            settings.externalController.native.dashboard,
+                        isCoreRunning = coreState == CoreState.RUNNING,
+                        isSingBoxDashboardLive = nativeLive,
+                        onOpenTrafficStats = onOpenTrafficStats,
+                        onOpenConnections = onOpenConnections,
+                        onOpenLogs = onOpenLogs,
+                        onOpenSingBoxDashboard = onOpenSingBoxDashboard,
+                    )
                 }
 
-                PrismGroupedCard {
-                    PrismSettingRow(
-                        title = strings.routingRulesTitle,
-                        glyph = HacGlyph.Route,
-                        valueText = strings.routingRulesSub(enabledRuleCount, ""),
-                        onClick = onOpenRouting,
-                    )
-                    PrismHairlineDivider(startIndent = 52.dp)
-                    PrismSettingRow(
-                        title = strings.perAppProxyTitle,
-                        glyph = HacGlyph.Apps,
-                        valueText = perAppValue,
-                        onClick = onOpenAppProxy,
-                    )
-                    PrismHairlineDivider(startIndent = 52.dp)
-                    PrismSettingRow(
-                        title = strings.settingsAppearanceTitle,
-                        glyph = HacGlyph.Settings,
-                        onClick = onOpenSettings,
-                    )
-                }
-            }
+                // Group 2: Routing, Rule Sets (1-tap depth), Per-App Proxy
+                item(key = "routing_control") {
+                    val perAppValue = if (!settings.perAppEnabled) {
+                        strings.perAppDisabledSub
+                    } else if (settings.perAppBypassMode) {
+                        strings.perAppBypassSub(settings.perAppPackages.size)
+                    } else {
+                        strings.perAppAllowSub(settings.perAppPackages.size)
+                    }
 
-            item(key = "updates_and_core") {
-                val syncStatus = if (settings.webdavUrl.isNotBlank()) {
-                    strings.cloudSyncProviderWebDav
-                } else {
-                    strings.cloudSyncProviderNone
+                    PrismGroupedCard {
+                        PrismSettingRow(
+                            title = strings.routingRulesTitle,
+                            glyph = HacGlyph.Route,
+                            valueText = strings.routingRulesSub(enabledRuleCount, ""),
+                            onClick = onOpenRouting,
+                        )
+                        PrismHairlineDivider(startIndent = 52.dp)
+                        PrismSettingRow(
+                            title = strings.toolsRuleSetsTitle,
+                            glyph = HacGlyph.RuleSets,
+                            valueText = strings.toolsRuleSetsCount(totalRuleSetsCount),
+                            onClick = onOpenRuleSets,
+                        )
+                        PrismHairlineDivider(startIndent = 52.dp)
+                        PrismSettingRow(
+                            title = strings.perAppProxyTitle,
+                            glyph = HacGlyph.Apps,
+                            valueText = perAppValue,
+                            onClick = onOpenAppProxy,
+                        )
+                    }
                 }
-                PrismGroupedCard {
-                    PrismSettingRow(
-                        title = strings.cloudSyncTitle,
-                        glyph = HacGlyph.Cloud,
-                        valueText = syncStatus,
-                        onClick = onOpenCloudSync,
-                    )
-                    PrismHairlineDivider(startIndent = 52.dp)
-                    PrismSettingRow(
-                        title = strings.appVersionTitle,
-                        glyph = HacGlyph.Update,
-                        valueText = "v${BuildConfig.VERSION_NAME}",
-                        onClick = onOpenAppUpdates,
-                    )
-                    PrismHairlineDivider(startIndent = 52.dp)
-                    PrismSettingRow(
-                        title = strings.coreRuntimeTitle,
-                        glyph = HacGlyph.Memory,
-                        valueText = coreVersion.substringBefore(" ("),
-                        onClick = onOpenCoreUpdates,
-                    )
+
+                // Group 3: Settings, Cloud Sync, App & Core Updates
+                item(key = "settings_and_updates") {
+                    val syncStatus = if (settings.webdavUrl.isNotBlank()) {
+                        strings.cloudSyncProviderWebDav
+                    } else {
+                        strings.cloudSyncProviderNone
+                    }
+                    val updateValue = if (hasAppUpdate) {
+                        "NEW v${BuildConfig.VERSION_NAME}"
+                    } else {
+                        "v${BuildConfig.VERSION_NAME}"
+                    }
+                    PrismGroupedCard {
+                        PrismSettingRow(
+                            title = strings.settingsAppearanceTitle,
+                            glyph = HacGlyph.Settings,
+                            onClick = onOpenSettings,
+                        )
+                        PrismHairlineDivider(startIndent = 52.dp)
+                        PrismSettingRow(
+                            title = strings.cloudSyncTitle,
+                            glyph = HacGlyph.Cloud,
+                            valueText = syncStatus,
+                            onClick = onOpenCloudSync,
+                        )
+                        PrismHairlineDivider(startIndent = 52.dp)
+                        PrismSettingRow(
+                            title = strings.toolsUpdatesTitle,
+                            glyph = HacGlyph.Update,
+                            valueText = updateValue,
+                            onClick = onOpenAppUpdates,
+                        )
+                    }
                 }
-            }
             }
         }
 
@@ -208,20 +235,38 @@ fun ToolsScreen(
 
 @Composable
 private fun LiveDiagnosticsCard(
+    repository: HacBoxRepository,
     activeConnectionCountFlow: StateFlow<Int>,
     logCountFlow: StateFlow<Int>,
     showSingBoxDashboard: Boolean,
     isCoreRunning: Boolean,
     isSingBoxDashboardLive: Boolean,
+    onOpenTrafficStats: () -> Unit,
     onOpenConnections: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenSingBoxDashboard: () -> Unit,
 ) {
     val strings = LocalStrings.current
+    val todayKey = remember { LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE) }
+    val todayRows by remember(repository, todayKey) {
+        repository.observeAppTrafficDailySince(todayKey)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val todayTotalBytes = remember(todayRows, todayKey) {
+        todayRows
+            .filter { it.dayKey == todayKey }
+            .sumOf { it.proxyUp + it.proxyDown + it.directUp + it.directDown }
+    }
     val activeConnectionCount by activeConnectionCountFlow.collectAsStateWithLifecycle()
     val logCount by logCountFlow.collectAsStateWithLifecycle()
 
     PrismGroupedCard {
+        PrismSettingRow(
+            title = strings.trafficStatsTitle,
+            glyph = HacGlyph.BarChart,
+            valueText = FormatUtils.formatBytes(todayTotalBytes),
+            onClick = onOpenTrafficStats,
+        )
+        PrismHairlineDivider(startIndent = 52.dp)
         PrismSettingRow(
             title = strings.activeConnectionsTitle,
             glyph = HacGlyph.Connections,

@@ -79,6 +79,15 @@ data class SyncEnvelopeDto(
 )
 
 @Serializable
+data class SyncRoutingProfileDto(
+    val id: String = "default",
+    val name: String = "Default",
+    val defaultOutbound: String = "proxy",
+    val orderIndex: Int = 0,
+    val originGroupId: Long = 0L,
+)
+
+@Serializable
 data class SyncPayloadDto(
     val schemaVersion: Int = SYNC_SCHEMA_VERSION,
     val updatedAtMs: Long = 0L,
@@ -87,6 +96,7 @@ data class SyncPayloadDto(
     val groups: List<SyncGroupDto> = emptyList(),
     val profiles: List<SyncProfileDto> = emptyList(),
     val rules: List<SyncRoutingRuleDto> = emptyList(),
+    val routingProfiles: List<SyncRoutingProfileDto> = emptyList(),
     val policyGroups: List<com.hacrubin.hacbox.data.model.PolicyGroupDto> = emptyList(),
     val sharedSettings: SharedSettingsDto = SharedSettingsDto(),
     val platformSnapshots: Map<String, JsonElement> = emptyMap(),
@@ -112,6 +122,7 @@ data class SyncGroupDto(
     val orderIndex: Int = 0,
     val importMode: String = "NODES_ONLY",
     val hostsJson: String = "",
+    val routingProfileId: String = "",
 )
 
 /**
@@ -153,6 +164,8 @@ data class SyncRoutingRuleDto(
     val processPathRegexes: String = "",
     val outbound: String = "direct",
     val originGroupId: Long = 0L,
+    val profileId: String = "default",
+    val userManaged: Boolean = false,
 )
 
 /**
@@ -189,6 +202,7 @@ data class SharedSettingsDto(
     val policyGroupsEnabled: Boolean = false,
     val stripGroupEmojis: Boolean? = null,
     val overrideJson: String = "",
+    val activeRoutingProfileId: String? = null,
 )
 
 @Serializable
@@ -196,6 +210,8 @@ data class AndroidPlatformSnapshotDto(
     val perAppEnabled: Boolean = false,
     val perAppBypassMode: Boolean = true,
     val perAppPackages: List<String> = emptyList(),
+    val perAppBypassPackages: List<String>? = null,
+    val perAppProxyPackages: List<String>? = null,
 )
 
 data class CloudRemoteMeta(
@@ -242,6 +258,7 @@ object CloudSyncMapper {
         orderIndex = entity.orderIndex,
         importMode = entity.importMode,
         hostsJson = entity.hostsJson,
+        routingProfileId = entity.routingProfileId.trim(),
     )
 
     fun fromSyncGroup(dto: SyncGroupDto): ProxyGroupEntity = ProxyGroupEntity(
@@ -260,6 +277,7 @@ object CloudSyncMapper {
         autoUpdateIntervalHours = dto.autoUpdateIntervalHr.coerceIn(1, 720),
         importMode = if (dto.importMode.equals("FULL_CONFIG", ignoreCase = true)) "FULL_CONFIG" else "NODES_ONLY",
         hostsJson = dto.hostsJson,
+        routingProfileId = dto.routingProfileId.trim(),
     )
 
     fun toSyncProfile(entity: ProxyProfileEntity): SyncProfileDto {
@@ -306,41 +324,56 @@ object CloudSyncMapper {
         )
     }
 
-    fun toSyncRule(entity: RoutingRuleEntity): SyncRoutingRuleDto = SyncRoutingRuleDto(
-        id = entity.id,
-        name = entity.name,
-        enabled = entity.enabled,
-        orderIndex = entity.orderIndex,
-        domains = entity.domains,
-        domainSuffixes = entity.domainSuffixes,
-        domainKeywords = entity.domainKeywords,
-        ipCidrs = entity.ipCidrs,
-        ruleSets = entity.ruleSets,
-        ports = entity.ports,
-        packages = entity.packages,
-        network = entity.network,
-        outbound = entity.outbound,
-        originGroupId = entity.originGroupId,
-    )
+    fun toSyncRule(entity: RoutingRuleEntity): SyncRoutingRuleDto {
+        val isManualSubRule = entity.originGroupId > 0L &&
+            entity.profileId == RoutingRuleEntity.USER_SUB_OVERRIDE_PROFILE_ID
+        val syncedProfileId = if (entity.originGroupId > 0L) {
+            if (isManualSubRule) RoutingRuleEntity.USER_SUB_OVERRIDE_PROFILE_ID else ""
+        } else {
+            entity.profileId.ifBlank { "default" }
+        }
+        return SyncRoutingRuleDto(
+            id = entity.id,
+            name = entity.name,
+            enabled = entity.enabled,
+            orderIndex = entity.orderIndex,
+            domains = entity.domains,
+            domainSuffixes = entity.domainSuffixes,
+            domainKeywords = entity.domainKeywords,
+            ipCidrs = entity.ipCidrs,
+            ruleSets = entity.ruleSets,
+            ports = entity.ports,
+            packages = entity.packages,
+            network = entity.network,
+            outbound = entity.outbound,
+            originGroupId = entity.originGroupId,
+            profileId = syncedProfileId,
+            userManaged = isManualSubRule,
+        )
+    }
 
     /**
      * Converts a synced routing rule into Android's Room entity.
-     * Returns null for desktop-only process rules that carry no Android-applicable matchers.
+     * Returns null for any rule carrying desktop-only process matchers (even when combined with
+     * domains/ports/CIDRs), because dropping the process constraint on Android would silently
+     * broaden the rule; CloudSyncClient preserves these entries verbatim on push.
      */
     fun fromSyncRuleOrNull(dto: SyncRoutingRuleDto): RoutingRuleEntity? {
         val hasDesktopOnlyProcess = dto.processNames.isNotBlank() ||
             dto.processPaths.isNotBlank() ||
             dto.processPathRegexes.isNotBlank()
-        val hasAndroidMatchers = dto.domains.isNotBlank() ||
-            dto.domainSuffixes.isNotBlank() ||
-            dto.domainKeywords.isNotBlank() ||
-            dto.ipCidrs.isNotBlank() ||
-            dto.ruleSets.isNotBlank() ||
-            dto.ports.isNotBlank() ||
-            dto.packages.isNotBlank() ||
-            dto.network.isNotBlank()
-        if (hasDesktopOnlyProcess && !hasAndroidMatchers) {
+        if (hasDesktopOnlyProcess) {
             return null
+        }
+        val normalizedOrigin = dto.originGroupId.coerceAtLeast(0L)
+        val resolvedProfileId = if (normalizedOrigin > 0L) {
+            if (dto.userManaged || dto.profileId.trim() == RoutingRuleEntity.USER_SUB_OVERRIDE_PROFILE_ID) {
+                RoutingRuleEntity.USER_SUB_OVERRIDE_PROFILE_ID
+            } else {
+                com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID
+            }
+        } else {
+            dto.profileId.trim().ifBlank { "default" }
         }
         return RoutingRuleEntity(
             id = dto.id.coerceAtLeast(0L),
@@ -356,9 +389,28 @@ object CloudSyncMapper {
             network = dto.network,
             outbound = dto.outbound.ifBlank { "direct" },
             ruleSets = dto.ruleSets,
-            originGroupId = dto.originGroupId.coerceAtLeast(0L),
+            originGroupId = normalizedOrigin,
+            profileId = resolvedProfileId,
         )
     }
+
+    fun toSyncRoutingProfile(entity: com.hacrubin.hacbox.data.db.RoutingProfileEntity): SyncRoutingProfileDto =
+        SyncRoutingProfileDto(
+            id = entity.id,
+            name = entity.name,
+            defaultOutbound = entity.defaultOutbound,
+            orderIndex = entity.orderIndex,
+            originGroupId = entity.originGroupId,
+        )
+
+    fun fromSyncRoutingProfile(dto: SyncRoutingProfileDto): com.hacrubin.hacbox.data.db.RoutingProfileEntity =
+        com.hacrubin.hacbox.data.db.RoutingProfileEntity(
+            id = dto.id.trim().ifBlank { "default" },
+            name = dto.name.trim().ifBlank { "Default" },
+            defaultOutbound = if (dto.defaultOutbound.equals("direct", ignoreCase = true)) "direct" else "proxy",
+            orderIndex = dto.orderIndex,
+            originGroupId = dto.originGroupId.coerceAtLeast(0L),
+        )
 
     fun buildPayload(
         settings: AppSettings,
@@ -370,16 +422,47 @@ object CloudSyncMapper {
         existingDesktopOnlyRules: List<SyncRoutingRuleDto> = emptyList(),
         nowMs: Long = System.currentTimeMillis(),
         policyGroups: List<com.hacrubin.hacbox.data.model.PolicyGroupDto> = emptyList(),
+        routingProfiles: List<com.hacrubin.hacbox.data.db.RoutingProfileEntity> = emptyList(),
     ): SyncPayloadDto {
         val snaps = LinkedHashMap<String, JsonElement>(existingSnapshots)
         val androidSnap = AndroidPlatformSnapshotDto(
             perAppEnabled = settings.perAppEnabled,
             perAppBypassMode = settings.perAppBypassMode,
             perAppPackages = settings.perAppPackages.sorted(),
+            perAppBypassPackages = settings.perAppBypassPackages.sorted(),
+            perAppProxyPackages = settings.perAppProxyPackages.sorted(),
         )
         snaps["android"] = CloudSyncCompactJson.encodeToJsonElement(androidSnap)
 
-        val mergedRules = rules.map(::toSyncRule) + existingDesktopOnlyRules
+        // Guarantee unique positive rule IDs across local Android rules and preserved
+        // desktop-only process rules so deleting one rule on Desktop never deletes another.
+        val usedIds = HashSet<Long>(rules.size + existingDesktopOnlyRules.size)
+        var nextFreeId = maxOf(
+            rules.maxOfOrNull { it.id } ?: 0L,
+            existingDesktopOnlyRules.maxOfOrNull { it.id } ?: 0L,
+        ) + 1L
+        val preservedDtos = existingDesktopOnlyRules.map { dto ->
+            if (dto.id > 0L && usedIds.add(dto.id)) {
+                dto
+            } else {
+                while (nextFreeId in usedIds) nextFreeId++
+                val assigned = nextFreeId++
+                usedIds.add(assigned)
+                dto.copy(id = assigned)
+            }
+        }
+        val localDtos = rules.map { entity ->
+            val dto = toSyncRule(entity)
+            if (dto.id > 0L && usedIds.add(dto.id)) {
+                dto
+            } else {
+                while (nextFreeId in usedIds) nextFreeId++
+                val assigned = nextFreeId++
+                usedIds.add(assigned)
+                dto.copy(id = assigned)
+            }
+        }
+        val mergedRules = localDtos + preservedDtos
         return SyncPayloadDto(
             schemaVersion = SYNC_SCHEMA_VERSION,
             updatedAtMs = nowMs,
@@ -388,6 +471,7 @@ object CloudSyncMapper {
             groups = groups.map(::toSyncGroup),
             profiles = profiles.map(::toSyncProfile),
             rules = mergedRules,
+            routingProfiles = routingProfiles.map(::toSyncRoutingProfile),
             policyGroups = policyGroups,
             sharedSettings = SharedSettingsDto(
                 outboundMode = settings.outboundMode.name,
@@ -419,6 +503,7 @@ object CloudSyncMapper {
                 policyGroupsEnabled = settings.policyGroupsEnabled,
                 stripGroupEmojis = settings.stripGroupEmojis,
                 overrideJson = settings.overrideJson,
+                activeRoutingProfileId = settings.activeRoutingProfileId.ifBlank { "default" },
             ),
             platformSnapshots = snaps,
         )
@@ -473,9 +558,20 @@ object CloudSyncMapper {
             },
             stripGroupEmojis = s.stripGroupEmojis ?: local.stripGroupEmojis,
             overrideJson = s.overrideJson.ifEmpty { local.overrideJson },
+            activeRoutingProfileId = s.activeRoutingProfileId?.trim()?.ifBlank { "default" } ?: local.activeRoutingProfileId,
             perAppEnabled = androidSnap?.perAppEnabled ?: local.perAppEnabled,
             perAppBypassMode = androidSnap?.perAppBypassMode ?: local.perAppBypassMode,
             perAppPackages = androidSnap?.perAppPackages?.toSet() ?: local.perAppPackages,
+            perAppBypassPackages = when {
+                androidSnap?.perAppBypassPackages != null -> androidSnap.perAppBypassPackages.toSet()
+                androidSnap != null && androidSnap.perAppBypassMode -> androidSnap.perAppPackages.toSet()
+                else -> local.perAppBypassPackages
+            },
+            perAppProxyPackages = when {
+                androidSnap?.perAppProxyPackages != null -> androidSnap.perAppProxyPackages.toSet()
+                androidSnap != null && !androidSnap.perAppBypassMode -> androidSnap.perAppPackages.toSet()
+                else -> local.perAppProxyPackages
+            },
             syncLastAtMs = nowMs,
             syncLastDevice = payload.deviceName,
         )

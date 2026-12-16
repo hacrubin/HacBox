@@ -434,6 +434,107 @@ export interface DesktopStrings {
   restoreBtn: string
   backupCopiedMsg: string
   backupRestoredMsg: string
+  deleteRuleConfirmHint: string
+  trafficStatsTitle: string
+  trafficSessionTitle: string
+  trafficTotalLabel: string
+  trafficDownloadLabel: string
+  trafficUploadLabel: string
+  trafficProxySplitLabel: string
+  trafficDirectSplitLabel: string
+  trafficLiveThroughputTitle: string
+  trafficNodeHistoryTitle: string
+  trafficNodeHistoryEmpty: string
+  trafficResetHistoryBtn: string
+  trafficResetConfirmTitle: string
+  trafficResetConfirmHint: string
+  trafficResetDone: string
+  trafficTopConnectionsTitle: string
+  trafficViewAllConnections: (n: number) => string
+  localProxyDialogTitle: string
+  dashboardStyleTitle: string
+  dashboardStyleLandmark: string
+  dashboardStyleClassic: string
+  dashboardStyleFocus: string
+  dashboardStyleCompact: string
+  dashboardActionConnect: string
+  dashboardActionDisconnect: string
+  dashboardDurationLabel: string
+  dashboardIntakeLabel: string
+  dashboardProtocolLabel: string
+  dashboardNodeRowLabel: string
+  dashboardEgressRowLabel: string
+  tapToConnect: string
+  tapToDisconnect: string
+  localProxyAddressLabel: string
+  localProxyCopyHttp: string
+  localProxyCopySocks: string
+  localProxySaved: string
+  autoCheckUpdateLabel: string
+  updatePromptTitle: string
+  updatePromptReadyTitle: string
+  updatePromptLater: string
+  updatePromptSkip: string
+  updatePromptAction: string
+  updatePromptInstallAction: string
+  updatePromptNoNotes: string
+  trafficRangeDay: string
+  trafficRangeWeek: string
+  trafficRangeMonth: string
+  trafficRankHeader: string
+  trafficTabApps: string
+  trafficTabDomains: string
+  trafficTabNodes: string
+  trafficNodeScopeHint: string
+  trafficOtherApps: string
+  trafficAppEmpty: string
+  trafficDomainEmpty: string
+  trafficClearAllTitle: string
+  trafficClearAllHint: string
+  trafficClearAllDone: string
+  routingProfileLabel: string
+  routingProfileDefaultName: string
+  routingProfileFollowGlobal: string
+  routingProfileManageTitle: string
+  routingProfileNewTitle: string
+  routingProfileEditTitle: string
+  routingProfileDuplicate: string
+  routingProfileDefaultOutbound: string
+  routingProfileDeleteTitle: string
+  routingProfileDeleteHint: string
+  routingProfileRuleCount: (n: number) => string
+  subRoutingProfileLabel: string
+  rulePickAppsBtn: string
+  rulePickerTitle: string
+  connRouteViaTitle: string
+  connRouteViaBtn: string
+  connRouteByApp: string
+  connRouteByDomain: string
+  connRouteTargetLabel: string
+  connRouteAdded: (name: string) => string
+  ruleSetsManagerTitle: string
+  ruleSetsInstalledSection: string
+  ruleSetsCatalogSection: string
+  ruleSetsAddCustom: string
+  ruleSetsBundledTag: string
+  ruleSetsReadyTag: string
+  ruleSetsMissingTag: string
+  ruleSetsDownloadBtn: string
+  ruleSetsDownloaded: (tag: string) => string
+  ruleSetsDeleted: (tag: string) => string
+  ruleSetsCustomTagLabel: string
+  ruleSetsCustomNameLabel: string
+  ruleSetsCustomUrlLabel: string
+  ruleSetsCustomFormatLabel: string
+  ruleSetsDeleteTitle: string
+  ruleSetsDeleteHint: string
+  connectionsLiveLabel: string
+  connectionsIdleLabel: string
+  trafficFilterProxy: string
+  trafficFilterDirect: string
+  trafficFilterMinTitle: string
+  trafficFilterUnlimited: string
+  trafficFilterCustomValue: string
 }
 
 const PRESET_ZH_CN: Record<string, string> = {
@@ -465,7 +566,7 @@ const ZH_CN: DesktopStrings = {
   navTools: '工具',
   navWinBridge: '透明代理',
   navAppProxy: '分应用代理',
-  navRouting: '分流规则',
+  navRouting: '路由',
   navConnections: '活跃连接',
   navLogs: '内核日志',
   navSingBoxDashboard: 'sing-box 仪表板',
@@ -715,7 +816,7 @@ const ZH_CN: DesktopStrings = {
   usageGuideTitle: '使用说明',
   usageGuideTip: '模式说明与使用指南',
 
-  rulesTitle: '分流规则',
+  rulesTitle: '路由',
   rulesActiveSummary: (a, t) => `已启用 ${a} / ${t} 条规则`,
   updateRulesets: '更新规则集',
   updatingRulesets: '更新中…',
@@ -880,7 +981,108 @@ const ZH_CN: DesktopStrings = {
   importBackupPlaceholder: '粘贴备份 JSON…',
   restoreBtn: '恢复',
   backupCopiedMsg: '已复制备份到剪贴板',
-  backupRestoredMsg: '配置已恢复'
+  backupRestoredMsg: '配置已恢复',
+  deleteRuleConfirmHint: '删除后无法撤销',
+  trafficStatsTitle: '流量统计',
+  trafficSessionTitle: '本次会话',
+  trafficTotalLabel: '总流量',
+  trafficDownloadLabel: '下载',
+  trafficUploadLabel: '上传',
+  trafficProxySplitLabel: '代理流量',
+  trafficDirectSplitLabel: '直连流量',
+  trafficLiveThroughputTitle: '实时速率',
+  trafficNodeHistoryTitle: '节点累计流量',
+  trafficNodeHistoryEmpty: '暂无节点流量记录，连接后自动统计',
+  trafficResetHistoryBtn: '清空记录',
+  trafficResetConfirmTitle: '清空节点流量记录',
+  trafficResetConfirmHint: '仅重置各节点的累计流量统计，不影响当前会话与代理配置',
+  trafficResetDone: '已清空节点流量记录',
+  trafficTopConnectionsTitle: '活跃流量排行',
+  trafficViewAllConnections: (n) => `查看全部连接 (${n})`,
+  localProxyDialogTitle: '本地代理',
+  dashboardStyleTitle: '主页样式',
+  dashboardStyleLandmark: '地标全景',
+  dashboardStyleClassic: '经典卡片',
+  dashboardStyleFocus: '沉浸聚光',
+  dashboardStyleCompact: '极简列表',
+  dashboardActionConnect: '连接',
+  dashboardActionDisconnect: '断开',
+  dashboardDurationLabel: '连接时长',
+  dashboardIntakeLabel: '接入模式',
+  dashboardProtocolLabel: '协议',
+  dashboardNodeRowLabel: '当前节点',
+  dashboardEgressRowLabel: '出口 IP',
+  tapToConnect: '点击连接',
+  tapToDisconnect: '点击断开',
+  localProxyAddressLabel: '代理地址',
+  localProxyCopyHttp: '复制 HTTP',
+  localProxyCopySocks: '复制 SOCKS5',
+  localProxySaved: '本地代理设置已更新',
+  autoCheckUpdateLabel: '启动时检查更新',
+  updatePromptTitle: '发现新版本',
+  updatePromptReadyTitle: '新版本已下载就绪',
+  updatePromptLater: '稍后提醒',
+  updatePromptSkip: '忽略此版本',
+  updatePromptAction: '立即更新',
+  updatePromptInstallAction: '立即安装',
+  updatePromptNoNotes: '包含常规稳定性与体验优化，点击查看完整更新日志。',
+  trafficRangeDay: '今日',
+  trafficRangeWeek: '近 7 天',
+  trafficRangeMonth: '近 30 天',
+  trafficRankHeader: '排行',
+  trafficTabApps: '应用',
+  trafficTabDomains: '域名',
+  trafficTabNodes: '节点',
+  trafficNodeScopeHint: '累计',
+  trafficOtherApps: '系统与其他',
+  trafficAppEmpty: '暂无该时段的应用流量记录',
+  trafficDomainEmpty: '暂无该时段的域名流量记录',
+  trafficClearAllTitle: '清空流量统计',
+  trafficClearAllHint: '将清空已保存的应用、域名与节点历史流量统计，不影响代理配置',
+  trafficClearAllDone: '已清空流量统计记录',
+  routingProfileLabel: '路由方案',
+  routingProfileDefaultName: '默认',
+  routingProfileFollowGlobal: '跟随全局',
+  routingProfileManageTitle: '管理路由方案',
+  routingProfileNewTitle: '新建路由方案',
+  routingProfileEditTitle: '编辑路由方案',
+  routingProfileDuplicate: '复制方案',
+  routingProfileDefaultOutbound: '未命中兜底',
+  routingProfileDeleteTitle: '删除路由方案',
+  routingProfileDeleteHint: '将同时删除该方案下的所有规则，绑定此方案的订阅会恢复跟随全局',
+  routingProfileRuleCount: (n) => `${n} 条规则`,
+  subRoutingProfileLabel: '关联路由',
+  rulePickAppsBtn: '选择应用',
+  rulePickerTitle: '选择应用或进程',
+  connRouteViaTitle: '快捷分流',
+  connRouteViaBtn: '分流到…',
+  connRouteByApp: '按进程',
+  connRouteByDomain: '按域名',
+  connRouteTargetLabel: '目标出站',
+  connRouteAdded: (name) => `已添加分流规则：${name}`,
+  ruleSetsManagerTitle: '规则集管理',
+  ruleSetsInstalledSection: '已安装规则集',
+  ruleSetsCatalogSection: '常用规则集目录',
+  ruleSetsAddCustom: '添加自定义',
+  ruleSetsBundledTag: '内置',
+  ruleSetsReadyTag: '已就绪',
+  ruleSetsMissingTag: '未下载',
+  ruleSetsDownloadBtn: '下载',
+  ruleSetsDownloaded: (tag) => `已下载规则集：${tag}`,
+  ruleSetsDeleted: (tag) => `已删除规则集：${tag}`,
+  ruleSetsCustomTagLabel: '规则集标识 (Tag)',
+  ruleSetsCustomNameLabel: '显示名称（可选）',
+  ruleSetsCustomUrlLabel: '远程地址 (.srs / .json)',
+  ruleSetsCustomFormatLabel: '格式',
+  ruleSetsDeleteTitle: '删除规则集',
+  ruleSetsDeleteHint: '删除后本机缓存文件将被移除，已引用该标识的规则将失效',
+  connectionsLiveLabel: '实时活跃',
+  connectionsIdleLabel: '当前空闲',
+  trafficFilterProxy: '统计代理流量',
+  trafficFilterDirect: '统计直连流量',
+  trafficFilterMinTitle: '隐藏小流量',
+  trafficFilterUnlimited: '不限',
+  trafficFilterCustomValue: '自定义阈值'
 }
 
 const ZH_TW: DesktopStrings = {
@@ -903,6 +1105,107 @@ const ZH_TW: DesktopStrings = {
   controllerCopyLocalAddress: '複製本機位址',
   deleteRuleConfirmTitle: '刪除路由規則',
   deleteRuleConfirmDesc: (name) => `確定要刪除規則「${name}」嗎？刪除後無法還原。`,
+  deleteRuleConfirmHint: '刪除後無法復原',
+  trafficStatsTitle: '流量統計',
+  trafficSessionTitle: '本次工作階段',
+  trafficTotalLabel: '總流量',
+  trafficDownloadLabel: '下載',
+  trafficUploadLabel: '上傳',
+  trafficProxySplitLabel: '代理流量',
+  trafficDirectSplitLabel: '直連流量',
+  trafficLiveThroughputTitle: '即時速率',
+  trafficNodeHistoryTitle: '節點累計流量',
+  trafficNodeHistoryEmpty: '暫無節點流量紀錄，連線後自動統計',
+  trafficResetHistoryBtn: '清空紀錄',
+  trafficResetConfirmTitle: '清空節點流量紀錄',
+  trafficResetConfirmHint: '僅重設各節點的累計流量統計，不影響目前工作階段與代理設定',
+  trafficResetDone: '已清空節點流量紀錄',
+  trafficTopConnectionsTitle: '活躍流量排行',
+  trafficViewAllConnections: (n) => `檢視全部連線 (${n})`,
+  localProxyDialogTitle: '本機代理',
+  dashboardStyleTitle: '主頁樣式',
+  dashboardStyleLandmark: '地標全景',
+  dashboardStyleClassic: '經典卡片',
+  dashboardStyleFocus: '沉浸聚光',
+  dashboardStyleCompact: '極簡列表',
+  dashboardActionConnect: '連線',
+  dashboardActionDisconnect: '中斷',
+  dashboardDurationLabel: '連線時長',
+  dashboardIntakeLabel: '接入模式',
+  dashboardProtocolLabel: '協定',
+  dashboardNodeRowLabel: '目前節點',
+  dashboardEgressRowLabel: '出口 IP',
+  tapToConnect: '點擊連線',
+  tapToDisconnect: '點擊中斷',
+  localProxyAddressLabel: '代理位址',
+  localProxyCopyHttp: '複製 HTTP',
+  localProxyCopySocks: '複製 SOCKS5',
+  localProxySaved: '本機代理設定已更新',
+  autoCheckUpdateLabel: '啟動時檢查更新',
+  updatePromptTitle: '發現新版本',
+  updatePromptReadyTitle: '新版本已下載就緒',
+  updatePromptLater: '稍後提醒',
+  updatePromptSkip: '忽略此版本',
+  updatePromptAction: '立即更新',
+  updatePromptInstallAction: '立即安裝',
+  updatePromptNoNotes: '包含一般穩定性與體驗最佳化，點擊檢視完整更新日誌。',
+  trafficRangeDay: '今日',
+  trafficRangeWeek: '近 7 天',
+  trafficRangeMonth: '近 30 天',
+  trafficRankHeader: '排行',
+  trafficTabApps: '應用',
+  trafficTabDomains: '網域',
+  trafficTabNodes: '節點',
+  trafficNodeScopeHint: '累計',
+  trafficOtherApps: '系統與其他',
+  trafficAppEmpty: '暫無該時段的應用流量紀錄',
+  trafficDomainEmpty: '暫無該時段的網域流量紀錄',
+  trafficClearAllTitle: '清空流量統計',
+  trafficClearAllHint: '將清空已儲存的應用、網域與節點歷史流量統計，不影響代理設定',
+  trafficClearAllDone: '已清空流量統計紀錄',
+  routingProfileLabel: '路由方案',
+  routingProfileDefaultName: '預設',
+  routingProfileFollowGlobal: '跟隨全域',
+  routingProfileManageTitle: '管理路由方案',
+  routingProfileNewTitle: '新增路由方案',
+  routingProfileEditTitle: '編輯路由方案',
+  routingProfileDuplicate: '複製方案',
+  routingProfileDefaultOutbound: '未命中預設',
+  routingProfileDeleteTitle: '刪除路由方案',
+  routingProfileDeleteHint: '將同時刪除該方案下的所有規則，綁定此方案的訂閱將恢復跟隨全域',
+  routingProfileRuleCount: (n) => `${n} 條規則`,
+  subRoutingProfileLabel: '關聯路由',
+  rulePickAppsBtn: '選擇應用',
+  rulePickerTitle: '選擇應用或處理程序',
+  connRouteViaTitle: '快捷分流',
+  connRouteViaBtn: '分流至…',
+  connRouteByApp: '按處理程序',
+  connRouteByDomain: '按網域',
+  connRouteTargetLabel: '目標出站',
+  connRouteAdded: (name) => `已新增分流規則：${name}`,
+  ruleSetsManagerTitle: '規則集管理',
+  ruleSetsInstalledSection: '已安裝規則集',
+  ruleSetsCatalogSection: '常用規則集目錄',
+  ruleSetsAddCustom: '新增自訂',
+  ruleSetsBundledTag: '內建',
+  ruleSetsReadyTag: '已就緒',
+  ruleSetsMissingTag: '未下載',
+  ruleSetsDownloadBtn: '下載',
+  ruleSetsDownloaded: (tag) => `已下載規則集：${tag}`,
+  ruleSetsDeleted: (tag) => `已刪除規則集：${tag}`,
+  ruleSetsCustomTagLabel: '規則集識別 (Tag)',
+  ruleSetsCustomNameLabel: '顯示名稱（選填）',
+  ruleSetsCustomUrlLabel: '遠端網址 (.srs / .json)',
+  ruleSetsCustomFormatLabel: '格式',
+  ruleSetsDeleteTitle: '刪除規則集',
+  ruleSetsDeleteHint: '刪除後本機快取檔案將被移除，已引用該識別的規則將失效',
+  connectionsLiveLabel: '即時活躍',
+  connectionsIdleLabel: '目前空閒',
+  trafficFilterProxy: '統計代理流量',
+  trafficFilterDirect: '統計直連流量',
+  trafficFilterMinTitle: '隱藏小流量',
+  trafficFilterUnlimited: '不限',
+  trafficFilterCustomValue: '自訂門檻',
   controllerPanel: '面板網址',
   controllerNativePanel: '內嵌儀表板',
   controllerOpen: '開啟',
@@ -948,7 +1251,7 @@ const ZH_TW: DesktopStrings = {
   navTools: '工具',
   navWinBridge: '透明代理',
   navAppProxy: '分應用代理',
-  navRouting: '分流規則',
+  navRouting: '路由',
   navConnections: '活躍連線',
   navLogs: '核心日誌',
   navSingBoxDashboard: 'sing-box 儀表板',
@@ -1294,7 +1597,7 @@ const EN: DesktopStrings = {
   usageGuideTitle: 'Usage Guide',
   usageGuideTip: 'Proxy Modes & Usage Guide',
 
-  rulesTitle: 'Routing Rules',
+  rulesTitle: 'Routing',
   rulesActiveSummary: (a, t) => `${a} / ${t} enabled`,
   updateRulesets: 'Update Rules',
   updatingRulesets: 'Updating…',
@@ -1459,7 +1762,108 @@ const EN: DesktopStrings = {
   importBackupPlaceholder: 'Paste backup JSON…',
   restoreBtn: 'Restore',
   backupCopiedMsg: 'Backup copied',
-  backupRestoredMsg: 'Backup restored'
+  backupRestoredMsg: 'Backup restored',
+  deleteRuleConfirmHint: 'This action cannot be undone',
+  trafficStatsTitle: 'Traffic Statistics',
+  trafficSessionTitle: 'Current Session',
+  trafficTotalLabel: 'Total',
+  trafficDownloadLabel: 'Download',
+  trafficUploadLabel: 'Upload',
+  trafficProxySplitLabel: 'Proxy',
+  trafficDirectSplitLabel: 'Direct',
+  trafficLiveThroughputTitle: 'Live Throughput',
+  trafficNodeHistoryTitle: 'Node Traffic History',
+  trafficNodeHistoryEmpty: 'No node traffic recorded yet',
+  trafficResetHistoryBtn: 'Reset',
+  trafficResetConfirmTitle: 'Reset Node Traffic',
+  trafficResetConfirmHint: 'Clears cumulative counters for all nodes without affecting your active session.',
+  trafficResetDone: 'Node traffic history cleared',
+  trafficTopConnectionsTitle: 'Top Active Connections',
+  trafficViewAllConnections: (n) => `View all connections (${n})`,
+  localProxyDialogTitle: 'Local Proxy',
+  dashboardStyleTitle: 'Home Style',
+  dashboardStyleLandmark: 'Landmark',
+  dashboardStyleClassic: 'Classic Cards',
+  dashboardStyleFocus: 'Focus Prism',
+  dashboardStyleCompact: 'Minimal List',
+  dashboardActionConnect: 'Connect',
+  dashboardActionDisconnect: 'Disconnect',
+  dashboardDurationLabel: 'Duration',
+  dashboardIntakeLabel: 'Intake',
+  dashboardProtocolLabel: 'Protocol',
+  dashboardNodeRowLabel: 'Active Node',
+  dashboardEgressRowLabel: 'Egress IP',
+  tapToConnect: 'Click to connect',
+  tapToDisconnect: 'Click to disconnect',
+  localProxyAddressLabel: 'Proxy Address',
+  localProxyCopyHttp: 'Copy HTTP',
+  localProxyCopySocks: 'Copy SOCKS5',
+  localProxySaved: 'Local proxy settings updated',
+  autoCheckUpdateLabel: 'Check for Updates on Startup',
+  updatePromptTitle: 'Update Available',
+  updatePromptReadyTitle: 'Update Ready to Install',
+  updatePromptLater: 'Later',
+  updatePromptSkip: 'Skip This Version',
+  updatePromptAction: 'Update Now',
+  updatePromptInstallAction: 'Install Now',
+  updatePromptNoNotes: 'Includes stability and experience improvements.',
+  trafficRangeDay: 'Today',
+  trafficRangeWeek: '7 Days',
+  trafficRangeMonth: '30 Days',
+  trafficRankHeader: 'Ranking',
+  trafficTabApps: 'Apps',
+  trafficTabDomains: 'Domains',
+  trafficTabNodes: 'Nodes',
+  trafficNodeScopeHint: 'All-time',
+  trafficOtherApps: 'System & Other',
+  trafficAppEmpty: 'No app traffic recorded for this period',
+  trafficDomainEmpty: 'No domain traffic recorded for this period',
+  trafficClearAllTitle: 'Clear Traffic History',
+  trafficClearAllHint: 'Clears saved app, domain, and node traffic history without affecting your proxy settings.',
+  trafficClearAllDone: 'Traffic history cleared',
+  routingProfileLabel: 'Routing Profile',
+  routingProfileDefaultName: 'Default',
+  routingProfileFollowGlobal: 'Follow Global',
+  routingProfileManageTitle: 'Manage Routing Profiles',
+  routingProfileNewTitle: 'New Routing Profile',
+  routingProfileEditTitle: 'Edit Routing Profile',
+  routingProfileDuplicate: 'Duplicate',
+  routingProfileDefaultOutbound: 'Fallback Outbound',
+  routingProfileDeleteTitle: 'Delete Routing Profile',
+  routingProfileDeleteHint: 'Deletes all rules in this profile. Subscriptions using it will revert to Follow Global.',
+  routingProfileRuleCount: (n) => (n === 1 ? '1 rule' : `${n} rules`),
+  subRoutingProfileLabel: 'Routing Profile',
+  rulePickAppsBtn: 'Pick Apps',
+  rulePickerTitle: 'Pick Apps or Processes',
+  connRouteViaTitle: 'Route Connection',
+  connRouteViaBtn: 'Route via…',
+  connRouteByApp: 'By Process',
+  connRouteByDomain: 'By Domain',
+  connRouteTargetLabel: 'Target Outbound',
+  connRouteAdded: (name) => `Routing rule added: ${name}`,
+  ruleSetsManagerTitle: 'Rule Sets',
+  ruleSetsInstalledSection: 'Installed Rule Sets',
+  ruleSetsCatalogSection: 'Recommended Catalog',
+  ruleSetsAddCustom: 'Add Custom',
+  ruleSetsBundledTag: 'Built-in',
+  ruleSetsReadyTag: 'Ready',
+  ruleSetsMissingTag: 'Not Downloaded',
+  ruleSetsDownloadBtn: 'Download',
+  ruleSetsDownloaded: (tag) => `Downloaded rule set: ${tag}`,
+  ruleSetsDeleted: (tag) => `Removed rule set: ${tag}`,
+  ruleSetsCustomTagLabel: 'Rule-Set Tag',
+  ruleSetsCustomNameLabel: 'Display Name (Optional)',
+  ruleSetsCustomUrlLabel: 'Remote URL (.srs / .json)',
+  ruleSetsCustomFormatLabel: 'Format',
+  ruleSetsDeleteTitle: 'Remove Rule Set',
+  ruleSetsDeleteHint: 'Removes the cached local file. Rules referencing this tag will no longer match it.',
+  connectionsLiveLabel: 'Live now',
+  connectionsIdleLabel: 'Idle',
+  trafficFilterProxy: 'Include Proxy',
+  trafficFilterDirect: 'Include Direct',
+  trafficFilterMinTitle: 'Hide Below',
+  trafficFilterUnlimited: 'No limit',
+  trafficFilterCustomValue: 'Custom threshold'
 }
 
 export function resolveStrings(lang: AppLanguage): DesktopStrings {

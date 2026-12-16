@@ -5,6 +5,7 @@ import type {
   ActiveConnection,
   AppBundleInfo,
   AppSettings,
+  CatalogRuleSet,
   CoreLogEntry,
   CoreStatsSnapshot,
   CoreStatus,
@@ -17,13 +18,19 @@ import type {
   ProxyGroup,
   ProxyProfile,
   PrivilegeStatus,
+  RoutingProfile,
   RoutingRule,
+  RuleSetEntry,
+  RuleSetsListResponse,
   RunningProcessInfo,
-  StateSnapshot
+  StateSnapshot,
+  TrafficRange,
+  TrafficStatsResponse
 } from '@shared/types'
 
 export type TopTab = 'dashboard' | 'proxies' | 'profiles' | 'tools'
 export type ToolDetailKey =
+  | 'traffic_stats'
   | 'connections'
   | 'logs'
   | 'singbox_dashboard'
@@ -70,6 +77,9 @@ interface AppStoreState {
   groups: ProxyGroup[]
   profiles: ProxyProfile[]
   rules: RoutingRule[]
+  routingProfiles: RoutingProfile[]
+  ruleSetEntries: RuleSetEntry[]
+  ruleSetCatalog: CatalogRuleSet[]
   policyGroups: PolicyGroup[]
   runtimeGroups: OutboundGroupSnapshot[]
   testingGroupTags: Record<string, boolean>
@@ -143,15 +153,26 @@ interface AppStoreState {
   deleteGroup: (groupId: number) => Promise<void>
   refreshAllSubscriptions: () => Promise<{ updatedGroups: number; totalNodes: number }>
   clearLatencies: (groupId: number) => Promise<void>
+  resetProfileTraffic: () => Promise<void>
+  fetchTrafficStats: (range: TrafficRange) => Promise<TrafficStatsResponse>
+  resetAllTrafficHistory: () => Promise<void>
   deleteTimedOut: (groupId: number) => Promise<number>
   testProfiles: (profileIds: number[]) => Promise<void>
   saveRule: (rule: RoutingRule) => Promise<void>
   deleteRule: (ruleId: number) => Promise<void>
-  resetDefaultRules: () => Promise<void>
+  resetDefaultRules: (profileId?: string) => Promise<void>
+  saveRoutingProfile: (profile: RoutingProfile, seedDefaultRules?: boolean) => Promise<RoutingProfile>
+  duplicateRoutingProfile: (sourceId: string, name: string) => Promise<RoutingProfile>
+  deleteRoutingProfile: (id: string) => Promise<void>
+  selectRoutingProfile: (id: string) => Promise<void>
   updateRuleSets: () => Promise<void>
+  loadRuleSets: () => Promise<void>
+  saveCustomRuleSet: (entry: Partial<RuleSetEntry> & { tag: string }) => Promise<RuleSetEntry>
+  updateSingleRuleSet: (tag: string) => Promise<RuleSetEntry>
+  deleteCustomRuleSet: (tag: string) => Promise<void>
   setFocusedPolicyGroupTag: (tag: string | null) => void
   setEgressTargetGroupTag: (tag: string | null) => void
-  savePolicyGroup: (group: PolicyGroup) => Promise<void>
+  savePolicyGroup: (group: PolicyGroup) => Promise<boolean>
   deletePolicyGroup: (id: number) => Promise<void>
   applyPolicyTemplate: () => Promise<boolean>
   selectPolicyOutbound: (groupTag: string, targetTag: string, subGroupId?: number) => Promise<void>
@@ -175,6 +196,7 @@ interface AppStoreState {
   installPrivilege: () => Promise<boolean>
   uninstallPrivilege: () => Promise<void>
   checkDesktopUpdate: () => Promise<void>
+  checkDesktopUpdateSilent: () => Promise<void>
   downloadDesktopUpdate: () => Promise<void>
   pauseDesktopUpdate: () => Promise<void>
   cancelDesktopUpdate: () => Promise<void>
@@ -459,6 +481,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   groups: [],
   profiles: [],
   rules: [],
+  routingProfiles: [],
+  ruleSetEntries: [],
+  ruleSetCatalog: [],
   policyGroups: [],
   runtimeGroups: [],
   testingGroupTags: {},
@@ -516,7 +541,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   openSubPage: (page) =>
     set((s) => ({
       subPage: page,
-      toolsDetail: page ? page : s.toolsDetail
+      toolsDetail: page ?? s.toolsDetail
     })),
   goBack: () => set({ subPage: null }),
 
@@ -565,6 +590,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       groups: snap.groups || [],
       profiles: snap.profiles || [],
       rules: snap.rules || [],
+      routingProfiles: snap.routingProfiles ?? get().routingProfiles,
       policyGroups: snap.policyGroups ?? get().policyGroups,
       runtimeGroups: snap.runtimeGroups ?? (effectiveStatus.state === 'RUNNING' ? get().runtimeGroups : []),
       status: effectiveStatus,
@@ -992,6 +1018,33 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     get().applySnapshot(snap)
   },
 
+  resetProfileTraffic: async () => {
+    const strings = resolveStrings(get().settings?.language || 'ZH_CN')
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('profiles/resetTraffic')
+      get().applySnapshot(snap)
+      get().toast(strings.trafficResetDone, 'success')
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  fetchTrafficStats: async (range) => {
+    return window.hacbox.rpc<TrafficStatsResponse>('traffic/stats', { range })
+  },
+
+  resetAllTrafficHistory: async () => {
+    const strings = resolveStrings(get().settings?.language || 'ZH_CN')
+    try {
+      await window.hacbox.rpc('traffic/reset', { includeProfiles: true })
+      const snap = await window.hacbox.rpc<StateSnapshot>('state/get')
+      get().applySnapshot(snap)
+      get().toast(strings.trafficClearAllDone, 'success')
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
   deleteTimedOut: async (groupId) => {
     const res = await window.hacbox.rpc<{ removed: number; state: StateSnapshot }>('profiles/deleteTimedOut', {
       groupId
@@ -1021,28 +1074,113 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   saveRule: async (rule) => {
-    const snap = await window.hacbox.rpc<StateSnapshot>('rule/save', rule)
-    get().applySnapshot(snap)
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('rule/save', rule)
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+      throw err
+    }
   },
 
   deleteRule: async (ruleId) => {
-    const snap = await window.hacbox.rpc<StateSnapshot>('rule/delete', { ruleId })
-    get().applySnapshot(snap)
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('rule/delete', { ruleId })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
   },
 
-  resetDefaultRules: async () => {
-    const snap = await window.hacbox.rpc<StateSnapshot>('rule/resetDefaults')
-    get().applySnapshot(snap)
-    get().toast('Default routing rules restored', 'success')
+  resetDefaultRules: async (profileId) => {
+    if (!profileId || !profileId.trim()) return
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('rule/resetDefaults', { profileId: profileId.trim() })
+      get().applySnapshot(snap)
+      get().toast('Default routing rules restored', 'success')
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  saveRoutingProfile: async (profile, seedDefaultRules = false) => {
+    try {
+      const res = await window.hacbox.rpc<{ profile: RoutingProfile; state: StateSnapshot }>('routingProfile/save', {
+        profile,
+        seedDefaultRules
+      })
+      get().applySnapshot(res.state)
+      return res.profile
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+      throw err
+    }
+  },
+
+  duplicateRoutingProfile: async (sourceId, name) => {
+    const res = await window.hacbox.rpc<{ profile: RoutingProfile; state: StateSnapshot }>('routingProfile/duplicate', {
+      sourceId,
+      name
+    })
+    get().applySnapshot(res.state)
+    return res.profile
+  },
+
+  deleteRoutingProfile: async (id) => {
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('routingProfile/delete', { id })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
+  },
+
+  selectRoutingProfile: async (id) => {
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('routingProfile/select', { id })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
   },
 
   updateRuleSets: async () => {
     try {
       const res = await window.hacbox.rpc<{ updated: number }>('ruleset/updateAll')
       get().toast(`Updated ${res.updated} offline .srs rule-sets`, 'success')
+      void get().loadRuleSets()
     } catch (err) {
       get().toast((err as Error).message, 'error')
     }
+  },
+
+  loadRuleSets: async () => {
+    try {
+      const res = await window.hacbox.rpc<RuleSetsListResponse>('ruleset/list')
+      set({
+        ruleSetEntries: res?.entries || [],
+        ruleSetCatalog: res?.catalog || []
+      })
+    } catch {
+      // ignore if daemon hasn't been restarted to latest build yet
+    }
+  },
+
+  saveCustomRuleSet: async (entry) => {
+    const saved = await window.hacbox.rpc<RuleSetEntry>('ruleset/save', entry)
+    await get().loadRuleSets()
+    return saved
+  },
+
+  updateSingleRuleSet: async (tag) => {
+    const updated = await window.hacbox.rpc<RuleSetEntry>('ruleset/update', { tag })
+    await get().loadRuleSets()
+    return updated
+  },
+
+  deleteCustomRuleSet: async (tag) => {
+    await window.hacbox.rpc('ruleset/delete', { tag })
+    await get().loadRuleSets()
   },
 
   setFocusedPolicyGroupTag: (focusedPolicyGroupTag) => set({ focusedPolicyGroupTag }),
@@ -1072,8 +1210,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (!get().settings?.policyGroupsEnabled) {
         await get().updateSettings({ policyGroupsEnabled: true }, true)
       }
+      return true
     } catch (err) {
       get().toast((err as Error).message, 'error')
+      return false
     }
   },
 
@@ -1527,6 +1667,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   checkDesktopUpdate: async () => {
     const st = await window.hacbox.updateCheck()
     set({ updateState: st })
+  },
+
+  checkDesktopUpdateSilent: async () => {
+    try {
+      const st = await window.hacbox.updateCheck({ silent: true })
+      set({ updateState: st })
+    } catch {
+      // Silent startup checks never surface network errors.
+    }
   },
 
   downloadDesktopUpdate: async () => {

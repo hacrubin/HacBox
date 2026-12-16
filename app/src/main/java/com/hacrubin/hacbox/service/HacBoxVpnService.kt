@@ -268,13 +268,29 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             ACTION_RELOAD -> {
                 promoteToForeground("Starting sing-box…")
                 serviceScope.launch {
-                    startOrReloadCore(isReloadOnly = true)
+                    try {
+                        startOrReloadCore(isReloadOnly = true)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        app.coreController.onServiceError("VPN reload failed: ${t.message ?: t.javaClass.simpleName}")
+                        if (!CoreBridge.isRunning()) {
+                            stopCoreAndSelf()
+                        }
+                    }
                 }
             }
             ACTION_START, null -> {
                 promoteToForeground("Starting sing-box…")
                 serviceScope.launch {
-                    startOrReloadCore(isReloadOnly = false)
+                    try {
+                        startOrReloadCore(isReloadOnly = false)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        app.coreController.onServiceError("VPN start failed: ${t.message ?: t.javaClass.simpleName}")
+                        stopCoreAndSelf()
+                    }
                 }
             }
         }
@@ -458,20 +474,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 return@withLock
             }
         }
-        controller.onServiceStarting()
-
-        // Clean up any previous run
-        unregisterNetworkCallback()
-        screenOffTrimJob?.cancel()
-        screenOffTrimJob = null
-        isCoreDevicePaused.set(false)
-        monitorJob?.cancel()
-        CoreBridge.stop()
-        runCatching { tunPfd?.close() }
-        tunPfd = null
-
         // Capture settingsCommitSeq BEFORE reading DataStore so settingsRevision >= targetRev
         // establishes a strict happens-before guarantee that settings reflects that commit.
+        // Build and validate the full candidate config BEFORE stopping the live core so any
+        // config compilation, missing rule-set, or override error preserves the running tunnel.
         val observedSettingsRev = controller.currentSettingsRevision()
         val template = controller.pendingPolicyTemplate.forRevision(observedSettingsRev)
         val storedSettings = repo.settings.current()
@@ -479,30 +485,31 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
         val profile = if (isDirectMode) null else repo.getProfile(settings.selectedProfileId)
         if (!isDirectMode && profile == null) {
-            controller.onServiceError("No proxy node selected. Please select or add a node first.")
-            stopCoreAndSelfLocked()
+            handlePreStopFailureLocked(
+                isReloadOnly = isReloadOnly,
+                attemptedSettings = settings,
+                observedSettingsRev = observedSettingsRev,
+                failureMessage = "No proxy node selected. Please select or add a node first.",
+            )
             return
         }
 
         val strings = resolveStrings(settings.language)
-        cachedProxyLabel = strings.outboundProxyLabel
-        cachedDirectLabel = strings.outboundDirectLabel
-        cachedDisconnectLabel = strings.statusStopping.trimEnd('…', '.')
-
         val sessionTitle = if (isDirectMode) strings.modeDirect else profile!!.name
         val activeProfileId = if (isDirectMode) -1L else profile!!.id
-        activeNotificationTitle = sessionTitle
         val config = if (isDirectMode) ProxyConfig() else repo.decodeConfig(profile!!)
         val resolvedActiveGroupId = profile?.groupId?.takeIf { it > 0L }
             ?: settings.selectedGroupId.takeIf { it > 0L }
             ?: repo.getAllGroups().firstOrNull()?.id
             ?: 0L
         val policyMode = settings.policyGroupsEnabled
-        val baseRules = repo.effectiveEnabledRulesForSub(if (policyMode) resolvedActiveGroupId else 0L)
+        val (baseRules, defaultFinalOutbound) = repo.effectiveRoutingForGroup(
+            subGroupId = resolvedActiveGroupId,
+            policyMode = policyMode,
+            globalProfileId = settings.activeRoutingProfileId,
+        )
         val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
         val hasPackageRules = rules.any { SingBoxConfigBuilder.splitTokens(it.packages).isNotEmpty() }
-        CoreBridge.setEagerConnectionOwnerLookup(hasPackageRules)
-        CoreBridge.setLogStreamEnabled(controller.hasLogObservers())
         val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
         val ruleSetPaths = RuleSetManager.resolveRuleSetPaths(this, requestedTags)
 
@@ -553,8 +560,6 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             runCatching { cm?.getLinkProperties(it) }.getOrNull()
         }
         val underlyingIpv6Available = probeUnderlyingIpv6(cm, initialUnderlyingNet, initialLinkProperties)
-        lastUnderlyingIpv6 = underlyingIpv6Available
-        activeCoreIpv6Mode = effectiveSettings.ipv6Mode
         // Keep TUN dual-stack for the entire session in ENABLE/PREFER/ONLY modes (only DISABLE omits
         // TUN IPv6) and gate direct/physical AAAA+HTTPS+SVCB dynamically in libcore via
         // CoreBridge.setDirectIpv6Enabled() so Wi-Fi <-> 5G transitions never tear down TUN,
@@ -571,65 +576,79 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
         var desiredSelections: Map<String, String> = emptyMap()
         var primaryTag = "proxy"
-        val baseSingBoxJson = if (needsTopologyCompiler) {
-            val rawProfiles = repo.getAllProfiles()
-            val allProfiles = rawProfiles.map { p ->
-                val cfg = repo.decodeConfig(p)
-                com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
-                    id = p.id,
-                    groupId = p.groupId,
-                    name = p.name,
-                    protocol = p.protocol,
-                    config = cfg,
-                    orderIndex = p.orderIndex,
+        val baseSingBoxJson = try {
+            if (needsTopologyCompiler) {
+                val rawProfiles = repo.getAllProfiles()
+                val allProfiles = rawProfiles.map { p ->
+                    val cfg = repo.decodeConfig(p)
+                    com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
+                        id = p.id,
+                        groupId = p.groupId,
+                        name = p.name,
+                        protocol = p.protocol,
+                        config = cfg,
+                        orderIndex = p.orderIndex,
+                    )
+                }
+                val existingGroups = repo.allEffectivePolicyGroups()
+                val allPolicyGroups = template?.allGroups(existingGroups) ?: existingGroups
+                val compiledRes = CoreBridge.compileTopology(
+                    com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
+                        activeProfileId = activeProfileId,
+                        activeGroupId = resolvedActiveGroupId,
+                        profiles = allProfiles,
+                        policyGroups = policyGroups,
+                        allPolicyGroups = allPolicyGroups,
+                        policyGroupsEnabled = usePolicyGroups,
+                        ruleOutbounds = rules.map { it.outbound },
+                        serverDomainStrategy = effectiveSettings.serverDomainStrategy.singBoxValue,
+                        defaultUrlTestUrl = effectiveSettings.urlTestUrl,
+                        outboundMode = effectiveSettings.outboundMode.name,
+                    ),
                 )
-            }
-            val existingGroups = repo.allEffectivePolicyGroups()
-            val allPolicyGroups = template?.allGroups(existingGroups) ?: existingGroups
-            val compiledRes = CoreBridge.compileTopology(
-                com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
-                    activeProfileId = activeProfileId,
-                    activeGroupId = resolvedActiveGroupId,
-                    profiles = allProfiles,
-                    policyGroups = policyGroups,
-                    allPolicyGroups = allPolicyGroups,
-                    policyGroupsEnabled = usePolicyGroups,
-                    ruleOutbounds = rules.map { it.outbound },
-                    serverDomainStrategy = effectiveSettings.serverDomainStrategy.singBoxValue,
-                    defaultUrlTestUrl = effectiveSettings.urlTestUrl,
-                    outboundMode = effectiveSettings.outboundMode.name,
-                ),
-            )
-            if (compiledRes.isFailure) {
-                val msg = compiledRes.exceptionOrNull()?.message ?: "Topology compile error"
-                if (template != null && isReloadOnly &&
-                    tryRollbackToLastGoodLocked(cm, effectiveSettings, observedSettingsRev, "Config compile failed: $msg")
-                ) {
+                if (compiledRes.isFailure) {
+                    val msg = compiledRes.exceptionOrNull()?.message ?: "Topology compile error"
+                    handlePreStopFailureLocked(
+                        isReloadOnly = isReloadOnly,
+                        attemptedSettings = effectiveSettings,
+                        observedSettingsRev = observedSettingsRev,
+                        failureMessage = "Config compile failed: $msg",
+                    )
                     return
                 }
-                controller.onServiceError("Config compile failed: $msg")
-                stopCoreAndSelfLocked()
-                return
+                val compiled = compiledRes.getOrThrow()
+                desiredSelections = compiled.desiredSelections
+                primaryTag = compiled.primaryTag.ifBlank { "proxy" }
+                compiled.warnings.forEach { w -> CoreBridge.appendLog(3, "topology warning: $w") }
+                SingBoxConfigBuilder.buildRuntimeConfigFromTopology(
+                    compiled,
+                    effectiveSettings,
+                    rules,
+                    ruleSetPaths,
+                    underlyingIpv6Available = configUnderlyingIpv6,
+                    defaultFinalOutbound = defaultFinalOutbound,
+                )
+            } else {
+                SingBoxConfigBuilder.buildRuntimeConfig(
+                    config,
+                    effectiveSettings,
+                    rules,
+                    ruleSetPaths,
+                    underlyingIpv6Available = configUnderlyingIpv6,
+                    defaultFinalOutbound = defaultFinalOutbound,
+                )
             }
-            val compiled = compiledRes.getOrThrow()
-            desiredSelections = compiled.desiredSelections
-            primaryTag = compiled.primaryTag.ifBlank { "proxy" }
-            compiled.warnings.forEach { w -> CoreBridge.appendLog(3, "topology warning: $w") }
-            SingBoxConfigBuilder.buildRuntimeConfigFromTopology(
-                compiled,
-                effectiveSettings,
-                rules,
-                ruleSetPaths,
-                underlyingIpv6Available = configUnderlyingIpv6,
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = t.message ?: "Config build error"
+            handlePreStopFailureLocked(
+                isReloadOnly = isReloadOnly,
+                attemptedSettings = effectiveSettings,
+                observedSettingsRev = observedSettingsRev,
+                failureMessage = "Config build failed: $msg",
             )
-        } else {
-            SingBoxConfigBuilder.buildRuntimeConfig(
-                config,
-                effectiveSettings,
-                rules,
-                ruleSetPaths,
-                underlyingIpv6Available = configUnderlyingIpv6,
-            )
+            return
         }
 
         val singBoxJson = if (policyMode) {
@@ -647,17 +666,50 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             )
             if (overrideRes.isFailure) {
                 val msg = overrideRes.exceptionOrNull()?.message ?: "Override apply error"
-                if (isReloadOnly && tryRollbackToLastGoodLocked(cm, effectiveSettings, observedSettingsRev, "Config override failed: $msg")) {
-                    return
-                }
-                controller.onServiceError("Config override failed: $msg")
-                stopCoreAndSelfLocked()
+                handlePreStopFailureLocked(
+                    isReloadOnly = isReloadOnly,
+                    attemptedSettings = effectiveSettings,
+                    observedSettingsRev = observedSettingsRev,
+                    failureMessage = "Config override failed: $msg",
+                )
                 return
             }
             overrideRes.getOrThrow()
         } else {
             baseSingBoxJson
         }
+
+        val checkRes = CoreBridge.checkConfig(singBoxJson)
+        if (checkRes.isFailure) {
+            val msg = checkRes.exceptionOrNull()?.message ?: "Config validation error"
+            handlePreStopFailureLocked(
+                isReloadOnly = isReloadOnly,
+                attemptedSettings = effectiveSettings,
+                observedSettingsRev = observedSettingsRev,
+                failureMessage = "Config validation failed: $msg",
+            )
+            return
+        }
+
+        // Candidate config is verified valid: now transition out of any previous live run.
+        controller.onServiceStarting()
+        unregisterNetworkCallback()
+        screenOffTrimJob?.cancel()
+        screenOffTrimJob = null
+        isCoreDevicePaused.set(false)
+        monitorJob?.cancel()
+        CoreBridge.stop()
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+
+        cachedProxyLabel = strings.outboundProxyLabel
+        cachedDirectLabel = strings.outboundDirectLabel
+        cachedDisconnectLabel = strings.statusStopping.trimEnd('…', '.')
+        activeNotificationTitle = sessionTitle
+        lastUnderlyingIpv6 = underlyingIpv6Available
+        activeCoreIpv6Mode = effectiveSettings.ipv6Mode
+        CoreBridge.setEagerConnectionOwnerLookup(hasPackageRules)
+        CoreBridge.setLogStreamEnabled(controller.hasLogObservers())
 
         var tunFd = -1
         if (effectiveSettings.serviceMode == ServiceMode.VPN) {
@@ -793,6 +845,84 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     /**
+     * Handles candidate config build/validation failures BEFORE tearing down the live core.
+     * On live reload, keeps the running VPN uninterrupted, CAS-reverts only the failed attempt's
+     * runtime fields, and publishes the rejected revision so awaiting callers unblock immediately.
+     */
+    private suspend fun handlePreStopFailureLocked(
+        isReloadOnly: Boolean,
+        attemptedSettings: AppSettings,
+        observedSettingsRev: Long,
+        failureMessage: String,
+    ) {
+        val controller = app.coreController
+        val lastGood = lastGoodRuntime
+        if (isReloadOnly && CoreBridge.isRunning() && lastGood != null) {
+            revertAttemptedSettingsLocked(lastGood.settings, attemptedSettings)
+            val appliedClashOrigin = if (lastGood.activeController.enabled) {
+                ExternalControllerSettings.canonicalPanelOrigin(lastGood.activeController.panelUrl).orEmpty()
+            } else {
+                ""
+            }
+            val nativeDashLive = lastGood.activeController.native.enabled &&
+                lastGood.activeController.native.dashboard &&
+                lastGood.assetsReady
+            val restoredStatus = ActiveControllerStatus(
+                clashActive = lastGood.activeController.enabled,
+                clashHost = if (lastGood.activeController.enabled) lastGood.activeController.effectiveHost else "",
+                clashPort = if (lastGood.activeController.enabled) lastGood.activeController.port else 0,
+                clashPanelOrigin = appliedClashOrigin,
+                nativeActive = lastGood.activeController.native.enabled,
+                nativePort = if (lastGood.activeController.native.enabled) lastGood.activeController.native.port else 0,
+                nativeDashboardReady = nativeDashLive,
+                settingsRevision = lastGood.settingsRevision,
+                rejectedRevision = observedSettingsRev,
+                warning = failureMessage,
+            )
+            controller.onReloadRejected(restoredStatus, failureMessage)
+            return
+        }
+        controller.onServiceError(failureMessage)
+        stopCoreAndSelfLocked()
+    }
+
+    private suspend fun revertAttemptedSettingsLocked(
+        lastGoodSettings: AppSettings,
+        attemptedSettings: AppSettings,
+    ) {
+        // Field-level CAS rollback: revert only runtime fields changed by attemptedSettings
+        // that still hold attemptedSettings's value so independent commits stay intact.
+        app.repository.settings.update { cur ->
+            var next = cur
+            if (lastGoodSettings.overrideJson != attemptedSettings.overrideJson && cur.overrideJson == attemptedSettings.overrideJson) {
+                next = next.copy(overrideJson = lastGoodSettings.overrideJson)
+            }
+            if (lastGoodSettings.policyGroupsEnabled != attemptedSettings.policyGroupsEnabled && cur.policyGroupsEnabled == attemptedSettings.policyGroupsEnabled) {
+                next = next.copy(policyGroupsEnabled = lastGoodSettings.policyGroupsEnabled)
+            }
+            if (lastGoodSettings.mixedPort != attemptedSettings.mixedPort && cur.mixedPort == attemptedSettings.mixedPort) {
+                next = next.copy(mixedPort = lastGoodSettings.mixedPort)
+            }
+            if (lastGoodSettings.externalController != attemptedSettings.externalController && cur.externalController == attemptedSettings.externalController) {
+                next = next.copy(externalController = lastGoodSettings.externalController)
+            }
+            if (lastGoodSettings.selectedProfileId != attemptedSettings.selectedProfileId && cur.selectedProfileId == attemptedSettings.selectedProfileId) {
+                next = next.copy(selectedProfileId = lastGoodSettings.selectedProfileId)
+            }
+            if (lastGoodSettings.selectedGroupId != attemptedSettings.selectedGroupId && cur.selectedGroupId == attemptedSettings.selectedGroupId) {
+                next = next.copy(selectedGroupId = lastGoodSettings.selectedGroupId)
+            }
+            if (lastGoodSettings.lastProfileByGroup != attemptedSettings.lastProfileByGroup && cur.lastProfileByGroup == attemptedSettings.lastProfileByGroup) {
+                next = next.copy(lastProfileByGroup = lastGoodSettings.lastProfileByGroup)
+            }
+            if (lastGoodSettings.activeRoutingProfileId != attemptedSettings.activeRoutingProfileId && cur.activeRoutingProfileId == attemptedSettings.activeRoutingProfileId) {
+                next = next.copy(activeRoutingProfileId = lastGoodSettings.activeRoutingProfileId)
+            }
+            next
+        }
+    }
+
+    /**
      * When a live reload fails after tearing down the previous instance (e.g. late runtime bind
      * conflict on a custom override listener), rolls back ONLY the changed runtime config fields
      * that still hold the attempted values and restores the last known good sing-box instance.
@@ -805,7 +935,6 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     ): Boolean {
         val lastGood = lastGoodRuntime ?: return false
         val controller = app.coreController
-        val repo = app.repository
         var rollbackTunFd = tunPfd?.fd ?: -1
         if (lastGood.serviceMode == ServiceMode.VPN && rollbackTunFd < 0) {
             val pfd = buildTunInterface(
@@ -836,24 +965,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         if (restoreRes.isFailure) {
             return false
         }
-        // Field-level CAS rollback: revert only runtime fields changed by attemptedSettings
-        // that still hold attemptedSettings's value so independent commits stay intact.
-        repo.settings.update { cur ->
-            var next = cur
-            if (lastGood.settings.overrideJson != attemptedSettings.overrideJson && cur.overrideJson == attemptedSettings.overrideJson) {
-                next = next.copy(overrideJson = lastGood.settings.overrideJson)
-            }
-            if (lastGood.settings.policyGroupsEnabled != attemptedSettings.policyGroupsEnabled && cur.policyGroupsEnabled == attemptedSettings.policyGroupsEnabled) {
-                next = next.copy(policyGroupsEnabled = lastGood.settings.policyGroupsEnabled)
-            }
-            if (lastGood.settings.mixedPort != attemptedSettings.mixedPort && cur.mixedPort == attemptedSettings.mixedPort) {
-                next = next.copy(mixedPort = lastGood.settings.mixedPort)
-            }
-            if (lastGood.settings.externalController != attemptedSettings.externalController && cur.externalController == attemptedSettings.externalController) {
-                next = next.copy(externalController = lastGood.settings.externalController)
-            }
-            next
-        }
+        revertAttemptedSettingsLocked(lastGood.settings, attemptedSettings)
         CoreBridge.setDirectIpv6Enabled(lastGood.directIpv6)
         controller.applyStartupSelections(lastGood.desiredSelections)
         val appliedClashOrigin = if (lastGood.activeController.enabled) {
@@ -984,6 +1096,81 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             var lastDbFlushMs = lastTickMs
             var pendingProfileUp = 0L
             var pendingProfileDown = 0L
+            var appDrainTickCount = 0
+            val pendingAppMap = LinkedHashMap<String, LongArray>() // [pu, pd, du, dd]
+            val pendingDomainMap = LinkedHashMap<String, LongArray>() // [pu, pd, du, dd]
+
+            fun bufferAppDeltas(deltas: List<com.hacrubin.hacbox.data.model.AppTrafficDelta>) {
+                for (d in deltas) {
+                    val pu = d.proxyUp.coerceAtLeast(0L)
+                    val pd = d.proxyDown.coerceAtLeast(0L)
+                    val du = d.directUp.coerceAtLeast(0L)
+                    val dd = d.directDown.coerceAtLeast(0L)
+                    if (pu == 0L && pd == 0L && du == 0L && dd == 0L) continue
+                    val acc = pendingAppMap.getOrPut(d.app.trim()) { LongArray(4) }
+                    acc[0] += pu
+                    acc[1] += pd
+                    acc[2] += du
+                    acc[3] += dd
+                }
+            }
+
+            fun bufferDomainDeltas(deltas: List<com.hacrubin.hacbox.data.model.DomainTrafficDelta>) {
+                for (d in deltas) {
+                    val pu = d.proxyUp.coerceAtLeast(0L)
+                    val pd = d.proxyDown.coerceAtLeast(0L)
+                    val du = d.directUp.coerceAtLeast(0L)
+                    val dd = d.directDown.coerceAtLeast(0L)
+                    val dom = d.domain.trim().lowercase()
+                    if (dom.isEmpty() || (pu == 0L && pd == 0L && du == 0L && dd == 0L)) continue
+                    val acc = pendingDomainMap.getOrPut(dom) { LongArray(4) }
+                    acc[0] += pu
+                    acc[1] += pd
+                    acc[2] += du
+                    acc[3] += dd
+                }
+            }
+
+            suspend fun flushPendingAppTraffic(expectedGen: Long) {
+                if (pendingAppMap.isEmpty() && pendingDomainMap.isEmpty()) return
+                app.coreController.trafficDbMutex.withLock {
+                    if (app.coreController.appTrafficResetGen.get() != expectedGen ||
+                        app.coreController.consumeAppTrafficClearRequest()
+                    ) {
+                        pendingAppMap.clear()
+                        pendingDomainMap.clear()
+                        return
+                    }
+                    if (pendingAppMap.isNotEmpty()) {
+                        val snapshot = pendingAppMap.entries.map { (appKey, arr) ->
+                            com.hacrubin.hacbox.data.model.AppTrafficDelta(
+                                app = appKey,
+                                proxyUp = arr[0],
+                                proxyDown = arr[1],
+                                directUp = arr[2],
+                                directDown = arr[3],
+                            )
+                        }
+                        if (runCatching { app.repository.recordAppTrafficDeltas(snapshot) }.isSuccess) {
+                            pendingAppMap.clear()
+                        }
+                    }
+                    if (pendingDomainMap.isNotEmpty()) {
+                        val domSnapshot = pendingDomainMap.entries.map { (domKey, arr) ->
+                            com.hacrubin.hacbox.data.model.DomainTrafficDelta(
+                                domain = domKey,
+                                proxyUp = arr[0],
+                                proxyDown = arr[1],
+                                directUp = arr[2],
+                                directDown = arr[3],
+                            )
+                        }
+                        if (runCatching { app.repository.recordDomainTrafficDeltas(domSnapshot) }.isSuccess) {
+                            pendingDomainMap.clear()
+                        }
+                    }
+                }
+            }
             var lastNotifProxyLine: String? = null
             var lastNotifDirectLine: String? = null
             var lastNotifTotalSub: String? = null
@@ -995,13 +1182,36 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     val interactive = cachedPowerManager?.isInteractive ?: isScreenInteractive
                     isScreenInteractive = interactive
                     if (!interactive) {
-                        // Screen is off: flush any pending DB traffic once, then sleep without
-                        // polling stats or posting NotificationManager Binder IPCs until wake.
-                        if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
-                            app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                        // Screen is off: handle pending clear first, otherwise flush pending DB traffic once.
+                        val genBeforeOff = app.coreController.appTrafficResetGen.get()
+                        if (app.coreController.consumeAppTrafficClearRequest()) {
+                            pendingAppMap.clear()
+                            pendingDomainMap.clear()
                             pendingProfileUp = 0L
                             pendingProfileDown = 0L
-                            lastDbFlushMs = SystemClock.elapsedRealtime()
+                            CoreBridge.drainAppTraffic()
+                            CoreBridge.drainDomainTraffic()
+                        } else {
+                            if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
+                                app.coreController.trafficDbMutex.withLock {
+                                    if (app.coreController.appTrafficResetGen.get() == genBeforeOff) {
+                                        if (runCatching {
+                                                app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                                            }.isSuccess
+                                        ) {
+                                            pendingProfileUp = 0L
+                                            pendingProfileDown = 0L
+                                            lastDbFlushMs = SystemClock.elapsedRealtime()
+                                        }
+                                    } else {
+                                        pendingProfileUp = 0L
+                                        pendingProfileDown = 0L
+                                    }
+                                }
+                            }
+                            bufferAppDeltas(CoreBridge.drainAppTraffic())
+                            bufferDomainDeltas(CoreBridge.drainDomainTraffic())
+                            flushPendingAppTraffic(genBeforeOff)
                         }
                         wasScreenInteractive = false
                         withTimeoutOrNull(SCREEN_OFF_HEARTBEAT_MS) {
@@ -1135,16 +1345,49 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         connections = conns,
                     )
 
-                    if (profileId > 0L) {
-                        pendingProfileUp += proxyUpDelta
-                        pendingProfileDown += proxyDownDelta
+                    val tickResetGen = app.coreController.appTrafficResetGen.get()
+                    if (app.coreController.consumeAppTrafficClearRequest()) {
+                        pendingAppMap.clear()
+                        pendingDomainMap.clear()
+                        pendingProfileUp = 0L
+                        pendingProfileDown = 0L
+                        CoreBridge.drainAppTraffic()
+                        CoreBridge.drainDomainTraffic()
+                        lastDbFlushMs = nowMs
+                    } else {
+                        val forcedFlush = app.coreController.consumeAppTrafficFlushRequest()
+                        appDrainTickCount++
+                        if (forcedFlush || appDrainTickCount % 3 == 0) {
+                            bufferAppDeltas(CoreBridge.drainAppTraffic())
+                            bufferDomainDeltas(CoreBridge.drainDomainTraffic())
+                        }
+                        if (profileId > 0L) {
+                            pendingProfileUp += proxyUpDelta
+                            pendingProfileDown += proxyDownDelta
+                        }
                         val pendingTotal = pendingProfileUp + pendingProfileDown
-                        if (pendingTotal > 0L &&
-                            (nowMs - lastDbFlushMs >= TRAFFIC_DB_FLUSH_INTERVAL_MS || pendingTotal >= TRAFFIC_DB_FLUSH_BYTES)
+                        val pendingAppTotal = pendingAppMap.values.sumOf { it[0] + it[1] + it[2] + it[3] } +
+                            pendingDomainMap.values.sumOf { it[0] + it[1] + it[2] + it[3] }
+                        if ((pendingTotal > 0L || pendingAppTotal > 0L) &&
+                            (forcedFlush || nowMs - lastDbFlushMs >= TRAFFIC_DB_FLUSH_INTERVAL_MS || pendingTotal + pendingAppTotal >= TRAFFIC_DB_FLUSH_BYTES)
                         ) {
-                            app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
-                            pendingProfileUp = 0L
-                            pendingProfileDown = 0L
+                            if (profileId > 0L && pendingTotal > 0L) {
+                                app.coreController.trafficDbMutex.withLock {
+                                    if (app.coreController.appTrafficResetGen.get() == tickResetGen) {
+                                        if (runCatching {
+                                                app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                                            }.isSuccess
+                                        ) {
+                                            pendingProfileUp = 0L
+                                            pendingProfileDown = 0L
+                                        }
+                                    } else {
+                                        pendingProfileUp = 0L
+                                        pendingProfileDown = 0L
+                                    }
+                                }
+                            }
+                            flushPendingAppTraffic(tickResetGen)
                             lastDbFlushMs = nowMs
                         }
                     }
@@ -1165,11 +1408,28 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     }
                 }
             } finally {
-                if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
-                    withContext(NonCancellable) {
-                        runCatching {
-                            app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                withContext(NonCancellable) {
+                    val exitGen = app.coreController.appTrafficResetGen.get()
+                    if (app.coreController.consumeAppTrafficClearRequest()) {
+                        pendingAppMap.clear()
+                        pendingDomainMap.clear()
+                        pendingProfileUp = 0L
+                        pendingProfileDown = 0L
+                        CoreBridge.drainAppTraffic()
+                        CoreBridge.drainDomainTraffic()
+                    } else {
+                        if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
+                            app.coreController.trafficDbMutex.withLock {
+                                if (app.coreController.appTrafficResetGen.get() == exitGen) {
+                                    runCatching {
+                                        app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                                    }
+                                }
+                            }
                         }
+                        bufferAppDeltas(CoreBridge.drainAppTraffic())
+                        bufferDomainDeltas(CoreBridge.drainDomainTraffic())
+                        flushPendingAppTraffic(exitGen)
                     }
                 }
             }
@@ -1188,6 +1448,28 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         monitorJob?.cancel()
         monitorJob = null
         lastGoodRuntime = null
+        val stopResetGen = app.coreController.appTrafficResetGen.get()
+        val finalAppDeltas = CoreBridge.drainAppTraffic()
+        val finalDomainDeltas = CoreBridge.drainDomainTraffic()
+        if ((finalAppDeltas.isNotEmpty() || finalDomainDeltas.isNotEmpty()) &&
+            !app.coreController.consumeAppTrafficClearRequest()
+        ) {
+            serviceScope.launch(NonCancellable) {
+                app.coreController.trafficDbMutex.withLock {
+                    if (app.coreController.appTrafficResetGen.get() != stopResetGen ||
+                        app.coreController.consumeAppTrafficClearRequest()
+                    ) {
+                        return@withLock
+                    }
+                    if (finalAppDeltas.isNotEmpty()) {
+                        runCatching { app.repository.recordAppTrafficDeltas(finalAppDeltas) }
+                    }
+                    if (finalDomainDeltas.isNotEmpty()) {
+                        runCatching { app.repository.recordDomainTrafficDeltas(finalDomainDeltas) }
+                    }
+                }
+            }
+        }
         CoreBridge.stop()
         CoreBridge.setPlatform(null)
         runCatching { tunPfd?.close() }

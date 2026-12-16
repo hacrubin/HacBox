@@ -14,6 +14,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.hacrubin.hacbox.data.model.AppLanguage
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.CloudSyncProvider
+import com.hacrubin.hacbox.data.model.DashboardStyle
 import com.hacrubin.hacbox.data.model.DomainStrategyOption
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.model.Ipv6Mode
@@ -68,15 +69,24 @@ class SettingsRepository(private val context: Context) {
         val PER_APP_ENABLED = booleanPreferencesKey("per_app_enabled")
         val PER_APP_BYPASS = booleanPreferencesKey("per_app_bypass")
         val PER_APP_PACKAGES = stringSetPreferencesKey("per_app_packages")
+        val PER_APP_BYPASS_PACKAGES = stringSetPreferencesKey("per_app_bypass_packages")
+        val PER_APP_PROXY_PACKAGES = stringSetPreferencesKey("per_app_proxy_packages")
+        val PER_APP_DUAL_MIGRATED = booleanPreferencesKey("per_app_dual_migrated")
         val URL_TEST_URL = stringPreferencesKey("url_test_url")
         val URL_TEST_CONCURRENCY = intPreferencesKey("url_test_concurrency")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val PURE_BLACK_DARK = booleanPreferencesKey("pure_black_dark")
         val SEED_COLOR_INDEX = intPreferencesKey("seed_color_index")
+        val DASHBOARD_STYLE = stringPreferencesKey("dashboard_style")
+        val DASHBOARD_STYLE_LANDMARK_MIGRATED = booleanPreferencesKey("dashboard_style_landmark_migrated")
+        val TRAFFIC_INCLUDE_PROXY = booleanPreferencesKey("traffic_include_proxy")
+        val TRAFFIC_INCLUDE_DIRECT = booleanPreferencesKey("traffic_include_direct")
+        val TRAFFIC_MIN_BYTES = longPreferencesKey("traffic_min_bytes")
         val LANGUAGE = stringPreferencesKey("language")
         val SELECTED_PROFILE_ID = longPreferencesKey("selected_profile_id")
         val SELECTED_GROUP_ID = longPreferencesKey("selected_group_id")
+        val ACTIVE_ROUTING_PROFILE_ID = stringPreferencesKey("active_routing_profile_id")
         val LAST_PROFILE_BY_GROUP = stringSetPreferencesKey("last_profile_by_group")
         val EXPANDED_PROFILE_GROUP_IDS = stringSetPreferencesKey("expanded_profile_group_ids")
         val PROXY_GRID_COLUMNS = intPreferencesKey("proxy_grid_columns")
@@ -87,6 +97,8 @@ class SettingsRepository(private val context: Context) {
         val PROXY_FLOATING_TEST_FAB = booleanPreferencesKey("proxy_floating_test_fab")
         val DEFAULTS_INITIALIZED = booleanPreferencesKey("defaults_initialized")
         val NAV_BAR_HAPTICS_ENABLED = booleanPreferencesKey("nav_bar_haptics_enabled")
+        val AUTO_CHECK_UPDATE = booleanPreferencesKey("auto_check_update")
+        val DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
         val SYNC_PROVIDER = stringPreferencesKey("sync_provider")
         val SYNC_FILE_NAME = stringPreferencesKey("sync_file_name")
         val SYNC_ENCRYPTION_PASSWORD = stringPreferencesKey("sync_encryption_password")
@@ -178,7 +190,36 @@ class SettingsRepository(private val context: Context) {
             enableFakeDns = prefs[Keys.ENABLE_FAKE_DNS] ?: true,
             perAppEnabled = prefs[Keys.PER_APP_ENABLED] ?: false,
             perAppBypassMode = prefs[Keys.PER_APP_BYPASS] ?: true,
-            perAppPackages = prefs[Keys.PER_APP_PACKAGES] ?: emptySet(),
+            perAppPackages = run {
+                val bypass = prefs[Keys.PER_APP_BYPASS] ?: true
+                val dualMigrated = prefs[Keys.PER_APP_DUAL_MIGRATED] == true
+                if (dualMigrated) {
+                    if (bypass) prefs[Keys.PER_APP_BYPASS_PACKAGES] ?: emptySet()
+                    else prefs[Keys.PER_APP_PROXY_PACKAGES] ?: emptySet()
+                } else {
+                    prefs[Keys.PER_APP_PACKAGES] ?: emptySet()
+                }
+            },
+            perAppBypassPackages = run {
+                val bypass = prefs[Keys.PER_APP_BYPASS] ?: true
+                if (prefs[Keys.PER_APP_DUAL_MIGRATED] == true) {
+                    prefs[Keys.PER_APP_BYPASS_PACKAGES] ?: emptySet()
+                } else if (bypass) {
+                    prefs[Keys.PER_APP_PACKAGES] ?: emptySet()
+                } else {
+                    emptySet()
+                }
+            },
+            perAppProxyPackages = run {
+                val bypass = prefs[Keys.PER_APP_BYPASS] ?: true
+                if (prefs[Keys.PER_APP_DUAL_MIGRATED] == true) {
+                    prefs[Keys.PER_APP_PROXY_PACKAGES] ?: emptySet()
+                } else if (!bypass) {
+                    prefs[Keys.PER_APP_PACKAGES] ?: emptySet()
+                } else {
+                    emptySet()
+                }
+            },
             urlTestUrl = prefs[Keys.URL_TEST_URL] ?: "https://www.google.com/generate_204",
             urlTestConcurrency = prefs[Keys.URL_TEST_CONCURRENCY] ?: 20,
             themeMode = prefs[Keys.THEME_MODE]
@@ -187,11 +228,22 @@ class SettingsRepository(private val context: Context) {
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: false,
             pureBlackDark = prefs[Keys.PURE_BLACK_DARK] ?: false,
             seedColorIndex = prefs[Keys.SEED_COLOR_INDEX] ?: 0,
+            dashboardStyle = if (prefs[Keys.DASHBOARD_STYLE_LANDMARK_MIGRATED] != true) {
+                DashboardStyle.LANDMARK
+            } else {
+                prefs[Keys.DASHBOARD_STYLE]
+                    ?.let { runCatching { DashboardStyle.valueOf(it) }.getOrNull() }
+                    ?: DashboardStyle.LANDMARK
+            },
+            trafficIncludeProxy = prefs[Keys.TRAFFIC_INCLUDE_PROXY] ?: true,
+            trafficIncludeDirect = prefs[Keys.TRAFFIC_INCLUDE_DIRECT] ?: true,
+            trafficMinBytes = (prefs[Keys.TRAFFIC_MIN_BYTES] ?: 0L).coerceAtLeast(0L),
             language = prefs[Keys.LANGUAGE]
                 ?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
                 ?: AppLanguage.SYSTEM,
             selectedProfileId = prefs[Keys.SELECTED_PROFILE_ID] ?: -1L,
             selectedGroupId = prefs[Keys.SELECTED_GROUP_ID] ?: 1L,
+            activeRoutingProfileId = prefs[Keys.ACTIVE_ROUTING_PROFILE_ID]?.trim()?.ifBlank { "default" } ?: "default",
             lastProfileByGroup = (prefs[Keys.LAST_PROFILE_BY_GROUP] ?: emptySet())
                 .mapNotNull { entry ->
                     val parts = entry.split(":", limit = 2)
@@ -213,6 +265,8 @@ class SettingsRepository(private val context: Context) {
             overrideJson = prefs[Keys.OVERRIDE_JSON] ?: "",
             proxyFloatingTestFab = prefs[Keys.PROXY_FLOATING_TEST_FAB] ?: false,
             navBarHapticsEnabled = prefs[Keys.NAV_BAR_HAPTICS_ENABLED] ?: false,
+            autoCheckUpdate = prefs[Keys.AUTO_CHECK_UPDATE] ?: true,
+            dismissedUpdateVersion = prefs[Keys.DISMISSED_UPDATE_VERSION].orEmpty(),
             syncProvider = prefs[Keys.SYNC_PROVIDER]
                 ?.let { runCatching { CloudSyncProvider.valueOf(it) }.getOrNull() }
                 ?: CloudSyncProvider.NONE,
@@ -271,18 +325,32 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.SERVER_DOMAIN_STRATEGY] = updated.serverDomainStrategy.name
             prefs[Keys.ENABLE_DNS_ROUTING] = updated.enableDnsRouting
             prefs[Keys.ENABLE_FAKE_DNS] = updated.enableFakeDns
+            val activePerApp = if (updated.perAppBypassMode) {
+                updated.perAppBypassPackages
+            } else {
+                updated.perAppProxyPackages
+            }
             prefs[Keys.PER_APP_ENABLED] = updated.perAppEnabled
             prefs[Keys.PER_APP_BYPASS] = updated.perAppBypassMode
-            prefs[Keys.PER_APP_PACKAGES] = updated.perAppPackages
+            prefs[Keys.PER_APP_BYPASS_PACKAGES] = updated.perAppBypassPackages
+            prefs[Keys.PER_APP_PROXY_PACKAGES] = updated.perAppProxyPackages
+            prefs[Keys.PER_APP_PACKAGES] = activePerApp
+            prefs[Keys.PER_APP_DUAL_MIGRATED] = true
             prefs[Keys.URL_TEST_URL] = updated.urlTestUrl
             prefs[Keys.URL_TEST_CONCURRENCY] = updated.urlTestConcurrency
             prefs[Keys.THEME_MODE] = updated.themeMode.name
             prefs[Keys.DYNAMIC_COLOR] = updated.dynamicColor
             prefs[Keys.PURE_BLACK_DARK] = updated.pureBlackDark
             prefs[Keys.SEED_COLOR_INDEX] = updated.seedColorIndex
+            prefs[Keys.DASHBOARD_STYLE] = updated.dashboardStyle.name
+            prefs[Keys.DASHBOARD_STYLE_LANDMARK_MIGRATED] = true
+            prefs[Keys.TRAFFIC_INCLUDE_PROXY] = updated.trafficIncludeProxy
+            prefs[Keys.TRAFFIC_INCLUDE_DIRECT] = updated.trafficIncludeDirect
+            prefs[Keys.TRAFFIC_MIN_BYTES] = updated.trafficMinBytes.coerceAtLeast(0L)
             prefs[Keys.LANGUAGE] = updated.language.name
             prefs[Keys.SELECTED_PROFILE_ID] = updated.selectedProfileId
             prefs[Keys.SELECTED_GROUP_ID] = updated.selectedGroupId
+            prefs[Keys.ACTIVE_ROUTING_PROFILE_ID] = updated.activeRoutingProfileId.trim().ifBlank { "default" }
             prefs[Keys.LAST_PROFILE_BY_GROUP] = updated.lastProfileByGroup.entries
                 .filter { it.key > 0L && it.value > 0L }
                 .mapTo(HashSet()) { "${it.key}:${it.value}" }
@@ -296,6 +364,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.OVERRIDE_JSON] = updated.overrideJson
             prefs[Keys.PROXY_FLOATING_TEST_FAB] = updated.proxyFloatingTestFab
             prefs[Keys.NAV_BAR_HAPTICS_ENABLED] = updated.navBarHapticsEnabled
+            prefs[Keys.AUTO_CHECK_UPDATE] = updated.autoCheckUpdate
+            prefs[Keys.DISMISSED_UPDATE_VERSION] = updated.dismissedUpdateVersion.trim()
             prefs[Keys.SYNC_PROVIDER] = updated.syncProvider.name
             prefs[Keys.SYNC_FILE_NAME] = updated.syncFileName.trim().ifEmpty { AppSettings.DEFAULT_SYNC_FILE_NAME }
             prefs[Keys.SYNC_ENCRYPTION_PASSWORD] = updated.syncEncryptionPassword

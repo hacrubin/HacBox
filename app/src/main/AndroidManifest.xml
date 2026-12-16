@@ -48,7 +48,13 @@
             android:name=".service.VpnRequestActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.HacBox.Translucent" />
+
+        <activity
+            android:name=".service.ShortcutActionActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
             android:taskAffinity=""
             android:theme="@style/Theme.HacBox.Translucent" />
 

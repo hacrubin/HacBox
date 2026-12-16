@@ -98,6 +98,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -275,6 +276,7 @@ fun PrismCheckbox(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val surfaces = LocalPrismSurfaces.current
     val haptics = LocalHapticFeedback.current
@@ -312,6 +314,7 @@ fun PrismCheckbox(
             .background(fillColor)
             .border(width = 1.8.dp, color = borderColor, shape = CircleShape)
             .clickable(
+                enabled = enabled,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = {
@@ -668,6 +671,7 @@ fun PrismFloatingHeader(
     modifier: Modifier = Modifier,
     hazeSourceKey: Any? = null,
     blurAllowed: Boolean = true,
+    scrimColor: Color = LocalPrismSurfaces.current.page,
     onHeaderHeightChanged: ((Int) -> Unit)? = null,
     leading: @Composable RowScope.() -> Unit,
     actions: @Composable RowScope.() -> Unit = {},
@@ -675,9 +679,9 @@ fun PrismFloatingHeader(
 ) {
     val surfaces = LocalPrismSurfaces.current
     val pageSettledState = LocalPrismPageSettledState.current
-    val headerHazeStyle = remember(surfaces) {
+    val headerHazeStyle = remember(scrimColor) {
         HazeStyle(
-            backgroundColor = surfaces.page,
+            backgroundColor = scrimColor,
             tints = emptyList(),
             // Keep fallback tint transparent so our monotone vertical fadeBrush handles
             // transitions cleanly with zero rectangular flash when blur pauses mid-slide.
@@ -687,22 +691,22 @@ fun PrismFloatingHeader(
         )
     }
     // Monotone-curved vertical fade (light: 0.94 -> 0.66 -> 0.0)
-    val fadeBrush = remember(surfaces) {
+    val fadeBrush = remember(surfaces.isDark, scrimColor) {
         if (surfaces.isDark) {
             Brush.verticalGradient(
-                0.00f to surfaces.page.copy(alpha = 0.92f),
-                0.30f to surfaces.page.copy(alpha = 0.80f),
-                0.60f to surfaces.page.copy(alpha = 0.56f),
-                0.82f to surfaces.page.copy(alpha = 0.24f),
-                1.00f to surfaces.page.copy(alpha = 0.00f),
+                0.00f to scrimColor.copy(alpha = 0.92f),
+                0.30f to scrimColor.copy(alpha = 0.80f),
+                0.60f to scrimColor.copy(alpha = 0.56f),
+                0.82f to scrimColor.copy(alpha = 0.24f),
+                1.00f to scrimColor.copy(alpha = 0.00f),
             )
         } else {
             Brush.verticalGradient(
-                0.00f to surfaces.page.copy(alpha = 0.94f),
-                0.30f to surfaces.page.copy(alpha = 0.84f),
-                0.60f to surfaces.page.copy(alpha = 0.66f),
-                0.82f to surfaces.page.copy(alpha = 0.30f),
-                1.00f to surfaces.page.copy(alpha = 0.00f),
+                0.00f to scrimColor.copy(alpha = 0.94f),
+                0.30f to scrimColor.copy(alpha = 0.84f),
+                0.60f to scrimColor.copy(alpha = 0.66f),
+                0.82f to scrimColor.copy(alpha = 0.30f),
+                1.00f to scrimColor.copy(alpha = 0.00f),
             )
         }
     }
@@ -1012,6 +1016,7 @@ fun <T> PrismSegmentedControl(
     labelOf: (T) -> String,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     trackColor: Color = LocalPrismSurfaces.current.block,
     indicatorColor: Color = if (LocalPrismSurfaces.current.isDark) LocalPrismSurfaces.current.inset else Color.White,
     trackBorderBrush: Brush? = null,
@@ -1130,6 +1135,7 @@ fun <T> PrismSegmentedControl(
                         .fillMaxHeight()
                         .clip(CircleShape)
                         .clickable(
+                            enabled = enabled,
                             interactionSource = interactionSource,
                             indication = null,
                             onClick = {
@@ -1162,9 +1168,10 @@ fun <T> PrismSegmentedControl(
 fun PrismTextField(
     value: String,
     onValueChange: (String) -> Unit,
-    placeholder: String,
+    placeholder: String = "",
     modifier: Modifier = Modifier,
     label: String? = null,
+    keepPlaceholder: Boolean = false,
     singleLine: Boolean = true,
     minLines: Int = 1,
     maxLines: Int = if (singleLine) 1 else 6,
@@ -1226,13 +1233,13 @@ fun PrismTextField(
                 modifier = Modifier.weight(1f),
                 contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart,
             ) {
-                if (value.isEmpty()) {
+                if (value.isEmpty() && placeholder.isNotEmpty() && (label.isNullOrBlank() || keepPlaceholder)) {
                     Text(
                         text = placeholder,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
                         ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.34f),
                     )
                 }
                 BasicTextField(
@@ -1262,8 +1269,84 @@ fun PrismTextField(
 }
 
 /**
+ * Seamless inset text field designed to sit inside a Prism grouped card (`surfaces.block` / `surfaces.card`)
+ * separated by hairline dividers — matches native Prism dropdown/switch rows with zero nested box clutter.
+ */
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+@Composable
+fun PrismGroupedTextFieldRow(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else 4,
+    enabled: Boolean = true,
+    mono: Boolean = false,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    val imeVisible = WindowInsets.isImeVisible
+    val labelColor by animateColorAsState(
+        targetValue = if (focused) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.82f)
+        },
+        animationSpec = tween(160),
+        label = "groupedInputLabel",
+    )
+
+    LaunchedEffect(focused, imeVisible) {
+        if (focused && imeVisible) {
+            delay(80L)
+            runCatching { bringIntoViewRequester.bringIntoView() }
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoViewRequester)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = labelColor,
+        )
+        Spacer(Modifier.height(4.dp))
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            enabled = enabled,
+            singleLine = singleLine,
+            minLines = minLines,
+            maxLines = maxLines,
+            keyboardOptions = keyboardOptions,
+            interactionSource = interactionSource,
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = if (mono) 13.5.sp else 15.sp,
+                lineHeight = if (mono) 19.sp else 21.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+/**
  * High-legibility FlClash / Apple Spotlight-style floating pill search bar:
- * Pure white elevated pill on light page backdrop with leading search glyph & one-tap clear button.
+ * Crisp hairline border even when unfocused so it never blends into light dialog surfaces;
+ * pass [tonal] = true inside dialogs/sheets whose backdrop is `surfaces.card`.
  */
 @Composable
 fun PrismSearchBar(
@@ -1271,42 +1354,45 @@ fun PrismSearchBar(
     onValueChange: (String) -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    tonal: Boolean = false,
+    enabled: Boolean = true,
 ) {
     val surfaces = LocalPrismSurfaces.current
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val unfocusedBorder = if (surfaces.isDark) {
+        Color.White.copy(alpha = if (tonal) 0.11f else 0.08f)
+    } else {
+        Color.Black.copy(alpha = if (tonal) 0.09f else 0.07f)
+    }
     val borderColor by animateColorAsState(
-        targetValue = if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
+        targetValue = if (focused) MaterialTheme.colorScheme.primary else unfocusedBorder,
         animationSpec = tween(160),
         label = "searchBorder",
     )
+    val borderWidth = if (focused) 1.35.dp else 0.9.dp
     val shape = RoundedCornerShape(16.dp)
+    val fill = if (tonal) surfaces.block else surfaces.card
 
     Row(
         modifier = modifier
             .fillMaxWidth()
             .then(
-                if (!surfaces.isDark) {
+                if (!surfaces.isDark && !tonal) {
                     Modifier.shadow(
-                        elevation = 6.dp,
+                        elevation = 5.dp,
                         shape = shape,
                         clip = false,
-                        ambientColor = Color.Black.copy(alpha = 0.04f),
-                        spotColor = Color.Black.copy(alpha = 0.08f),
+                        ambientColor = Color.Black.copy(alpha = 0.035f),
+                        spotColor = Color.Black.copy(alpha = 0.07f),
                     )
                 } else {
                     Modifier
                 },
             )
             .clip(shape)
-            .background(surfaces.card)
-            .then(
-                if (focused || borderColor.alpha > 0.01f) {
-                    Modifier.border(1.3.dp, borderColor, shape)
-                } else {
-                    Modifier
-                },
-            )
+            .background(fill)
+            .border(borderWidth, borderColor, shape)
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1324,7 +1410,7 @@ fun PrismSearchBar(
                 Text(
                     text = placeholder,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1332,6 +1418,7 @@ fun PrismSearchBar(
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
+                enabled = enabled,
                 singleLine = true,
                 interactionSource = interactionSource,
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -1341,7 +1428,7 @@ fun PrismSearchBar(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        if (value.isNotEmpty()) {
+        if (value.isNotEmpty() && enabled) {
             Spacer(Modifier.width(8.dp))
             Box(
                 modifier = Modifier
@@ -1572,13 +1659,6 @@ fun PrismPopoverMenu(
                                     scaleY = s
                                 }
                                 .clip(rowShape)
-                                .background(
-                                    if (action.selected) {
-                                        MaterialTheme.colorScheme.primary.copy(alpha = if (surfaces.isDark) 0.16f else 0.11f)
-                                    } else {
-                                        Color.Transparent
-                                    },
-                                )
                                 .prismRowClickable {
                                     HacHaptics.selectTick(view)
                                     if (action.immediate) {
@@ -1896,12 +1976,12 @@ fun PrismDialog(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(14.dp),
+                            shape = CircleShape,
                             color = surfaces.block,
                             modifier = Modifier
                                 .weight(1f)
                                 .height(44.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(CircleShape)
                                 .prismPressable(onClick = onDismiss),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -1912,18 +1992,10 @@ fun PrismDialog(
                                 )
                             }
                         }
-                        val confirmBaseColor = if (confirmDestructive) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        }
-                        val confirmOnColor = if (confirmDestructive) {
-                            MaterialTheme.colorScheme.onError
-                        } else {
-                            MaterialTheme.colorScheme.onPrimary
-                        }
+                        val confirmBaseColor = MaterialTheme.colorScheme.primary
+                        val confirmOnColor = MaterialTheme.colorScheme.onPrimary
                         Surface(
-                            shape = RoundedCornerShape(14.dp),
+                            shape = CircleShape,
                             color = if (confirmEnabled) {
                                 confirmBaseColor
                             } else {
@@ -1932,7 +2004,7 @@ fun PrismDialog(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(44.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(CircleShape)
                                 .prismPressable(enabled = confirmEnabled, onClick = onConfirm),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -1947,6 +2019,153 @@ fun PrismDialog(
                     }
                 }
             }
+            }
+        }
+    }
+}
+
+/**
+ * Clean, understated Prism confirmation dialog aligned with the app's primary accent palette:
+ * crisp left-aligned title, optional structured preview block, calm hint line, and twin full-pill
+ * actions using the active theme's primary color instead of jarring red blocks.
+ */
+@Composable
+fun PrismConfirmDialog(
+    title: String,
+    glyph: HacGlyph? = null,
+    confirmText: String,
+    cancelText: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    destructive: Boolean = false,
+    hint: String? = null,
+    content: (@Composable ColumnScope.() -> Unit)? = null,
+) {
+    val surfaces = LocalPrismSurfaces.current
+    val view = LocalView.current
+    val shape = RoundedCornerShape(26.dp)
+    val confirmBg = MaterialTheme.colorScheme.primary
+    val confirmFg = MaterialTheme.colorScheme.onPrimary
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        val enterProgress = remember { Animatable(0f) }
+        LaunchedEffect(Unit) {
+            enterProgress.animateTo(1f, animationSpec = PrismMotion.DialogSpring)
+        }
+        val backdropInteraction = remember { MutableInteractionSource() }
+        val cardInteraction = remember { MutableInteractionSource() }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(interactionSource = backdropInteraction, indication = null, onClick = onDismiss)
+                .systemBarsPadding()
+                .imePadding()
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = shape,
+                color = if (surfaces.isDark) Color(0xFF222224) else surfaces.card,
+                modifier = Modifier
+                    .widthIn(max = 368.dp)
+                    .fillMaxWidth()
+                    .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
+                    .graphicsLayer {
+                        val p = enterProgress.value
+                        val s = 0.93f + 0.07f * p
+                        scaleX = s
+                        scaleY = s
+                        alpha = (p * 1.35f).coerceIn(0f, 1f)
+                        translationY = (12f * (1f - p).coerceAtLeast(0f)) * density
+                    }
+                    .shadow(
+                        elevation = 24.dp,
+                        shape = shape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.14f),
+                        spotColor = Color.Black.copy(alpha = 0.22f),
+                    ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 20.dp),
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (content != null) {
+                        Spacer(Modifier.height(14.dp))
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            content()
+                        }
+                    }
+                    if (!hint.isNullOrBlank()) {
+                        Spacer(Modifier.height(if (content != null) 10.dp else 8.dp))
+                        Text(
+                            text = hint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = surfaces.block,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .clip(CircleShape)
+                                .prismPressable(onClick = onDismiss),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = cancelText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = confirmBg,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .clip(CircleShape)
+                                .prismPressable {
+                                    HacHaptics.actionConfirm(view)
+                                    onConfirm()
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = confirmText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = confirmFg,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -66,16 +66,38 @@ func BuildPayload(
 			snaps[k] = v
 		}
 	}
+	nonNilEntries := func(in []model.PerAppEntry) []model.PerAppEntry {
+		if len(in) == 0 {
+			return []model.PerAppEntry{}
+		}
+		return append([]model.PerAppEntry(nil), in...)
+	}
+	nonNilStrings := func(in []string) []string {
+		if len(in) == 0 {
+			return []string{}
+		}
+		return append([]string(nil), in...)
+	}
+	bypassEntries := nonNilEntries(settings.PerAppBypassEntries)
+	proxyEntries := nonNilEntries(settings.PerAppProxyEntries)
+	bypassBundles := nonNilStrings(settings.TunBypassBundles)
+	proxyBundles := nonNilStrings(settings.TunProxyBundles)
 	plat := runtime.GOOS
 	deskSnap := DesktopPlatformSnapshot{
-		PerAppEnabled:    settings.PerAppEnabled,
-		PerAppBypassMode: settings.PerAppBypassMode,
-		PerAppEntries:    append([]model.PerAppEntry(nil), settings.PerAppEntries...),
-		TunAppBundles:    append([]string(nil), settings.TunAppBundles...),
+		PerAppEnabled:       settings.PerAppEnabled,
+		PerAppBypassMode:    settings.PerAppBypassMode,
+		PerAppEntries:       nonNilEntries(settings.PerAppEntries),
+		PerAppBypassEntries: &bypassEntries,
+		PerAppProxyEntries:  &proxyEntries,
+		TunAppBundles:       nonNilStrings(settings.TunAppBundles),
+		TunBypassBundles:    &bypassBundles,
+		TunProxyBundles:     &proxyBundles,
 	}
 	if plat == "windows" {
-		deskSnap.WinBridgeBundles = append([]string(nil), settings.WinBridgeBundles...)
-		deskSnap.WinBridgeEntries = append([]model.PerAppEntry(nil), settings.WinBridgeEntries...)
+		wbBundles := nonNilStrings(settings.WinBridgeBundles)
+		wbEntries := nonNilEntries(settings.WinBridgeEntries)
+		deskSnap.WinBridgeBundles = &wbBundles
+		deskSnap.WinBridgeEntries = &wbEntries
 	}
 	if raw, err := json.Marshal(deskSnap); err == nil {
 		snaps[plat] = raw
@@ -117,8 +139,9 @@ func BuildPayload(
 			Language:             settings.Language,
 			ProxySortMode:        settings.ProxySortMode,
 			PolicyGroupsEnabled:  settings.PolicyGroupsEnabled,
-			StripGroupEmojis:     &stripEmojis,
-			OverrideJson:         settings.OverrideJson,
+			StripGroupEmojis:       &stripEmojis,
+			OverrideJson:           settings.OverrideJson,
+			ActiveRoutingProfileID: settings.ActiveRoutingProfileID,
 		},
 		PlatformSnapshots: snaps,
 	}
@@ -193,25 +216,86 @@ func MergePayloadIntoSettings(local model.AppSettings, payload *SyncPayload) mod
 	if s.OverrideJson != "" {
 		merged.OverrideJson = s.OverrideJson
 	}
+	if strings.TrimSpace(s.ActiveRoutingProfileID) != "" {
+		merged.ActiveRoutingProfileID = strings.TrimSpace(s.ActiveRoutingProfileID)
+	}
 
 	// Restore per-app lists only if snapshot matches current OS
 	if raw, ok := payload.PlatformSnapshots[runtime.GOOS]; ok && len(raw) > 0 {
 		var ds DesktopPlatformSnapshot
 		if err := json.Unmarshal(raw, &ds); err == nil {
+			cloneEntries := func(in []model.PerAppEntry) []model.PerAppEntry {
+				if len(in) == 0 {
+					return []model.PerAppEntry{}
+				}
+				return append([]model.PerAppEntry(nil), in...)
+			}
+			cloneStrings := func(in []string) []string {
+				if len(in) == 0 {
+					return []string{}
+				}
+				return append([]string(nil), in...)
+			}
+			if !merged.PerAppDualInit {
+				if merged.PerAppBypassMode {
+					if len(merged.PerAppBypassEntries) == 0 && len(merged.PerAppEntries) > 0 {
+						merged.PerAppBypassEntries = cloneEntries(merged.PerAppEntries)
+					}
+					if len(merged.TunBypassBundles) == 0 && len(merged.TunAppBundles) > 0 {
+						merged.TunBypassBundles = cloneStrings(merged.TunAppBundles)
+					}
+				} else {
+					if len(merged.PerAppProxyEntries) == 0 && len(merged.PerAppEntries) > 0 {
+						merged.PerAppProxyEntries = cloneEntries(merged.PerAppEntries)
+					}
+					if len(merged.TunProxyBundles) == 0 && len(merged.TunAppBundles) > 0 {
+						merged.TunProxyBundles = cloneStrings(merged.TunAppBundles)
+					}
+				}
+			}
 			merged.PerAppEnabled = ds.PerAppEnabled
 			merged.PerAppBypassMode = ds.PerAppBypassMode
-			if ds.PerAppEntries != nil {
-				merged.PerAppEntries = ds.PerAppEntries
+			if ds.PerAppBypassEntries != nil {
+				merged.PerAppBypassEntries = cloneEntries(*ds.PerAppBypassEntries)
+			} else if ds.PerAppBypassMode && ds.PerAppEntries != nil {
+				merged.PerAppBypassEntries = cloneEntries(ds.PerAppEntries)
 			}
-			if ds.TunAppBundles != nil {
-				merged.TunAppBundles = ds.TunAppBundles
+			if ds.PerAppProxyEntries != nil {
+				merged.PerAppProxyEntries = cloneEntries(*ds.PerAppProxyEntries)
+			} else if !ds.PerAppBypassMode && ds.PerAppEntries != nil {
+				merged.PerAppProxyEntries = cloneEntries(ds.PerAppEntries)
 			}
+			// Always project active PerAppEntries from the target mode's slot so switching
+			// directions under legacy/null snapshots can never leak the opposite mode's list.
+			if merged.PerAppBypassMode {
+				merged.PerAppEntries = cloneEntries(merged.PerAppBypassEntries)
+			} else {
+				merged.PerAppEntries = cloneEntries(merged.PerAppProxyEntries)
+			}
+
+			if ds.TunBypassBundles != nil {
+				merged.TunBypassBundles = cloneStrings(*ds.TunBypassBundles)
+			} else if ds.PerAppBypassMode && ds.TunAppBundles != nil {
+				merged.TunBypassBundles = cloneStrings(ds.TunAppBundles)
+			}
+			if ds.TunProxyBundles != nil {
+				merged.TunProxyBundles = cloneStrings(*ds.TunProxyBundles)
+			} else if !ds.PerAppBypassMode && ds.TunAppBundles != nil {
+				merged.TunProxyBundles = cloneStrings(ds.TunAppBundles)
+			}
+			if merged.PerAppBypassMode {
+				merged.TunAppBundles = cloneStrings(merged.TunBypassBundles)
+			} else {
+				merged.TunAppBundles = cloneStrings(merged.TunProxyBundles)
+			}
+
+			merged.PerAppDualInit = true
 			if runtime.GOOS == "windows" {
 				if ds.WinBridgeBundles != nil {
-					merged.WinBridgeBundles = ds.WinBridgeBundles
+					merged.WinBridgeBundles = cloneStrings(*ds.WinBridgeBundles)
 				}
 				if ds.WinBridgeEntries != nil {
-					merged.WinBridgeEntries = ds.WinBridgeEntries
+					merged.WinBridgeEntries = cloneEntries(*ds.WinBridgeEntries)
 				}
 			}
 		}

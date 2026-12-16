@@ -3,6 +3,7 @@ package com.hacrubin.hacbox.ui.i18n
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.hacrubin.hacbox.data.model.AppLanguage
+import com.hacrubin.hacbox.data.model.DashboardStyle
 import com.hacrubin.hacbox.data.model.DomainStrategyOption
 import com.hacrubin.hacbox.data.model.Ipv6Mode
 import com.hacrubin.hacbox.data.model.OutboundMode
@@ -433,6 +434,132 @@ interface HacBoxStrings {
     val qrGrantCameraPermission: String
     val qrOpenSettings: String
     val qrFlashlight: String
+    // Confirm dialogs, Traffic stats, Local proxy quick dialog, Shortcuts, Startup update prompt
+    val deleteRuleConfirmHint: String
+    val trafficStatsTitle: String
+    val trafficSessionTitle: String
+    val trafficTotalLabel: String
+    val trafficDownloadLabel: String
+    val trafficUploadLabel: String
+    val trafficProxySplitLabel: String
+    val trafficDirectSplitLabel: String
+    val trafficLiveThroughputTitle: String
+    val trafficNodeHistoryTitle: String
+    val trafficNodeHistoryEmpty: String
+    val trafficResetHistoryBtn: String
+    val trafficResetConfirmTitle: String
+    val trafficResetConfirmHint: String
+    val trafficResetDone: String
+    val trafficTopConnectionsTitle: String
+    val trafficViewAllConnections: (Int) -> String
+    val trafficRangeDay: String
+    val trafficRangeWeek: String
+    val trafficRangeMonth: String
+    val trafficRankHeader: String
+    val trafficTabApps: String
+    val trafficTabDomains: String
+    val trafficTabNodes: String
+    val trafficNodeScopeHint: String
+    val trafficOtherApps: String
+    val trafficAppEmpty: String
+    val trafficDomainEmpty: String
+    val trafficClearAllTitle: String
+    val trafficClearAllHint: String
+    val trafficClearAllDone: String
+    // Routing Profiles (路由方案)
+    val routingProfileLabel: String
+    val routingProfileDefaultName: String
+    val routingProfileFollowGlobal: String
+    val routingProfileManageTitle: String
+    val routingProfileNewTitle: String
+    val routingProfileEditTitle: String
+    val routingProfileDuplicate: String
+    val routingProfileDefaultOutbound: String
+    val routingProfileDeleteTitle: String
+    val routingProfileDeleteHint: String
+    val routingProfileRuleCount: (Int) -> String
+    val subRoutingProfileLabel: String
+    // Per-app routing (Issue #5) & Custom Rule-Sets
+    val ruleAppsSection: String
+    val ruleSelectApps: String
+    val ruleSelectedAppsCount: (Int) -> String
+    val ruleNoAppsSelected: String
+    val ruleManualPackagesLabel: String
+    val ruleAppBypassWarning: String
+    val ruleRemoveFromBypass: String
+    val connRouteViaTitle: String
+    val connRouteByApp: String
+    val connRouteByDomain: String
+    val connRouteTargetLabel: String
+    val connRouteAdded: (String) -> String
+    val ruleSetsManagerTitle: String
+    val ruleSetsInstalledSection: String
+    val ruleSetsCatalogSection: String
+    val ruleSetsAddCustom: String
+    val ruleSetsBundledTag: String
+    val ruleSetsReadyTag: String
+    val ruleSetsMissingTag: String
+    val ruleSetsDownloadBtn: String
+    val ruleSetsDownloaded: (String) -> String
+    val ruleSetsDeleted: (String) -> String
+    val ruleSetsCustomTagLabel: String
+    val ruleSetsCustomNameLabel: String
+    val ruleSetsCustomUrlLabel: String
+    val ruleSetsCustomFormatLabel: String
+    val ruleSetsDeleteTitle: String
+    val ruleSetsDeleteHint: String
+    val localProxyDialogTitle: String
+    val localProxyAddressLabel: String
+    val localProxyCopyHttp: String
+    val localProxyCopySocks: String
+    val localProxySaved: String
+    val shortcutStartProxy: String
+    val shortcutStopProxy: String
+    val shortcutProxyStarted: String
+    val shortcutProxyStopped: String
+    val shortcutScanQr: String
+    val shortcutConnections: String
+    val autoCheckUpdateTitle: String
+    val updatePromptTitle: String
+    val updatePromptReadyTitle: String
+    val updatePromptLater: String
+    val updatePromptSkip: String
+    val updatePromptAction: String
+    val updatePromptInstallAction: String
+    val updatePromptNoNotes: String
+    val dashboardStyleTitle: String
+    val dashboardStyleClassic: String
+    val dashboardStyleLandmark: String
+    val dashboardStyleFocus: String
+    val dashboardStyleCompact: String
+    val tapToConnect: String
+    val tapToDisconnect: String
+    val connectionsLiveLabel: String
+    val connectionsIdleLabel: String
+    val toolsTodayTrafficSub: String
+    val toolsRuleSetsTitle: String
+    val toolsRuleSetsCount: (Int) -> String
+    val toolsUpdatesTitle: String
+    val dashboardActionConnect: String
+    val dashboardActionDisconnect: String
+    val dashboardDurationLabel: String
+    val dashboardIntakeLabel: String
+    val dashboardProtocolLabel: String
+    val dashboardNodeRowLabel: String
+    val dashboardEgressRowLabel: String
+    val dashboardModeRowLabel: String
+    val trafficFilterProxy: String
+    val trafficFilterDirect: String
+    val trafficFilterMinTitle: String
+    val trafficFilterUnlimited: String
+    val trafficFilterCustomValue: String
+    val showSystemApps: String
+    fun dashboardStyleLabel(style: DashboardStyle): String = when (style) {
+        DashboardStyle.CLASSIC -> dashboardStyleClassic
+        DashboardStyle.LANDMARK -> dashboardStyleLandmark
+        DashboardStyle.FOCUS -> dashboardStyleFocus
+        DashboardStyle.COMPACT -> dashboardStyleCompact
+    }
     fun outboundModeLabel(mode: OutboundMode): String = when (mode) {
         OutboundMode.RULE -> modeRule
         OutboundMode.GLOBAL -> modeGlobal
@@ -640,7 +767,7 @@ object StringsZhCn : HacBoxStrings {
     override val sbDashUnreachable: (Int, String) -> String = { port, detail ->
         "无法连接 127.0.0.1:$port：$detail"
     }
-    override val routingRulesTitle = "路由规则"
+    override val routingRulesTitle = "路由"
     override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
     override val perAppProxyTitle = "分应用代理"
     override val perAppDisabledSub = "关闭"
@@ -657,7 +784,7 @@ object StringsZhCn : HacBoxStrings {
     override val coreLogsPageTitle = "内核日志"
     override val levelAll = "全部"
     override val noLogOutput = "暂无内核日志输出"
-    override val routingRulesPageTitle = "路由规则"
+    override val routingRulesPageTitle = "路由"
     override val unnamedRule = "未命名规则"
     override val noMatchCriteria = "暂无匹配条件"
     override val newRoutingRule = "新建路由规则"
@@ -900,6 +1027,123 @@ object StringsZhCn : HacBoxStrings {
     override val qrGrantCameraPermission = "授予相机权限"
     override val qrOpenSettings = "前往系统设置"
     override val qrFlashlight = "手电筒"
+    override val deleteRuleConfirmHint = "删除后无法撤销"
+    override val trafficStatsTitle = "流量统计"
+    override val trafficSessionTitle = "本次会话"
+    override val trafficTotalLabel = "总流量"
+    override val trafficDownloadLabel = "下载"
+    override val trafficUploadLabel = "上传"
+    override val trafficProxySplitLabel = "代理流量"
+    override val trafficDirectSplitLabel = "直连流量"
+    override val trafficLiveThroughputTitle = "实时速率"
+    override val trafficNodeHistoryTitle = "节点累计流量"
+    override val trafficNodeHistoryEmpty = "暂无节点流量记录，连接后自动统计"
+    override val trafficResetHistoryBtn = "清空记录"
+    override val trafficResetConfirmTitle = "清空节点流量记录"
+    override val trafficResetConfirmHint = "仅重置各节点的累计流量统计，不影响当前会话与代理配置"
+    override val trafficResetDone = "已清空节点流量记录"
+    override val trafficTopConnectionsTitle = "活跃流量排行"
+    override val trafficViewAllConnections: (Int) -> String = { "查看全部连接 ($it)" }
+    override val trafficRangeDay = "今日"
+    override val trafficRangeWeek = "近 7 天"
+    override val trafficRangeMonth = "近 30 天"
+    override val trafficRankHeader = "排行"
+    override val trafficTabApps = "应用"
+    override val trafficTabDomains = "域名"
+    override val trafficTabNodes = "节点"
+    override val trafficNodeScopeHint = "累计"
+    override val trafficOtherApps = "系统与其他"
+    override val trafficAppEmpty = "暂无该时段的应用流量记录"
+    override val trafficDomainEmpty = "暂无该时段的域名流量记录"
+    override val trafficClearAllTitle = "清空流量统计"
+    override val trafficClearAllHint = "将清空已保存的应用、域名与节点历史流量统计，不影响代理配置"
+    override val trafficClearAllDone = "已清空流量统计记录"
+    override val routingProfileLabel = "路由方案"
+    override val routingProfileDefaultName = "默认"
+    override val routingProfileFollowGlobal = "跟随全局"
+    override val routingProfileManageTitle = "管理路由方案"
+    override val routingProfileNewTitle = "新建路由方案"
+    override val routingProfileEditTitle = "编辑路由方案"
+    override val routingProfileDuplicate = "复制方案"
+    override val routingProfileDefaultOutbound = "未命中兜底"
+    override val routingProfileDeleteTitle = "删除路由方案"
+    override val routingProfileDeleteHint = "将同时删除该方案下的所有规则，绑定此方案的订阅会恢复跟随全局"
+    override val routingProfileRuleCount: (Int) -> String = { "$it 条规则" }
+    override val subRoutingProfileLabel = "关联路由"
+    override val ruleAppsSection = "应用分流"
+    override val ruleSelectApps = "选择应用"
+    override val ruleSelectedAppsCount: (Int) -> String = { "已选 $it 个应用" }
+    override val ruleNoAppsSelected = "未选择"
+    override val ruleManualPackagesLabel = "应用包名（可选手填）"
+    override val ruleAppBypassWarning = "部分已选应用当前在分应用绕过列表中，不会进入路由规则"
+    override val ruleRemoveFromBypass = "移出绕过"
+    override val connRouteViaTitle = "快捷分流"
+    override val connRouteByApp = "按应用"
+    override val connRouteByDomain = "按域名"
+    override val connRouteTargetLabel = "目标出站"
+    override val connRouteAdded: (String) -> String = { "已添加分流规则：$it" }
+    override val ruleSetsManagerTitle = "规则集管理"
+    override val ruleSetsInstalledSection = "已安装规则集"
+    override val ruleSetsCatalogSection = "常用规则集目录"
+    override val ruleSetsAddCustom = "添加自定义"
+    override val ruleSetsBundledTag = "内置"
+    override val ruleSetsReadyTag = "已就绪"
+    override val ruleSetsMissingTag = "未下载"
+    override val ruleSetsDownloadBtn = "下载"
+    override val ruleSetsDownloaded: (String) -> String = { "已下载规则集：$it" }
+    override val ruleSetsDeleted: (String) -> String = { "已删除规则集：$it" }
+    override val ruleSetsCustomTagLabel = "规则集标识 (Tag)"
+    override val ruleSetsCustomNameLabel = "显示名称（可选）"
+    override val ruleSetsCustomUrlLabel = "远程地址 (.srs / .json)"
+    override val ruleSetsCustomFormatLabel = "格式"
+    override val ruleSetsDeleteTitle = "删除规则集"
+    override val ruleSetsDeleteHint = "删除后本机缓存文件将被移除，已引用该标识的规则将失效"
+    override val localProxyDialogTitle = "本地代理"
+    override val localProxyAddressLabel = "代理地址"
+    override val localProxyCopyHttp = "复制 HTTP"
+    override val localProxyCopySocks = "复制 SOCKS5"
+    override val localProxySaved = "本地代理设置已更新"
+    override val shortcutStartProxy = "开启代理"
+    override val shortcutStopProxy = "停止代理"
+    override val shortcutProxyStarted = "已开启代理"
+    override val shortcutProxyStopped = "已停止代理"
+    override val shortcutScanQr = "扫码导入"
+    override val shortcutConnections = "活跃连接"
+    override val autoCheckUpdateTitle = "启动时检查更新"
+    override val updatePromptTitle = "发现新版本"
+    override val updatePromptReadyTitle = "新版本已下载就绪"
+    override val updatePromptLater = "稍后提醒"
+    override val updatePromptSkip = "忽略此版本"
+    override val updatePromptAction = "立即更新"
+    override val updatePromptInstallAction = "立即安装"
+    override val updatePromptNoNotes = "包含常规稳定性与体验优化，点击查看完整更新日志。"
+    override val dashboardStyleTitle = "主页样式"
+    override val dashboardStyleClassic = "经典卡片"
+    override val dashboardStyleLandmark = "地标全景"
+    override val dashboardStyleFocus = "沉浸聚光"
+    override val dashboardStyleCompact = "极简列表"
+    override val tapToConnect = "轻触连接"
+    override val tapToDisconnect = "轻触断开"
+    override val connectionsLiveLabel = "实时活跃"
+    override val connectionsIdleLabel = "当前空闲"
+    override val toolsTodayTrafficSub = "今日流量"
+    override val toolsRuleSetsTitle = "规则集"
+    override val toolsRuleSetsCount: (Int) -> String = { "$it 项" }
+    override val toolsUpdatesTitle = "软件与内核更新"
+    override val dashboardActionConnect = "连接"
+    override val dashboardActionDisconnect = "断开"
+    override val dashboardDurationLabel = "连接时长"
+    override val dashboardIntakeLabel = "接入模式"
+    override val dashboardProtocolLabel = "协议"
+    override val dashboardNodeRowLabel = "节点"
+    override val dashboardEgressRowLabel = "出口"
+    override val dashboardModeRowLabel = "模式"
+    override val trafficFilterProxy = "统计代理流量"
+    override val trafficFilterDirect = "统计直连流量"
+    override val trafficFilterMinTitle = "隐藏小流量"
+    override val trafficFilterUnlimited = "不限"
+    override val trafficFilterCustomValue = "自定义阈值"
+    override val showSystemApps = "显示系统应用"
 }
 
 object StringsZhTw : HacBoxStrings {
@@ -1052,7 +1296,7 @@ object StringsZhTw : HacBoxStrings {
     override val sbDashUnreachable: (Int, String) -> String = { port, detail ->
         "無法連線 127.0.0.1:$port：$detail"
     }
-    override val routingRulesTitle = "路由規則"
+    override val routingRulesTitle = "路由"
     override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
     override val perAppProxyTitle = "分應用程式代理"
     override val perAppDisabledSub = "關閉"
@@ -1069,7 +1313,7 @@ object StringsZhTw : HacBoxStrings {
     override val coreLogsPageTitle = "核心日誌"
     override val levelAll = "全部"
     override val noLogOutput = "尚無核心日誌輸出"
-    override val routingRulesPageTitle = "路由規則"
+    override val routingRulesPageTitle = "路由"
     override val unnamedRule = "未命名規則"
     override val noMatchCriteria = "尚無符合條件"
     override val newRoutingRule = "新增路由規則"
@@ -1312,6 +1556,123 @@ object StringsZhTw : HacBoxStrings {
     override val qrGrantCameraPermission = "授予相機權限"
     override val qrOpenSettings = "前往系統設定"
     override val qrFlashlight = "手電筒"
+    override val deleteRuleConfirmHint = "刪除後無法復原"
+    override val trafficStatsTitle = "流量統計"
+    override val trafficSessionTitle = "本次工作階段"
+    override val trafficTotalLabel = "總流量"
+    override val trafficDownloadLabel = "下載"
+    override val trafficUploadLabel = "上傳"
+    override val trafficProxySplitLabel = "代理流量"
+    override val trafficDirectSplitLabel = "直連流量"
+    override val trafficLiveThroughputTitle = "即時速率"
+    override val trafficNodeHistoryTitle = "節點累計流量"
+    override val trafficNodeHistoryEmpty = "暫無節點流量紀錄，連線後自動統計"
+    override val trafficResetHistoryBtn = "清空紀錄"
+    override val trafficResetConfirmTitle = "清空節點流量紀錄"
+    override val trafficResetConfirmHint = "僅重設各節點的累計流量統計，不影響目前工作階段與代理設定"
+    override val trafficResetDone = "已清空節點流量紀錄"
+    override val trafficTopConnectionsTitle = "活躍流量排行"
+    override val trafficViewAllConnections: (Int) -> String = { "檢視全部連線 ($it)" }
+    override val trafficRangeDay = "今日"
+    override val trafficRangeWeek = "近 7 天"
+    override val trafficRangeMonth = "近 30 天"
+    override val trafficRankHeader = "排行"
+    override val trafficTabApps = "應用"
+    override val trafficTabDomains = "網域"
+    override val trafficTabNodes = "節點"
+    override val trafficNodeScopeHint = "累計"
+    override val trafficOtherApps = "系統與其他"
+    override val trafficAppEmpty = "暫無該時段的應用流量紀錄"
+    override val trafficDomainEmpty = "暫無該時段的網域流量紀錄"
+    override val trafficClearAllTitle = "清空流量統計"
+    override val trafficClearAllHint = "將清空已儲存的應用、網域與節點歷史流量統計，不影響代理設定"
+    override val trafficClearAllDone = "已清空流量統計紀錄"
+    override val routingProfileLabel = "路由方案"
+    override val routingProfileDefaultName = "預設"
+    override val routingProfileFollowGlobal = "跟隨全域"
+    override val routingProfileManageTitle = "管理路由方案"
+    override val routingProfileNewTitle = "新增路由方案"
+    override val routingProfileEditTitle = "編輯路由方案"
+    override val routingProfileDuplicate = "複製方案"
+    override val routingProfileDefaultOutbound = "未命中預設"
+    override val routingProfileDeleteTitle = "刪除路由方案"
+    override val routingProfileDeleteHint = "將同時刪除該方案下的所有規則，綁定此方案的訂閱將恢復跟隨全域"
+    override val routingProfileRuleCount: (Int) -> String = { "$it 條規則" }
+    override val subRoutingProfileLabel = "關聯路由"
+    override val ruleAppsSection = "應用分流"
+    override val ruleSelectApps = "選擇應用"
+    override val ruleSelectedAppsCount: (Int) -> String = { "已選 $it 個應用" }
+    override val ruleNoAppsSelected = "未選擇"
+    override val ruleManualPackagesLabel = "應用套件名稱（可手填）"
+    override val ruleAppBypassWarning = "部分已選應用目前在分應用略過清單中，不會進入路由規則"
+    override val ruleRemoveFromBypass = "移出略過"
+    override val connRouteViaTitle = "快捷分流"
+    override val connRouteByApp = "按應用"
+    override val connRouteByDomain = "按網域"
+    override val connRouteTargetLabel = "目標出站"
+    override val connRouteAdded: (String) -> String = { "已新增分流規則：$it" }
+    override val ruleSetsManagerTitle = "規則集管理"
+    override val ruleSetsInstalledSection = "已安裝規則集"
+    override val ruleSetsCatalogSection = "常用規則集目錄"
+    override val ruleSetsAddCustom = "新增自訂"
+    override val ruleSetsBundledTag = "內建"
+    override val ruleSetsReadyTag = "已就緒"
+    override val ruleSetsMissingTag = "未下載"
+    override val ruleSetsDownloadBtn = "下載"
+    override val ruleSetsDownloaded: (String) -> String = { "已下載規則集：$it" }
+    override val ruleSetsDeleted: (String) -> String = { "已刪除規則集：$it" }
+    override val ruleSetsCustomTagLabel = "規則集識別 (Tag)"
+    override val ruleSetsCustomNameLabel = "顯示名稱（選填）"
+    override val ruleSetsCustomUrlLabel = "遠端網址 (.srs / .json)"
+    override val ruleSetsCustomFormatLabel = "格式"
+    override val ruleSetsDeleteTitle = "刪除規則集"
+    override val ruleSetsDeleteHint = "刪除後本機快取檔案將被移除，已引用該識別的規則將失效"
+    override val localProxyDialogTitle = "本機代理"
+    override val localProxyAddressLabel = "代理位址"
+    override val localProxyCopyHttp = "複製 HTTP"
+    override val localProxyCopySocks = "複製 SOCKS5"
+    override val localProxySaved = "本機代理設定已更新"
+    override val shortcutStartProxy = "開啟代理"
+    override val shortcutStopProxy = "停止代理"
+    override val shortcutProxyStarted = "已開啟代理"
+    override val shortcutProxyStopped = "已停止代理"
+    override val shortcutScanQr = "掃碼匯入"
+    override val shortcutConnections = "活躍連線"
+    override val autoCheckUpdateTitle = "啟動時檢查更新"
+    override val updatePromptTitle = "發現新版本"
+    override val updatePromptReadyTitle = "新版本已下載就緒"
+    override val updatePromptLater = "稍後提醒"
+    override val updatePromptSkip = "忽略此版本"
+    override val updatePromptAction = "立即更新"
+    override val updatePromptInstallAction = "立即安裝"
+    override val updatePromptNoNotes = "包含一般穩定性與體驗最佳化，點擊檢視完整更新日誌。"
+    override val dashboardStyleTitle = "主頁樣式"
+    override val dashboardStyleClassic = "經典卡片"
+    override val dashboardStyleLandmark = "地標全景"
+    override val dashboardStyleFocus = "沉浸聚光"
+    override val dashboardStyleCompact = "極簡列表"
+    override val tapToConnect = "輕觸連線"
+    override val tapToDisconnect = "輕觸斷開"
+    override val connectionsLiveLabel = "即時活躍"
+    override val connectionsIdleLabel = "目前空閒"
+    override val toolsTodayTrafficSub = "今日流量"
+    override val toolsRuleSetsTitle = "規則集"
+    override val toolsRuleSetsCount: (Int) -> String = { "$it 項" }
+    override val toolsUpdatesTitle = "軟體與核心更新"
+    override val dashboardActionConnect = "連線"
+    override val dashboardActionDisconnect = "斷開"
+    override val dashboardDurationLabel = "連線時長"
+    override val dashboardIntakeLabel = "接入模式"
+    override val dashboardProtocolLabel = "協定"
+    override val dashboardNodeRowLabel = "節點"
+    override val dashboardEgressRowLabel = "出口"
+    override val dashboardModeRowLabel = "模式"
+    override val trafficFilterProxy = "統計代理流量"
+    override val trafficFilterDirect = "統計直連流量"
+    override val trafficFilterMinTitle = "隱藏小流量"
+    override val trafficFilterUnlimited = "不限"
+    override val trafficFilterCustomValue = "自訂門檻"
+    override val showSystemApps = "顯示系統應用"
 }
 
 object StringsEn : HacBoxStrings {
@@ -1464,7 +1825,7 @@ object StringsEn : HacBoxStrings {
     override val sbDashUnreachable: (Int, String) -> String = { port, detail ->
         "Cannot reach 127.0.0.1:$port: $detail"
     }
-    override val routingRulesTitle = "Routing Rules"
+    override val routingRulesTitle = "Routing"
     override val routingRulesSub: (Int, String) -> String = { count, _ -> "$count" }
     override val perAppProxyTitle = "Per-App Proxy"
     override val perAppDisabledSub = "Off"
@@ -1481,7 +1842,7 @@ object StringsEn : HacBoxStrings {
     override val coreLogsPageTitle = "Core Logs"
     override val levelAll = "ALL"
     override val noLogOutput = "No log output yet"
-    override val routingRulesPageTitle = "Routing Rules"
+    override val routingRulesPageTitle = "Routing"
     override val unnamedRule = "Unnamed Rule"
     override val noMatchCriteria = "No match criteria"
     override val newRoutingRule = "New Routing Rule"
@@ -1724,6 +2085,123 @@ object StringsEn : HacBoxStrings {
     override val qrGrantCameraPermission = "Allow Camera"
     override val qrOpenSettings = "Open Settings"
     override val qrFlashlight = "Flashlight"
+    override val deleteRuleConfirmHint = "This action cannot be undone"
+    override val trafficStatsTitle = "Traffic Statistics"
+    override val trafficSessionTitle = "Current Session"
+    override val trafficTotalLabel = "Total"
+    override val trafficDownloadLabel = "Download"
+    override val trafficUploadLabel = "Upload"
+    override val trafficProxySplitLabel = "Proxy"
+    override val trafficDirectSplitLabel = "Direct"
+    override val trafficLiveThroughputTitle = "Live Throughput"
+    override val trafficNodeHistoryTitle = "Node Traffic History"
+    override val trafficNodeHistoryEmpty = "No node traffic recorded yet"
+    override val trafficResetHistoryBtn = "Reset"
+    override val trafficResetConfirmTitle = "Reset Node Traffic"
+    override val trafficResetConfirmHint = "Clears cumulative counters for all nodes without affecting your active session."
+    override val trafficResetDone = "Node traffic history cleared"
+    override val trafficTopConnectionsTitle = "Top Active Connections"
+    override val trafficViewAllConnections: (Int) -> String = { "View all connections ($it)" }
+    override val trafficRangeDay = "Today"
+    override val trafficRangeWeek = "7 Days"
+    override val trafficRangeMonth = "30 Days"
+    override val trafficRankHeader = "Ranking"
+    override val trafficTabApps = "Apps"
+    override val trafficTabDomains = "Domains"
+    override val trafficTabNodes = "Nodes"
+    override val trafficNodeScopeHint = "All-time"
+    override val trafficOtherApps = "System & Other"
+    override val trafficAppEmpty = "No app traffic recorded for this period"
+    override val trafficDomainEmpty = "No domain traffic recorded for this period"
+    override val trafficClearAllTitle = "Clear Traffic History"
+    override val trafficClearAllHint = "Clears saved app, domain, and node traffic history without affecting your proxy settings."
+    override val trafficClearAllDone = "Traffic history cleared"
+    override val routingProfileLabel = "Routing Profile"
+    override val routingProfileDefaultName = "Default"
+    override val routingProfileFollowGlobal = "Follow Global"
+    override val routingProfileManageTitle = "Manage Routing Profiles"
+    override val routingProfileNewTitle = "New Routing Profile"
+    override val routingProfileEditTitle = "Edit Routing Profile"
+    override val routingProfileDuplicate = "Duplicate"
+    override val routingProfileDefaultOutbound = "Fallback Outbound"
+    override val routingProfileDeleteTitle = "Delete Routing Profile"
+    override val routingProfileDeleteHint = "Deletes all rules in this profile. Subscriptions using it will revert to Follow Global."
+    override val routingProfileRuleCount: (Int) -> String = { if (it == 1) "1 rule" else "$it rules" }
+    override val subRoutingProfileLabel = "Routing Profile"
+    override val ruleAppsSection = "App Routing"
+    override val ruleSelectApps = "Select Apps"
+    override val ruleSelectedAppsCount: (Int) -> String = { "$it selected" }
+    override val ruleNoAppsSelected = "None"
+    override val ruleManualPackagesLabel = "Package Names (Optional)"
+    override val ruleAppBypassWarning = "Some selected apps are currently bypassed by VPN Per-App Proxy and won't hit routing rules."
+    override val ruleRemoveFromBypass = "Remove Bypass"
+    override val connRouteViaTitle = "Route Connection"
+    override val connRouteByApp = "By App"
+    override val connRouteByDomain = "By Domain"
+    override val connRouteTargetLabel = "Target Outbound"
+    override val connRouteAdded: (String) -> String = { "Routing rule added: $it" }
+    override val ruleSetsManagerTitle = "Rule Sets"
+    override val ruleSetsInstalledSection = "Installed Rule Sets"
+    override val ruleSetsCatalogSection = "Recommended Catalog"
+    override val ruleSetsAddCustom = "Add Custom"
+    override val ruleSetsBundledTag = "Built-in"
+    override val ruleSetsReadyTag = "Ready"
+    override val ruleSetsMissingTag = "Not Downloaded"
+    override val ruleSetsDownloadBtn = "Download"
+    override val ruleSetsDownloaded: (String) -> String = { "Downloaded rule set: $it" }
+    override val ruleSetsDeleted: (String) -> String = { "Removed rule set: $it" }
+    override val ruleSetsCustomTagLabel = "Rule-Set Tag"
+    override val ruleSetsCustomNameLabel = "Display Name (Optional)"
+    override val ruleSetsCustomUrlLabel = "Remote URL (.srs / .json)"
+    override val ruleSetsCustomFormatLabel = "Format"
+    override val ruleSetsDeleteTitle = "Remove Rule Set"
+    override val ruleSetsDeleteHint = "Removes the cached local file. Rules referencing this tag will no longer match it."
+    override val localProxyDialogTitle = "Local Proxy"
+    override val localProxyAddressLabel = "Proxy Address"
+    override val localProxyCopyHttp = "Copy HTTP"
+    override val localProxyCopySocks = "Copy SOCKS5"
+    override val localProxySaved = "Local proxy settings updated"
+    override val shortcutStartProxy = "Start Proxy"
+    override val shortcutStopProxy = "Stop Proxy"
+    override val shortcutProxyStarted = "Proxy started"
+    override val shortcutProxyStopped = "Proxy stopped"
+    override val shortcutScanQr = "Scan QR"
+    override val shortcutConnections = "Connections"
+    override val autoCheckUpdateTitle = "Check for Updates on Startup"
+    override val updatePromptTitle = "Update Available"
+    override val updatePromptReadyTitle = "Update Ready to Install"
+    override val updatePromptLater = "Later"
+    override val updatePromptSkip = "Skip This Version"
+    override val updatePromptAction = "Update Now"
+    override val updatePromptInstallAction = "Install Now"
+    override val updatePromptNoNotes = "Includes stability and experience improvements."
+    override val dashboardStyleTitle = "Home Style"
+    override val dashboardStyleClassic = "Classic Cards"
+    override val dashboardStyleLandmark = "Landmark"
+    override val dashboardStyleFocus = "Focus Prism"
+    override val dashboardStyleCompact = "Minimal List"
+    override val tapToConnect = "Tap to connect"
+    override val tapToDisconnect = "Tap to disconnect"
+    override val connectionsLiveLabel = "Live now"
+    override val connectionsIdleLabel = "Idle"
+    override val toolsTodayTrafficSub = "Today"
+    override val toolsRuleSetsTitle = "Rule Sets"
+    override val toolsRuleSetsCount: (Int) -> String = { "$it sets" }
+    override val toolsUpdatesTitle = "App & Core Updates"
+    override val dashboardActionConnect = "Connect"
+    override val dashboardActionDisconnect = "Disconnect"
+    override val dashboardDurationLabel = "Duration"
+    override val dashboardIntakeLabel = "Mode"
+    override val dashboardProtocolLabel = "Protocol"
+    override val dashboardNodeRowLabel = "Node"
+    override val dashboardEgressRowLabel = "Egress"
+    override val dashboardModeRowLabel = "Routing"
+    override val trafficFilterProxy = "Include Proxy"
+    override val trafficFilterDirect = "Include Direct"
+    override val trafficFilterMinTitle = "Hide Below"
+    override val trafficFilterUnlimited = "No limit"
+    override val trafficFilterCustomValue = "Custom threshold"
+    override val showSystemApps = "System Apps"
 }
 
 fun resolveStrings(language: AppLanguage): HacBoxStrings = when (language) {

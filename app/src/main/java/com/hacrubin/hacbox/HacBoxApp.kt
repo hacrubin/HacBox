@@ -3,12 +3,14 @@ package com.hacrubin.hacbox
 import android.app.Application
 import android.os.PowerManager
 import com.hacrubin.hacbox.data.db.HacBoxDatabase
+import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.prefs.SettingsRepository
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.SingBoxDashboardAssets
 import com.hacrubin.hacbox.data.repo.UpdateCoordinator
 import com.hacrubin.hacbox.data.sync.CloudSyncManager
+import com.hacrubin.hacbox.service.AppShortcutsManager
 import com.hacrubin.hacbox.service.CoreBridge
 import com.hacrubin.hacbox.service.CoreController
 import com.hacrubin.hacbox.ui.screens.InstalledAppsCache
@@ -17,6 +19,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -60,6 +65,18 @@ class HacBoxApp : Application() {
             RuleSetManager.ensureBundledRuleSets(this@HacBoxApp)
             SingBoxDashboardAssets.ensureInstalled(this@HacBoxApp)
             repository.ensureDefaults()
+        }
+
+        // Keep launcher App Shortcuts synchronized with live VPN state and in-app language.
+        appScope.launch {
+            combine(
+                coreController.coreState.map { it == CoreState.RUNNING || it == CoreState.STARTING }.distinctUntilChanged(),
+                settingsRepository.settingsFlow.map { it.language }.distinctUntilChanged(),
+            ) { isActive, language ->
+                isActive to language
+            }.distinctUntilChanged().collect { (isActive, language) ->
+                AppShortcutsManager.sync(this@HacBoxApp, isActive, language)
+            }
         }
 
         // Low-priority background prewarm ONLY when app-list permission is already granted or cached

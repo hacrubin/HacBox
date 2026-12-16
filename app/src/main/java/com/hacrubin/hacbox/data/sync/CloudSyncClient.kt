@@ -249,17 +249,24 @@ class CloudSyncManager(
         var existingSnapshots = emptyMap<String, kotlinx.serialization.json.JsonElement>()
         var existingDesktopOnlyRules = emptyList<SyncRoutingRuleDto>()
 
-        // Preserve other platforms' snapshots (windows / darwin) and desktop-only process rules when updating remote
-        runCatching {
+        // Preserve other platforms' snapshots (windows / darwin) and desktop-only process rules when updating remote.
+        // Only treat REMOTE_NOT_FOUND as an empty first-time remote; propagate network/auth/decrypt errors so push
+        // never silently overwrites desktop-only rules or other platforms' snapshots.
+        try {
             val remoteRaw = downloadRaw(s)
             val prev = CloudSyncCrypto.decodeEnvelope(remoteRaw, s.syncEncryptionPassword)
             existingSnapshots = prev.platformSnapshots
             existingDesktopOnlyRules = prev.rules.filter { CloudSyncMapper.fromSyncRuleOrNull(it) == null }
+        } catch (e: CloudSyncException) {
+            if (e.code != CloudSyncErrorCode.REMOTE_NOT_FOUND) {
+                throw e
+            }
         }
 
         val groups = repository.getAllGroups()
         val profiles = repository.getAllProfiles()
         val rules = repository.getAllRules()
+        val routingProfiles = repository.getAllRoutingProfiles()
         val policyGroups = repository.getAllPolicyGroups().map(repository::decodePolicyGroup)
         val devName = deviceName()
         val payload = CloudSyncMapper.buildPayload(
@@ -271,6 +278,7 @@ class CloudSyncManager(
             existingSnapshots = existingSnapshots,
             existingDesktopOnlyRules = existingDesktopOnlyRules,
             policyGroups = policyGroups,
+            routingProfiles = routingProfiles,
         )
         val encoded = CloudSyncCrypto.encodeEnvelope(payload, s.syncEncryptionPassword)
         uploadRaw(s, encoded)
@@ -299,7 +307,13 @@ class CloudSyncManager(
             null
         }
 
-        repository.replaceAllFromSync(groups, profiles, rules, syncedPolicyGroups)
+        val syncedRoutingProfiles = if (payload.routingProfiles.isNotEmpty()) {
+            payload.routingProfiles.map(CloudSyncMapper::fromSyncRoutingProfile)
+        } else {
+            null
+        }
+
+        repository.replaceAllFromSync(groups, profiles, rules, syncedPolicyGroups, syncedRoutingProfiles)
         settingsRepository.update { cur ->
             CloudSyncMapper.mergePayloadIntoSettings(cur, payload)
         }

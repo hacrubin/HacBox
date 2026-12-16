@@ -211,6 +211,7 @@ export interface ProxyGroup {
   orderIndex: number
   importMode?: 'NODES_ONLY' | 'FULL_CONFIG' | string
   hostsJson?: string
+  routingProfileId?: string
 }
 
 export interface ProxyProfile {
@@ -243,6 +244,15 @@ export interface RoutingRule {
   processPaths: string
   processPathRegexes: string
   outbound: 'direct' | 'proxy' | 'block' | string
+  originGroupId?: number
+  profileId?: string
+}
+
+export interface RoutingProfile {
+  id: string
+  name: string
+  defaultOutbound: 'proxy' | 'direct' | string
+  orderIndex: number
   originGroupId?: number
 }
 
@@ -317,7 +327,11 @@ export interface AppSettings {
   perAppEnabled: boolean
   perAppBypassMode: boolean
   perAppEntries: PerAppEntry[]
+  perAppBypassEntries?: PerAppEntry[]
+  perAppProxyEntries?: PerAppEntry[]
   tunAppBundles: string[]
+  tunBypassBundles?: string[]
+  tunProxyBundles?: string[]
   winBridgeBundles: string[]
   winBridgeEntries: PerAppEntry[]
   urlTestUrl: string
@@ -328,6 +342,7 @@ export interface AppSettings {
   language: AppLanguage
   selectedProfileId: number
   selectedGroupId: number
+  activeRoutingProfileId?: string
   lastProfileByGroup?: Record<string, number>
   proxyGridColumns: number
   proxySortMode: 'DEFAULT' | 'LATENCY_ASC' | 'NAME_ASC'
@@ -341,6 +356,8 @@ export interface AppSettings {
   lightweightDelaySec?: number
   closeToTray: boolean
   autoConnect: boolean
+  autoCheckUpdate?: boolean
+  dismissedUpdateVersion?: string
   syncProvider: 'NONE' | 'WEBDAV'
   syncFileName: string
   syncEncryptionPassword: string
@@ -617,6 +634,73 @@ export interface ActiveConnection {
   download: number
 }
 
+export type TrafficRange = 'day' | 'week' | 'month'
+
+export interface TrafficTimeBucket {
+  key: string
+  label: string
+  proxyBytes: number
+  directBytes: number
+  totalBytes: number
+}
+
+export interface AppTrafficRankItem {
+  appId: string
+  label: string
+  processPath?: string
+  proxyUp: number
+  proxyDown: number
+  directUp: number
+  directDown: number
+  totalBytes: number
+}
+
+export interface DomainTrafficRankItem {
+  domain: string
+  proxyUp: number
+  proxyDown: number
+  directUp: number
+  directDown: number
+  totalBytes: number
+}
+
+export interface TrafficStatsResponse {
+  range: TrafficRange
+  totalBytes: number
+  proxyUp: number
+  proxyDown: number
+  directUp: number
+  directDown: number
+  buckets: TrafficTimeBucket[]
+  apps: AppTrafficRankItem[]
+  domains?: DomainTrafficRankItem[]
+}
+
+export interface RuleSetEntry {
+  tag: string
+  name: string
+  sourceType: 'BUNDLED' | 'CATALOG' | 'REMOTE_URL'
+  format: 'binary' | 'source'
+  url?: string
+  mirrorAware: boolean
+  autoUpdateIntervalHr: number
+  fileSizeBytes: number
+  lastUpdatedMs: number
+  lastError?: string
+  ready: boolean
+}
+
+export interface CatalogRuleSet {
+  tag: string
+  name: string
+  category: string
+}
+
+export interface RuleSetsListResponse {
+  entries: RuleSetEntry[]
+  catalog: CatalogRuleSet[]
+}
+
 export interface CoreLogEntry {
   id: number
   timestampMs: number
@@ -704,6 +788,8 @@ export interface StateSnapshot {
   groups: ProxyGroup[]
   profiles: ProxyProfile[]
   rules: RoutingRule[]
+  routingProfiles?: RoutingProfile[]
+  effectiveSysProxyBypass?: string[]
   policyGroups?: PolicyGroup[]
   runtimeGroups?: OutboundGroupSnapshot[]
   status: CoreStatus

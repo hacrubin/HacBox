@@ -98,8 +98,43 @@ export const TrayMenuView: React.FC = () => {
   // Older Windows services serialize an empty profile list as null. The selected
   // profile may also be outside the first 12 entries shown in the quick picker.
   const allProfiles = Array.isArray(snap?.profiles) ? snap.profiles : []
-  const profiles = allProfiles.slice(0, 12)
-  const selectedId = snap?.settings.selectedProfileId ?? -1
+  const policyMode = Boolean(snap?.settings.policyGroupsEnabled)
+  const runtimeGroups = Array.isArray(snap?.runtimeGroups) ? snap.runtimeGroups : []
+  // topology.Compile emits the compiled primary group (st.orderedGroups[0]) first even when hidden.
+  const primaryRuntime = policyMode && running ? runtimeGroups[0] : undefined
+  const activeSubId =
+    allProfiles.find((p) => p.id === snap?.settings.selectedProfileId)?.groupId ??
+    snap?.settings.selectedGroupId ??
+    0
+  const primaryPolicyCfg = policyMode
+    ? (snap?.policyGroups || []).find((g) => g.tag === primaryRuntime?.tag && (g.originGroupId || 0) === activeSubId) ||
+      (snap?.policyGroups || []).find((g) => g.tag === primaryRuntime?.tag && (g.originGroupId || 0) === 0)
+    : undefined
+  const filteredProfiles = (() => {
+    if (!primaryRuntime || !primaryRuntime.selectable || primaryRuntime.type !== 'selector') {
+      return allProfiles
+    }
+    const memberIds = new Set<number>()
+    for (const m of primaryRuntime.all || []) {
+      const match = /^node_(\d+)$/.exec(m)
+      if (match) memberIds.add(Number(match[1]))
+    }
+    const tracksActiveSub = Boolean(primaryPolicyCfg?.sourceGroupIds?.includes(-1))
+    if (!tracksActiveSub) {
+      return allProfiles.filter((p) => memberIds.has(p.id))
+    }
+    return allProfiles.filter((p) => p.groupId !== activeSubId || memberIds.has(p.id))
+  })()
+  const profiles = filteredProfiles.slice(0, 12)
+  const selectedId = (() => {
+    if (primaryRuntime) {
+      // Use resolved effective target so nested sub-groups resolving to direct/block never highlight a stale node.
+      const effectiveTarget = primaryRuntime.resolved || primaryRuntime.selected || ''
+      const m = /^node_(\d+)$/.exec(effectiveTarget)
+      return m ? Number(m[1]) : -1
+    }
+    return snap?.settings.selectedProfileId ?? -1
+  })()
   const activeProfile = allProfiles.find((p) => p.id === selectedId)
 
   const rowCls =

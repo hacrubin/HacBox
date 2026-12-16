@@ -708,7 +708,7 @@ fun UpdateScreen(
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             HacIcon(
-                                                glyph = HacGlyph.Route,
+                                                glyph = HacGlyph.RuleSets,
                                                 size = 18.dp,
                                                 tint = primary,
                                             )

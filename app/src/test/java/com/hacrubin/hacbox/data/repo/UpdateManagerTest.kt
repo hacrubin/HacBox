@@ -1,6 +1,8 @@
 package com.hacrubin.hacbox.data.repo
 
 import com.hacrubin.hacbox.data.model.AppLanguage
+import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.ui.components.formatUpdatePromptNotes
 import com.hacrubin.hacbox.ui.i18n.resolveStrings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -169,5 +171,28 @@ class UpdateManagerTest {
         // Even with versionCode = 0 (missing release-meta.json), matching versionName counts as installed
         val readyNoCode = ready015.copy(targetVersionCode = 0)
         assertTrue(UpdateCoordinator.isDownloadAlreadyInstalled(readyNoCode, "0.1.5", 105))
+    }
+
+    @Test
+    fun startupUpdateDefaultsAndNotesFormatting() {
+        assertTrue(AppSettings().autoCheckUpdate)
+        assertEquals("", AppSettings().dismissedUpdateVersion)
+        assertEquals(
+            "Fallback note",
+            formatUpdatePromptNotes("   \n  ", "Fallback note"),
+        )
+        assertEquals(
+            "What's New\n• Fast proxy toggle\n• Cleaner UI",
+            formatUpdatePromptNotes("## What's New\n- **Fast** proxy toggle\n* `Cleaner` UI\n", "Fallback"),
+        )
+        for (lang in AppLanguage.entries) {
+            val s = resolveStrings(lang)
+            assertTrue(s.trafficStatsTitle.isNotBlank())
+            assertTrue(s.localProxyDialogTitle.isNotBlank())
+            assertTrue(s.shortcutStartProxy.isNotBlank())
+            assertTrue(s.shortcutStopProxy.isNotBlank())
+            assertTrue(s.autoCheckUpdateTitle.isNotBlank())
+            assertTrue(s.deleteRuleConfirmHint.isNotBlank())
+        }
     }
 }

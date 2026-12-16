@@ -1,11 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { ModeGuideDialog } from '@/components/ModeGuideDialog'
-import {
-  ONBOARDING_STORAGE_KEY,
-  OnboardingDialog,
-  TUN_PROMPT_STORAGE_KEY
-} from '@/components/OnboardingDialog'
+import { OnboardingDialog, ONBOARDING_STORAGE_KEY, TUN_PROMPT_STORAGE_KEY } from '@/components/OnboardingDialog'
 import { Sidebar } from '@/components/Sidebar'
+import { StartupUpdateDialog } from '@/components/StartupUpdateDialog'
 import { resolveStrings } from '@/i18n/strings'
 import { AppProxyPage } from '@/pages/AppProxyPage'
 import { CloudSyncPage } from '@/pages/CloudSyncPage'
@@ -18,6 +15,7 @@ import { RoutingPage } from '@/pages/RoutingPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { SingBoxDashboardPage } from '@/pages/SingBoxDashboardPage'
 import { ToolsPage } from '@/pages/ToolsPage'
+import { TrafficStatsPage } from '@/pages/TrafficStatsPage'
 import { UpdatePage } from '@/pages/UpdatePage'
 import { WinBridgePage } from '@/pages/WinBridgePage'
 import { HacIcon } from '@/prism/HacIcon'
@@ -31,8 +29,12 @@ export default function App(): React.ReactElement {
   const profiles = useAppStore((s) => s.profiles)
   const activeTab = useAppStore((s) => s.activeTab)
   const subPage = useAppStore((s) => s.subPage)
+  const toolsDetail = useAppStore((s) => s.toolsDetail)
   const settings = useAppStore((s) => s.settings)
+  const meta = useAppStore((s) => s.meta)
+  const updateState = useAppStore((s) => s.updateState)
   const privilege = useAppStore((s) => s.privilege)
+  const onboardingOpen = useAppStore((s) => s.onboardingOpen)
   const tunPromptOpen = useAppStore((s) => s.tunPromptOpen)
   const tunPromptTarget = useAppStore((s) => s.tunPromptTarget)
   const bootstrap = useAppStore((s) => s.bootstrap)
@@ -40,6 +42,9 @@ export default function App(): React.ReactElement {
   const openOnboarding = useAppStore((s) => s.openOnboarding)
   const openTunPrompt = useAppStore((s) => s.openTunPrompt)
   const closeTunPrompt = useAppStore((s) => s.closeTunPrompt)
+  const openSubPage = useAppStore((s) => s.openSubPage)
+  const setUpdateTab = useAppStore((s) => s.setUpdateTab)
+  const checkDesktopUpdateSilent = useAppStore((s) => s.checkDesktopUpdateSilent)
   const installPrivilege = useAppStore((s) => s.installPrivilege)
   const updateSettings = useAppStore((s) => s.updateSettings)
   const setAppForeground = useAppStore((s) => s.setAppForeground)
@@ -47,7 +52,9 @@ export default function App(): React.ReactElement {
 
   const stageRef = useRef<HTMLElement>(null)
   const autoPromptCheckedRef = useRef(false)
+  const startupUpdateCheckedRef = useRef(false)
   const [privBusy, setPrivBusy] = useState(false)
+  const [sessionDismissedUpdateVersion, setSessionDismissedUpdateVersion] = useState('')
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
   )
@@ -96,6 +103,32 @@ export default function App(): React.ReactElement {
       openTunPrompt(null)
     }
   }, [ready, privilege, profiles.length, openOnboarding, openTunPrompt])
+
+  // Delayed, visibility-aware silent startup update check (at most once per renderer session; 6h cooldown in main).
+  useEffect(() => {
+    if (!ready || !settings || settings.autoCheckUpdate === false || startupUpdateCheckedRef.current) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const schedule = () => {
+      if (startupUpdateCheckedRef.current || document.hidden || timer !== null) return
+      timer = setTimeout(() => {
+        timer = null
+        if (startupUpdateCheckedRef.current || document.hidden) return
+        const latest = useAppStore.getState().settings
+        if (latest?.autoCheckUpdate === false) return
+        startupUpdateCheckedRef.current = true
+        void checkDesktopUpdateSilent()
+      }, 2500)
+    }
+    schedule()
+    const onVis = () => {
+      if (!document.hidden) schedule()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      if (timer !== null) clearTimeout(timer)
+    }
+  }, [ready, settings?.autoCheckUpdate, checkDesktopUpdateSilent])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -156,6 +189,7 @@ export default function App(): React.ReactElement {
     if (subPage === 'win_bridge') return <WinBridgePage />
     if (subPage === 'app_proxy') return <AppProxyPage />
     if (subPage === 'routing') return <RoutingPage />
+    if (subPage === 'traffic_stats') return <TrafficStatsPage />
     if (subPage === 'connections') return <ConnectionsPage />
     if (subPage === 'logs') return <LogsPage />
     if (subPage === 'singbox_dashboard') return <SingBoxDashboardPage />
@@ -170,6 +204,25 @@ export default function App(): React.ReactElement {
   }
 
   const pageKey = subPage ? `sub:${subPage}` : `tab:${activeTab}`
+  const onUpdatesScreen = subPage === 'updates' || (activeTab === 'tools' && toolsDetail === 'updates')
+  const latestUpdateVersion = updateState?.release?.latestVersion || ''
+  const updateBusyPhase =
+    updateState?.phase === 'DOWNLOADING' ||
+    updateState?.phase === 'VERIFYING' ||
+    updateState?.phase === 'INSTALLING'
+  const showStartupUpdatePrompt = Boolean(
+    ready &&
+      settings &&
+      settings.autoCheckUpdate !== false &&
+      !onboardingOpen &&
+      !tunPromptOpen &&
+      !onUpdatesScreen &&
+      !updateBusyPhase &&
+      updateState?.hasUpdate &&
+      latestUpdateVersion &&
+      latestUpdateVersion !== (settings.dismissedUpdateVersion || '') &&
+      latestUpdateVersion !== sessionDismissedUpdateVersion
+  )
 
   return (
     <PrismViewportProvider stageRef={stageRef}>
@@ -183,6 +236,24 @@ export default function App(): React.ReactElement {
         <PrismToastHost />
         <ModeGuideDialog />
         <OnboardingDialog />
+        <StartupUpdateDialog
+          open={showStartupUpdatePrompt}
+          language={settings?.language || 'ZH_CN'}
+          currentVersion={updateState?.currentVersion || meta?.appVersion || '0.2.7'}
+          latestVersion={latestUpdateVersion}
+          releaseNotes={updateState?.release?.releaseNotes || ''}
+          isReadyToInstall={updateState?.phase === 'READY'}
+          onUpdateNow={() => {
+            setSessionDismissedUpdateVersion(latestUpdateVersion)
+            setUpdateTab('app')
+            openSubPage('updates')
+          }}
+          onLater={() => setSessionDismissedUpdateVersion(latestUpdateVersion)}
+          onSkipVersion={() => {
+            setSessionDismissedUpdateVersion(latestUpdateVersion)
+            void updateSettings({ dismissedUpdateVersion: latestUpdateVersion }, false)
+          }}
+        />
 
         {/* First-launch / Service-upgrade TUN Authorization Prompt */}
         <PrismDialog

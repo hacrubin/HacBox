@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.hacrubin.hacbox.data.db.ProxyGroupEntity
+import com.hacrubin.hacbox.data.db.RoutingProfileEntity
 import com.hacrubin.hacbox.data.model.GroupType
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.service.FormatUtils
@@ -93,7 +94,9 @@ import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
 import com.hacrubin.hacbox.ui.components.PrismCheckbox
 import com.hacrubin.hacbox.ui.components.PrismDialog
+import com.hacrubin.hacbox.ui.components.PrismDropdownRow
 import com.hacrubin.hacbox.ui.components.PrismFloatingHeader
+import com.hacrubin.hacbox.ui.components.PrismGroupedTextFieldRow
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
@@ -122,6 +125,7 @@ import kotlin.math.roundToInt
 @Composable
 fun ProfilesScreen(
     groups: List<ProxyGroupEntity>,
+    routingProfiles: List<RoutingProfileEntity> = emptyList(),
     selectedGroupId: Long,
     nodeCountByGroup: Map<Long, Int>,
     refreshingGroupIds: Set<Long>,
@@ -146,6 +150,7 @@ fun ProfilesScreen(
         autoUpdate: Boolean,
         autoUpdateIntervalHours: Int,
         importMode: String,
+        routingProfileId: String,
     ) -> Unit,
     onCopySubscriptionUrl: (ProxyGroupEntity) -> Unit,
     onAddSubscription: (
@@ -1031,10 +1036,11 @@ fun ProfilesScreen(
     editingGroup?.let { group ->
         EditProfileGroupSheet(
             group = group,
+            routingProfiles = routingProfiles,
             policyGroupsEnabled = policyGroupsEnabled,
             isEnglish = isEnglish,
-            onSave = { name, url, ua, autoUpdate, intervalHours, mode ->
-                onEditGroup(group, name, url, ua, autoUpdate, intervalHours, mode)
+            onSave = { name, url, ua, autoUpdate, intervalHours, mode, routingProfileId ->
+                onEditGroup(group, name, url, ua, autoUpdate, intervalHours, mode, routingProfileId)
                 editingGroup = null
             },
             onDismiss = { editingGroup = null },
@@ -1538,6 +1544,7 @@ private fun ManageAndReorderProfilesSheet(
 @Composable
 private fun EditProfileGroupSheet(
     group: ProxyGroupEntity,
+    routingProfiles: List<RoutingProfileEntity> = emptyList(),
     policyGroupsEnabled: Boolean = false,
     isEnglish: Boolean = false,
     onSave: (
@@ -1547,14 +1554,13 @@ private fun EditProfileGroupSheet(
         autoUpdate: Boolean,
         autoUpdateIntervalHours: Int,
         importMode: String,
+        routingProfileId: String,
     ) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
     val isSub = group.groupType == GroupType.SUBSCRIPTION
-    // Always skip partially-expanded half height so IME resize shrinks the visible scroll viewport
-    // directly above the keyboard instead of pushing lower fields (URL / Auto-Update / User-Agent) off-screen.
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val maxSheetHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.90f)
     val formScrollState = rememberScrollState()
@@ -1571,10 +1577,10 @@ private fun EditProfileGroupSheet(
     var importMode by remember(group.id) {
         mutableStateOf(if (group.importMode.equals("FULL_CONFIG", ignoreCase = true)) "FULL_CONFIG" else "NODES_ONLY")
     }
-
-    val parsedHours = intervalHoursText.trim().toIntOrNull()?.coerceIn(1, 720)
-        ?: group.autoUpdateIntervalHours.coerceIn(1, 720)
-    val canSave = name.trim().isNotEmpty() && (!isSub || subUrl.trim().isNotEmpty())
+    var routingProfileId by remember(group.id) { mutableStateOf(group.routingProfileId) }
+    var routingMenuOpen by remember { mutableStateOf(false) }
+    var importModeMenuOpen by remember { mutableStateOf(false) }
+    var uaMenuOpen by remember { mutableStateOf(false) }
 
     val intervalPresets = remember { listOf(1, 6, 12, 24, 72, 168) }
     val uaPresets = remember(strings.defaultOption) {
@@ -1585,6 +1591,33 @@ private fun EditProfileGroupSheet(
             "sing-box" to "sing-box/1.14.6",
         )
     }
+    var customUaMode by remember(group.id) {
+        mutableStateOf(userAgent.isNotEmpty() && uaPresets.none { it.second == userAgent })
+    }
+
+    val effectiveProfiles = remember(routingProfiles) {
+        if (routingProfiles.isEmpty()) {
+            listOf(RoutingProfileEntity(RoutingProfileEntity.DEFAULT_ID, "Default", "proxy", 0, 0L))
+        } else {
+            routingProfiles
+        }
+    }
+    fun rpDisplayName(rp: RoutingProfileEntity): String =
+        if (rp.id == RoutingProfileEntity.DEFAULT_ID && rp.name.equals("Default", ignoreCase = true)) {
+            strings.routingProfileDefaultName
+        } else {
+            rp.name
+        }
+    val selectedRoutingLabel = if (routingProfileId.isBlank()) {
+        strings.routingProfileFollowGlobal
+    } else {
+        effectiveProfiles.firstOrNull { it.id == routingProfileId }?.let(::rpDisplayName)
+            ?: strings.routingProfileFollowGlobal
+    }
+
+    val parsedHours = intervalHoursText.trim().toIntOrNull()?.coerceIn(1, 720)
+        ?: group.autoUpdateIntervalHours.coerceIn(1, 720)
+    val canSave = name.trim().isNotEmpty() && (!isSub || subUrl.trim().isNotEmpty())
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1616,7 +1649,6 @@ private fun EditProfileGroupSheet(
                 .navigationBarsPadding()
                 .imePadding(),
         ) {
-            // Sheet Top Bar: matches ManageAndReorderProfilesSheet
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1637,7 +1669,15 @@ private fun EditProfileGroupSheet(
                         .size(36.dp)
                         .clip(CircleShape)
                         .prismPressable(enabled = canSave, scaleDown = 0.85f) {
-                            onSave(name.trim(), subUrl.trim(), userAgent.trim(), autoUpdate, parsedHours, importMode)
+                            onSave(
+                                name.trim(),
+                                subUrl.trim(),
+                                userAgent.trim(),
+                                autoUpdate,
+                                parsedHours,
+                                importMode,
+                                routingProfileId,
+                            )
                         },
                 ) {
                     HacIcon(
@@ -1663,39 +1703,93 @@ private fun EditProfileGroupSheet(
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                PrismTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = strings.nameLabel,
-                    placeholder = group.name,
-                )
-
-                if (isSub) {
-                    PrismTextField(
-                        value = subUrl,
-                        onValueChange = { subUrl = it },
-                        label = strings.subUrlLabel,
-                        placeholder = "https://...",
-                        singleLine = false,
-                        minLines = 2,
-                        maxLines = 4,
-                    )
-
-                    if (policyGroupsEnabled) {
-                        ImportModeSelector(
-                            mode = importMode,
-                            isEnglish = isEnglish,
-                            onChange = { importMode = it },
+                // Unified Prism grouped identity card matching the settings card below
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = surfaces.block,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        PrismGroupedTextFieldRow(
+                            value = name,
+                            onValueChange = { name = it },
+                            label = strings.nameLabel,
                         )
-                    }
 
-                    // Auto-update configuration card
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = surfaces.block,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
+                        if (isSub) {
+                            PrismHairlineDivider(startIndent = 16.dp, endIndent = 16.dp)
+                            PrismGroupedTextFieldRow(
+                                value = subUrl,
+                                onValueChange = { subUrl = it },
+                                label = strings.subUrlLabel,
+                                singleLine = false,
+                                minLines = 2,
+                                maxLines = 4,
+                                mono = true,
+                            )
+                        }
+                    }
+                }
+
+                // Unified Prism settings card for Routing Profile, Import Mode, Auto-Update, and User-Agent
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = surfaces.block,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        PrismDropdownRow(
+                            title = strings.subRoutingProfileLabel,
+                            valueText = selectedRoutingLabel,
+                            expanded = routingMenuOpen,
+                            onExpandedChange = { routingMenuOpen = it },
+                            actions = {
+                                listOf(
+                                    PrismMenuAction(
+                                        title = strings.routingProfileFollowGlobal,
+                                        selected = routingProfileId.isBlank(),
+                                        onClick = { routingProfileId = "" },
+                                    ),
+                                ) + effectiveProfiles.map { rp ->
+                                    PrismMenuAction(
+                                        title = rpDisplayName(rp),
+                                        selected = routingProfileId == rp.id,
+                                        onClick = { routingProfileId = rp.id },
+                                    )
+                                }
+                            },
+                        )
+
+                        if (isSub && policyGroupsEnabled) {
+                            PrismHairlineDivider(startIndent = 16.dp, endIndent = 16.dp)
+                            PrismDropdownRow(
+                                title = if (isEnglish) "Import Mode" else "导入模式",
+                                valueText = if (importMode == "FULL_CONFIG") {
+                                    if (isEnglish) "Full Config" else "完整配置"
+                                } else {
+                                    if (isEnglish) "Nodes Only" else "仅节点"
+                                },
+                                expanded = importModeMenuOpen,
+                                onExpandedChange = { importModeMenuOpen = it },
+                                actions = {
+                                    listOf(
+                                        PrismMenuAction(
+                                            title = if (isEnglish) "Nodes Only" else "仅节点",
+                                            selected = importMode != "FULL_CONFIG",
+                                            onClick = { importMode = "NODES_ONLY" },
+                                        ),
+                                        PrismMenuAction(
+                                            title = if (isEnglish) "Full Config" else "完整配置",
+                                            selected = importMode == "FULL_CONFIG",
+                                            onClick = { importMode = "FULL_CONFIG" },
+                                        ),
+                                    )
+                                },
+                            )
+                        }
+
+                        if (isSub) {
+                            PrismHairlineDivider(startIndent = 16.dp, endIndent = 16.dp)
                             PrismSwitchRow(
                                 title = strings.autoUpdateTitle,
                                 checked = autoUpdate,
@@ -1708,12 +1802,6 @@ private fun EditProfileGroupSheet(
                                         .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    PrismHairlineDivider()
-                                    Text(
-                                        text = strings.autoUpdateIntervalLabel,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -1751,54 +1839,53 @@ private fun EditProfileGroupSheet(
                                     PrismTextField(
                                         value = intervalHoursText,
                                         onValueChange = { raw ->
-                                            val digits = raw.filter { it.isDigit() }.take(3)
-                                            intervalHoursText = digits
+                                            intervalHoursText = raw.filter { it.isDigit() }.take(3)
                                         },
-                                        placeholder = strings.autoUpdateIntervalHint,
+                                        label = strings.autoUpdateIntervalLabel,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     )
                                 }
                             }
-                        }
-                    }
 
-                    // Custom User-Agent section with one-tap presets
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PrismTextField(
-                            value = userAgent,
-                            onValueChange = { userAgent = it },
-                            label = strings.customUserAgentLabel,
-                            placeholder = strings.defaultUaPlaceholder,
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            uaPresets.forEach { (label, presetValue) ->
-                                val selected = userAgent.trim() == presetValue
-                                Surface(
-                                    shape = CircleShape,
-                                    color = if (selected) {
-                                        MaterialTheme.colorScheme.primary.copy(alpha = if (surfaces.isDark) 0.24f else 0.14f)
-                                    } else {
-                                        surfaces.block
-                                    },
+                            PrismHairlineDivider(startIndent = 16.dp, endIndent = 16.dp)
+                            val uaValueText = when {
+                                customUaMode -> if (isEnglish) "Custom" else "自定义"
+                                else -> uaPresets.firstOrNull { it.second == userAgent.trim() }?.first
+                                    ?: (if (isEnglish) "Custom" else "自定义")
+                            }
+                            PrismDropdownRow(
+                                title = "User-Agent",
+                                valueText = uaValueText,
+                                expanded = uaMenuOpen,
+                                onExpandedChange = { uaMenuOpen = it },
+                                actions = {
+                                    uaPresets.map { (label, presetVal) ->
+                                        PrismMenuAction(
+                                            title = label,
+                                            selected = !customUaMode && userAgent.trim() == presetVal,
+                                            onClick = {
+                                                customUaMode = false
+                                                userAgent = presetVal
+                                            },
+                                        )
+                                    } + PrismMenuAction(
+                                        title = if (isEnglish) "Custom" else "自定义",
+                                        selected = customUaMode,
+                                        onClick = { customUaMode = true },
+                                    )
+                                },
+                            )
+                            AnimatedVisibility(visible = customUaMode) {
+                                Box(
                                     modifier = Modifier
-                                        .clip(CircleShape)
-                                        .clickable { userAgent = presetValue },
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                                 ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    PrismTextField(
+                                        value = userAgent,
+                                        onValueChange = { userAgent = it },
+                                        label = strings.customUserAgentLabel,
+                                        mono = true,
                                     )
                                 }
                             }
@@ -1806,7 +1893,7 @@ private fun EditProfileGroupSheet(
                     }
                 }
 
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(20.dp))
             }
         }
     }

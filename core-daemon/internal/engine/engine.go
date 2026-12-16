@@ -272,6 +272,13 @@ func (e *Engine) SetPrimaryTag(tag string) {
 	e.mu.Unlock()
 }
 
+func (e *Engine) PrimaryTag() string {
+	e.mu.Lock()
+	tag := e.primaryTag
+	e.mu.Unlock()
+	return tag
+}
+
 func (e *Engine) ApplySelections(selections map[string]string) {
 	e.mu.Lock()
 	inst := e.box
@@ -475,6 +482,26 @@ func (e *Engine) Connections() []model.ActiveConnection {
 		return []model.ActiveConnection{}
 	}
 	return tracker.Connections()
+}
+
+func (e *Engine) DrainAppTrafficDeltas() []model.AppTrafficDelta {
+	e.mu.Lock()
+	tracker := e.tracker
+	e.mu.Unlock()
+	if tracker == nil {
+		return nil
+	}
+	return tracker.DrainAppTrafficDeltas()
+}
+
+func (e *Engine) DrainDomainTrafficDeltas() []model.DomainTrafficDelta {
+	e.mu.Lock()
+	tracker := e.tracker
+	e.mu.Unlock()
+	if tracker == nil {
+		return nil
+	}
+	return tracker.DrainDomainTrafficDeltas()
 }
 
 func (e *Engine) CloseConnection(id string) bool {

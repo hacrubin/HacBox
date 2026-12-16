@@ -1127,7 +1127,7 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
                         : rgba(palette.primary, 0.10)
                     }}
                   >
-                    <HacIcon glyph="Route" size={18} color="var(--hb-primary)" />
+                    <HacIcon glyph="RuleSets" size={18} color="var(--hb-primary)" />
                   </div>
                   <div className="text-[15px] font-semibold">
                     {isEn ? 'Rule-Set Hot Update' : '规则集热更新'}

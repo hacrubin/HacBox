@@ -8,6 +8,7 @@ import { LogsPage } from '@/pages/LogsPage'
 import { RoutingPage } from '@/pages/RoutingPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { SingBoxDashboardPage } from '@/pages/SingBoxDashboardPage'
+import { TrafficStatsPage } from '@/pages/TrafficStatsPage'
 import { UpdatePage } from '@/pages/UpdatePage'
 import { WinBridgePage } from '@/pages/WinBridgePage'
 import { PrismPageShell, PrismSplitWorkspace } from '@/prism/PrismLayout'
@@ -71,6 +72,8 @@ export const ToolsPage: React.FC = () => {
 
   const renderDetail = () => {
     switch (toolsDetail) {
+      case 'traffic_stats':
+        return <TrafficStatsPage embedded />
       case 'logs':
         return <LogsPage embedded />
       case 'singbox_dashboard':
@@ -122,6 +125,13 @@ export const ToolsPage: React.FC = () => {
               status?.activeNativePort === nativePort
           )
           const diagRows: RailRow[] = [
+            {
+              id: 'traffic_stats',
+              glyph: 'BarChart',
+              title: strings.trafficStatsTitle,
+              selected: isSplit && toolsDetail === 'traffic_stats',
+              onClick: () => handleSelect('traffic_stats', isSplit)
+            },
             {
               id: 'connections',
               glyph: 'Connections',

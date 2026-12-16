@@ -39,20 +39,22 @@ func BuildRuntimeConfig(
 
 	blockQuicEnabled := false
 	for _, r := range rules {
-		if r.Enabled &&
-			strings.EqualFold(r.Outbound, "block") &&
-			strings.EqualFold(strings.TrimSpace(r.Network), "udp") &&
-			containsToken(SplitTokens(r.Ports), "443") {
+		if isGlobalQuicBlockRule(r) {
 			blockQuicEnabled = true
 			break
 		}
 	}
 
+	normalizedPaths := make(map[string]string, len(ruleSetPaths))
+	for k, v := range ruleSetPaths {
+		normalizedPaths[strings.ToLower(strings.TrimSpace(k))] = v
+	}
 	activeRuleSetTags := make(map[string]bool)
-	activeRuleSetOrder := make([]string, 0, len(ruleSetPaths))
+	activeRuleSetOrder := make([]string, 0, len(normalizedPaths))
 	for _, r := range enabledRules {
-		for _, tag := range SplitTokens(r.RuleSets) {
-			if _, ok := ruleSetPaths[tag]; ok && !activeRuleSetTags[tag] {
+		for _, rawTag := range SplitTokens(r.RuleSets) {
+			tag := strings.ToLower(strings.TrimSpace(rawTag))
+			if _, ok := normalizedPaths[tag]; ok && !activeRuleSetTags[tag] {
 				activeRuleSetTags[tag] = true
 				activeRuleSetOrder = append(activeRuleSetOrder, tag)
 			}
@@ -218,8 +220,13 @@ func BuildRuntimeConfig(
 	}
 
 	finalOutbound := "proxy"
-	if isDirectOnly {
+	if isDirectOnly || (strings.EqualFold(settings.OutboundMode, "RULE") && strings.EqualFold(settings.ResolvedDefaultOutbound, "direct")) {
 		finalOutbound = "direct"
+	}
+	if strings.EqualFold(settings.OutboundMode, "RULE") {
+		if _, err := validateRuleSetDependencies(enabledRules, activeRuleSetTags, finalOutbound, "proxy", nil); err != nil {
+			return "", err
+		}
 	}
 
 	routeRules := []any{
@@ -309,11 +316,16 @@ func BuildRuntimeConfig(
 	if len(activeRuleSetOrder) > 0 {
 		rsArr := make([]any, 0, len(activeRuleSetOrder))
 		for _, tag := range activeRuleSetOrder {
+			rsPath := normalizedPaths[tag]
+			rsFormat := "binary"
+			if strings.HasSuffix(strings.ToLower(rsPath), ".json") {
+				rsFormat = "source"
+			}
 			rsArr = append(rsArr, map[string]any{
 				"type":   "local",
 				"tag":    tag,
-				"format": "binary",
-				"path":   ruleSetPaths[tag],
+				"format": rsFormat,
+				"path":   rsPath,
 			})
 		}
 		routeObj["rule_set"] = rsArr
@@ -822,7 +834,7 @@ func buildDnsObjectWithOptions(
 		isRuleMode := settings.EnableDnsRouting && strings.EqualFold(settings.OutboundMode, "RULE")
 		if isRuleMode {
 			for _, r := range rules {
-				if !r.Enabled {
+				if !r.Enabled || isAndroidOnlyPackageRule(r) {
 					continue
 				}
 				isBlock := strings.EqualFold(r.Outbound, "block")
@@ -831,8 +843,9 @@ func buildDnsObjectWithOptions(
 				hasPortOrNet := len(SplitTokens(r.Ports)) > 0 || netLow == "tcp" || netLow == "udp"
 
 				var domainRuleSets []string
-				for _, tag := range SplitTokens(r.RuleSets) {
-					if availableRuleSets[tag] && !strings.HasPrefix(strings.ToLower(tag), "geoip-") {
+				for _, rawTag := range SplitTokens(r.RuleSets) {
+					tag := strings.ToLower(strings.TrimSpace(rawTag))
+					if availableRuleSets[tag] && !strings.HasPrefix(tag, "geoip-") {
 						domainRuleSets = append(domainRuleSets, tag)
 					}
 				}
@@ -877,7 +890,7 @@ func buildDnsObjectWithOptions(
 				}
 				isUserManualDirect := isDirect &&
 					r.OriginGroupId == 0 &&
-					len(domainRuleSets) == 0 &&
+					len(SplitTokens(r.RuleSets)) == 0 &&
 					!hasPortOrNet
 
 				if len(domainRuleSets) > 0 {
@@ -1176,16 +1189,21 @@ func buildRouteRulesWithDirectResolve(
 	directStrategy string,
 	emitDirectResolve bool,
 ) []any {
+	if isAndroidOnlyPackageRule(r) {
+		return nil
+	}
 	domains := SplitTokens(r.Domains)
 	suffixes := SplitTokens(r.DomainSuffixes)
 	keywords := SplitTokens(r.DomainKeywords)
 	cidrs := SplitTokens(r.IpCidrs)
+	requestedRuleSets := SplitTokens(r.RuleSets)
 	var ruleSets []string
 	var domainRuleSets []string
-	for _, tag := range SplitTokens(r.RuleSets) {
+	for _, rawTag := range requestedRuleSets {
+		tag := strings.ToLower(strings.TrimSpace(rawTag))
 		if availableRuleSets[tag] {
 			ruleSets = append(ruleSets, tag)
-			if !strings.HasPrefix(strings.ToLower(tag), "geoip-") {
+			if !strings.HasPrefix(tag, "geoip-") {
 				domainRuleSets = append(domainRuleSets, tag)
 			}
 		}
@@ -1291,12 +1309,199 @@ func buildRouteRulesWithDirectResolve(
 		applyCommon(obj)
 		out = append(out, obj)
 	}
-	if !hasRS && !hasManual && hasFilters {
+	// Never silently drop missing rule_set constraints and emit a broadened filters-only rule
+	// (e.g. process_name + missing rule_set must NOT become process_name-only direct).
+	if len(requestedRuleSets) == 0 && !hasRS && !hasManual && hasFilters {
 		obj := map[string]any{}
 		applyCommon(obj)
 		out = append(out, obj)
 	}
 	return out
+}
+
+func resolveEffectiveRuleOutbound(rawOutbound string, outboundMap map[string]string, primaryTag string) string {
+	trimmed := strings.TrimSpace(rawOutbound)
+	if trimmed == "" || strings.EqualFold(trimmed, "direct") {
+		return "direct"
+	}
+	if strings.EqualFold(trimmed, "block") {
+		return "block"
+	}
+	if outboundMap != nil {
+		if mapped, ok := outboundMap[trimmed]; ok && mapped != "" {
+			return mapped
+		}
+	}
+	if strings.EqualFold(trimmed, "proxy") {
+		if primaryTag != "" {
+			return primaryTag
+		}
+		return "proxy"
+	}
+	return trimmed
+}
+
+// isGlobalQuicBlockRule returns true only for an unconstrained global UDP:443 block rule,
+// ensuring app-specific, process-specific, domain-specific, or IP-specific UDP:443 block rules
+// are never widened into a global QUIC block in GLOBAL mode.
+func isGlobalQuicBlockRule(r model.RoutingRule) bool {
+	return r.Enabled &&
+		strings.EqualFold(r.Outbound, "block") &&
+		strings.EqualFold(strings.TrimSpace(r.Network), "udp") &&
+		containsToken(SplitTokens(r.Ports), "443") &&
+		len(SplitTokens(r.Domains)) == 0 &&
+		len(SplitTokens(r.DomainSuffixes)) == 0 &&
+		len(SplitTokens(r.DomainKeywords)) == 0 &&
+		len(SplitTokens(r.IpCidrs)) == 0 &&
+		len(SplitTokens(r.RuleSets)) == 0 &&
+		len(SplitTokens(r.Packages)) == 0 &&
+		len(SplitTokens(r.ProcessNames)) == 0 &&
+		len(SplitTokens(r.ProcessPaths)) == 0 &&
+		len(SplitTokens(r.ProcessPathRegexes)) == 0
+}
+
+// isAndroidOnlyPackageRule reports whether a synced rule constrains Android packages without
+// any desktop process matcher; desktop cannot enforce Android package names, so applying its
+// other fields alone would silently broaden the rule.
+func isAndroidOnlyPackageRule(r model.RoutingRule) bool {
+	return len(SplitTokens(r.Packages)) > 0 &&
+		len(SplitTokens(r.ProcessNames)) == 0 &&
+		len(SplitTokens(r.ProcessPaths)) == 0 &&
+		len(SplitTokens(r.ProcessPathRegexes)) == 0
+}
+
+func parsedPortSet(raw string) map[int]struct{} {
+	tokens := SplitTokens(raw)
+	if len(tokens) == 0 {
+		return nil
+	}
+	out := make(map[int]struct{}, len(tokens))
+	for _, p := range tokens {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= 65535 {
+			out[n] = struct{}{}
+		}
+	}
+	return out
+}
+
+func tokenSetLower(raw string) map[string]struct{} {
+	tokens := SplitTokens(raw)
+	if len(tokens) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(tokens))
+	for _, t := range tokens {
+		out[strings.ToLower(t)] = struct{}{}
+	}
+	return out
+}
+
+func setsIntersect[T comparable](a, b map[T]struct{}) bool {
+	for k := range a {
+		if _, ok := b[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// rulesCanOverlap conservatively checks whether traffic matched by a could also match a later rule b.
+// Provably disjoint constraints (mutually exclusive TCP vs UDP, disjoint explicit port sets, or
+// disjoint explicit process-name sets) return false; all other cases conservatively return true.
+func rulesCanOverlap(a, b model.RoutingRule) bool {
+	netA := strings.ToLower(strings.TrimSpace(a.Network))
+	netB := strings.ToLower(strings.TrimSpace(b.Network))
+	if (netA == "tcp" || netA == "udp") && (netB == "tcp" || netB == "udp") && netA != netB {
+		return false
+	}
+	portsA := parsedPortSet(a.Ports)
+	portsB := parsedPortSet(b.Ports)
+	if len(portsA) > 0 && len(portsB) > 0 && !setsIntersect(portsA, portsB) {
+		return false
+	}
+	if len(SplitTokens(a.ProcessPaths)) == 0 && len(SplitTokens(a.ProcessPathRegexes)) == 0 &&
+		len(SplitTokens(b.ProcessPaths)) == 0 && len(SplitTokens(b.ProcessPathRegexes)) == 0 {
+		procA := tokenSetLower(a.ProcessNames)
+		procB := tokenSetLower(b.ProcessNames)
+		if len(procA) > 0 && len(procB) > 0 && !setsIntersect(procA, procB) {
+			return false
+		}
+	}
+	return true
+}
+
+// validateRuleSetDependencies validates missing rule-set tags referenced by enabled rules.
+// Whenever skipping an enabled non-direct rule (proxy, block, or policy group) can alter its
+// effective outbound — either because finalOutbound differs OR because a lower-priority active
+// rule that can overlap its traffic would capture it with a different outbound — reject the
+// candidate config so traffic can never silently leak or bypass policy.
+func validateRuleSetDependencies(
+	enabledRules []model.RoutingRule,
+	availableRuleSets map[string]bool,
+	finalOutbound string,
+	primaryTag string,
+	outboundMap map[string]string,
+) ([]string, error) {
+	finalOut := resolveEffectiveRuleOutbound(finalOutbound, outboundMap, primaryTag)
+	var warnings []string
+	for i, r := range enabledRules {
+		if !r.Enabled || isAndroidOnlyPackageRule(r) {
+			continue
+		}
+		requested := SplitTokens(r.RuleSets)
+		if len(requested) == 0 {
+			continue
+		}
+		var missing []string
+		seenMissing := make(map[string]bool)
+		for _, rawTag := range requested {
+			tag := strings.ToLower(strings.TrimSpace(rawTag))
+			if tag == "" || availableRuleSets[tag] || seenMissing[tag] {
+				continue
+			}
+			seenMissing[tag] = true
+			missing = append(missing, tag)
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		label := strings.TrimSpace(r.Name)
+		if label == "" {
+			label = fmt.Sprintf("#%d", r.ID)
+		}
+		ruleOut := resolveEffectiveRuleOutbound(r.Outbound, outboundMap, primaryTag)
+		if !strings.EqualFold(ruleOut, "direct") {
+			canAlterOutbound := !strings.EqualFold(ruleOut, finalOut)
+			if !canAlterOutbound {
+				for j := i + 1; j < len(enabledRules); j++ {
+					later := enabledRules[j]
+					if !later.Enabled || isAndroidOnlyPackageRule(later) {
+						continue
+					}
+					laterOut := resolveEffectiveRuleOutbound(later.Outbound, outboundMap, primaryTag)
+					if strings.EqualFold(laterOut, ruleOut) {
+						continue
+					}
+					if !rulesCanOverlap(r, later) {
+						continue
+					}
+					if len(buildRouteRules(later, availableRuleSets)) > 0 {
+						canAlterOutbound = true
+						break
+					}
+				}
+			}
+			if canAlterOutbound {
+				return nil, fmt.Errorf(
+					"missing required rule-set(s) [%s] for rule %q; download the rule-set or disable the rule",
+					strings.Join(missing, ", "),
+					label,
+				)
+			}
+		}
+		warnings = append(warnings, fmt.Sprintf("rule %q skipped missing rule-set(s): %s", label, strings.Join(missing, ", ")))
+	}
+	return warnings, nil
 }
 
 func SplitTokens(raw string) []string {

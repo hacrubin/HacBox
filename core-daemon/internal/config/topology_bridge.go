@@ -68,6 +68,145 @@ func toTopologyPolicyGroups(groups []model.PolicyGroup) []topology.PolicyGroupIn
 	return out
 }
 
+// PolicyGroupTopologySnapshot holds compiled primary/final tags plus each compiled
+// policy group's effective type and member tag list.
+type PolicyGroupTopologySnapshot struct {
+	PrimaryTag    string
+	FinalOutbound string
+	GroupTypes    map[string]string
+	GroupMembers  map[string][]string
+}
+
+// CompilePolicyGroupTopology compiles the active policy topology with the shared compiler
+// and returns the compiled primary tag, final outbound, and each group's effective members.
+func CompilePolicyGroupTopology(
+	activeProfileID int64,
+	activeGroupID int64,
+	profiles []model.ProxyProfile,
+	policyGroups []model.PolicyGroup,
+	allPolicyGroups []model.PolicyGroup,
+	settings model.AppSettings,
+) (*PolicyGroupTopologySnapshot, error) {
+	if len(policyGroups) == 0 {
+		return &PolicyGroupTopologySnapshot{}, nil
+	}
+	topoGroups := toTopologyPolicyGroups(policyGroups)
+	allTopoGroups := toTopologyPolicyGroups(allPolicyGroups)
+	var ovCfg override.Config
+	if strings.TrimSpace(settings.OverrideJson) != "" {
+		if json.Unmarshal([]byte(settings.OverrideJson), &ovCfg) == nil && ovCfg.Enabled {
+			topoGroups = override.ApplyToPolicyGroups(topoGroups, ovCfg)
+		}
+	}
+	compiled, err := topology.Compile(topology.CompileRequest{
+		ActiveProfileID:      activeProfileID,
+		ActiveGroupID:        activeGroupID,
+		Profiles:             toTopologyProfiles(profiles),
+		PolicyGroups:         topoGroups,
+		AllPolicyGroups:      allTopoGroups,
+		PolicyGroupsEnabled:  true,
+		ServerDomainStrategy: domainStrategyValue(settings.ServerDomainStrategy),
+		DefaultUrlTestUrl:    settings.UrlTestUrl,
+		OutboundMode:         "RULE",
+	})
+	if err != nil {
+		return nil, err
+	}
+	groupTypes := make(map[string]string, len(compiled.Outbounds))
+	groupMembers := make(map[string][]string, len(compiled.Outbounds))
+	for _, ob := range compiled.Outbounds {
+		tag, _ := ob["tag"].(string)
+		typ, _ := ob["type"].(string)
+		if tag == "" {
+			continue
+		}
+		if members, ok := ob["outbounds"].([]string); ok {
+			groupTypes[tag] = typ
+			groupMembers[tag] = append([]string(nil), members...)
+		} else if anyMembers, ok := ob["outbounds"].([]any); ok {
+			groupTypes[tag] = typ
+			list := make([]string, 0, len(anyMembers))
+			for _, raw := range anyMembers {
+				if m, ok := raw.(string); ok {
+					list = append(list, m)
+				}
+			}
+			groupMembers[tag] = list
+		}
+	}
+	return &PolicyGroupTopologySnapshot{
+		PrimaryTag:    compiled.PrimaryTag,
+		FinalOutbound: compiled.FinalOutbound,
+		GroupTypes:    groupTypes,
+		GroupMembers:  groupMembers,
+	}, nil
+}
+
+// CompilePolicyGroupSnapshot compiles the active policy topology with the shared compiler
+// and returns the compiled primary tag, each compiled group's type, and each compiled group's
+// effective member tags (including sourceGroupIds=-1, explicit sources, regexes, and overrides).
+func CompilePolicyGroupSnapshot(
+	activeProfileID int64,
+	activeGroupID int64,
+	profiles []model.ProxyProfile,
+	policyGroups []model.PolicyGroup,
+	allPolicyGroups []model.PolicyGroup,
+	settings model.AppSettings,
+) (primaryTag string, groupTypes map[string]string, groupMembers map[string][]string, err error) {
+	if !settings.PolicyGroupsEnabled || len(policyGroups) == 0 {
+		return "", nil, nil, nil
+	}
+	snap, err := CompilePolicyGroupTopology(
+		activeProfileID,
+		activeGroupID,
+		profiles,
+		policyGroups,
+		allPolicyGroups,
+		settings,
+	)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return snap.PrimaryTag, snap.GroupTypes, snap.GroupMembers, nil
+}
+
+// PrimarySelectorContainsNode compiles the active policy topology with the shared compiler
+// and reports whether the compiled primary outbound is a selector containing nodeID.
+func PrimarySelectorContainsNode(
+	activeProfileID int64,
+	activeGroupID int64,
+	profiles []model.ProxyProfile,
+	policyGroups []model.PolicyGroup,
+	allPolicyGroups []model.PolicyGroup,
+	settings model.AppSettings,
+	nodeID int64,
+) (primaryTag string, contains bool, err error) {
+	if !settings.PolicyGroupsEnabled || len(policyGroups) == 0 || nodeID <= 0 {
+		return "", false, nil
+	}
+	primaryTag, groupTypes, groupMembers, err := CompilePolicyGroupSnapshot(
+		activeProfileID,
+		activeGroupID,
+		profiles,
+		policyGroups,
+		allPolicyGroups,
+		settings,
+	)
+	if err != nil || primaryTag == "" {
+		return primaryTag, false, err
+	}
+	if !strings.EqualFold(groupTypes[primaryTag], topology.GroupTypeSelector) {
+		return primaryTag, false, nil
+	}
+	targetTag := topology.NodeTag(nodeID)
+	for _, m := range groupMembers[primaryTag] {
+		if m == targetTag {
+			return primaryTag, true, nil
+		}
+	}
+	return primaryTag, false, nil
+}
+
 // BuildRuntimeConfigWithTopology builds a sing-box v1.14.6 desktop runtime configuration backed by
 // core-shared/topology (supporting single-node, multi-hop CHAIN, per-node detourRef, and multi-selector PolicyGroups).
 func BuildRuntimeConfigWithTopology(
@@ -168,20 +307,22 @@ func BuildRuntimeConfigWithScopedTopology(
 
 	blockQuicEnabled := false
 	for _, r := range rules {
-		if r.Enabled &&
-			strings.EqualFold(r.Outbound, "block") &&
-			strings.EqualFold(strings.TrimSpace(r.Network), "udp") &&
-			containsToken(SplitTokens(r.Ports), "443") {
+		if isGlobalQuicBlockRule(r) {
 			blockQuicEnabled = true
 			break
 		}
 	}
 
+	normalizedPaths := make(map[string]string, len(ruleSetPaths))
+	for k, v := range ruleSetPaths {
+		normalizedPaths[strings.ToLower(strings.TrimSpace(k))] = v
+	}
 	activeRuleSetTags := make(map[string]bool)
-	activeRuleSetOrder := make([]string, 0, len(ruleSetPaths))
+	activeRuleSetOrder := make([]string, 0, len(normalizedPaths))
 	for _, r := range enabledRules {
-		for _, tag := range SplitTokens(r.RuleSets) {
-			if _, ok := ruleSetPaths[tag]; ok && !activeRuleSetTags[tag] {
+		for _, rawTag := range SplitTokens(r.RuleSets) {
+			tag := strings.ToLower(strings.TrimSpace(rawTag))
+			if _, ok := normalizedPaths[tag]; ok && !activeRuleSetTags[tag] {
 				activeRuleSetTags[tag] = true
 				activeRuleSetOrder = append(activeRuleSetOrder, tag)
 			}
@@ -408,22 +549,38 @@ func BuildRuntimeConfigWithScopedTopology(
 		}
 	}
 
+	finalOutbound := compiled.FinalOutbound
+	if strings.EqualFold(settings.OutboundMode, "RULE") && strings.EqualFold(settings.ResolvedDefaultOutbound, "direct") {
+		finalOutbound = "direct"
+	}
+	if strings.EqualFold(settings.OutboundMode, "RULE") {
+		rsWarnings, err := validateRuleSetDependencies(enabledRules, activeRuleSetTags, finalOutbound, compiled.PrimaryTag, compiled.RuleOutboundMap)
+		if err != nil {
+			return nil, err
+		}
+		compiled.Warnings = append(compiled.Warnings, rsWarnings...)
+	}
 	routeObj := map[string]any{
 		"auto_detect_interface":   true,
 		"find_process":            true,
 		"default_domain_resolver": defaultResolver,
-		"final":                   compiled.FinalOutbound,
+		"final":                   finalOutbound,
 		"rules":                   routeRules,
 	}
 
 	if len(activeRuleSetOrder) > 0 {
 		rsArr := make([]any, 0, len(activeRuleSetOrder))
 		for _, tag := range activeRuleSetOrder {
+			rsPath := normalizedPaths[tag]
+			rsFormat := "binary"
+			if strings.HasSuffix(strings.ToLower(rsPath), ".json") {
+				rsFormat = "source"
+			}
 			rsArr = append(rsArr, map[string]any{
 				"type":   "local",
 				"tag":    tag,
-				"format": "binary",
-				"path":   ruleSetPaths[tag],
+				"format": rsFormat,
+				"path":   rsPath,
 			})
 		}
 		routeObj["rule_set"] = rsArr

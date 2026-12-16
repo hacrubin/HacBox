@@ -24,6 +24,7 @@ data class ProxyGroupEntity(
     val autoUpdateIntervalHours: Int = 24,
     val importMode: String = "NODES_ONLY", // "NODES_ONLY" | "FULL_CONFIG"
     val hostsJson: String = "",
+    val routingProfileId: String = "",     // "" = follow global active routing profile; else RoutingProfileEntity.id
 ) {
     val groupType: GroupType
         get() = runCatching { GroupType.valueOf(type) }.getOrDefault(GroupType.MANUAL)
@@ -74,8 +75,14 @@ data class RoutingRuleEntity(
     val network: String = "",        // "", "tcp", "udp"
     val outbound: String = "direct", // "proxy", "direct", "block", "pg:<tag>", "node:<id>"
     val ruleSets: String = "",       // comma separated sing-box rule-set tags e.g. geosite-cn, geoip-cn
-    val originGroupId: Long = 0L,    // 0 = user/global rule; >0 = imported from FULL_CONFIG subscription
-)
+    val originGroupId: Long = 0L,    // 0 = user/global rule; >0 = attached to FULL_CONFIG subscription
+    val profileId: String = RoutingProfileEntity.DEFAULT_ID,
+) {
+    companion object {
+        /** Marks a user-added override rule on a FULL_CONFIG subscription so refresh preserves it. */
+        const val USER_SUB_OVERRIDE_PROFILE_ID = "__user__"
+    }
+}
 
 @Entity(
     tableName = "policy_groups",
@@ -99,4 +106,70 @@ data class PolicyGroupEntity(
     val hidden: Boolean = false,
     val orderIndex: Int = 0,
     val originGroupId: Long = 0L,    // 0 = user/global group; >0 = imported from FULL_CONFIG subscription
+)
+
+@Entity(
+    tableName = "app_traffic_daily",
+    primaryKeys = ["dayKey", "packageName"],
+)
+data class AppTrafficDailyEntity(
+    val dayKey: String,
+    val packageName: String,
+    val proxyUp: Long = 0L,
+    val proxyDown: Long = 0L,
+    val directUp: Long = 0L,
+    val directDown: Long = 0L,
+)
+
+@Entity(
+    tableName = "traffic_hourly",
+    primaryKeys = ["dayKey", "hour"],
+)
+data class TrafficHourlyEntity(
+    val dayKey: String,
+    val hour: Int,
+    val proxyUp: Long = 0L,
+    val proxyDown: Long = 0L,
+    val directUp: Long = 0L,
+    val directDown: Long = 0L,
+)
+
+@Entity(
+    tableName = "domain_traffic_daily",
+    primaryKeys = ["dayKey", "domain"],
+)
+data class DomainTrafficDailyEntity(
+    val dayKey: String,
+    val domain: String,
+    val proxyUp: Long = 0L,
+    val proxyDown: Long = 0L,
+    val directUp: Long = 0L,
+    val directDown: Long = 0L,
+)
+
+@Entity(tableName = "routing_profiles")
+data class RoutingProfileEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val defaultOutbound: String = "proxy", // "proxy" | "direct"
+    val orderIndex: Int = 0,
+    val originGroupId: Long = 0L,
+) {
+    companion object {
+        const val DEFAULT_ID = "default"
+    }
+}
+
+@Entity(tableName = "custom_rule_sets")
+data class CustomRuleSetEntity(
+    @PrimaryKey val tag: String,
+    val name: String = "",
+    val sourceType: String = "REMOTE_URL", // "CATALOG" | "REMOTE_URL"
+    val format: String = "binary",         // "binary" (.srs) | "source" (.json)
+    val url: String = "",
+    val mirrorAware: Boolean = true,
+    val autoUpdateIntervalHours: Int = 24,
+    val fileSizeBytes: Long = 0L,
+    val lastUpdatedMs: Long = 0L,
+    val lastError: String = "",
 )

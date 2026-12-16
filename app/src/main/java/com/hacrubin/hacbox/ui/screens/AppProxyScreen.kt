@@ -14,8 +14,11 @@ import android.provider.Settings
 import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +38,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -54,8 +58,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -436,8 +442,9 @@ fun AppProxyScreen(
         }
     }
 
-    // Freeze initial selection ordering during the session so checking an app doesn't make rows jump under the user's finger
-    val initialSelectedPackages = remember { settings.perAppPackages }
+    // Freeze selection ordering per mode so checking an app doesn't jump under the finger,
+    // while switching Bypass <-> Allowlist cleanly re-sorts the newly active mode's apps to top.
+    val initialSelectedPackages = remember(settings.perAppBypassMode) { settings.perAppPackages }
 
     // Reload VPN tunnel both on screen exit (Back) AND when backgrounded (Home / Recents switch to WeChat/Douyin)
     // so per-app bypass/allowlist edits take effect immediately without requiring Back navigation.
@@ -562,6 +569,12 @@ fun AppProxyScreen(
 
     val listState = rememberLazyListState()
     val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
+    val selectionEnabled = settings.perAppEnabled
+    val selectionAlpha by animateFloatAsState(
+        targetValue = if (selectionEnabled) 1f else 0.38f,
+        animationSpec = tween(200),
+        label = "perAppSelectionAlpha",
+    )
 
     Box(
         modifier = Modifier
@@ -586,7 +599,7 @@ fun AppProxyScreen(
                     bottom = navBarBottom + 32.dp,
                 ),
             ) {
-                item(key = "per_app_controls") {
+                item(key = "per_app_toggle") {
                     PrismGroupedCard(
                         modifier = Modifier.padding(bottom = 12.dp),
                     ) {
@@ -598,36 +611,111 @@ fun AppProxyScreen(
                                 onUpdateSettingsOnly { it.copy(perAppEnabled = enabled) }
                             },
                         )
-                        PrismHairlineDivider()
-                        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                            PrismSegmentedControl(
-                                options = listOf(true, false),
-                                selected = settings.perAppBypassMode,
-                                labelOf = { if (it) strings.bypassSelected else strings.proxySelectedOnly },
-                                onSelect = { bypass ->
-                                    settingsDirty = true
-                                    onUpdateSettingsOnly { it.copy(perAppEnabled = true, perAppBypassMode = bypass) }
-                                },
-                            )
-                        }
-                        PrismHairlineDivider()
-                        PrismSwitchRow(
-                            title = strings.systemApps,
-                            checked = showSystem,
-                            onCheckedChange = { showSystem = it },
-                        )
                     }
                 }
 
+                item(key = "per_app_mode") {
+                    PrismSegmentedControl(
+                        options = listOf(true, false),
+                        selected = settings.perAppBypassMode,
+                        enabled = selectionEnabled,
+                        labelOf = { if (it) strings.bypassSelected else strings.proxySelectedOnly },
+                        onSelect = { bypass ->
+                            if (selectionEnabled && bypass != settings.perAppBypassMode) {
+                                settingsDirty = true
+                                onUpdateSettingsOnly { cur ->
+                                    cur.withPerAppBypassMode(bypass)
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .padding(bottom = 12.dp)
+                            .graphicsLayer { alpha = selectionAlpha },
+                    )
+                }
+
                 item(key = "app_search") {
-                    PrismSearchBar(
-                        value = query,
-                        onValueChange = { query = it },
-                        placeholder = strings.searchAppsPlaceholder,
+                    val primary = MaterialTheme.colorScheme.primary
+                    val sysBorder = when {
+                        showSystem -> primary.copy(alpha = if (surfaces.isDark) 0.50f else 0.38f)
+                        surfaces.isDark -> Color.White.copy(alpha = 0.14f)
+                        else -> Color.Black.copy(alpha = 0.10f)
+                    }
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 12.dp),
-                    )
+                            .padding(bottom = 10.dp)
+                            .graphicsLayer { alpha = selectionAlpha },
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        PrismSearchBar(
+                            value = query,
+                            onValueChange = { query = it },
+                            placeholder = strings.searchAppsPlaceholder,
+                            enabled = selectionEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = strings.appsSelectedCount(settings.perAppPackages.size),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = if (showSystem) {
+                                    primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.11f)
+                                } else {
+                                    surfaces.card
+                                },
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .border(0.9.dp, sysBorder, CircleShape)
+                                    .prismPressable(enabled = selectionEnabled, scaleDown = 0.94f) {
+                                        showSystem = !showSystem
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 8.dp, end = 11.dp, top = 5.dp, bottom = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(14.dp)
+                                            .clip(CircleShape)
+                                            .background(if (showSystem) primary else Color.Transparent)
+                                            .border(
+                                                width = 1.3.dp,
+                                                color = if (showSystem) primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                                shape = CircleShape,
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (showSystem) {
+                                            HacIcon(
+                                                glyph = HacGlyph.Check,
+                                                size = 9.dp,
+                                                tint = MaterialTheme.colorScheme.onPrimary,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = strings.showSystemApps,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (showSystem) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (showSystem) primary else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (permissionDenied && !loading) {
@@ -744,21 +832,20 @@ fun AppProxyScreen(
                         Surface(
                             shape = itemShape,
                             color = surfaces.card,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer { alpha = selectionAlpha },
                         ) {
                             Column {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .prismRowClickable {
+                                        .prismRowClickable(enabled = selectionEnabled) {
                                             settingsDirty = true
                                             val willCheck = !checked
                                             onUpdateSettingsOnly { cur ->
                                                 val next = if (willCheck) cur.perAppPackages + app.packageName else cur.perAppPackages - app.packageName
-                                                cur.copy(
-                                                    perAppEnabled = if (willCheck) true else cur.perAppEnabled,
-                                                    perAppPackages = next,
-                                                )
+                                                cur.withPerAppPackages(cur.perAppBypassMode, next)
                                             }
                                         }
                                         .padding(horizontal = 16.dp, vertical = 11.dp),
@@ -814,14 +901,12 @@ fun AppProxyScreen(
                                     Spacer(Modifier.width(12.dp))
                                     PrismCheckbox(
                                         checked = checked,
+                                        enabled = selectionEnabled,
                                         onCheckedChange = { isChecked ->
                                             settingsDirty = true
                                             onUpdateSettingsOnly { cur ->
                                                 val next = if (isChecked) cur.perAppPackages + app.packageName else cur.perAppPackages - app.packageName
-                                                cur.copy(
-                                                    perAppEnabled = if (isChecked) true else cur.perAppEnabled,
-                                                    perAppPackages = next,
-                                                )
+                                                cur.withPerAppPackages(cur.perAppBypassMode, next)
                                             }
                                         },
                                     )
