@@ -107,6 +107,7 @@ export const ProxiesPage: React.FC = () => {
   const applyPolicyTemplate = useAppStore((s) => s.applyPolicyTemplate)
   const selectPolicyOutbound = useAppStore((s) => s.selectPolicyOutbound)
   const rules = useAppStore((s) => s.rules)
+  const routingProfiles = useAppStore((s) => s.routingProfiles)
   const saveRule = useAppStore((s) => s.saveRule)
   const testPolicyGroup = useAppStore((s) => s.testPolicyGroup)
   const viewingGroupId = useAppStore((s) => s.viewingGroupId)
@@ -209,13 +210,21 @@ export const ProxiesPage: React.FC = () => {
       const owned = rules.filter((r) => (r.originGroupId || 0) === activeGroupId)
       if (owned.length > 0) return owned
     }
-    return rules.filter((r) => (r.originGroupId || 0) === 0)
-  }, [rules, viewingSubEntity?.importMode, activeGroupId])
-  const primaryScopedTag = scopedPolicyGroups.find((g) => !g.hidden)?.tag || ''
+    const profileId = [viewingSubEntity?.routingProfileId?.trim(), settings?.activeRoutingProfileId?.trim()]
+      .find((id) => id && routingProfiles.some((profile) => profile.id === id)) || 'default'
+    return rules.filter((r) => (r.originGroupId || 0) === 0 && (r.profileId || 'default') === profileId)
+  }, [rules, viewingSubEntity, activeGroupId, routingProfiles, settings?.activeRoutingProfileId])
+  // A full subscription can own only groups or only rules. Its fallback
+  // belongs to a different scope and must not be rewritten by this editor.
+  const editableRules = useMemo(
+    () => scopedRules.filter((rule) => (rule.originGroupId || 0) === (editingPolicy?.originGroupId || 0)),
+    [scopedRules, editingPolicy?.originGroupId]
+  )
+  const primaryScopedTag = scopedPolicyGroups[0]?.tag || ''
   const ruleCountByGroupTag = useMemo(() => {
     const counts: Record<string, number> = {}
     for (const r of scopedRules) {
-      if (!r.enabled) continue
+      if (!r.enabled || (r.originGroupId || 0) !== viewingPolicyOriginId) continue
       const ob = (r.outbound || '').trim()
       const tag = ob.startsWith('pg:')
         ? ob.slice(3).trim()
@@ -227,7 +236,7 @@ export const ProxiesPage: React.FC = () => {
       if (tag) counts[tag] = (counts[tag] || 0) + 1
     }
     return counts
-  }, [scopedRules, primaryScopedTag])
+  }, [scopedRules, primaryScopedTag, viewingPolicyOriginId])
   const policyModels = useMemo(
     () =>
       buildDesktopPolicyModels(
@@ -708,20 +717,20 @@ export const ProxiesPage: React.FC = () => {
         allPolicyGroups={scopedPolicyGroups}
         subscriptionGroups={groups}
         profiles={profiles}
-        rules={scopedRules}
+        rules={editableRules}
         stripEmojis={stripEmojis}
         isEnglish={isEnglish}
         onClose={() => setEditingPolicy(null)}
         onSave={async (g, boundRuleIds) => {
           const prevTag = editingPolicy?.tag?.trim() || ''
           const nextTag = g.tag.trim()
-          const firstVisible = scopedPolicyGroups.find((x) => !x.hidden)
-          const isPrimary = Boolean(firstVisible) && (firstVisible!.id === g.id || firstVisible!.tag === prevTag || firstVisible!.tag === nextTag)
+          const primary = scopedPolicyGroups[0]
+          const isPrimary = Boolean(primary && (primary.id === g.id || primary.tag === prevTag || primary.tag === nextTag))
           const ok = await savePolicyGroup(g)
           if (!ok) return false
           const targetRef = `pg:${nextTag}`
           const boundSet = new Set(boundRuleIds)
-          for (const r of scopedRules) {
+          for (const r of editableRules) {
             const curOb = (r.outbound || '').trim()
             const isDefaultProxy = isPrimary && curOb.toLowerCase() === 'proxy'
             const wasBound =

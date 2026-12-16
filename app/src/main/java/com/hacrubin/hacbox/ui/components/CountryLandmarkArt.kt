@@ -1,7 +1,13 @@
 package com.hacrubin.hacbox.ui.components
 
+import android.util.LruCache
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -12,6 +18,9 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * Full-width multi-layer panoramic architectural skyline renderer on a normalized 420x180 canvas.
@@ -22,14 +31,46 @@ import androidx.compose.ui.graphics.vector.PathParser
 @Composable
 fun CountryLandmarkArt(
     countryCode: String,
+    resolving: Boolean,
     accentColor: Color,
     isDark: Boolean,
     connected: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val code = remember(countryCode) { countryCode.trim().uppercase() }
-    val scene = remember(code) { panoramicSceneFor(code) }
-    val compiled = remember(scene) { compileScene(scene) }
+    val code = countryCode.trim().uppercase()
+    val key = panoramicSceneKey(code)
+    val initial = remember { sceneCache.get(key) }
+    // Show a cached skyline on the first frame. A known node region can be
+    // displayed while the exit lookup is still in flight.
+    val ready by produceState(initial, key, resolving && code.isBlank()) {
+        if (value?.scene?.key == key) return@produceState
+        if (value != null && code.isBlank()) {
+            if (resolving) return@produceState
+            delay(240L)
+        }
+        value = sceneCache.get(key) ?: withContext(Dispatchers.Default) {
+            compileScene(panoramicSceneFor(key)).also { sceneCache.put(key, it) }
+        }
+    }
+    val current = ready ?: return
+    Crossfade(
+        targetState = current,
+        modifier = modifier,
+        animationSpec = tween(360),
+        label = "panoramicLandmarkCrossfade",
+    ) { compiled ->
+        LandmarkCanvas(compiled, accentColor, isDark, connected)
+    }
+}
+
+@Composable
+private fun LandmarkCanvas(
+    compiled: CompiledPanoramicScene,
+    accentColor: Color,
+    isDark: Boolean,
+    connected: Boolean,
+) {
+    val scene = compiled.scene
 
     val base = if (connected) accentColor else accentColor.copy(alpha = 0.62f)
     val glowColor = base.copy(alpha = if (isDark) 0.22f else 0.13f)
@@ -41,7 +82,7 @@ fun CountryLandmarkArt(
     val detailColor = if (isDark) Color(0xFFDCEEFF).copy(alpha = 0.54f) else Color.White.copy(alpha = 0.80f)
     val starColor = Color.White.copy(alpha = 0.28f)
 
-    Canvas(modifier = modifier) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
         val w = size.width
         val h = size.height
         if (w <= 1f || h <= 1f) return@Canvas
@@ -115,7 +156,10 @@ internal data class PanoramicSceneSpec(
     val accent: String = "",
 )
 
+private val sceneCache = LruCache<String, CompiledPanoramicScene>(6)
+
 private class CompiledPanoramicScene(
+    val scene: PanoramicSceneSpec,
     val clouds: Path?,
     val far: Path,
     val snow: Path?,
@@ -132,6 +176,7 @@ private fun parseSvgPath(data: String, evenOdd: Boolean = false): Path {
 }
 
 private fun compileScene(spec: PanoramicSceneSpec): CompiledPanoramicScene = CompiledPanoramicScene(
+    scene = spec,
     clouds = spec.clouds.takeIf { it.isNotBlank() }?.let { parseSvgPath(it) },
     far = parseSvgPath(spec.far),
     snow = spec.snow.takeIf { it.isNotBlank() }?.let { parseSvgPath(it) },
@@ -666,14 +711,15 @@ internal val ALL_PANORAMIC_SCENES: Map<String, PanoramicSceneSpec> by lazy {
     )
 }
 
-internal fun panoramicSceneFor(countryCode: String): PanoramicSceneSpec {
-    val key = when (countryCode.trim().uppercase()) {
-        "JP", "HK", "US", "SG", "TW", "FR", "DE", "KR", "CN", "AU", "CA", "NL", "RU", "CH", "IT", "TR", "IN", "AE", "MY", "BR", "ES", "GB", "SE", "TH" -> countryCode.trim().uppercase()
+internal fun panoramicSceneKey(countryCode: String): String =
+    when (val code = countryCode.trim().uppercase()) {
+        "JP", "HK", "US", "SG", "TW", "FR", "DE", "KR", "CN", "AU", "CA", "NL", "RU", "CH", "IT", "TR", "IN", "AE", "MY", "BR", "ES", "GB", "SE", "TH" -> code
         "UK" -> "GB"
         else -> "WORLD"
     }
-    return ALL_PANORAMIC_SCENES[key] ?: ALL_PANORAMIC_SCENES.getValue("WORLD")
-}
+
+internal fun panoramicSceneFor(countryCode: String): PanoramicSceneSpec =
+    ALL_PANORAMIC_SCENES.getValue(panoramicSceneKey(countryCode))
 
 /**
  * Best-effort region code extraction from node name (flag emoji, ISO token, or common city/country keywords)

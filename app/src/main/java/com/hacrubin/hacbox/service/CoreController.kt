@@ -1811,7 +1811,7 @@ class CoreController(
             val lastSnapRefreshMs = AtomicLong(0L)
             try {
                 val settings = repository.settings.current()
-                val concurrency = settings.urlTestConcurrency.coerceIn(1, 64).coerceAtLeast(16)
+                val concurrency = settings.urlTestConcurrency.coerceIn(1, 64)
                 val res = CoreBridge.testOutboundGroupStream(
                     groupTag = groupTag,
                     testUrl = settings.urlTestUrl,

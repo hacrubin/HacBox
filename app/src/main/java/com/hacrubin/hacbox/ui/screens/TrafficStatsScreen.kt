@@ -204,6 +204,10 @@ fun TrafficStatsScreen(
         repository.observeAppTrafficDailySince(monthStartKey)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
+    val nodeDailyRows by remember(repository, monthStartKey) {
+        repository.observeNodeTrafficDailySince(monthStartKey)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
     val domainDailyRows by remember(repository, monthStartKey) {
         repository.observeDomainTrafficDailySince(monthStartKey)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -217,12 +221,13 @@ fun TrafficStatsScreen(
         expandedKey = null
     }
 
-    val activeDailyRows = remember(dailyRows, period, todayKey, weekStartKey) {
-        when (period) {
-            TrafficPeriod.DAY -> dailyRows.filter { it.dayKey == todayKey }
-            TrafficPeriod.WEEK -> dailyRows.filter { it.dayKey >= weekStartKey }
-            TrafficPeriod.MONTH -> dailyRows
-        }
+    val startKey = when (period) {
+        TrafficPeriod.DAY -> todayKey
+        TrafficPeriod.WEEK -> weekStartKey
+        TrafficPeriod.MONTH -> monthStartKey
+    }
+    val activeDailyRows = remember(dailyRows, startKey, todayKey) {
+        dailyRows.filter { it.dayKey in startKey..todayKey }
     }
 
     val totalProxyUp = remember(activeDailyRows, includeProxy) { if (includeProxy) activeDailyRows.sumOf { it.proxyUp } else 0L }
@@ -303,12 +308,8 @@ fun TrafficStatsScreen(
         appRanking.firstOrNull()?.totalBytes?.coerceAtLeast(1L) ?: 1L
     }
 
-    val activeDomainRows = remember(domainDailyRows, period, todayKey, weekStartKey) {
-        when (period) {
-            TrafficPeriod.DAY -> domainDailyRows.filter { it.dayKey == todayKey }
-            TrafficPeriod.WEEK -> domainDailyRows.filter { it.dayKey >= weekStartKey }
-            TrafficPeriod.MONTH -> domainDailyRows
-        }
+    val activeDomainRows = remember(domainDailyRows, startKey, todayKey) {
+        domainDailyRows.filter { it.dayKey in startKey..todayKey }
     }
     val domainRanking: List<DomainTrafficAgg> = remember(activeDomainRows, includeProxy, includeDirect, minBytesThreshold) {
         val grouped = LinkedHashMap<String, LongArray>()
@@ -341,23 +342,15 @@ fun TrafficStatsScreen(
         domainRanking.firstOrNull()?.totalBytes?.coerceAtLeast(1L) ?: 1L
     }
 
-    val rankedNodes = remember(profiles, includeProxy, minBytesThreshold) {
-        if (!includeProxy) {
-            emptyList()
-        } else {
-            profiles
-                .filter {
-                    val tot = it.uplinkBytes + it.downlinkBytes
-                    tot > 0L && tot >= minBytesThreshold
-                }
-                .sortedByDescending { it.uplinkBytes + it.downlinkBytes }
-        }
+    val profilesById = remember(profiles) { profiles.associateBy { it.id } }
+    val rankedNodes = remember(nodeDailyRows, startKey, todayKey, includeProxy, minBytesThreshold) {
+        rankNodeTraffic(nodeDailyRows, startKey, todayKey, includeProxy, minBytesThreshold)
     }
     val maxNodeBytes = remember(rankedNodes) {
         rankedNodes.firstOrNull()?.let { (it.uplinkBytes + it.downlinkBytes).coerceAtLeast(1L) } ?: 1L
     }
 
-    val hasAnyHistory = dailyRows.isNotEmpty() || domainDailyRows.isNotEmpty() || rankedNodes.isNotEmpty()
+    val hasAnyHistory = dailyRows.isNotEmpty() || domainDailyRows.isNotEmpty() || nodeDailyRows.isNotEmpty()
 
     // Resolve friendly app names off main thread without blocking frame 0.
     var appLabels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -705,12 +698,13 @@ fun TrafficStatsScreen(
                                         }
                                     } else {
                                         rankedNodes.take(20).forEachIndexed { index, node ->
-                                            val rowKey = "node:${node.id}"
+                                            val profile = profilesById[node.profileId]
+                                            val rowKey = "node:${node.profileId}"
                                             val expanded = expandedKey == rowKey
                                             val nodeTotal = node.uplinkBytes + node.downlinkBytes
                                             NodeTrafficRow(
-                                                name = stripLeadingGroupEmoji(node.name, settings.stripGroupEmojis),
-                                                protocolTag = node.protocolEnum.shortTag,
+                                                name = stripLeadingGroupEmoji(profile?.name ?: "#${node.profileId}", settings.stripGroupEmojis),
+                                                protocolTag = profile?.protocolEnum?.shortTag.orEmpty(),
                                                 totalBytes = nodeTotal,
                                                 downBytes = node.downlinkBytes,
                                                 upBytes = node.uplinkBytes,
@@ -745,7 +739,7 @@ fun TrafficStatsScreen(
                     PrismTopIconButton(
                         glyph = HacGlyph.More,
                         contentDescription = null,
-                        highlighted = menuExpanded || minBytesThreshold > 0L || !includeProxy || !includeDirect,
+                        highlighted = menuExpanded,
                         onClick = { menuExpanded = true },
                     )
                     if (menuExpanded) {
@@ -1441,17 +1435,19 @@ private fun NodeTrafficRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                Spacer(Modifier.width(7.dp))
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = surfaces.block,
-                ) {
-                    Text(
-                        text = protocolTag,
-                        style = MonoMetricStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
+                if (protocolTag.isNotEmpty()) {
+                    Spacer(Modifier.width(7.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = surfaces.block,
+                    ) {
+                        Text(
+                            text = protocolTag,
+                            style = MonoMetricStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
             Spacer(Modifier.width(10.dp))

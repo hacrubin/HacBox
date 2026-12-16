@@ -47,21 +47,23 @@ func (c trafficCounters) total() int64 {
 }
 
 type persistedTrafficData struct {
-	Version      int                                    `json:"version"`
-	DailyApps    map[string]map[string]*trafficCounters `json:"dailyApps"`
-	DailyDomains map[string]map[string]*trafficCounters `json:"dailyDomains,omitempty"`
-	Hourly       map[string][24]trafficCounters         `json:"hourly"`
+	Version      int                                         `json:"version"`
+	DailyApps    map[string]map[string]*trafficCounters      `json:"dailyApps"`
+	DailyNodes   map[string]map[int64]model.NodeTrafficTotal `json:"dailyNodes,omitempty"`
+	DailyDomains map[string]map[string]*trafficCounters      `json:"dailyDomains,omitempty"`
+	Hourly       map[string][24]trafficCounters              `json:"hourly"`
 }
 
 // TrafficStore persists 90-day daily per-app traffic and 7-day hourly buckets in
 // a dedicated hacbox-traffic.json file so frequent traffic flushes never bloat hacbox-state.json.
 type TrafficStore struct {
-	mu       sync.Mutex
-	writeMu  sync.Mutex
-	filePath string
-	data     persistedTrafficData
-	dirty    bool
-	dataGen  uint64
+	mu        sync.Mutex
+	writeMu   sync.Mutex
+	filePath  string
+	data      persistedTrafficData
+	dirty     bool
+	dataGen   uint64
+	redirects map[int64]int64
 }
 
 func OpenTrafficStore(dataDir string) *TrafficStore {
@@ -98,6 +100,59 @@ func formatDayKey(t time.Time) string {
 	return t.Local().Format("2006-01-02")
 }
 
+// RemapNodes moves only matched subscription nodes. A connection opened
+// before a refresh may still report its old tag until the core is replaced.
+func (s *TrafficStore) RemapNodes(remap map[int64]int64) {
+	if len(remap) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.redirects == nil {
+		s.redirects = make(map[int64]int64)
+	}
+	for old, current := range s.redirects {
+		if next := remap[current]; next > 0 {
+			s.redirects[old] = next
+		}
+	}
+	for old, next := range remap {
+		if old > 0 && next > 0 && old != next {
+			s.redirects[old] = next
+		}
+	}
+	for _, nodes := range s.data.DailyNodes {
+		moved := make(map[int64]model.NodeTrafficTotal)
+		for id, row := range nodes {
+			next := remap[id]
+			if next <= 0 || next == id {
+				continue
+			}
+			delete(nodes, id)
+			total := moved[next]
+			total.TxBytes += row.TxBytes
+			total.RxBytes += row.RxBytes
+			moved[next] = total
+		}
+		for id, row := range moved {
+			total := nodes[id]
+			total.TxBytes += row.TxBytes
+			total.RxBytes += row.RxBytes
+			nodes[id] = total
+		}
+		if len(moved) > 0 {
+			s.dirty = true
+			s.dataGen++
+		}
+	}
+}
+
+func (s *TrafficStore) BeginSession() {
+	s.mu.Lock()
+	s.redirects = nil
+	s.mu.Unlock()
+}
+
 func (s *TrafficStore) Record(now time.Time, deltas []model.AppTrafficDelta) {
 	if len(deltas) == 0 {
 		return
@@ -117,6 +172,14 @@ func (s *TrafficStore) Record(now time.Time, deltas []model.AppTrafficDelta) {
 		dayApps = make(map[string]*trafficCounters)
 		s.data.DailyApps[dayKey] = dayApps
 	}
+	if s.data.DailyNodes == nil {
+		s.data.DailyNodes = make(map[string]map[int64]model.NodeTrafficTotal)
+	}
+	dayNodes := s.data.DailyNodes[dayKey]
+	if dayNodes == nil {
+		dayNodes = make(map[int64]model.NodeTrafficTotal)
+		s.data.DailyNodes[dayKey] = dayNodes
+	}
 	hours := s.data.Hourly[dayKey]
 
 	recorded := false
@@ -134,6 +197,16 @@ func (s *TrafficStore) Record(now time.Time, deltas []model.AppTrafficDelta) {
 		}
 		rec.add(d.ProxyUp, d.ProxyDown, d.DirectUp, d.DirectDown)
 		hours[hour].add(d.ProxyUp, d.ProxyDown, d.DirectUp, d.DirectDown)
+		if d.ProfileID > 0 && (d.ProxyUp > 0 || d.ProxyDown > 0) {
+			id := d.ProfileID
+			if current := s.redirects[id]; current > 0 {
+				id = current
+			}
+			node := dayNodes[id]
+			node.TxBytes += max(d.ProxyUp, 0)
+			node.RxBytes += max(d.ProxyDown, 0)
+			dayNodes[id] = node
+		}
 		recorded = true
 	}
 	if recorded {
@@ -186,6 +259,11 @@ func (s *TrafficStore) RecordDomains(now time.Time, deltas []model.DomainTraffic
 
 func (s *TrafficStore) pruneLocked(now time.Time) {
 	dailyCutoff := formatDayKey(now.AddDate(0, 0, -(trafficMaxRetainDays - 1)))
+	for day := range s.data.DailyNodes {
+		if day < dailyCutoff {
+			delete(s.data.DailyNodes, day)
+		}
+	}
 	for day := range s.data.DailyApps {
 		if day < dailyCutoff {
 			delete(s.data.DailyApps, day)
@@ -508,7 +586,19 @@ func (s *TrafficStore) Query(rangeKey string, now time.Time) model.TrafficStatsR
 		return domains[i].Domain < domains[j].Domain
 	})
 
+	// Legacy per-profile totals have no date, so never import them into a range.
+	nodes := make(map[int64]model.NodeTrafficTotal)
+	for offset := 0; offset < days; offset++ {
+		day := formatDayKey(localNow.AddDate(0, 0, -offset))
+		for id, delta := range s.data.DailyNodes[day] {
+			total := nodes[id]
+			total.TxBytes += delta.TxBytes
+			total.RxBytes += delta.RxBytes
+			nodes[id] = total
+		}
+	}
 	return model.TrafficStatsResponse{
+		Nodes:      nodes,
 		Range:      normalized,
 		TotalBytes: totalPU + totalPD + totalDU + totalDD,
 		ProxyUp:    totalPU,

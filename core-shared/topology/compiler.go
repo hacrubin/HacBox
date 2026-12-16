@@ -40,6 +40,7 @@ type ProxyConfig struct {
 	Plugin                   string              `json:"plugin,omitempty"`
 	PluginOpts               string              `json:"pluginOpts,omitempty"`
 	SsUotVersion             int                 `json:"ssUotVersion,omitempty"`
+	TCPOnly                  bool                `json:"tcpOnly,omitempty"`
 	Transport                string              `json:"transport,omitempty"`
 	TransportHeaders         map[string][]string `json:"transportHeaders,omitempty"`
 	HttpMethod               string              `json:"httpMethod,omitempty"`
@@ -2086,6 +2087,14 @@ func BuildOpenVPNEndpoint(c ProxyConfig, tag, detourTag string) map[string]any {
 // BuildProxyOutbound constructs a sing-box v1.14.6 outbound map matching HacBox's existing builder 1:1.
 func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainResolverStrategy, detourTag string) map[string]any {
 	ob := map[string]any{"tag": tag}
+	// The outbound network limits payloads, independently of the transport
+	// to the server (e.g. WebSocket or QUIC).
+	if c.TCPOnly {
+		switch strings.ToUpper(strings.TrimSpace(proto)) {
+		case "VLESS", "VMESS", "SHADOWSOCKS", "SHADOWSOCKSR", "TROJAN", "SOCKS5", "HYSTERIA", "HYSTERIA2", "TUIC":
+			ob["network"] = "tcp"
+		}
+	}
 	if detourTag != "" && !strings.EqualFold(detourTag, "direct") {
 		ob["detour"] = detourTag
 	}

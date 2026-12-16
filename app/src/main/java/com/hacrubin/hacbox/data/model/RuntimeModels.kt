@@ -57,6 +57,7 @@ data class ActiveConnection(
 @Serializable
 data class AppTrafficDelta(
     val app: String = "",
+    val profileId: Long = 0L,
     val proxyUp: Long = 0L,
     val proxyDown: Long = 0L,
     val directUp: Long = 0L,

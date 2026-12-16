@@ -6,6 +6,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CountryLandmarkArtTest {
+    @Test
+    fun equivalentRegionsShareTheSameSceneKey() {
+        assertEquals("GB", panoramicSceneKey(" uk "))
+        assertEquals("WORLD", panoramicSceneKey(""))
+        assertEquals("WORLD", panoramicSceneKey("ZZ"))
+        ALL_PANORAMIC_SCENES.forEach { (region, scene) ->
+            assertEquals(scene.key, panoramicSceneKey(region))
+        }
+    }
+
 
     @Test
     fun allPanoramicSceneSvgPathsParseCleanly() {

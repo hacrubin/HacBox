@@ -23,6 +23,7 @@ import (
 var _ adapter.ConnectionTracker = (*TrafficTracker)(nil)
 
 type trackedConnection struct {
+	profileID   int64
 	id          string
 	network     string
 	source      string
@@ -43,9 +44,10 @@ type trackedConnection struct {
 }
 
 type TrafficTracker struct {
+	activeProfileID    int64
 	mu                 sync.RWMutex
 	active             map[string]*trackedConnection
-	pendingApp         map[string]*model.AppTrafficDelta
+	pendingApp         map[coreruntime.AppTrafficKey]*model.AppTrafficDelta
 	pendingDomain      map[string]*model.DomainTrafficDelta
 	closedProxyUpload  atomic.Int64
 	closedProxyDown    atomic.Int64
@@ -56,7 +58,7 @@ type TrafficTracker struct {
 func NewTrafficTracker() *TrafficTracker {
 	return &TrafficTracker{
 		active:        make(map[string]*trackedConnection),
-		pendingApp:    make(map[string]*model.AppTrafficDelta),
+		pendingApp:    make(map[coreruntime.AppTrafficKey]*model.AppTrafficDelta),
 		pendingDomain: make(map[string]*model.DomainTrafficDelta),
 	}
 }
@@ -111,6 +113,7 @@ func (t *TrafficTracker) newEntry(
 	closer io.Closer,
 ) *trackedConnection {
 	id, _ := uuid.NewV4()
+	profileID, direct := coreruntime.TrafficRoute(matchOutbound, metadata.Network, t.activeProfileID)
 	outboundTag := ""
 	if matchOutbound != nil {
 		outboundTag = matchOutbound.Tag()
@@ -137,7 +140,8 @@ func (t *TrafficTracker) newEntry(
 		domain:      domain,
 		protocol:    metadata.Protocol,
 		outbound:    outboundTag,
-		isDirect:    coreruntime.IsDirectOutbound(matchOutbound, metadata.Network),
+		isDirect:    direct,
+		profileID:   profileID,
 		rule:        ruleStr,
 		process:     processPath,
 		processName: processName,
@@ -179,13 +183,15 @@ func (t *TrafficTracker) recordEntryDeltaLocked(entry *trackedConnection) {
 	if key == "" && entry.process != "" {
 		key = filepath.Base(entry.process)
 	}
-	bucket, ok := t.pendingApp[key]
+	appKey := coreruntime.AppTrafficKey{App: key, ProfileID: entry.profileID}
+	bucket, ok := t.pendingApp[appKey]
 	if !ok {
 		bucket = &model.AppTrafficDelta{
+			ProfileID:   entry.profileID,
 			App:         key,
 			ProcessPath: entry.process,
 		}
-		t.pendingApp[key] = bucket
+		t.pendingApp[appKey] = bucket
 	} else if bucket.ProcessPath == "" && entry.process != "" {
 		bucket.ProcessPath = entry.process
 	}
@@ -247,7 +253,7 @@ func (t *TrafficTracker) DrainAppTrafficDeltas() []model.AppTrafficDelta {
 			out = append(out, *d)
 		}
 	}
-	t.pendingApp = make(map[string]*model.AppTrafficDelta)
+	t.pendingApp = make(map[coreruntime.AppTrafficKey]*model.AppTrafficDelta)
 	t.mu.Unlock()
 	return out
 }

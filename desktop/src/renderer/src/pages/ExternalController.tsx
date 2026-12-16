@@ -227,8 +227,19 @@ const ApiSection: React.FC<{
   const [draft, setDraft] = useState('')
   const [hostDraft, setHostDraft] = useState(defaultHost)
   const [visible, setVisible] = useState(false)
+  const [copied, setCopied] = useState(false)
   const [busyPort, setBusyPort] = useState<number>()
   const [unavailableHost, setUnavailableHost] = useState<string>()
+
+  React.useEffect(() => {
+    setCopied(false)
+  }, [editor, draft])
+
+  React.useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1600)
+    return () => window.clearTimeout(timer)
+  }, [copied])
 
   const control = settings.externalController
   const api = native ? control.native : control
@@ -266,7 +277,8 @@ const ApiSection: React.FC<{
   }
 
   const apply = async (
-    patch: Partial<ControllerEndpoint> & { host?: string; panelUrl?: string; dashboard?: boolean }
+    patch: Partial<ControllerEndpoint> & { host?: string; panelUrl?: string; dashboard?: boolean },
+    keepEditorOpen = false
   ): Promise<boolean> => {
     if (saving) return false
     const next = native
@@ -287,7 +299,7 @@ const ApiSection: React.FC<{
       return api[key as keyof typeof api] === value
     })
     if (unchanged) {
-      close()
+      if (!keepEditorOpen) close()
       return true
     }
     const { res } = await save(next)
@@ -310,13 +322,14 @@ const ApiSection: React.FC<{
       }
       return false
     }
-    close()
+    if (!keepEditorOpen) close()
     return true
   }
 
   const copy = async (value: string) => {
     try {
       await window.hacbox.writeClipboard(value)
+      if (editor === 'secret') setCopied(true)
       toast(strings.copied, 'success')
     } catch (err) {
       toast((err as Error).message, 'error')
@@ -532,13 +545,15 @@ const ApiSection: React.FC<{
                       size="sm"
                       variant="secondary"
                       disabled={!!error || saving}
+                      glyph={copied ? 'Check' : undefined}
                       onClick={() => {
                         const submittedSecret = draft
                         const shouldSave = secretDirty
                         const expectedPort = api.port
                         void (async () => {
                           if (shouldSave) {
-                            const ok = await apply({ secret: submittedSecret })
+                            // Keep the editor mounted until the clipboard write can show feedback.
+                            const ok = await apply({ secret: submittedSecret }, true)
                             if (!ok) return
                             const st = useAppStore.getState().status
                             if (st?.state !== 'RUNNING') {

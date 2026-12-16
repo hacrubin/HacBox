@@ -1028,6 +1028,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	cfg := model.DefaultProxyConfig()
 	cfg.Server = server
 	cfg.ServerPort = port
+	cfg.TCPOnly = subscription.SingBoxTCPOnly(ob["network"])
 	name := firstNonEmpty(strVal(ob["tag"]), fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port))
 
 	switch t {
@@ -1585,6 +1586,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*
 	cfg := model.DefaultProxyConfig()
 	cfg.Server = server
 	cfg.ServerPort = port
+	cfg.TCPOnly = subscription.ClashTCPOnly(m["udp"])
 	cfg.ServerDns, cfg.ServerDnsFallbacks = dnsCfg.Resolvers(server)
 	cfg.AllowInsecure = boolVal(m["skip-cert-verify"])
 	cfg.UtlsFingerprint = strVal(m["client-fingerprint"])

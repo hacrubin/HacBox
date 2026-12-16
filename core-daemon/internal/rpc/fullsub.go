@@ -305,7 +305,7 @@ func (s *Server) applyFullSubscriptionBody(
 			return 0, 0, 0, bundle.Warnings, true, err
 		}
 	}
-	added, err := candidate.ReplaceGroupProfiles(grp.ID, profiles)
+	added, remap, err := candidate.ReplaceGroupProfilesWithRemap(grp.ID, profiles)
 	if err != nil {
 		return 0, 0, 0, bundle.Warnings, true, err
 	}
@@ -372,7 +372,7 @@ func (s *Server) applyFullSubscriptionBody(
 			return 0, 0, 0, bundle.Warnings, true, err
 		}
 	}
-	if err := commit(); err != nil {
+	if err := s.commitSubscription(commit, remap); err != nil {
 		return 0, 0, 0, bundle.Warnings, true, err
 	}
 	return len(added), len(importedPGs), len(importedRules), bundle.Warnings, true, nil

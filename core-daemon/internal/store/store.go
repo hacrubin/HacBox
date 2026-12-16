@@ -907,6 +907,13 @@ func (s *Store) SaveProfile(p model.ProxyProfile) (model.ProxyProfile, error) {
 }
 
 func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, error) {
+	added, _, err := s.ReplaceGroupProfilesWithRemap(groupID, profiles)
+	return added, err
+}
+
+// ReplaceGroupProfilesWithRemap returns the same identity decisions used for
+// policy references. Staged callers publish them only after committing the view.
+func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, map[int64]int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
@@ -962,9 +969,9 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 	}
 	s.syncSelectedGroupToProfileLocked()
 	if err := s.commitLocked(prev); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return added, nil
+	return added, remap, nil
 }
 
 func profileCredFingerprint(c model.ProxyConfig) string {

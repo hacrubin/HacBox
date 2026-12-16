@@ -194,6 +194,50 @@ interface PolicyGroupDao {
 
 @Dao
 interface TrafficStatsDao {
+    @Query("SELECT * FROM node_traffic_daily WHERE dayKey >= :sinceDayKey ORDER BY dayKey ASC")
+    fun observeNodesSince(sinceDayKey: String): Flow<List<NodeTrafficDailyEntity>>
+
+    @Query(
+        "UPDATE node_traffic_daily SET uplinkBytes = uplinkBytes + :up, downlinkBytes = downlinkBytes + :down " +
+            "WHERE dayKey = :dayKey AND profileId = :profileId",
+    )
+    suspend fun addNodeIfExists(dayKey: String, profileId: Long, up: Long, down: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNodeIgnore(entity: NodeTrafficDailyEntity): Long
+
+    @Query("SELECT * FROM node_traffic_daily WHERE profileId IN (:ids)")
+    suspend fun getNodeHistory(ids: List<Long>): List<NodeTrafficDailyEntity>
+
+    @Query("DELETE FROM node_traffic_daily WHERE profileId IN (:ids)")
+    suspend fun deleteNodeHistory(ids: List<Long>)
+
+    // Called inside the profile replacement transaction. Only matched local
+    // IDs move, so removed nodes keep their history without inheriting a name.
+    suspend fun remapNodeHistory(remap: Map<Long, Long>) {
+        val moved = remap.filter { (old, new) -> old > 0L && new > 0L && old != new }
+        val chunks = moved.keys.chunked(900)
+        val rows = chunks.flatMap { getNodeHistory(it) }
+        if (rows.isEmpty()) return
+        chunks.forEach { deleteNodeHistory(it) }
+        rows.forEach { row ->
+            addNodeTraffic(row.dayKey, moved.getValue(row.profileId), row.uplinkBytes, row.downlinkBytes)
+        }
+    }
+
+    suspend fun addNodeTraffic(dayKey: String, profileId: Long, up: Long, down: Long) {
+        if (addNodeIfExists(dayKey, profileId, up, down) == 0) {
+            val inserted = insertNodeIgnore(NodeTrafficDailyEntity(dayKey, profileId, up, down))
+            if (inserted == -1L) addNodeIfExists(dayKey, profileId, up, down)
+        }
+    }
+
+    @Query("DELETE FROM node_traffic_daily WHERE dayKey < :cutoffDayKey")
+    suspend fun pruneNodesBefore(cutoffDayKey: String)
+
+    @Query("DELETE FROM node_traffic_daily")
+    suspend fun clearAllNodes()
+
     @Query("SELECT * FROM app_traffic_daily WHERE dayKey >= :sinceDayKey ORDER BY dayKey ASC")
     fun observeDailySince(sinceDayKey: String): Flow<List<AppTrafficDailyEntity>>
 
@@ -262,6 +306,10 @@ interface TrafficStatsDao {
                     addDailyIfExists(dayKey, pkg, pu, pd, du, dd)
                 }
             }
+            // Use the same deltas and transaction as the app and hourly totals.
+            if (d.profileId > 0L && (pu > 0L || pd > 0L)) {
+                addNodeTraffic(dayKey, d.profileId, pu, pd)
+            }
             hourPu += pu
             hourPd += pd
             hourDu += du
@@ -276,6 +324,7 @@ interface TrafficStatsDao {
             }
         }
         pruneDailyBefore(dailyCutoffDayKey)
+        pruneNodesBefore(dailyCutoffDayKey)
         pruneHourlyBefore(hourlyCutoffDayKey)
     }
 
@@ -352,6 +401,7 @@ interface TrafficStatsDao {
     @Transaction
     suspend fun clearAll() {
         clearAllDaily()
+        clearAllNodes()
         clearAllDomainDaily()
         clearAllHourly()
     }

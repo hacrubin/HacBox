@@ -95,7 +95,7 @@ fun PolicyGroupEditorScreen(
     allPolicyGroups: List<PolicyGroupDto>,
     subscriptionGroups: List<ProxyGroupEntity>,
     allProfiles: List<ProxyProfileEntity>,
-    allRules: List<RoutingRuleEntity> = emptyList(),
+    scopedRules: List<RoutingRuleEntity>,
     onSave: (PolicyGroupDto, Set<Long>) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -127,13 +127,10 @@ fun PolicyGroupEditorScreen(
     val scopedPolicyGroups = remember(allPolicyGroups, initial.originGroupId) {
         allPolicyGroups.filter { it.originGroupId == initial.originGroupId }
     }
-    val scopedRules = remember(allRules, initial.originGroupId) {
-        allRules.filter { it.originGroupId == initial.originGroupId }
-    }
     val isPrimaryGroup = remember(scopedPolicyGroups, initial.id, initial.tag) {
-        val firstVisible = scopedPolicyGroups.firstOrNull { !it.hidden } ?: return@remember false
-        (initial.id > 0L && firstVisible.id == initial.id) ||
-            (initial.tag.isNotBlank() && firstVisible.tag == initial.tag)
+        val primary = scopedPolicyGroups.firstOrNull() ?: return@remember false
+        (initial.id > 0L && primary.id == initial.id) ||
+            (initial.tag.isNotBlank() && primary.tag == initial.tag)
     }
     val selectedRuleIds = remember(initial, scopedRules, isPrimaryGroup) {
         val initTag = initial.tag.trim()

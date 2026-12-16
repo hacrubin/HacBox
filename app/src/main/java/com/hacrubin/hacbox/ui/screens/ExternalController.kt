@@ -389,9 +389,8 @@ private fun ApiSection(
         }
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(clip)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            Toast.makeText(context, strings.copiedToClipboard, Toast.LENGTH_SHORT).show()
-        }
+        // Some devices hide the system clipboard confirmation, even for addresses.
+        Toast.makeText(context, strings.copiedToClipboard, Toast.LENGTH_SHORT).show()
     }
 
     PrismDialog(

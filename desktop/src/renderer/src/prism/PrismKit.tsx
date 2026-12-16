@@ -994,7 +994,7 @@ export const PrismSelect: React.FC<{
 }
 
 export const PrismPopoverMenu: React.FC<{
-  trigger: React.ReactNode
+  trigger: React.ReactNode | ((open: boolean) => React.ReactNode)
   actions: { label: string; glyph?: HacGlyph; selected?: boolean; danger?: boolean; onClick: () => void }[]
 }> = ({ trigger, actions }) => {
   const [open, setOpen] = useState(false)
@@ -1033,7 +1033,7 @@ export const PrismPopoverMenu: React.FC<{
 
   return (
     <div ref={triggerRef} className="relative inline-block" onClick={(e) => e.stopPropagation()}>
-      <div onClick={toggleOpen}>{trigger}</div>
+      <div onClick={toggleOpen}>{typeof trigger === 'function' ? trigger(open && !closing) : trigger}</div>
       <PrismFluidMenuPortal
         anchorRef={triggerRef}
         open={open}

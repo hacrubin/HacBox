@@ -57,8 +57,13 @@ object CoreBridge {
         tunFd: Int,
         platform: AndroidPlatform,
         externalController: ExternalControllerSettings,
+        activeProfileId: Long,
+        profileNames: Map<String, String>,
     ): Result<Unit> = runCatching {
-        Libcore.startWithController(configJson, tunFd, platform, json.encodeToString(externalController))
+        Libcore.startWithProfiles(
+            configJson, tunFd, platform, json.encodeToString(externalController), activeProfileId,
+            if (externalController.enabled) json.encodeToString(profileNames) else "",
+        )
     }
 
     fun stop(): Result<Unit> = runCatching {

@@ -190,7 +190,7 @@ func CheckConfig(configJson string) error {
 
 // Start launches a sing-box instance. Pass tunFd < 0 for proxy-only mode (no TUN inbound).
 func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
-	return startWithController(configJson, tunFd, platform, controller.Settings{})
+	return startWithController(configJson, tunFd, platform, controller.Settings{}, controller.RuntimeProfiles{})
 }
 
 // StartWithController passes local listener settings separately from the
@@ -200,10 +200,25 @@ func StartWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	if err := json.Unmarshal([]byte(controllerJson), &external); err != nil {
 		return E.New("invalid external controller settings")
 	}
-	return startWithController(configJson, tunFd, platform, external)
+	return startWithController(configJson, tunFd, platform, external, controller.RuntimeProfiles{})
 }
 
-func startWithController(configJson string, tunFd int32, platform AndroidPlatform, external controller.Settings) error {
+// StartWithProfiles keeps the runtime tag map out of the shared configuration.
+func StartWithProfiles(configJson string, tunFd int32, platform AndroidPlatform, controllerJson string, activeID int64, namesJson string) error {
+	var external controller.Settings
+	if err := json.Unmarshal([]byte(controllerJson), &external); err != nil {
+		return E.New("invalid external controller settings")
+	}
+	profiles := controller.RuntimeProfiles{ActiveID: activeID}
+	if external.Enabled && namesJson != "" {
+		if err := json.Unmarshal([]byte(namesJson), &profiles.Names); err != nil {
+			return E.New("invalid outbound names")
+		}
+	}
+	return startWithController(configJson, tunFd, platform, external, profiles)
+}
+
+func startWithController(configJson string, tunFd int32, platform AndroidPlatform, external controller.Settings, profiles controller.RuntimeProfiles) error {
 	coreMu.Lock()
 	defer coreMu.Unlock()
 
@@ -246,6 +261,9 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 		return err
 	}
 	coreruntime.EnsureImplicitCacheFile(&opts)
+	if external.Enabled {
+		ctx = controller.WithProfileNames(ctx, opts, profiles.Names)
+	}
 
 	// Omit PlatformLogWriter from box.Options so sing-box does NOT spawn an unused duplicate
 	// trafficcontrol.Manager (1000 closed connection metadata cache).
@@ -269,6 +287,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	}
 
 	tracker := newTrafficTracker(activePlatform)
+	tracker.activeProfileID = profiles.ActiveID
 	instance.Router().AppendTracker(tracker)
 
 	if err := instance.Start(); err != nil {
@@ -279,7 +298,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 
 	instanceMu.Lock()
 	mainBox = instance
-	mainCtx = ctx
+	mainCtx = coreruntime.WithGroupProbeURLs(ctx, opts)
 	mainCancel = cancel
 	mainTracker = tracker
 	mainDirectIPv6Pool = directV6Pool

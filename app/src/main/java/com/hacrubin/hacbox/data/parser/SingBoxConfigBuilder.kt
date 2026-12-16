@@ -1041,6 +1041,14 @@ object SingBoxConfigBuilder {
         if (!domainResolverTag.isNullOrBlank()) {
             putDomainResolver("domain_resolver", domainResolverTag, domainResolverStrategy)
         }
+        if (c.tcpOnly) {
+            when (c.protocol) {
+                ProxyProtocol.VLESS, ProxyProtocol.VMESS, ProxyProtocol.SHADOWSOCKS,
+                ProxyProtocol.SHADOWSOCKSR, ProxyProtocol.TROJAN, ProxyProtocol.SOCKS5,
+                ProxyProtocol.HYSTERIA, ProxyProtocol.HYSTERIA2, ProxyProtocol.TUIC -> put("network", "tcp")
+                else -> Unit
+            }
+        }
         when (c.protocol) {
             ProxyProtocol.VLESS -> {
                 put("type", "vless")

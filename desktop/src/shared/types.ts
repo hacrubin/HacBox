@@ -39,6 +39,7 @@ export interface ProxyConfig {
   plugin?: string
   pluginOpts?: string
   ssUotVersion?: number
+  tcpOnly?: boolean
   transport?: string
   transportHeaders?: Record<string, string[]>
   httpMethod?: string
@@ -674,6 +675,7 @@ export interface TrafficStatsResponse {
   buckets: TrafficTimeBucket[]
   apps: AppTrafficRankItem[]
   domains?: DomainTrafficRankItem[]
+  nodes?: Record<string, { txBytes: number; rxBytes: number }>
 }
 
 export interface RuleSetEntry {

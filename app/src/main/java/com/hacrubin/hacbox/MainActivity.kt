@@ -65,7 +65,9 @@ import com.hacrubin.hacbox.data.parser.SubscriptionParser
 import com.hacrubin.hacbox.data.repo.DownloadPhase
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.UpdateNetwork
+import com.hacrubin.hacbox.data.repo.belongsToPolicyScope
 import com.hacrubin.hacbox.data.repo.isAppUpdateAvailable
+import com.hacrubin.hacbox.data.repo.resolveRoutingProfileId
 import com.hacrubin.hacbox.data.repo.validateCandidateConfig
 import com.hacrubin.hacbox.ui.components.FloatingGlassNavigationDock
 import com.hacrubin.hacbox.ui.components.GlassDockItem
@@ -297,32 +299,6 @@ private fun HacBoxRoot(
             policyGroups.filter { it.originGroupId == 0L }
         }
     }
-    val ruleCountByGroupTag: Map<String, Int> = remember(allRules, policyGroups, activeOriginGroupId) {
-        val scopedRules = if (activeOriginGroupId > 0L) {
-            val owned = allRules.filter { it.originGroupId == activeOriginGroupId }
-            if (owned.isNotEmpty()) owned else allRules.filter { it.originGroupId == 0L }
-        } else {
-            allRules.filter { it.originGroupId == 0L }
-        }
-        val primaryTag = policyGroups
-            .filter { it.originGroupId == activeOriginGroupId && !it.hidden }
-            .firstOrNull()?.tag.orEmpty()
-        val counts = LinkedHashMap<String, Int>()
-        scopedRules.forEach { r ->
-            if (!r.enabled) return@forEach
-            val ob = r.outbound.trim()
-            val tag = when {
-                ob.startsWith("pg:") -> ob.removePrefix("pg:").trim()
-                ob.equals("proxy", true) -> primaryTag
-                ob.equals("direct", true) || ob.equals("block", true) || ob.startsWith("node:") -> ""
-                else -> ob
-            }
-            if (tag.isNotEmpty()) {
-                counts[tag] = (counts[tag] ?: 0) + 1
-            }
-        }
-        counts
-    }
     val coreStateRoot by app.coreController.coreState.collectAsStateWithLifecycle()
     val activeControllerStatusRoot by app.coreController.activeControllerStatus.collectAsStateWithLifecycle()
     val updateSnapshotRoot by app.updates.state.collectAsStateWithLifecycle()
@@ -526,6 +502,47 @@ private fun HacBoxRoot(
             groups.any { it.id == activeGroupId } -> activeGroupId
             else -> groups.firstOrNull()?.id ?: -1L
         }
+    }
+    val viewingGroup = groups.firstOrNull { it.id == effectiveViewingGroupId }
+    val viewingFullConfig = viewingGroup?.importMode.equals("FULL_CONFIG", ignoreCase = true)
+    val bindingProfileId = resolveRoutingProfileId(
+        routingProfiles,
+        viewingGroup?.routingProfileId,
+        settings.activeRoutingProfileId,
+    )
+    val bindingOriginId = remember(allRules, viewingFullConfig, effectiveViewingGroupId) {
+        if (viewingFullConfig && allRules.any { it.originGroupId == effectiveViewingGroupId }) {
+            effectiveViewingGroupId
+        } else {
+            0L
+        }
+    }
+    val bindingRules = remember(allRules, bindingOriginId, bindingProfileId) {
+        allRules.filter { it.belongsToPolicyScope(bindingOriginId, bindingProfileId) }
+    }
+    val ruleCountByGroupTag = remember(bindingRules, policyGroups, viewingFullConfig, effectiveViewingGroupId, bindingOriginId) {
+        val groupOrigin = if (viewingFullConfig && policyGroups.any { it.originGroupId == effectiveViewingGroupId }) {
+            effectiveViewingGroupId
+        } else {
+            0L
+        }
+        if (groupOrigin != bindingOriginId) return@remember emptyMap<String, Int>()
+        val primaryTag = policyGroups.firstOrNull { it.originGroupId == groupOrigin }?.tag.orEmpty()
+        val counts = LinkedHashMap<String, Int>()
+        bindingRules.forEach { r ->
+            if (!r.enabled) return@forEach
+            val ob = r.outbound.trim()
+            val tag = when {
+                ob.startsWith("pg:") -> ob.removePrefix("pg:").trim()
+                ob.equals("proxy", true) -> primaryTag
+                ob.equals("direct", true) || ob.equals("block", true) || ob.startsWith("node:") -> ""
+                else -> ob
+            }
+            if (tag.isNotEmpty()) {
+                counts[tag] = (counts[tag] ?: 0) + 1
+            }
+        }
+        counts
     }
     val nodeCountByGroup = remember(allProfiles) {
         allProfiles.groupingBy { it.groupId }.eachCount()
@@ -1869,7 +1886,7 @@ private fun HacBoxRoot(
                                 allPolicyGroups = policyGroups,
                                 subscriptionGroups = groups,
                                 allProfiles = allProfiles,
-                                allRules = allRules,
+                                scopedRules = if (initialDto.originGroupId == bindingOriginId) bindingRules else emptyList(),
                                 onSave = { dto, boundRuleIds ->
                                     scope.launch {
                                         val check = app.coreController.validatePolicyGroupEdit(context, dto)
@@ -1877,7 +1894,9 @@ private fun HacBoxRoot(
                                             snackbarHostState.showSnackbar(check.exceptionOrNull()?.message ?: "Invalid policy group")
                                             return@launch
                                         }
-                                        val res = app.repository.savePolicyGroup(dto, boundRuleIds)
+                                        val res = app.repository.savePolicyGroup(
+                                            dto, boundRuleIds, bindingOriginId, bindingProfileId,
+                                        )
                                         if (res.isSuccess) {
                                             app.coreController.reloadIfRunning(context)
                                             navController.popBackStack()

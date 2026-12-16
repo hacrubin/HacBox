@@ -107,15 +107,12 @@ export interface DesktopDashboardViewProps {
   onOpenLocalProxy: () => void
 }
 
-function resolveCountryCode(
-  egressIp: EgressIpInfo | null,
-  selectedProfile: ProxyProfile | null,
-  isDirectMode: boolean
-): string {
-  const live = (egressIp?.countryCode || '').trim().toUpperCase()
+function resolveCountryCode(p: DesktopDashboardViewProps): string {
+  const live = (p.egressIp?.countryCode || '').trim().toUpperCase()
   if (live.length === 2) return live
-  if (!isDirectMode) return inferCountryCodeFromNodeName(selectedProfile?.name)
-  return ''
+  if (p.isDirectMode) return ''
+  const exitName = p.isPolicyMode ? p.activePolicyGroup?.resolvedName : undefined
+  return inferCountryCodeFromNodeName(exitName || p.selectedProfile?.name)
 }
 
 function latencyColor(ms: number, testing: boolean): string {
@@ -175,7 +172,7 @@ function resolveActiveHeadline(p: DesktopDashboardViewProps) {
 // =================================================================================================
 
 export const DesktopLandmarkBody: React.FC<DesktopDashboardViewProps> = (p) => {
-  const countryCode = resolveCountryCode(p.egressIp, p.selectedProfile, p.isDirectMode)
+  const countryCode = resolveCountryCode(p)
   const { headlineTitle, protocolShort, activeLatency, isTesting, canSwitchGroup } = resolveActiveHeadline(p)
   const totalSession = p.stats.downlinkTotal + p.stats.uplinkTotal
 
@@ -455,7 +452,7 @@ export const DesktopLandmarkBody: React.FC<DesktopDashboardViewProps> = (p) => {
 // =================================================================================================
 
 export const DesktopFocusBody: React.FC<DesktopDashboardViewProps> = (p) => {
-  const countryCode = resolveCountryCode(p.egressIp, p.selectedProfile, p.isDirectMode)
+  const countryCode = resolveCountryCode(p)
   const { headlineTitle, activeLatency, isTesting, canSwitchGroup } = resolveActiveHeadline(p)
   const totalSession = p.stats.downlinkTotal + p.stats.uplinkTotal
 

@@ -15,10 +15,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
+	"github.com/hacrubin/hacbox/core-shared/topology"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing-mux"
+	"github.com/sagernet/sing-snell"
+	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
@@ -82,20 +88,37 @@ func ResolveProxyDialer(instance *box.Box, preferredTag string) N.Dialer {
 
 // IsDirectOutbound reports whether matchOutbound resolves to "direct" (even through nested groups).
 func IsDirectOutbound(matchOutbound adapter.Outbound, network string) bool {
-	if matchOutbound == nil {
-		return false
+	_, direct := TrafficRoute(matchOutbound, network, 0)
+	return direct
+}
+
+// TrafficRoute captures the leaf once when the flow is opened. A later selector
+// change must not reattribute bytes already carried by an existing connection.
+func TrafficRoute(outbound adapter.Outbound, network string, activeID int64) (int64, bool) {
+	if outbound == nil {
+		return 0, false
 	}
-	tag := matchOutbound.Tag()
+	network = N.NetworkName(network)
+	if network == "" {
+		network = N.NetworkTCP
+	}
+	tag := group.RealTag(outbound, network)
 	if strings.EqualFold(tag, "direct") {
-		return true
+		return 0, true
 	}
-	if _, isGroup := matchOutbound.(adapter.OutboundGroup); isGroup {
-		if netName := N.NetworkName(network); netName != "" {
-			return strings.EqualFold(group.RealTag(matchOutbound, netName), "direct")
-		}
-		return strings.EqualFold(group.RealTag(matchOutbound, N.NetworkTCP), "direct")
+	if tag == "proxy" && activeID > 0 {
+		return activeID, false
 	}
-	return false
+	if id, ok := topology.ParseProfileIDFromTag(tag); ok {
+		return id, false
+	}
+	return 0, false
+}
+
+// AppTrafficKey keeps simultaneous connections from one app to different exits separate.
+type AppTrafficKey struct {
+	App       string
+	ProfileID int64
 }
 
 // SelectOutbound switches a live selector group to targetTag with zero core restart.
@@ -278,9 +301,6 @@ func probeDialerBounded(parentCtx context.Context, boxCtx context.Context, testU
 	}
 }
 
-// compactURLTest performs a single-packet-ClientHello URLTest probe (classic X25519/P-256/P-384
-// curves instead of Go 1.24+ X25519MLKEM768 ~1750B ClientHello that exceeds 1460B TCP MSS and
-// stalls on PMTU/NAT/middlebox-constrained Wi-Fi or cellular paths).
 // WaitForEndpoint waits for OpenConnect's asynchronous login before a cold-start probe.
 // It unwraps nested policy groups and, when managers are available in ctx, also follows detour dependencies.
 func WaitForEndpoint(ctx context.Context, dialer N.Dialer) error {
@@ -400,6 +420,9 @@ func collectOpenConnectEndpoints(
 	return endpoints
 }
 
+// compactURLTest performs a single-packet-ClientHello URLTest probe (classic X25519/P-256/P-384
+// curves instead of Go 1.24+ X25519MLKEM768 ~1750B ClientHello that exceeds 1460B TCP MSS and
+// stalls on PMTU/NAT/middlebox-constrained Wi-Fi or cellular paths).
 func compactURLTest(ctx context.Context, boxCtx context.Context, rawURL string, dialer N.Dialer) (uint16, error) {
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
@@ -409,66 +432,94 @@ func compactURLTest(ctx context.Context, boxCtx context.Context, rawURL string, 
 		parsedURL.Scheme = "http"
 		rawURL = parsedURL.String()
 	}
+	if parsedURL.Hostname() == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+		return 0, errors.New("invalid HTTP probe URL")
+	}
 	tlsCtx := boxCtx
 	if tlsCtx == nil {
 		tlsCtx = ctx
 	}
-	tr := &http.Transport{
-		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			if err := WaitForEndpointWithManagers(
-				dialCtx,
-				dialer,
-				service.FromContext[adapter.OutboundManager](tlsCtx),
-				service.FromContext[adapter.EndpointManager](tlsCtx),
-			); err != nil {
-				return nil, err
-			}
-			return dialer.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
-		},
-		TLSClientConfig: &tls.Config{
-			Time:             ntp.TimeFuncFromContext(tlsCtx),
-			RootCAs:          adapter.RootPoolFromContext(tlsCtx),
-			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
-		},
-		DisableKeepAlives:     true,
-		DisableCompression:    true,
-		ForceAttemptHTTP2:     false,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 6 * time.Second,
+	if err := WaitForEndpointWithManagers(ctx, dialer,
+		service.FromContext[adapter.OutboundManager](tlsCtx),
+		service.FromContext[adapter.EndpointManager](tlsCtx),
+	); err != nil {
+		return 0, err
 	}
-	defer tr.CloseIdleConnections()
+	port := parsedURL.Port()
+	if port == "" {
+		port = "80"
+		if parsedURL.Scheme == "https" {
+			port = "443"
+		}
+	}
+	target := M.ParseSocksaddrHostPortStr(parsedURL.Hostname(), port)
+	// Match sing-box URLTest timing for live nodes. A multiplexed outbound
+	// needs a warm session, and a lazy handshake starts at the first write.
+	probe := func(ctx context.Context, method string) (int, time.Duration, error) {
+		req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+		if err != nil {
+			return 0, 0, err
+		}
+		start := time.Now()
+		conn, err := dialer.DialContext(ctx, N.NetworkTCP, target)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer conn.Close()
+		if N.NeedHandshakeForWrite(conn) {
+			start = time.Now()
+		}
+		tr := &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return conn, nil
+			},
+			TLSClientConfig: &tls.Config{
+				Time:             ntp.TimeFuncFromContext(tlsCtx),
+				RootCAs:          adapter.RootPoolFromContext(tlsCtx),
+				CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
+			},
+			DisableKeepAlives:     true,
+			DisableCompression:    true,
+			ForceAttemptHTTP2:     false,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 6 * time.Second,
+		}
+		defer tr.CloseIdleConnections()
 
-	client := &http.Client{
-		Transport: tr,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("User-Agent", "curl/8.0")
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	if resp != nil && resp.Body != nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		client := &http.Client{
+			Transport: tr,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		resp, err := client.Do(req)
+		elapsed := time.Since(start)
+		if err != nil {
+			return 0, 0, err
+		}
 		_ = resp.Body.Close()
+		return resp.StatusCode, elapsed, nil
 	}
-	if !ProbeStatusOK(req.URL.Path, resp.StatusCode) {
-		return 0, fmt.Errorf("HTTP response: unexpected status %d", resp.StatusCode)
+	if ob, ok := common.Cast[adapter.OutboundWithMultiplex](dialer); ok && ob.MultiplexEnabled() {
+		warm := adapter.ContextWithKeepSession(ctx)
+		warm = mux.ContextWithKeepSession(warm)
+		warm = withQUICProbeSession(warm)
+		warm = snell.ContextWithKeepSession(warm)
+		if _, _, err := probe(warm, http.MethodHead); err != nil {
+			return 0, err
+		}
 	}
-	ms := int(time.Since(start) / time.Millisecond)
-	if ms < 1 {
-		ms = 1
+	status, elapsed, err := probe(ctx, http.MethodHead)
+	if err == nil && (status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
+		status, elapsed, err = probe(ctx, http.MethodGet)
 	}
-	if ms > 65535 {
-		ms = 65535
+	if err != nil {
+		return 0, err
 	}
-	return uint16(ms), nil
+	if !ProbeStatusOK(parsedURL.Path, status) {
+		return 0, fmt.Errorf("HTTP response: unexpected status %d", status)
+	}
+	return uint16(min(max(elapsed.Milliseconds(), 1), 65535)), nil
 }
 
 // SetOutboundDelay synchronizes an externally measured latency (e.g. standalone single-node or
@@ -550,6 +601,30 @@ func TestSingleOutbound(
 	return ms, true, nil
 }
 
+type groupProbeURLsKey struct{}
+
+// WithGroupProbeURLs captures the effective URLs after config overrides. The
+// Clash API tests automatic groups against their own URL, even inside selectors.
+func WithGroupProbeURLs(ctx context.Context, opts option.Options) context.Context {
+	urls := make(map[string]string)
+	for _, ob := range opts.Outbounds {
+		var link string
+		switch options := ob.Options.(type) {
+		case *option.URLTestOutboundOptions:
+			link = options.URL
+		case *outboundgroup.FallbackOutboundOptions:
+			link = options.URL
+		default:
+			continue
+		}
+		if link = strings.TrimSpace(link); link == "" {
+			link = "https://www.gstatic.com/generate_204"
+		}
+		urls[ob.Tag] = link
+	}
+	return context.WithValue(ctx, groupProbeURLsKey{}, urls)
+}
+
 // TestGroup probes all non-builtin candidates of groupTag through the live running instance,
 // updates sing-box's shared HistoryStorage, triggers PerformUpdateCheck on urltest/fallback
 // groups, and returns tag -> delayMs (0 = failed/timeout).
@@ -598,47 +673,52 @@ func TestGroupWithOptions(
 	if timeoutMs < 1000 {
 		timeoutMs = 1000
 	}
-	if concurrency <= 0 {
-		concurrency = 24
-	}
-	if concurrency > 64 {
-		concurrency = 64
+	// Live probes share the user's connection. Match sing-box's ten-probe
+	// ceiling and respect smaller configured batches on constrained links.
+	if concurrency <= 0 || concurrency > 10 {
+		concurrency = 10
 	}
 	if strings.TrimSpace(testURL) == "" {
 		testURL = "https://www.google.com/generate_204"
 	}
 
 	var history *urltest.HistoryStorage
+	var groupURLs map[string]string
 	if boxCtx != nil {
 		history = service.PtrFromContext[urltest.HistoryStorage](boxCtx)
+		groupURLs, _ = boxCtx.Value(groupProbeURLsKey{}).(map[string]string)
 	}
 
 	// Collect unique leaf outbounds & WireGuard endpoints reachable from this group (skipping direct/block)
 	type probeLeaf struct {
 		tag    string
+		url    string
 		dialer N.Dialer
 	}
 	leaves := make([]probeLeaf, 0)
 	seen := make(map[string]bool)
 	em := instance.Endpoint()
-	var collect func(g adapter.OutboundGroup)
-	collect = func(g adapter.OutboundGroup) {
+	var collect func(g adapter.OutboundGroup, link string)
+	collect = func(g adapter.OutboundGroup, link string) {
 		if seen["g:"+g.Tag()] {
 			return
 		}
 		seen["g:"+g.Tag()] = true
+		if configured := groupURLs[g.Tag()]; configured != "" {
+			link = configured
+		}
 		for _, memberTag := range g.All() {
 			if strings.EqualFold(memberTag, "direct") || strings.EqualFold(memberTag, "block") {
 				continue
 			}
 			if mOb, loaded := om.Outbound(memberTag); loaded && mOb != nil {
 				if sub, isGroup := mOb.(adapter.OutboundGroup); isGroup {
-					collect(sub)
+					collect(sub, link)
 					continue
 				}
 				if !seen["o:"+memberTag] {
 					seen["o:"+memberTag] = true
-					leaves = append(leaves, probeLeaf{tag: mOb.Tag(), dialer: mOb})
+					leaves = append(leaves, probeLeaf{tag: mOb.Tag(), url: link, dialer: mOb})
 				}
 				continue
 			}
@@ -646,13 +726,13 @@ func TestGroupWithOptions(
 				if ep, loaded := em.Get(memberTag); loaded && ep != nil {
 					if d, ok := ep.(N.Dialer); ok {
 						seen["o:"+memberTag] = true
-						leaves = append(leaves, probeLeaf{tag: memberTag, dialer: d})
+						leaves = append(leaves, probeLeaf{tag: memberTag, url: link, dialer: d})
 					}
 				}
 			}
 		}
 	}
-	collect(og)
+	collect(og, testURL)
 
 	results := make(map[string]int, len(leaves))
 	var mu sync.Mutex
@@ -675,7 +755,7 @@ func TestGroupWithOptions(
 			case <-parentCtx.Done():
 				return
 			}
-			delay, err := probeDialerBounded(parentCtx, boxCtx, testURL, leaf.dialer, perTimeout)
+			delay, err := probeDialerBounded(parentCtx, boxCtx, leaf.url, leaf.dialer, perTimeout)
 			ms := 0
 			if err == nil && delay > 0 {
 				ms = int(delay)

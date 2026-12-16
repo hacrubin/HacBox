@@ -1381,7 +1381,12 @@ object SubscriptionParser {
             )
             else -> return null
         }
-        return ParsedProxy(name = tag, config = config)
+        val network = when (val value = ob["network"]) {
+            is JsonArray -> value.singleOrNull()
+            else -> value
+        }
+        val tcpOnly = (network as? JsonPrimitive)?.contentOrNull.equals("tcp", ignoreCase = true)
+        return ParsedProxy(name = tag, config = config.copy(tcpOnly = tcpOnly))
     }
 
     private fun parseWireGuardConf(conf: String, fallbackName: String): List<ParsedProxy> {
@@ -2833,9 +2838,10 @@ object SubscriptionParser {
         val matchedServerDns = resolveClashProxyServerDns(config.server, clashDns)
         return ParsedProxy(
             name = name,
-            config = if (matchedServerDns.isEmpty()) config else config.copy(
-                serverDns = matchedServerDns.first(),
-                serverDnsFallbacks = matchedServerDns.drop(1),
+            config = config.copy(
+                tcpOnly = !asBool(m["udp"], default = true),
+                serverDns = matchedServerDns.firstOrNull() ?: config.serverDns,
+                serverDnsFallbacks = if (matchedServerDns.isEmpty()) config.serverDnsFallbacks else matchedServerDns.drop(1),
             ),
         )
     }

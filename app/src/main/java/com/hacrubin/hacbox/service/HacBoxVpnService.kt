@@ -52,6 +52,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -195,6 +196,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private var cachedStopPendingIntent: PendingIntent? = null
     private data class LastGoodRuntime(
         val singBoxJson: String,
+        val profileNames: Map<String, String>,
         val activeController: ExternalControllerSettings,
         val assetsReady: Boolean,
         val desiredSelections: Map<String, String>,
@@ -574,6 +576,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             underlyingIpv6Available,
         )
 
+        val profileNames = mutableMapOf<String, String>()
+        var compiledProfileIds: Collection<Long> = emptyList()
+        if (effectiveSettings.externalController.enabled && !usePolicyGroups && profile != null) {
+            profileNames["proxy"] = profile.name
+        }
         var desiredSelections: Map<String, String> = emptyMap()
         var primaryTag = "proxy"
         val baseSingBoxJson = try {
@@ -617,6 +624,13 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     return
                 }
                 val compiled = compiledRes.getOrThrow()
+                compiledProfileIds = compiled.tagToProfileId.values
+                if (effectiveSettings.externalController.enabled) {
+                    val byId = rawProfiles.associateBy { it.id }
+                    compiled.tagToProfileId.forEach { (tag, id) ->
+                        byId[id]?.let { profileNames[tag] = it.name }
+                    }
+                }
                 desiredSelections = compiled.desiredSelections
                 primaryTag = compiled.primaryTag.ifBlank { "proxy" }
                 compiled.warnings.forEach { w -> CoreBridge.appendLog(3, "topology warning: $w") }
@@ -697,7 +711,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
         isCoreDevicePaused.set(false)
-        monitorJob?.cancel()
+        // Drain the previous monitor before replacing its tracker and ID mapping.
+        monitorJob?.cancelAndJoin()
+        monitorJob = null
         CoreBridge.stop()
         runCatching { tunPfd?.close() }
         tunPfd = null
@@ -755,7 +771,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
         var activeController = initialController
         var controllerWarning: String? = null
-        var startRes = CoreBridge.start(singBoxJson, tunFd, this, activeController)
+        var startRes = CoreBridge.start(singBoxJson, tunFd, this, activeController, activeProfileId, profileNames)
         if (startRes.isFailure && activeController.hasAnyEnabled) {
             val firstMsg = startRes.exceptionOrNull()?.message.orEmpty()
             val fallbacks = ExternalControllerSettings.buildFallbackPlan(activeController, firstMsg)
@@ -764,7 +780,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     3,
                     "external controller start failed ($firstMsg); retrying with clash=${candidate.enabled}, native=${candidate.native.enabled}",
                 )
-                val retryRes = CoreBridge.start(singBoxJson, tunFd, this, candidate)
+                val retryRes = CoreBridge.start(singBoxJson, tunFd, this, candidate, activeProfileId, profileNames)
                 if (retryRes.isSuccess) {
                     activeController = candidate
                     controllerWarning = when {
@@ -812,6 +828,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val nativeDashLive = activeController.native.enabled && activeController.native.dashboard && assetsReady
         lastGoodRuntime = LastGoodRuntime(
             singBoxJson = singBoxJson,
+            profileNames = profileNames,
             activeController = activeController,
             assetsReady = assetsReady,
             desiredSelections = desiredSelections,
@@ -836,6 +853,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             warning = controllerWarning,
         )
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
+        repo.beginTrafficSession(activeProfileId, compiledProfileIds)
         controller.onServiceStarted(activeProfileId, sessionTitle, activeCtrlStatus)
         controllerWarning?.let { controller.onServiceError(it) }
         controller.refreshRuntimeGroups()
@@ -961,7 +979,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             initialSnapshot?.handle ?: 0L,
             initialSnapshot?.dnsServers?.joinToString(",").orEmpty(),
         )
-        val restoreRes = CoreBridge.start(lastGood.singBoxJson, rollbackTunFd, this, lastGood.activeController)
+        val restoreRes = CoreBridge.start(
+            lastGood.singBoxJson, rollbackTunFd, this, lastGood.activeController,
+            lastGood.activeProfileId, lastGood.profileNames,
+        )
         if (restoreRes.isFailure) {
             return false
         }
@@ -1097,7 +1118,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             var pendingProfileUp = 0L
             var pendingProfileDown = 0L
             var appDrainTickCount = 0
-            val pendingAppMap = LinkedHashMap<String, LongArray>() // [pu, pd, du, dd]
+            val pendingAppMap = LinkedHashMap<Pair<String, Long>, LongArray>() // [pu, pd, du, dd]
             val pendingDomainMap = LinkedHashMap<String, LongArray>() // [pu, pd, du, dd]
 
             fun bufferAppDeltas(deltas: List<com.hacrubin.hacbox.data.model.AppTrafficDelta>) {
@@ -1107,7 +1128,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     val du = d.directUp.coerceAtLeast(0L)
                     val dd = d.directDown.coerceAtLeast(0L)
                     if (pu == 0L && pd == 0L && du == 0L && dd == 0L) continue
-                    val acc = pendingAppMap.getOrPut(d.app.trim()) { LongArray(4) }
+                    val acc = pendingAppMap.getOrPut(d.app.trim() to d.profileId) { LongArray(4) }
                     acc[0] += pu
                     acc[1] += pd
                     acc[2] += du
@@ -1144,7 +1165,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     if (pendingAppMap.isNotEmpty()) {
                         val snapshot = pendingAppMap.entries.map { (appKey, arr) ->
                             com.hacrubin.hacbox.data.model.AppTrafficDelta(
-                                app = appKey,
+                                app = appKey.first,
+                                profileId = appKey.second,
                                 proxyUp = arr[0],
                                 proxyDown = arr[1],
                                 directUp = arr[2],
@@ -1440,12 +1462,12 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         stopCoreAndSelfLocked()
     }
 
-    private fun stopCoreAndSelfLocked() {
+    private suspend fun stopCoreAndSelfLocked() {
         unregisterNetworkCallback()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
         isCoreDevicePaused.set(false)
-        monitorJob?.cancel()
+        monitorJob?.cancelAndJoin()
         monitorJob = null
         lastGoodRuntime = null
         val stopResetGen = app.coreController.appTrafficResetGen.get()
@@ -1454,7 +1476,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         if ((finalAppDeltas.isNotEmpty() || finalDomainDeltas.isNotEmpty()) &&
             !app.coreController.consumeAppTrafficClearRequest()
         ) {
-            serviceScope.launch(NonCancellable) {
+            withContext(NonCancellable) {
                 app.coreController.trafficDbMutex.withLock {
                     if (app.coreController.appTrafficResetGen.get() != stopResetGen ||
                         app.coreController.consumeAppTrafficClearRequest()

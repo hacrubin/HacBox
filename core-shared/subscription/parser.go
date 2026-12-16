@@ -1614,6 +1614,23 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 	return bundle, len(bundle.Proxies) > 0
 }
 
+// Clash's "network" describes the transport. Only an explicit udp: false
+// restricts the payload. Omitted flags retain the core's protocol defaults.
+func ClashTCPOnly(value any) bool {
+	switch strings.ToLower(strings.TrimSpace(fmt.Sprint(value))) {
+	case "false", "0", "off", "no":
+		return true
+	}
+	return false
+}
+
+func SingBoxTCPOnly(value any) bool {
+	if list, ok := value.([]any); ok && len(list) == 1 {
+		value = list[0]
+	}
+	return strings.EqualFold(strings.TrimSpace(strVal(value)), "tcp")
+}
+
 func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool) {
 	t := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
 	name := strings.TrimSpace(strVal(m["name"]))
@@ -1637,6 +1654,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		UdpRelayMode:      "native",
 		WgLocalAddresses:  []string{"10.0.0.2/32"},
 		WgMtu:             1280,
+		TCPOnly:           ClashTCPOnly(m["udp"]),
 		AllowInsecure:     boolVal(m["skip-cert-verify"]),
 		UtlsFingerprint:   strVal(m["client-fingerprint"]),
 		Alpn:              anyToStringSlice(m["alpn"]),
@@ -2166,6 +2184,7 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		UdpRelayMode:      "native",
 		WgLocalAddresses:  []string{"10.0.0.2/32"},
 		WgMtu:             1280,
+		TCPOnly:           SingBoxTCPOnly(ob["network"]),
 	}
 
 	switch t {

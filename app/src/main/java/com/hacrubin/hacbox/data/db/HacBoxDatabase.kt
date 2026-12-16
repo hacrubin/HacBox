@@ -14,12 +14,13 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RoutingRuleEntity::class,
         PolicyGroupEntity::class,
         AppTrafficDailyEntity::class,
+        NodeTrafficDailyEntity::class,
         DomainTrafficDailyEntity::class,
         TrafficHourlyEntity::class,
         RoutingProfileEntity::class,
         CustomRuleSetEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class HacBoxDatabase : RoomDatabase() {
@@ -122,12 +123,29 @@ abstract class HacBoxDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Profile totals predate daily tracking and cannot be assigned to a date.
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `node_traffic_daily` (
+                        `dayKey` TEXT NOT NULL,
+                        `profileId` INTEGER NOT NULL,
+                        `uplinkBytes` INTEGER NOT NULL,
+                        `downlinkBytes` INTEGER NOT NULL,
+                        PRIMARY KEY(`dayKey`, `profileId`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun build(context: Context): HacBoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             HacBoxDatabase::class.java,
             "hacbox.db",
         )
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .fallbackToDestructiveMigration()
             .build()
     }

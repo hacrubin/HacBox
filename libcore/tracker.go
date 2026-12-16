@@ -25,6 +25,7 @@ import (
 var _ adapter.ConnectionTracker = (*trafficTracker)(nil)
 
 type trackedConnection struct {
+	profileID    int64
 	id           string
 	network      string
 	source       string
@@ -50,6 +51,7 @@ type trackedConnection struct {
 }
 
 type AppTrafficDelta struct {
+	ProfileID  int64  `json:"profileId,omitempty"`
 	App        string `json:"app"`
 	ProxyUp    int64  `json:"proxyUp"`
 	ProxyDown  int64  `json:"proxyDown"`
@@ -111,10 +113,11 @@ type ConnectionSnapshot struct {
 }
 
 type trafficTracker struct {
+	activeProfileID    int64
 	android            AndroidPlatform
 	mu                 sync.RWMutex
 	active             map[string]*trackedConnection
-	pendingApp         map[string]*AppTrafficDelta
+	pendingApp         map[coreruntime.AppTrafficKey]*AppTrafficDelta
 	pendingDomain      map[string]*DomainTrafficDelta
 	nextID             atomic.Uint64
 	closedProxyUpload  atomic.Int64
@@ -127,7 +130,7 @@ func newTrafficTracker(android AndroidPlatform) *trafficTracker {
 	return &trafficTracker{
 		android:       android,
 		active:        make(map[string]*trackedConnection),
-		pendingApp:    make(map[string]*AppTrafficDelta),
+		pendingApp:    make(map[coreruntime.AppTrafficKey]*AppTrafficDelta),
 		pendingDomain: make(map[string]*DomainTrafficDelta),
 	}
 }
@@ -140,6 +143,7 @@ func (t *trafficTracker) buildEntry(metadata adapter.InboundContext, matchedRule
 
 func (t *trafficTracker) newEntry(metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound, up, down *atomic.Int64, closer io.Closer) *trackedConnection {
 	id := strconv.FormatUint(t.nextID.Add(1), 36)
+	profileID, direct := coreruntime.TrafficRoute(matchOutbound, metadata.Network, t.activeProfileID)
 	outboundTag := ""
 	if matchOutbound != nil {
 		outboundTag = matchOutbound.Tag()
@@ -178,7 +182,8 @@ func (t *trafficTracker) newEntry(metadata adapter.InboundContext, matchedRule a
 		domain:       domain,
 		protocol:     metadata.Protocol,
 		outbound:     outboundTag,
-		isDirect:     coreruntime.IsDirectOutbound(matchOutbound, metadata.Network),
+		isDirect:     direct,
+		profileID:    profileID,
 		rule:         ruleStr,
 		process:      process,
 		srcAddr:      srcAddr,
@@ -219,10 +224,11 @@ func (t *trafficTracker) recordEntryDeltaLocked(entry *trackedConnection) {
 		return
 	}
 	key := entry.process
-	bucket, ok := t.pendingApp[key]
+	appKey := coreruntime.AppTrafficKey{App: key, ProfileID: entry.profileID}
+	bucket, ok := t.pendingApp[appKey]
 	if !ok {
-		bucket = &AppTrafficDelta{App: key}
-		t.pendingApp[key] = bucket
+		bucket = &AppTrafficDelta{App: key, ProfileID: entry.profileID}
+		t.pendingApp[appKey] = bucket
 	}
 	if entry.isDirect || isDirectOutbound(entry.outbound) {
 		bucket.DirectUp += upDelta
@@ -427,7 +433,7 @@ func (t *trafficTracker) DrainAppTrafficJson() string {
 			out = append(out, *d)
 		}
 	}
-	t.pendingApp = make(map[string]*AppTrafficDelta)
+	t.pendingApp = make(map[coreruntime.AppTrafficKey]*AppTrafficDelta)
 	t.mu.Unlock()
 	if len(out) == 0 {
 		return "[]"
@@ -651,9 +657,9 @@ func (c *trackedConn) Close() error {
 	return c.ExtendedConn.Close()
 }
 
-func (c *trackedConn) Upstream() any            { return c.ExtendedConn }
-func (c *trackedConn) ReaderReplaceable() bool  { return true }
-func (c *trackedConn) WriterReplaceable() bool  { return true }
+func (c *trackedConn) Upstream() any           { return c.ExtendedConn }
+func (c *trackedConn) ReaderReplaceable() bool { return true }
+func (c *trackedConn) WriterReplaceable() bool { return true }
 
 type trackedPacketConn struct {
 	N.PacketConn

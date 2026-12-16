@@ -67,9 +67,13 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
   const strings = resolveStrings(settings?.language || 'ZH_CN')
   const stripEmojis = settings?.stripGroupEmojis !== false
 
-  const [range, setRange] = useState<TrafficRange>('day')
+  const [requestedRange, setRange] = useState<TrafficRange>('day')
   const [rankTab, setRankTab] = useState<RankTab>('apps')
   const [data, setData] = useState<TrafficStatsResponse | null>(null)
+  const [revision, setRevision] = useState(0)
+  // Keep the previous totals, labels and chart together until the next snapshot arrives.
+  const range = data?.range ?? requestedRange
+  const pending = range !== requestedRange
   const [expandedKey, setExpandedKey] = useState<string | null>(null)
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null)
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
@@ -118,32 +122,26 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
     return Math.max(0, Math.floor(num * mul))
   }
 
-  const refresh = useCallback(async () => {
-    try {
-      const res = await fetchTrafficStats(range)
-      setData(res)
-    } catch {
-      // ignore transient poll errors while core restarts
-    }
-  }, [fetchTrafficStats, range])
-
   useEffect(() => {
     setHoveredIdx(null)
     setExpandedKey(null)
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | null = null
     const loop = async () => {
-      await refresh()
-      if (!disposed) {
-        timer = setTimeout(() => void loop(), 5000)
+      try {
+        const res = await fetchTrafficStats(requestedRange)
+        if (!disposed && res.range === requestedRange) setData(res)
+      } catch {
+        // Retry on the next poll while the core restarts.
       }
+      if (!disposed) timer = setTimeout(() => void loop(), 5000)
     }
     void loop()
     return () => {
       disposed = true
       if (timer !== null) clearTimeout(timer)
     }
-  }, [refresh])
+  }, [fetchTrafficStats, requestedRange, revision])
 
   useEffect(() => {
     if (installedApps.length === 0) {
@@ -257,13 +255,16 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
 
   const rankedNodes = useMemo(() => {
     if (!includeProxy) return []
-    return profiles
-      .filter((p) => {
-        const tot = (p.txBytes || 0) + (p.rxBytes || 0)
-        return tot > 0 && tot >= minBytes
+    const byId = new Map(profiles.map((profile) => [profile.id, profile]))
+    return Object.entries(data?.nodes ?? {})
+      .map(([key, bytes]) => {
+        const id = Number(key)
+        const profile = byId.get(id)
+        return { id, name: profile?.name ?? `#${key}`, protocol: profile?.protocol, ...bytes }
       })
-      .sort((a, b) => (b.txBytes || 0) + (b.rxBytes || 0) - ((a.txBytes || 0) + (a.rxBytes || 0)))
-  }, [profiles, includeProxy, minBytes])
+      .filter((node) => node.txBytes + node.rxBytes >= Math.max(1, minBytes))
+      .sort((a, b) => b.txBytes + b.rxBytes - (a.txBytes + a.rxBytes))
+  }, [data?.nodes, profiles, includeProxy, minBytes])
 
   const maxNodeBytes = rankedNodes[0]
     ? Math.max(1, (rankedNodes[0].txBytes || 0) + (rankedNodes[0].rxBytes || 0))
@@ -273,7 +274,7 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
     (data?.totalBytes ?? 0) > 0 ||
     (data?.apps?.length ?? 0) > 0 ||
     (data?.domains?.length ?? 0) > 0 ||
-    profiles.some((p) => (p.txBytes || 0) + (p.rxBytes || 0) > 0)
+    Object.keys(data?.nodes ?? {}).length > 0
   const activeBucket = hoveredIdx !== null ? buckets[hoveredIdx] ?? null : null
 
   const axisLabels = useMemo(() => {
@@ -291,14 +292,14 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
       maxWidth={920}
       actions={
         <PrismPopoverMenu
-          trigger={
+          trigger={(open) => (
             <PrismTopIconButton
               glyph="More"
               title={strings.trafficFilterMinTitle}
-              active={minBytes > 0 || !includeProxy || !includeDirect}
+              active={open}
               onClick={() => {}}
             />
-          }
+          )}
           actions={[
             {
               label: strings.trafficFilterProxy,
@@ -340,7 +341,12 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
         />
       }
     >
-      <div className="space-y-4">
+      <div
+        aria-busy={pending}
+        className={`space-y-4 [&>section]:transition-opacity [&>div]:transition-opacity ${
+          pending ? '[&>*:not(:first-child)]:opacity-50 [&>*:not(:first-child)]:pointer-events-none' : ''
+        }`}
+      >
         {/* Range Switcher */}
         <PrismSegmentedControl
           fullWidth
@@ -349,7 +355,7 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
             { value: 'week', label: strings.trafficRangeWeek },
             { value: 'month', label: strings.trafficRangeMonth }
           ]}
-          value={range}
+          value={requestedRange}
           onChange={(v) => setRange(v as TrafficRange)}
         />
 
@@ -784,7 +790,7 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
                         <div className="flex items-center justify-between gap-3">
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="text-[13.5px] font-medium truncate">{stripLabel(node.name)}</span>
-                            <TinyTagPill text={protocolShortTag(node.protocol)} />
+                            {node.protocol && <TinyTagPill text={protocolShortTag(node.protocol)} />}
                           </div>
                           <span className="text-[13px] font-semibold hb-mono shrink-0">{formatBytes(total)}</span>
                         </div>
@@ -914,7 +920,10 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
         hint={strings.trafficClearAllHint}
         onConfirm={() => {
           setClearConfirmOpen(false)
-          void resetAllTrafficHistory().then(() => refresh())
+          void resetAllTrafficHistory().then(() => {
+            setData(null)
+            setRevision((value) => value + 1)
+          })
         }}
         onClose={() => setClearConfirmOpen(false)}
       />

@@ -808,8 +808,8 @@ export const PolicyGroupEditorDialog: React.FC<{
     }
     setSelectedSubIds(sids.filter((id) => id > 0))
     const initTag = (copy.tag || '').trim()
-    const firstVisible = allPolicyGroups.find((g) => !g.hidden)
-    const isPrimary = Boolean(initTag) && Boolean(firstVisible) && (firstVisible!.id === copy.id || firstVisible!.tag === initTag)
+    const primary = allPolicyGroups[0]
+    const isPrimary = Boolean(initTag && primary && (primary.id === copy.id || primary.tag === initTag))
     setSelectedRuleIds(
       initTag
         ? rules
@@ -1135,8 +1135,8 @@ export const PolicyGroupEditorDialog: React.FC<{
       >
         <div className="max-h-72 overflow-y-auto space-y-1.5 pr-0.5">
           {(() => {
-            const firstVisible = allPolicyGroups.find((g) => !g.hidden)
-            const isPrimary = Boolean(form.tag?.trim()) && Boolean(firstVisible) && (firstVisible!.id === form.id || firstVisible!.tag === form.tag?.trim())
+            const primary = allPolicyGroups[0]
+            const isPrimary = Boolean(form.tag?.trim() && primary && (primary.id === form.id || primary.tag === form.tag.trim()))
             return (
               <>
                 {isPrimary && (

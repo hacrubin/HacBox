@@ -1,7 +1,6 @@
 package com.hacrubin.hacbox.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -177,11 +176,12 @@ internal fun LandmarkDashboardBody(
         policyModels.firstOrNull { it.tag == egressTargetTag } ?: policyModels.firstOrNull()
     }
 
-    val resolvedCountryCode = remember(egressState.info?.countryCode, selectedProfile?.name, isDirectMode) {
+    val exitName = activePolicyGroup?.resolvedName ?: selectedProfile?.name
+    val resolvedCountryCode = remember(egressState.info?.countryCode, exitName, isDirectMode) {
         val live = egressState.info?.countryCode.orEmpty().trim().uppercase()
         when {
             live.length == 2 -> live
-            !isDirectMode -> inferCountryCodeFromNodeName(selectedProfile?.name)
+            !isDirectMode -> inferCountryCodeFromNodeName(exitName)
             else -> ""
         }
     }
@@ -412,23 +412,17 @@ internal fun LandmarkDashboardBody(
                         .fillMaxWidth()
                         .padding(top = 4.dp),
                 ) {
-                    Crossfade(
-                        targetState = resolvedCountryCode,
-                        animationSpec = tween(360),
-                        label = "panoramicLandmarkCrossfade",
+                    CountryLandmarkArt(
+                        countryCode = resolvedCountryCode,
+                        resolving = egressState.loading,
+                        accentColor = primary,
+                        isDark = surfaces.isDark,
+                        connected = isRunning,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(184.dp)
                             .align(Alignment.TopCenter),
-                    ) { code ->
-                        CountryLandmarkArt(
-                            countryCode = code,
-                            accentColor = primary,
-                            isDark = surfaces.isDark,
-                            connected = isRunning,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
+                    )
 
                     // Single Seamless Full-Width Sheet rising cleanly over the skyline base (zero gap)
                     Surface(

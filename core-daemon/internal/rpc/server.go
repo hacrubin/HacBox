@@ -302,6 +302,7 @@ type Server struct {
 	activeProfileID          int64
 	activeProfile            string
 	activeConfigJSON         string
+	activeProfiles           controller.RuntimeProfiles
 	activeController         controller.Settings
 	activeNativeDashReady    bool
 	controllerEpoch          uint64
@@ -789,6 +790,23 @@ func (s *Server) settleTrafficSnapshot(now time.Time, flushProfile, flushDisk bo
 	return profileErr
 }
 
+// Publish node history only for a validated, committed subscription. A failed
+// traffic flush remains dirty for the next poll and cannot undo a config commit.
+func (s *Server) commitSubscription(commit func() error, remap map[int64]int64) error {
+	s.trafficMu.Lock()
+	defer s.trafficMu.Unlock()
+	if err := commit(); err != nil {
+		return err
+	}
+	if s.traffic != nil && len(remap) != 0 {
+		s.traffic.RemapNodes(remap)
+		if err := s.traffic.Flush(); err != nil {
+			s.engine.LogHub().AppendSystem(3, "failed to persist remapped node traffic: "+err.Error())
+		}
+	}
+	return nil
+}
+
 func (s *Server) resetTrafficAll(resetAppHistory, resetProfileCounters bool) error {
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
@@ -1253,6 +1271,29 @@ func (s *Server) startCoreWithConfigLocked(built *config.RuntimeBuildOutput) err
 	return s.startCoreWithOptionsLocked(built, startCoreOptions{allowControllerFallback: true})
 }
 
+func runtimeProfiles(source *store.Store, built *config.RuntimeBuildOutput, activeID int64, clashEnabled bool) controller.RuntimeProfiles {
+	var result controller.RuntimeProfiles
+	if !built.MultiGroupMode {
+		result.ActiveID = activeID
+	}
+	if !clashEnabled {
+		return result
+	}
+	// Build the lookup once. GetProfile scans the whole subscription per call.
+	names := make(map[int64]string)
+	for _, profile := range source.Profiles() {
+		names[profile.ID] = profile.Name
+	}
+	result.Names = make(map[string]string, len(built.TagToProfileID))
+	for tag, id := range built.TagToProfileID {
+		result.Names[tag] = names[id]
+	}
+	if result.ActiveID > 0 {
+		result.Names["proxy"] = names[result.ActiveID]
+	}
+	return result
+}
+
 func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, opts startCoreOptions) error {
 	s.runtimeGen++
 	ownerGen := s.runtimeGen
@@ -1390,7 +1431,8 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	if opts.keepClashDegraded || opts.keepNativeDegraded {
 		controllerWarning = opts.preservedWarning
 	}
-	startErr := s.engine.StartWithController(built.ConfigJSON, effectiveController)
+	profiles := runtimeProfiles(srcStore, built, activeID, effectiveController.Enabled)
+	startErr := s.engine.StartWithProfiles(built.ConfigJSON, effectiveController, profiles)
 	if startErr != nil && opts.allowControllerFallback && (effectiveController.Enabled || effectiveController.Native.Enabled) {
 		firstMsg := startErr.Error()
 		hadClash := effectiveController.Enabled
@@ -1400,7 +1442,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 				"external controller start failed (%s); retrying with clash=%t, native=%t",
 				firstMsg, candidate.Enabled, candidate.Native.Enabled,
 			))
-			if retryErr := s.engine.StartWithController(built.ConfigJSON, candidate); retryErr == nil {
+			if retryErr := s.engine.StartWithProfiles(built.ConfigJSON, candidate, profiles); retryErr == nil {
 				effectiveController = candidate
 				if !candidate.Native.Enabled || !candidate.Native.Dashboard {
 					nativeDashReady = false
@@ -1476,6 +1518,12 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	s.recoveryWantBridge = false
 	s.tunActive = settings.TunEnabled
 	s.activeConfigJSON = built.ConfigJSON
+	s.activeProfiles = profiles
+	if s.traffic != nil {
+		s.trafficMu.Lock()
+		s.traffic.BeginSession()
+		s.trafficMu.Unlock()
+	}
 	s.activeController = effectiveController
 	s.activeNativeDashReady = nativeDashReady
 	s.lastError = controllerWarning
@@ -1543,6 +1591,7 @@ func (s *Server) stopCore() error {
 	s.state = model.StateStopped
 	s.tunActive = false
 	s.activeConfigJSON = ""
+	s.activeProfiles = controller.RuntimeProfiles{}
 	s.activeController = controller.Settings{}
 	s.activeNativeDashReady = false
 	s.activeWinBridge = false
@@ -2114,6 +2163,7 @@ func (s *Server) reloadCoreIfRunningIfChanged() (bool, error) {
 
 	if s.activeConfigJSON != "" &&
 		built.ConfigJSON == s.activeConfigJSON &&
+		reflect.DeepEqual(runtimeProfiles(s.store, built, activeID, settings.ExternalController.Enabled), s.activeProfiles) &&
 		settings.ExternalController == s.activeController &&
 		useWinBridge == s.activeWinBridge &&
 		settings.SystemProxyEnabled == s.activeSysProxy {
@@ -4205,7 +4255,7 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 		if _, err := verifyGroupUnchanged(); err != nil {
 			return nil, err
 		}
-		added, err := candidate.ReplaceGroupProfiles(latest.ID, profiles)
+		added, remap, err := candidate.ReplaceGroupProfilesWithRemap(latest.ID, profiles)
 		if err != nil {
 			return nil, err
 		}
@@ -4215,7 +4265,7 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 		if err := s.validateSubscriptionCandidate(candidate, latest.ID, added); err != nil {
 			return nil, err
 		}
-		if err := commit(); err != nil {
+		if err := s.commitSubscription(commit, remap); err != nil {
 			return nil, err
 		}
 		count = len(added)
@@ -4786,6 +4836,7 @@ func (s *Server) stopRunningCoreOnlyLocked() {
 	s.activeProfileID = -1
 	s.activeProfile = ""
 	s.activeConfigJSON = ""
+	s.activeProfiles = controller.RuntimeProfiles{}
 	s.activeController = controller.Settings{}
 	s.activeNativeDashReady = false
 	s.broadcastStatus(s.commitStatusLocked())

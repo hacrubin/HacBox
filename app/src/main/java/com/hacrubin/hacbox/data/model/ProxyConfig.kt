@@ -50,6 +50,7 @@ data class ProxyConfig(
     val plugin: String = "",
     val pluginOpts: String = "",
     val ssUotVersion: Int = 0,
+    val tcpOnly: Boolean = false,
     // Transport (tcp / ws / grpc / http / httpupgrade / xhttp / quic)
     val transport: String = "tcp",
     val transportHeaders: Map<String, List<String>> = emptyMap(),

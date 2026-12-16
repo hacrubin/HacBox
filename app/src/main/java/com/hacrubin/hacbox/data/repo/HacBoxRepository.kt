@@ -29,6 +29,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -51,6 +53,8 @@ class HacBoxRepository(
     val settings: SettingsRepository,
 ) {
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val nodeTrafficMutex = Mutex()
+    private val nodeTrafficIds = NodeTrafficIds()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -572,7 +576,7 @@ class HacBoxRepository(
         var insertedGroups = 0
         var insertedRules = 0
         var finalProfileIdMap: Map<Long, Long> = emptyMap()
-        db.withTransaction {
+        replaceSubscriptionProfiles {
             val oldGroupProfiles = db.profileDao().getByGroup(groupId)
             val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
             val prevSelectedByTag = db.policyGroupDao().getByOriginGroup(groupId).associate { it.tag to it.selected }
@@ -777,6 +781,7 @@ class HacBoxRepository(
                 db.groupDao().update(latest.copy(importMode = "FULL_CONFIG", hostsJson = hostsJson))
             }
             if (isRefresh) validateSubscriptionCandidate(groupId, finalProfileIdMap, activeChainOrDetourAffected)
+            finalProfileIdMap
         }
         publishOverrideRemap(finalProfileIdMap)
         return FullImportSummary(
@@ -1181,9 +1186,9 @@ class HacBoxRepository(
                     }
                     if (!appliedFullConfig) {
                         require(fetched.parsed.isNotEmpty()) { "No valid proxy nodes found in subscription" }
-                        val oldGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
-                        val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
-                        db.withTransaction {
+                        replaceSubscriptionProfiles {
+                            val oldGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
+                            val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
                             db.profileDao().deleteByGroup(currentGroup.id)
                             val now = System.currentTimeMillis()
                             val entities = fetched.parsed.mapIndexed { idx, p ->
@@ -1219,6 +1224,7 @@ class HacBoxRepository(
                                 }
                             }
                             validateSubscriptionCandidate(currentGroup.id, profileIdRemap, activeChainOrDetourAffected)
+                            profileIdRemap
                         }
                         publishOverrideRemap(profileIdRemap)
                     }
@@ -1480,11 +1486,31 @@ class HacBoxRepository(
     fun observeAppTrafficDailySince(sinceDayKey: String) =
         db.trafficStatsDao().observeDailySince(sinceDayKey)
 
+    fun observeNodeTrafficDailySince(sinceDayKey: String) =
+        db.trafficStatsDao().observeNodesSince(sinceDayKey)
+
     fun observeDomainTrafficDailySince(sinceDayKey: String) =
         db.trafficStatsDao().observeDomainDailySince(sinceDayKey)
 
     fun observeTrafficHourlyForDay(dayKey: String) =
         db.trafficStatsDao().observeHourlyForDay(dayKey)
+
+    // A monitor may flush the old core's last batch after the subscription
+    // commits. Serialize the handoff without exposing redirects on rollback.
+    private suspend fun replaceSubscriptionProfiles(replace: suspend () -> Map<Long, Long>) {
+        nodeTrafficMutex.withLock {
+            val remap = db.withTransaction {
+                val ids = replace()
+                db.trafficStatsDao().remapNodeHistory(ids)
+                ids
+            }
+            nodeTrafficIds.remap(remap)
+        }
+    }
+
+    suspend fun beginTrafficSession(activeId: Long, compiledIds: Collection<Long>) {
+        nodeTrafficMutex.withLock { nodeTrafficIds.beginSession(activeId, compiledIds) }
+    }
 
     suspend fun recordAppTrafficDeltas(deltas: List<com.hacrubin.hacbox.data.model.AppTrafficDelta>) {
         if (deltas.isEmpty()) return
@@ -1493,13 +1519,18 @@ class HacBoxRepository(
         val dayKey = now.toLocalDate().format(fmt)
         val dailyCutoff = now.toLocalDate().minusDays(89).format(fmt)
         val hourlyCutoff = now.toLocalDate().minusDays(6).format(fmt)
-        db.trafficStatsDao().recordBatch(
-            dayKey = dayKey,
-            hour = now.hour,
-            deltas = deltas,
-            dailyCutoffDayKey = dailyCutoff,
-            hourlyCutoffDayKey = hourlyCutoff,
-        )
+        nodeTrafficMutex.withLock {
+            db.trafficStatsDao().recordBatch(
+                dayKey = dayKey,
+                hour = now.hour,
+                deltas = deltas.map { d ->
+                    val current = nodeTrafficIds.resolve(d.profileId)
+                    if (current == d.profileId) d else d.copy(profileId = current)
+                },
+                dailyCutoffDayKey = dailyCutoff,
+                hourlyCutoffDayKey = hourlyCutoff,
+            )
+        }
     }
 
     suspend fun recordDomainTrafficDeltas(deltas: List<com.hacrubin.hacbox.data.model.DomainTrafficDelta>) {
@@ -1585,16 +1616,11 @@ class HacBoxRepository(
             }
         }
         val profiles = getAllRoutingProfiles()
-        val byId = profiles.associateBy { it.id }
-        val boundId = grp?.routingProfileId?.trim().orEmpty()
-        val targetProfile = when {
-            boundId.isNotEmpty() && byId.containsKey(boundId) -> byId[boundId]!!
-            globalProfileId.isNotBlank() && byId.containsKey(globalProfileId.trim()) -> byId[globalProfileId.trim()]!!
-            else -> byId[com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID] ?: profiles.first()
-        }
+        val targetId = resolveRoutingProfileId(profiles, grp?.routingProfileId, globalProfileId)
+        val targetProfile = profiles.first { it.id == targetId }
         val scopedRules = db.routingRuleDao().getByOriginGroup(0L)
             .filter { r ->
-                r.enabled && r.profileId.ifBlank { com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID } == targetProfile.id
+                r.enabled && r.belongsToPolicyScope(0L, targetId)
             }
         val defaultOut = if (targetProfile.defaultOutbound.equals("direct", ignoreCase = true)) "direct" else "proxy"
         return scopedRules to defaultOut
@@ -1658,7 +1684,9 @@ class HacBoxRepository(
 
     suspend fun savePolicyGroup(
         dto: com.hacrubin.hacbox.data.model.PolicyGroupDto,
-        boundRuleIds: Set<Long>? = null,
+        boundRuleIds: Set<Long>,
+        bindingOriginId: Long,
+        bindingProfileId: String,
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val tag = dto.tag.trim()
@@ -1708,26 +1736,27 @@ class HacBoxRepository(
                     }
                     previous.id
                 }
-                if (boundRuleIds != null) {
-                    val targetRef = "pg:$tag"
-                    val oldTag = previous?.tag
-                    val firstVisible = db.policyGroupDao().getByOriginGroup(originId)
-                        .firstOrNull { !it.hidden }
-                    val isPrimaryGroup = firstVisible != null && firstVisible.id == savedId
-                    db.routingRuleDao().getByOriginGroup(originId).forEach { rule ->
-                        val curOb = rule.outbound.trim()
-                        val isGenericProxy = curOb.equals("proxy", ignoreCase = true)
-                        val wasExplicitlyBound = curOb == targetRef || curOb == tag ||
-                            (oldTag != null && (curOb == "pg:$oldTag" || curOb == oldTag))
-                        val wasBound = wasExplicitlyBound || (isPrimaryGroup && isGenericProxy)
-                        val shouldBind = rule.id in boundRuleIds
-                        when {
-                            shouldBind && isPrimaryGroup && isGenericProxy -> Unit // preserve "proxy" for Nodes-mode parity
-                            shouldBind && curOb != targetRef ->
-                                db.routingRuleDao().update(rule.copy(outbound = targetRef))
-                            !shouldBind && wasBound ->
-                                db.routingRuleDao().update(rule.copy(outbound = if (isPrimaryGroup) "direct" else "proxy"))
-                        }
+                // A subscription can inherit global groups while owning private rules,
+                // or vice versa. The group editor never rebinds the other scope.
+                if (originId != bindingOriginId) return@withTransaction
+                val targetRef = "pg:$tag"
+                val oldTag = previous?.tag
+                val primary = db.policyGroupDao().getByOriginGroup(originId).firstOrNull()
+                val isPrimaryGroup = primary?.id == savedId
+                db.routingRuleDao().getByOriginGroup(bindingOriginId).forEach { rule ->
+                    if (!rule.belongsToPolicyScope(bindingOriginId, bindingProfileId)) return@forEach
+                    val curOb = rule.outbound.trim()
+                    val isGenericProxy = curOb.equals("proxy", ignoreCase = true)
+                    val wasExplicitlyBound = curOb == targetRef || curOb == tag ||
+                        (oldTag != null && (curOb == "pg:$oldTag" || curOb == oldTag))
+                    val wasBound = wasExplicitlyBound || (isPrimaryGroup && isGenericProxy)
+                    val shouldBind = rule.id in boundRuleIds
+                    when {
+                        shouldBind && isPrimaryGroup && isGenericProxy -> Unit // preserve "proxy" for Nodes-mode parity
+                        shouldBind && curOb != targetRef ->
+                            db.routingRuleDao().update(rule.copy(outbound = targetRef))
+                        !shouldBind && wasBound ->
+                            db.routingRuleDao().update(rule.copy(outbound = if (isPrimaryGroup) "direct" else "proxy"))
                     }
                 }
             }

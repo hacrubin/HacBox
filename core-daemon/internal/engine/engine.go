@@ -148,6 +148,10 @@ func (e *Engine) Start(configJson string) error {
 
 // StartWithController keeps device-local credentials out of previews and probes.
 func (e *Engine) StartWithController(configJson string, external controller.Settings) error {
+	return e.StartWithProfiles(configJson, external, controller.RuntimeProfiles{})
+}
+
+func (e *Engine) StartWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -181,6 +185,9 @@ func (e *Engine) StartWithController(configJson string, external controller.Sett
 		return err
 	}
 	coreruntime.EnsureImplicitCacheFile(&opts)
+	if external.Enabled {
+		ctx = controller.WithProfileNames(ctx, opts, profiles.Names)
+	}
 
 	// Desktop runs without an Android PlatformInterface override so sing-box uses
 	// native Windows/macOS TUN, DefaultInterfaceMonitor, and OS process searcher!
@@ -205,6 +212,7 @@ func (e *Engine) StartWithController(configJson string, external controller.Sett
 	}
 
 	tracker := NewTrafficTracker()
+	tracker.activeProfileID = profiles.ActiveID
 	instance.Router().AppendTracker(tracker)
 
 	if err := instance.Start(); err != nil {
@@ -214,7 +222,7 @@ func (e *Engine) StartWithController(configJson string, external controller.Sett
 	}
 
 	e.box = instance
-	e.ctx = ctx
+	e.ctx = coreruntime.WithGroupProbeURLs(ctx, opts)
 	e.cancel = cancel
 	e.pauseMgr = service.FromContext[pause.Manager](ctx)
 	e.tracker = tracker

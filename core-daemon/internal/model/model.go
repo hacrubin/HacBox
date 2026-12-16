@@ -50,6 +50,7 @@ type ProxyConfig struct {
 	Plugin                   string              `json:"plugin,omitempty"`
 	PluginOpts               string              `json:"pluginOpts,omitempty"`
 	SsUotVersion             int                 `json:"ssUotVersion,omitempty"`
+	TCPOnly                  bool                `json:"tcpOnly,omitempty"`
 	Transport                string              `json:"transport,omitempty"`
 	TransportHeaders         map[string][]string `json:"transportHeaders,omitempty"`
 	HttpMethod               string              `json:"httpMethod,omitempty"`
@@ -525,6 +526,7 @@ type ActiveConnection struct {
 }
 
 type AppTrafficDelta struct {
+	ProfileID   int64  `json:"profileId,omitempty"`
 	App         string `json:"app"`
 	ProcessPath string `json:"processPath,omitempty"`
 	ProxyUp     int64  `json:"proxyUp"`
@@ -569,16 +571,22 @@ type AppTrafficRankItem struct {
 	TotalBytes  int64  `json:"totalBytes"`
 }
 
+type NodeTrafficTotal struct {
+	TxBytes int64 `json:"txBytes"`
+	RxBytes int64 `json:"rxBytes"`
+}
+
 type TrafficStatsResponse struct {
-	Range      string               `json:"range"` // "day" | "week" | "month"
-	TotalBytes int64                `json:"totalBytes"`
-	ProxyUp    int64                `json:"proxyUp"`
-	ProxyDown  int64                `json:"proxyDown"`
-	DirectUp   int64                `json:"directUp"`
-	DirectDown int64                `json:"directDown"`
-	Buckets    []TrafficTimeBucket     `json:"buckets"`
-	Apps       []AppTrafficRankItem    `json:"apps"`
-	Domains    []DomainTrafficRankItem `json:"domains"`
+	Range      string                     `json:"range"` // "day" | "week" | "month"
+	TotalBytes int64                      `json:"totalBytes"`
+	ProxyUp    int64                      `json:"proxyUp"`
+	ProxyDown  int64                      `json:"proxyDown"`
+	DirectUp   int64                      `json:"directUp"`
+	DirectDown int64                      `json:"directDown"`
+	Buckets    []TrafficTimeBucket        `json:"buckets"`
+	Apps       []AppTrafficRankItem       `json:"apps"`
+	Domains    []DomainTrafficRankItem    `json:"domains"`
+	Nodes      map[int64]NodeTrafficTotal `json:"nodes"`
 }
 
 type RuleSetEntry struct {

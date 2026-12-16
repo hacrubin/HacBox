@@ -122,6 +122,17 @@ data class AppTrafficDailyEntity(
 )
 
 @Entity(
+    tableName = "node_traffic_daily",
+    primaryKeys = ["dayKey", "profileId"],
+)
+data class NodeTrafficDailyEntity(
+    val dayKey: String,
+    val profileId: Long,
+    val uplinkBytes: Long = 0L,
+    val downlinkBytes: Long = 0L,
+)
+
+@Entity(
     tableName = "traffic_hourly",
     primaryKeys = ["dayKey", "hour"],
 )
