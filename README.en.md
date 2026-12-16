@@ -24,6 +24,7 @@
 ## Features
 
 ### Modern Cross-Platform Design
+- **Customizable Home Styles (Landmark Default)**: Four curated dashboard layouts across mobile and desktop — **Landmark** (city skylines tailored to your active exit region), **Classic Cards**, **Focus Prism**, and **Minimal List** — switchable right from the dashboard header.
 - **Clean & Adaptive Interface**: Unified borderless card design with smooth animations, responsive desktop layout, floating translucent navigation on mobile, and a lightweight tray menu.
 - **Themes & Personalization**: Light mode, neutral Dark mode, pure black OLED mode, 8 curated accent colors, and system dynamic colors on Android.
 - **Multi-Language Support**: Built-in Simplified Chinese, Traditional Chinese, English, and automatic system locale detection.
@@ -36,18 +37,51 @@
 - **Global Config Overrides**: Customize injected nodes, prepended/appended routing rules, static hosts, and DNS overrides that persist across subscription updates.
 
 ### Policy Groups, Transparent Proxy & Per-App Routing
-- **Node Mode & Policy Group Mode**: Switch freely between direct node selection and policy groups (`Manual Select`, `Auto Fastest`, `Fallback`).
-- **Smart Split Routing**: Built-in rule presets with one-tap online rule-set updates, plus customizable domain, IP, port, and app/process routing rules.
+- **Node Mode & Policy Group Mode**: Switch freely between single-exit **Nodes** mode and multi-exit **Policy Groups** mode (`Manual Select`, `Auto Fastest`, `Fallback`) — see the guide below.
+- **Routing Profiles & Rule-Set Management**: Create and switch multiple routing profiles (with optional per-subscription binding), manage built-in and custom rule sets (add, update, delete), and define custom domain, IP, port, and app/process rules.
 - **Multi-Platform Traffic Intake**:
   - **Windows**: System Proxy, **Transparent Per-App Proxy** without a virtual network adapter (with curated app bundles, flexible process/path matching, 1-click proxy sync for dev CLI tools, and automatic sleep/network recovery), plus **TUN Mode** with per-app filtering.
-  - **Android**: **VPN (TUN)** with seamless Wi-Fi / cellular switching and adaptive IPv6, **Per-App Proxy** (Bypass / Allowlist), Local Mixed Proxy, and a Quick Settings Tile.
+  - **Android**: **VPN (TUN)** with seamless Wi-Fi / cellular switching and adaptive IPv6, **Per-App Proxy** (Bypass / Allowlist lists persisted independently), Local Mixed Proxy, Home Screen Shortcut toggle, and a Quick Settings Tile.
   - **macOS**: System Proxy and **TUN Mode** with per-app filtering.
 
-### Lightweight Mode, External Control & Cloud Sync
+### Traffic Analytics, Lightweight Mode, External Control & Cloud Sync
+- **Time-Range Traffic Analytics**: Track proxy vs. direct traffic over Today / 7 Days / 30 Days with rankings by App, Domain, and Node, traffic scope filters, and low-traffic hiding.
 - **Desktop Lightweight Mode**: Automatically enter **Keep Tray** or **Core Only** mode after hiding the main window to keep background footprint minimal and resume seamlessly when reopened.
 - **External Control & Built-in Dashboard**: Off by default; enable Clash API (with custom listen address, port, secret, and panel URL) or sing-box API on demand under Settings, and use the built-in **sing-box Dashboard** directly from Tools.
-- **Live Telemetry & Concurrent Latency Testing**: Monitor egress IP and quality rating, live upload/download speed charts, active connections, and logs; test nodes, groups, or policy groups in parallel without interrupting active connections.
-- **WebDAV Cross-Platform Sync**: Sync subscriptions, nodes, routing rules, and preferences across Android, Windows, and macOS via any standard WebDAV provider (Nextcloud, Alist, Jianguoyun, etc.) with optional **AES-256 end-to-end encryption**.
+- **Live Telemetry, Concurrent Testing & Update Alerts**: Monitor egress IP and quality rating, live upload/download speed charts, active connections, and logs; test nodes, groups, or policy groups in parallel without interrupting active connections; optional silent startup update check alerts (enabled by default).
+- **WebDAV Cross-Platform Sync**: Sync subscriptions, nodes, routing profiles, rules, and preferences across Android, Windows, and macOS via any standard WebDAV provider (Nextcloud, Alist, Jianguoyun, etc.) with optional **AES-256 end-to-end encryption**.
+
+---
+
+## Node Mode vs. Policy Group Mode
+
+HacBox offers two proxy modes that you can switch anytime in Settings:
+
+| Mode | Active Proxy Exits | Best For |
+| :--- | :--- | :--- |
+| **Nodes Mode** | **Single exit** (one selected node at a time) | Simple everyday use where all proxied traffic leaves through a single node |
+| **Policy Group Mode** | **Multiple simultaneous exits** (multiple groups active at once) | Maintaining dedicated regional or service exits (e.g., Main, Japan Streaming, US AI) and routing different apps or domains to different exits simultaneously |
+
+### Routing Different Apps Through Different Exits
+
+Enable **Policy Group Mode** and bind per-app routing rules to dedicated policy groups so different apps use different regional exits at the same time:
+
+1. **Enable Policy Group Mode**
+   - **Android**: Go to **Settings → Inbound → Proxy Mode** and choose **Policy Groups**.
+   - **Windows / macOS**: Go to **Settings → System Integration → Proxy Mode** and switch to **Policy**.
+2. **Create Dedicated Exit Policy Groups**
+   - Open **Proxies**, tap **New Policy Group** (for example, `Japan Exit` or `US Exit`), pick candidate nodes or set regional filter rules (`Manual`, `Auto`, or `Fallback`), and choose the exit node.
+3. **Add Per-App Routing Rules**
+   - Make sure the dashboard outbound mode is set to **Rule**, then go to **Tools → Routing** and create a new rule:
+     - Tap **Pick Apps / Select Apps** to select the target app(s) (installed apps on Android; installed apps, running processes, or process path regex on Windows / macOS).
+     - Set **Outbound** to the policy group you just created (e.g., `Japan Exit`).
+     - Place the rule above broader fallback rules (rules evaluate top to bottom). You can also batch-bind rules directly inside **Edit Group → Bound Rules**.
+4. **Ensure Traffic Intake Captures the App**
+   - **Android**: Use **VPN (TUN)** mode and make sure the app is not bypassed under **Per-App Proxy**.
+   - **Windows**: Enable **Transparent Proxy** (with the app/process selected) or **TUN Mode**.
+   - **macOS**: Enable **TUN Mode** (or route the app through System Proxy).
+
+> **Tip**: Back on the Dashboard, tap the policy group title at the top to switch between groups and inspect each exit's live IP and city landmark. You can also bind separate **Routing Profiles** to individual subscriptions when editing a subscription.
 
 ---
 

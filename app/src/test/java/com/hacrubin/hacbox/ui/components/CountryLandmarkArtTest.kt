@@ -1,6 +1,7 @@
 package com.hacrubin.hacbox.ui.components
 
 import androidx.compose.ui.graphics.vector.PathParser
+import com.hacrubin.hacbox.data.repo.EgressIpInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -51,5 +52,24 @@ class CountryLandmarkArtTest {
         assertEquals("JP", inferCountryCodeFromNodeName("[日本] VMess"))
         assertEquals("HK", inferCountryCodeFromNodeName("🇭🇰 香港 IPLC"))
         assertEquals("SG", inferCountryCodeFromNodeName("Singapore 01"))
+    }
+
+    @Test
+    fun resolveLandmarkCountryCodePreventsProxyBleedOnDisconnect() {
+        val hkProxy = EgressIpInfo(ip = "198.51.100.1", countryCode = "HK", isDirect = false)
+        val cnDirect = EgressIpInfo(ip = "203.0.113.2", countryCode = "CN", isDirect = true)
+
+        // Connected via proxy: live proxy country wins, otherwise infer from active exit node name.
+        assertEquals("HK", resolveLandmarkCountryCode(hkProxy, "香港A01", useProxyExit = true, lastDirectCountryCode = "CN"))
+        assertEquals("JP", resolveLandmarkCountryCode(null, "东京 01", useProxyExit = true, lastDirectCountryCode = "CN"))
+        // Connected via proxy while stale direct IP is still present: ignore stale direct, infer proxy node.
+        assertEquals("HK", resolveLandmarkCountryCode(cnDirect, "香港A01", useProxyExit = true, lastDirectCountryCode = "CN"))
+
+        // Disconnected / direct mode: never fall back to proxy node name or stale proxy IP.
+        assertEquals("CN", resolveLandmarkCountryCode(null, "香港A01", useProxyExit = false, lastDirectCountryCode = "CN"))
+        assertEquals("CN", resolveLandmarkCountryCode(hkProxy, "香港A01", useProxyExit = false, lastDirectCountryCode = "CN"))
+        assertEquals("CN", resolveLandmarkCountryCode(cnDirect, "香港A01", useProxyExit = false, lastDirectCountryCode = ""))
+        // Cold-start disconnected with no known direct country yet stays blank instead of showing proxy node.
+        assertEquals("", resolveLandmarkCountryCode(null, "香港A01", useProxyExit = false, lastDirectCountryCode = ""))
     }
 }

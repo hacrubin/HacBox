@@ -50,6 +50,7 @@ export const DashboardPage: React.FC = () => {
   const egressTargetGroupTag = useAppStore((s) => s.egressTargetGroupTag)
   const egressIp = useAppStore((s) => s.egressIp)
   const egressLoading = useAppStore((s) => s.egressLoading)
+  const lastDirectCountryCode = useAppStore((s) => s.lastDirectCountryCode)
   const testingIds = useAppStore((s) => s.testingProfileIds)
 
   const toggleCore = useAppStore((s) => s.toggleCore)
@@ -99,10 +100,12 @@ export const DashboardPage: React.FC = () => {
 
   const strings = resolveStrings(settings?.language || 'ZH_CN')
   const isRunning = status?.state === 'RUNNING'
-  const isTransitioning = status?.state === 'STARTING' || status?.state === 'STOPPING'
+  const isStopping = status?.state === 'STOPPING'
+  const isTransitioning = status?.state === 'STARTING' || isStopping
   const isDirectMode = settings?.outboundMode === 'DIRECT'
 
   useEffect(() => {
+    if (isStopping) return
     if (!isRunning || !status?.connectedSinceMs) {
       setElapsedMs(0)
       return
@@ -111,7 +114,7 @@ export const DashboardPage: React.FC = () => {
     tick()
     const timer = setInterval(tick, 1000)
     return () => clearInterval(timer)
-  }, [isRunning, status?.connectedSinceMs])
+  }, [isRunning, isStopping, status?.connectedSinceMs])
 
   const selectedProfile = profiles.find((p) => p.id === settings?.selectedProfileId) || null
   const activeGroupId = resolveActiveGroupId(groups, profiles, settings)
@@ -469,6 +472,7 @@ export const DashboardPage: React.FC = () => {
     stats,
     history,
     isRunning,
+    isStopping,
     isTransitioning,
     isDirectMode,
     isPolicyMode,
@@ -484,6 +488,7 @@ export const DashboardPage: React.FC = () => {
     testingGroupTags,
     egressIp,
     egressLoading,
+    lastDirectCountryCode,
     ipRevealed,
     detailsExpanded,
     typeLabel,

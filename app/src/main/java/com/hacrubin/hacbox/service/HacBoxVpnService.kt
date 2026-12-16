@@ -854,9 +854,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         )
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
         repo.beginTrafficSession(activeProfileId, compiledProfileIds)
-        controller.onServiceStarted(activeProfileId, sessionTitle, activeCtrlStatus)
+        val initialRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
+        controller.onServiceStarted(activeProfileId, sessionTitle, activeCtrlStatus, initialRuntimeGroups)
         controllerWarning?.let { controller.onServiceError(it) }
-        controller.refreshRuntimeGroups()
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(activeProfileId)
         HacBoxTileService.requestTileRefresh(this)
@@ -1008,9 +1008,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             warning = failureMessage,
         )
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
-        controller.onServiceStarted(lastGood.activeProfileId, lastGood.sessionTitle, restoredStatus)
+        val restoredRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
+        controller.onServiceStarted(lastGood.activeProfileId, lastGood.sessionTitle, restoredStatus, restoredRuntimeGroups)
         controller.onServiceError(failureMessage)
-        controller.refreshRuntimeGroups()
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(lastGood.activeProfileId)
         HacBoxTileService.requestTileRefresh(this)

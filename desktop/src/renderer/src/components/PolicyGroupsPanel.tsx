@@ -57,6 +57,7 @@ export interface PolicyGroupDisplay {
   persisted?: PolicyGroup
   isPrimary?: boolean
   ruleCount?: number
+  isResolvedDirect?: boolean
 }
 
 export function buildDesktopPolicyModels(
@@ -367,7 +368,8 @@ export function buildDesktopPolicyModels(
       candidates,
       persisted: dto,
       isPrimary: idx === 0,
-      ruleCount: ruleCountByGroupTag[tag] || 0
+      ruleCount: ruleCountByGroupTag[tag] || 0,
+      isResolvedDirect: leaf.toLowerCase() === 'direct'
     }
   })
 }

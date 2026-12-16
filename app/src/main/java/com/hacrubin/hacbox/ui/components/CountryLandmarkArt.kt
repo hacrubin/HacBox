@@ -2,13 +2,17 @@ package com.hacrubin.hacbox.ui.components
 
 import android.util.LruCache
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -18,9 +22,34 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
+import com.hacrubin.hacbox.data.repo.EgressIpInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+
+/**
+ * Resolves the landmark country code for the active route:
+ * - Uses live egress country when it matches the current proxy/direct route.
+ * - Falls back to proxy node name ONLY while actually routing via a proxy exit.
+ * - Falls back to the last verified direct country while disconnected or in direct mode,
+ *   so disconnecting never keeps the previous proxy landmark frozen until direct IP probe returns.
+ */
+internal fun resolveLandmarkCountryCode(
+    egressInfo: EgressIpInfo?,
+    exitNodeName: String?,
+    useProxyExit: Boolean,
+    lastDirectCountryCode: String,
+): String {
+    val live = egressInfo?.countryCode.orEmpty().trim().uppercase()
+    val liveMatchesRoute = egressInfo != null && egressInfo.isDirect == !useProxyExit
+    val cachedDirect = lastDirectCountryCode.trim().uppercase()
+    return when {
+        liveMatchesRoute && live.length == 2 -> live
+        useProxyExit -> inferCountryCodeFromNodeName(exitNodeName)
+        cachedDirect.length == 2 -> cachedDirect
+        else -> ""
+    }
+}
 
 /**
  * Full-width multi-layer panoramic architectural skyline renderer on a normalized 420x180 canvas.
@@ -39,27 +68,49 @@ fun CountryLandmarkArt(
 ) {
     val code = countryCode.trim().uppercase()
     val key = panoramicSceneKey(code)
-    val initial = remember { sceneCache.get(key) }
-    // Show a cached skyline on the first frame. A known node region can be
-    // displayed while the exit lookup is still in flight.
-    val ready by produceState(initial, key, resolving && code.isBlank()) {
+    val holdWhileResolving = resolving && code.isBlank()
+    var lastDisplayed by remember { mutableStateOf<CompiledPanoramicScene?>(null) }
+    // Synchronous cache lookup eliminates the 1-2 frame async lag when switching between cached cities.
+    val syncHit = if (code.isBlank() && lastDisplayed != null) {
+        null
+    } else {
+        sceneCache.get(key)
+    }
+    val asyncCompiled by produceState(
+        initialValue = syncHit ?: lastDisplayed,
+        key1 = key,
+        key2 = holdWhileResolving,
+    ) {
+        if (holdWhileResolving && value != null) return@produceState
         if (value?.scene?.key == key) return@produceState
         if (value != null && code.isBlank()) {
-            if (resolving) return@produceState
             delay(240L)
         }
         value = sceneCache.get(key) ?: withContext(Dispatchers.Default) {
             compileScene(panoramicSceneFor(key)).also { sceneCache.put(key, it) }
         }
     }
-    val current = ready ?: return
+    val current = when {
+        holdWhileResolving && lastDisplayed != null -> lastDisplayed
+        syncHit != null -> syncHit
+        asyncCompiled?.scene?.key == key -> asyncCompiled
+        else -> lastDisplayed ?: asyncCompiled
+    } ?: return
+    if (current !== lastDisplayed) {
+        SideEffect { lastDisplayed = current }
+    }
+    val connectedIntensity by animateFloatAsState(
+        targetValue = if (connected) 1f else 0.78f,
+        animationSpec = tween(280),
+        label = "landmarkConnectedIntensity",
+    )
     Crossfade(
         targetState = current,
         modifier = modifier,
-        animationSpec = tween(360),
+        animationSpec = tween(280),
         label = "panoramicLandmarkCrossfade",
     ) { compiled ->
-        LandmarkCanvas(compiled, accentColor, isDark, connected)
+        LandmarkCanvas(compiled, accentColor, isDark, connectedIntensity)
     }
 }
 
@@ -68,17 +119,16 @@ private fun LandmarkCanvas(
     compiled: CompiledPanoramicScene,
     accentColor: Color,
     isDark: Boolean,
-    connected: Boolean,
+    connectedIntensity: Float,
 ) {
     val scene = compiled.scene
 
-    val base = if (connected) accentColor else accentColor.copy(alpha = 0.62f)
-    val glowColor = base.copy(alpha = if (isDark) 0.22f else 0.13f)
+    val glowColor = accentColor.copy(alpha = (if (isDark) 0.22f else 0.13f) * connectedIntensity)
     val sunColor = if (isDark) Color(0xFFBBD9FF).copy(alpha = 0.24f) else Color.White.copy(alpha = 0.84f)
     val cloudColor = if (isDark) Color.White.copy(alpha = 0.11f) else Color.White.copy(alpha = 0.72f)
-    val farColor = base.copy(alpha = if (isDark) 0.16f else 0.12f)
-    val midColor = base.copy(alpha = if (isDark) 0.28f else 0.22f)
-    val frontColor = base.copy(alpha = if (isDark) 0.60f else 0.50f)
+    val farColor = accentColor.copy(alpha = (if (isDark) 0.16f else 0.12f) * connectedIntensity)
+    val midColor = accentColor.copy(alpha = (if (isDark) 0.28f else 0.22f) * connectedIntensity)
+    val frontColor = accentColor.copy(alpha = (if (isDark) 0.60f else 0.50f) * connectedIntensity)
     val detailColor = if (isDark) Color(0xFFDCEEFF).copy(alpha = 0.54f) else Color.White.copy(alpha = 0.80f)
     val starColor = Color.White.copy(alpha = 0.28f)
 

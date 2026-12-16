@@ -95,6 +95,28 @@ export const WINBRIDGE_RUNNING = [
 
 export const RELEASES = [
   {
+    version: 'v0.2.8',
+    badgeZh: '全平台',
+    badgeEn: 'All Platforms',
+    platform: 'all',
+    titleZh: '多套主页样式、多方案路由与分时段流量统计',
+    titleEn: 'Dashboard styles, routing profiles & traffic analytics',
+    notesZh: [
+      '<strong>多套主页样式（默认「地标全景」）</strong>：双端新增「地标全景」「经典卡片」「沉浸聚光」「极简列表」四套主页风格，默认按当前出口地区呈现城市天际线并平滑切换，可在仪表盘右上角一键切换。',
+      '<strong>多方案路由与自定义规则集管理</strong>：支持创建与切换多套路由方案并按订阅独立绑定；新增规则集管理页，支持添加、更新与删除自定义规则集；分应用代理的绕过与仅代理列表独立持久化。',
+      '<strong>分时段流量统计</strong>：支持按今日 / 7 天 / 30 天查看代理与直连流量趋势，提供按应用、域名、节点的排行榜、统计口径筛选与隐藏小流量功能。',
+      '<strong>Shadowsocks 插件与订阅兼容增强</strong>：完整支持 <code>obfs</code>、<code>v2ray-plugin</code>、<code>shadow-tls</code>、<code>gost-plugin</code> 与 <code>restls</code> 插件并支持在节点编辑器中直接配置。',
+      '<strong>更新提醒与体验打磨</strong>：新增启动静默检查更新提醒与 Android 主屏快捷开关；优化 Windows 应用内更新体验；Clash API 外部面板展示可读节点名称并准确反映 UDP 能力，策略组测速更贴近真实连接延迟。'
+    ],
+    notesEn: [
+      '<strong>Customizable Home Styles (Landmark Default)</strong>: Four dashboard styles across mobile and desktop — Landmark (regional city skylines with smooth transitions), Classic Cards, Focus Prism, and Minimal List.',
+      '<strong>Routing Profiles & Custom Rule Sets</strong>: Create and switch multiple routing profiles with per-subscription binding, manage custom rule sets (add/update/delete), and persist Bypass and Allowlist per-app lists independently.',
+      '<strong>Time-Range Traffic Analytics</strong>: View Today / 7 Days / 30 Days proxy and direct traffic trends with App, Domain, and Node rankings, scope filters, and low-traffic hiding.',
+      '<strong>Shadowsocks Plugins & Subscription Compatibility</strong>: Full support for <code>obfs</code>, <code>v2ray-plugin</code>, <code>shadow-tls</code>, <code>gost-plugin</code>, and <code>restls</code> directly in the node editor with broader subscription compatibility.',
+      '<strong>Updates & Everyday Polish</strong>: Silent startup update alerts (toggleable in Settings), Android home-screen shortcut toggle, smoother Windows in-app updates, readable node names and accurate UDP flags in Clash API panels, and improved policy-group latency testing.'
+    ]
+  },
+  {
     version: 'v0.2.7',
     badgeZh: '全平台',
     badgeEn: 'All Platforms',
@@ -274,5 +296,6 @@ export const ACKNOWLEDGEMENTS = [
   { name: 'NekoBoxForAndroid', url: 'https://github.com/MatsuriDayo/NekoBoxForAndroid' },
   { name: 'FlClash', url: 'https://github.com/chen08209/FlClash' },
   { name: 'chrisbanes/haze', url: 'https://github.com/chrisbanes/haze' },
+  { name: 'MetaCubeX/restls-client-go', url: 'https://github.com/MetaCubeX/restls-client-go' },
   { name: 'MetaCubeX/metacubexd', url: 'https://github.com/MetaCubeX/metacubexd' }
 ]

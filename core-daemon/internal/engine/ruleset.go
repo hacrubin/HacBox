@@ -478,7 +478,7 @@ func fetchValidatedRuleSet(ctx context.Context, client *http.Client, urls []stri
 			lastErr = err
 			continue
 		}
-		req.Header.Set("User-Agent", "HacBox/0.2.7 sing-box/1.14")
+		req.Header.Set("User-Agent", "HacBox/0.2.8 sing-box/1.14")
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err

@@ -71,6 +71,7 @@ export interface DesktopDashboardViewProps {
   stats: CoreStatsSnapshot
   history: TrafficPoint[]
   isRunning: boolean
+  isStopping: boolean
   isTransitioning: boolean
   isDirectMode: boolean
   isPolicyMode: boolean
@@ -86,6 +87,7 @@ export interface DesktopDashboardViewProps {
   testingGroupTags: Record<string, boolean>
   egressIp: EgressIpInfo | null
   egressLoading: boolean
+  lastDirectCountryCode: string
   ipRevealed: boolean
   detailsExpanded: boolean
   typeLabel: string
@@ -107,12 +109,27 @@ export interface DesktopDashboardViewProps {
   onOpenLocalProxy: () => void
 }
 
-function resolveCountryCode(p: DesktopDashboardViewProps): string {
+function resolveLandmarkCountryCode(p: DesktopDashboardViewProps): string {
+  const visualConnected = p.isRunning || p.isStopping
+  const activeGroupIsDirect = p.isPolicyMode && Boolean(p.activePolicyGroup?.isResolvedDirect)
+  const useProxyExit = visualConnected && !p.isDirectMode && !activeGroupIsDirect
   const live = (p.egressIp?.countryCode || '').trim().toUpperCase()
-  if (live.length === 2) return live
-  if (p.isDirectMode) return ''
+  const liveMatchesRoute = p.egressIp !== null && p.egressIp.isDirect === !useProxyExit
+  if (liveMatchesRoute && live.length === 2) return live
+  if (useProxyExit) {
+    const exitName = p.isPolicyMode ? p.activePolicyGroup?.resolvedName : undefined
+    return inferCountryCodeFromNodeName(exitName || p.selectedProfile?.name)
+  }
+  const cachedDirect = (p.lastDirectCountryCode || '').trim().toUpperCase()
+  return cachedDirect.length === 2 ? cachedDirect : ''
+}
+
+function resolveNodeCountryCode(p: DesktopDashboardViewProps): string {
   const exitName = p.isPolicyMode ? p.activePolicyGroup?.resolvedName : undefined
-  return inferCountryCodeFromNodeName(exitName || p.selectedProfile?.name)
+  const inferred = inferCountryCodeFromNodeName(exitName || p.selectedProfile?.name)
+  if (inferred) return inferred
+  const live = (p.egressIp?.countryCode || '').trim().toUpperCase()
+  return live.length === 2 ? live : ''
 }
 
 function latencyColor(ms: number, testing: boolean): string {
@@ -172,15 +189,16 @@ function resolveActiveHeadline(p: DesktopDashboardViewProps) {
 // =================================================================================================
 
 export const DesktopLandmarkBody: React.FC<DesktopDashboardViewProps> = (p) => {
-  const countryCode = resolveCountryCode(p)
+  const visualConnected = p.isRunning || p.isStopping
+  const countryCode = resolveLandmarkCountryCode(p)
   const { headlineTitle, protocolShort, activeLatency, isTesting, canSwitchGroup } = resolveActiveHeadline(p)
   const totalSession = p.stats.downlinkTotal + p.stats.uplinkTotal
 
   const skyGradient = p.isDark
-    ? p.isRunning
+    ? visualConnected
       ? 'linear-gradient(180deg, rgba(var(--hb-primary-rgb), 0.20) 0%, rgba(var(--hb-primary-rgb), 0.08) 100%)'
       : 'linear-gradient(180deg, rgba(var(--hb-primary-rgb), 0.09) 0%, rgba(var(--hb-primary-rgb), 0.03) 100%)'
-    : p.isRunning
+    : visualConnected
       ? 'linear-gradient(180deg, rgba(var(--hb-primary-rgb), 0.14) 0%, rgba(var(--hb-primary-rgb), 0.05) 100%)'
       : 'linear-gradient(180deg, rgba(var(--hb-primary-rgb), 0.06) 0%, rgba(var(--hb-primary-rgb), 0.02) 100%)'
 
@@ -285,14 +303,19 @@ export const DesktopLandmarkBody: React.FC<DesktopDashboardViewProps> = (p) => {
                   filled
                 />
               )}
-              <span>{p.isRunning ? p.strings.dashboardActionDisconnect : p.strings.dashboardActionConnect}</span>
+              <span>{visualConnected ? p.strings.dashboardActionDisconnect : p.strings.dashboardActionConnect}</span>
             </button>
           </div>
 
           {/* Panoramic Skyline Stage overlapping 28px cleanly behind the rounded telemetry dock */}
           <div className="relative -mt-2 pt-[146px]">
             <div className="absolute inset-x-0 top-0 h-[174px]">
-              <CountryLandmarkArt countryCode={countryCode} isDark={p.isDark} connected={p.isRunning} />
+              <CountryLandmarkArt
+                countryCode={countryCode}
+                resolving={p.egressLoading}
+                isDark={p.isDark}
+                connected={visualConnected}
+              />
             </div>
 
             {/* Integrated Lower Telemetry Dock */}
@@ -306,7 +329,7 @@ export const DesktopLandmarkBody: React.FC<DesktopDashboardViewProps> = (p) => {
                     {p.strings.dashboardDurationLabel}
                   </div>
                   <div className="mt-0.5 text-[14.5px] font-semibold hb-mono tabular-nums">
-                    {p.isRunning ? formatDuration(p.elapsedMs) : '--:--:--'}
+                    {visualConnected ? formatDuration(p.elapsedMs) : '--:--:--'}
                   </div>
                 </div>
 
@@ -452,7 +475,7 @@ export const DesktopLandmarkBody: React.FC<DesktopDashboardViewProps> = (p) => {
 // =================================================================================================
 
 export const DesktopFocusBody: React.FC<DesktopDashboardViewProps> = (p) => {
-  const countryCode = resolveCountryCode(p)
+  const countryCode = resolveNodeCountryCode(p)
   const { headlineTitle, activeLatency, isTesting, canSwitchGroup } = resolveActiveHeadline(p)
   const totalSession = p.stats.downlinkTotal + p.stats.uplinkTotal
 
@@ -1164,7 +1187,7 @@ const InlineEgressControl: React.FC<{ p: DesktopDashboardViewProps; compact?: bo
   p,
   compact = false
 }) => (
-  <div className="flex items-center justify-between gap-2 min-w-0">
+  <div className="flex items-center justify-between gap-2 min-w-0 min-h-[38px]">
     <div className="flex items-center gap-2.5 min-w-0">
       <CountryFlagSvg countryCode={p.egressIp?.countryCode} width={compact ? 24 : 28} height={compact ? 16 : 19} />
       <div className="min-w-0">
@@ -1189,7 +1212,7 @@ const InlineEgressControl: React.FC<{ p: DesktopDashboardViewProps; compact?: bo
           </button>
           {!compact && p.qMeta && <TinyTagPill text={p.qMeta.text} accentColor={p.qMeta.color} />}
         </div>
-        {p.egressIp && p.orgSummary && (
+        {p.egressIp && p.orgSummary ? (
           <button
             type="button"
             onClick={p.onToggleDetailsExpanded}
@@ -1209,7 +1232,13 @@ const InlineEgressControl: React.FC<{ p: DesktopDashboardViewProps; compact?: bo
               />
             )}
           </button>
-        )}
+        ) : !p.egressIp && p.egressLoading ? (
+          <div
+            className="mt-1 h-[10px] w-[92px] rounded-full"
+            style={{ backgroundColor: 'var(--hb-block)' }}
+            aria-hidden="true"
+          />
+        ) : null}
       </div>
     </div>
     <PrismTooltip content={p.strings.refresh}>

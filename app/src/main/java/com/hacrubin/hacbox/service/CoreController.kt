@@ -12,6 +12,7 @@ import com.hacrubin.hacbox.data.model.ControllerApplyOutcome
 import com.hacrubin.hacbox.data.model.CoreLogEntry
 import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.CoreStatsSnapshot
+import com.hacrubin.hacbox.data.model.OutboundGroupSnapshot
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.PendingPolicyTemplate
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
@@ -22,6 +23,7 @@ import com.hacrubin.hacbox.data.model.TrafficSample
 import com.hacrubin.hacbox.data.model.awaitControllerReloadOutcome
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.parser.SubscriptionCompat
+import com.hacrubin.hacbox.data.repo.EgressIpInfo
 import com.hacrubin.hacbox.data.repo.EgressIpInspector
 import com.hacrubin.hacbox.data.repo.EgressIpUiState
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
@@ -252,6 +254,16 @@ class CoreController(
     private val _egressIpState = MutableStateFlow(EgressIpUiState())
     val egressIpState: StateFlow<EgressIpUiState> = _egressIpState.asStateFlow()
 
+    private val _lastDirectCountryCode = MutableStateFlow("")
+    val lastDirectCountryCode: StateFlow<String> = _lastDirectCountryCode.asStateFlow()
+
+    private data class CachedEgressEntry(
+        val info: EgressIpInfo,
+        val storedAtMs: Long,
+    )
+
+    private val egressCache = ConcurrentHashMap<String, CachedEgressEntry>()
+
     @Volatile
     private var egressIpJob: Job? = null
 
@@ -360,6 +372,8 @@ class CoreController(
      */
     fun onHostNetworkChanged(@Suppress("UNUSED_PARAMETER") reason: String) {
         hostEpoch.incrementAndGet()
+        egressCache.clear()
+        _lastDirectCountryCode.value = ""
         EgressIpInspector.evictConnections()
         if (appForeground.get() && dashboardVisible.get()) {
             refreshEgressIp(force = false, delayMs = 600L, evictPools = true)
@@ -843,6 +857,63 @@ class CoreController(
         }
     }
 
+    private suspend fun resolveEgressRouteDescriptor(
+        settings: com.hacrubin.hacbox.data.model.AppSettings,
+        useProxy: Boolean,
+        snaps: List<OutboundGroupSnapshot>,
+        chosenGroupTag: String?,
+        probeHostEpoch: Long,
+    ): Triple<String?, Boolean, String> {
+        if (!useProxy) {
+            return Triple("direct:h$probeHostEpoch", true, "direct")
+        }
+        if (settings.policyGroupsEnabled) {
+            val chosenSnap = chosenGroupTag?.let { tag -> snaps.firstOrNull { it.tag == tag } }
+            val leafTag = chosenSnap?.chain?.lastOrNull()?.ifBlank { null }
+                ?: chosenSnap?.resolved?.ifBlank { null }
+                ?: chosenSnap?.selected?.ifBlank { null }
+                ?: ""
+            if (leafTag.equals("direct", ignoreCase = true)) {
+                return Triple("direct:h$probeHostEpoch", true, "direct")
+            }
+            if (leafTag.startsWith("node_")) {
+                val pid = leafTag.removePrefix("node_").toLongOrNull()
+                val profile = pid?.let { repository.getProfile(it) }
+                if (profile != null) {
+                    val key = "proxy:${settings.outboundMode.name}:node:${profile.id}:${profile.protocol}:${profile.server}:${profile.serverPort}:${profile.configJson.hashCode()}:h$probeHostEpoch"
+                    return Triple(key, false, leafTag)
+                }
+            }
+            return Triple(null, false, leafTag)
+        }
+        val profile = repository.getProfile(settings.selectedProfileId)
+        val key = profile?.let {
+            "proxy:${settings.outboundMode.name}:node:${it.id}:${it.protocol}:${it.server}:${it.serverPort}:${it.configJson.hashCode()}:h$probeHostEpoch"
+        }
+        return Triple(key, false, if (profile != null) "node_${profile.id}" else "")
+    }
+
+    private fun getFreshEgressCache(
+        key: String,
+        nowMs: Long,
+        expectedDirect: Boolean,
+    ): EgressIpInfo? {
+        val entry = egressCache[key] ?: return null
+        if (nowMs - entry.storedAtMs > EGRESS_CACHE_TTL_MS || entry.info.isDirect != expectedDirect) {
+            egressCache.remove(key, entry)
+            return null
+        }
+        return entry.info
+    }
+
+    private fun putEgressCache(key: String, info: EgressIpInfo, nowMs: Long) {
+        if (egressCache.size >= MAX_EGRESS_CACHE_ENTRIES && !egressCache.containsKey(key)) {
+            val oldest = egressCache.entries.minByOrNull { it.value.storedAtMs }?.key
+            if (oldest != null) egressCache.remove(oldest)
+        }
+        egressCache[key] = CachedEgressEntry(info = info, storedAtMs = nowMs)
+    }
+
     private suspend fun scheduleEgressIpProbeLocked(
         force: Boolean,
         delayMs: Long,
@@ -866,17 +937,25 @@ class CoreController(
         } else {
             null
         }
+        val probeHostEpoch = hostEpoch.get()
+        val (cacheKey, expectedDirect, resolvedLeafTag) = resolveEgressRouteDescriptor(
+            settings = settings,
+            useProxy = useProxy,
+            snaps = snaps,
+            chosenGroupTag = chosenGroupTag,
+            probeHostEpoch = probeHostEpoch,
+        )
         val probeKey = buildString {
             append(if (useProxy) "proxy" else "direct")
             append(':').append(settings.outboundMode.name)
-            append(':').append(if (settings.policyGroupsEnabled) "pg:${chosenGroupTag.orEmpty()}" else "node:${if (useProxy) settings.selectedProfileId else -1L}")
+            append(':').append(if (settings.policyGroupsEnabled) "pg:${chosenGroupTag.orEmpty()}:$resolvedLeafTag" else "node:${if (useProxy) settings.selectedProfileId else -1L}")
             append(':').append(settings.mixedPort)
             append(":c").append(coreEpoch.get())
-            append(":h").append(hostEpoch.get())
+            append(":h").append(probeHostEpoch)
             append(":r").append(routeEpoch.get())
         }
         val existing = _egressIpState.value
-        val pathFlipped = existing.info != null && existing.info.isDirect == useProxy
+        val pathFlipped = existing.info != null && existing.info.isDirect != expectedDirect
         val routeChanged = lastEgressProbeKey != null && lastEgressProbeKey != probeKey
 
         // Never fire non-forced background or off-tab probes; defer cleanly until Dashboard is visible
@@ -904,8 +983,13 @@ class CoreController(
         inFlightProbeKey = probeKey
         pendingEgressResync.set(false)
         val clearStaleInfo = pathFlipped || (routeChanged && useProxy)
+        val cachedPreview = if (clearStaleInfo && cacheKey != null) {
+            getFreshEgressCache(cacheKey, System.currentTimeMillis(), expectedDirect)
+        } else {
+            null
+        }
         _egressIpState.value = EgressIpUiState(
-            info = if (clearStaleInfo) null else existing.info,
+            info = if (clearStaleInfo) cachedPreview else existing.info,
             loading = true,
             error = null,
         )
@@ -949,12 +1033,27 @@ class CoreController(
                 if (egressProbeSeq.get() != seq) return@launch
                 res.fold(
                     onSuccess = { info ->
+                        val nowMs = System.currentTimeMillis()
                         lastEgressProbeKey = probeKey
-                        lastEgressSuccessMs = System.currentTimeMillis()
+                        lastEgressSuccessMs = nowMs
+                        if (hostEpoch.get() == probeHostEpoch) {
+                            if (cacheKey != null && info.isDirect == expectedDirect) {
+                                putEgressCache(cacheKey, info, nowMs)
+                            }
+                            if (info.isDirect) {
+                                val cc = info.countryCode.trim().uppercase()
+                                if (cc.length == 2) {
+                                    _lastDirectCountryCode.value = cc
+                                }
+                            }
+                        }
                         _egressIpState.value = EgressIpUiState(info = info, loading = false, error = null)
                     },
                     onFailure = { err ->
                         if (err is CancellationException) throw err
+                        if (clearStaleInfo && cacheKey != null) {
+                            egressCache.remove(cacheKey)
+                        }
                         _egressIpState.update { curState ->
                             curState.copy(
                                 info = if (clearStaleInfo) null else curState.info,
@@ -1891,8 +1990,12 @@ class CoreController(
         profileId: Long,
         profileName: String,
         controllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
+        initialRuntimeGroups: List<OutboundGroupSnapshot>? = null,
     ) {
         val epoch = coreEpoch.incrementAndGet()
+        if (initialRuntimeGroups != null) {
+            _runtimeGroups.value = initialRuntimeGroups
+        }
         _activeControllerStatus.value = controllerStatus.copy(runEpoch = epoch)
         _coreState.value = CoreState.RUNNING
         _activeProfileId.value = profileId
@@ -1900,7 +2003,7 @@ class CoreController(
         _connectedSinceMs.value = System.currentTimeMillis()
         _lastError.value = null
         recordLocalLog(4, "HacBox started with profile: $profileName")
-        refreshEgressIp(force = false, delayMs = 350L, evictPools = true)
+        refreshEgressIp(force = false, delayMs = 80L, evictPools = true)
     }
 
     internal fun onReloadRejected(
@@ -1941,7 +2044,7 @@ class CoreController(
         _trafficHistory.value = List(40) { TrafficSample() }
         if (!wasAlreadyStopped) {
             coreEpoch.incrementAndGet()
-            refreshEgressIp(force = false, delayMs = 450L, evictPools = true)
+            refreshEgressIp(force = false, delayMs = 120L, evictPools = true)
         }
     }
 
@@ -1988,6 +2091,8 @@ class CoreController(
         private const val MAX_LOG_ENTRIES = 1000
         private const val EGRESS_CONFIRM_RETRY_MS = 1200L
         private const val EGRESS_RESUME_STALE_MS = 60_000L
+        private const val EGRESS_CACHE_TTL_MS = 5 * 60_000L
+        private const val MAX_EGRESS_CACHE_ENTRIES = 32
         private const val LINK_CHANGE_DEBOUNCE_MS = 1_200L
         private val EGRESS_RECHECK_DELAYS_MS = longArrayOf(15_000L, 45_000L)
 

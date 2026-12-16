@@ -95,6 +95,7 @@ interface AppStoreState {
   egressIp: EgressIpInfo | null
   egressLoading: boolean
   egressError: string | null
+  lastDirectCountryCode: string
   testingProfileIds: Record<number, boolean>
   appBundles: AppBundleInfo[]
   bundlesLoading: boolean
@@ -413,7 +414,101 @@ function hydrateRecentLogs(
 // FlClash / Android CoreController.kt aligned Egress IP probe scheduler state
 const EGRESS_CONFIRM_RETRY_MS = 1200
 const EGRESS_RESUME_STALE_MS = 60_000
+const EGRESS_CACHE_TTL_MS = 5 * 60_000
+const MAX_EGRESS_CACHE_ENTRIES = 32
 const EGRESS_RECHECK_DELAYS_MS = [15_000, 45_000]
+
+interface CachedEgressEntry {
+  info: EgressIpInfo
+  storedAtMs: number
+}
+
+const egressCache = new Map<string, CachedEgressEntry>()
+
+function getFreshEgressCache(
+  key: string,
+  nowMs: number,
+  expectedDirect: boolean
+): EgressIpInfo | null {
+  const entry = egressCache.get(key)
+  if (!entry) return null
+  if (nowMs - entry.storedAtMs > EGRESS_CACHE_TTL_MS || entry.info.isDirect !== expectedDirect) {
+    egressCache.delete(key)
+    return null
+  }
+  return entry.info
+}
+
+function putEgressCache(key: string, info: EgressIpInfo, nowMs: number): void {
+  if (egressCache.size >= MAX_EGRESS_CACHE_ENTRIES && !egressCache.has(key)) {
+    let oldestKey: string | null = null
+    let oldestTs = Infinity
+    for (const [k, v] of egressCache.entries()) {
+      if (v.storedAtMs < oldestTs) {
+        oldestTs = v.storedAtMs
+        oldestKey = k
+      }
+    }
+    if (oldestKey !== null) egressCache.delete(oldestKey)
+  }
+  egressCache.set(key, { info, storedAtMs: nowMs })
+}
+
+function hashProfileConfig(profile: ProxyProfile): string {
+  const raw = JSON.stringify(profile.config || {})
+  let h = 2166136261
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return `${profile.id}:${profile.protocol}:${profile.config?.server || ''}:${profile.config?.serverPort || 0}:${h >>> 0}`
+}
+
+function resolveDesktopEgressRoute(
+  settings: AppSettings,
+  useProxy: boolean,
+  snaps: OutboundGroupSnapshot[],
+  profiles: ProxyProfile[],
+  targetGroupTag: string,
+  probeHostEpoch: number
+): { cacheKey: string | null; expectedDirect: boolean; resolvedLeafTag: string } {
+  if (!useProxy) {
+    return { cacheKey: `direct:h${probeHostEpoch}`, expectedDirect: true, resolvedLeafTag: 'direct' }
+  }
+  if (settings.policyGroupsEnabled) {
+    const snap = targetGroupTag ? snaps.find((g) => g.tag === targetGroupTag) : snaps[0]
+    const chain = snap?.chain || []
+    const leafTag =
+      (chain.length > 0 ? chain[chain.length - 1] : '') ||
+      snap?.resolved ||
+      snap?.selected ||
+      ''
+    if (leafTag.toLowerCase() === 'direct') {
+      return { cacheKey: `direct:h${probeHostEpoch}`, expectedDirect: true, resolvedLeafTag: 'direct' }
+    }
+    if (leafTag.startsWith('node_')) {
+      const pid = Number(leafTag.slice(5))
+      const profile = Number.isFinite(pid) ? profiles.find((p) => p.id === pid) : undefined
+      if (profile) {
+        return {
+          cacheKey: `proxy:${settings.outboundMode}:node:${hashProfileConfig(profile)}:h${probeHostEpoch}`,
+          expectedDirect: false,
+          resolvedLeafTag: leafTag
+        }
+      }
+    }
+    return { cacheKey: null, expectedDirect: false, resolvedLeafTag: leafTag }
+  }
+  const profile = profiles.find((p) => p.id === settings.selectedProfileId)
+  if (!profile) {
+    return { cacheKey: null, expectedDirect: false, resolvedLeafTag: '' }
+  }
+  return {
+    cacheKey: `proxy:${settings.outboundMode}:node:${hashProfileConfig(profile)}:h${probeHostEpoch}`,
+    expectedDirect: false,
+    resolvedLeafTag: `node_${profile.id}`
+  }
+}
 
 let egressProbeSeq = 0
 let coreEpoch = 0
@@ -505,6 +600,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   egressIp: null,
   egressLoading: false,
   egressError: null,
+  lastDirectCountryCode: '',
   testingProfileIds: {},
   appBundles: [],
   bundlesLoading: false,
@@ -611,13 +707,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (routeMoved) routeEpoch += 1
       void get().inspectEgressIp({
         force: false,
-        delayMs: effectiveStatus.state === 'RUNNING' ? 350 : 450
+        delayMs: effectiveStatus.state === 'RUNNING' ? 80 : 120
       })
     } else if (routeMoved && effectiveStatus.state !== 'STARTING' && effectiveStatus.state !== 'STOPPING') {
       routeEpoch += 1
       void get().inspectEgressIp({
         force: false,
-        delayMs: effectiveStatus.state === 'RUNNING' ? 350 : 0
+        delayMs: effectiveStatus.state === 'RUNNING' ? 120 : 0
       })
     }
   },
@@ -643,14 +739,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           })
           if (st.state === 'STOPPED') {
             connectionsReqSeq += 1
-            set({ stats: emptyStats, connections: [] })
+            set({ stats: emptyStats, connections: [], runtimeGroups: [] })
           }
           if (coreMoved && st.state === 'RUNNING') {
             coreEpoch += 1
-            void get().inspectEgressIp({ force: false, delayMs: 350 })
+            void get().inspectEgressIp({ force: false, delayMs: 80 })
           } else if (coreMoved && st.state === 'STOPPED' && prevState && prevState !== 'STOPPED') {
             coreEpoch += 1
-            void get().inspectEgressIp({ force: false, delayMs: 450 })
+            void get().inspectEgressIp({ force: false, delayMs: 120 })
           }
         } else if (ev.method === 'event/stats') {
           coreDisconnectNotified = false
@@ -1405,12 +1501,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             ? wantedGroup
             : snaps[0]?.tag || get().policyGroups[0]?.tag || '')
         : ''
-    const probeKey = `${useProxy ? 'proxy' : 'direct'}:${settings.outboundMode}:${settings.policyGroupsEnabled ? `pg:${targetGroupTag}` : `node:${useProxy ? settings.selectedProfileId : -1}`}:${settings.mixedPort}:c${coreEpoch}:h${hostEpoch}:r${routeEpoch}`
+    const probeHostEpoch = hostEpoch
+    const { cacheKey, expectedDirect, resolvedLeafTag } = resolveDesktopEgressRoute(
+      settings,
+      useProxy,
+      snaps,
+      get().profiles,
+      targetGroupTag,
+      probeHostEpoch
+    )
+    const probeKey = `${useProxy ? 'proxy' : 'direct'}:${settings.outboundMode}:${settings.policyGroupsEnabled ? `pg:${targetGroupTag}:${resolvedLeafTag}` : `node:${useProxy ? settings.selectedProfileId : -1}`}:${settings.mixedPort}:c${coreEpoch}:h${probeHostEpoch}:r${routeEpoch}`
 
     const existingInfo = get().egressIp
     const existingLoading = get().egressLoading
     const existingError = get().egressError
-    const pathFlipped = existingInfo !== null && existingInfo.isDirect === useProxy
+    const pathFlipped = existingInfo !== null && existingInfo.isDirect !== expectedDirect
     const routeChanged = lastEgressProbeKey !== null && lastEgressProbeKey !== probeKey
 
     // Never fire non-forced background or off-tab probes; defer until Dashboard is visible
@@ -1434,8 +1539,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     inFlightProbeKey = probeKey
     pendingEgressResync = false
     const clearStaleInfo = pathFlipped || (routeChanged && useProxy)
+    const cachedPreview =
+      clearStaleInfo && cacheKey ? getFreshEgressCache(cacheKey, Date.now(), expectedDirect) : null
     set({
-      egressIp: clearStaleInfo ? null : existingInfo,
+      egressIp: clearStaleInfo ? cachedPreview : existingInfo,
       egressLoading: true,
       egressError: null
     })
@@ -1459,13 +1566,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           }
         }
         if (egressProbeSeq !== seq) return
+        const nowMs = Date.now()
         lastEgressProbeKey = probeKey
-        lastEgressSuccessMs = Date.now()
+        lastEgressSuccessMs = nowMs
         inFlightProbeKey = null
-        set({ egressIp: info, egressLoading: false, egressError: null })
+        let nextDirectCountry = get().lastDirectCountryCode
+        if (hostEpoch === probeHostEpoch) {
+          if (cacheKey && info.isDirect === expectedDirect) {
+            putEgressCache(cacheKey, info, nowMs)
+          }
+          if (info.isDirect) {
+            const cc = (info.countryCode || '').trim().toUpperCase()
+            if (cc.length === 2) nextDirectCountry = cc
+          }
+        }
+        set({
+          egressIp: info,
+          egressLoading: false,
+          egressError: null,
+          lastDirectCountryCode: nextDirectCountry
+        })
       } catch (err) {
         if (egressProbeSeq !== seq) return
         inFlightProbeKey = null
+        if (clearStaleInfo && cacheKey) {
+          egressCache.delete(cacheKey)
+        }
         set((s) => ({
           egressIp: clearStaleInfo ? null : s.egressIp,
           egressLoading: false,
@@ -1554,6 +1680,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   onHostNetworkChanged: () => {
     hostEpoch += 1
+    egressCache.clear()
+    set({ lastDirectCountryCode: '' })
     if (appForeground && dashboardVisible) {
       void get().inspectEgressIp({ force: false, delayMs: 600 })
     } else {

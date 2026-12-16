@@ -239,7 +239,7 @@ export default function App(): React.ReactElement {
         <StartupUpdateDialog
           open={showStartupUpdatePrompt}
           language={settings?.language || 'ZH_CN'}
-          currentVersion={updateState?.currentVersion || meta?.appVersion || '0.2.7'}
+          currentVersion={updateState?.currentVersion || meta?.appVersion || '0.2.8'}
           latestVersion={latestUpdateVersion}
           releaseNotes={updateState?.release?.releaseNotes || ''}
           isReadyToInstall={updateState?.phase === 'READY'}

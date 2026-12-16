@@ -112,6 +112,7 @@ data class PolicyGroupDisplayModel(
     val persisted: PolicyGroupDto?,
     val isPrimary: Boolean = false,
     val ruleCount: Int = 0,
+    val isResolvedDirect: Boolean = false,
 )
 
 @Composable
@@ -446,6 +447,7 @@ internal fun buildPolicyGroupDisplayModels(
             persisted = dto,
             isPrimary = idx == 0,
             ruleCount = ruleCountByGroupTag[tag] ?: 0,
+            isResolvedDirect = leafTag.equals("direct", ignoreCase = true),
         )
     }
 }

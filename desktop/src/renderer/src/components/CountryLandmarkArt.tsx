@@ -1,4 +1,4 @@
-import React, { useId, useMemo } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 
 export interface PanoramicSceneSpec {
   key: string
@@ -736,14 +736,16 @@ const FLANK_WINDOWS =
   winGrid(500, 140, 3, 2, 3, 2, 2.5, 2.5) +
   winGrid(658, 142, 3, 2, 3, 2, 2.5, 2.5)
 
-export const CountryLandmarkArt: React.FC<{
-  countryCode: string
+const LandmarkSceneLayer: React.FC<{
+  sceneKey: string
   isDark: boolean
   connected: boolean
+  uidSuffix: string
   className?: string
-}> = ({ countryCode, isDark, connected, className = '' }) => {
-  const uid = useId().replace(/:/g, '')
-  const scene = useMemo(() => panoramicSceneFor(countryCode), [countryCode])
+  style?: React.CSSProperties
+}> = ({ sceneKey, isDark, connected, uidSuffix, className = '', style }) => {
+  const uid = useId().replace(/:/g, '') + uidSuffix
+  const scene = useMemo(() => panoramicSceneFor(sceneKey), [sceneKey])
   const [leftFarY, rightFarY] = useMemo(() => extractFarEdgeY(scene.far), [scene.far])
 
   const flankFarLeft = useMemo(
@@ -759,7 +761,7 @@ export const CountryLandmarkArt: React.FC<{
     [rightFarY]
   )
 
-  const scale = connected ? 1 : 0.65
+  const scale = connected ? 1 : 0.78
   const glowAlpha = (isDark ? 0.22 : 0.13) * scale
   const farAlpha = (isDark ? 0.16 : 0.12) * scale
   const midAlpha = (isDark ? 0.28 : 0.22) * scale
@@ -768,13 +770,14 @@ export const CountryLandmarkArt: React.FC<{
   const sunColor = isDark ? 'rgba(187, 217, 255, 0.24)' : 'rgba(255, 255, 255, 0.84)'
   const cloudColor = isDark ? 'rgba(255, 255, 255, 0.11)' : 'rgba(255, 255, 255, 0.72)'
   const detailColor = isDark ? 'rgba(220, 238, 255, 0.54)' : 'rgba(255, 255, 255, 0.80)'
+  const layerTransition: React.CSSProperties = { transition: 'opacity 280ms ease' }
 
   return (
     <svg
-      key={scene.key}
       viewBox="-420 0 1260 180"
       preserveAspectRatio="xMidYMax slice"
       className={`block w-full h-full select-none pointer-events-none ${className}`}
+      style={style}
       aria-hidden="true"
     >
       <defs>
@@ -804,18 +807,18 @@ export const CountryLandmarkArt: React.FC<{
       <path d={FLANK_CLOUDS} fill={cloudColor} opacity="0.72" />
       {scene.clouds && <path d={scene.clouds} fill={cloudColor} />}
       {/* Single-alpha composited groups eliminate seam lines & alpha doubling between center and flanks */}
-      <g fill="rgb(var(--hb-primary-rgb))" opacity={farAlpha}>
+      <g fill="rgb(var(--hb-primary-rgb))" opacity={farAlpha} style={layerTransition}>
         <path d={flankFarLeft} />
         <path d={scene.far} />
         <path d={flankFarRight} />
       </g>
       {scene.snow && <path d={scene.snow} fill={detailColor} opacity="0.92" />}
-      <g fill="rgb(var(--hb-primary-rgb))" opacity={midAlpha}>
+      <g fill="rgb(var(--hb-primary-rgb))" opacity={midAlpha} style={layerTransition}>
         <path d={FLANK_MID_LEFT} />
         <path d={scene.mid} fillRule="evenodd" />
         <path d={FLANK_MID_RIGHT} />
       </g>
-      <g fill="rgb(var(--hb-primary-rgb))" opacity={frontAlpha}>
+      <g fill="rgb(var(--hb-primary-rgb))" opacity={frontAlpha} style={layerTransition}>
         <path d={FLANK_FRONT} />
         <path d={scene.front} />
         {scene.accent && <path d={scene.accent} />}
@@ -823,5 +826,101 @@ export const CountryLandmarkArt: React.FC<{
       <path d={FLANK_WINDOWS} fill={detailColor} opacity="0.75" />
       {scene.detail && <path d={scene.detail} fill={detailColor} />}
     </svg>
+  )
+}
+
+export const CountryLandmarkArt: React.FC<{
+  countryCode: string
+  resolving?: boolean
+  isDark: boolean
+  connected: boolean
+  className?: string
+}> = ({ countryCode, resolving = false, isDark, connected, className = '' }) => {
+  const cleanCode = (countryCode || '').trim().toUpperCase()
+  const targetKey = panoramicSceneFor(cleanCode).key
+  const [activeKey, setActiveKey] = useState(targetKey)
+  const [leavingKey, setLeavingKey] = useState<string | null>(null)
+  const [crossfadeActive, setCrossfadeActive] = useState(true)
+  const activeKeyRef = useRef(activeKey)
+  activeKeyRef.current = activeKey
+  const clearTimerRef = useRef<number | null>(null)
+  const raf1Ref = useRef<number | null>(null)
+  const raf2Ref = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (clearTimerRef.current !== null) window.clearTimeout(clearTimerRef.current)
+      if (raf1Ref.current !== null) window.cancelAnimationFrame(raf1Ref.current)
+      if (raf2Ref.current !== null) window.cancelAnimationFrame(raf2Ref.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    const current = activeKeyRef.current
+    if (targetKey === current) return
+    // Keep the previous skyline while a blank lookup is still resolving, and debounce fallback to WORLD.
+    if (!cleanCode && resolving) return
+
+    const commit = () => {
+      const from = activeKeyRef.current
+      if (targetKey === from) return
+      if (clearTimerRef.current !== null) window.clearTimeout(clearTimerRef.current)
+      if (raf1Ref.current !== null) window.cancelAnimationFrame(raf1Ref.current)
+      if (raf2Ref.current !== null) window.cancelAnimationFrame(raf2Ref.current)
+      setLeavingKey(from)
+      setActiveKey(targetKey)
+      setCrossfadeActive(false)
+      raf1Ref.current = window.requestAnimationFrame(() => {
+        raf1Ref.current = null
+        raf2Ref.current = window.requestAnimationFrame(() => {
+          raf2Ref.current = null
+          setCrossfadeActive(true)
+        })
+      })
+      clearTimerRef.current = window.setTimeout(() => {
+        clearTimerRef.current = null
+        setLeavingKey(null)
+      }, 300)
+    }
+
+    const delayTimer = !cleanCode ? window.setTimeout(commit, 240) : null
+    if (delayTimer === null) {
+      commit()
+    }
+
+    return () => {
+      if (delayTimer !== null) window.clearTimeout(delayTimer)
+    }
+  }, [targetKey, cleanCode, resolving])
+
+  return (
+    <div className={`relative w-full h-full ${className}`} aria-hidden="true">
+      {leavingKey && (
+        <LandmarkSceneLayer
+          key={`leave-${leavingKey}`}
+          sceneKey={leavingKey}
+          isDark={isDark}
+          connected={connected}
+          uidSuffix="-leave"
+          className="absolute inset-0"
+          style={{
+            opacity: crossfadeActive ? 0 : 1,
+            transition: 'opacity 280ms ease'
+          }}
+        />
+      )}
+      <LandmarkSceneLayer
+        key={`active-${activeKey}`}
+        sceneKey={activeKey}
+        isDark={isDark}
+        connected={connected}
+        uidSuffix="-active"
+        className="absolute inset-0"
+        style={{
+          opacity: leavingKey ? (crossfadeActive ? 1 : 0) : 1,
+          transition: leavingKey ? 'opacity 280ms ease' : undefined
+        }}
+      />
+    </div>
   )
 }

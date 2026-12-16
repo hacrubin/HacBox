@@ -91,6 +91,7 @@ import com.hacrubin.hacbox.ui.components.PulsingStatusDot
 import com.hacrubin.hacbox.ui.components.QuietLatencyText
 import com.hacrubin.hacbox.ui.components.TrafficBeatChart
 import com.hacrubin.hacbox.ui.components.inferCountryCodeFromNodeName
+import com.hacrubin.hacbox.ui.components.resolveLandmarkCountryCode
 import com.hacrubin.hacbox.ui.components.prismCombinedPressable
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismRowClickable
@@ -116,7 +117,7 @@ internal fun rememberDashboardElapsedMs(
                     delay(1000L)
                 }
             }
-        } else if (coreState != CoreState.RUNNING || connectedSinceMs <= 0L) {
+        } else if (coreState == CoreState.STOPPED || connectedSinceMs <= 0L) {
             elapsedMs = 0L
         }
     }
@@ -164,38 +165,53 @@ internal fun LandmarkDashboardBody(
     val testingProfileIds by coreController.testingProfileIds.collectAsStateWithLifecycle()
     val testingGroupTags by coreController.testingGroupTags.collectAsStateWithLifecycle()
     val egressTargetTag by coreController.egressTargetGroupTag.collectAsStateWithLifecycle()
+    val lastDirectCountry by coreController.lastDirectCountryCode.collectAsStateWithLifecycle()
 
     var ipRevealed by rememberSaveable { mutableStateOf(false) }
     var groupMenuOpen by remember { mutableStateOf(false) }
 
     val elapsedMs = rememberDashboardElapsedMs(coreState, connectedSinceMs, isActiveTab)
     val isRunning = coreState == CoreState.RUNNING
-    val isTransitioning = coreState == CoreState.STARTING || coreState == CoreState.STOPPING
+    val isStopping = coreState == CoreState.STOPPING
+    val isTransitioning = coreState == CoreState.STARTING || isStopping
+    val visualConnected = isRunning || isStopping
     val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
     val activePolicyGroup = remember(policyModels, egressTargetTag) {
         policyModels.firstOrNull { it.tag == egressTargetTag } ?: policyModels.firstOrNull()
     }
 
     val exitName = activePolicyGroup?.resolvedName ?: selectedProfile?.name
-    val resolvedCountryCode = remember(egressState.info?.countryCode, exitName, isDirectMode) {
-        val live = egressState.info?.countryCode.orEmpty().trim().uppercase()
-        when {
-            live.length == 2 -> live
-            !isDirectMode -> inferCountryCodeFromNodeName(exitName)
-            else -> ""
-        }
+    val activeGroupIsDirect = settings.policyGroupsEnabled && activePolicyGroup?.isResolvedDirect == true
+    val useProxyExit = visualConnected && !isDirectMode && !activeGroupIsDirect
+    val resolvedCountryCode = remember(egressState.info, exitName, useProxyExit, lastDirectCountry) {
+        resolveLandmarkCountryCode(
+            egressInfo = egressState.info,
+            exitNodeName = exitName,
+            useProxyExit = useProxyExit,
+            lastDirectCountryCode = lastDirectCountry,
+        )
     }
 
-    val skyTop = if (surfaces.isDark) {
-        lerp(surfaces.page, primary, if (isRunning) 0.16f else 0.06f)
+    val skyTopTarget = if (surfaces.isDark) {
+        lerp(surfaces.page, primary, if (visualConnected) 0.16f else 0.06f)
     } else {
-        lerp(Color(0xFFF6F8FC), primary, if (isRunning) 0.10f else 0.04f)
+        lerp(Color(0xFFF6F8FC), primary, if (visualConnected) 0.10f else 0.04f)
     }
-    val skyBottom = if (surfaces.isDark) {
-        lerp(surfaces.page, primary, if (isRunning) 0.07f else 0.02f)
+    val skyBottomTarget = if (surfaces.isDark) {
+        lerp(surfaces.page, primary, if (visualConnected) 0.07f else 0.02f)
     } else {
-        lerp(Color(0xFFF8FAFE), primary, if (isRunning) 0.04f else 0.015f)
+        lerp(Color(0xFFF8FAFE), primary, if (visualConnected) 0.04f else 0.015f)
     }
+    val skyTop by animateColorAsState(
+        targetValue = skyTopTarget,
+        animationSpec = tween(280),
+        label = "landmarkSkyTop",
+    )
+    val skyBottom by animateColorAsState(
+        targetValue = skyBottomTarget,
+        animationSpec = tween(280),
+        label = "landmarkSkyBottom",
+    )
     val skyBrush = remember(skyTop, skyBottom) {
         Brush.verticalGradient(colors = listOf(skyTop, skyBottom))
     }
@@ -391,7 +407,7 @@ internal fun LandmarkDashboardBody(
                                 )
                             }
                             Text(
-                                text = if (isRunning) strings.dashboardActionDisconnect else strings.dashboardActionConnect,
+                                text = if (isRunning || isStopping) strings.dashboardActionDisconnect else strings.dashboardActionConnect,
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -417,7 +433,7 @@ internal fun LandmarkDashboardBody(
                         resolving = egressState.loading,
                         accentColor = primary,
                         isDark = surfaces.isDark,
-                        connected = isRunning,
+                        connected = visualConnected,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(184.dp)
@@ -450,7 +466,7 @@ internal fun LandmarkDashboardBody(
                         ) {
                             LandmarkStatColumn(
                                 label = strings.dashboardDurationLabel,
-                                value = if (isRunning) FormatUtils.formatDuration(elapsedMs) else "--:--:--",
+                                value = if (visualConnected) FormatUtils.formatDuration(elapsedMs) else "--:--:--",
                                 mono = true,
                                 modifier = Modifier.weight(1.1f),
                             )
