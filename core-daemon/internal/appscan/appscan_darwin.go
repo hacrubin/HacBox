@@ -104,7 +104,13 @@ func readMacBundleInfo(bundlePath, iconDir string) *model.InstalledAppInfo {
 		}
 		icnsPath := filepath.Join(bundlePath, "Contents", "Resources", iconFile)
 		if _, err := os.Stat(icnsPath); err == nil && isIconCacheStale(cacheFile, icnsPath) {
-			_ = exec.Command("/usr/bin/sips", "-z", "64", "64", "-s", "format", "png", icnsPath, "--out", cacheFile).Run()
+			cmd := exec.Command("/usr/bin/sips", "-z", "64", "64", "-s", "format", "png", icnsPath, "--out", cacheFile)
+			if os.Getuid() != os.Geteuid() {
+				cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{
+					Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()),
+				}}
+			}
+			_ = cmd.Run()
 		}
 	}
 	iconData = readCachedIconDataURI(cacheFile)

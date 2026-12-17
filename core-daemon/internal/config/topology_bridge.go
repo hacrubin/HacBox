@@ -506,7 +506,7 @@ func BuildRuntimeConfigWithScopedTopology(
 		}
 	}
 
-	if settings.PerAppEnabled && !isDirectOnly {
+	if settings.TunEnabled && settings.PerAppEnabled && !isDirectOnly {
 		routeRules = append(routeRules, buildPerAppRouteRules(settings)...)
 	}
 

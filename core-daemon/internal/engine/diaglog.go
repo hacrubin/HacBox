@@ -104,6 +104,18 @@ func (d *DiagnosticLog) appendFileLocked(line string) {
 			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 		}
 	}
+	if os.Getuid() != os.Geteuid() {
+		// Only transfer a log we created, including the first one after rotation.
+		f, err := os.OpenFile(d.filePath, flags|os.O_EXCL, 0o600)
+		if err == nil {
+			defer f.Close()
+			if f.Chown(os.Getuid(), -1) == nil {
+				_, _ = f.WriteString(line)
+			}
+			return
+		}
+		flags &^= os.O_CREATE
+	}
 	f, err := os.OpenFile(d.filePath, flags, 0o644)
 	if err != nil {
 		return

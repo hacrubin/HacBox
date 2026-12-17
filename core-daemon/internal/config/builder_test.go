@@ -130,6 +130,76 @@ func TestSingBox1146DesktopConfigsAndPerAppRules(t *testing.T) {
 	}
 }
 
+func TestPerAppScopeInBothRuntimeBuilders(t *testing.T) {
+	cfg := model.DefaultProxyConfig()
+	cfg.Protocol = model.ProtocolVLESS
+	cfg.Server = "example.com"
+	cfg.ServerPort = 443
+	cfg.UUID = "11111111-2222-3333-4444-555555555555"
+	profiles := []model.ProxyProfile{{ID: 1, GroupID: 1, Name: "Demo", Config: cfg}}
+	entry := model.PerAppEntry{MatchMode: model.MatchModeProcessName, Pattern: "demo", Enabled: true}
+
+	for _, tc := range []struct {
+		name        string
+		tun, bypass bool
+		entries     []model.PerAppEntry
+		wantFilter  bool
+	}{
+		{"system proxy only", false, false, []model.PerAppEntry{entry}, false},
+		{"empty allowlist", true, false, nil, false},
+		{"disabled entry", true, false, []model.PerAppEntry{{Pattern: "demo"}}, false},
+		{"bypass", true, true, []model.PerAppEntry{entry}, true},
+		{"allowlist", true, false, []model.PerAppEntry{entry}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := model.DefaultAppSettings()
+			st.TunEnabled, st.PerAppEnabled = tc.tun, true
+			st.PerAppBypassMode, st.PerAppEntries = tc.bypass, tc.entries
+			single, err := config.BuildRuntimeConfig(cfg, st, nil, nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.PolicyGroupsEnabled = true
+			groups := []model.PolicyGroup{{ID: 1, Tag: "Main", Type: "selector", IncludeAllNodes: true}}
+			multi, err := config.BuildRuntimeConfigWithTopology(1, profiles, groups, st, nil, nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, raw := range []string{single, multi.ConfigJSON} {
+				var root struct {
+					Route struct{ Rules []map[string]any }
+				}
+				if err := json.Unmarshal([]byte(raw), &root); err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, rule := range root.Route.Rules {
+					if rule["outbound"] != "direct" {
+						continue
+					}
+					if _, ok := rule["network"]; ok {
+						t.Fatalf("unconditional direct rule: %v", rule)
+					}
+					if rule["type"] != "logical" {
+						continue
+					}
+					children := rule["rules"].([]any)
+					scope := children[0].(map[string]any)
+					match := children[1].(map[string]any)
+					if rule["mode"] != "and" || fmt.Sprint(scope["inbound"]) != "[tun-in]" ||
+						match["mode"] != "or" || match["invert"] != !tc.bypass {
+						t.Fatalf("incorrect TUN scope: %v", rule)
+					}
+					found = true
+				}
+				if found != tc.wantFilter {
+					t.Fatalf("per-app filter present = %t, want %t", found, tc.wantFilter)
+				}
+			}
+		})
+	}
+}
+
 func TestShareLinksAndClashYamlParsing(t *testing.T) {
 	links := []string{
 		"vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=abc123&sid=01#TestVLESS",

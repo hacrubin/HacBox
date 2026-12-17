@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/option"
 	sbrule "github.com/sagernet/sing-box/route/rule"
@@ -138,9 +139,8 @@ func (m *RuleSetManager) EnsureBundled() error {
 		if err != nil || ValidateRuleSetPayload("binary", raw) != nil {
 			continue
 		}
-		tmp := dest + ".tmp"
-		if err := os.WriteFile(tmp, raw, 0o644); err == nil {
-			_ = os.Rename(tmp, dest)
+		if err := userfile.Replace(dest, raw); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -278,12 +278,7 @@ func (m *RuleSetManager) DownloadEntry(
 		altExt = ".srs"
 	}
 	dest := filepath.Join(m.dataDir, tag+ext)
-	tmp := fmt.Sprintf("%s.%d.tmp", dest, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, body, 0o644); err != nil {
-		return entry, err
-	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(tmp)
+	if err := userfile.Replace(dest, body); err != nil {
 		return entry, err
 	}
 	// Remove stale alternate format copy so ResolvePaths stays unambiguous.
@@ -375,14 +370,8 @@ func (m *RuleSetManager) RestoreLocalFiles(bk RuleSetFileBackup) error {
 			return
 		}
 		if has {
-			tmp := fmt.Sprintf("%s.%d.restore", path, time.Now().UnixNano())
-			if err := os.WriteFile(tmp, data, 0o644); err != nil {
+			if err := userfile.Replace(path, data); err != nil {
 				errs = append(errs, fmt.Sprintf("write %s: %v", filepath.Base(path), err))
-				return
-			}
-			if err := os.Rename(tmp, path); err != nil {
-				_ = os.Remove(tmp)
-				errs = append(errs, fmt.Sprintf("rename %s: %v", filepath.Base(path), err))
 			}
 		} else if absent {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

@@ -16,6 +16,8 @@ var DefaultBypassDomains = []string{
 	"100ime-iat-api.xfyun.cn",
 	"localhost",
 	"127.*",
+	"::1",
+	"169.254.*",
 	"10.*",
 	"172.16.*",
 	"172.17.*",

@@ -106,6 +106,34 @@ func TestSeparateTrafficResetPreservesPendingProfileTraffic(t *testing.T) {
 	}
 }
 
+func TestSystemProxyToggleRollsBackOnDriverFailure(t *testing.T) {
+	s := newIsolatedRPCServer(t)
+	s.sysProxy = &sysProxyDriver{
+		isActive: func() bool { return false },
+		enable:   func(string, int, []string, string) error { return fmt.Errorf("networksetup denied") },
+	}
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.SystemProxyEnabled = false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.engine.Start(`{"outbounds":[{"type":"direct","tag":"direct"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	defer s.engine.Stop()
+	s.state = model.StateRunning
+	_, err := s.dispatch("settings/update", json.RawMessage(`{
+		"settings":{"systemProxyEnabled":true},
+		"fields":["systemProxyEnabled"]
+	}`))
+	if err == nil || !strings.Contains(err.Error(), "networksetup denied") {
+		t.Fatalf("expected proxy failure, got %v", err)
+	}
+	if s.store.Settings().SystemProxyEnabled || s.activeSysProxy {
+		t.Fatal("failed proxy toggle remained enabled")
+	}
+}
+
 func TestCombinedPerAppModeAndListUpdateSurvivesCloudSync(t *testing.T) {
 	s := newIsolatedRPCServer(t)
 	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {

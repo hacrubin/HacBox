@@ -67,8 +67,7 @@ mac:
     - en_GB
     - zh_CN
     - zh_TW
-  # Aligned with FlClash: unsigned distribution by default (Gatekeeper bypass via xattr -rd com.apple.quarantine).
-  # Populate CSC_LINK & APPLE_API_* env vars to switch to formal Developer ID + Notarization automatically.
+  # afterPack signs the finished bundle ad hoc while no Developer ID is configured.
   identity: null
   target:
     - target: dmg

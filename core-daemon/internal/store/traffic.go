@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 )
 
 const (
@@ -60,6 +61,7 @@ type TrafficStore struct {
 	mu        sync.Mutex
 	writeMu   sync.Mutex
 	filePath  string
+	loadErr   error
 	data      persistedTrafficData
 	dirty     bool
 	dataGen   uint64
@@ -78,7 +80,13 @@ func OpenTrafficStore(dataDir string) *TrafficStore {
 			Hourly:       make(map[string][24]trafficCounters),
 		},
 	}
-	if raw, err := os.ReadFile(fp); err == nil && len(raw) > 0 {
+	raw, err := os.ReadFile(fp)
+	if err != nil && !os.IsNotExist(err) {
+		// A non-elevated launch must not overwrite unreadable history.
+		ts.loadErr = err
+		return ts
+	}
+	if len(raw) > 0 {
 		var loaded persistedTrafficData
 		if err := json.Unmarshal(raw, &loaded); err == nil && loaded.Version > 0 {
 			if loaded.DailyApps == nil {
@@ -324,6 +332,10 @@ func (s *TrafficStore) Flush() error {
 	defer s.writeMu.Unlock()
 
 	s.mu.Lock()
+	if s.loadErr != nil {
+		s.mu.Unlock()
+		return s.loadErr
+	}
 	if !s.dirty {
 		s.mu.Unlock()
 		return nil
@@ -337,13 +349,7 @@ func (s *TrafficStore) Flush() error {
 	fp := s.filePath
 	s.mu.Unlock()
 
-	tmp := fmt.Sprintf("%s.%d.tmp", fp, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, fp); err != nil {
-		_ = os.Remove(tmp)
+	if err := userfile.Replace(fp, raw); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -375,18 +381,13 @@ func (s *TrafficStore) Reset() error {
 
 	// Persist the empty state BEFORE mutating in-memory counters so any lock/rename failure
 	// leaves in-memory state, dirty bit, and future flushes consistent with the disk file.
-	tmp := fmt.Sprintf("%s.%d.tmp", fp, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, fp); err != nil {
-		_ = os.Remove(tmp)
+	if err := userfile.Replace(fp, raw); err != nil {
 		return err
 	}
 
 	s.mu.Lock()
 	s.data = empty
+	s.loadErr = nil
 	s.dirty = false
 	s.dataGen++
 	s.mu.Unlock()

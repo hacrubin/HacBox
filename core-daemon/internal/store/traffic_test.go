@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -9,6 +10,26 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
+
+func TestUnreadableHistoryIsNotReplacedOnFlush(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hacbox-traffic.json")
+	// A directory also fails ReadFile when tests run as an administrator.
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ts := OpenTrafficStore(dir)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	ts.Record(time.Now(), []model.AppTrafficDelta{{App: "demo", ProxyDown: 10}})
+	if err := ts.Flush(); err == nil {
+		t.Fatal("flush should preserve history after a failed read")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unexpected replacement: %v", err)
+	}
+}
 
 func TestTrafficStoreDayWeekMonthPersistenceAndReset(t *testing.T) {
 	dir := t.TempDir()

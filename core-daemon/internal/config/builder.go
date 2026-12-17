@@ -268,7 +268,7 @@ func BuildRuntimeConfig(
 	}
 
 	// Desktop Per-App Proxy rules (process_path_regex + process_name)
-	if settings.PerAppEnabled && !isDirectOnly {
+	if settings.TunEnabled && settings.PerAppEnabled && !isDirectOnly {
 		routeRules = append(routeRules, buildPerAppRouteRules(settings)...)
 	}
 
@@ -446,57 +446,36 @@ func buildPerAppRouteRules(settings model.AppSettings) []any {
 		}
 	}
 
-	if settings.PerAppBypassMode {
-		// Bypass selected apps: matched apps go direct immediately
-		var out []any
-		if len(regexes) > 0 {
-			out = append(out, map[string]any{
-				"process_path_regex": regexes,
-				"action":             "route",
-				"outbound":           "direct",
-			})
-		}
-		if len(names) > 0 {
-			out = append(out, map[string]any{
-				"process_name": names,
-				"action":       "route",
-				"outbound":     "direct",
-			})
-		}
-		return out
-	}
-
-	// Allowlist ("Proxy Selected Only") mode:
-	// If zero apps are selected, route everything direct so nothing is unexpectedly proxied.
 	if len(regexes) == 0 && len(names) == 0 {
-		return []any{
-			map[string]any{
-				"network":  []string{"tcp", "udp"},
-				"action":   "route",
-				"outbound": "direct",
-			},
-		}
+		// The bypass and allow lists are independent. An empty slot has no effect.
+		return nil
 	}
 
-	subRules := make([]any, 0, 2)
+	selected := make([]any, 0, 2)
 	if len(regexes) > 0 {
-		subRules = append(subRules, map[string]any{"process_path_regex": regexes})
+		selected = append(selected, map[string]any{"process_path_regex": regexes})
 	}
 	if len(names) > 0 {
-		subRules = append(subRules, map[string]any{"process_name": names})
+		selected = append(selected, map[string]any{"process_name": names})
 	}
 
-	// Logical NOT(selected apps) -> direct; selected apps fall through to subsequent routing/proxy rules!
-	return []any{
-		map[string]any{
-			"type":     "logical",
-			"mode":     "or",
-			"rules":    subRules,
-			"invert":   true,
-			"action":   "route",
-			"outbound": "direct",
+	// Keep the inbound outside the inversion so explicit mixed-in requests
+	// always follow the normal route, even with TUN and system proxy both on.
+	return []any{map[string]any{
+		"type": "logical",
+		"mode": "and",
+		"rules": []any{
+			map[string]any{"inbound": []string{"tun-in"}},
+			map[string]any{
+				"type":   "logical",
+				"mode":   "or",
+				"rules":  selected,
+				"invert": !settings.PerAppBypassMode,
+			},
 		},
-	}
+		"action":   "route",
+		"outbound": "direct",
+	}}
 }
 
 func BuildUrlTestConfig(cfg model.ProxyConfig, settings model.AppSettings) (string, error) {

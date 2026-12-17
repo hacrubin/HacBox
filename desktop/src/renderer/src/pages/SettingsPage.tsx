@@ -477,7 +477,7 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                 mono: true,
                 type: 'number',
                 onApply: (v) => {
-                  const mtu = Math.max(1280, Math.min(65535, Number(v) || 9000))
+                  const mtu = Math.max(1280, Math.min(9000, Number(v) || settings.tunMtu))
                   void updateSettings({ tunMtu: mtu }, true)
                 }
               })

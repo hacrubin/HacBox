@@ -135,10 +135,11 @@ func newTestPowerServer(t *testing.T) *Server {
 	t.Helper()
 	dir := t.TempDir()
 	eng := engine.New(dir, dir)
+	// Keep logs in memory since recovery can log after publishing its final status.
 	return &Server{
 		dataDir:          dir,
 		engine:           eng,
-		diagLog:          engine.NewDiagnosticLog(dir),
+		diagLog:          engine.NewDiagnosticLog(""),
 		state:            model.StateRunning,
 		activeWinBridge:  true,
 		connectedSinceMs: 1700000000000,

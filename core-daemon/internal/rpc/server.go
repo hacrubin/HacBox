@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/parser"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
 	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/topology"
@@ -390,6 +392,9 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 	exe, _ := os.Executable()
 	if dashSrc := engine.ResolveBundledDashboardDir(rulesetDir, exe); dashSrc != "" {
 		engine.EnsureBundledDashboard(filepath.Join(dataDir, "runtime"), dashSrc)
+	}
+	if err := userfile.RestoreOwnership(dataDir); err != nil {
+		eng.LogHub().AppendSystem(3, "restore desktop file ownership: "+err.Error())
 	}
 	instBytes := make([]byte, 16)
 	_, _ = rand.Read(instBytes)
@@ -951,7 +956,7 @@ func (s *Server) getInstalledAppsCached(forceRefresh bool) []model.InstalledAppI
 
 func (s *Server) resolveTunPerApp(settings model.AppSettings) model.AppSettings {
 	out := settings
-	if !settings.PerAppEnabled {
+	if !settings.TunEnabled || !settings.PerAppEnabled {
 		return out
 	}
 	installed := s.getInstalledAppsCached(false)
@@ -1315,7 +1320,9 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
 	_ = s.engine.Stop()
 	if s.manageSysProxyInCore() {
-		_ = s.sysProxyOps().disable(s.userSID)
+		if err := s.sysProxyOps().disable(s.userSID); err != nil {
+			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
+		}
 	}
 	s.tunActive = false
 
@@ -1506,9 +1513,13 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		}
 	}
 
+	s.activeSysProxy = settings.SystemProxyEnabled
 	if settings.SystemProxyEnabled && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings), s.userSID); err != nil {
-			s.engine.LogHub().AppendSystem(3, "system proxy enable warning: "+err.Error())
+			s.activeSysProxy = false
+			warning := "system proxy enable warning: " + err.Error()
+			s.engine.LogHub().AppendSystem(3, warning)
+			controllerWarning = strings.TrimSpace(controllerWarning + "\n" + warning)
 		}
 	}
 
@@ -1529,7 +1540,6 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	s.lastError = controllerWarning
 	s.controllerEpoch++
 	s.activeWinBridge = useWinBridge
-	s.activeSysProxy = settings.SystemProxyEnabled
 	s.connectedSinceMs = model.NowMs()
 	if isDirect {
 		s.activeProfileID = -1
@@ -1572,22 +1582,24 @@ func (s *Server) stopCore() error {
 		s.winBridge.Stop()
 	}
 	if s.state == model.StateStopped {
+		var err error
 		if s.manageSysProxyInCore() {
-			_ = s.sysProxyOps().disable(s.userSID)
+			err = s.sysProxyOps().disable(s.userSID)
 		}
 		if hadPendingRecovery {
 			s.broadcastStatus(s.commitStatusLocked())
 		}
-		return nil
+		return err
 	}
 	s.state = model.StateStopping
 	s.broadcastStatus(s.commitStatusLocked())
 
+	var proxyErr error
 	if s.manageSysProxyInCore() {
-		_ = s.sysProxyOps().disable(s.userSID)
+		proxyErr = s.sysProxyOps().disable(s.userSID)
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
-	err := s.engine.Stop()
+	err := errors.Join(proxyErr, s.engine.Stop())
 	s.state = model.StateStopped
 	s.tunActive = false
 	s.activeConfigJSON = ""
@@ -2428,7 +2440,11 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			candidate.TunEnabled != prev.TunEnabled ||
 			candidate.WinBridgeEnabled != prev.WinBridgeEnabled
 
-		if ctrlChanged {
+		perAppChanged := candidate.TunEnabled && (candidate.PerAppEnabled != prev.PerAppEnabled ||
+			candidate.PerAppEnabled && (candidate.PerAppBypassMode != prev.PerAppBypassMode ||
+				!slices.Equal(candidate.PerAppEntries, prev.PerAppEntries) ||
+				!slices.Equal(candidate.TunAppBundles, prev.TunAppBundles)))
+		if ctrlChanged || perAppChanged {
 			p.ReloadIfRun = true
 		}
 
@@ -2527,19 +2543,32 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		// Live-toggle system proxy immediately if only systemProxyEnabled changed while running
-		if !p.ReloadIfRun && s.engine.IsRunning() && prev.SystemProxyEnabled != updated.SystemProxyEnabled {
-			if s.manageSysProxyInCore() {
+		// Serialize the running check and live switch with core shutdown.
+		if !p.ReloadIfRun && prev.SystemProxyEnabled != updated.SystemProxyEnabled {
+			s.opMu.Lock()
+			running := s.engine.IsRunning()
+			if running && s.manageSysProxyInCore() {
 				if updated.SystemProxyEnabled {
-					_ = s.sysProxyOps().enable("127.0.0.1", updated.MixedPort, s.effectiveSysProxyBypassDomains(updated), s.userSID)
+					err = s.sysProxyOps().enable("127.0.0.1", updated.MixedPort, s.effectiveSysProxyBypassDomains(updated), s.userSID)
 				} else {
-					_ = s.sysProxyOps().disable(s.userSID)
+					err = s.sysProxyOps().disable(s.userSID)
 				}
 			}
-			s.opMu.Lock()
+			if err != nil {
+				s.lastError = err.Error()
+				_, rollbackErr := s.store.UpdateSettings(func(st *model.AppSettings) {
+					st.SystemProxyEnabled = prev.SystemProxyEnabled
+				})
+				err = errors.Join(err, rollbackErr)
+			} else if running {
+				s.activeSysProxy = updated.SystemProxyEnabled
+			}
 			st := s.commitStatusLocked()
 			s.opMu.Unlock()
 			s.broadcastStatus(st)
+			if err != nil {
+				return s.stateSnapshot(), err
+			}
 		}
 		if p.ReloadIfRun && s.engine.IsRunning() {
 			if err := s.reloadSettingsWithRollback(prev, candidate); err != nil {
@@ -4827,7 +4856,9 @@ func (s *Server) stopRunningCoreOnlyLocked() {
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
 	_ = s.engine.Stop()
 	if s.manageSysProxyInCore() {
-		_ = s.sysProxyOps().disable(s.userSID)
+		if err := s.sysProxyOps().disable(s.userSID); err != nil {
+			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
+		}
 	}
 	s.state = model.StateStopped
 	s.tunActive = false

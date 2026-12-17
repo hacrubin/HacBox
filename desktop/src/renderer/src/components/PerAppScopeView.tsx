@@ -373,6 +373,12 @@ export const PerAppScopeView: React.FC<{ scope: PerAppScope; embedded?: boolean 
                 />
               </div>
             </div>
+            {settings?.perAppEnabled && !settings.perAppBypassMode &&
+              !enabledBundleIds.length && !entries.some((entry) => entry.enabled) && (
+                <p className="mt-2 text-[12px]" style={{ color: 'var(--hb-text-muted)' }}>
+                  {strings.appProxyAllowlistDesc}
+                </p>
+              )}
           </PrismCard>
         )}
 

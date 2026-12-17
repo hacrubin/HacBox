@@ -3,6 +3,7 @@
 package sysproxy
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -11,17 +12,21 @@ import (
 )
 
 var (
-	mu               sync.Mutex
-	active           bool
-	configuredSvcs   []string
+	proxyKinds = []string{"webproxy", "securewebproxy", "socksfirewallproxy"}
+	mu         sync.Mutex
+	active     bool
+	configured []proxySetting
 )
 
 func listActiveNetworkServices() ([]string, error) {
-	out, err := exec.Command("/usr/sbin/networksetup", "-listallnetworkservices").Output()
+	out, err := exec.Command("/usr/sbin/networksetup", "-listallnetworkservices").CombinedOutput()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	var services []string
+	if strings.Contains(string(out), "** Error") {
+		return nil, errors.New(strings.TrimSpace(string(out)))
+	}
 	for _, line := range strings.Split(string(out), "\n") {
 		s := strings.TrimSpace(line)
 		if s == "" || strings.HasPrefix(s, "*") || strings.HasPrefix(strings.ToLower(s), "an asterisk") {
@@ -46,48 +51,97 @@ func Enable(host string, port int, bypass []string, _ string) error {
 	if err != nil {
 		return fmt.Errorf("list macOS network services: %w", err)
 	}
-	portStr := strconv.Itoa(port)
-	var applied []string
-	var macBypass []string
+	if len(services) == 0 {
+		return errors.New("no active macOS network services")
+	}
+	var domains []string
 	for _, b := range bypass {
 		if b != "<local>" {
-			macBypass = append(macBypass, b)
+			domains = append(domains, b)
 		}
 	}
 	for _, svc := range services {
-		_ = exec.Command("/usr/sbin/networksetup", "-setwebproxy", svc, host, portStr).Run()
-		_ = exec.Command("/usr/sbin/networksetup", "-setsecurewebproxy", svc, host, portStr).Run()
-		_ = exec.Command("/usr/sbin/networksetup", "-setsocksfirewallproxy", svc, host, portStr).Run()
-		_ = exec.Command("/usr/sbin/networksetup", "-setwebproxystate", svc, "on").Run()
-		_ = exec.Command("/usr/sbin/networksetup", "-setsecurewebproxystate", svc, "on").Run()
-		_ = exec.Command("/usr/sbin/networksetup", "-setsocksfirewallproxystate", svc, "on").Run()
-		if len(macBypass) > 0 {
-			args := append([]string{"-setproxybypassdomains", svc}, macBypass...)
-			_ = exec.Command("/usr/sbin/networksetup", args...).Run()
+		for _, kind := range proxyKinds {
+			if err := networkSetup("-set"+kind, svc, host, strconv.Itoa(port)); err != nil {
+				return errors.Join(err, disableLocked())
+			}
+			recordConfigured(proxySetting{svc, kind})
+			if err := networkSetup("-set"+kind+"state", svc, "on"); err != nil {
+				return errors.Join(err, disableLocked())
+			}
 		}
-		applied = append(applied, svc)
+		if len(domains) > 0 {
+			if err := networkSetup("-setproxybypassdomains", svc, domains...); err != nil {
+				return errors.Join(err, disableLocked())
+			}
+		}
 	}
-	configuredSvcs = applied
 	active = true
 	return nil
+}
+
+type proxySetting struct {
+	service string
+	kind    string
+}
+
+func recordConfigured(target proxySetting) {
+	for _, existing := range configured {
+		if existing == target {
+			return
+		}
+	}
+	configured = append(configured, target)
+}
+
+func networkSetup(action, service string, values ...string) error {
+	args := append([]string{action, service}, values...)
+	out, err := exec.Command("/usr/sbin/networksetup", args...).CombinedOutput()
+	message := strings.TrimSpace(string(out))
+	if err != nil {
+		return fmt.Errorf("networksetup %s %q: %w %s", action, service, err, message)
+	}
+	if strings.Contains(message, "** Error") {
+		return fmt.Errorf("networksetup %s %q: %s", action, service, message)
+	}
+	return nil
+}
+
+// --clear-sysproxy runs in a fresh process with no in-memory ownership list.
+func Clear(_ string) error {
+	mu.Lock()
+	defer mu.Unlock()
+	services, err := listActiveNetworkServices()
+	if err != nil {
+		return err
+	}
+	for _, svc := range services {
+		for _, kind := range proxyKinds {
+			recordConfigured(proxySetting{svc, kind})
+		}
+	}
+	return disableLocked()
 }
 
 func Disable(_ string) error {
 	mu.Lock()
 	defer mu.Unlock()
+	return disableLocked()
+}
 
-	services := configuredSvcs
-	if len(services) == 0 {
-		services, _ = listActiveNetworkServices()
+// Keep failed operations for the next cleanup attempt.
+func disableLocked() error {
+	var failed []proxySetting
+	var errs []error
+	for _, setting := range configured {
+		if err := networkSetup("-set"+setting.kind+"state", setting.service, "off"); err != nil {
+			failed = append(failed, setting)
+			errs = append(errs, err)
+		}
 	}
-	for _, svc := range services {
-		_ = exec.Command("/usr/sbin/networksetup", "-setwebproxystate", svc, "off").Run()
-		_ = exec.Command("/usr/sbin/networksetup", "-setsecurewebproxystate", svc, "off").Run()
-		_ = exec.Command("/usr/sbin/networksetup", "-setsocksfirewallproxystate", svc, "off").Run()
-	}
-	configuredSvcs = nil
+	configured = failed
 	active = false
-	return nil
+	return errors.Join(errs...)
 }
 
 func IsActive() bool {

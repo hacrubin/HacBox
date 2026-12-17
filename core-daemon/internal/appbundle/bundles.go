@@ -11,16 +11,17 @@ import (
 )
 
 type bundleSpec struct {
-	ID              string
-	Name            string
-	Category        string // ai_ide | dev_tools | chat_media | browser | gaming
-	WinProcesses    []string
-	WinDirKeywords  []string // matched against installed app paths / names
-	WinRelHomeDirs  []string // relative to resolved user home (e.g. ".gemini/antigravity", "AppData/Local/Programs/Antigravity")
-	MacAppNames     []string
-	MacProcesses    []string
-	CLIProbeNames   []string
-	SupportsSync    bool
+	ID             string
+	Name           string
+	Category       string // ai_ide | dev_tools | chat_media | browser | gaming
+	WinProcesses   []string
+	WinDirKeywords []string // matched against installed app paths / names
+	WinRelHomeDirs []string // relative to resolved user home (e.g. ".gemini/antigravity", "AppData/Local/Programs/Antigravity")
+	MacAppNames    []string
+	MacProcesses   []string
+	MacRelHomeDirs []string
+	CLIProbeNames  []string
+	SupportsSync   bool
 }
 
 var catalog = []bundleSpec{
@@ -36,8 +37,9 @@ var catalog = []bundleSpec{
 			`.antigravity`,
 			`.gemini\antigravity`,
 		},
-		MacAppNames:  []string{"Antigravity.app"},
-		MacProcesses: []string{"language_server", "language_server_macos_arm", "language_server_macos_x64", "agy"},
+		MacAppNames:    []string{"Antigravity.app"},
+		MacProcesses:   []string{"language_server", "language_server_macos_arm", "language_server_macos_arm64", "language_server_macos_x64", "agy", "antigravity-cli"},
+		MacRelHomeDirs: []string{".antigravity", ".gemini/antigravity"},
 	},
 	{
 		ID:             "cursor",
@@ -364,6 +366,11 @@ func ExpandBundlesToEntries(dataDir string, bundleIDs []string, installed []mode
 			}
 			for _, appName := range spec.MacAppNames {
 				addEntry(spec.Name, model.MatchModeBundlePrefix, filepath.Join("/Applications", appName))
+			}
+			if userHome != "" {
+				for _, rel := range spec.MacRelHomeDirs {
+					addEntry(spec.Name, model.MatchModeDirPrefix, filepath.Join(userHome, rel))
+				}
 			}
 			for _, p := range spec.MacProcesses {
 				addEntry(spec.Name, model.MatchModeProcessName, p)

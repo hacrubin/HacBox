@@ -1,6 +1,7 @@
 package model
 
 import (
+	"runtime"
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/controller"
@@ -383,6 +384,13 @@ type AppSettings struct {
 	ExternalController controller.Settings `json:"externalController"`
 }
 
+func DefaultTunMTU() int {
+	if runtime.GOOS == "darwin" {
+		return 1500
+	}
+	return 9000
+}
+
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
 		OutboundMode:         "RULE",
@@ -393,7 +401,7 @@ func DefaultAppSettings() AppSettings {
 		AllowLan:             false,
 		StrictRoute:          true,
 		Ipv6Mode:             "ENABLE",
-		TunMtu:               9000,
+		TunMtu:               DefaultTunMTU(),
 		TunStack:             "gvisor",
 		SniffEnabled:         true,
 		ResolveDestination:   false,

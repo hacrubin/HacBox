@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 	"github.com/hacrubin/hacbox/core-shared/controller"
 )
 
@@ -183,6 +184,9 @@ func EnsureBundledDashboard(workingDir, bundledDir string) bool {
 	}
 	if hadPrevManifest {
 		_ = os.Remove(prevManifest)
+	}
+	if filepath.Base(workingDir) == "runtime" {
+		_ = userfile.RestoreRuntimeOwnership(filepath.Dir(workingDir))
 	}
 	return true
 }

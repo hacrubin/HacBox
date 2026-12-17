@@ -328,7 +328,7 @@ func (s *Store) normalizeLocked() {
 		external.Native.Enabled = false
 	}
 	if s.data.Settings.TunMtu < 1280 || s.data.Settings.TunMtu > 9000 {
-		s.data.Settings.TunMtu = 9000
+		s.data.Settings.TunMtu = model.DefaultTunMTU()
 	}
 	if s.data.Settings.TunStack == "" {
 		s.data.Settings.TunStack = "gvisor"

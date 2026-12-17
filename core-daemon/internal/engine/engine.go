@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
@@ -36,6 +38,7 @@ type Engine struct {
 	box        *box.Box
 	ctx        context.Context
 	cancel     context.CancelFunc
+	releaseDNS func()
 	pauseMgr   pause.Manager
 	trimTimer  *time.Timer
 	tracker    *TrafficTracker
@@ -215,12 +218,24 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	tracker.activeProfileID = profiles.ActiveID
 	instance.Router().AppendTracker(tracker)
 
-	if err := instance.Start(); err != nil {
+	err = instance.Start()
+	if filepath.Base(e.workingDir) == "runtime" {
+		_ = userfile.RestoreRuntimeOwnership(filepath.Dir(e.workingDir))
+	}
+	if err != nil {
 		_ = instance.Close()
 		cancel()
 		return E.Cause(err, "start sing-box instance")
 	}
 
+	// Publish the resolver only once the TUN can answer queries.
+	releaseDNS, err := installTunDNS(opts.Inbounds)
+	if err != nil {
+		_ = instance.Close()
+		cancel()
+		return E.Cause(err, "install TUN DNS")
+	}
+	e.releaseDNS = releaseDNS
 	e.box = instance
 	e.ctx = coreruntime.WithGroupProbeURLs(ctx, opts)
 	e.cancel = cancel
@@ -242,6 +257,10 @@ func (e *Engine) Stop() error {
 
 func (e *Engine) stopLocked() error {
 	var firstErr error
+	if e.releaseDNS != nil {
+		e.releaseDNS()
+		e.releaseDNS = nil
+	}
 	if e.tracker != nil {
 		e.tracker.CloseAll()
 	}

@@ -91,7 +91,7 @@ func main() {
 	}
 
 	if *clearSysProxy {
-		if err := sysproxy.Disable(*userSID); err != nil {
+		if err := sysproxy.Clear(*userSID); err != nil {
 			fmt.Fprintln(os.Stderr, "clear-sysproxy failed:", err)
 			os.Exit(1)
 		}

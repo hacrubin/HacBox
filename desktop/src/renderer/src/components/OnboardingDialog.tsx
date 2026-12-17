@@ -57,8 +57,9 @@ function getOnboardingCopy(lang: string, isWindows: boolean): OnboardingCopy {
       step1Title: 'Welcome to HacBox',
       step2Title: 'Choose Your Starting Setup',
       stepIndicator: (s) => `Step ${s} of 2`,
-      independenceNote:
-        'Each intake switch works independently — System Proxy is optional and NOT required for App Bridge or TUN Mode.',
+      independenceNote: isWindows
+        ? 'System Proxy, App Bridge and TUN Mode work independently.'
+        : 'System Proxy and TUN Mode can be used separately or together.',
       modes: [
         {
           glyph: 'LocalProxy',
@@ -150,7 +151,9 @@ function getOnboardingCopy(lang: string, isWindows: boolean): OnboardingCopy {
       step1Title: '歡迎使用 HacBox',
       step2Title: '選擇初始代理方式',
       stepIndicator: (s) => `第 ${s} / 2 步`,
-      independenceNote: '三個開關彼此獨立，系統代理不是透明代理或 TUN 模式的前提，隨時可在儀表板自由組合。',
+      independenceNote: isWindows
+        ? '三個開關彼此獨立，系統代理不是透明代理或 TUN 模式的前提，隨時可在儀表板自由組合。'
+        : '系統代理與 TUN 模式可以單獨使用，也可以同時開啟。',
       modes: [
         {
           glyph: 'LocalProxy',
@@ -241,7 +244,9 @@ function getOnboardingCopy(lang: string, isWindows: boolean): OnboardingCopy {
     step1Title: '欢迎使用 HacBox',
     step2Title: '选择你的起步方式',
     stepIndicator: (s) => `第 ${s} / 2 步`,
-    independenceNote: '三个开关彼此独立，「系统代理」不是透明代理或 TUN 模式的前提，之后随时可在仪表盘自由切换。',
+    independenceNote: isWindows
+      ? '三个开关彼此独立，「系统代理」不是透明代理或 TUN 模式的前提，之后随时可在仪表盘自由切换。'
+      : '系统代理和 TUN 模式可以单独使用，也可以同时开启。',
     modes: [
       {
         glyph: 'LocalProxy',

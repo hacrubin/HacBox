@@ -401,7 +401,24 @@ export class CoreClient extends EventEmitter {
     })
 
     this.child = child
-    this.attachReader(child.stdout)
+    this.attachReader(child.stdout, () => this.child === child)
+
+    // A failed write can reach both the RPC callback and the stream. Only
+    // the current child owns the transport, including during a handoff.
+    const disconnected = (err: Error) => {
+      if (this.child !== child) return
+      this.disconnectTransport(false, err)
+      if (!this.shuttingDown && child.pid) {
+        setTimeout(() => {
+          void this.connect().catch(() => undefined)
+        }, 1000)
+      }
+    }
+    child.on('error', disconnected)
+    child.stdin.on('error', disconnected)
+    child.on('exit', (code, signal) => {
+      disconnected(new Error(`hacbox-core exited (${signal || `code ${code}`})`))
+    })
 
     child.stderr.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf-8').trim()
@@ -411,22 +428,6 @@ export class CoreClient extends EventEmitter {
           method: 'event/log',
           params: entry
         })
-      }
-    })
-
-    child.on('exit', () => {
-      if (this.child === child) {
-        this.child = null
-        this.rejectAllPending(new Error('hacbox-core process exited'))
-        if (!this.shuttingDown) {
-          this.emit('event', {
-            method: 'event/coreDisconnected',
-            params: { message: 'hacbox-core process exited' }
-          })
-          setTimeout(() => {
-            void this.connect().catch(() => undefined)
-          }, 1000)
-        }
       }
     })
 
@@ -617,7 +618,7 @@ export class CoreClient extends EventEmitter {
     }
   }
 
-  private disconnectTransport(silent: boolean): void {
+  private disconnectTransport(silent: boolean, error = new Error('Transport disconnected')): void {
     const hadTransport = Boolean(this.socket || this.child)
     this.background = null
     this.rl?.close()
@@ -636,11 +637,11 @@ export class CoreClient extends EventEmitter {
         // ignore
       }
     }
-    this.rejectAllPending(new Error('Transport disconnected'))
+    this.rejectAllPending(error)
     if (hadTransport && !this.shuttingDown && !silent) {
       this.emit('event', {
         method: 'event/coreDisconnected',
-        params: { message: 'Transport disconnected' }
+        params: { message: error.message }
       })
     }
   }
