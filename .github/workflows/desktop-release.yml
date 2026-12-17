@@ -10,6 +10,11 @@ on:
         description: 'Existing git tag to release (e.g. v0.2.8)'
         required: true
         type: string
+      ref:
+        description: 'Optional git ref (branch or commit) to build instead of the tag commit'
+        required: false
+        default: ''
+        type: string
       platform:
         description: 'Target desktop platform(s) to build'
         required: false
@@ -46,7 +51,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref != '' && inputs.ref || format('refs/tags/{0}', inputs.tag)) || '' }}
       - name: Determine desktop build targets
         id: plan
         shell: bash
@@ -90,7 +95,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref != '' && inputs.ref || format('refs/tags/{0}', inputs.tag)) || '' }}
 
       - name: Resolve version from tag
         id: ver
@@ -201,7 +206,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref != '' && inputs.ref || format('refs/tags/{0}', inputs.tag)) || '' }}
 
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
@@ -293,7 +298,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref != '' && inputs.ref || format('refs/tags/{0}', inputs.tag)) || '' }}
 
       - name: Resolve version from tag
         id: ver
@@ -407,7 +412,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref != '' && inputs.ref || format('refs/tags/{0}', inputs.tag)) || '' }}
 
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
