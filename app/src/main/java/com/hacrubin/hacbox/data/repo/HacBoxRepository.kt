@@ -56,12 +56,14 @@ class HacBoxRepository(
     private val nodeTrafficMutex = Mutex()
     private val nodeTrafficIds = NodeTrafficIds()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        SharedHttpClients.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     private fun subscriptionHttpClient(proxyPort: Int): OkHttpClient =
         if (proxyPort in 1024..65535) {
@@ -79,17 +81,18 @@ class HacBoxRepository(
 
     val groupsFlow: Flow<List<ProxyGroupEntity>> = db.groupDao().observeAll()
     val allProfilesFlow: Flow<List<ProxyProfileEntity>> = db.profileDao().observeAll()
-    // Keep hot StateFlow cached in RAM so ToolsScreen & RoutingScreen render full rules
-    // synchronously on Frame 0 with zero cold-query empty flash during page push transitions.
+    // Keep hot StateFlow cached while UI is subscribed (and 5s grace across screen transitions)
+    // so ToolsScreen & RoutingScreen render synchronously on Frame 0, while releasing Room's
+    // upstream invalidation observers once the UI goes to background.
     val rulesFlow: StateFlow<List<RoutingRuleEntity>> = db.routingRuleDao()
         .observeAll()
-        .stateIn(repoScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(repoScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
     val routingProfilesFlow: StateFlow<List<com.hacrubin.hacbox.data.db.RoutingProfileEntity>> = db.routingProfileDao()
         .observeAll()
-        .stateIn(repoScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(repoScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
     val policyGroupsFlow: StateFlow<List<com.hacrubin.hacbox.data.db.PolicyGroupEntity>> = db.policyGroupDao()
         .observeAll()
-        .stateIn(repoScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(repoScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     fun observeProfilesByGroup(groupId: Long): Flow<List<ProxyProfileEntity>> =
         db.profileDao().observeByGroup(groupId)

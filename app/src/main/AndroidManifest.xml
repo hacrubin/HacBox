@@ -58,6 +58,14 @@
             android:taskAffinity=""
             android:theme="@style/Theme.HacBox.Translucent" />
 
+        <activity
+            android:name=".ui.screens.SingBoxDashboardActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":dashboard"
+            android:theme="@style/Theme.HacBox"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".service.HacBoxVpnService"
             android:exported="false"
@@ -89,6 +97,11 @@
                 android:name="android.service.quicksettings.TOGGLEABLE_TILE"
                 android:value="true" />
         </service>
+
+        <provider
+            android:name=".service.DashboardRuntimeProvider"
+            android:authorities="${applicationId}.dashboard.runtime"
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

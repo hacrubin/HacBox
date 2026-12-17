@@ -121,7 +121,7 @@ object EgressIpInspector {
     )
 
     private val baseClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        SharedHttpClients.newBuilder()
             .connectTimeout(2600, TimeUnit.MILLISECONDS)
             .readTimeout(2800, TimeUnit.MILLISECONDS)
             .callTimeout(3400, TimeUnit.MILLISECONDS)
@@ -135,14 +135,25 @@ object EgressIpInspector {
             .build()
     }
 
-    private val proxyClients = ConcurrentHashMap<Int, OkHttpClient>()
+    private val proxyClientLock = Any()
+
+    @Volatile
+    private var cachedProxyClient: Pair<Int, OkHttpClient>? = null
 
     private fun clientFor(proxyPort: Int?): OkHttpClient {
         if (proxyPort == null) return directClient
-        return proxyClients.computeIfAbsent(proxyPort) { port ->
-            baseClient.newBuilder()
-                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
+        cachedProxyClient?.let { (port, client) ->
+            if (port == proxyPort) return client
+        }
+        return synchronized(proxyClientLock) {
+            cachedProxyClient?.let { (port, client) ->
+                if (port == proxyPort) return@synchronized client
+            }
+            val next = baseClient.newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
                 .build()
+            cachedProxyClient = proxyPort to next
+            next
         }
     }
 
@@ -151,10 +162,7 @@ object EgressIpInspector {
      * never hits a stale TCP connection from an earlier sing-box instance or previous Wi-Fi/5G interface.
      */
     fun evictConnections() {
-        runCatching { directClient.connectionPool.evictAll() }
-        proxyClients.values.forEach { client ->
-            runCatching { client.connectionPool.evictAll() }
-        }
+        SharedHttpClients.evictIdleConnections()
     }
 
     suspend fun inspect(

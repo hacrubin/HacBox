@@ -61,12 +61,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.FileDescriptor
 import java.io.PrintWriter
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 class HacBoxVpnService : VpnService(), AndroidPlatform {
 
@@ -84,6 +88,19 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         private const val TRAFFIC_DB_FLUSH_INTERVAL_MS = 60_000L
         private const val TRAFFIC_DB_FLUSH_BYTES = 1_048_576L
         private const val NETWORK_RECONCILE_INTERVAL_MS = 15_000L
+
+        internal fun compressUtf8Gzip(text: String): ByteArray {
+            val out = ByteArrayOutputStream((text.length / 4).coerceAtLeast(256))
+            GZIPOutputStream(out).use { gz ->
+                gz.write(text.toByteArray(Charsets.UTF_8))
+            }
+            return out.toByteArray()
+        }
+
+        internal fun decompressUtf8Gzip(compressed: ByteArray): String =
+            GZIPInputStream(ByteArrayInputStream(compressed)).use { gz ->
+                gz.readBytes().toString(Charsets.UTF_8)
+            }
 
         internal fun isGlobalUnicastIpv6(addr: InetAddress?): Boolean {
             if (addr !is Inet6Address) return false
@@ -195,7 +212,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private var cachedOpenPendingIntent: PendingIntent? = null
     private var cachedStopPendingIntent: PendingIntent? = null
     private data class LastGoodRuntime(
-        val singBoxJson: String,
+        val singBoxJsonGzip: ByteArray,
         val profileNames: Map<String, String>,
         val activeController: ExternalControllerSettings,
         val assetsReady: Boolean,
@@ -208,7 +225,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val validAllowedPackages: List<String>,
         val settings: AppSettings,
         val settingsRevision: Long,
-    )
+    ) {
+        fun decompressSingBoxJson(): String = decompressUtf8Gzip(singBoxJsonGzip)
+    }
 
     @Volatile
     private var lastGoodRuntime: LastGoodRuntime? = null
@@ -403,13 +422,16 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
     }
 
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val uiHidden = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
             serviceScope.launch {
-                if (CoreBridge.isRunning()) {
-                    CoreBridge.trimMemory()
+                if (uiHidden) {
+                    uidPackageCache.clear()
                 }
+                app.requestCoreTrimMemory()
             }
         }
     }
@@ -827,7 +849,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
         val nativeDashLive = activeController.native.enabled && activeController.native.dashboard && assetsReady
         lastGoodRuntime = LastGoodRuntime(
-            singBoxJson = singBoxJson,
+            singBoxJsonGzip = compressUtf8Gzip(singBoxJson),
             profileNames = profileNames,
             activeController = activeController,
             assetsReady = assetsReady,
@@ -855,7 +877,13 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
         repo.beginTrafficSession(activeProfileId, compiledProfileIds)
         val initialRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
-        controller.onServiceStarted(activeProfileId, sessionTitle, activeCtrlStatus, initialRuntimeGroups)
+        controller.onServiceStarted(
+            profileId = activeProfileId,
+            profileName = sessionTitle,
+            controllerStatus = activeCtrlStatus,
+            initialRuntimeGroups = initialRuntimeGroups,
+            appliedNativeSecret = if (activeController.native.enabled) activeController.native.secret else "",
+        )
         controllerWarning?.let { controller.onServiceError(it) }
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(activeProfileId)
@@ -897,7 +925,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 rejectedRevision = observedSettingsRev,
                 warning = failureMessage,
             )
-            controller.onReloadRejected(restoredStatus, failureMessage)
+            controller.onReloadRejected(
+                restoredStatus = restoredStatus,
+                failureMessage = failureMessage,
+                appliedNativeSecret = if (lastGood.activeController.native.enabled) lastGood.activeController.native.secret else "",
+            )
             return
         }
         controller.onServiceError(failureMessage)
@@ -980,7 +1012,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             initialSnapshot?.dnsServers?.joinToString(",").orEmpty(),
         )
         val restoreRes = CoreBridge.start(
-            lastGood.singBoxJson, rollbackTunFd, this, lastGood.activeController,
+            lastGood.decompressSingBoxJson(), rollbackTunFd, this, lastGood.activeController,
             lastGood.activeProfileId, lastGood.profileNames,
         )
         if (restoreRes.isFailure) {
@@ -1009,7 +1041,13 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         )
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
         val restoredRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
-        controller.onServiceStarted(lastGood.activeProfileId, lastGood.sessionTitle, restoredStatus, restoredRuntimeGroups)
+        controller.onServiceStarted(
+            profileId = lastGood.activeProfileId,
+            profileName = lastGood.sessionTitle,
+            controllerStatus = restoredStatus,
+            initialRuntimeGroups = restoredRuntimeGroups,
+            appliedNativeSecret = if (lastGood.activeController.native.enabled) lastGood.activeController.native.secret else "",
+        )
         controller.onServiceError(failureMessage)
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(lastGood.activeProfileId)
@@ -1804,7 +1842,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val resolved = runCatching {
             packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty()
         }.getOrDefault("")
-        if (uidPackageCache.size > 512) {
+        if (uidPackageCache.size > 256) {
             uidPackageCache.clear()
         }
         if (resolved.isNotEmpty()) {

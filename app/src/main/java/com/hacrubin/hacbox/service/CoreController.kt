@@ -182,6 +182,29 @@ class CoreController(
     private val _activeControllerStatus = MutableStateFlow(ActiveControllerStatus())
     val activeControllerStatus: StateFlow<ActiveControllerStatus> = _activeControllerStatus.asStateFlow()
 
+    internal data class AppliedNativeController(
+        val active: Boolean = false,
+        val port: Int = 0,
+        val dashboardReady: Boolean = false,
+        val secret: String = "",
+        val runEpoch: Long = 0L,
+        val credentialVersion: Long = 0L,
+    )
+
+    private val nativeCredentialSeq = AtomicLong(0L)
+    private val _appliedNativeController = MutableStateFlow(AppliedNativeController())
+    internal val appliedNativeController: StateFlow<AppliedNativeController> = _appliedNativeController.asStateFlow()
+
+    init {
+        CoreBridge.preInitLogListener = { level, message ->
+            if (hasLogObservers()) {
+                appendLog(level, message)
+            } else {
+                _logCount.value = CoreBridge.preInitLogCount()
+            }
+        }
+    }
+
     private val _activeProfileId = MutableStateFlow(-1L)
     val activeProfileId: StateFlow<Long> = _activeProfileId.asStateFlow()
 
@@ -296,8 +319,38 @@ class CoreController(
     private val networkBaselineSeen = AtomicBoolean(false)
     private val selectionCoordinator = StartupSelectionCoordinator()
 
-    val coreVersion: String by lazy { CoreBridge.version() }
-    val singBoxVersion: String by lazy { CoreBridge.singBoxVersion() }
+    val coreVersion: String get() = CoreBridge.version()
+    val singBoxVersion: String get() = CoreBridge.singBoxVersion()
+
+    /**
+     * Releases non-essential UI memory caches on system trim signals without clearing
+     * currently displayed state (e.g. visible egress IP card). Safe to call off main thread.
+     */
+    fun trimUiCaches(aggressive: Boolean) {
+        if (!hasConnectionObservers() && _connections.value.isNotEmpty()) {
+            _connections.value = emptyList()
+        }
+        if (!hasLogObservers()) {
+            synchronized(logLock) {
+                if (!hasLogObservers()) {
+                    logRing.clear()
+                }
+            }
+            if (!hasLogObservers() && _logs.value.isNotEmpty()) {
+                _logs.value = emptyList()
+            }
+        }
+        val now = System.currentTimeMillis()
+        val keepKey = lastEgressProbeKey
+        val iter = egressCache.entries.iterator()
+        while (iter.hasNext()) {
+            val (key, entry) = iter.next()
+            val expired = now - entry.storedAtMs >= EGRESS_CACHE_TTL_MS
+            if (expired || (aggressive && key != keepKey)) {
+                iter.remove()
+            }
+        }
+    }
 
     fun bindNetworkMonitor(context: Context) {
         if (!networkMonitorBound.compareAndSet(false, true)) return
@@ -1108,6 +1161,7 @@ class CoreController(
             _testingProfileIds.update { it + allIds }
 
             val completedIds = ConcurrentHashMap.newKeySet<Long>()
+            var ranStandaloneProbes = false
             try {
                 // Do not let a known unsupported entry invalidate the whole shared test instance.
                 val decodedList = profiles.mapNotNull { profile ->
@@ -1173,6 +1227,7 @@ class CoreController(
                     if (batchRes.isFailure) {
                         val remaining = chunk.map { it.first }.filter { it.id !in completedIds }
                         if (remaining.isNotEmpty()) {
+                            ranStandaloneProbes = true
                             val detail = urlTestFailureDetail(batchRes.exceptionOrNull()?.message)
                             recordLocalLog(3, "Batch URLTest fallback: $detail")
                             val fallbackSem = Semaphore(concurrency.coerceAtMost(4))
@@ -1189,6 +1244,7 @@ class CoreController(
 
                 // Custom raw sing-box JSON profiles have standalone configs and are tested individually.
                 if (customProfiles.isNotEmpty()) {
+                    ranStandaloneProbes = true
                     val sem = Semaphore(concurrency.coerceAtMost(3))
                     customProfiles.map { profile ->
                         async {
@@ -1205,6 +1261,9 @@ class CoreController(
                 _testingProfileIds.update { it - allIds }
                 if (CoreBridge.isRunning()) {
                     _runtimeGroups.value = CoreBridge.getOutboundGroups()
+                }
+                if (ranStandaloneProbes) {
+                    CoreBridge.trimMemory()
                 }
             }
         }
@@ -1982,6 +2041,7 @@ class CoreController(
 
     internal fun onServiceStarting() {
         selectionCoordinator.onStarting()
+        _appliedNativeController.value = AppliedNativeController()
         _activeControllerStatus.value = ActiveControllerStatus()
         _coreState.value = CoreState.STARTING
     }
@@ -1991,12 +2051,23 @@ class CoreController(
         profileName: String,
         controllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
         initialRuntimeGroups: List<OutboundGroupSnapshot>? = null,
+        appliedNativeSecret: String = "",
     ) {
         val epoch = coreEpoch.incrementAndGet()
         if (initialRuntimeGroups != null) {
             _runtimeGroups.value = initialRuntimeGroups
         }
-        _activeControllerStatus.value = controllerStatus.copy(runEpoch = epoch)
+        val stampedStatus = controllerStatus.copy(runEpoch = epoch)
+        val credVer = if (stampedStatus.nativeActive) nativeCredentialSeq.incrementAndGet() else 0L
+        _appliedNativeController.value = AppliedNativeController(
+            active = stampedStatus.nativeActive,
+            port = stampedStatus.nativePort,
+            dashboardReady = stampedStatus.nativeDashboardReady,
+            secret = if (stampedStatus.nativeActive) appliedNativeSecret else "",
+            runEpoch = epoch,
+            credentialVersion = credVer,
+        )
+        _activeControllerStatus.value = stampedStatus
         _coreState.value = CoreState.RUNNING
         _activeProfileId.value = profileId
         _activeProfileName.value = profileName
@@ -2009,9 +2080,20 @@ class CoreController(
     internal fun onReloadRejected(
         restoredStatus: ActiveControllerStatus,
         failureMessage: String,
+        appliedNativeSecret: String = "",
     ) {
         val epoch = coreEpoch.incrementAndGet()
-        _activeControllerStatus.value = restoredStatus.copy(runEpoch = epoch)
+        val stampedStatus = restoredStatus.copy(runEpoch = epoch)
+        val credVer = if (stampedStatus.nativeActive) nativeCredentialSeq.incrementAndGet() else 0L
+        _appliedNativeController.value = AppliedNativeController(
+            active = stampedStatus.nativeActive,
+            port = stampedStatus.nativePort,
+            dashboardReady = stampedStatus.nativeDashboardReady,
+            secret = if (stampedStatus.nativeActive) appliedNativeSecret else "",
+            runEpoch = epoch,
+            credentialVersion = credVer,
+        )
+        _activeControllerStatus.value = stampedStatus
         _coreState.value = CoreState.RUNNING
         onServiceError(failureMessage)
     }
@@ -2022,8 +2104,8 @@ class CoreController(
     }
 
     private fun recordLocalLog(level: Int, message: String) {
-        CoreBridge.appendLog(level, message)
-        if (!hasLogObservers()) {
+        val forwardedToLibcore = CoreBridge.appendLogInternal(level, message)
+        if (forwardedToLibcore && !hasLogObservers()) {
             _logCount.update { (it + 1).coerceAtMost(MAX_LOG_ENTRIES) }
         }
     }
@@ -2031,6 +2113,7 @@ class CoreController(
     internal fun onServiceStopped() {
         selectionCoordinator.onStopped()
         val wasAlreadyStopped = _coreState.value == CoreState.STOPPED
+        _appliedNativeController.value = AppliedNativeController()
         _activeControllerStatus.value = ActiveControllerStatus()
         _coreState.value = CoreState.STOPPED
         _activeProfileName.value = ""
@@ -2080,6 +2163,9 @@ class CoreController(
             _connections.value = connections
             _activeConnectionCount.value = connections.size
         } else {
+            if (_connections.value.isNotEmpty()) {
+                _connections.value = emptyList()
+            }
             _activeConnectionCount.value = stats.activeConnections
         }
         if (stats.logCount > 0 || !hasLogObservers()) {

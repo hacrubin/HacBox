@@ -1,5 +1,6 @@
 package com.hacrubin.hacbox.service
 
+import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.data.model.ActiveConnection
 import com.hacrubin.hacbox.data.model.AppTrafficDelta
 import com.hacrubin.hacbox.data.model.CoreLogEntry
@@ -15,9 +16,14 @@ import com.hacrubin.hacbox.libcore.AndroidPlatform
 import com.hacrubin.hacbox.libcore.Libcore
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 
 /**
- * Typed Kotlin wrapper around the gomobile-compiled sing-box v1.14.6 Go libcore.aar.
+ * Typed Kotlin wrapper around the gomobile-compiled sing-box Go libcore.aar.
+ *
+ * Loading `libhacboxcore.so` (~59 MB) is deferred until the first active Go core call via
+ * [configurePaths] + [ensureInitialized] so opening the UI while VPN is off avoids mapping
+ * the native shared library and Go runtime into memory.
  */
 object CoreBridge {
     private val json = Json {
@@ -27,28 +33,198 @@ object CoreBridge {
         coerceInputValues = true
     }
 
-    fun version(): String = runCatching { Libcore.version() }.getOrDefault("sing-box v1.14.6")
+    private data class CorePaths(
+        val baseDir: String,
+        val workingDir: String,
+        val tempDir: String,
+    )
 
-    fun singBoxVersion(): String = runCatching { Libcore.singBoxVersion() }.getOrDefault("1.14.6")
+    private const val MAX_PRE_INIT_LOGS = 64
+
+    private val setupLock = Any()
+    private val preInitLogsLock = Any()
+    private val preInitLogs = ArrayDeque<CoreLogEntry>(MAX_PRE_INIT_LOGS)
+    private var preInitLogSeq = 0L
+    private var logClearGen = 0L
+    private var libcoreNativeReady = false
+
+    @Volatile
+    private var configuredPaths: CorePaths? = null
+
+    @Volatile
+    private var libcoreInitialized = false
+
+    @Volatile
+    private var desiredLogStreamEnabled = false
+
+    @Volatile
+    internal var preInitLogListener: ((level: Int, message: String) -> Unit)? = null
+
+    fun isLoaded(): Boolean = libcoreInitialized
+
+    internal fun preInitLogCount(): Int = synchronized(preInitLogsLock) { preInitLogs.size }
+
+    /**
+     * Transfers buffered pre-init logs into native Libcore before publishing [libcoreInitialized].
+     *
+     * Never holds [preInitLogsLock] across native calls or UI listeners, and tracks [logClearGen]
+     * so a concurrent [clearLogs] during handoff wipes any in-flight native write instead of
+     * allowing pre-clear messages to reappear.
+     */
+    internal fun runPreInitLogHandoff(
+        appendNative: (Int, String) -> Unit,
+        clearNative: () -> Unit,
+        onPublished: () -> Unit = {},
+    ) {
+        synchronized(preInitLogsLock) {
+            libcoreNativeReady = true
+        }
+        while (true) {
+            val (startGen, batch) = synchronized(preInitLogsLock) {
+                if (preInitLogs.isEmpty()) {
+                    libcoreInitialized = true
+                    return@synchronized logClearGen to null
+                }
+                logClearGen to ArrayList(preInitLogs)
+            }
+            if (batch == null) {
+                onPublished()
+                return
+            }
+            var clearedMidBatch = false
+            var lastFlushedId = 0L
+            for (entry in batch) {
+                if (synchronized(preInitLogsLock) { logClearGen != startGen }) {
+                    clearedMidBatch = true
+                    break
+                }
+                runCatching { appendNative(entry.level, entry.message) }
+                lastFlushedId = entry.id
+                if (synchronized(preInitLogsLock) { logClearGen != startGen }) {
+                    clearedMidBatch = true
+                    break
+                }
+            }
+            if (clearedMidBatch) {
+                runCatching { clearNative() }
+                continue
+            }
+            val (published, clearedBeforePublish) = synchronized(preInitLogsLock) {
+                if (logClearGen != startGen) {
+                    false to true
+                } else {
+                    while (preInitLogs.isNotEmpty() && preInitLogs.first().id <= lastFlushedId) {
+                        preInitLogs.removeFirst()
+                    }
+                    if (preInitLogs.isEmpty()) {
+                        libcoreInitialized = true
+                        true to false
+                    } else {
+                        false to false
+                    }
+                }
+            }
+            if (published) {
+                onPublished()
+                return
+            }
+            if (clearedBeforePublish) {
+                runCatching { clearNative() }
+            }
+        }
+    }
+
+    internal fun clearLogsWithNative(clearNative: () -> Unit) {
+        val shouldClearNative = synchronized(preInitLogsLock) {
+            logClearGen++
+            preInitLogs.clear()
+            libcoreNativeReady
+        }
+        if (shouldClearNative) {
+            runCatching { clearNative() }
+        }
+    }
+
+    internal fun resetInitializationForTest() {
+        synchronized(preInitLogsLock) {
+            libcoreInitialized = false
+            libcoreNativeReady = false
+            logClearGen = 0L
+            preInitLogs.clear()
+            preInitLogSeq = 0L
+        }
+    }
+
+    /**
+     * Records sing-box working directories without eagerly loading `libhacboxcore.so`.
+     */
+    fun configurePaths(baseDir: String, workingDir: String, tempDir: String) {
+        configuredPaths = CorePaths(baseDir, workingDir, tempDir)
+    }
 
     fun setup(baseDir: String, workingDir: String, tempDir: String) {
-        Libcore.setup(baseDir, workingDir, tempDir)
+        configurePaths(baseDir, workingDir, tempDir)
+        ensureInitialized()
+    }
+
+    private fun ensureInitialized() {
+        if (libcoreInitialized) return
+        synchronized(setupLock) {
+            if (libcoreInitialized) return
+            val paths = configuredPaths
+            if (paths != null) {
+                File(paths.baseDir).mkdirs()
+                File(paths.workingDir).mkdirs()
+                File(paths.tempDir).mkdirs()
+                Libcore.setup(paths.baseDir, paths.workingDir, paths.tempDir)
+            } else {
+                Libcore.touch()
+            }
+            runPreInitLogHandoff(
+                appendNative = { level, message -> Libcore.appendLog(level, message) },
+                clearNative = { Libcore.clearLogs() },
+                onPublished = {
+                    if (desiredLogStreamEnabled) {
+                        runCatching { Libcore.setLogStreamEnabled(true) }
+                    }
+                },
+            )
+        }
+    }
+
+    fun version(): String {
+        if (!libcoreInitialized) return "sing-box ${BuildConfig.SING_BOX_VERSION}"
+        return runCatching { Libcore.version() }.getOrDefault("sing-box ${BuildConfig.SING_BOX_VERSION}")
+    }
+
+    fun singBoxVersion(): String {
+        if (!libcoreInitialized) return BuildConfig.SING_BOX_VERSION
+        return runCatching { Libcore.singBoxVersion() }.getOrDefault(BuildConfig.SING_BOX_VERSION)
     }
 
     fun setPlatform(platform: AndroidPlatform?) {
+        if (platform == null && !libcoreInitialized) return
+        ensureInitialized()
         Libcore.setPlatform(platform)
     }
 
-    fun isCompatibleProxy(config: ProxyConfig): Boolean =
-        Libcore.isCompatibleProxyJson(json.encodeToString(config))
+    fun isCompatibleProxy(config: ProxyConfig): Boolean {
+        ensureInitialized()
+        return Libcore.isCompatibleProxyJson(json.encodeToString(config))
+    }
 
-    fun hasSubscriptionPolicies(rawContent: String): Boolean =
-        Libcore.hasSubscriptionPolicies(rawContent)
+    fun hasSubscriptionPolicies(rawContent: String): Boolean {
+        ensureInitialized()
+        return Libcore.hasSubscriptionPolicies(rawContent)
+    }
 
-    fun subscriptionValidationReason(error: Throwable): String =
-        Libcore.subscriptionValidationReason(error.message.orEmpty())
+    fun subscriptionValidationReason(error: Throwable): String {
+        ensureInitialized()
+        return Libcore.subscriptionValidationReason(error.message.orEmpty())
+    }
 
     fun checkConfig(configJson: String): Result<Unit> = runCatching {
+        ensureInitialized()
         Libcore.checkConfig(configJson)
     }
 
@@ -60,6 +236,7 @@ object CoreBridge {
         activeProfileId: Long,
         profileNames: Map<String, String>,
     ): Result<Unit> = runCatching {
+        ensureInitialized()
         Libcore.startWithProfiles(
             configJson, tunFd, platform, json.encodeToString(externalController), activeProfileId,
             if (externalController.enabled) json.encodeToString(profileNames) else "",
@@ -67,97 +244,171 @@ object CoreBridge {
     }
 
     fun stop(): Result<Unit> = runCatching {
+        if (!libcoreInitialized) return@runCatching
         Libcore.stop()
     }
 
-    fun isRunning(): Boolean = runCatching { Libcore.isRunning() }.getOrDefault(false)
+    fun isRunning(): Boolean {
+        if (!libcoreInitialized) return false
+        return runCatching { Libcore.isRunning() }.getOrDefault(false)
+    }
 
     fun resetNetwork() {
+        if (!libcoreInitialized) return
         runCatching { Libcore.resetNetwork() }
     }
 
     fun devicePause() {
+        if (!libcoreInitialized) return
         runCatching { Libcore.devicePause() }
     }
 
     fun deviceWake() {
+        if (!libcoreInitialized) return
         runCatching { Libcore.deviceWake() }
     }
 
     fun networkPause() {
+        if (!libcoreInitialized) return
         runCatching { Libcore.networkPause() }
     }
 
     fun networkWake() {
+        if (!libcoreInitialized) return
         runCatching { Libcore.networkWake() }
     }
 
     fun setDefaultInterface(name: String, index: Int) {
+        if (!libcoreInitialized) return
         runCatching { Libcore.setDefaultInterface(name, index) }
     }
 
     fun setPhysicalDnsServers(handle: Long, serversCsv: String) {
+        if (!libcoreInitialized) return
         runCatching { Libcore.setPhysicalDnsServers(handle, serversCsv) }
     }
 
     fun setDirectIpv6Enabled(enabled: Boolean) {
+        if (!libcoreInitialized) return
         runCatching { Libcore.setDirectIpv6Enabled(enabled) }
     }
 
-    fun closeDirectIpv6Connections(): Int = runCatching {
-        Libcore.closeDirectIpv6Connections()
-    }.getOrDefault(0)
+    fun closeDirectIpv6Connections(): Int {
+        if (!libcoreInitialized) return 0
+        return runCatching { Libcore.closeDirectIpv6Connections() }.getOrDefault(0)
+    }
 
-    fun droppedTunSubnetUdpCount(): Long = runCatching {
-        Libcore.droppedTunSubnetUdpCount()
-    }.getOrDefault(0L)
+    fun droppedTunSubnetUdpCount(): Long {
+        if (!libcoreInitialized) return 0L
+        return runCatching { Libcore.droppedTunSubnetUdpCount() }.getOrDefault(0L)
+    }
 
     fun trimMemory() {
+        if (!libcoreInitialized) return
         runCatching { Libcore.trimMemory() }
     }
 
     fun setLogStreamEnabled(enabled: Boolean) {
+        desiredLogStreamEnabled = enabled
+        if (!libcoreInitialized) return
         runCatching { Libcore.setLogStreamEnabled(enabled) }
     }
 
     fun setEagerConnectionOwnerLookup(enabled: Boolean) {
+        if (!libcoreInitialized) return
         runCatching { Libcore.setEagerConnectionOwnerLookup(enabled) }
     }
 
     fun appendLog(level: Int, message: String) {
-        runCatching { Libcore.appendLog(level, message) }
+        appendLogInternal(level, message)
     }
 
-    fun getStats(): CoreStatsSnapshot = runCatching {
-        json.decodeFromString<CoreStatsSnapshot>(Libcore.getStatsJson())
-    }.getOrDefault(CoreStatsSnapshot())
+    /**
+     * Appends a log line to Libcore if loaded, or to the bounded pre-init ring otherwise.
+     * Returns `true` when forwarded to Libcore (so callers know whether the pre-init listener handled it).
+     */
+    internal fun appendLogInternal(level: Int, message: String): Boolean {
+        val clean = message.trim()
+        if (clean.isEmpty()) return libcoreInitialized
+        if (libcoreInitialized) {
+            runCatching { Libcore.appendLog(level, clean) }
+            return true
+        }
+        val buffered = synchronized(preInitLogsLock) {
+            if (libcoreInitialized) {
+                false
+            } else {
+                if (preInitLogs.size >= MAX_PRE_INIT_LOGS) {
+                    preInitLogs.removeFirst()
+                }
+                preInitLogs.addLast(
+                    CoreLogEntry(
+                        id = ++preInitLogSeq,
+                        timestampMs = System.currentTimeMillis(),
+                        level = level,
+                        message = clean,
+                    ),
+                )
+                true
+            }
+        }
+        if (buffered) {
+            preInitLogListener?.invoke(level, clean)
+            return false
+        }
+        runCatching { Libcore.appendLog(level, clean) }
+        return true
+    }
 
-    fun getConnections(): List<ActiveConnection> = runCatching {
-        json.decodeFromString<List<ActiveConnection>>(Libcore.getConnectionsJson())
-    }.getOrDefault(emptyList())
+    fun getStats(): CoreStatsSnapshot {
+        if (!libcoreInitialized) return CoreStatsSnapshot()
+        return runCatching {
+            json.decodeFromString<CoreStatsSnapshot>(Libcore.getStatsJson())
+        }.getOrDefault(CoreStatsSnapshot())
+    }
 
-    fun drainAppTraffic(): List<AppTrafficDelta> = runCatching {
-        json.decodeFromString<List<AppTrafficDelta>>(Libcore.drainAppTrafficJson())
-    }.getOrDefault(emptyList())
+    fun getConnections(): List<ActiveConnection> {
+        if (!libcoreInitialized) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<ActiveConnection>>(Libcore.getConnectionsJson())
+        }.getOrDefault(emptyList())
+    }
 
-    fun drainDomainTraffic(): List<com.hacrubin.hacbox.data.model.DomainTrafficDelta> = runCatching {
-        json.decodeFromString<List<com.hacrubin.hacbox.data.model.DomainTrafficDelta>>(Libcore.drainDomainTrafficJson())
-    }.getOrDefault(emptyList())
+    fun drainAppTraffic(): List<AppTrafficDelta> {
+        if (!libcoreInitialized) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<AppTrafficDelta>>(Libcore.drainAppTrafficJson())
+        }.getOrDefault(emptyList())
+    }
 
-    fun closeConnection(id: String): Boolean = runCatching {
-        Libcore.closeConnection(id)
-    }.getOrDefault(false)
+    fun drainDomainTraffic(): List<com.hacrubin.hacbox.data.model.DomainTrafficDelta> {
+        if (!libcoreInitialized) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<com.hacrubin.hacbox.data.model.DomainTrafficDelta>>(Libcore.drainDomainTrafficJson())
+        }.getOrDefault(emptyList())
+    }
+
+    fun closeConnection(id: String): Boolean {
+        if (!libcoreInitialized) return false
+        return runCatching { Libcore.closeConnection(id) }.getOrDefault(false)
+    }
 
     fun closeAllConnections() {
+        if (!libcoreInitialized) return
         runCatching { Libcore.closeAllConnections() }
     }
 
-    fun getRecentLogs(): List<CoreLogEntry> = runCatching {
-        json.decodeFromString<List<CoreLogEntry>>(Libcore.getRecentLogsJson())
-    }.getOrDefault(emptyList())
+    fun getRecentLogs(): List<CoreLogEntry> {
+        if (!libcoreInitialized) {
+            return synchronized(preInitLogsLock) { ArrayList(preInitLogs) }
+        }
+        return runCatching {
+            json.decodeFromString<List<CoreLogEntry>>(Libcore.getRecentLogsJson())
+        }.getOrDefault(emptyList())
+    }
 
     fun clearLogs() {
-        runCatching { Libcore.clearLogs() }
+        clearLogsWithNative { Libcore.clearLogs() }
     }
 
     /**
@@ -170,6 +421,7 @@ object CoreBridge {
         testUrl: String = "https://www.google.com/generate_204",
         timeoutMs: Int = 8000,
     ): Result<Int> = runCatching {
+        ensureInitialized()
         val ms = Libcore.urlTest(configJson, outboundTag, testUrl, timeoutMs)
         if (ms > 0) ms else throw IllegalStateException("timeout")
     }
@@ -193,6 +445,7 @@ object CoreBridge {
         timeoutMs: Int = 8000,
         onResult: (tag: String, latencyMs: Int, errMsg: String) -> Unit,
     ): Result<Unit> = runCatching {
+        ensureInitialized()
         Libcore.urlTestBatch(
             configJson,
             tagsCsv,
@@ -205,10 +458,12 @@ object CoreBridge {
     }
 
     fun cancelUrlTestBatch() {
+        if (!libcoreInitialized) return
         runCatching { Libcore.cancelUrlTestBatch() }
     }
 
     fun compileTopology(request: TopologyCompileRequestDto): Result<TopologyCompileResultDto> = runCatching {
+        ensureInitialized()
         val raw = Libcore.compileTopologyJson(json.encodeToString(request))
         json.decodeFromString<TopologyCompileResultDto>(raw)
     }
@@ -218,28 +473,34 @@ object CoreBridge {
         profileId: Long,
         targetTag: String = "proxy",
     ): Result<TopologyCompileResultDto> = runCatching {
+        ensureInitialized()
         val raw = Libcore.compileUrlTestTopologyJson(json.encodeToString(request), profileId, targetTag)
         json.decodeFromString<TopologyCompileResultDto>(raw)
     }
 
     fun defaultPolicyGroups(language: String): List<PolicyGroupDto> = runCatching {
+        ensureInitialized()
         json.decodeFromString<List<PolicyGroupDto>>(Libcore.defaultPolicyGroupsJson(language))
     }.getOrDefault(emptyList())
 
     fun applyOutboundSelections(selections: Map<String, String>) {
-        if (selections.isEmpty()) return
+        if (selections.isEmpty() || !libcoreInitialized) return
         runCatching {
             Libcore.applyOutboundSelectionsJson(json.encodeToString(selections))
         }
     }
 
     fun selectOutbound(groupTag: String, targetTag: String): Result<Unit> = runCatching {
+        ensureInitialized()
         Libcore.selectOutbound(groupTag, targetTag)
     }
 
-    fun getOutboundGroups(): List<OutboundGroupSnapshot> = runCatching {
-        json.decodeFromString<List<OutboundGroupSnapshot>>(Libcore.getOutboundGroupsJson())
-    }.getOrDefault(emptyList())
+    fun getOutboundGroups(): List<OutboundGroupSnapshot> {
+        if (!libcoreInitialized) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<OutboundGroupSnapshot>>(Libcore.getOutboundGroupsJson())
+        }.getOrDefault(emptyList())
+    }
 
     fun testOutboundGroupStream(
         groupTag: String,
@@ -248,6 +509,7 @@ object CoreBridge {
         timeoutMs: Int = 5000,
         onResult: (tag: String, delayMs: Int, errMsg: String) -> Unit,
     ): Result<Map<String, Int>> = runCatching {
+        ensureInitialized()
         val raw = Libcore.testOutboundGroupStreamJson(
             groupTag,
             testUrl,
@@ -268,11 +530,13 @@ object CoreBridge {
         testUrl: String,
         timeoutMs: Int = 5000,
     ): Result<Int?> = runCatching {
+        if (!libcoreInitialized) return@runCatching null
         val ms = Libcore.testSingleOutbound(outboundTag, testUrl, timeoutMs)
         if (ms == -2) null else ms.coerceAtLeast(0)
     }
 
     fun setOutboundDelay(outboundTag: String, delayMs: Int) {
+        if (!libcoreInitialized) return
         runCatching { Libcore.setOutboundDelay(outboundTag, delayMs) }
     }
 
@@ -281,6 +545,7 @@ object CoreBridge {
         proxyPort: Int = 0,
         userAgent: String = "",
     ): Result<FullSubscriptionBundleDto> = runCatching {
+        ensureInitialized()
         val raw = Libcore.parseFullSubscriptionWithProvidersJson(rawContent, proxyPort, userAgent)
         json.decodeFromString<FullSubscriptionBundleDto>(raw)
     }
@@ -291,6 +556,7 @@ object CoreBridge {
     ): List<PolicyGroupDto> {
         if (policyGroups.isEmpty() || overrideJson.isBlank()) return policyGroups
         return runCatching {
+            ensureInitialized()
             val raw = Libcore.applyPolicyGroupOverridesJson(json.encodeToString(policyGroups), overrideJson)
             json.decodeFromString<List<PolicyGroupDto>>(raw)
         }.getOrDefault(policyGroups)
@@ -303,18 +569,21 @@ object CoreBridge {
         primaryTag: String = "proxy",
     ): Result<String> = runCatching {
         if (overrideJson.isBlank() && subHostsJson.isBlank()) return@runCatching configJson
+        ensureInitialized()
         Libcore.applyConfigOverrideJson(configJson, overrideJson, subHostsJson, primaryTag)
     }
 
-    fun isOutboundDirect(outboundTag: String): Boolean = runCatching {
-        Libcore.isOutboundDirect(outboundTag)
-    }.getOrDefault(false)
+    fun isOutboundDirect(outboundTag: String): Boolean {
+        if (!libcoreInitialized) return false
+        return runCatching { Libcore.isOutboundDirect(outboundTag) }.getOrDefault(false)
+    }
 
     fun httpGetViaOutbound(
         outboundTag: String,
         url: String,
         timeoutMs: Int = 5000,
     ): Result<String> = runCatching {
+        ensureInitialized()
         Libcore.httpGetViaOutbound(outboundTag, url, timeoutMs)
     }
 }
