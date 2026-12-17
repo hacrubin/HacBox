@@ -84,7 +84,7 @@ jobs:
     needs: plan-desktop
     if: needs.plan-desktop.outputs.run_win == 'true'
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -287,7 +287,7 @@ jobs:
     needs: plan-desktop
     if: needs.plan-desktop.outputs.run_mac == 'true'
     runs-on: ${{ needs.plan-desktop.outputs.mac_runner }}
-    timeout-minutes: 35
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
