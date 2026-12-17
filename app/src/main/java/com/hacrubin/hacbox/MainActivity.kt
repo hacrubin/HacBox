@@ -90,6 +90,7 @@ import com.hacrubin.hacbox.ui.screens.ProxiesScreen
 import com.hacrubin.hacbox.ui.screens.QrScannerScreen
 import com.hacrubin.hacbox.ui.screens.RoutingScreen
 import com.hacrubin.hacbox.ui.screens.SettingsScreen
+import com.hacrubin.hacbox.ui.screens.SingBoxDashboardActivity
 import com.hacrubin.hacbox.ui.screens.SingBoxDashboardScreen
 import com.hacrubin.hacbox.ui.screens.ToolsScreen
 import com.hacrubin.hacbox.ui.screens.TrafficStatsScreen
@@ -99,8 +100,32 @@ import com.hacrubin.hacbox.ui.theme.HacBoxTheme
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal enum class StartCoreDecision {
+    START_NOW,
+    REQUEST_VPN_PERMISSION,
+    WAIT_FOR_STOP,
+    IGNORE_ALREADY_ACTIVE,
+}
+
+internal fun decideStartCoreAction(
+    state: CoreState,
+    needsVpnPermission: Boolean,
+): StartCoreDecision = when (state) {
+    CoreState.RUNNING,
+    CoreState.STARTING,
+    -> StartCoreDecision.IGNORE_ALREADY_ACTIVE
+    CoreState.STOPPING -> StartCoreDecision.WAIT_FOR_STOP
+    CoreState.STOPPED -> if (needsVpnPermission) {
+        StartCoreDecision.REQUEST_VPN_PERMISSION
+    } else {
+        StartCoreDecision.START_NOW
+    }
+}
 
 private enum class TopTab {
     DASHBOARD,
@@ -368,7 +393,9 @@ private fun HacBoxRoot(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            app.coreController.start(context)
+            if (app.coreController.coreState.value == CoreState.STOPPED) {
+                app.coreController.start(context)
+            }
         } else {
             scope.launch { snackbarHostState.showSnackbar(strings.vpnPermissionDenied) }
         }
@@ -392,20 +419,71 @@ private fun HacBoxRoot(
         }
     }
 
+    fun startCoreIfStopped() {
+        fun tryStartFromCurrentState() {
+            val state = app.coreController.coreState.value
+            val prepareIntent = if (state == CoreState.STOPPED && settings.serviceMode == ServiceMode.VPN) {
+                VpnService.prepare(context)
+            } else {
+                null
+            }
+            when (decideStartCoreAction(state, prepareIntent != null)) {
+                StartCoreDecision.START_NOW -> app.coreController.start(context)
+                StartCoreDecision.REQUEST_VPN_PERMISSION -> prepareIntent?.let { vpnPermissionLauncher.launch(it) }
+                StartCoreDecision.IGNORE_ALREADY_ACTIVE -> Unit
+                StartCoreDecision.WAIT_FOR_STOP -> {
+                    scope.launch {
+                        val settled = withTimeoutOrNull(3_000L) {
+                            app.coreController.coreState.first { it != CoreState.STOPPING }
+                        }
+                        if (settled == CoreState.STOPPED) {
+                            val retryPrepare = if (settings.serviceMode == ServiceMode.VPN) {
+                                VpnService.prepare(context)
+                            } else {
+                                null
+                            }
+                            when (decideStartCoreAction(app.coreController.coreState.value, retryPrepare != null)) {
+                                StartCoreDecision.START_NOW -> app.coreController.start(context)
+                                StartCoreDecision.REQUEST_VPN_PERMISSION -> retryPrepare?.let { vpnPermissionLauncher.launch(it) }
+                                StartCoreDecision.IGNORE_ALREADY_ACTIVE,
+                                StartCoreDecision.WAIT_FOR_STOP,
+                                -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tryStartFromCurrentState()
+    }
+
     fun toggleCore() {
         val state = app.coreController.coreState.value
         if (state == CoreState.RUNNING || state == CoreState.STARTING) {
             app.coreController.stop(context)
             return
         }
-        if (settings.serviceMode == ServiceMode.VPN) {
-            val prepareIntent = VpnService.prepare(context)
-            if (prepareIntent != null) {
-                vpnPermissionLauncher.launch(prepareIntent)
-                return
-            }
+        startCoreIfStopped()
+    }
+
+    val singBoxDashboardLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        app.setDashboardSessionActive(false)
+        when (result.resultCode) {
+            SingBoxDashboardActivity.RESULT_ACTION_START_CORE -> startCoreIfStopped()
+            SingBoxDashboardActivity.RESULT_ACTION_OPEN_SETTINGS -> navigateSingleTop("settings")
         }
-        app.coreController.start(context)
+    }
+
+    fun launchIsolatedSingBoxDashboard() {
+        app.setDashboardSessionActive(true)
+        singBoxDashboardLauncher.launch(
+            SingBoxDashboardActivity.createIntent(
+                context = context,
+                settings = settings,
+            ),
+        )
     }
 
     fun importTextPayload(rawText: String, groupId: Long, fromQr: Boolean = false) {
@@ -1033,7 +1111,13 @@ private fun HacBoxRoot(
                                         onOpenTrafficStats = { navigateSingleTop("traffic_stats") },
                                         onOpenConnections = { navigateSingleTop("connections") },
                                         onOpenLogs = { navigateSingleTop("logs") },
-                                        onOpenSingBoxDashboard = { navigateSingleTop("singbox_dashboard") },
+                                        onOpenSingBoxDashboard = {
+                                            if (SingBoxDashboardActivity.isRuntimeReady(settings, coreStateRoot, activeControllerStatusRoot)) {
+                                                launchIsolatedSingBoxDashboard()
+                                            } else {
+                                                navigateSingleTop("singbox_dashboard")
+                                            }
+                                        },
                                         onOpenRouting = { navigateSingleTop("routing") },
                                         onOpenRuleSets = { navigateSingleTop("rule_sets") },
                                         onOpenAppProxy = { navigateSingleTop("app_proxy") },
@@ -1164,8 +1248,12 @@ private fun HacBoxRoot(
                                 settings = settings,
                                 coreState = coreStateRoot,
                                 activeControllerStatus = activeControllerStatusRoot,
-                                onStartCore = ::toggleCore,
+                                onStartCore = ::startCoreIfStopped,
                                 onOpenSettings = { navigateSingleTop("settings") },
+                                onLaunchIsolatedDashboard = {
+                                    navController.popBackStack()
+                                    launchIsolatedSingBoxDashboard()
+                                },
                                 onBack = { navController.popBackStack() },
                             )
                         }

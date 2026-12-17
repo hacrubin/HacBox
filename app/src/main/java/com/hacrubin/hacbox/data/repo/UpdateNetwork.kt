@@ -12,7 +12,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -64,9 +63,8 @@ object UpdateNetwork {
     }
 
     private val baseClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        SharedHttpClients.newBuilder()
             .dns(ipv4FirstDns)
-            .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
             .followRedirects(true)
             .followSslRedirects(true)
             .build()

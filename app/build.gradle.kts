@@ -36,6 +36,21 @@ val validateReleaseSigning by tasks.registering {
     }
 }
 
+val singBoxVersionFromGoMod: String = run {
+    val goMod = rootProject.file("libcore/go.mod")
+    if (goMod.isFile) {
+        goMod.useLines { lines ->
+            lines.firstOrNull { it.trim().startsWith("github.com/sagernet/sing-box ") }
+                ?.trim()
+                ?.split(Regex("\\s+"))
+                ?.getOrNull(1)
+                ?.removePrefix("v")
+        }
+    } else {
+        null
+    }
+} ?: "1.14.6"
+
 android {
     namespace = "com.hacrubin.hacbox"
     compileSdk = 35
@@ -46,6 +61,7 @@ android {
         targetSdk = 35
         versionCode = providers.gradleProperty("versionCode").get().toInt()
         versionName = providers.gradleProperty("versionName").get()
+        buildConfigField("String", "SING_BOX_VERSION", "\"$singBoxVersionFromGoMod\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

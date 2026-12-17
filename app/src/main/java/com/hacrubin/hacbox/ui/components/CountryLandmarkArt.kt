@@ -206,7 +206,11 @@ internal data class PanoramicSceneSpec(
     val accent: String = "",
 )
 
-private val sceneCache = LruCache<String, CompiledPanoramicScene>(6)
+private val sceneCache = LruCache<String, CompiledPanoramicScene>(3)
+
+internal fun clearCountryLandmarkCache() {
+    sceneCache.evictAll()
+}
 
 private class CompiledPanoramicScene(
     val scene: PanoramicSceneSpec,

@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,7 +52,6 @@ var (
 	mainTracker          *trafficTracker
 	mainDirectIPv6Pool   *directIPv6SocketPool
 	mainPause            pause.Manager
-	mainTrimTimer        *time.Timer
 	mainPlatform         AndroidPlatform
 	coreRunning          atomic.Bool
 	eagerConnOwnerLookup atomic.Bool
@@ -83,6 +83,65 @@ func SingBoxVersion() string {
 	return C.Version
 }
 
+const (
+	minSoftMemoryLimitBytes int64 = 24 * 1024 * 1024
+	maxSoftMemoryLimitBytes int64 = 48 * 1024 * 1024
+	mobileGCPercent               = 25
+)
+
+func readLiveHeapObjectsBytes() int64 {
+	samples := [1]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+	}
+	metrics.Read(samples[:])
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		return int64(samples[0].Value.Uint64())
+	}
+	return 0
+}
+
+// computeAdaptiveMemoryLimit returns a mobile soft memory ceiling sized to 2x live heap
+// objects, bounded to [24 MiB, 48 MiB] so small configs stay lean while large subscriptions
+// with many rule-sets never enter GC thrashing.
+func computeAdaptiveMemoryLimit(liveHeapBytes int64) int64 {
+	target := liveHeapBytes * 2
+	if target < minSoftMemoryLimitBytes {
+		return minSoftMemoryLimitBytes
+	}
+	if target > maxSoftMemoryLimitBytes {
+		return maxSoftMemoryLimitBytes
+	}
+	return target
+}
+
+func rebalanceGoMemoryLimit() {
+	if !coreRunning.Load() {
+		debug.SetMemoryLimit(minSoftMemoryLimitBytes)
+		return
+	}
+	debug.SetMemoryLimit(computeAdaptiveMemoryLimit(readLiveHeapObjectsBytes()))
+}
+
+func scheduleStartupMemoryTrim(ctx context.Context) {
+	go func() {
+		for _, wait := range []time.Duration{3 * time.Second, 12 * time.Second} {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			debug.FreeOSMemory()
+			rebalanceGoMemoryLimit()
+			purgeNativeHeap(false)
+		}
+	}()
+}
+
 // Setup configures directories and mobile-friendly GC tuning before starting the core.
 func Setup(basePath, workingPath, tempPath string) error {
 	coreMu.Lock()
@@ -100,10 +159,10 @@ func Setup(basePath, workingPath, tempPath string) error {
 		}
 	}
 
-	// Align soft memory ceiling with upstream sing-box mobile profiles (40 MiB, GOGC=40)
-	// so startup/browsing bursts return heap promptly instead of camping at 50-90 MiB.
-	debug.SetMemoryLimit(40 * 1024 * 1024)
-	debug.SetGCPercent(40)
+	// Start with a tight 24 MiB soft ceiling and GOGC=25; after core startup settles,
+	// rebalanceGoMemoryLimit adapts up to 48 MiB if a heavy subscription legitimately needs it.
+	debug.SetMemoryLimit(minSoftMemoryLimitBytes)
+	debug.SetGCPercent(mobileGCPercent)
 	return nil
 }
 
@@ -303,13 +362,9 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	mainTracker = tracker
 	mainDirectIPv6Pool = directV6Pool
 	mainPause = service.FromContext[pause.Manager](ctx)
-	mainTrimTimer = time.AfterFunc(10*time.Second, func() {
-		if ctx.Err() == nil {
-			debug.FreeOSMemory()
-		}
-	})
 	coreRunning.Store(true)
 	instanceMu.Unlock()
+	scheduleStartupMemoryTrim(ctx)
 	return nil
 }
 
@@ -341,10 +396,6 @@ func stopLocked(resetDirectIPv6 bool) error {
 		mainBox = nil
 	}
 	mainCancel = nil
-	if mainTrimTimer != nil {
-		mainTrimTimer.Stop()
-		mainTrimTimer = nil
-	}
 	mainCtx = nil
 	mainTracker = nil
 	mainDirectIPv6Pool = nil
@@ -353,8 +404,10 @@ func stopLocked(resetDirectIPv6 bool) error {
 		directIPv6Enabled.Store(true)
 	}
 	instanceMu.Unlock()
+	debug.SetMemoryLimit(minSoftMemoryLimitBytes)
 	runtime.GC()
 	debug.FreeOSMemory()
+	purgeNativeHeap(true)
 	return firstErr
 }
 
@@ -409,6 +462,7 @@ func DevicePause() {
 	}
 	instanceMu.RUnlock()
 	debug.FreeOSMemory()
+	purgeNativeHeap(false)
 }
 
 // DeviceWake notifies sing-box that Android exited Doze / deep idle.
@@ -448,7 +502,8 @@ func SetDefaultInterface(name string, index int32) {
 	setAndroidDefaultInterface(name, index)
 }
 
-// TrimMemory closes idle pooled connections and asks the Go runtime to release unused heap pages to Android.
+// TrimMemory closes idle pooled connections and asks the Go runtime and Android bionic
+// allocator to release unused heap pages back to the OS.
 func TrimMemory() {
 	instanceMu.RLock()
 	if mainBox != nil {
@@ -456,6 +511,8 @@ func TrimMemory() {
 	}
 	instanceMu.RUnlock()
 	debug.FreeOSMemory()
+	rebalanceGoMemoryLimit()
+	purgeNativeHeap(true)
 }
 
 // SetLogStreamEnabled controls whether sing-box log lines are pushed immediately over JNI to Kotlin.
@@ -606,6 +663,7 @@ func TestOutboundGroupStreamJson(groupTag string, testUrl string, concurrency in
 	if instance == nil || ctx == nil {
 		return "", errors.New("core is not running")
 	}
+	defer debug.FreeOSMemory()
 	var onResult func(tag string, delayMs int)
 	if cb != nil {
 		onResult = func(tag string, delayMs int) {

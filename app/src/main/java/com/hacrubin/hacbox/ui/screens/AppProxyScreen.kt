@@ -238,14 +238,26 @@ internal data class InstalledAppsRefreshResult(
  */
 internal object InstalledAppsCache {
     private const val CACHE_FILE = "installed_apps_cache_v1.json"
+    private const val ICON_SIZE_PX = 72
+    private const val ICON_CACHE_MAX_KB = 1536
     private val json = Json { ignoreUnknownKeys = true }
     private val refreshMutex = Mutex()
 
     @Volatile
     var apps: List<InstalledAppItem>? = null
 
-    val icons = LruCache<String, ImageBitmap>(240)
+    val icons = object : LruCache<String, ImageBitmap>(ICON_CACHE_MAX_KB) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt().coerceAtLeast(1)
+    }
     private val iconDecodeSemaphore = Semaphore(6)
+
+    fun trimMemory(clearAppList: Boolean) {
+        icons.evictAll()
+        if (clearAppList) {
+            apps = null
+        }
+    }
 
     private fun cacheFile(context: Context): File = File(context.cacheDir, CACHE_FILE)
 
@@ -370,7 +382,7 @@ internal object InstalledAppsCache {
                 runCatching {
                     context.packageManager
                         .getApplicationIcon(packageName)
-                        .toBitmap(84, 84)
+                        .toBitmap(ICON_SIZE_PX, ICON_SIZE_PX)
                         .asImageBitmap()
                 }.getOrNull()?.also { bmp ->
                     icons.put(packageName, bmp)

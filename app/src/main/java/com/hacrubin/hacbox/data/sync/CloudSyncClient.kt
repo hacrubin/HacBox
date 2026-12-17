@@ -6,6 +6,7 @@ import com.hacrubin.hacbox.data.model.CloudSyncProvider
 import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.prefs.SettingsRepository
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
+import com.hacrubin.hacbox.data.repo.SharedHttpClients
 import com.hacrubin.hacbox.service.CoreController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -185,7 +186,7 @@ class CloudSyncManager(
     private val coreController: CoreController,
 ) {
     private val baseClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        SharedHttpClients.newBuilder()
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)

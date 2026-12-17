@@ -77,7 +77,7 @@ import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
 
-private sealed interface DashboardViewState {
+internal sealed interface DashboardViewState {
     data object Loading : DashboardViewState
     data object Ready : DashboardViewState
     data class Missing(val detail: String? = null) : DashboardViewState
@@ -86,13 +86,13 @@ private sealed interface DashboardViewState {
     data class Error(val detail: String) : DashboardViewState
 }
 
-private const val MIN_CHROMIUM_VERSION = 111
+internal const val MIN_CHROMIUM_VERSION = 111
 private const val CHROME_PACKAGE = "com.android.chrome"
 private const val MOUNT_CHECK_INTERVAL_MS = 200L
 private const val MOUNT_CHECK_TIMEOUT_MS = 8_000L
 
 /** Session-scoped opt-in when the user chooses "Open anyway" on an older WebView. */
-private var oldWebViewAcceptedInSession = false
+internal var oldWebViewAcceptedInSession = false
 
 @Composable
 fun SingBoxDashboardScreen(
@@ -101,6 +101,7 @@ fun SingBoxDashboardScreen(
     activeControllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
     onStartCore: () -> Unit,
     onOpenSettings: () -> Unit,
+    onLaunchIsolatedDashboard: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val strings = LocalStrings.current
@@ -122,6 +123,81 @@ fun SingBoxDashboardScreen(
         activeControllerStatus.nativeActive &&
         activeControllerStatus.nativeDashboardReady &&
         activeControllerStatus.nativePort == port
+
+    if (onLaunchIsolatedDashboard != null) {
+        var handoffDispatched by remember { mutableStateOf(false) }
+        LaunchedEffect(runtimeReady) {
+            if (runtimeReady && !handoffDispatched) {
+                handoffDispatched = true
+                onLaunchIsolatedDashboard()
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(surfaces.page),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(
+                        top = statusBarTop + PrismHeaderDefaults.ContentHeight,
+                        bottom = navBarBottom,
+                    )
+                    .imePadding(),
+            ) {
+                when {
+                    !enabled -> {
+                        DashboardMessageCard(
+                            glyph = HacGlyph.Code,
+                            title = strings.sbDashOffTitle,
+                            description = strings.sbDashOffDesc,
+                            primaryLabel = strings.sbDashOpenSettings,
+                            onPrimary = onOpenSettings,
+                        )
+                    }
+
+                    isTransitioning || runtimeReady -> {
+                        DashboardProgressCard(
+                            text = if (coreState == CoreState.STARTING) strings.statusConnecting else strings.sbDashLoading,
+                        )
+                    }
+
+                    !isRunning -> {
+                        DashboardMessageCard(
+                            glyph = HacGlyph.Play,
+                            title = strings.sbDashStoppedTitle,
+                            description = strings.sbDashStoppedDesc,
+                            primaryLabel = strings.sbDashConnect,
+                            onPrimary = onStartCore,
+                        )
+                    }
+
+                    else -> {
+                        val missingBundleOnly = activeControllerStatus.nativeActive &&
+                            activeControllerStatus.nativePort == port &&
+                            !activeControllerStatus.nativeDashboardReady
+                        DashboardMessageCard(
+                            glyph = HacGlyph.Info,
+                            title = if (missingBundleOnly) strings.sbDashMissingTitle else strings.sbDashInactiveTitle,
+                            description = if (missingBundleOnly) strings.sbDashMissingDesc else strings.sbDashInactiveDesc,
+                            primaryLabel = strings.sbDashOpenSettings,
+                            onPrimary = onOpenSettings,
+                        )
+                    }
+                }
+            }
+
+            PrismSecondaryHeader(
+                title = strings.singBoxDashboardTitle,
+                hazeState = headerHazeState,
+                blurAllowed = false,
+                onBack = onBack,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+        }
+        return
+    }
     val origin = "http://127.0.0.1:$port"
     val dashboardUrl = "$origin/dashboard/"
 
@@ -229,9 +305,7 @@ fun SingBoxDashboardScreen(
                         hostPort = "127.0.0.1:$port",
                         secret = secret,
                         port = port,
-                        runEpoch = activeControllerStatus.runEpoch,
-                        secretEpoch = secretEpoch,
-                        reloadNonce = reloadNonce,
+                        sessionKey = Triple(activeControllerStatus.runEpoch, secretEpoch, reloadNonce),
                         isDark = surfaces.isDark,
                         onWebViewCreated = { webViewRef = it },
                         onWebViewDisposed = {
@@ -304,18 +378,17 @@ fun SingBoxDashboardScreen(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun EmbeddedSingBoxWebView(
+internal fun EmbeddedSingBoxWebView(
     origin: String,
     dashboardUrl: String,
     hostPort: String,
     secret: String,
     port: Int,
-    runEpoch: Long,
-    secretEpoch: Int,
-    reloadNonce: Int,
+    sessionKey: Any,
     isDark: Boolean,
     onWebViewCreated: (WebView?) -> Unit,
     onWebViewDisposed: (WebView) -> Unit,
+    onWebViewDestroyCompleted: () -> Unit = {},
     onCanGoBackChanged: (Boolean) -> Unit,
     onStateChanged: (DashboardViewState) -> Unit,
 ) {
@@ -324,7 +397,7 @@ private fun EmbeddedSingBoxWebView(
     // Key the AndroidView composition itself on non-secret session identifiers so reload /
     // core restart / secret rotation always disposes the old WebView via onRelease and mounts
     // a newly created WebView from factory (prevents stale destroyed view white screens).
-    key(origin, port, runEpoch, secretEpoch, reloadNonce) {
+    key(origin, port, sessionKey) {
         val session = remember { WebViewSessionState() }
 
         AndroidView(
@@ -400,6 +473,7 @@ private fun EmbeddedSingBoxWebView(
                         runCatching { view.destroy() }.onSuccess {
                             session.destroyed = true
                         }
+                        onWebViewDestroyCompleted()
                     }
                 }
 
@@ -622,6 +696,7 @@ private fun EmbeddedSingBoxWebView(
                             runCatching { view.destroy() }.onSuccess {
                                 session.destroyed = true
                             }
+                            onWebViewDestroyCompleted()
                         }
                         mainHandler.postDelayed(finishDestroy, 150L)
                         runCatching {
@@ -661,7 +736,7 @@ private class WebViewSessionState {
 }
 
 @Composable
-private fun DashboardProgressCard(text: String) {
+internal fun DashboardProgressCard(text: String) {
     val surfaces = LocalPrismSurfaces.current
     Box(
         modifier = Modifier
@@ -688,7 +763,7 @@ private fun DashboardProgressCard(text: String) {
 }
 
 @Composable
-private fun DashboardMessageCard(
+internal fun DashboardMessageCard(
     glyph: HacGlyph,
     title: String,
     description: String,
@@ -791,7 +866,7 @@ private fun detectChromiumMajor(webView: WebView): Int {
     return Regex("""Chrome/(\d+)""").find(ua)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 }
 
-private fun openWebViewStore(context: Context) {
+internal fun openWebViewStore(context: Context) {
     val provider = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         WebView.getCurrentWebViewPackage()?.packageName
     } else {

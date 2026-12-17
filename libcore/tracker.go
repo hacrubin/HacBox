@@ -19,6 +19,7 @@ import (
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -30,6 +31,8 @@ type trackedConnection struct {
 	network      string
 	source       string
 	destination  string
+	sourceAddr   M.Socksaddr
+	destAddr     M.Socksaddr
 	domain       string
 	protocol     string
 	outbound     string
@@ -177,8 +180,8 @@ func (t *trafficTracker) newEntry(metadata adapter.InboundContext, matchedRule a
 	entry := &trackedConnection{
 		id:           id,
 		network:      metadata.Network,
-		source:       metadata.Source.String(),
-		destination:  metadata.Destination.String(),
+		sourceAddr:   metadata.Source,
+		destAddr:     metadata.Destination,
 		domain:       domain,
 		protocol:     metadata.Protocol,
 		outbound:     outboundTag,
@@ -261,6 +264,9 @@ func (t *trafficTracker) removeEntry(entry *trackedConnection) {
 		delete(t.active, entry.id)
 	}
 	t.mu.Unlock()
+	// Release io.Closer references promptly so closed sockets and TLS buffers are never
+	// pinned by retained trackedConnection wrappers.
+	entry.clearClosers()
 	if existed {
 		up := entry.upload.Load()
 		down := entry.download.Load()
@@ -480,8 +486,8 @@ func (t *trafficTracker) ConnectionsJson() string {
 		list = append(list, ConnectionSnapshot{
 			ID:          entry.id,
 			Network:     entry.network,
-			Source:      entry.source,
-			Destination: entry.destination,
+			Source:      entry.sourceString(),
+			Destination: entry.destinationString(),
 			Domain:      entry.domain,
 			Protocol:    entry.protocol,
 			Outbound:    entry.outbound,
@@ -508,8 +514,8 @@ func (t *trafficTracker) CloseByID(id string) bool {
 	if !ok {
 		return false
 	}
-	if entry.closer != nil {
-		_ = entry.closer.Close()
+	if c := entry.takeCloser(); c != nil {
+		_ = c.Close()
 	}
 	t.removeEntry(entry)
 	return true
@@ -523,8 +529,8 @@ func (t *trafficTracker) CloseAll() {
 	}
 	t.mu.RUnlock()
 	for _, entry := range entries {
-		if entry.closer != nil {
-			_ = entry.closer.Close()
+		if c := entry.takeCloser(); c != nil {
+			_ = c.Close()
 		}
 		t.removeEntry(entry)
 	}
@@ -580,12 +586,47 @@ func (e *trackedConnection) setRemoteCloser(closer io.Closer) {
 	e.remoteMu.Unlock()
 }
 
+func (e *trackedConnection) sourceString() string {
+	if e.source != "" {
+		return e.source
+	}
+	if e.sourceAddr.IsValid() {
+		return e.sourceAddr.String()
+	}
+	return ""
+}
+
+func (e *trackedConnection) destinationString() string {
+	if e.destination != "" {
+		return e.destination
+	}
+	if e.destAddr.IsValid() {
+		return e.destAddr.String()
+	}
+	return ""
+}
+
+func (e *trackedConnection) takeCloser() io.Closer {
+	e.remoteMu.Lock()
+	c := e.closer
+	e.closer = nil
+	e.remoteMu.Unlock()
+	return c
+}
+
 func (e *trackedConnection) takeRemoteCloser() io.Closer {
 	e.remoteMu.Lock()
 	c := e.remoteCloser
 	e.remoteCloser = nil
 	e.remoteMu.Unlock()
 	return c
+}
+
+func (e *trackedConnection) clearClosers() {
+	e.remoteMu.Lock()
+	e.closer = nil
+	e.remoteCloser = nil
+	e.remoteMu.Unlock()
 }
 
 func isTrackedEntryIPv6(entry *trackedConnection) bool {
@@ -602,9 +643,14 @@ func isTrackedEntryIPv6(entry *trackedConnection) bool {
 	if entry.origDstAddr.IsValid() && !entry.origDstAddr.Addr().IsUnspecified() {
 		return entry.origDstAddr.Addr().Unmap().Is6()
 	}
-	if host, _, err := net.SplitHostPort(entry.destination); err == nil {
-		if addr, err := netip.ParseAddr(host); err == nil && !addr.IsUnspecified() {
-			return addr.Unmap().Is6()
+	if entry.destAddr.IsIP() && !entry.destAddr.Addr.IsUnspecified() {
+		return entry.destAddr.Addr.Unmap().Is6()
+	}
+	if dst := entry.destinationString(); dst != "" {
+		if host, _, err := net.SplitHostPort(dst); err == nil {
+			if addr, err := netip.ParseAddr(host); err == nil && !addr.IsUnspecified() {
+				return addr.Unmap().Is6()
+			}
 		}
 	}
 	return false
@@ -623,8 +669,8 @@ func (t *trafficTracker) CloseDirectIPv6() int {
 		if rc := entry.takeRemoteCloser(); rc != nil {
 			_ = rc.Close()
 		}
-		if entry.closer != nil {
-			_ = entry.closer.Close()
+		if c := entry.takeCloser(); c != nil {
+			_ = c.Close()
 		}
 		t.removeEntry(entry)
 	}

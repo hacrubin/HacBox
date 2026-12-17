@@ -166,6 +166,7 @@ func UrlTestBatch(
 	batchCancel = cancel
 	batchMu.Unlock()
 
+	shouldReclaim := false
 	defer func() {
 		cancel()
 		batchMu.Lock()
@@ -173,7 +174,9 @@ func UrlTestBatch(
 			batchCancel = nil
 		}
 		batchMu.Unlock()
-		debug.FreeOSMemory()
+		if shouldReclaim {
+			debug.FreeOSMemory()
+		}
 	}()
 
 	opts, err := parseSingBoxOptions(batchCtx, configJson)
@@ -194,6 +197,7 @@ func UrlTestBatch(
 	if err != nil {
 		return probeFailure("core setup", err)
 	}
+	shouldReclaim = true
 	defer instance.Close()
 
 	if err := instance.Start(); err != nil {
