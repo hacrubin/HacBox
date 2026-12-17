@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { HacIcon } from '@/prism/HacIcon'
 import { protocolShortTag } from '@/utils/format'
+import { PrismGridRows } from '@/prism/PrismGridRows'
 import { PrismFluidGrid } from '@/prism/PrismLayout'
 import {
   PrismCard,
@@ -67,8 +68,9 @@ export function buildDesktopPolicyModels(
   stripEmojis: boolean,
   isEnglish: boolean,
   activeSubGroupId: number,
-  ruleCountByGroupTag: Record<string, number> = {}
+  options: { ruleCountByGroupTag?: Record<string, number>; summaryOnly?: boolean } = {}
 ): PolicyGroupDisplay[] {
+  const { ruleCountByGroupTag = {}, summaryOnly = false } = options
   const profileById = new Map(profiles.map((p) => [p.id, p]))
   const persistedByTag = new Map(persistedGroups.map((g) => [g.tag, g]))
   const runtimeByTag = new Map(runtimeGroups.map((g) => [g.tag, g]))
@@ -282,7 +284,8 @@ export function buildDesktopPolicyModels(
           ? 'var(--hb-red)'
           : 'var(--hb-primary)'
 
-    const candidates: PolicyCandidateDisplay[] = members.map((mTag) => {
+    // Dashboard selectors need the resolved target and delay, but no candidate cards.
+    const candidates: PolicyCandidateDisplay[] = summaryOnly ? [] : members.map((mTag) => {
       const low = mTag.toLowerCase()
       const rtDelay = rt?.delays?.[mTag]
       if (low === 'direct') {
@@ -413,6 +416,42 @@ export const QuietLatencySpan: React.FC<{ latencyMs: number; testing: boolean; t
     <span className="text-[12px] hb-mono whitespace-nowrap" style={{ color: 'var(--hb-text-faint)' }}>
       {fallback}
     </span>
+  )
+}
+
+// Keep children through the fold animation, then release closed groups.
+const CandidateFold: React.FC<{ open: boolean; children: React.ReactNode }> = ({ open, children }) => {
+  const [mounted, setMounted] = useState(open)
+  useEffect(() => {
+    if (open) {
+      setMounted(true)
+      return
+    }
+    if (!mounted) return
+    // Fallback when a same-frame toggle or reduced-motion skips transitionend.
+    const timer = window.setTimeout(() => setMounted(false), 360)
+    return () => window.clearTimeout(timer)
+  }, [open, mounted])
+
+  const releaseIfClosed = (event: React.TransitionEvent<HTMLDivElement>) => {
+    if (!open && event.target === event.currentTarget && event.propertyName === 'grid-template-rows') {
+      setMounted(false)
+    }
+  }
+
+  return (
+    <div
+      onTransitionEnd={releaseIfClosed}
+      onTransitionCancel={releaseIfClosed}
+      style={{
+        display: 'grid',
+        gridTemplateRows: open ? '1fr' : '0fr',
+        opacity: open ? 1 : 0,
+        transition: 'grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease'
+      }}
+    >
+      <div className="overflow-hidden">{(open || mounted) && children}</div>
+    </div>
   )
 }
 
@@ -695,23 +734,27 @@ export const PolicyGroupsPanel: React.FC<{
               </div>
             </div>
 
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateRows: isOpen ? '1fr' : '0fr',
-                opacity: isOpen ? 1 : 0,
-                transition: 'grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease'
-              }}
-            >
-              <div className="overflow-hidden">
-                <div className="px-3.5 pb-3.5 pt-0.5">
-                  <div className="h-px mb-3" style={{ backgroundColor: 'var(--hb-divider)' }} />
-                  <PrismFluidGrid minItemWidth={195} fixedCols={preferredCols} maxCols={4} gap={9}>
-                    {g.candidates.map((c) => renderCandidate(g, c))}
-                  </PrismFluidGrid>
-                </div>
+            <CandidateFold open={isOpen}>
+              <div className="px-3.5 pb-3.5 pt-0.5">
+                <div className="h-px mb-3" style={{ backgroundColor: 'var(--hb-divider)' }} />
+                <PrismFluidGrid minItemWidth={195} fixedCols={preferredCols} maxCols={4} gap={9}>
+                  {(columns) => (
+                    <PrismGridRows
+                      columns={columns}
+                      items={g.candidates}
+                      rowKind={(row) => {
+                        // Nested groups and built-ins have their own height and controls.
+                        if (row.some((c) => !c.profile)) return ''
+                        const hasDelay = row.some((c) => c.latencyMs >= 0 || testingProfileIds[c.profile!.id])
+                        return hasDelay ? 'delay' : 'pending'
+                      }}
+                    >
+                      {(c) => renderCandidate(g, c)}
+                    </PrismGridRows>
+                  )}
+                </PrismFluidGrid>
               </div>
-            </div>
+            </CandidateFold>
           </PrismCard>
         )
       })}
@@ -841,9 +884,10 @@ export const PolicyGroupEditorDialog: React.FC<{
     setSelectedSubIds((cur) => (cur.includes(gid) ? cur.filter((x) => x !== gid) : [...cur, gid]))
   }
   const otherGroups = allPolicyGroups.filter((g) => g.id !== form.id && g.tag !== form.tag)
-  const matchingProfiles = profiles
-    .filter((p) => p.protocol !== 'CUSTOM')
-    .filter((p) => !nodeFilter.trim() || p.name.toLowerCase().includes(nodeFilter.trim().toLowerCase()))
+  const nodeQuery = nodeFilter.trim().toLowerCase()
+  const matchingProfiles = nodePickerOpen
+    ? profiles.filter((p) => p.protocol !== 'CUSTOM' && (!nodeQuery || p.name.toLowerCase().includes(nodeQuery)))
+    : []
   const pinnedNodeCount = (form.memberRefs || []).filter((r) => r.startsWith('node:')).length
 
   const chipStyle = (on: boolean): React.CSSProperties => ({

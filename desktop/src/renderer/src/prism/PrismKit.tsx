@@ -373,7 +373,7 @@ export const PrismSwitch: React.FC<{
         style={{
           width: thumbW,
           height: 22,
-          transform: `translate3d(${offsetX}px, 0, 0)`,
+          transform: `translateX(${offsetX}px)`,
           boxShadow: '0 1px 2px rgba(0, 0, 0, 0.14)',
           transition: 'transform 220ms var(--hb-ease-spring), width 140ms var(--hb-ease)'
         }}
@@ -443,7 +443,7 @@ export const PrismSegmentedControl: React.FC<{
           className={`absolute top-0 bottom-0 pointer-events-none ${isGlass ? 'rounded-full' : 'rounded-[12px]'}`}
           style={{
             width: `${100 / count}%`,
-            transform: `translate3d(${activeIdx * 100}%, 0, 0)`,
+            transform: `translateX(${activeIdx * 100}%)`,
             backgroundColor: isGlass ? 'var(--hb-glass-indicator, rgba(255, 255, 255, 0.94))' : 'var(--hb-card)',
             border: isGlass ? 'none' : '1px solid var(--hb-card-border)',
             boxShadow: isGlass
@@ -1034,41 +1034,43 @@ export const PrismPopoverMenu: React.FC<{
   return (
     <div ref={triggerRef} className="relative inline-block" onClick={(e) => e.stopPropagation()}>
       <div onClick={toggleOpen}>{typeof trigger === 'function' ? trigger(open && !closing) : trigger}</div>
-      <PrismFluidMenuPortal
-        anchorRef={triggerRef}
-        open={open}
-        closing={closing}
-        align="right"
-        minWidth={152}
-        maxWidth={240}
-        maxHeight={320}
-        onRequestClose={requestClose}
-      >
-        {actions.map((act, idx) => (
-          <button
-            key={idx}
-            type="button"
-            onClick={() => {
-              requestClose()
-              act.onClick()
-            }}
-            className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-[12px] text-[12.5px] font-medium text-left transition-all duration-150 hover:bg-black/[0.045] dark:hover:bg-white/[0.065] active:scale-[0.985] cursor-pointer"
-            style={{ color: act.danger ? 'var(--hb-red)' : act.selected ? 'var(--hb-primary)' : 'var(--hb-text)' }}
-          >
-            <span className="flex items-center gap-2.5 min-w-0">
-              {act.glyph && (
-                <HacIcon
-                  glyph={act.glyph}
-                  size={15}
-                  color={act.danger ? 'var(--hb-red)' : act.selected ? 'var(--hb-primary)' : 'var(--hb-text-muted)'}
-                />
-              )}
-              <span className="truncate">{act.label}</span>
-            </span>
-            {act.selected && <HacIcon glyph="Check" size={13} color="var(--hb-primary)" />}
-          </button>
-        ))}
-      </PrismFluidMenuPortal>
+      {open && (
+        <PrismFluidMenuPortal
+          anchorRef={triggerRef}
+          open={open}
+          closing={closing}
+          align="right"
+          minWidth={152}
+          maxWidth={240}
+          maxHeight={320}
+          onRequestClose={requestClose}
+        >
+          {actions.map((act, idx) => (
+            <button
+              key={idx}
+              type="button"
+              onClick={() => {
+                requestClose()
+                act.onClick()
+              }}
+              className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-[12px] text-[12.5px] font-medium text-left transition-all duration-150 hover:bg-black/[0.045] dark:hover:bg-white/[0.065] active:scale-[0.985] cursor-pointer"
+              style={{ color: act.danger ? 'var(--hb-red)' : act.selected ? 'var(--hb-primary)' : 'var(--hb-text)' }}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                {act.glyph && (
+                  <HacIcon
+                    glyph={act.glyph}
+                    size={15}
+                    color={act.danger ? 'var(--hb-red)' : act.selected ? 'var(--hb-primary)' : 'var(--hb-text-muted)'}
+                  />
+                )}
+                <span className="truncate">{act.label}</span>
+              </span>
+              {act.selected && <HacIcon glyph="Check" size={13} color="var(--hb-primary)" />}
+            </button>
+          ))}
+        </PrismFluidMenuPortal>
+      )}
     </div>
   )
 }

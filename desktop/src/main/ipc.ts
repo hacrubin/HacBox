@@ -174,7 +174,7 @@ export function registerIpcHandlers(
   ipcMain.handle('hacbox:update:cancel', () => updater.cancel())
   ipcMain.handle('hacbox:update:installAndRestart', () => updater.installAndRestart())
 
-  ipcMain.handle('hacbox:tray:getState', () => tray.getLastSnapshot())
+  ipcMain.handle('hacbox:tray:getState', () => tray.getMenuState())
   ipcMain.handle('hacbox:tray:action', (_event, payload: TrayActionPayload) => tray.performAction(payload))
   ipcMain.handle('hacbox:tray:resize', (event, dims: { width?: number; height?: number }) => {
     if (typeof dims?.width === 'number' && typeof dims?.height === 'number') {

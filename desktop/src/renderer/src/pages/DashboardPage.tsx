@@ -137,7 +137,8 @@ export const DashboardPage: React.FC = () => {
       profiles,
       settings?.stripGroupEmojis ?? true,
       isEnglish,
-      activeGroupId
+      activeGroupId,
+      { summaryOnly: true }
     )
   }, [isPolicyMode, settings?.stripGroupEmojis, scopedPolicyGroups, runtimeGroups, profiles, isEnglish, activeGroupId])
   const primaryPolicy = policyModels[0] || null

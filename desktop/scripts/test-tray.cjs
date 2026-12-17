@@ -1,6 +1,9 @@
 const assert = require('node:assert/strict')
 const { EventEmitter, once } = require('node:events')
 const { join } = require('node:path')
+const { readFileSync } = require('node:fs')
+const vm = require('node:vm')
+const ts = require('typescript')
 const { app, BrowserWindow, ipcMain } = require('electron')
 
 /**
@@ -13,6 +16,10 @@ const { app, BrowserWindow, ipcMain } = require('electron')
  */
 const out = join(__dirname, '..', 'out')
 const events = new EventEmitter()
+const source = readFileSync(join(__dirname, '../src/shared/tray-state.ts'), 'utf8')
+const sandbox = { exports: {} }
+vm.runInNewContext(ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }), sandbox)
+const { buildTrayState } = sandbox.exports
 const settings = { language: 'EN', themeMode: 'LIGHT', selectedProfileId: 14 }
 const status = { state: 'STOPPED' }
 
@@ -28,14 +35,14 @@ async function checkMenu(win, snapshot, pushed) {
 
   // Hold the initial reply until a newer push has already populated the menu.
   if (pushed) {
-    contents.send('hacbox:trayState', pushed)
+    contents.send('hacbox:trayState', buildTrayState(pushed))
   } else {
-    reply(snapshot)
+    reply(snapshot && buildTrayState(snapshot))
   }
 
   const [size] = await measured
   assert.ok(size.width > 0 && size.height > 0)
-  if (pushed) reply(snapshot)
+  if (pushed) reply(snapshot && buildTrayState(snapshot))
 
   // Allow the renderer to commit the late reply before checking the selected node.
   const text = await contents.executeJavaScript(`
@@ -89,6 +96,25 @@ async function run() {
 
   const profiles = Array.from({ length: 14 }, (_, i) => ({ id: i + 1, name: `Profile ${i + 1}` }))
   await checkMenu(win, { settings, status, profiles: [] }, { settings, status, profiles })
+  const full = {
+    settings: { ...settings, policyGroupsEnabled: true, secret: 'not-for-the-menu' },
+    status: { state: 'RUNNING' },
+    profiles: profiles.map((p) => ({ ...p, groupId: p.id === 1 ? 2 : 1, config: { server: 'private.example' } })),
+    runtimeGroups: [{ tag: 'Main', type: 'selector', selectable: true, all: ['node_2'], resolved: 'node_14' }],
+    policyGroups: [{ tag: 'Main', sourceGroupIds: [-1] }, { tag: 'Main', originGroupId: 1, sourceGroupIds: [1] }]
+  }
+  const menu = buildTrayState(full)
+  assert.equal(menu.activeProfile.name, 'Profile 14')
+  assert.deepEqual(Array.from(menu.profiles, (p) => p.id), [2])
+  assert.doesNotMatch(JSON.stringify(menu), /private\.example|not-for-the-menu/)
+  full.policyGroups.pop()
+  full.runtimeGroups[0].resolved = 'direct'
+  const direct = buildTrayState(full)
+  assert.deepEqual(Array.from(direct.profiles, (p) => p.id), [1, 2])
+  assert.equal(direct.activeProfile, undefined)
+  const large = buildTrayState({ settings, status, profiles })
+  assert.equal(large.profiles.length, 12)
+  assert.equal(large.activeProfile.id, 14)
   console.log('Tray menu regression checks passed')
 }
 

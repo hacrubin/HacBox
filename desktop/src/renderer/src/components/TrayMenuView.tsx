@@ -2,7 +2,8 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { applyPrismTheme } from '@/theme/palettes'
-import { resolveWinBridgeRuntimeState, type OutboundMode, type StateSnapshot } from '@shared/types'
+import { resolveWinBridgeRuntimeState, type OutboundMode } from '@shared/types'
+import type { TrayMenuState } from '@shared/tray-state'
 
 /**
  * Adaptive-width Prism Tray Popover (Windows).
@@ -12,7 +13,7 @@ import { resolveWinBridgeRuntimeState, type OutboundMode, type StateSnapshot } f
 export const TrayMenuView: React.FC = () => {
   // A null snapshot still gives us a usable menu while the core is offline.
   // Only the initial undefined state should defer layout and keep the window hidden.
-  const [snap, setSnap] = useState<StateSnapshot | null>()
+  const [snap, setSnap] = useState<TrayMenuState | null>()
   const initialized = snap !== undefined
   const [nodesOpen, setNodesOpen] = useState(false)
   const [systemDark, setSystemDark] = useState(
@@ -95,47 +96,9 @@ export const TrayMenuView: React.FC = () => {
   const running = snap?.status.state === 'RUNNING'
   const outboundMode: OutboundMode = snap?.settings.outboundMode || 'RULE'
 
-  // Older Windows services serialize an empty profile list as null. The selected
-  // profile may also be outside the first 12 entries shown in the quick picker.
-  const allProfiles = Array.isArray(snap?.profiles) ? snap.profiles : []
-  const policyMode = Boolean(snap?.settings.policyGroupsEnabled)
-  const runtimeGroups = Array.isArray(snap?.runtimeGroups) ? snap.runtimeGroups : []
-  // topology.Compile emits the compiled primary group (st.orderedGroups[0]) first even when hidden.
-  const primaryRuntime = policyMode && running ? runtimeGroups[0] : undefined
-  const activeSubId =
-    allProfiles.find((p) => p.id === snap?.settings.selectedProfileId)?.groupId ??
-    snap?.settings.selectedGroupId ??
-    0
-  const primaryPolicyCfg = policyMode
-    ? (snap?.policyGroups || []).find((g) => g.tag === primaryRuntime?.tag && (g.originGroupId || 0) === activeSubId) ||
-      (snap?.policyGroups || []).find((g) => g.tag === primaryRuntime?.tag && (g.originGroupId || 0) === 0)
-    : undefined
-  const filteredProfiles = (() => {
-    if (!primaryRuntime || !primaryRuntime.selectable || primaryRuntime.type !== 'selector') {
-      return allProfiles
-    }
-    const memberIds = new Set<number>()
-    for (const m of primaryRuntime.all || []) {
-      const match = /^node_(\d+)$/.exec(m)
-      if (match) memberIds.add(Number(match[1]))
-    }
-    const tracksActiveSub = Boolean(primaryPolicyCfg?.sourceGroupIds?.includes(-1))
-    if (!tracksActiveSub) {
-      return allProfiles.filter((p) => memberIds.has(p.id))
-    }
-    return allProfiles.filter((p) => p.groupId !== activeSubId || memberIds.has(p.id))
-  })()
-  const profiles = filteredProfiles.slice(0, 12)
-  const selectedId = (() => {
-    if (primaryRuntime) {
-      // Use resolved effective target so nested sub-groups resolving to direct/block never highlight a stale node.
-      const effectiveTarget = primaryRuntime.resolved || primaryRuntime.selected || ''
-      const m = /^node_(\d+)$/.exec(effectiveTarget)
-      return m ? Number(m[1]) : -1
-    }
-    return snap?.settings.selectedProfileId ?? -1
-  })()
-  const activeProfile = allProfiles.find((p) => p.id === selectedId)
+  const profiles = snap?.profiles || []
+  const activeProfile = snap?.activeProfile
+  const selectedId = activeProfile?.id
 
   const rowCls =
     'hb-tray-row w-full flex items-center justify-between gap-2.5 px-2.5 py-[7px] rounded-[11px] text-[12.5px] font-medium hb-interactive cursor-pointer active:scale-[0.98] text-left whitespace-nowrap'

@@ -39,10 +39,14 @@ export const TrafficChart: React.FC<{ history: TrafficPoint[]; height?: number; 
     const rect = canvas.getBoundingClientRect()
     const w = Math.max(100, boxSize.w || rect.width)
     const h = fill ? Math.max(height, boxSize.h || rect.height) : height
-    canvas.width = Math.round(w * dpr)
-    canvas.height = Math.round(h * dpr)
+    // Assigning either dimension resets the backing store, even at the same size.
+    const pixelWidth = Math.round(w * dpr)
+    const pixelHeight = Math.round(h * dpr)
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, w, h)
+    ctx.clearRect(0, 0, pixelWidth / dpr, pixelHeight / dpr)
+    ctx.lineCap = 'butt'
 
     const style = getComputedStyle(document.documentElement)
     const primaryRgb = style.getPropertyValue('--hb-primary-rgb').trim() || '0, 122, 255'

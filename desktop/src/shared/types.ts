@@ -579,7 +579,7 @@ export function isStatusRevisionStale(
 }
 
 export function resolveWinBridgeRuntimeState(
-  status: CoreStatus | null | undefined,
+  status: Pick<CoreStatus, 'state' | 'winBridgeActive' | 'winBridgeState'> | null | undefined,
   settings: Pick<AppSettings, 'winBridgeEnabled' | 'tunEnabled' | 'outboundMode'> | null | undefined
 ): WinBridgeState {
   const wantBridge = Boolean(

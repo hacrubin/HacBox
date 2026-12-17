@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { DesktopMeta, DesktopUpdateState, OutboundMode, StateSnapshot } from '../shared/types'
+import type { DesktopMeta, DesktopUpdateState, OutboundMode } from '../shared/types'
+import type { TrayMenuState } from '../shared/tray-state'
 
 const api = {
   rpc: <T = unknown>(method: string, params?: unknown): Promise<T> =>
@@ -68,7 +69,7 @@ const api = {
     return () => ipcRenderer.removeListener('hacbox:updateState', handler)
   },
 
-  trayGetState: (): Promise<StateSnapshot | null> => ipcRenderer.invoke('hacbox:tray:getState'),
+  trayGetState: (): Promise<TrayMenuState | null> => ipcRenderer.invoke('hacbox:tray:getState'),
   trayAction: (
     payload:
       | { type: 'showMain' }
@@ -82,8 +83,8 @@ const api = {
     ipcRenderer.invoke('hacbox:tray:resize', { width, height }),
   trayFailed: (): Promise<void> => ipcRenderer.invoke('hacbox:tray:failed'),
   trayHide: (): Promise<void> => ipcRenderer.invoke('hacbox:tray:hide'),
-  onTrayState: (cb: (snap: StateSnapshot) => void): (() => void) => {
-    const handler = (_e: Electron.IpcRendererEvent, snap: StateSnapshot) => cb(snap)
+  onTrayState: (cb: (snap: TrayMenuState) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, snap: TrayMenuState) => cb(snap)
     ipcRenderer.on('hacbox:trayState', handler)
     return () => ipcRenderer.removeListener('hacbox:trayState', handler)
   }

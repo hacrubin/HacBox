@@ -227,6 +227,10 @@ html.hb-tray-mode #root {
   transform: translateZ(0);
 }
 
+[data-page='dashboard'] .hb-progressive-header {
+  transform: translate(0);
+}
+
 .hb-progressive-header-layer {
   position: absolute;
   inset: 0;
@@ -360,6 +364,16 @@ html.hb-tray-mode #root {
 
 .hb-dialog-enter {
   animation: hbDialogIn var(--hb-dur-base) var(--hb-ease) both;
+}
+
+/* Release the entry layer on the dashboard and dialogs. Keep the containing
+   block for fixed children and leave long scrolling grids on their own layer. */
+@media (prefers-reduced-motion: no-preference) {
+  .hb-page-enter[data-page='dashboard'],
+  .hb-dialog-enter {
+    animation-fill-mode: backwards;
+    transform: translate(0);
+  }
 }
 
 .hb-popover-enter {

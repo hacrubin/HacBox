@@ -18,13 +18,14 @@ const types = compile('../shared/types')
 const main = compile('index')
 const lightweight = compile('lightweight')
 const tray = compile('tray')
+const trayState = compile('../shared/tray-state')
 
-async function fixture(state = 'RUNNING') {
+async function fixture(state = 'RUNNING', overrides = {}, argv = []) {
   let now = 0
   const timers = new Set()
   const events = []
-  const settings = { autoLightweight: true, lightweightMode: 'CORE', lightweightDelaySec: 60 }
-  const snapshot = (state, revision = 1) => ({ settings, status: { state, statusRevision: revision } })
+  const settings = { autoLightweight: true, lightweightMode: 'CORE', lightweightDelaySec: 60, ...overrides }
+  const snapshot = (state, revision = 1) => ({ settings, profiles: [{ id: 1 }], status: { state, statusRevision: revision } })
   const app = Object.assign(new EventEmitter(), {
     isPackaged: true,
     setName() {},
@@ -49,18 +50,33 @@ async function fixture(state = 'RUNNING') {
   })
   const core = Object.assign(new EventEmitter(), {
     connect: async () => {},
+    isStaleServiceSkipped: () => false,
     shutdown: async () => {},
-    call: async (method) => method === 'state/get' ? core.read() : true,
+    call: async (method) => {
+      if (method === 'core/start') events.push('start')
+      return method === 'state/get' ? core.read() : true
+    },
     read: () => snapshot(state),
     prepareBackground: async () => true,
     cancelBackground: () => events.push('cancel'),
     detachBackground: () => true
   })
-  const updater = { busy: false, isPackageBusy: () => updater.busy }
+  const updater = {
+    busy: false,
+    checks: 0,
+    isPackageBusy: () => updater.busy,
+    async check(opts) {
+      assert.equal(opts.silent, true)
+      updater.checks++
+    }
+  }
   const mocks = {
     electron: {
       app,
-      BrowserWindow: function () { return win },
+      BrowserWindow: function () {
+        if (settings.startMinimized) events.push('window')
+        return win
+      },
       nativeTheme: new EventEmitter(),
       powerMonitor: new EventEmitter()
     },
@@ -82,7 +98,7 @@ async function fixture(state = 'RUNNING') {
     const exports = {}
     script.runInNewContext({
       exports, __dirname,
-      process: { platform: 'win32', argv: [], resourcesPath: '.' },
+      process: { platform: 'win32', argv, resourcesPath: '.' },
       require: (name) => mocks[name] || require(name),
       performance: { now: () => now },
       setTimeout(fn, ms) {
@@ -96,12 +112,15 @@ async function fixture(state = 'RUNNING') {
   }
   mocks['../shared/types'] = load(types)
   mocks['./lightweight'] = load(lightweight)
+  mocks['../shared/tray-state'] = load(trayState)
   mocks['./tray'] = load(tray)
   mocks['./tray'].TrayController.prototype.init = () => {}
   load(main)
   await flush()
-  win.isMinimized = () => true
-  win.emit('minimize')
+  if (!settings.startMinimized) {
+    win.isMinimized = () => true
+    win.emit('minimize')
+  }
 
   async function advance(ms) {
     const until = now + ms
@@ -121,6 +140,64 @@ async function fixture(state = 'RUNNING') {
   }
   return { advance, app, core, emit, events, snapshot, timers, updater, win }
 }
+
+test('silent startup connects without a renderer and opens once on demand', async () => {
+  const { app, events, advance, win } = await fixture('STOPPED', { startMinimized: true, autoConnect: true })
+  assert.deepEqual(events, ['start'])
+  let releaseReady
+  let showCalls = 0
+  win.loadFile = () => new Promise((resolve) => { releaseReady = resolve })
+  win.show = () => {
+    showCalls++
+    win.emit('show')
+  }
+  await advance(59000)
+  // Rapid second open before ready-to-show must not flash an unpainted window.
+  app.emit('second-instance')
+  app.emit('activate')
+  assert.equal(showCalls, 0)
+  win.emit('ready-to-show')
+  releaseReady()
+  await flush()
+  assert.equal(showCalls, 1)
+  await advance(60000)
+  assert.deepEqual(events, ['start', 'window'])
+})
+
+test('silent startup preserves the update preference and defers to an opened window', async () => {
+  const silent = await fixture('STOPPED', { startMinimized: true })
+  await silent.advance(2499)
+  assert.equal(silent.updater.checks, 0)
+  await silent.advance(1)
+  assert.equal(silent.updater.checks, 1)
+
+  const disabled = await fixture('STOPPED', { startMinimized: true, autoCheckUpdate: false })
+  await disabled.advance(3000)
+  assert.equal(disabled.updater.checks, 0)
+
+  const opened = await fixture('STOPPED', { startMinimized: true })
+  opened.app.emit('activate')
+  await opened.advance(3000)
+  assert.equal(opened.updater.checks, 0)
+})
+
+test('silent startup still hands off when the core starts while hidden', async () => {
+  const { core, events, emit, snapshot, advance } = await fixture('STOPPED', { startMinimized: true })
+  await advance(30000)
+  core.read = () => snapshot('RUNNING', 2)
+  await emit('stateSync', core.read())
+  await advance(29999)
+  assert.deepEqual(events, [])
+  await advance(1)
+  assert.deepEqual(events, ['exit'])
+})
+
+test('explicit show and core-only resume override silent startup', async () => {
+  const forced = await fixture('STOPPED', { startMinimized: true }, ['--show'])
+  const resumed = await fixture('RUNNING', { startMinimized: true })
+  assert.deepEqual(forced.events, ['window'])
+  assert.deepEqual(resumed.events, ['window'])
+})
 
 test('restoring a window during package work cancels its retry', async () => {
   const { advance, events, updater, win } = await fixture()

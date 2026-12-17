@@ -229,7 +229,7 @@ export default function App(): React.ReactElement {
       <div className="h-screen w-screen flex overflow-hidden" style={{ backgroundColor: 'var(--hb-page)' }}>
         <Sidebar />
         <main ref={stageRef} className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
-          <div key={pageKey} className="flex-1 min-h-0 flex flex-col hb-page-enter">
+          <div key={pageKey} data-page={subPage || activeTab} className="flex-1 min-h-0 flex flex-col hb-page-enter">
             {renderMainContent()}
           </div>
         </main>

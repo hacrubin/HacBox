@@ -17,10 +17,12 @@ if (process.platform === 'win32') {
 }
 
 let mainWindow: BrowserWindow | null = null
+let mainWindowPainted = false
 let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null
 let isQuitting = false
 let quitCleanupStarted = false
 let closeToTray = true
+let autoCheckUpdate = true
 let updater: DesktopUpdater
 let windowReady = false
 let showRequested = false
@@ -86,6 +88,7 @@ const tray = new TrayController(
   showMainWindow,
   (snap) => {
     closeToTray = snap.settings.closeToTray
+    autoCheckUpdate = snap.settings.autoCheckUpdate !== false
     const { themeMode, pureBlackDark } = snap.settings
     if (themeMode !== lastThemeMode || pureBlackDark !== lastPureBlackDark) {
       syncWindowThemeBg(mainWindow, themeMode, pureBlackDark)
@@ -235,6 +238,7 @@ function createWindow(): BrowserWindow {
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null
+      mainWindowPainted = false
       // macOS keeps the application alive even when close doesn't emit hide.
       if (isMac && !isQuitting) lightweight.setHidden(true)
     }
@@ -294,16 +298,21 @@ function showMainWindow(): void {
   lightweight.setHidden(false)
   if (!windowReady) return
   if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindowPainted = false
     mainWindow = createWindow()
     const win = mainWindow
     win.once('ready-to-show', () => {
-      if (mainWindow === win && !isQuitting && !lightweight.isHidden()) {
+      if (mainWindow !== win) return
+      mainWindowPainted = true
+      if (!isQuitting && !lightweight.isHidden()) {
         win.show()
         win.focus()
       }
     })
     return
   }
+  // Wait for the initial paint so rapid tray clicks during cold start do not flash a blank frame.
+  if (!mainWindowPainted) return
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
@@ -468,8 +477,19 @@ app.whenReady().then(async () => {
   if (!startMinimized || showRequested) {
     showMainWindow()
   } else {
-    mainWindow = createWindow()
+    // The tray and core already handle background work. Use the same first-show
+    // path as restoring from tray-only mode, without starting an unseen renderer.
     lightweight.setHidden(true)
+
+    // App.tsx normally schedules this check. Let it take over if the user
+    // opens the window first. DesktopUpdater shares the in-flight check and cooldown.
+    if (autoCheckUpdate) {
+      setTimeout(() => {
+        if (!isQuitting && !showRequested && autoCheckUpdate) {
+          void updater.check({ silent: true }).catch(() => undefined)
+        }
+      }, 2500)
+    }
   }
 
   app.on('activate', showMainWindow)

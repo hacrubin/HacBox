@@ -1,6 +1,7 @@
 import React, { useCallback, useMemo, useState } from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { HacIcon, type HacGlyph } from '@/prism/HacIcon'
+import { PrismGridRows } from '@/prism/PrismGridRows'
 import { PrismFluidGrid, PrismPageShell, PrismToolbar } from '@/prism/PrismLayout'
 import {
   PrismCard,
@@ -237,19 +238,18 @@ export const ProxiesPage: React.FC = () => {
     }
     return counts
   }, [scopedRules, primaryScopedTag, viewingPolicyOriginId])
-  const policyModels = useMemo(
-    () =>
-      buildDesktopPolicyModels(
-        scopedPolicyGroups,
-        isViewingActiveGroup ? runtimeGroups : [],
-        profiles,
-        stripEmojis,
-        isEnglish,
-        activeGroupId,
-        ruleCountByGroupTag
-      ),
-    [scopedPolicyGroups, isViewingActiveGroup, runtimeGroups, profiles, stripEmojis, isEnglish, activeGroupId, ruleCountByGroupTag]
-  )
+  const policyModels = useMemo(() => {
+    if (!policyGroupsEnabled) return []
+    return buildDesktopPolicyModels(
+      scopedPolicyGroups,
+      isViewingActiveGroup ? runtimeGroups : [],
+      profiles,
+      stripEmojis,
+      isEnglish,
+      activeGroupId,
+      { ruleCountByGroupTag }
+    )
+  }, [policyGroupsEnabled, scopedPolicyGroups, isViewingActiveGroup, runtimeGroups, profiles, stripEmojis, isEnglish, activeGroupId, ruleCountByGroupTag])
 
   const handleImportClipboard = async () => {
     try {
@@ -530,142 +530,150 @@ export const ProxiesPage: React.FC = () => {
           gap={12}
           onLayoutChange={handleGridLayoutChange}
         >
-            {filtered.map((p) => {
-              const selected = !isDirectMode && p.id === settings?.selectedProfileId
-              return (
-                <div
-                  key={p.id}
-                  onClick={() => {
-                    if (isDirectMode) {
-                      toast(strings.directModeActiveHint, 'info')
-                      return
-                    }
-                    void selectProfile(p.id)
-                  }}
-                  className="hb-card px-4 py-3 cursor-pointer active:scale-[0.985]"
-                  style={{
-                    borderRadius: 18,
-                    opacity: isDirectMode ? 0.66 : 1,
-                    backgroundColor: selected
-                      ? 'color-mix(in srgb, var(--hb-primary) 11%, var(--hb-card))'
-                      : 'var(--hb-card)',
-                    borderColor: selected ? 'rgba(var(--hb-primary-rgb), 0.24)' : undefined
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      {selected && (
+          {(columns) => (
+            <PrismGridRows
+              columns={columns}
+              items={filtered}
+              rowKind={(row) => effectiveCols === 1 || row.some((p) => p.protocol === 'CHAIN') ? 'detail' : 'compact'}
+            >
+              {(p) => {
+                const selected = !isDirectMode && p.id === settings?.selectedProfileId
+                return (
+                  <div
+                    key={p.id}
+                    onClick={() => {
+                      if (isDirectMode) {
+                        toast(strings.directModeActiveHint, 'info')
+                        return
+                      }
+                      void selectProfile(p.id)
+                    }}
+                    className="hb-card px-4 py-3 cursor-pointer active:scale-[0.985]"
+                    style={{
+                      borderRadius: 18,
+                      opacity: isDirectMode ? 0.66 : 1,
+                      backgroundColor: selected
+                        ? 'color-mix(in srgb, var(--hb-primary) 11%, var(--hb-card))'
+                        : 'var(--hb-card)',
+                      borderColor: selected ? 'rgba(var(--hb-primary-rgb), 0.24)' : undefined
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        {selected && (
+                          <span
+                            className="h-[6px] w-[6px] rounded-full shrink-0"
+                            style={{ backgroundColor: 'var(--hb-primary)' }}
+                          />
+                        )}
                         <span
-                          className="h-[6px] w-[6px] rounded-full shrink-0"
-                          style={{ backgroundColor: 'var(--hb-primary)' }}
-                        />
-                      )}
-                      <span
-                        className="text-[14px] truncate transition-colors"
-                        style={{
-                          color: selected ? 'var(--hb-primary)' : 'var(--hb-text)',
-                          fontWeight: selected ? 600 : 500
-                        }}
-                      >
-                        {p.name}
-                      </span>
+                          className="text-[14px] truncate transition-colors"
+                          style={{
+                            color: selected ? 'var(--hb-primary)' : 'var(--hb-text)',
+                            fontWeight: selected ? 600 : 500
+                          }}
+                        >
+                          {p.name}
+                        </span>
+                      </div>
+
+                      <PrismPopoverMenu
+                        trigger={
+                          <button
+                            type="button"
+                            className="h-6 w-6 rounded-full flex items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] cursor-pointer"
+                          >
+                            <HacIcon glyph="More" size={14} color="var(--hb-text-muted)" />
+                          </button>
+                        }
+                        actions={[
+                          {
+                            label: strings.testLatency,
+                            glyph: 'Bolt',
+                            onClick: () => void testProfiles([p.id])
+                          },
+                          {
+                            label: strings.edit,
+                            glyph: 'Edit',
+                            onClick: () => {
+                              if (p.protocol === 'CHAIN') {
+                                setEditingChain(structuredClone(p))
+                                setChainDialogOpen(true)
+                              } else {
+                                setEditing(structuredClone(p))
+                              }
+                            }
+                          },
+                          {
+                            label: strings.copyShareLink,
+                            glyph: 'Copy',
+                            onClick: () => void handleCopyLink(p.id)
+                          },
+                          {
+                            label: strings.delete,
+                            glyph: 'Delete',
+                            danger: true,
+                            onClick: () => void deleteProfile(p.id)
+                          }
+                        ]}
+                      />
                     </div>
 
-                    <PrismPopoverMenu
-                      trigger={
-                        <button
-                          type="button"
-                          className="h-6 w-6 rounded-full flex items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] cursor-pointer"
+                    {(effectiveCols === 1 || p.protocol === 'CHAIN') && (() => {
+                      const missingLabel = isEnglish ? 'Missing node' : '已失效节点'
+                      const hasMissingHop =
+                        p.protocol === 'CHAIN' &&
+                        (p.config.chainHops || []).some((h) => h.startsWith('node:') && !profileById.has(Number(h.slice(5))))
+                      return (
+                        <div
+                          className={`text-[11.5px] truncate mt-1 ${p.protocol === 'CHAIN' ? '' : 'hb-mono'}`}
+                          style={{ color: hasMissingHop ? 'var(--hb-red)' : 'var(--hb-text-muted)' }}
                         >
-                          <HacIcon glyph="More" size={14} color="var(--hb-text-muted)" />
-                        </button>
-                      }
-                      actions={[
-                        {
-                          label: strings.testLatency,
-                          glyph: 'Bolt',
-                          onClick: () => void testProfiles([p.id])
-                        },
-                        {
-                          label: strings.edit,
-                          glyph: 'Edit',
-                          onClick: () => {
-                            if (p.protocol === 'CHAIN') {
-                              setEditingChain(structuredClone(p))
-                              setChainDialogOpen(true)
-                            } else {
-                              setEditing(structuredClone(p))
-                            }
-                          }
-                        },
-                        {
-                          label: strings.copyShareLink,
-                          glyph: 'Copy',
-                          onClick: () => void handleCopyLink(p.id)
-                        },
-                        {
-                          label: strings.delete,
-                          glyph: 'Delete',
-                          danger: true,
-                          onClick: () => void deleteProfile(p.id)
-                        }
-                      ]}
-                    />
-                  </div>
+                          {p.config.protocol === 'CUSTOM'
+                            ? 'Custom sing-box JSON'
+                            : p.protocol === 'CHAIN'
+                              ? (p.config.chainHops || [])
+                                  .map((h) => {
+                                    if (h.startsWith('node:')) {
+                                      const hp = profileById.get(Number(h.slice(5)))
+                                      return hp ? stripLeadingGroupEmoji(hp.name, stripEmojis) : missingLabel
+                                    }
+                                    return h.startsWith('pg:') ? stripLeadingGroupEmoji(h.slice(3), stripEmojis) : h
+                                  })
+                                  .join(' → ') || (isEnglish ? 'No hops' : '未配置跳板')
+                              : `${p.config.server}:${p.config.serverPort}`}
+                        </div>
+                      )
+                    })()}
 
-                  {(effectiveCols === 1 || p.protocol === 'CHAIN') && (() => {
-                    const missingLabel = isEnglish ? 'Missing node' : '已失效节点'
-                    const hasMissingHop =
-                      p.protocol === 'CHAIN' &&
-                      (p.config.chainHops || []).some((h) => h.startsWith('node:') && !profileById.has(Number(h.slice(5))))
-                    return (
-                      <div
-                        className={`text-[11.5px] truncate mt-1 ${p.protocol === 'CHAIN' ? '' : 'hb-mono'}`}
-                        style={{ color: hasMissingHop ? 'var(--hb-red)' : 'var(--hb-text-muted)' }}
+                    <div className="flex items-center justify-between gap-2 mt-3">
+                      <span
+                        className="text-[12px] font-medium truncate"
+                        style={{ color: 'var(--hb-text-muted)' }}
                       >
-                        {p.config.protocol === 'CUSTOM'
-                          ? 'Custom sing-box JSON'
-                          : p.protocol === 'CHAIN'
-                            ? (p.config.chainHops || [])
-                                .map((h) => {
-                                  if (h.startsWith('node:')) {
-                                    const hp = profileById.get(Number(h.slice(5)))
-                                    return hp ? stripLeadingGroupEmoji(hp.name, stripEmojis) : missingLabel
-                                  }
-                                  return h.startsWith('pg:') ? stripLeadingGroupEmoji(h.slice(3), stripEmojis) : h
-                                })
-                                .join(' → ') || (isEnglish ? 'No hops' : '未配置跳板')
-                            : `${p.config.server}:${p.config.serverPort}`}
-                      </div>
-                    )
-                  })()}
-
-                  <div className="flex items-center justify-between gap-2 mt-3">
-                    <span
-                      className="text-[12px] font-medium truncate"
-                      style={{ color: 'var(--hb-text-muted)' }}
-                    >
-                      {protocolShortTag(p.protocol)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void testProfiles([p.id])
-                      }}
-                      className="px-1 py-0.5 rounded-[6px] cursor-pointer hover:opacity-80 shrink-0"
-                    >
-                      <QuietLatencySpan
-                        latencyMs={p.latencyMs}
-                        testing={Boolean(testingIds[p.id])}
-                        timeoutLabel={strings.timeout}
-                        fallback="--"
-                      />
-                    </button>
+                        {protocolShortTag(p.protocol)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void testProfiles([p.id])
+                        }}
+                        className="px-1 py-0.5 rounded-[6px] cursor-pointer hover:opacity-80 shrink-0"
+                      >
+                        <QuietLatencySpan
+                          latencyMs={p.latencyMs}
+                          testing={Boolean(testingIds[p.id])}
+                          timeoutLabel={strings.timeout}
+                          fallback="--"
+                        />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              )
-            })}
+                )
+              }}
+            </PrismGridRows>
+          )}
         </PrismFluidGrid>
       )}
 

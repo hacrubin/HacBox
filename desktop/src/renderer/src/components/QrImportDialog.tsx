@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import jsQR from 'jsqr'
 import { HacIcon } from '@/prism/HacIcon'
 import { PrismDialog, PrismPillButton, PrismSegmentedControl } from '@/prism/PrismKit'
 
@@ -21,6 +20,7 @@ async function decodeImageSource(img: HTMLImageElement): Promise<string | null> 
   const natH = img.naturalHeight || img.height
   if (!natW || !natH) return null
 
+  const { default: jsQR } = await import('jsqr')
   const runPass = (maxDim: number): string | null => {
     const scale = Math.min(1, maxDim / Math.max(natW, natH))
     const w = Math.max(1, Math.round(natW * scale))
@@ -208,6 +208,8 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
         return
       }
       try {
+        const { default: jsQR } = await import('jsqr')
+        if (cancelled) return
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false
@@ -267,6 +269,7 @@ export const QrImportDialog: React.FC<QrImportDialogProps> = ({ open, isEnglish,
       cancelled = true
       if (timerId !== null) window.clearTimeout(timerId)
       if (stream) stream.getTracks().forEach((t) => t.stop())
+      canvasRef.current = null
     }
   }, [open, mode, handlePayload, isEnglish])
 

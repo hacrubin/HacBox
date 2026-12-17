@@ -255,6 +255,7 @@ export const PrismPageShell: React.FC<{
       <div className={`relative h-full w-full min-h-0 min-w-0 overflow-hidden ${backdrop ? 'rounded-[24px]' : ''}`}>
         {backdrop && <div className="absolute inset-0 z-0 pointer-events-none">{backdrop}</div>}
         <div
+          data-prism-scroll=""
           className="relative z-10 h-full w-full min-w-0 overflow-y-auto overflow-x-hidden pr-2 pb-5"
           style={{
             paddingTop: headerHeight + 4,
@@ -321,6 +322,7 @@ export const PrismPageShell: React.FC<{
     <div className="relative h-full min-h-0 min-w-0 overflow-hidden">
       {backdrop && <div className="absolute inset-0 z-0 pointer-events-none">{backdrop}</div>}
       <div
+        data-prism-scroll=""
         className="relative z-10 h-full overflow-y-auto pb-7"
         style={{
           paddingTop: headerHeight + 6,
@@ -367,7 +369,7 @@ export const PrismFluidGrid: React.FC<{
   gap?: number
   className?: string
   onLayoutChange?: (info: { effectiveCols: number; maxAvailableCols: number }) => void
-  children: React.ReactNode
+  children: React.ReactNode | ((columns: number) => React.ReactNode)
 }> = ({ minItemWidth, maxCols, fixedCols, gap = 14, className = '', onLayoutChange, children }) => {
   const ref = useRef<HTMLDivElement>(null)
   const calc = (w: number) => {
@@ -399,7 +401,7 @@ export const PrismFluidGrid: React.FC<{
         gap
       }}
     >
-      {children}
+      {typeof children === 'function' ? children(layout.effectiveCols) : children}
     </div>
   )
 }

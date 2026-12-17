@@ -4,6 +4,12 @@ import { app, BrowserWindow, Menu, nativeImage, screen, Tray, type Rectangle } f
 import type { CoreClient } from './core-client'
 import type { UserSessionSysProxy } from './sysproxy'
 import type { OutboundMode, StateSnapshot } from '../shared/types'
+import { buildTrayState, type TrayMenuState } from '../shared/tray-state'
+
+// Preserve the full settings for updates, but release the rest of the core snapshot.
+type TraySnapshot = Pick<StateSnapshot, 'settings' | 'status' | 'serverInstanceId' | 'snapshotRevision'> & {
+  menu: TrayMenuState
+}
 
 export type TrayActionPayload =
   | { type: 'showMain' }
@@ -28,7 +34,7 @@ export class TrayController {
   private lastAnchor: { x: number; y: number } | null = null
   private popupSize = { width: 184, height: 296 }
 
-  private lastSnapshot: StateSnapshot | null = null
+  private lastSnapshot: TraySnapshot | null = null
   private lastSnapshotRevision = 0
   private hasSeenVersionedSnapshot = false
   private lastServerInstanceId = ''
@@ -345,7 +351,7 @@ export class TrayController {
 
     this.pendingShow = true
     if (this.popupLoaded && this.lastSnapshot) {
-      win.webContents.send('hacbox:trayState', this.lastSnapshot)
+      win.webContents.send('hacbox:trayState', this.lastSnapshot.menu)
     }
     this.showPopupWhenReady()
   }
@@ -388,8 +394,8 @@ export class TrayController {
     }
   }
 
-  public getLastSnapshot(): StateSnapshot | null {
-    return this.lastSnapshot
+  public getMenuState(): TrayMenuState | null {
+    return this.lastSnapshot?.menu ?? null
   }
 
   private retireInstance(instanceId: string): void {
@@ -499,7 +505,9 @@ export class TrayController {
     if (!this.acceptSnapshotVersion(snapshot)) {
       return false
     }
-    this.lastSnapshot = snapshot
+    const { settings, status, serverInstanceId, snapshotRevision } = snapshot
+    const menu = buildTrayState(snapshot)
+    this.lastSnapshot = { settings, status, serverInstanceId, snapshotRevision, menu }
     this.onSnapshot(snapshot)
     this.sysProxy?.syncFromSnapshot(snapshot)
     const running = snapshot.status.state === 'RUNNING'
@@ -511,7 +519,7 @@ export class TrayController {
       this.tray.setToolTip(tip)
       if (process.platform === 'win32') {
         if (this.popup && !this.popup.isDestroyed()) {
-          this.popup.webContents.send('hacbox:trayState', snapshot)
+          this.popup.webContents.send('hacbox:trayState', menu)
         }
       } else {
         this.rebuildNativeMenu()
@@ -526,7 +534,7 @@ export class TrayController {
         this.getWindow()?.webContents.send('hacbox:coreEvent', { method: 'event/stateSync', params: next })
       }
     }
-    const isSnapshotStale = (cur: StateSnapshot | null): boolean => {
+    const isSnapshotStale = (cur: TraySnapshot | null): boolean => {
       if (!cur) return true
       const curInst =
         (typeof cur.serverInstanceId === 'string' && cur.serverInstanceId) ||
@@ -542,7 +550,7 @@ export class TrayController {
       const staleRevision = Boolean(this.hasSeenVersionedSnapshot && curRev < this.lastSnapshotRevision)
       return staleInstance || staleRevision
     }
-    const ensureFreshSnapshot = async (): Promise<StateSnapshot | null> => {
+    const ensureFreshSnapshot = async (): Promise<TraySnapshot | null> => {
       if (!isSnapshotStale(this.lastSnapshot)) {
         return this.lastSnapshot
       }
@@ -638,43 +646,8 @@ export class TrayController {
     const running = snap?.status.state === 'RUNNING'
     const outboundMode: OutboundMode = snap?.settings.outboundMode || 'RULE'
 
-    const allNodes = snap?.profiles || []
-    const policyMode = Boolean(snap?.settings.policyGroupsEnabled)
-    // topology.Compile emits the compiled primary group (st.orderedGroups[0]) first even when hidden.
-    const primaryRuntime = policyMode && running ? (snap?.runtimeGroups || [])[0] : undefined
-    const activeSubId =
-      allNodes.find((p) => p.id === snap?.settings.selectedProfileId)?.groupId ??
-      snap?.settings.selectedGroupId ??
-      0
-    const primaryPolicyCfg = policyMode
-      ? (snap?.policyGroups || []).find((g) => g.tag === primaryRuntime?.tag && (g.originGroupId || 0) === activeSubId) ||
-        (snap?.policyGroups || []).find((g) => g.tag === primaryRuntime?.tag && (g.originGroupId || 0) === 0)
-      : undefined
-    const selectableNodes = (() => {
-      if (!primaryRuntime || !primaryRuntime.selectable || primaryRuntime.type !== 'selector') {
-        return allNodes
-      }
-      const memberIds = new Set<number>()
-      for (const m of primaryRuntime.all || []) {
-        const match = /^node_(\d+)$/.exec(m)
-        if (match) memberIds.add(Number(match[1]))
-      }
-      const tracksActiveSub = Boolean(primaryPolicyCfg?.sourceGroupIds?.includes(-1))
-      if (!tracksActiveSub) {
-        return allNodes.filter((p) => memberIds.has(p.id))
-      }
-      return allNodes.filter((p) => p.groupId !== activeSubId || memberIds.has(p.id))
-    })()
-    const checkedProfileId = (() => {
-      if (primaryRuntime) {
-        // Use resolved effective target so nested sub-groups resolving to direct/block never highlight a stale node.
-        const effectiveTarget = primaryRuntime.resolved || primaryRuntime.selected || ''
-        const m = /^node_(\d+)$/.exec(effectiveTarget)
-        return m ? Number(m[1]) : -1
-      }
-      return snap?.settings.selectedProfileId ?? -1
-    })()
-    const recentNodes = selectableNodes.slice(0, 10)
+    const checkedProfileId = snap?.menu.activeProfile?.id
+    const recentNodes = snap?.menu.profiles.slice(0, 10) || []
     const nodeSubmenu: Electron.MenuItemConstructorOptions[] =
       recentNodes.length > 0
         ? recentNodes.map((p) => ({
