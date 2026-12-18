@@ -144,10 +144,8 @@ export const TrafficStatsPage: React.FC<{ embedded?: boolean }> = ({ embedded = 
   }, [fetchTrafficStats, requestedRange, revision])
 
   useEffect(() => {
-    if (installedApps.length === 0) {
-      void loadInstalledApps()
-    }
-  }, [installedApps.length, loadInstalledApps])
+    void loadInstalledApps({ silent: true, force: false })
+  }, [loadInstalledApps])
 
   // Build quick lookup from executable filename / full path -> installed app icon & label.
   const appMetaByKey = useMemo(() => {

@@ -34,4 +34,6 @@ func (b *Bridge) Start(_ Config) error {
 	return errors.New("WinDivert transparent bridge is only supported on Windows")
 }
 
+func (b *Bridge) UpdateMatcher(_ bool, _ []model.PerAppEntry) bool { return false }
+
 func (b *Bridge) Stop() {}

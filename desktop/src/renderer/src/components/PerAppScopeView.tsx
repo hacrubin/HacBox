@@ -53,6 +53,7 @@ export const PerAppScopeView: React.FC<{ scope: PerAppScope; embedded?: boolean 
   const installedApps = useAppStore((s) => s.installedApps)
   const runningProcesses = useAppStore((s) => s.runningProcesses)
   const appsLoading = useAppStore((s) => s.appsLoading)
+  const processesLoading = useAppStore((s) => s.processesLoading)
 
   const updateSettings = useAppStore((s) => s.updateSettings)
   const loadAppBundles = useAppStore((s) => s.loadAppBundles)
@@ -78,9 +79,20 @@ export const PerAppScopeView: React.FC<{ scope: PerAppScope; embedded?: boolean 
   const [manualPattern, setManualPattern] = useState('')
 
   useEffect(() => {
-    if (appBundles.length === 0) void loadAppBundles()
-    if (installedApps.length === 0) void loadInstalledApps()
+    let cancelled = false
+    const hadApps = installedApps.length > 0
+    const hadBundles = appBundles.length > 0
+    // Refresh installed apps first, then re-evaluate App Bundles from the exact same Go snapshot
+    // (refresh: false hits the freshly populated cache with zero extra system scan).
+    void loadInstalledApps({ silent: hadApps, force: true }).finally(() => {
+      if (!cancelled) {
+        void loadAppBundles(false, { silent: hadBundles })
+      }
+    })
     void loadRunningProcesses()
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   const entries: PerAppEntry[] = isWinBridge
@@ -468,11 +480,26 @@ export const PerAppScopeView: React.FC<{ scope: PerAppScope; embedded?: boolean 
               <PrismTopIconButton
                 glyph="Sync"
                 title={strings.refresh}
-                spinning={subTab === 'bundles' ? bundlesLoading : appsLoading}
+                spinning={
+                  subTab === 'bundles'
+                    ? bundlesLoading || appsLoading
+                    : subTab === 'running'
+                      ? processesLoading
+                      : appsLoading
+                }
                 onClick={() => {
-                  if (subTab === 'bundles') void loadAppBundles(true)
-                  else if (subTab === 'running') void loadRunningProcesses()
-                  else void loadInstalledApps()
+                  if (subTab === 'bundles') {
+                    // Refresh bundles (1 system scan on Go), then pull the freshly cached installed list (0 extra scan).
+                    void loadAppBundles(true).finally(() => {
+                      void loadInstalledApps({ silent: true, force: false })
+                    })
+                  } else if (subTab === 'running') {
+                    void loadRunningProcesses()
+                  } else {
+                    void loadInstalledApps({ force: true }).finally(() => {
+                      void loadAppBundles(false, { silent: true })
+                    })
+                  }
                 }}
               />
             </>

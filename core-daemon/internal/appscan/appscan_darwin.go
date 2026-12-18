@@ -17,6 +17,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func ScanInstalledAppPaths(dataDir string) ([]model.InstalledAppInfo, error) {
+	return ScanInstalledApps(dataDir)
+}
+
 func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
 	iconDir := filepath.Join(dataDir, "app-icons")
 	_ = os.MkdirAll(iconDir, 0o755)

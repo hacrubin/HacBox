@@ -1,5 +1,7 @@
 package com.hacrubin.hacbox.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,7 +34,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +53,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
@@ -104,6 +111,7 @@ fun RuleEditorScreen(
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val view = LocalView.current
     val primary = MaterialTheme.colorScheme.primary
     val isEnglish = isEnglishLanguage(settings.language)
@@ -141,22 +149,155 @@ fun RuleEditorScreen(
         }
     }
 
+    val sharedInstalledApps by InstalledAppsCache.appsFlow.collectAsState()
     var installedApps by remember { mutableStateOf(InstalledAppsCache.apps ?: emptyList()) }
+    var fallbackAppLabels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var appsLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(context, appPickerOpen, selectedPackageList) {
+    var appsRefreshing by remember { mutableStateOf(false) }
+    var pickerRefreshRequest by remember { mutableStateOf(AppListRefreshRequest()) }
+    var appsPermissionDenied by remember { mutableStateOf(false) }
+    var promptedPermThisPickerOpen by remember { mutableStateOf(false) }
+    var pendingSettingsReturn by remember { mutableStateOf(false) }
+    var pickerPausedWhileOpen by remember { mutableStateOf(false) }
+
+    val appListPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            appsPermissionDenied = false
+            pickerRefreshRequest = AppListRefreshRequest(
+                seq = pickerRefreshRequest.seq + 1,
+                forceFullRelabel = true,
+            )
+        } else {
+            appsPermissionDenied = true
+        }
+    }
+
+    fun requestAppListPermissionInPicker() {
+        if (InstalledAppsPermission.isRomRuntimePermissionDeclared(context)) {
+            runCatching {
+                appListPermissionLauncher.launch(InstalledAppsPermission.PERMISSION_GET_INSTALLED_APPS)
+            }.onFailure {
+                appsPermissionDenied = true
+            }
+        } else {
+            appsPermissionDenied = true
+        }
+    }
+
+    LaunchedEffect(sharedInstalledApps, appsPermissionDenied) {
+        val latest = sharedInstalledApps
+        if (latest != null && !appsPermissionDenied) {
+            installedApps = latest
+        }
+    }
+
+    LaunchedEffect(context) {
         if (installedApps.isEmpty()) {
             val disk = withContext(Dispatchers.IO) { InstalledAppsCache.readDiskCache(context) }
             if (!disk.isNullOrEmpty()) installedApps = disk
         }
-        if (appPickerOpen && installedApps.isEmpty()) {
-            appsLoading = true
-            val res = InstalledAppsCache.refreshIncremental(context)
-            installedApps = res.apps
-            appsLoading = false
+    }
+
+    LaunchedEffect(context, selectedPackageList, installedApps) {
+        if (selectedPackageList.isEmpty()) return@LaunchedEffect
+        val known = HashMap<String, String>(installedApps.size + fallbackAppLabels.size)
+        fallbackAppLabels.forEach { (k, v) -> known[k] = v }
+        installedApps.forEach { known[it.packageName] = it.label }
+        val extra = InstalledAppsCache.resolvePackageLabels(context, selectedPackageList, known)
+        if (extra.isNotEmpty()) {
+            fallbackAppLabels = fallbackAppLabels + extra
         }
     }
-    val appLabelByPkg = remember(installedApps) {
-        installedApps.associate { it.packageName to it.label }
+
+    DisposableEffect(lifecycleOwner, appPickerOpen) {
+        if (!appPickerOpen) {
+            pickerPausedWhileOpen = false
+            return@DisposableEffect onDispose {}
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    pickerPausedWhileOpen = true
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (pendingSettingsReturn || appsPermissionDenied) {
+                        pendingSettingsReturn = false
+                        pickerPausedWhileOpen = false
+                        pickerRefreshRequest = AppListRefreshRequest(
+                            seq = pickerRefreshRequest.seq + 1,
+                            forceFullRelabel = true,
+                        )
+                    } else if (pickerPausedWhileOpen) {
+                        pickerPausedWhileOpen = false
+                        pickerRefreshRequest = AppListRefreshRequest(
+                            seq = pickerRefreshRequest.seq + 1,
+                            forceFullRelabel = false,
+                        )
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Stale-while-revalidate: opening the picker displays cached apps immediately and runs a
+    // fast incremental diff so newly installed/updated/uninstalled apps appear without extra navigation.
+    LaunchedEffect(context, appPickerOpen, pickerRefreshRequest) {
+        if (!appPickerOpen) {
+            promptedPermThisPickerOpen = false
+            if (pickerRefreshRequest.forceFullRelabel) {
+                pickerRefreshRequest = pickerRefreshRequest.copy(forceFullRelabel = false)
+            }
+            appsLoading = false
+            appsRefreshing = false
+            return@LaunchedEffect
+        }
+        if (installedApps.isEmpty()) {
+            val disk = withContext(Dispatchers.IO) { InstalledAppsCache.readDiskCache(context) }
+            if (!disk.isNullOrEmpty()) installedApps = disk
+        }
+        appsLoading = installedApps.isEmpty()
+        appsRefreshing = true
+        try {
+            val res = InstalledAppsCache.refreshIncremental(
+                context = context,
+                forceFullRelabel = pickerRefreshRequest.forceFullRelabel,
+                onProgressiveUpdate = { partial ->
+                    installedApps = partial
+                    appsLoading = false
+                },
+            )
+            installedApps = res.apps
+            if (res.likelyRestricted) {
+                appsPermissionDenied = true
+                if (!promptedPermThisPickerOpen) {
+                    promptedPermThisPickerOpen = true
+                    requestAppListPermissionInPicker()
+                }
+            } else {
+                appsPermissionDenied = false
+            }
+        } finally {
+            appsLoading = false
+            appsRefreshing = false
+        }
+    }
+
+    val appLabelByPkg = remember(installedApps, fallbackAppLabels) {
+        val map = HashMap<String, String>(installedApps.size + fallbackAppLabels.size)
+        fallbackAppLabels.forEach { (k, v) -> map[k] = v }
+        installedApps.forEach { map[it.packageName] = it.label }
+        map
+    }
+    val appUpdateTimeByPkg = remember(installedApps) {
+        installedApps.associate { it.packageName to it.lastUpdateTime }
+    }
+    val canRequestRuntimeAppListPerm = remember(context) {
+        InstalledAppsPermission.isRomRuntimePermissionDeclared(context)
     }
 
     val profileById = remember(profiles) { profiles.associateBy { it.id } }
@@ -376,13 +517,13 @@ fun RuleEditorScreen(
                                 ) {
                                     selectedPackageList.forEach { pkg ->
                                         val label = appLabelByPkg[pkg] ?: pkg
-                                        var chipIcon by remember(pkg) {
+                                        val chipUpdateTime = appUpdateTimeByPkg[pkg] ?: 0L
+                                        var chipIcon by remember(pkg, chipUpdateTime) {
                                             mutableStateOf<ImageBitmap?>(InstalledAppsCache.icons.get(pkg))
                                         }
-                                        LaunchedEffect(pkg) {
-                                            if (chipIcon == null) {
-                                                chipIcon = InstalledAppsCache.loadIcon(context, pkg)
-                                            }
+                                        LaunchedEffect(pkg, chipUpdateTime) {
+                                            val cached = InstalledAppsCache.icons.get(pkg)
+                                            chipIcon = cached ?: InstalledAppsCache.loadIcon(context, pkg)
                                         }
                                         val pillShape = RoundedCornerShape(12.dp)
                                         val pillBorder = if (surfaces.isDark) {
@@ -712,53 +853,168 @@ fun RuleEditorScreen(
                         surfaces.isDark -> Color.White.copy(alpha = 0.14f)
                         else -> Color.Black.copy(alpha = 0.10f)
                     }
-                    Surface(
-                        shape = CircleShape,
-                        color = if (showSystemApps) {
-                            primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.11f)
-                        } else {
-                            surfaces.block
-                        },
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .border(0.9.dp, sysBorder, CircleShape)
-                            .prismPressable(scaleDown = 0.94f) { showSystemApps = !showSystemApps },
+                    val refreshBorder = if (surfaces.isDark) {
+                        Color.White.copy(alpha = 0.14f)
+                    } else {
+                        Color.Black.copy(alpha = 0.10f)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(start = 8.dp, end = 11.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        Surface(
+                            shape = CircleShape,
+                            color = if (showSystemApps) {
+                                primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.11f)
+                            } else {
+                                surfaces.block
+                            },
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .border(0.9.dp, sysBorder, CircleShape)
+                                .prismPressable(scaleDown = 0.94f) { showSystemApps = !showSystemApps },
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(13.dp)
-                                    .clip(CircleShape)
-                                    .background(if (showSystemApps) primary else Color.Transparent)
-                                    .border(
-                                        width = 1.2.dp,
-                                        color = if (showSystemApps) primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                        shape = CircleShape,
-                                    ),
-                                contentAlignment = Alignment.Center,
+                            Row(
+                                modifier = Modifier.padding(start = 8.dp, end = 11.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                if (showSystemApps) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(13.dp)
+                                        .clip(CircleShape)
+                                        .background(if (showSystemApps) primary else Color.Transparent)
+                                        .border(
+                                            width = 1.2.dp,
+                                            color = if (showSystemApps) primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                            shape = CircleShape,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (showSystemApps) {
+                                        HacIcon(
+                                            glyph = HacGlyph.Check,
+                                            size = 8.5.dp,
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = strings.showSystemApps,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (showSystemApps) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (showSystemApps) primary else MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = surfaces.block,
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .border(0.9.dp, refreshBorder, CircleShape)
+                                .prismPressable(enabled = !appsRefreshing, scaleDown = 0.92f) {
+                                    HacHaptics.tabTick(view)
+                                    pickerRefreshRequest = AppListRefreshRequest(
+                                        seq = pickerRefreshRequest.seq + 1,
+                                        forceFullRelabel = true,
+                                    )
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (appsRefreshing) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                } else {
                                     HacIcon(
-                                        glyph = HacGlyph.Check,
-                                        size = 8.5.dp,
-                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        glyph = HacGlyph.Sync,
+                                        size = 13.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             }
-                            Text(
-                                text = strings.showSystemApps,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (showSystemApps) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (showSystemApps) primary else MaterialTheme.colorScheme.onSurface,
-                            )
                         }
                     }
                 }
-                if (appsLoading && installedApps.isEmpty()) {
+                if (appsPermissionDenied && !appsLoading) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = surfaces.block,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = strings.appListPermTitle,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = strings.appListPermDesc,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (canRequestRuntimeAppListPerm) {
+                                    Surface(
+                                        shape = RoundedCornerShape(11.dp),
+                                        color = surfaces.card,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(36.dp)
+                                            .clip(RoundedCornerShape(11.dp))
+                                            .prismPressable { requestAppListPermissionInPicker() },
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                            Text(
+                                                text = strings.appListPermRequestBtn,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(11.dp),
+                                    color = primary,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(36.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .prismPressable {
+                                            pendingSettingsReturn = true
+                                            InstalledAppsPermission.openAppPermissionSettings(context)
+                                        },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                        Text(
+                                            text = strings.appListPermSettingsBtn,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ((appsLoading && installedApps.isEmpty()) || (appsRefreshing && filteredApps.isEmpty())) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -776,13 +1032,12 @@ fun RuleEditorScreen(
                     ) {
                         items(filteredApps, key = { it.packageName }) { app ->
                             val selected = app.packageName in selectedPackageSet
-                            var iconBmp by remember(app.packageName) {
+                            var iconBmp by remember(app.packageName, app.lastUpdateTime) {
                                 mutableStateOf<ImageBitmap?>(InstalledAppsCache.icons.get(app.packageName))
                             }
-                            LaunchedEffect(app.packageName) {
-                                if (iconBmp == null) {
-                                    iconBmp = InstalledAppsCache.loadIcon(context, app.packageName)
-                                }
+                            LaunchedEffect(app.packageName, app.lastUpdateTime) {
+                                val cached = InstalledAppsCache.icons.get(app.packageName)
+                                iconBmp = cached ?: InstalledAppsCache.loadIcon(context, app.packageName)
                             }
                             Surface(
                                 shape = RoundedCornerShape(14.dp),

@@ -212,7 +212,7 @@ type bridgeSession struct {
 	bridge      *Bridge
 	gen         uint64
 	cfg         Config
-	matcher     *processMatcher
+	matcher     atomic.Pointer[processMatcher]
 	relayPort   uint16
 	tcpLn       net.Listener
 	ctx         context.Context
@@ -726,7 +726,6 @@ func (b *Bridge) Start(cfg Config) error {
 			bridge:           b,
 			gen:              gen,
 			cfg:              cfg,
-			matcher:          matcher,
 			ctx:              ctx,
 			cancel:           cancel,
 			done:             make(chan struct{}),
@@ -738,6 +737,7 @@ func (b *Bridge) Start(cfg Config) error {
 			udpInflight:      make(map[udpKey]*udpPendingCreate),
 			errCounts:        make(map[string]int64),
 		}
+		sess.matcher.Store(matcher)
 		b.stateMu.Lock()
 		b.session = sess
 		b.stateMu.Unlock()
@@ -779,7 +779,6 @@ func (b *Bridge) Start(cfg Config) error {
 		bridge:           b,
 		gen:              gen,
 		cfg:              cfg,
-		matcher:          matcher,
 		relayPort:        relayPort,
 		tcpLn:            ln,
 		ctx:              ctx,
@@ -794,6 +793,7 @@ func (b *Bridge) Start(cfg Config) error {
 		errCounts:        make(map[string]int64),
 		errLastFlush:     time.Now(),
 	}
+	sess.matcher.Store(matcher)
 
 	b.stateMu.Lock()
 	b.session = sess
@@ -812,6 +812,25 @@ func (b *Bridge) Start(cfg Config) error {
 		cfg.LogFunc(4, fmt.Sprintf("[winbridge] session #%d WinDivert active (mode=%s, rules=%d, relay=:%d -> socks=:%d)", gen, mode, len(cfg.Entries), relayPort, cfg.MixedPort))
 	}
 	return nil
+}
+
+// UpdateMatcher atomically hot-swaps the active session's process matcher without
+// tearing down WinDivert handles or interrupting established connections.
+// Returns false when no live non-standby session is running or when allowlist entries become empty
+// (signalling the caller to fall back to a full lifecycle transition if needed).
+func (b *Bridge) UpdateMatcher(bypassMode bool, entries []model.PerAppEntry) bool {
+	b.stateMu.Lock()
+	s := b.session
+	b.stateMu.Unlock()
+	if s == nil || s.shuttingDown.Load() || s.standbyOnly {
+		return false
+	}
+	next := newProcessMatcher(bypassMode, entries)
+	if !bypassMode && next.isEmpty() {
+		return false
+	}
+	s.matcher.Store(next)
+	return true
 }
 
 func (b *Bridge) Stop() {
@@ -1276,7 +1295,7 @@ func (s *bridgeSession) handleOutboundPacket(pkt []byte, addr *WinDivertAddress)
 			return
 		}
 		execPath := s.bridge.resolvePIDPath(pid)
-		if isProtectedBridgePeer(execPath) || !s.matcher.shouldIntercept(execPath) {
+		if m := s.matcher.Load(); isProtectedBridgePeer(execPath) || m == nil || !m.shouldIntercept(execPath) {
 			s.reinject(pkt, addr, false)
 			return
 		}
@@ -1324,7 +1343,7 @@ func (s *bridgeSession) handleOutboundPacket(pkt []byte, addr *WinDivertAddress)
 				return
 			}
 			execPath := s.bridge.resolvePIDPath(pid)
-			if isProtectedBridgePeer(execPath) || !s.matcher.shouldIntercept(execPath) {
+			if m := s.matcher.Load(); isProtectedBridgePeer(execPath) || m == nil || !m.shouldIntercept(execPath) {
 				s.reinject(pkt, addr, false)
 				return
 			}

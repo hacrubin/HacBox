@@ -4,14 +4,17 @@ package appscan
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
@@ -19,10 +22,12 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
-	iconDir := filepath.Join(dataDir, "app-icons")
-	_ = os.MkdirAll(iconDir, 0o755)
-
+// ScanInstalledAppPaths discovers Windows app executables and install directories via
+// Registry Uninstall keys and Start Menu shortcuts WITHOUT extracting PNG icons.
+// Core per-app matching only needs paths, avoiding slow icon-extraction PowerShell passes.
+// If Start Menu enumeration fails or times out, partial Registry results are returned along
+// with a non-nil error so callers do not cache an incomplete snapshot as authoritative.
+func ScanInstalledAppPaths(dataDir string) ([]model.InstalledAppInfo, error) {
 	byExec := make(map[string]model.InstalledAppInfo)
 	addCandidate := func(name, execPath string) {
 		p := cleanWindowsExecPath(execPath)
@@ -58,15 +63,30 @@ func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
 	scanUninstallKey(registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, addCandidate)
 
 	// 2. Scan Start Menu .lnk shortcuts via a single hidden PowerShell pass (Base64 UTF-8 safe)
-	scanStartMenuShortcuts(dataDir, addCandidate)
+	shortcutErr := scanStartMenuShortcuts(dataDir, addCandidate)
+
+	apps := make([]model.InstalledAppInfo, 0, len(byExec))
+	for _, a := range byExec {
+		apps = append(apps, a)
+	}
+	sort.Slice(apps, func(i, j int) bool {
+		return strings.ToLower(apps[i].Name) < strings.ToLower(apps[j].Name)
+	})
+	return apps, shortcutErr
+}
+
+func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
+	iconDir := filepath.Join(dataDir, "app-icons")
+	_ = os.MkdirAll(iconDir, 0o755)
+
+	apps, discoverErr := ScanInstalledAppPaths(dataDir)
 
 	// 3. Batch-extract missing or stale app icons into disk cache (single hidden PowerShell invocation)
 	var missingIcons []struct {
 		Exec string `json:"exec"`
 		Out  string `json:"out"`
 	}
-	apps := make([]model.InstalledAppInfo, 0, len(byExec))
-	for _, a := range byExec {
+	for _, a := range apps {
 		cacheFile := iconCachePath(iconDir, a.ExecPath)
 		if isIconCacheStale(cacheFile, a.ExecPath) {
 			missingIcons = append(missingIcons, struct {
@@ -74,7 +94,6 @@ func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
 				Out  string `json:"out"`
 			}{Exec: a.ExecPath, Out: cacheFile})
 		}
-		apps = append(apps, a)
 	}
 	if len(missingIcons) > 0 {
 		if len(missingIcons) > 160 {
@@ -88,10 +107,7 @@ func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
 		apps[i].IconData = readCachedIconDataURI(cacheFile)
 	}
 
-	sort.Slice(apps, func(i, j int) bool {
-		return strings.ToLower(apps[i].Name) < strings.ToLower(apps[j].Name)
-	})
-	return apps, nil
+	return apps, discoverErr
 }
 
 func ListRunningProcesses(dataDir string) ([]model.RunningProcessInfo, error) {
@@ -216,7 +232,7 @@ func scanUninstallKey(root registry.Key, subPath string, add func(name, execPath
 	}
 }
 
-func scanStartMenuShortcuts(dataDir string, add func(name, execPath string)) {
+func scanStartMenuShortcuts(dataDir string, add func(name, execPath string)) error {
 	// Include logged-in user's Start Menu inferred from dataDir (%APPDATA%\HacBox) so LocalSystem service scans it too
 	extraUserPrograms := ""
 	if dataDir != "" {
@@ -225,8 +241,9 @@ func scanStartMenuShortcuts(dataDir string, add func(name, execPath string)) {
 	extraB64 := base64.StdEncoding.EncodeToString([]byte(extraUserPrograms))
 
 	// Use pure ASCII Base64 over stdout so Windows PowerShell 5.1 CP936/GBK codepage NEVER mangles CJK/Unicode names!
+	// Keep COM initialization and directory enumeration errors fatal so failures are never masked as an empty list.
 	script := `
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
 $sh = New-Object -ComObject WScript.Shell
 $extra = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('` + extraB64 + `'))
 $dirs = @(
@@ -249,19 +266,24 @@ foreach ($d in $dirs) {
 $json = if ($res.Count -eq 0) { '[]' } else { $res | ConvertTo-Json -Compress }
 [Console]::Out.Write([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json)))
 `
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()
 	if err != nil {
-		return
+		if ctx.Err() != nil {
+			return fmt.Errorf("start menu shortcut scan timed out: %w", ctx.Err())
+		}
+		return fmt.Errorf("start menu shortcut scan failed: %w", err)
 	}
 	b64Str := strings.TrimSpace(string(out))
 	if b64Str == "" {
-		return
+		return fmt.Errorf("start menu shortcut scan returned empty output")
 	}
 	decoded, err := base64.StdEncoding.DecodeString(b64Str)
 	if err != nil {
-		return
+		return fmt.Errorf("decode start menu shortcut output: %w", err)
 	}
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(decoded, []byte{0xEF, 0xBB, 0xBF}))
 	type lnkItem struct {
@@ -270,16 +292,22 @@ $json = if ($res.Count -eq 0) { '[]' } else { $res | ConvertTo-Json -Compress }
 	}
 	var items []lnkItem
 	if bytes.HasPrefix(trimmed, []byte("[")) {
-		_ = json.Unmarshal(trimmed, &items)
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return fmt.Errorf("parse start menu shortcut list: %w", err)
+		}
 	} else if bytes.HasPrefix(trimmed, []byte("{")) {
 		var single lnkItem
-		if json.Unmarshal(trimmed, &single) == nil {
-			items = append(items, single)
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return fmt.Errorf("parse start menu shortcut item: %w", err)
 		}
+		items = append(items, single)
+	} else {
+		return fmt.Errorf("unexpected start menu shortcut json")
 	}
 	for _, it := range items {
 		add(it.Name, it.Exec)
 	}
+	return nil
 }
 
 func extractWindowsIconsBatch(jobs []struct {
@@ -311,7 +339,9 @@ foreach ($it in $items) {
   } catch {}
 }
 `
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Stdin = strings.NewReader(b64Payload)
 	_ = cmd.Run()

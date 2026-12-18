@@ -47,9 +47,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -97,6 +97,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -106,6 +109,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 @Serializable
 internal data class InstalledAppItem(
@@ -227,9 +231,20 @@ internal data class InstalledAppsRefreshResult(
     val likelyRestricted: Boolean,
 )
 
+internal data class AppListRefreshRequest(
+    val seq: Int = 0,
+    val forceFullRelabel: Boolean = false,
+)
+
+internal data class InstalledPackageSnapshot(
+    val packageName: String,
+    val isSystem: Boolean,
+    val lastUpdateTime: Long,
+)
+
 /**
  * Multi-tier installed-app cache designed for instant (<10ms) cold-start opens matching system App Manager:
- *  1) RAM cache for 0ms re-opens.
+ *  1) RAM cache + reactive StateFlow for 0ms re-opens and cross-screen synchronization.
  *  2) Persistent JSON disk cache in cacheDir keyed by (packageName, lastUpdateTime) so cold starts
  *     display the full list immediately without calling PackageManager.getApplicationLabel() on 400+ APKs.
  *  3) Incremental diff refresh: reuses cached labels whenever PackageInfo.lastUpdateTime is unchanged,
@@ -242,20 +257,89 @@ internal object InstalledAppsCache {
     private const val ICON_CACHE_MAX_KB = 1536
     private val json = Json { ignoreUnknownKeys = true }
     private val refreshMutex = Mutex()
+    private val cacheStateLock = Any()
+    private val iconStateLock = Any()
+    private val trimGeneration = AtomicLong(0L)
+    private val iconGeneration = AtomicLong(0L)
 
-    @Volatile
-    var apps: List<InstalledAppItem>? = null
+    private val _appsFlow = MutableStateFlow<List<InstalledAppItem>?>(null)
+    val appsFlow: StateFlow<List<InstalledAppItem>?> = _appsFlow.asStateFlow()
 
-    val icons = object : LruCache<String, ImageBitmap>(ICON_CACHE_MAX_KB) {
-        override fun sizeOf(key: String, value: ImageBitmap): Int =
-            ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt().coerceAtLeast(1)
+    val apps: List<InstalledAppItem>?
+        get() = _appsFlow.value
+
+    private val iconsLazy = lazy {
+        object : LruCache<String, ImageBitmap>(ICON_CACHE_MAX_KB) {
+            override fun sizeOf(key: String, value: ImageBitmap): Int =
+                ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt().coerceAtLeast(1)
+        }
     }
+    val icons: LruCache<String, ImageBitmap>
+        get() = iconsLazy.value
+
     private val iconDecodeSemaphore = Semaphore(6)
 
+    internal fun currentIconGeneration(): Long = iconGeneration.get()
+
+    internal fun currentTrimGeneration(): Long = trimGeneration.get()
+
     fun trimMemory(clearAppList: Boolean) {
-        icons.evictAll()
+        synchronized(iconStateLock) {
+            iconGeneration.incrementAndGet()
+            if (iconsLazy.isInitialized()) {
+                icons.evictAll()
+            }
+        }
         if (clearAppList) {
-            apps = null
+            synchronized(cacheStateLock) {
+                trimGeneration.incrementAndGet()
+                _appsFlow.value = null
+            }
+        }
+    }
+
+    internal fun evictIcons(staleIconPackages: Collection<String>) {
+        if (staleIconPackages.isEmpty()) return
+        synchronized(iconStateLock) {
+            iconGeneration.incrementAndGet()
+            if (iconsLazy.isInitialized()) {
+                for (pkg in staleIconPackages) {
+                    icons.remove(pkg)
+                }
+            }
+        }
+    }
+
+    internal fun hydrateIfEmpty(
+        items: List<InstalledAppItem>,
+        expectedTrimGen: Long = trimGeneration.get(),
+    ): List<InstalledAppItem> {
+        if (items.isNotEmpty()) {
+            synchronized(cacheStateLock) {
+                if (trimGeneration.get() == expectedTrimGen && _appsFlow.value == null) {
+                    _appsFlow.value = items
+                }
+            }
+        }
+        return _appsFlow.value ?: items
+    }
+
+    internal fun publishSnapshot(
+        items: List<InstalledAppItem>,
+        staleIconPackages: Collection<String> = emptyList(),
+        expectedTrimGen: Long = trimGeneration.get(),
+        onEvictStaleIcons: ((Collection<String>) -> Unit)? = null,
+    ): Boolean {
+        if (staleIconPackages.isNotEmpty()) {
+            evictIcons(staleIconPackages)
+            onEvictStaleIcons?.invoke(staleIconPackages)
+        }
+        synchronized(cacheStateLock) {
+            if (trimGeneration.get() != expectedTrimGen) {
+                return false
+            }
+            _appsFlow.value = items
+            return true
         }
     }
 
@@ -263,17 +347,17 @@ internal object InstalledAppsCache {
 
     fun hasDiskCache(context: Context): Boolean = cacheFile(context).let { it.exists() && it.length() > 16L }
 
-    fun readDiskCache(context: Context): List<InstalledAppItem>? {
-        apps?.let { return it }
+    fun readDiskCache(
+        context: Context,
+        expectedTrimGen: Long = trimGeneration.get(),
+    ): List<InstalledAppItem>? {
+        _appsFlow.value?.let { return it }
         val file = cacheFile(context)
         if (!file.exists()) return null
         val parsed = runCatching {
             json.decodeFromString<List<InstalledAppItem>>(file.readText())
         }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
-        if (apps == null) {
-            apps = parsed
-        }
-        return apps
+        return hydrateIfEmpty(parsed, expectedTrimGen = expectedTrimGen)
     }
 
     private fun writeDiskCache(context: Context, items: List<InstalledAppItem>) {
@@ -293,89 +377,172 @@ internal object InstalledAppsCache {
         }
     }
 
+    suspend fun resolvePackageLabels(
+        context: Context,
+        packageNames: Collection<String>,
+        knownLabels: Map<String, String> = emptyMap(),
+    ): Map<String, String> {
+        val missing = packageNames.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it !in knownLabels }
+            .distinct()
+            .toList()
+        if (missing.isEmpty()) return emptyMap()
+        return withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            val resolved = HashMap<String, String>(missing.size)
+            for (pkg in missing) {
+                val label = runCatching {
+                    val info = pm.getApplicationInfo(pkg, 0)
+                    info.nonLocalizedLabel?.toString()?.takeIf { it.isNotBlank() }
+                        ?: pm.getApplicationLabel(info)?.toString()?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+                if (label != null) resolved[pkg] = label
+            }
+            resolved
+        }
+    }
+
+    internal suspend fun refreshWithPackages(
+        priorList: List<InstalledAppItem>,
+        packages: List<InstalledPackageSnapshot>,
+        permDenied: Boolean,
+        forceFullRelabel: Boolean,
+        resolveLabel: (InstalledPackageSnapshot) -> String,
+        onProgressiveUpdate: ((List<InstalledAppItem>) -> Unit)? = null,
+        onPersist: ((List<InstalledAppItem>) -> Unit)? = null,
+        onEvictStaleIcons: ((Collection<String>) -> Unit)? = null,
+        expectedTrimGen: Long = trimGeneration.get(),
+    ): InstalledAppsRefreshResult = coroutineScope {
+        val existingByPkg = if (forceFullRelabel) {
+            emptyMap()
+        } else {
+            priorList.associateBy { it.packageName }
+        }
+        val (userPkgs, systemPkgs) = packages.partition { !it.isSystem }
+        val likelyRestricted = permDenied || userPkgs.isEmpty()
+
+        suspend fun resolveBucket(bucket: List<InstalledPackageSnapshot>): List<InstalledAppItem> = coroutineScope {
+            if (bucket.isEmpty()) return@coroutineScope emptyList()
+            val workers = 6.coerceAtMost(bucket.size)
+            val chunkSize = (bucket.size + workers - 1) / workers
+            bucket.chunked(chunkSize).map { chunk ->
+                async(Dispatchers.IO) {
+                    chunk.map { pkg ->
+                        val cached = existingByPkg[pkg.packageName]
+                        if (cached != null && cached.lastUpdateTime == pkg.lastUpdateTime && cached.isSystem == pkg.isSystem) {
+                            cached
+                        } else {
+                            InstalledAppItem(
+                                label = resolveLabel(pkg).ifBlank { pkg.packageName },
+                                packageName = pkg.packageName,
+                                isSystem = pkg.isSystem,
+                                lastUpdateTime = pkg.lastUpdateTime,
+                            )
+                        }
+                    }
+                }
+            }.awaitAll().flatten()
+        }
+
+        // Fast path: emit partial user apps ONLY to the active screen callback on true cold start.
+        // Never publish partial user-only results into shared _appsFlow so mid-scan cancellation
+        // cannot leave the global cache missing system apps.
+        val userItems = resolveBucket(userPkgs).sortedBy { it.label.lowercase() }
+        if (!likelyRestricted && priorList.isEmpty() && userItems.isNotEmpty()) {
+            onProgressiveUpdate?.invoke(userItems)
+        }
+
+        // Resolve system apps (near-instant when cached via lastUpdateTime match)
+        val systemItems = resolveBucket(systemPkgs)
+        val merged = (userItems + systemItems).sortedBy { it.label.lowercase() }
+        // Never overwrite cache with a permission-blocked / 0-user-apps snapshot
+        if (!likelyRestricted && userItems.isNotEmpty()) {
+            val currentUpdateByPkg = HashMap<String, Long>(packages.size)
+            for (pkg in packages) {
+                currentUpdateByPkg[pkg.packageName] = pkg.lastUpdateTime
+            }
+            val staleIcons = ArrayList<String>()
+            for (old in priorList) {
+                val curUpdated = currentUpdateByPkg[old.packageName]
+                if (curUpdated == null || curUpdated != old.lastUpdateTime) {
+                    staleIcons.add(old.packageName)
+                }
+            }
+            publishSnapshot(
+                items = merged,
+                staleIconPackages = staleIcons,
+                expectedTrimGen = expectedTrimGen,
+                onEvictStaleIcons = onEvictStaleIcons,
+            )
+            onPersist?.invoke(merged)
+        }
+        InstalledAppsRefreshResult(
+            apps = merged,
+            likelyRestricted = likelyRestricted,
+        )
+    }
+
     suspend fun refreshIncremental(
         context: Context,
         forceFullRelabel: Boolean = false,
         onProgressiveUpdate: ((List<InstalledAppItem>) -> Unit)? = null,
-    ): InstalledAppsRefreshResult = withContext(Dispatchers.IO) {
-        refreshMutex.withLock {
-            val existingByPkg = if (forceFullRelabel) {
-                emptyMap()
-            } else {
-                (apps ?: readDiskCache(context)).orEmpty().associateBy { it.packageName }
-            }
-
-            val pm = context.packageManager
-            val packages: List<PackageInfo> = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0L))
-                } else {
-                    @Suppress("DEPRECATION")
-                    pm.getInstalledPackages(0)
-                }
-            }.getOrDefault(emptyList())
-                .filter { it.packageName != context.packageName && it.applicationInfo != null }
-
-            val (userPkgs, systemPkgs) = packages.partition { pkg ->
-                val info = pkg.applicationInfo!!
-                (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0
-            }
-
-            val permDenied = InstalledAppsPermission.checkState(context) == InstalledAppsPermission.State.DENIED
-            val likelyRestricted = permDenied || userPkgs.isEmpty()
-
-            suspend fun resolveBucket(bucket: List<PackageInfo>): List<InstalledAppItem> = coroutineScope {
-                if (bucket.isEmpty()) return@coroutineScope emptyList()
-                val workers = 6.coerceAtMost(bucket.size)
-                val chunkSize = (bucket.size + workers - 1) / workers
-                bucket.chunked(chunkSize).map { chunk ->
-                    async(Dispatchers.IO) {
-                        chunk.map { pkg ->
-                            val info = pkg.applicationInfo!!
-                            val cached = existingByPkg[pkg.packageName]
-                            val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                            if (cached != null && cached.lastUpdateTime == pkg.lastUpdateTime && cached.isSystem == isSys) {
-                                cached
-                            } else {
-                                val label = info.nonLocalizedLabel?.toString()?.takeIf { it.isNotBlank() }
-                                    ?: runCatching { pm.getApplicationLabel(info).toString() }
-                                        .getOrDefault(pkg.packageName)
-                                InstalledAppItem(
-                                    label = label,
-                                    packageName = pkg.packageName,
-                                    isSystem = isSys,
-                                    lastUpdateTime = pkg.lastUpdateTime,
-                                )
-                            }
-                        }
+    ): InstalledAppsRefreshResult {
+        // Capture trim generation at the very entry BEFORE switching dispatchers, waiting on
+        // refreshMutex, reading disk cache, or enumerating PackageManager so a background
+        // trimMemory(true) at any point prevents this pre-trim refresh from refilling RAM.
+        val startTrimGen = trimGeneration.get()
+        return withContext(Dispatchers.IO) {
+            refreshMutex.withLock {
+                val priorList = (_appsFlow.value ?: readDiskCache(context, expectedTrimGen = startTrimGen)).orEmpty()
+                val pm = context.packageManager
+                val rawPackages: List<PackageInfo> = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0L))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getInstalledPackages(0)
                     }
-                }.awaitAll().flatten()
-            }
+                }.getOrDefault(emptyList())
+                    .filter { it.packageName != context.packageName && it.applicationInfo != null }
 
-            // Fast path: resolve user apps FIRST so even a first-ever cold start shows user apps in ~150ms!
-            val userItems = resolveBucket(userPkgs).sortedBy { it.label.lowercase() }
-            if (existingByPkg.isEmpty() && userItems.isNotEmpty()) {
-                apps = userItems
-                onProgressiveUpdate?.invoke(userItems)
-            }
+                val appInfoByPkg = HashMap<String, ApplicationInfo>(rawPackages.size)
+                val snapshots = ArrayList<InstalledPackageSnapshot>(rawPackages.size)
+                for (pkg in rawPackages) {
+                    val info = pkg.applicationInfo!!
+                    appInfoByPkg[pkg.packageName] = info
+                    snapshots.add(
+                        InstalledPackageSnapshot(
+                            packageName = pkg.packageName,
+                            isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                            lastUpdateTime = pkg.lastUpdateTime,
+                        ),
+                    )
+                }
 
-            // Resolve system apps (near-instant when cached via lastUpdateTime match)
-            val systemItems = resolveBucket(systemPkgs)
-            val merged = (userItems + systemItems).sortedBy { it.label.lowercase() }
-            // Never overwrite cache with a permission-blocked / 0-user-apps snapshot
-            if (!likelyRestricted && userItems.isNotEmpty()) {
-                apps = merged
-                writeDiskCache(context, merged)
+                val permDenied = InstalledAppsPermission.checkState(context) == InstalledAppsPermission.State.DENIED
+                refreshWithPackages(
+                    priorList = priorList,
+                    packages = snapshots,
+                    permDenied = permDenied,
+                    forceFullRelabel = forceFullRelabel,
+                    resolveLabel = { snap ->
+                        val info = appInfoByPkg[snap.packageName]
+                        info?.nonLocalizedLabel?.toString()?.takeIf { it.isNotBlank() }
+                            ?: info?.let { runCatching { pm.getApplicationLabel(it).toString() }.getOrNull() }
+                            ?: snap.packageName
+                    },
+                    onProgressiveUpdate = onProgressiveUpdate,
+                    onPersist = { merged -> writeDiskCache(context, merged) },
+                    expectedTrimGen = startTrimGen,
+                )
             }
-            InstalledAppsRefreshResult(
-                apps = merged,
-                likelyRestricted = likelyRestricted,
-            )
         }
     }
 
     suspend fun loadIcon(context: Context, packageName: String): ImageBitmap? {
         icons.get(packageName)?.let { return it }
+        val startIconGen = iconGeneration.get()
         return iconDecodeSemaphore.withPermit {
             icons.get(packageName)?.let { return@withPermit it }
             withContext(Dispatchers.IO) {
@@ -385,7 +552,11 @@ internal object InstalledAppsCache {
                         .toBitmap(ICON_SIZE_PX, ICON_SIZE_PX)
                         .asImageBitmap()
                 }.getOrNull()?.also { bmp ->
-                    icons.put(packageName, bmp)
+                    synchronized(iconStateLock) {
+                        if (iconGeneration.get() == startIconGen) {
+                            icons.put(packageName, bmp)
+                        }
+                    }
                 }
             }
         }
@@ -405,10 +576,11 @@ fun AppProxyScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val initialCached = remember { InstalledAppsCache.apps }
+    val sharedApps by InstalledAppsCache.appsFlow.collectAsState()
     var apps by remember { mutableStateOf(initialCached ?: emptyList()) }
     var loading by remember { mutableStateOf(initialCached == null) }
     var refreshing by remember { mutableStateOf(false) }
-    var refreshTrigger by remember { mutableIntStateOf(0) }
+    var refreshRequest by remember { mutableStateOf(AppListRefreshRequest()) }
     var showSystem by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var settingsDirty by remember { mutableStateOf(false) }
@@ -419,7 +591,16 @@ fun AppProxyScreen(
     var showPermissionDialog by remember { mutableStateOf(false) }
     var promptedThisEntry by remember { mutableStateOf(false) }
     var pendingSettingsReturn by remember { mutableStateOf(false) }
+    var pausedSinceEnter by remember { mutableStateOf(false) }
     var lastRuntimeRequestAtMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(sharedApps, permissionDenied) {
+        val latest = sharedApps
+        if (latest != null && !permissionDenied) {
+            apps = latest
+            loading = false
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -427,7 +608,10 @@ fun AppProxyScreen(
         if (granted) {
             permissionDenied = false
             showPermissionDialog = false
-            refreshTrigger++
+            refreshRequest = AppListRefreshRequest(
+                seq = refreshRequest.seq + 1,
+                forceFullRelabel = true,
+            )
         } else {
             permissionDenied = true
             val elapsed = SystemClock.elapsedRealtime() - lastRuntimeRequestAtMs
@@ -473,14 +657,27 @@ fun AppProxyScreen(
         }
     }
 
-    // Auto-recheck app list on return from System Settings + flush pending per-app VPN reload on ON_STOP
+    // Auto-recheck app list on foreground return (including new installs & permission grant) + flush VPN reload on ON_STOP
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    pausedSinceEnter = true
+                }
                 Lifecycle.Event.ON_RESUME -> {
                     if (pendingSettingsReturn || permissionDenied) {
                         pendingSettingsReturn = false
-                        refreshTrigger++
+                        pausedSinceEnter = false
+                        refreshRequest = AppListRefreshRequest(
+                            seq = refreshRequest.seq + 1,
+                            forceFullRelabel = true,
+                        )
+                    } else if (pausedSinceEnter) {
+                        pausedSinceEnter = false
+                        refreshRequest = AppListRefreshRequest(
+                            seq = refreshRequest.seq + 1,
+                            forceFullRelabel = false,
+                        )
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
@@ -493,9 +690,10 @@ fun AppProxyScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(refreshTrigger) {
-        val force = refreshTrigger > 0
-        if (!force && apps.isEmpty()) {
+    LaunchedEffect(refreshRequest) {
+        val force = refreshRequest.forceFullRelabel
+        val isInitialLoad = refreshRequest.seq == 0
+        if (isInitialLoad && apps.isEmpty()) {
             // Instant (<5ms) disk cache read before touching PackageManager IPC
             val disk = withContext(Dispatchers.IO) { InstalledAppsCache.readDiskCache(context) }
             if (!disk.isNullOrEmpty()) {
@@ -507,32 +705,37 @@ fun AppProxyScreen(
         if (force) {
             refreshing = true
             if (apps.isEmpty()) loading = true
-        } else if (apps.isNotEmpty()) {
+        } else if (isInitialLoad && apps.isNotEmpty()) {
             // Let the page push transition finish cleanly at 120fps before background diffing
             delay(PrismMotion.PageSettleBufferMs)
+        } else if (!isInitialLoad) {
+            refreshing = true
         }
 
-        val result = InstalledAppsCache.refreshIncremental(
-            context = context,
-            forceFullRelabel = force,
-            onProgressiveUpdate = { partial ->
-                apps = partial
-                loading = false
-            },
-        )
-        apps = result.apps
-        loading = false
-        refreshing = false
+        try {
+            val result = InstalledAppsCache.refreshIncremental(
+                context = context,
+                forceFullRelabel = force,
+                onProgressiveUpdate = { partial ->
+                    apps = partial
+                    loading = false
+                },
+            )
+            apps = result.apps
 
-        if (result.likelyRestricted) {
-            permissionDenied = true
-            if (!promptedThisEntry) {
-                promptedThisEntry = true
-                requestAppListPermissionNow()
+            if (result.likelyRestricted) {
+                permissionDenied = true
+                if (!promptedThisEntry) {
+                    promptedThisEntry = true
+                    requestAppListPermissionNow()
+                }
+            } else {
+                permissionDenied = false
+                showPermissionDialog = false
             }
-        } else {
-            permissionDenied = false
-            showPermissionDialog = false
+        } finally {
+            loading = false
+            refreshing = false
         }
     }
 
@@ -835,10 +1038,10 @@ fun AppProxyScreen(
                         val appIcon by produceState<ImageBitmap?>(
                             initialValue = InstalledAppsCache.icons.get(app.packageName),
                             key1 = app.packageName,
+                            key2 = app.lastUpdateTime,
                         ) {
-                            if (value == null) {
-                                value = InstalledAppsCache.loadIcon(context, app.packageName)
-                            }
+                            val cached = InstalledAppsCache.icons.get(app.packageName)
+                            value = cached ?: InstalledAppsCache.loadIcon(context, app.packageName)
                         }
 
                         Surface(
@@ -945,7 +1148,12 @@ fun AppProxyScreen(
                     contentDescription = null,
                     enabled = !loading && !refreshing,
                     loading = refreshing,
-                    onClick = { refreshTrigger++ },
+                    onClick = {
+                        refreshRequest = AppListRefreshRequest(
+                            seq = refreshRequest.seq + 1,
+                            forceFullRelabel = true,
+                        )
+                    },
                 )
             },
         )

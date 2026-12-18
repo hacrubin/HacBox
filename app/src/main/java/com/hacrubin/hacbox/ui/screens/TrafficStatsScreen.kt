@@ -352,32 +352,24 @@ fun TrafficStatsScreen(
 
     val hasAnyHistory = dailyRows.isNotEmpty() || domainDailyRows.isNotEmpty() || nodeDailyRows.isNotEmpty()
 
-    // Resolve friendly app names off main thread without blocking frame 0.
+    // Resolve friendly app names off main thread without blocking frame 0,
+    // staying synchronized whenever another screen refreshes InstalledAppsCache.
+    val sharedInstalledApps by InstalledAppsCache.appsFlow.collectAsStateWithLifecycle()
+    val appUpdateTimeByPkg = remember(sharedInstalledApps) {
+        sharedInstalledApps?.associate { it.packageName to it.lastUpdateTime }.orEmpty()
+    }
     var appLabels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    LaunchedEffect(context, appRanking) {
-        val cached = InstalledAppsCache.apps ?: withContext(Dispatchers.IO) {
+    LaunchedEffect(context, appRanking, sharedInstalledApps) {
+        val cached = sharedInstalledApps ?: withContext(Dispatchers.IO) {
             InstalledAppsCache.readDiskCache(context)
         }
         val base = cached?.associate { it.packageName to it.label }.orEmpty()
-        val missing = appRanking.mapNotNull { agg ->
-            agg.packageName.takeIf { it.isNotBlank() && it !in base }
-        }
-        appLabels = if (missing.isEmpty()) {
-            base
-        } else {
-            withContext(Dispatchers.IO) {
-                val pm = context.packageManager
-                val extra = HashMap<String, String>(missing.size)
-                for (pkg in missing) {
-                    val label = runCatching {
-                        val info = pm.getApplicationInfo(pkg, 0)
-                        pm.getApplicationLabel(info)?.toString()?.takeIf { it.isNotBlank() }
-                    }.getOrNull()
-                    if (label != null) extra[pkg] = label
-                }
-                base + extra
-            }
-        }
+        val extra = InstalledAppsCache.resolvePackageLabels(
+            context = context,
+            packageNames = appRanking.map { it.packageName },
+            knownLabels = base,
+        )
+        appLabels = if (extra.isEmpty()) base else base + extra
     }
 
     val listState = rememberLazyListState()
@@ -634,6 +626,7 @@ fun TrafficStatsScreen(
                                             AppTrafficRow(
                                                 item = item,
                                                 displayName = displayName,
+                                                appUpdateTime = appUpdateTimeByPkg[item.packageName] ?: 0L,
                                                 maxBytes = maxAppBytes,
                                                 expanded = expanded,
                                                 primaryColor = primary,
@@ -1091,6 +1084,7 @@ private fun TrafficBarChart(
 private fun AppTrafficRow(
     item: AppTrafficAgg,
     displayName: String,
+    appUpdateTime: Long,
     maxBytes: Long,
     expanded: Boolean,
     primaryColor: Color,
@@ -1101,14 +1095,15 @@ private fun AppTrafficRow(
     val surfaces = LocalPrismSurfaces.current
     val context = LocalContext.current
 
-    var iconBitmap by remember(item.packageName) {
+    var iconBitmap by remember(item.packageName, appUpdateTime) {
         mutableStateOf<ImageBitmap?>(
             if (item.packageName.isNotBlank()) InstalledAppsCache.icons.get(item.packageName) else null,
         )
     }
-    LaunchedEffect(item.packageName) {
-        if (item.packageName.isNotBlank() && iconBitmap == null) {
-            iconBitmap = InstalledAppsCache.loadIcon(context, item.packageName)
+    LaunchedEffect(item.packageName, appUpdateTime) {
+        if (item.packageName.isNotBlank()) {
+            val cached = InstalledAppsCache.icons.get(item.packageName)
+            iconBitmap = cached ?: InstalledAppsCache.loadIcon(context, item.packageName)
         }
     }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { OverridesDialog } from '@/components/OverridesDialog'
@@ -17,6 +17,7 @@ import {
   PrismSwitch,
   PrismTextField,
   PrismTooltip,
+  PrismTopIconButton,
   TinyTagPill
 } from '@/prism/PrismKit'
 import { useAppStore } from '@/store/useAppStore'
@@ -53,6 +54,8 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
   const allPolicyGroups = useAppStore((s) => s.policyGroups)
   const profiles = useAppStore((s) => s.profiles)
   const installedApps = useAppStore((s) => s.installedApps)
+  const appsLoading = useAppStore((s) => s.appsLoading)
+  const processesLoading = useAppStore((s) => s.processesLoading)
   const runningProcesses = useAppStore((s) => s.runningProcesses)
   const loadInstalledApps = useAppStore((s) => s.loadInstalledApps)
   const loadRunningProcesses = useAppStore((s) => s.loadRunningProcesses)
@@ -246,16 +249,30 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
     [selectedProcList]
   )
 
+  const refreshedForOpenEditorRef = useRef(false)
+  const editorOpen = Boolean(editing)
   useEffect(() => {
-    if (editing && selectedProcList.length > 0 && installedApps.length === 0) {
-      void loadInstalledApps()
+    if (!editorOpen) {
+      refreshedForOpenEditorRef.current = false
+      return
     }
-  }, [editing, selectedProcList.length, installedApps.length, loadInstalledApps])
+    if (refreshedForOpenEditorRef.current || selectedProcList.length === 0) return
+    if (installedApps.length === 0) {
+      refreshedForOpenEditorRef.current = true
+      void loadInstalledApps({ silent: true })
+      return
+    }
+    const hasUnknown = selectedProcList.some((proc) => !appMetaByExe.has(proc.toLowerCase()))
+    if (hasUnknown) {
+      refreshedForOpenEditorRef.current = true
+      void loadInstalledApps({ silent: true, force: true })
+    }
+  }, [editorOpen, selectedProcList, installedApps.length, appMetaByExe, loadInstalledApps])
 
   const openAppPicker = () => {
     setAppPickerQuery('')
     setAppPickerOpen(true)
-    if (installedApps.length === 0) void loadInstalledApps()
+    void loadInstalledApps({ silent: installedApps.length > 0, force: true })
     void loadRunningProcesses()
   }
 
@@ -1018,17 +1035,30 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
         widthClass="max-w-md"
       >
         <div className="space-y-3">
-          <PrismSearchBar
-            value={appPickerQuery}
-            onChange={setAppPickerQuery}
-            placeholder={strings.searchPlaceholder}
-            surface="block"
-            className="w-full"
-          />
+          <div className="flex items-center gap-2">
+            <PrismSearchBar
+              value={appPickerQuery}
+              onChange={setAppPickerQuery}
+              placeholder={strings.searchPlaceholder}
+              surface="block"
+              className="flex-1 min-w-0"
+            />
+            <PrismTopIconButton
+              glyph="Sync"
+              title={strings.refresh}
+              spinning={appsLoading || processesLoading}
+              onClick={() => {
+                void loadInstalledApps({ force: true })
+                void loadRunningProcesses()
+              }}
+            />
+          </div>
           <div className="max-h-[340px] overflow-y-auto space-y-1.5 pr-0.5">
             {pickableApps.length === 0 ? (
               <div className="py-10 text-center text-[12.5px]" style={{ color: 'var(--hb-text-muted)' }}>
-                {strings.searchPlaceholder}
+                {appsLoading || processesLoading
+                  ? (isEn ? 'Scanning installed apps…' : '正在扫描已安装应用…')
+                  : strings.searchPlaceholder}
               </div>
             ) : (
               pickableApps.map((item) => {

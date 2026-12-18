@@ -110,6 +110,7 @@ interface AppStoreState {
   installedApps: InstalledAppInfo[]
   runningProcesses: RunningProcessInfo[]
   appsLoading: boolean
+  processesLoading: boolean
   updateState: DesktopUpdateState | null
   toasts: ToastItem[]
 
@@ -203,10 +204,10 @@ interface AppStoreState {
   setAppForeground: (foreground: boolean) => void
   setDashboardVisible: (visible: boolean) => void
   onHostNetworkChanged: () => void
-  loadAppBundles: (refresh?: boolean) => Promise<void>
+  loadAppBundles: (refresh?: boolean, opts?: { silent?: boolean }) => Promise<void>
   toggleAppBundle: (scope: 'winbridge' | 'tun', id: string) => Promise<void>
   syncLocalTool: (id: string, name: string, enable: boolean) => Promise<void>
-  loadInstalledApps: () => Promise<void>
+  loadInstalledApps: (opts?: { silent?: boolean; force?: boolean }) => Promise<void>
   loadRunningProcesses: () => Promise<void>
   installPrivilege: () => Promise<boolean>
   uninstallPrivilege: () => Promise<void>
@@ -538,6 +539,17 @@ let egressDelayTimer: number | null = null
 let egressRetryTimer: number | null = null
 let lastCommittedCoreSig: string | null = null
 let lastCommittedRouteSig: string | null = null
+let installedAppsInFlight: Promise<void> | null = null
+let installedAppsReqSeq = 0
+let runningProcsReqSeq = 0
+let appBundlesReadSeq = 0
+let toolSyncSeq = 0
+let bundleSyncCommitGen = 0
+const toolSyncWriteSeqById: Record<string, number> = {}
+const toolSyncCommittedById: Record<
+  string,
+  { commitGen: number; syncActive: boolean; syncTarget?: string }
+> = {}
 
 function clearEgressTimers(): void {
   if (egressDelayTimer !== null) {
@@ -628,6 +640,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   installedApps: [],
   runningProcesses: [],
   appsLoading: false,
+  processesLoading: false,
   updateState: null,
   toasts: [],
 
@@ -1777,14 +1790,40 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  loadAppBundles: async (refresh = false) => {
+  loadAppBundles: async (refresh = false, opts) => {
+    const silent = Boolean(opts?.silent)
+    const readSeq = ++appBundlesReadSeq
+    const startCommitGen = bundleSyncCommitGen
     set({ bundlesLoading: true })
     try {
       const bundles = await window.hacbox.rpc<AppBundleInfo[]>('apps/bundles', { refresh })
-      set({ appBundles: bundles || [], bundlesLoading: false })
+      if (readSeq === appBundlesReadSeq) {
+        const merged = (bundles || []).map((b) => {
+          const committed = toolSyncCommittedById[b.id]
+          if (committed && committed.commitGen > startCommitGen) {
+            return {
+              ...b,
+              syncActive: committed.syncActive,
+              syncTarget: committed.syncTarget
+            }
+          }
+          return b
+        })
+        set((s) => ({
+          appBundles:
+            merged.length === 0 && s.appBundles.length === 0
+              ? s.appBundles
+              : merged,
+          bundlesLoading: false
+        }))
+      }
     } catch (err) {
-      set({ bundlesLoading: false })
-      get().toast((err as Error).message, 'error')
+      if (readSeq === appBundlesReadSeq) {
+        set({ bundlesLoading: false })
+        if (!silent) {
+          get().toast((err as Error).message, 'error')
+        }
+      }
     }
   },
 
@@ -1811,10 +1850,35 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   syncLocalTool: async (id, name, enable) => {
+    const writeSeq = ++toolSyncSeq
+    toolSyncWriteSeqById[id] = writeSeq
     set((s) => ({ syncingBundleIds: { ...s.syncingBundleIds, [id]: true } }))
     try {
       const bundles = await window.hacbox.rpc<AppBundleInfo[]>('apps/syncLocalTool', { id, enable })
-      set({ appBundles: bundles || [] })
+      const updatedEntry = (bundles || []).find((b) => b.id === id)
+      const nextSyncActive = updatedEntry ? Boolean(updatedEntry.syncActive) : enable
+      const nextSyncTarget = updatedEntry ? updatedEntry.syncTarget : undefined
+      if (toolSyncWriteSeqById[id] === writeSeq) {
+        const commitGen = ++bundleSyncCommitGen
+        toolSyncCommittedById[id] = {
+          commitGen,
+          syncActive: nextSyncActive,
+          syncTarget: nextSyncTarget
+        }
+        set((s) => {
+          // Merge ONLY this tool's syncActive + syncTarget so concurrent writes for other tools
+          // and fresh loadAppBundles install metadata are preserved.
+          const nextBundles =
+            s.appBundles.length > 0
+              ? s.appBundles.map((b) =>
+                  b.id === id
+                    ? { ...b, syncActive: nextSyncActive, syncTarget: nextSyncTarget }
+                    : b
+                )
+              : bundles || []
+          return { appBundles: nextBundles }
+        })
+      }
       const settings = get().settings
       const strings = resolveStrings(settings?.language || 'ZH_CN')
       get().toast(
@@ -1832,23 +1896,61 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  loadInstalledApps: async () => {
-    set({ appsLoading: true })
-    try {
-      const apps = await window.hacbox.rpc<InstalledAppInfo[]>('apps/installed')
-      set({ installedApps: apps || [], appsLoading: false })
-    } catch (err) {
-      set({ appsLoading: false })
-      get().toast((err as Error).message, 'error')
+  loadInstalledApps: async (opts) => {
+    const silent = Boolean(opts?.silent)
+    const force = Boolean(opts?.force)
+    if (installedAppsInFlight && !force) {
+      return installedAppsInFlight
     }
+    const seq = ++installedAppsReqSeq
+    set({ appsLoading: true })
+    const task = (async () => {
+      try {
+        const apps = await window.hacbox.rpc<InstalledAppInfo[]>('apps/installed', { refresh: force })
+        if (seq === installedAppsReqSeq) {
+          set((s) => ({
+            installedApps:
+              (!apps || apps.length === 0) && s.installedApps.length === 0
+                ? s.installedApps
+                : apps || [],
+            appsLoading: false
+          }))
+        }
+      } catch (err) {
+        if (seq === installedAppsReqSeq) {
+          set({ appsLoading: false })
+          if (!silent) {
+            get().toast((err as Error).message, 'error')
+          }
+        }
+      } finally {
+        if (seq === installedAppsReqSeq) {
+          installedAppsInFlight = null
+        }
+      }
+    })()
+    installedAppsInFlight = task
+    return task
   },
 
   loadRunningProcesses: async () => {
+    const seq = ++runningProcsReqSeq
+    set({ processesLoading: true })
     try {
       const procs = await window.hacbox.rpc<RunningProcessInfo[]>('apps/running')
-      set({ runningProcesses: procs || [] })
+      if (seq === runningProcsReqSeq) {
+        set((s) => ({
+          runningProcesses:
+            (!procs || procs.length === 0) && s.runningProcesses.length === 0
+              ? s.runningProcesses
+              : procs || [],
+          processesLoading: false
+        }))
+      }
     } catch {
-      // ignore
+      if (seq === runningProcsReqSeq) {
+        set({ processesLoading: false })
+      }
     }
   },
 
