@@ -354,7 +354,7 @@ type svcHandler struct {
 }
 
 func (h *svcHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const accepts = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent
+	const accepts = svc.AcceptStop | svc.AcceptPreShutdown | svc.AcceptShutdown | svc.AcceptPowerEvent
 	changes <- svc.Status{State: svc.StartPending}
 
 	stopCh := make(chan struct{})
@@ -420,7 +420,7 @@ func (h *svcHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 						scmPowerDisp.enqueue(ev)
 					}
 				}
-			case svc.Stop, svc.Shutdown:
+			case svc.Stop, svc.PreShutdown, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
 				cleanupPower()
 				close(stopCh)

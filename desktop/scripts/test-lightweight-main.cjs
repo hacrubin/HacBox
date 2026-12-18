@@ -455,3 +455,138 @@ test('a persistently blocked handoff backs off without losing the next connectio
   await advance(1)
   assert.deepEqual(events, ['destroy', 'exit'])
 })
+
+test('Windows query-session-end is non-destructive and session-end clears proxy in windowed and windowless modes', async () => {
+  async function sessionFixture(startMinimized) {
+    const log = []
+    let guardWin = null
+    let mainWin = null
+    const app = Object.assign(new EventEmitter(), {
+      isPackaged: true,
+      setName() {},
+      setAppUserModelId() {},
+      setAboutPanelOptions() {},
+      requestSingleInstanceLock: () => true,
+      whenReady: () => Promise.resolve(),
+      exit: () => log.push('exit')
+    })
+    const makeBaseWin = () => {
+      let destroyed = false
+      const w = Object.assign(new EventEmitter(), {
+        isDestroyed: () => destroyed,
+        destroy() {
+          destroyed = true
+          w.emit('closed')
+        }
+      })
+      return w
+    }
+    const core = Object.assign(new EventEmitter(), {
+      coreBinaryPath: 'fixture-core',
+      dataDir: 'fixture-data',
+      connect: async () => {},
+      isStaleServiceSkipped: () => false,
+      shutdown: async () => { log.push('shutdown') },
+      call: async (method) => (method === 'state/get' ? {
+        settings: { startMinimized, autoConnect: false, autoLightweight: false, systemProxyEnabled: true, mixedPort: 7890 },
+        profiles: [{ id: 1 }],
+        status: { state: 'RUNNING', statusRevision: 1 }
+      } : true),
+      prepareBackground: async () => true,
+      cancelBackground() {},
+      detachBackground: () => true
+    })
+    const mocks = {
+      electron: {
+        app,
+        BaseWindow: function () {
+          guardWin = makeBaseWin()
+          log.push('baseWindow')
+          return guardWin
+        },
+        BrowserWindow: function () {
+          mainWin = Object.assign(makeBaseWin(), {
+            webContents: Object.assign(new EventEmitter(), { send() {} }),
+            loadFile: () => Promise.resolve().then(() => mainWin.emit('ready-to-show')),
+            isVisible: () => true,
+            isMinimized: () => false,
+            show() {},
+            focus() {}
+          })
+          log.push('browserWindow')
+          return mainWin
+        },
+        nativeTheme: new EventEmitter(),
+        powerMonitor: new EventEmitter()
+      },
+      'node:fs': { existsSync: () => false },
+      './app-version': { getAppVersion: () => '1.0.0' },
+      './core-client': { CoreClient: function () { return core } },
+      './ipc': { registerIpcHandlers() {} },
+      './sysproxy': {
+        UserSessionSysProxy: class {
+          clearSync() { log.push('clearSync') }
+          cancelPending() {}
+          syncFromSnapshot() {}
+          forceResync() {}
+          recoverStale() { log.push('recoverStale') }
+          async readyForBackground() { return true }
+        }
+      },
+      './updater': {
+        DesktopUpdater: function () {
+          return { getState: () => ({ phase: 'IDLE', hasUpdate: false, release: null }), clearPendingAutoRetries() {}, isPackageBusy: () => false }
+        }
+      }
+    }
+    function loadMod(script) {
+      const exports = {}
+      script.runInNewContext({
+        exports, __dirname,
+        process: { platform: 'win32', argv: [], resourcesPath: '.', env: {} },
+        require: (name) => mocks[name] || require(name),
+        performance: { now: () => 0 },
+        setTimeout: () => ({}),
+        clearTimeout: () => {}
+      })
+      return exports
+    }
+    mocks['../shared/types'] = loadMod(types)
+    mocks['./lightweight'] = loadMod(lightweight)
+    mocks['../shared/tray-state'] = loadMod(trayState)
+    mocks['./tray'] = loadMod(tray)
+    mocks['./tray'].TrayController.prototype.init = () => {}
+    loadMod(main)
+    await flush()
+    return { log, guardWin, mainWin }
+  }
+
+  // 1. Windowed mode: query-session-end (cancelled shutdown) does NOT clear; session-end clears strictly once.
+  const windowed = await sessionFixture(false)
+  assert.ok(windowed.mainWin)
+  windowed.mainWin.emit('query-session-end', { preventDefault() {} })
+  await flush()
+  assert.equal(windowed.log.filter((x) => x === 'clearSync').length, 0)
+  assert.equal(windowed.log.filter((x) => x === 'shutdown').length, 0)
+  windowed.mainWin.emit('session-end', {})
+  windowed.guardWin.emit('session-end', {})
+  await flush()
+  assert.deepEqual(
+    windowed.log.filter((x) => x === 'clearSync' || x === 'shutdown'),
+    ['clearSync', 'shutdown']
+  )
+
+  // 2. Windowless silent startup: zero BrowserWindow created, yet BaseWindow guard catches session-end.
+  const silent = await sessionFixture(true)
+  assert.equal(silent.mainWin, null)
+  assert.ok(silent.guardWin)
+  assert.equal(silent.log.includes('browserWindow'), false)
+  silent.guardWin.emit('query-session-end', { preventDefault() {} })
+  assert.equal(silent.log.includes('clearSync'), false)
+  silent.guardWin.emit('session-end', {})
+  await flush()
+  assert.deepEqual(
+    silent.log.filter((x) => x === 'clearSync' || x === 'shutdown'),
+    ['clearSync', 'shutdown']
+  )
+})

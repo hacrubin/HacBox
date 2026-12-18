@@ -3,8 +3,13 @@
 package rpc
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -224,4 +229,148 @@ func TestProxySessionRequiresInstallationOwner(t *testing.T) {
 	if token, err := proxySessionToken(""); err == nil || token != 0 {
 		t.Fatal("missing owner must never select an arbitrary desktop session")
 	}
+}
+
+func TestServiceShutdownCleansProxyAcrossAllModes(t *testing.T) {
+	cases := []struct {
+		name            string
+		autoLightweight bool
+		lightweightMode string
+		authedClient    bool
+		activeSysProxy  bool
+		wantTarget      string
+	}{
+		{"normal with UI attached", false, "TRAY", true, true, "127.0.0.1:7890"},
+		{"normal with UI detached", false, "TRAY", false, true, "127.0.0.1:7890"},
+		{"tray with UI attached", true, "TRAY", true, true, "127.0.0.1:7890"},
+		{"tray with UI detached", true, "TRAY", false, true, "127.0.0.1:7890"},
+		{"core with UI attached", true, "CORE", true, true, "127.0.0.1:7890"},
+		{"core with UI detached", true, "CORE", false, true, "127.0.0.1:7890"},
+		{"proxy inactive skips cleanup", false, "TRAY", false, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newIsolatedRPCServer(t)
+			s.state = model.StateRunning
+			s.activeSysProxy = tc.activeSysProxy
+			if _, err := s.store.UpdateSettings(func(cfg *model.AppSettings) {
+				cfg.AutoLightweight = tc.autoLightweight
+				cfg.LightweightMode = tc.lightweightMode
+				cfg.SystemProxyEnabled = true
+				cfg.MixedPort = 7890
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.authedClient {
+				s.clients = map[*clientConn]struct{}{{authed: true}: {}}
+			}
+			s.opMu.Lock()
+			ctx, cancel, target := s.beginShutdownProxyCleanupLocked()
+			s.opMu.Unlock()
+			if cancel != nil {
+				defer cancel()
+			}
+			if tc.wantTarget == "" {
+				if ctx != nil || target != "" {
+					t.Fatalf("expected no shutdown cleanup, got target=%q", target)
+				}
+				return
+			}
+			if ctx == nil || target != tc.wantTarget {
+				t.Fatalf("expected shutdown cleanup target %q, got ctx=%v target=%q", tc.wantTarget, ctx != nil, target)
+			}
+		})
+	}
+}
+
+func TestCoreProbeStatusDoesNotAuthenticateOrCancelBackgroundProxy(t *testing.T) {
+	s, err := NewServer(t.TempDir(), "", "")
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer s.Shutdown()
+	s.opMu.Lock()
+	s.state = model.StateRunning
+	_ = s.commitStatusLocked()
+	s.opMu.Unlock()
+
+	var canceled bool
+	s.clientsMu.Lock()
+	s.proxyCancel = func() { canceled = true }
+	s.clientsMu.Unlock()
+
+	stopCh := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.ServeTCPService(stopCh)
+	}()
+	defer func() {
+		close(stopCh)
+		<-errCh
+	}()
+
+	epPath := filepath.Join(s.dataDir, "service-endpoint.json")
+	var ep ServiceEndpointFile
+	waitForCondition(t, 2*time.Second, "service endpoint published", func() bool {
+		raw, err := os.ReadFile(epPath)
+		if err != nil {
+			return false
+		}
+		return json.Unmarshal(raw, &ep) == nil && ep.Addr != "" && ep.Token != ""
+	})
+
+	// Unauthorized probe must be rejected.
+	badConn, err := net.DialTimeout("tcp4", ep.Addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	reqBad, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "core/probeStatus", "params": map[string]string{"token": "wrong"}})
+	_, _ = badConn.Write(append(reqBad, '\n'))
+	badLine, err := bufio.NewReader(badConn).ReadBytes('\n')
+	_ = badConn.Close()
+	if err != nil {
+		t.Fatalf("read bad probe: %v", err)
+	}
+	var badResp Response
+	if err := json.Unmarshal(badLine, &badResp); err != nil || badResp.Error == nil || badResp.Error.Code != -32001 {
+		t.Fatalf("expected -32001 unauthorized for bad token, got %s", string(badLine))
+	}
+
+	// Authorized probe returns live state without canceling detached proxy worker or marking client authed.
+	conn, err := net.DialTimeout("tcp4", ep.Addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	reqGood, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "core/probeStatus", "params": map[string]string{"token": ep.Token}})
+	_, _ = conn.Write(append(reqGood, '\n'))
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read good probe: %v", err)
+	}
+	var resp struct {
+		Result struct {
+			State              string `json:"state"`
+			SystemProxyWaiting bool   `json:"systemProxyWaiting"`
+			OpInProgress       bool   `json:"opInProgress"`
+		} `json:"result"`
+		Error *RPCError `json:"error"`
+	}
+	if err := json.Unmarshal(line, &resp); err != nil || resp.Error != nil {
+		t.Fatalf("unexpected probe response: %s", string(line))
+	}
+	if resp.Result.State != string(model.StateRunning) || resp.Result.OpInProgress {
+		t.Fatalf("unexpected probe status: %+v", resp.Result)
+	}
+	if canceled {
+		t.Fatal("core/probeStatus must never cancel detached wake proxy worker")
+	}
+	s.clientsMu.RLock()
+	for c := range s.clients {
+		if c.authed {
+			s.clientsMu.RUnlock()
+			t.Fatal("core/probeStatus must not mark probe client as authenticated desktop")
+		}
+	}
+	s.clientsMu.RUnlock()
 }

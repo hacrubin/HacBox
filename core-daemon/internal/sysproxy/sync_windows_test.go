@@ -11,7 +11,7 @@ import (
 )
 
 func TestProxyHelperDiagnostics(t *testing.T) {
-	for _, cause := range []error{ErrProxyChanged, errProxyUnavailable, errProxyNotApplied, syscall.ERROR_ACCESS_DENIED} {
+	for _, cause := range []error{ErrProxyChanged, ErrProxyRecoveryDeferred, errProxyUnavailable, errProxyNotApplied, syscall.ERROR_ACCESS_DENIED} {
 		code := HelperExitCode(fmt.Errorf("private.example: %w", cause))
 		err := HelperError(uint32(code))
 		if !errors.Is(err, cause) || strings.Contains(err.Error(), "private.example") {

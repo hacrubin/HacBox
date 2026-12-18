@@ -14,16 +14,18 @@ const maxCustomBypassEntries = 64
 // Cross-session helpers cannot inherit stderr. Return only the failure class
 // or a Win32 error number, never command-line arguments or bypass domains.
 const (
-	ProxyChangedExitCode = 3
-	proxyUnavailableExit = 4
-	proxyNotAppliedExit  = 5
-	win32ExitBase        = 1 << 16
+	ProxyChangedExitCode          = 3
+	proxyUnavailableExit          = 4
+	proxyNotAppliedExit           = 5
+	ProxyRecoveryDeferredExitCode = 6
+	win32ExitBase                 = 1 << 16
 )
 
 var (
-	ErrProxyChanged     = errors.New("another proxy configuration is active")
-	errProxyUnavailable = errors.New("local proxy listener is unavailable")
-	errProxyNotApplied  = errors.New("system proxy did not take effect after wake")
+	ErrProxyChanged          = errors.New("another proxy configuration is active")
+	errProxyUnavailable      = errors.New("local proxy listener is unavailable")
+	errProxyNotApplied       = errors.New("system proxy did not take effect after wake")
+	ErrProxyRecoveryDeferred = errors.New("system proxy recovery deferred while core state settles")
 )
 
 func HelperExitCode(err error) int {
@@ -37,6 +39,8 @@ func HelperExitCode(err error) int {
 		return proxyUnavailableExit
 	case errors.Is(err, errProxyNotApplied):
 		return proxyNotAppliedExit
+	case errors.Is(err, ErrProxyRecoveryDeferred):
+		return ProxyRecoveryDeferredExitCode
 	case errors.As(err, &errno) && errno > 0 && errno < win32ExitBase:
 		return win32ExitBase + int(errno)
 	default:
@@ -54,6 +58,8 @@ func HelperError(code uint32) error {
 		return errProxyUnavailable
 	case proxyNotAppliedExit:
 		return errProxyNotApplied
+	case ProxyRecoveryDeferredExitCode:
+		return ErrProxyRecoveryDeferred
 	}
 	if code > win32ExitBase && code < 2*win32ExitBase {
 		return fmt.Errorf("proxy helper Win32 error %d: %w", code-win32ExitBase, syscall.Errno(code-win32ExitBase))

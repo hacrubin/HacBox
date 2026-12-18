@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -11,7 +12,10 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/elevate"
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
@@ -61,6 +65,8 @@ func main() {
 		setSysProxy      = flag.String("set-sysproxy", "", "Enable OS system proxy (host:port) in current user session and exit")
 		sysProxyBypass   = flag.String("sysproxy-bypass", "", "Extra semicolon-separated bypass domains for --set-sysproxy")
 		clearSysProxy    = flag.Bool("clear-sysproxy", false, "Disable OS system proxy in current user session and exit")
+		recoverSysProxy  = flag.Bool("recover-sysproxy", false, "Clean up a stale HacBox OS system proxy if no live core is active and exit")
+		fromRunOnce      = flag.Bool("from-runonce", false, "Indicates logon recovery triggered via Windows RunOnce")
 		showVersion      = flag.Bool("version", false, "Print embedded sing-box and runtime version")
 		dataDir          = flag.String("data-dir", "", "Directory for persisted state, rulesets, and icon cache")
 		rulesetDir       = flag.String("ruleset-dir", "", "Directory containing bundled .srs rule-set assets")
@@ -70,6 +76,39 @@ func main() {
 
 	if *showVersion {
 		fmt.Println(engine.Version())
+		return
+	}
+
+	explicitDataDir := strings.TrimSpace(*dataDir)
+	resolvedDataDir := explicitDataDir
+	if resolvedDataDir == "" {
+		resolvedDataDir = defaultDataDir()
+	}
+	sysproxy.SetDataDir(resolvedDataDir)
+
+	if *recoverSysProxy {
+		var err error
+		backoffs := []time.Duration{0}
+		if *fromRunOnce {
+			// Windows deletes RunOnce before execution; if the core is briefly busy or
+			// starting during logon, perform a short bounded recheck within this process.
+			backoffs = []time.Duration{0, 250 * time.Millisecond, 750 * time.Millisecond, 1500 * time.Millisecond}
+		}
+		for _, delay := range backoffs {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			// Pass the raw explicit --data-dir so an omitted flag falls back to
+			// OwnershipRecord.DataDir before defaulting to the standard user config dir.
+			err = sysproxy.RecoverStaleProxy(context.Background(), explicitDataDir, *fromRunOnce)
+			if !errors.Is(err, sysproxy.ErrProxyRecoveryDeferred) {
+				break
+			}
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "recover-sysproxy failed:", err)
+			os.Exit(sysproxy.HelperExitCode(err))
+		}
 		return
 	}
 
@@ -136,10 +175,6 @@ func main() {
 		return
 	}
 
-	resolvedDataDir := *dataDir
-	if resolvedDataDir == "" {
-		resolvedDataDir = defaultDataDir()
-	}
 	resolvedRulesetDir := *rulesetDir
 	if resolvedRulesetDir == "" {
 		resolvedRulesetDir = defaultRulesetDir()
@@ -208,15 +243,26 @@ func main() {
 			}()
 		}
 		stopCh := make(chan struct{})
+		var stopOnce sync.Once
+		stopService := func() {
+			stopOnce.Do(func() {
+				if powerSub != nil {
+					_ = powerSub.Close()
+				}
+				close(stopCh)
+				srv.Shutdown()
+			})
+		}
+		if watcher, err := elevate.StartSessionEndWatcher(stopService); err != nil {
+			srv.LogDiagnostic(3, fmt.Sprintf("[power] Windows session-end watcher unavailable: %v", err))
+		} else if watcher != nil {
+			defer watcher.Close()
+		}
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		go func() {
 			<-sigCh
-			if powerSub != nil {
-				_ = powerSub.Close()
-			}
-			close(stopCh)
-			srv.Shutdown()
+			stopService()
 		}()
 		if err := srv.ServeTCPService(stopCh); err != nil {
 			fmt.Fprintln(os.Stderr, "service error:", err)
@@ -245,6 +291,16 @@ func main() {
 				srv.LogDiagnostic(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
 			}
 		}()
+	}
+	if watcher, err := elevate.StartSessionEndWatcher(func() {
+		if stdioPowerSub != nil {
+			_ = stdioPowerSub.Close()
+		}
+		srv.Shutdown()
+	}); err != nil {
+		srv.LogDiagnostic(3, fmt.Sprintf("[power] Windows session-end watcher unavailable: %v", err))
+	} else if watcher != nil {
+		defer watcher.Close()
 	}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

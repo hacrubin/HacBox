@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { app, BrowserWindow, nativeTheme, powerMonitor, shell } from 'electron'
+import { app, BaseWindow, BrowserWindow, nativeTheme, powerMonitor, shell } from 'electron'
 import { LightweightController, type LightweightMode, type LightweightResult } from './lightweight'
 import { CoreClient } from './core-client'
 import { getAppVersion } from './app-version'
@@ -17,6 +17,7 @@ if (process.platform === 'win32') {
 }
 
 let mainWindow: BrowserWindow | null = null
+let sessionGuardWindow: BaseWindow | null = null
 let mainWindowPainted = false
 let rendererNavReady = false
 let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null
@@ -93,8 +94,68 @@ if (!gotLock) {
 const core = new CoreClient()
 const sysProxy = new UserSessionSysProxy(
   () => core.coreBinaryPath,
-  (check) => tray.updateSystemProxyCheck(check)
+  (check) => tray.updateSystemProxyCheck(check),
+  () => core.dataDir
 )
+
+function handleWindowsSessionEnd(): void {
+  if (quitCleanupStarted) return
+  quitCleanupStarted = true
+  isQuitting = true
+  clearUpdateTimers()
+  finishSnapshotRefresh()
+  lightweight.setHidden(false)
+  // Clear WinINet synchronously BEFORE any async IPC or teardown so OS termination
+  // during Windows shutdown/restart/logoff cannot leave a stale local proxy behind.
+  sysProxy.clearSync()
+  tray.destroy()
+  void core.shutdown().catch(() => undefined)
+}
+
+function attachWindowsSessionEndListeners(targetWin: Pick<BaseWindow, 'on'>): void {
+  if (process.platform !== 'win32') return
+  // Never clear proxy on query-session-end: the user may still cancel shutdown.
+  targetWin.on('query-session-end', () => undefined)
+  targetWin.on('session-end', () => {
+    handleWindowsSessionEnd()
+  })
+}
+
+function ensureWindowsSessionGuardWindow(): void {
+  if (process.platform !== 'win32' || typeof BaseWindow !== 'function') return
+  if (sessionGuardWindow && !sessionGuardWindow.isDestroyed()) return
+  // Lightweight zero-renderer Win32 window ensures query-session-end / session-end
+  // still fire during silent startup and tray lightweight mode when mainWindow is absent.
+  const guard = new BaseWindow({
+    show: false,
+    width: 0,
+    height: 0,
+    frame: false,
+    focusable: false,
+    skipTaskbar: true,
+    minimizable: false,
+    maximizable: false,
+    resizable: false,
+    closable: false
+  })
+  guard.on('close', (e) => {
+    if (!isQuitting) e.preventDefault()
+  })
+  guard.on('closed', () => {
+    if (sessionGuardWindow === guard) sessionGuardWindow = null
+  })
+  attachWindowsSessionEndListeners(guard)
+  sessionGuardWindow = guard
+}
+
+function destroyWindowsSessionGuardWindow(): void {
+  if (!sessionGuardWindow) return
+  const guard = sessionGuardWindow
+  sessionGuardWindow = null
+  if (!guard.isDestroyed()) {
+    guard.destroy()
+  }
+}
 
 function clearProxyRetryTimer(): void {
   if (proxyRetryUpdateTimer) {
@@ -347,6 +408,7 @@ function createWindow(): BrowserWindow {
     }
   })
 
+  attachWindowsSessionEndListeners(win)
   win.on('maximize', () => win.webContents.send('hacbox:windowState', true))
   win.on('unmaximize', () => win.webContents.send('hacbox:windowState', false))
   win.on('minimize', () => {
@@ -499,6 +561,7 @@ async function enterLightweight(mode: LightweightMode, current: () => boolean): 
   // core-only handoff leaves both running for the next desktop launch.
   isQuitting = true
   clearUpdateTimers()
+  destroyWindowsSessionGuardWindow()
   tray.destroy()
   app.exit(0)
   return 'done'
@@ -545,12 +608,14 @@ app.whenReady().then(async () => {
     }
   )
   tray.init()
+  ensureWindowsSessionGuardWindow()
 
   core.on('event', (ev: { method: string; params: unknown }) => {
     if (isQuitting) return
     if (ev.method === 'event/coreDisconnected') {
       finishSnapshotRefresh()
       sysProxy.cancelPending()
+      sysProxy.resetStaleRecoveryCycle?.()
       tray.resetSnapshotGuard()
       dashboardStatusGuard.reset()
       liveNativeDashboardPort = 0
@@ -562,6 +627,7 @@ app.whenReady().then(async () => {
       const status = ev.params as CoreStatus
       tray.observeStatusVersion(status)
       syncLiveDashboardStatus(status)
+      sysProxy.observeCoreStatus?.(status)
     }
     if (ev.method === 'event/stateSync' && ev.params && typeof ev.params === 'object') {
       const snap = ev.params as StateSnapshot
@@ -629,10 +695,16 @@ app.whenReady().then(async () => {
       (snap.profiles?.length ?? 0) > 0 &&
       !core.isStaleServiceSkipped()
     ) {
-      void core.call('core/start').catch(() => undefined)
+      void core.call('core/start').catch(() => {
+        if (!isQuitting) {
+          sysProxy.resetStaleRecoveryCycle?.()
+          refreshCoreSnapshot(false)
+        }
+      })
     }
   } catch (err) {
     console.error('[main] failed to connect hacbox-core:', err)
+    sysProxy.recoverStale?.()
   }
 
   windowReady = true
@@ -664,6 +736,7 @@ app.on('before-quit', async (e) => {
     e.preventDefault()
     // Stop the renderer's polling before closing its RPC transport.
     mainWindow?.destroy()
+    destroyWindowsSessionGuardWindow()
     sysProxy.clearSync()
     tray.destroy()
     await core.shutdown()

@@ -3,6 +3,7 @@
 package sysproxy
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"strings"
@@ -61,6 +62,13 @@ var (
 // clears stale PAC flags, rebuilds Connections\DefaultConnectionSettings, and broadcasts
 // WM_SETTINGCHANGE to Chrome, Edge, Electron, and Windows Settings in the calling user session.
 func Enable(host string, port int, bypass []string, userSID string) error {
+	if strings.TrimSpace(userSID) == "" {
+		unlock, err := activeOwnDriver.lockCrossProc(context.Background())
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -74,9 +82,20 @@ func Enable(host string, port int, bypass []string, userSID string) error {
 	overrideStr := strings.Join(bypass, ";")
 
 	if strings.TrimSpace(userSID) == "" {
-		if err := setWinINetPerConnectionProxy(proxyTypeDirect|proxyTypeProxy, serverStr, overrideStr); err != nil {
+		priorLAN, err := activeOwnDriver.readLAN()
+		if err != nil {
+			return fmt.Errorf("read current LAN proxy before enable: %w", err)
+		}
+		commit, rollback, err := prepareOwnershipWriteAheadLocked(priorLAN, serverStr, overrideStr, false)
+		if err != nil {
 			return err
 		}
+		flags := proxyTypeDirect | proxyTypeProxy | (priorLAN.flags & proxyTypeAutoDetect)
+		if err := activeOwnDriver.applyWinINet(flags, serverStr, overrideStr); err != nil {
+			rollback()
+			return err
+		}
+		commit()
 		activeServer = serverStr
 		return nil
 	}
@@ -105,6 +124,13 @@ func Enable(host string, port int, bypass []string, userSID string) error {
 // Disable releases only the endpoint installed by this core. The legacy
 // --clear-sysproxy helper has no in-process owner and uses Clear instead.
 func Disable(userSID string) error {
+	if strings.TrimSpace(userSID) == "" {
+		unlock, err := activeOwnDriver.lockCrossProc(context.Background())
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if activeServer == "" {
@@ -114,6 +140,13 @@ func Disable(userSID string) error {
 }
 
 func Clear(userSID string) error {
+	if strings.TrimSpace(userSID) == "" {
+		unlock, err := activeOwnDriver.lockCrossProc(context.Background())
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	return clearLocked(userSID, "")
@@ -121,14 +154,8 @@ func Clear(userSID string) error {
 
 func clearLocked(userSID, owner string) error {
 	if strings.TrimSpace(userSID) == "" {
-		lan, err := readLANProxy()
-		if err != nil {
+		if err := restoreOrClearProxyLocked(owner); err != nil {
 			return err
-		}
-		if flags, ok := lan.withoutProxy(owner); ok {
-			if err := setWinINetPerConnectionProxy(flags, "", ""); err != nil {
-				return err
-			}
 		}
 	} else {
 		k, err := registry.OpenKey(registry.USERS, strings.TrimSpace(userSID)+`\`+internetSettingsPath, registry.QUERY_VALUE|registry.SET_VALUE)
@@ -154,6 +181,7 @@ func IsActive() bool {
 type lanProxy struct {
 	flags  uintptr
 	server string
+	bypass string
 }
 
 // Only change the default LAN connection. The active VPN can have a different
@@ -173,6 +201,7 @@ func readLANProxy() (lanProxy, error) {
 	options := []internetPerConnectionOption{
 		{dwOption: internetPerConnectionFlagsUI},
 		{dwOption: internetPerConnectionProxyServer},
+		{dwOption: internetPerConnectionProxyBypass},
 	}
 	list := internetPerConnectionOptionList{
 		dwOptionCount: uint32(len(options)),
@@ -189,6 +218,10 @@ func readLANProxy() (lanProxy, error) {
 	// The option's value is a Win32 union. WinINet allocates returned strings.
 	if ptr := *(**uint16)(unsafe.Pointer(&options[1].value)); ptr != nil {
 		lan.server = strings.TrimSpace(windows.UTF16PtrToString(ptr))
+		globalFree.Call(uintptr(unsafe.Pointer(ptr)))
+	}
+	if ptr := *(**uint16)(unsafe.Pointer(&options[2].value)); ptr != nil {
+		lan.bypass = strings.TrimSpace(windows.UTF16PtrToString(ptr))
 		globalFree.Call(uintptr(unsafe.Pointer(ptr)))
 	}
 	return lan, nil

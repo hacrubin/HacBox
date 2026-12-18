@@ -315,6 +315,7 @@ type Server struct {
 	activeWinBridge          bool
 	activeWinBridgeEntries   []model.PerAppEntry
 	activeSysProxy           bool
+	activeSysProxyTarget     string
 	connectedSinceMs         int64
 	tunActive                bool
 	lastError                string
@@ -342,6 +343,7 @@ type Server struct {
 
 	statusEmitMu         sync.Mutex
 	lastEmittedStatusRev uint64
+	lastStatus           atomic.Pointer[model.CoreStatus]
 
 	trafficMu             sync.Mutex
 	historyResetGen       uint64
@@ -448,6 +450,9 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 		stopCh:              make(chan struct{}),
 	}
 	srv.stateRev.Store(1)
+	initialStatus := srv.currentStatus()
+	srv.lastStatus.Store(&initialStatus)
+	sysproxy.SetDataDir(dataDir)
 	st.SetOnMutate(func() {
 		srv.stateRev.Add(1)
 	})
@@ -686,6 +691,23 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
 			_ = cc.send(Response{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: "parse error"}})
 			continue
+		}
+		if req.Method == "core/probeStatus" {
+			var p struct {
+				Token string `json:"token"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if !s.requireAuth || p.Token == s.authToken || req.Token == s.authToken {
+				// Read-only status probe for login/startup stale-proxy recovery:
+				// never authenticates the client or cancels detached wake workers.
+				_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: s.probeStatusSnapshot()})
+				continue
+			}
+			_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32001, Message: "unauthorized"}})
+			if cc.closer != nil {
+				_ = cc.closer.Close()
+			}
+			return fmt.Errorf("unauthorized client")
 		}
 		if s.requireAuth && !cc.authed {
 			if req.Method == "auth" {
@@ -1594,7 +1616,41 @@ func (s *Server) commitStatusLocked() model.CoreStatus {
 		s.stateRev.CompareAndSwap(0, 1)
 	}
 	s.statusRev = s.stateRev.Add(1)
-	return s.currentStatus()
+	st := s.currentStatus()
+	s.lastStatus.Store(&st)
+	return st
+}
+
+func (s *Server) probeStatusSnapshot() map[string]any {
+	if s.opMu.TryLock() {
+		st := s.currentStatus()
+		var sysProxyEnabled bool
+		if s.store != nil {
+			sysProxyEnabled = s.store.Settings().SystemProxyEnabled
+		}
+		sysProxyActive := s.activeSysProxy
+		sysProxyTarget := s.activeSysProxyTarget
+		s.opMu.Unlock()
+		return map[string]any{
+			"state":              string(st.State),
+			"systemProxyEnabled": sysProxyEnabled,
+			"systemProxyActive":  sysProxyActive,
+			"systemProxyTarget":  sysProxyTarget,
+			"systemProxyWaiting": st.SystemProxyWaiting,
+			"opInProgress":       false,
+		}
+	}
+	stateStr := string(model.StateStarting)
+	waiting := false
+	if st := s.lastStatus.Load(); st != nil {
+		stateStr = string(st.State)
+		waiting = st.SystemProxyWaiting
+	}
+	return map[string]any{
+		"state":              stateStr,
+		"systemProxyWaiting": waiting,
+		"opInProgress":       true,
+	}
 }
 
 type statusFlushWaiter struct {
@@ -2154,9 +2210,15 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 
 	s.activeSysProxy = settings.SystemProxyEnabled
+	if settings.SystemProxyEnabled && settings.MixedPort > 0 {
+		s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
+	} else {
+		s.activeSysProxyTarget = ""
+	}
 	if settings.SystemProxyEnabled && !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings), s.userSID); err != nil {
 			s.activeSysProxy = false
+			s.activeSysProxyTarget = ""
 			warning := "system proxy enable warning: " + err.Error()
 			s.engine.LogHub().AppendSystem(3, warning)
 			controllerWarning = strings.TrimSpace(controllerWarning + "\n" + warning)
@@ -2240,6 +2302,7 @@ func (s *Server) stopCore() error {
 	}
 	if s.state == model.StateStopped {
 		s.activeSysProxy = false
+		s.activeSysProxyTarget = ""
 		var err error
 		if s.manageSysProxyInCore() {
 			err = s.sysProxyOps().disable(s.userSID)
@@ -2267,6 +2330,7 @@ func (s *Server) stopCore() error {
 	s.activeNativeDashReady = false
 	s.activeWinBridge = false
 	s.activeSysProxy = false
+	s.activeSysProxyTarget = ""
 	s.connectedSinceMs = 0
 	s.broadcastStatus(s.commitStatusLocked())
 	return err
@@ -3341,6 +3405,11 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 				err = errors.Join(err, rollbackErr)
 			} else if running {
 				s.activeSysProxy = updated.SystemProxyEnabled
+				if updated.SystemProxyEnabled && updated.MixedPort > 0 {
+					s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", updated.MixedPort)
+				} else {
+					s.activeSysProxyTarget = ""
+				}
 			}
 			st := s.commitStatusLocked()
 			s.opMu.Unlock()
@@ -5813,6 +5882,7 @@ func (s *Server) stopRunningCoreOnlyLocked() {
 	s.activeWinBridge = false
 	s.activeWinBridgeEntries = nil
 	s.activeSysProxy = false
+	s.activeSysProxyTarget = ""
 	s.activeProfileID = -1
 	s.activeProfile = ""
 	s.activeConfigJSON = ""

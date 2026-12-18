@@ -5,6 +5,7 @@ package sysproxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -85,6 +86,28 @@ func (s userProxyState) changedOwner(target string) bool {
 		(s.current != "" && s.current != target)
 }
 
+func ownedPreviousTarget(state userProxyState, existing *OwnershipRecord, target string) (string, bool) {
+	if state.pac {
+		return "", false
+	}
+	cur := ""
+	if state.lan.flags&proxyTypeProxy != 0 {
+		cur = state.lan.server
+	} else if state.enabled {
+		cur = state.server
+	}
+	if !isValidLoopbackTarget(cur) || cur == target || !existing.ownsEndpoint(cur) {
+		return "", false
+	}
+	if state.enabled && state.server != "" && state.server != cur {
+		return "", false
+	}
+	if state.current != "" && state.current != cur {
+		return "", false
+	}
+	return cur, true
+}
+
 // SyncUserProxy is only used in the interactive session. A wake can clear
 // WinINet without changing the running core's settings or mixed port.
 func SyncUserProxy(ctx context.Context, target string, bypass []string, clear bool) error {
@@ -102,7 +125,12 @@ func SyncUserProxy(ctx context.Context, target string, bypass []string, clear bo
 		}
 		conn.Close()
 	}
-	// Serialize the read and write with explicit changes from the stdio core.
+	// Serialize the read and write across processes (helper, RunOnce, stdio core).
+	unlock, err := activeOwnDriver.lockCrossProc(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	mu.Lock()
 	defer mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -111,27 +139,86 @@ func SyncUserProxy(ctx context.Context, target string, bypass []string, clear bo
 	if clear {
 		return clearLocked("", target)
 	}
-	state, err := readUserProxy()
+	state, err := activeOwnDriver.readUser()
 	if err != nil {
 		return err
 	}
+	existing, err := activeOwnDriver.loadRecord()
+	if err != nil {
+		return fmt.Errorf("read proxy ownership record during sync: %w", err)
+	}
 	if state.changedOwner(target) {
-		return ErrProxyChanged
+		// Allow guarded sync to migrate away from a dead previous loopback endpoint
+		// that HacBox's persisted ownership record explicitly proves HacBox owns (for
+		// example, retrying after a failed port switch or completing an interrupted
+		// port switch), while still refusing third-party proxies, PAC, VPN proxies,
+		// or any still-listening endpoint.
+		cur, ok := ownedPreviousTarget(state, existing, target)
+		if !ok || activeOwnDriver.probePortOpen(ctx, cur) {
+			return ErrProxyChanged
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Re-read Windows proxy state after the TCP probe (which can block up to
+		// 300ms) so an external proxy takeover, PAC activation, or VPN change that
+		// occurred during the probe is never overwritten.
+		latest, err := activeOwnDriver.readUser()
+		if err != nil {
+			return err
+		}
+		latestCur, latestOK := ownedPreviousTarget(latest, existing, target)
+		if !latestOK || latestCur != cur ||
+			latest.enabled != state.enabled ||
+			latest.lan.flags != state.lan.flags ||
+			latest.lan.server != state.lan.server ||
+			latest.server != state.server ||
+			latest.current != state.current ||
+			latest.lan.bypass != state.lan.bypass ||
+			latest.bypass != state.bypass {
+			return ErrProxyChanged
+		}
+		state = latest
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if state.matches(target) && state.bypass == strings.Join(bypass, ";") {
-		notifyWinINet()
+	bypassStr := strings.Join(bypass, ";")
+	priorLAN := state.lan
+	// If WinINet already has a manual proxy pointing to target, passive sync must not
+	// silently adopt or rewrite a pre-existing manual proxy without HacBox ownership proof.
+	if (state.enabled && state.server == target) || (priorLAN.flags&proxyTypeProxy != 0 && priorLAN.server == target) {
+		if !existing.ownsEndpoint(target) && activeServer != target {
+			return ErrProxyChanged
+		}
+	}
+	if state.matches(target) && state.bypass == bypassStr {
+		commit, _, err := prepareOwnershipWriteAheadLocked(priorLAN, target, bypassStr, true)
+		if err != nil {
+			return err
+		}
+		commit()
+		if activeOwnDriver.notifyWinINet != nil {
+			activeOwnDriver.notifyWinINet()
+		}
+		activeServer = target
 		return nil
 	}
-	flags := proxyTypeDirect | proxyTypeProxy | (state.lan.flags & proxyTypeAutoDetect)
-	if err := setWinINetPerConnectionProxy(flags, target, strings.Join(bypass, ";")); err != nil {
+	commit, rollback, err := prepareOwnershipWriteAheadLocked(priorLAN, target, bypassStr, true)
+	if err != nil {
 		return err
 	}
+	flags := proxyTypeDirect | proxyTypeProxy | (priorLAN.flags & proxyTypeAutoDetect)
+	if err := activeOwnDriver.applyWinINet(flags, target, bypassStr); err != nil {
+		rollback()
+		return err
+	}
+	commit()
 	activeServer = target
-	state, err = readUserProxy()
+	state, err = activeOwnDriver.readUser()
 	if err != nil {
+		// WinINet write succeeded while verification read failed; keep write-ahead
+		// ownership & RunOnce intact so cleanup/logon recovery remains guaranteed.
 		return err
 	}
 	if !state.matches(target) {

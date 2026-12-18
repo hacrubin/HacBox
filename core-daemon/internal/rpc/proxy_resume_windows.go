@@ -102,20 +102,47 @@ func (s *Server) syncBackgroundProxy(gen, epoch uint64, clear bool, syncProxy pr
 		s.opMu.Lock()
 		if ctx.Err() == nil && s.runtimeGen == gen && s.powerEpoch == epoch && s.state == model.StateStopped {
 			s.activeSysProxy = false
+			s.activeSysProxyTarget = ""
 		}
 		s.opMu.Unlock()
 	}
 	return err
 }
 
-// A detached service has no Electron shutdown hook. Use a separate, bounded
-// cleanup after canceling the wake worker and before the service exits.
+// beginShutdownProxyCleanupLocked evaluates shutdown cleanup independently of
+// detached wake recovery. Normal, tray, and CORE modes all need an opportunity
+// to clear the endpoint owned by this service before the listener shuts down.
+func (s *Server) beginShutdownProxyCleanupLocked() (context.Context, context.CancelFunc, string) {
+	if !s.activeSysProxy {
+		return nil, nil, ""
+	}
+	target := strings.TrimSpace(s.activeSysProxyTarget)
+	if target == "" {
+		settings := s.store.Settings()
+		if !settings.SystemProxyEnabled || settings.MixedPort <= 0 {
+			return nil, nil, ""
+		}
+		target = fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
+	}
+	s.clientsMu.Lock()
+	if s.proxyCancel != nil {
+		s.proxyCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	s.proxyCancel = cancel
+	s.clientsMu.Unlock()
+	return ctx, cancel, target
+}
+
+// Service shutdown must clean up any system proxy owned by this core instance
+// regardless of lightweight mode or whether Electron is still attached, because
+// Windows shutdown skips Electron's before-quit hook.
 func (s *Server) clearDetachedProxyOnShutdown() {
 	if s.manageSysProxyInCore() || s.store == nil {
 		return
 	}
 	s.opMu.Lock()
-	ctx, cancel, target, _ := s.beginBackgroundProxyLocked(true)
+	ctx, cancel, target := s.beginShutdownProxyCleanupLocked()
 	s.opMu.Unlock()
 	if ctx == nil {
 		return
@@ -123,7 +150,14 @@ func (s *Server) clearDetachedProxyOnShutdown() {
 	defer cancel()
 	if err := s.syncUserProxy(ctx, target, nil, true); err != nil {
 		s.logDiagnostic(3, "[sysproxy] service shutdown cleanup failed: "+err.Error())
+		return
 	}
+	s.opMu.Lock()
+	if s.activeSysProxyTarget == "" || s.activeSysProxyTarget == target {
+		s.activeSysProxy = false
+		s.activeSysProxyTarget = ""
+	}
+	s.opMu.Unlock()
 }
 
 func (s *Server) syncUserProxy(ctx context.Context, target string, extra []string, clear bool) error {
@@ -143,6 +177,9 @@ func (s *Server) syncUserProxy(ctx context.Context, target string, extra []strin
 		args = append(args, "--clear-sysproxy")
 	} else if len(extra) > 0 {
 		args = append(args, "--sysproxy-bypass", strings.Join(extra, ";"))
+	}
+	if strings.TrimSpace(s.dataDir) != "" {
+		args = append(args, "--data-dir", s.dataDir)
 	}
 	return runProxyHelper(ctx, token, args)
 }
