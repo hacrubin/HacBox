@@ -23,6 +23,7 @@ import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxySortMode
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import com.hacrubin.hacbox.data.model.ServiceMode
+import com.hacrubin.hacbox.data.model.TailscaleConfig
 import com.hacrubin.hacbox.data.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -47,6 +48,15 @@ class SettingsRepository(private val context: Context) {
         val NATIVE_API_PORT = intPreferencesKey("native_api_port")
         val NATIVE_API_SECRET = stringPreferencesKey("native_api_secret")
         val NATIVE_API_DASHBOARD = booleanPreferencesKey("native_api_dashboard")
+        val TAILSCALE_ENABLED = booleanPreferencesKey("tailscale_enabled")
+        val TAILSCALE_HOSTNAME = stringPreferencesKey("tailscale_hostname")
+        val TAILSCALE_CONTROL_URL = stringPreferencesKey("tailscale_control_url")
+        val TAILSCALE_AUTH_KEY = stringPreferencesKey("tailscale_auth_key")
+        val TAILSCALE_EPHEMERAL = booleanPreferencesKey("tailscale_ephemeral")
+        val TAILSCALE_ACCEPT_ROUTES = booleanPreferencesKey("tailscale_accept_routes")
+        val TAILSCALE_EXIT_NODE = stringPreferencesKey("tailscale_exit_node")
+        val TAILSCALE_EXIT_ALLOW_LAN = booleanPreferencesKey("tailscale_exit_allow_lan")
+        val TAILSCALE_DETOUR_MODE = stringPreferencesKey("tailscale_detour_mode")
         val APPEND_HTTP_PROXY = booleanPreferencesKey("append_http_proxy")
         val ALLOW_LAN = booleanPreferencesKey("allow_lan")
         val STRICT_ROUTE = booleanPreferencesKey("strict_route")
@@ -158,6 +168,21 @@ class SettingsRepository(private val context: Context) {
                     secret = controller[Keys.NATIVE_API_SECRET].orEmpty(),
                     dashboard = controller[Keys.NATIVE_API_DASHBOARD] ?: true,
                 ),
+            ),
+            tailscale = TailscaleConfig(
+                enabled = prefs[Keys.TAILSCALE_ENABLED] ?: false,
+                hostname = prefs[Keys.TAILSCALE_HOSTNAME].orEmpty(),
+                controlUrl = prefs[Keys.TAILSCALE_CONTROL_URL].orEmpty(),
+                authKey = controller[Keys.TAILSCALE_AUTH_KEY].orEmpty(),
+                ephemeral = prefs[Keys.TAILSCALE_EPHEMERAL] ?: false,
+                acceptRoutes = prefs[Keys.TAILSCALE_ACCEPT_ROUTES] ?: false,
+                exitNode = prefs[Keys.TAILSCALE_EXIT_NODE].orEmpty(),
+                exitNodeAllowLanAccess = prefs[Keys.TAILSCALE_EXIT_ALLOW_LAN] ?: false,
+                detourMode = if (prefs[Keys.TAILSCALE_DETOUR_MODE].equals("PROXY", ignoreCase = true)) {
+                    "PROXY"
+                } else {
+                    "DIRECT"
+                },
             ),
             appendHttpProxy = prefs[Keys.APPEND_HTTP_PROXY] ?: false,
             allowLan = prefs[Keys.ALLOW_LAN] ?: false,
@@ -288,7 +313,8 @@ class SettingsRepository(private val context: Context) {
         val previous = current()
         val updated = transform(previous)
         val controller = updated.externalController
-        if (controller != previous.externalController) {
+        val authKeyChanged = updated.tailscale.authKey.trim() != previous.tailscale.authKey.trim()
+        if (controller != previous.externalController || authKeyChanged) {
             controllerStore.edit { prefs ->
                 prefs[Keys.CONTROLLER_ENABLED] = controller.enabled
                 prefs[Keys.CONTROLLER_HOST] = controller.effectiveHost
@@ -299,10 +325,29 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.NATIVE_API_PORT] = controller.native.port
                 prefs[Keys.NATIVE_API_SECRET] = controller.native.secret
                 prefs[Keys.NATIVE_API_DASHBOARD] = controller.native.dashboard
+                prefs[Keys.TAILSCALE_AUTH_KEY] = updated.tailscale.authKey.trim()
             }
-            if (previous.copy(externalController = controller) == updated) return@withLock
+            if (previous.copy(
+                    externalController = controller,
+                    tailscale = previous.tailscale.copy(authKey = updated.tailscale.authKey.trim()),
+                ) == updated
+            ) {
+                return@withLock
+            }
         }
         context.hacBoxDataStore.edit { prefs ->
+            prefs[Keys.TAILSCALE_ENABLED] = updated.tailscale.enabled
+            prefs[Keys.TAILSCALE_HOSTNAME] = updated.tailscale.hostname.trim()
+            prefs[Keys.TAILSCALE_CONTROL_URL] = updated.tailscale.controlUrl.trim()
+            prefs[Keys.TAILSCALE_EPHEMERAL] = updated.tailscale.ephemeral
+            prefs[Keys.TAILSCALE_ACCEPT_ROUTES] = updated.tailscale.acceptRoutes
+            prefs[Keys.TAILSCALE_EXIT_NODE] = updated.tailscale.exitNode.trim()
+            prefs[Keys.TAILSCALE_EXIT_ALLOW_LAN] = updated.tailscale.exitNodeAllowLanAccess
+            prefs[Keys.TAILSCALE_DETOUR_MODE] = if (updated.tailscale.detourMode.equals("PROXY", ignoreCase = true)) {
+                "PROXY"
+            } else {
+                "DIRECT"
+            }
             prefs[Keys.OUTBOUND_MODE] = updated.outboundMode.name
             prefs[Keys.SERVICE_MODE] = updated.serviceMode.name
             prefs[Keys.MIXED_PORT] = updated.mixedPort

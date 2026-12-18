@@ -27,6 +27,11 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
 ): Result<String> = runCatching {
     ExternalControllerSettings.validateOverrideStructure(settings.overrideJson)
         ?.let { error(it) }
+    if (settings.tailscale.enabled || settings.tailscale.controlUrl.isNotBlank()) {
+        require(SingBoxConfigBuilder.isValidTailscaleControlUrl(settings.tailscale.controlUrl)) {
+            "Invalid Tailscale control URL: must be a valid http:// or https:// URL"
+        }
+    }
 
     val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
     val profile = if (isDirectMode) {

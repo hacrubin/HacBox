@@ -144,6 +144,7 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
     if (o === 'proxy') return { label: strings.outboundProxy, color: 'var(--hb-primary)' }
     if (o === 'block') return { label: strings.outboundBlock, color: 'var(--hb-red)' }
     if (o === 'direct') return { label: strings.outboundDirect, color: 'var(--hb-green)' }
+    if (o === 'tailscale') return { label: strings.tailscaleOutboundLabel, color: 'var(--hb-primary)' }
     if (ob.startsWith('pg:')) return { label: stripLabel(ob.slice(3)), color: 'var(--hb-primary)' }
     if (ob.startsWith('node:')) {
       const p = profiles.find((x) => x.id === Number(ob.slice(5)))
@@ -496,8 +497,29 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
               </div>
             </div>
 
-            {((showPolicyTargets && policyGroups.length > 0) || profiles.some((p) => p.protocol === 'CHAIN')) && (
+            {(settings?.tailscale?.enabled ||
+              editing.outbound.toLowerCase() === 'tailscale' ||
+              (showPolicyTargets && policyGroups.length > 0) ||
+              profiles.some((p) => p.protocol === 'CHAIN')) && (
               <div className="flex flex-wrap gap-1.5">
+                {(settings?.tailscale?.enabled || editing.outbound.toLowerCase() === 'tailscale') && (() => {
+                  const active = editing.outbound.toLowerCase() === 'tailscale'
+                  return (
+                    <button
+                      key="tailscale"
+                      type="button"
+                      onClick={() => setEditing({ ...editing, outbound: 'tailscale' })}
+                      className="px-2.5 py-1 rounded-[9px] text-[11.5px] cursor-pointer"
+                      style={{
+                        backgroundColor: active ? 'rgba(var(--hb-primary-rgb), 0.15)' : 'var(--hb-block)',
+                        color: active ? 'var(--hb-primary)' : 'var(--hb-text-muted)',
+                        fontWeight: active ? 600 : 500
+                      }}
+                    >
+                      {strings.tailscaleOutboundLabel}
+                    </button>
+                  )
+                })()}
                 {(showPolicyTargets ? policyGroups : []).map((pg) => {
                   const ref = `pg:${pg.tag}`
                   const active = editing.outbound === ref || editing.outbound === pg.tag

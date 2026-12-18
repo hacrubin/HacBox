@@ -14,6 +14,7 @@ import { ProxiesPage } from '@/pages/ProxiesPage'
 import { RoutingPage } from '@/pages/RoutingPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { SingBoxDashboardPage } from '@/pages/SingBoxDashboardPage'
+import { TailscalePage } from '@/pages/TailscalePage'
 import { ToolsPage } from '@/pages/ToolsPage'
 import { TrafficStatsPage } from '@/pages/TrafficStatsPage'
 import { UpdatePage } from '@/pages/UpdatePage'
@@ -177,6 +178,7 @@ export default function App(): React.ReactElement {
     if (subPage === 'win_bridge') return <WinBridgePage />
     if (subPage === 'app_proxy') return <AppProxyPage />
     if (subPage === 'routing') return <RoutingPage />
+    if (subPage === 'tailscale') return <TailscalePage />
     if (subPage === 'traffic_stats') return <TrafficStatsPage />
     if (subPage === 'connections') return <ConnectionsPage />
     if (subPage === 'logs') return <LogsPage />

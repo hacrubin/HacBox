@@ -173,6 +173,7 @@ fun RuleEditorScreen(
             t.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
             t.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
             t.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
+            t.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
             t.startsWith("pg:") -> stripLeadingGroupEmoji(t.removePrefix("pg:"), stripEmojis)
             t.startsWith("node:") -> {
                 val pid = t.removePrefix("node:").toLongOrNull()
@@ -284,6 +285,15 @@ fun RuleEditorScreen(
                                             onClick = { outbound = "block" },
                                         ),
                                     )
+                                    if (settings.tailscale.enabled || outbound.equals("tailscale", true)) {
+                                        add(
+                                            PrismMenuAction(
+                                                title = strings.tailscaleOutboundLabel,
+                                                selected = outbound.equals("tailscale", true),
+                                                onClick = { outbound = "tailscale" },
+                                            ),
+                                        )
+                                    }
                                     policyGroups.forEach { pg ->
                                         val ref = "pg:${pg.tag}"
                                         add(

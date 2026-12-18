@@ -86,6 +86,10 @@ enum class HacGlyph {
     Filter,
     Reset,
     BarChart,
+    Export,
+    Deduplicate,
+    Tailscale,
+    Logout,
 }
 
 @Composable
@@ -560,9 +564,20 @@ private fun DrawScope.drawGlyph(
         }
 
         HacGlyph.Sort -> {
-            drawLine(tint, Offset(4.5f * u, 7.2f * u), Offset(19.5f * u, 7.2f * u), 2.2f * u, StrokeCap.Round)
-            drawLine(tint, Offset(7.2f * u, 12.0f * u), Offset(16.8f * u, 12.0f * u), 2.2f * u, StrokeCap.Round)
-            drawLine(tint, Offset(10.0f * u, 16.8f * u), Offset(14.0f * u, 16.8f * u), 2.2f * u, StrokeCap.Round)
+            // Dual vertical up/down arrows for clear sort affordance
+            val sw = stroke.width
+            drawLine(tint, Offset(8.2f * u, 18.2f * u), Offset(8.2f * u, 5.8f * u), sw, StrokeCap.Round)
+            drawPath(Path().apply {
+                moveTo(5.0f * u, 9.0f * u)
+                lineTo(8.2f * u, 5.8f * u)
+                lineTo(11.4f * u, 9.0f * u)
+            }, tint, style = stroke)
+            drawLine(tint, Offset(15.8f * u, 5.8f * u), Offset(15.8f * u, 18.2f * u), sw, StrokeCap.Round)
+            drawPath(Path().apply {
+                moveTo(12.6f * u, 15.0f * u)
+                lineTo(15.8f * u, 18.2f * u)
+                lineTo(19.0f * u, 15.0f * u)
+            }, tint, style = stroke)
         }
 
         HacGlyph.Code -> {
@@ -847,6 +862,79 @@ private fun DrawScope.drawGlyph(
             rRect(4.2f, 12.6f, 3.8f, 7.6f, 1.9f, filled)
             rRect(10.1f, 4.2f, 3.8f, 16.0f, 1.9f, filled)
             rRect(16.0f, 8.8f, 3.8f, 11.4f, 1.9f, filled)
+        }
+
+        HacGlyph.Export -> {
+            val sw = stroke.width
+            drawLine(tint, Offset(12.0f * u, 14.5f * u), Offset(12.0f * u, 4.6f * u), sw, StrokeCap.Round)
+            drawPath(Path().apply {
+                moveTo(8.2f * u, 8.4f * u)
+                lineTo(12.0f * u, 4.6f * u)
+                lineTo(15.8f * u, 8.4f * u)
+            }, tint, style = stroke)
+            drawPath(Path().apply {
+                moveTo(5.0f * u, 13.8f * u)
+                lineTo(5.0f * u, 16.8f * u)
+                cubicTo(5.0f * u, 18.4f * u, 6.1f * u, 19.5f * u, 7.7f * u, 19.5f * u)
+                lineTo(16.3f * u, 19.5f * u)
+                cubicTo(17.9f * u, 19.5f * u, 19.0f * u, 18.4f * u, 19.0f * u, 16.8f * u)
+                lineTo(19.0f * u, 13.8f * u)
+            }, tint, style = stroke)
+        }
+
+        HacGlyph.Deduplicate -> {
+            val sw = stroke.width
+            drawPath(Path().apply {
+                moveTo(8.5f * u, 7.4f * u)
+                lineTo(8.5f * u, 5.9f * u)
+                cubicTo(8.5f * u, 4.7f * u, 9.4f * u, 3.8f * u, 10.6f * u, 3.8f * u)
+                lineTo(18.1f * u, 3.8f * u)
+                cubicTo(19.3f * u, 3.8f * u, 20.2f * u, 4.7f * u, 20.2f * u, 5.9f * u)
+                lineTo(20.2f * u, 13.4f * u)
+                cubicTo(20.2f * u, 14.6f * u, 19.3f * u, 15.5f * u, 18.1f * u, 15.5f * u)
+                lineTo(16.6f * u, 15.5f * u)
+            }, tint.copy(alpha = 0.65f), style = stroke)
+            rRect(3.8f, 8.5f, 11.7f, 11.7f, 2.8f, filled)
+            drawLine(
+                color = if (filled) Color.White else tint,
+                start = Offset(7.2f * u, 14.35f * u),
+                end = Offset(12.1f * u, 14.35f * u),
+                strokeWidth = sw,
+                cap = StrokeCap.Round,
+            )
+        }
+
+        HacGlyph.Tailscale -> {
+            val dimTint = tint.copy(alpha = 0.28f)
+            val rDim = 2.0f * u
+            val rSolid = 2.1f * u
+            drawCircle(dimTint, rDim, Offset(6.2f * u, 6.2f * u))
+            drawCircle(dimTint, rDim, Offset(12.0f * u, 6.2f * u))
+            drawCircle(dimTint, rDim, Offset(17.8f * u, 6.2f * u))
+            drawCircle(tint, rSolid, Offset(6.2f * u, 12.0f * u))
+            drawCircle(tint, rSolid, Offset(12.0f * u, 12.0f * u))
+            drawCircle(tint, rSolid, Offset(17.8f * u, 12.0f * u))
+            drawCircle(dimTint, rDim, Offset(6.2f * u, 17.8f * u))
+            drawCircle(tint, rSolid, Offset(12.0f * u, 17.8f * u))
+            drawCircle(dimTint, rDim, Offset(17.8f * u, 17.8f * u))
+        }
+
+        HacGlyph.Logout -> {
+            val sw = stroke.width
+            drawPath(Path().apply {
+                moveTo(10.2f * u, 4.6f * u)
+                lineTo(6.8f * u, 4.6f * u)
+                cubicTo(5.4f * u, 4.6f * u, 4.4f * u, 5.6f * u, 4.4f * u, 7.0f * u)
+                lineTo(4.4f * u, 17.0f * u)
+                cubicTo(4.4f * u, 18.4f * u, 5.4f * u, 19.4f * u, 6.8f * u, 19.4f * u)
+                lineTo(10.2f * u, 19.4f * u)
+            }, tint, style = stroke)
+            drawLine(tint, Offset(10.4f * u, 12.0f * u), Offset(19.6f * u, 12.0f * u), sw, StrokeCap.Round)
+            drawPath(Path().apply {
+                moveTo(16.0f * u, 8.4f * u)
+                lineTo(19.6f * u, 12.0f * u)
+                lineTo(16.0f * u, 15.6f * u)
+            }, tint, style = stroke)
         }
     }
 }

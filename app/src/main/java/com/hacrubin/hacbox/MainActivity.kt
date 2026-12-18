@@ -950,9 +950,13 @@ private fun HacBoxRoot(
                                         onImportClipboard = ::importClipboard,
                                         onScanQrCode = ::openQrScanner,
                                         onCopyShareLink = { profile ->
-                                            val cfg = app.repository.decodeConfig(profile)
-                                            val link = ShareLinkParser.exportLink(profile.name, cfg)
-                                            copyToClipboard(profile.name, link)
+                                            val cfg = app.repository.decodeConfigOrNull(profile)
+                                            val link = cfg?.let { ShareLinkParser.exportLink(profile.name, it).trim() }.orEmpty()
+                                            if (link.isEmpty()) {
+                                                scope.launch { snackbarHostState.showSnackbar(strings.exportNoNodes) }
+                                            } else {
+                                                copyToClipboard(profile.name, link)
+                                            }
                                         },
                                         onDeleteProfile = { profile ->
                                             scope.launch { app.repository.deleteProfile(profile) }
@@ -962,6 +966,27 @@ private fun HacBoxRoot(
                                                 app.settingsRepository.update {
                                                     it.copy(proxyGridColumns = if (it.proxyGridColumns == 2) 1 else 2)
                                                 }
+                                            }
+                                        },
+                                        onExportAllNodes = { gid ->
+                                            scope.launch {
+                                                val res = app.repository.exportGroupShareLinks(gid)
+                                                if (res.exported <= 0 || res.links.isBlank()) {
+                                                    snackbarHostState.showSnackbar(strings.exportNoNodes)
+                                                } else {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("HacBox Nodes", res.links))
+                                                    snackbarHostState.showSnackbar(strings.exportedAllNodes(res.exported, res.skipped))
+                                                }
+                                            }
+                                        },
+                                        onDeduplicateNodes = { gid ->
+                                            scope.launch {
+                                                val res = app.repository.deduplicateGroupProfiles(gid)
+                                                if (res.removed > 0 && res.needsReload) {
+                                                    app.coreController.reloadIfRunning(context)
+                                                }
+                                                snackbarHostState.showSnackbar(strings.deduplicatedNodes(res.removed))
                                             }
                                         },
                                         onClearLatencies = { gid ->
@@ -1163,6 +1188,7 @@ private fun HacBoxRoot(
                                         settings = settings,
                                         coreState = coreStateRoot,
                                         activeControllerStatus = activeControllerStatusRoot,
+                                        tailscaleStatus = app.coreController.tailscaleStatus.collectAsStateWithLifecycle().value,
                                         coreVersion = app.coreController.coreVersion,
                                         hasAppUpdate = updateSnapshotRoot.result?.app?.let { info ->
                                             isAppUpdateAvailable(
@@ -1187,6 +1213,7 @@ private fun HacBoxRoot(
                                         onOpenRouting = { navigateSingleTop("routing") },
                                         onOpenRuleSets = { navigateSingleTop("rule_sets") },
                                         onOpenAppProxy = { navigateSingleTop("app_proxy") },
+                                        onOpenTailscale = { navigateSingleTop("tailscale") },
                                         onOpenSettings = { navigateSingleTop("settings") },
                                         onOpenCloudSync = { navigateSingleTop("cloud_sync") },
                                         onOpenAppUpdates = { navigateSingleTop("updates/app") },
@@ -1319,6 +1346,63 @@ private fun HacBoxRoot(
                                 onLaunchIsolatedDashboard = {
                                     navController.popBackStack()
                                     launchIsolatedSingBoxDashboard()
+                                },
+                                onBack = { navController.popBackStack() },
+                            )
+                        }
+                    }
+
+                    composable("tailscale") { entry ->
+                        PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
+                            com.hacrubin.hacbox.ui.screens.TailscaleScreen(
+                                settings = settings,
+                                coreState = coreStateRoot,
+                                tailscaleStatusFlow = app.coreController.tailscaleStatus,
+                                onRefreshStatus = { app.coreController.refreshTailscaleStatus() },
+                                onSaveTailscaleConfig = { transformTs, reloadIfRunning ->
+                                    val liveSettings = app.repository.settings.current()
+                                    val nextTs = transformTs(liveSettings.tailscale)
+                                    val candidate = liveSettings.copy(tailscale = nextTs)
+                                    val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
+                                        app.coreController.coreState.value == CoreState.STARTING
+                                    if (nextTs.enabled || nextTs.controlUrl.isNotBlank() || (isRunning && reloadIfRunning)) {
+                                        val check = app.repository.validateCandidateConfig(context, candidate)
+                                        if (check.isFailure) {
+                                            return@TailscaleScreen check.map { }
+                                        }
+                                    }
+                                    if (isRunning && reloadIfRunning) {
+                                        val outcome = app.coreController.updateSettingsAndAwaitReload(context) {
+                                            it.copy(tailscale = transformTs(it.tailscale))
+                                        }
+                                        if (outcome == com.hacrubin.hacbox.data.model.ControllerApplyOutcome.DEGRADED_OR_FAILED) {
+                                            Result.failure(
+                                                IllegalStateException(
+                                                    app.coreController.lastError.value?.takeIf { it.isNotBlank() }
+                                                        ?: strings.tailscaleFailed,
+                                                ),
+                                            )
+                                        } else {
+                                            Result.success(Unit)
+                                        }
+                                    } else {
+                                        app.coreController.updateSettingsSync {
+                                            it.copy(tailscale = transformTs(it.tailscale))
+                                        }
+                                        Result.success(Unit)
+                                    }
+                                },
+                                onSetExitNode = { stableId, exitNodeVal ->
+                                    app.coreController.setTailscaleExitNode(stableId, exitNodeVal)
+                                },
+                                onPingPeer = { peerIp ->
+                                    app.coreController.pingTailscalePeer(peerIp)
+                                },
+                                onLogout = {
+                                    app.coreController.logoutTailscale()
+                                },
+                                onShowMessage = { msg ->
+                                    scope.launch { snackbarHostState.showSnackbar(msg) }
                                 },
                                 onBack = { navController.popBackStack() },
                             )

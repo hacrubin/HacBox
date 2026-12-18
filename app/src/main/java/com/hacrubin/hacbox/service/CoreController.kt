@@ -31,6 +31,7 @@ import com.hacrubin.hacbox.data.repo.validateCandidateConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -172,15 +173,22 @@ class CoreController(
     private val networkEventDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val settingsWriteMutex = Mutex()
     private val settingsCommitSeq = AtomicLong(0L)
+    private val tailscaleAuthEpoch = AtomicLong(0L)
+    private val tailscaleExitEpoch = AtomicLong(0L)
     internal val pendingPolicyTemplate = PendingPolicyTemplate()
 
     internal fun currentSettingsRevision(): Long = settingsCommitSeq.get()
+    internal fun currentTailscaleAuthEpoch(): Long = tailscaleAuthEpoch.get()
+    internal fun currentTailscaleExitEpoch(): Long = tailscaleExitEpoch.get()
 
     private val _coreState = MutableStateFlow(CoreState.STOPPED)
     val coreState: StateFlow<CoreState> = _coreState.asStateFlow()
 
     private val _activeControllerStatus = MutableStateFlow(ActiveControllerStatus())
     val activeControllerStatus: StateFlow<ActiveControllerStatus> = _activeControllerStatus.asStateFlow()
+
+    private val _tailscaleStatus = MutableStateFlow(com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot())
+    val tailscaleStatus: StateFlow<com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot> = _tailscaleStatus.asStateFlow()
 
     internal data class AppliedNativeController(
         val active: Boolean = false,
@@ -647,6 +655,15 @@ class CoreController(
             settingsWriteMutex.withLock {
                 reloadIfRunning(appCtx)
             }
+        }
+    }
+
+    suspend fun updateSettingsSync(
+        transform: (com.hacrubin.hacbox.data.model.AppSettings) -> com.hacrubin.hacbox.data.model.AppSettings,
+    ) {
+        settingsWriteMutex.withLock {
+            repository.settings.update(transform)
+            settingsCommitSeq.incrementAndGet()
         }
     }
 
@@ -1496,7 +1513,11 @@ class CoreController(
         context: Context,
         overrideJson: String,
     ): Result<String> {
-        val candidate = repository.settings.current().copy(overrideJson = overrideJson)
+        val cur = repository.settings.current()
+        val candidate = cur.copy(
+            overrideJson = overrideJson,
+            tailscale = cur.tailscale.copy(authKey = ""),
+        )
         return validateAndBuildCandidateConfig(context, candidate, requireNodeForPreview = true)
     }
 
@@ -2074,7 +2095,61 @@ class CoreController(
         _connectedSinceMs.value = System.currentTimeMillis()
         _lastError.value = null
         recordLocalLog(4, "HacBox started with profile: $profileName")
+        refreshTailscaleStatus()
         refreshEgressIp(force = false, delayMs = 80L, evictPools = true)
+    }
+
+    fun refreshTailscaleStatus() {
+        scope.launch {
+            _tailscaleStatus.value = CoreBridge.getTailscaleStatus()
+        }
+    }
+
+    suspend fun setTailscaleExitNode(stableId: String, exitNodeValue: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val status = CoreBridge.getTailscaleStatus()
+            if (status.running && status.endpointActive) {
+                val live = CoreBridge.setTailscaleExitNode(stableId)
+                if (live.isFailure) return@withContext live
+            }
+            val persistedValue = if (stableId.isBlank()) "" else exitNodeValue.trim()
+            withContext(NonCancellable) {
+                tailscaleExitEpoch.incrementAndGet()
+                settingsWriteMutex.withLock {
+                    repository.settings.update { cur ->
+                        cur.copy(tailscale = cur.tailscale.copy(exitNode = persistedValue))
+                    }
+                    settingsCommitSeq.incrementAndGet()
+                }
+                HacBoxVpnService.notifyTailscaleExitNodeChanged(persistedValue)
+                _tailscaleStatus.value = CoreBridge.getTailscaleStatus()
+            }
+            Result.success(Unit)
+        }
+
+    suspend fun pingTailscalePeer(
+        peerIp: String,
+        timeoutMs: Int = 8000,
+    ): Result<com.hacrubin.hacbox.data.model.TailscalePingResult> = withContext(Dispatchers.IO) {
+        CoreBridge.pingTailscalePeer(peerIp, timeoutMs)
+    }
+
+    suspend fun logoutTailscale(): Result<Unit> = withContext(Dispatchers.IO) {
+        val res = CoreBridge.logoutTailscale()
+        if (res.isFailure) return@withContext res
+        withContext(NonCancellable) {
+            tailscaleAuthEpoch.incrementAndGet()
+            tailscaleExitEpoch.incrementAndGet()
+            settingsWriteMutex.withLock {
+                repository.settings.update { cur ->
+                    cur.copy(tailscale = cur.tailscale.copy(authKey = "", exitNode = ""))
+                }
+                settingsCommitSeq.incrementAndGet()
+            }
+            HacBoxVpnService.notifyTailscaleLoggedOut()
+            _tailscaleStatus.value = CoreBridge.getTailscaleStatus()
+        }
+        Result.success(Unit)
     }
 
     internal fun onReloadRejected(
@@ -2115,6 +2190,7 @@ class CoreController(
         val wasAlreadyStopped = _coreState.value == CoreState.STOPPED
         _appliedNativeController.value = AppliedNativeController()
         _activeControllerStatus.value = ActiveControllerStatus()
+        _tailscaleStatus.value = com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot()
         _coreState.value = CoreState.STOPPED
         _activeProfileName.value = ""
         _connectedSinceMs.value = 0L

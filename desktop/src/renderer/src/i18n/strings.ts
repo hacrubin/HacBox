@@ -113,6 +113,11 @@ export interface DesktopStrings {
   columnsCycleTip: (cur: number, next: number, max: number) => string
   columnsSingleOnlyTip: string
   clearTestResults: string
+  exportAllNodes: string
+  exportedAllNodes: (exported: number, skipped: number) => string
+  exportNoNodes: string
+  deduplicateNodes: string
+  deduplicatedNodes: (n: number) => string
   deleteTimedOutNodes: string
   deletedTimedOut: (n: number) => string
   noNodesYet: string
@@ -535,6 +540,78 @@ export interface DesktopStrings {
   trafficFilterMinTitle: string
   trafficFilterUnlimited: string
   trafficFilterCustomValue: string
+  // Tailscale
+  tailscaleTitle: string
+  tailscaleTabStatus: string
+  tailscaleTabSettings: string
+  tailscaleOff: string
+  tailscaleIdle: string
+  tailscaleConnecting: string
+  tailscaleNeedsLogin: string
+  tailscaleNeedsApproval: string
+  tailscaleConnected: string
+  tailscaleFailed: string
+  tailscaleEnableBtn: string
+  tailscaleEnableLabel: string
+  tailscaleEnableHint: string
+  tailscaleStartHint: string
+  tailscaleConnectingDesc: string
+  tailscaleSignInTitle: string
+  tailscaleSignInDesc: string
+  tailscaleOpenBrowserLogin: string
+  tailscaleCopyLoginLink: string
+  tailscaleApprovalTitle: string
+  tailscaleApprovalDesc: string
+  tailscaleFailedHint: string
+  tailscaleNotLoadedInConfig: string
+  tailscaleNotLoadedDesc: string
+  tailscaleTunOffNote: string
+  tailscaleSubnetBypassNote: string
+  tailscaleExitNodeLabel: string
+  tailscaleExitNodeNone: string
+  tailscaleExitNodeNoneAvailable: string
+  tailscaleExitNodeNote: string
+  tailscaleSavedExitLabel: (name: string) => string
+  tailscaleCurrentExitBadge: string
+  tailscaleExitOptionBadge: string
+  tailscaleThisDevice: string
+  tailscaleDeviceName: string
+  tailscaleMagicDnsLabel: string
+  tailscaleDevicesSection: string
+  tailscaleOnlineSection: (n: number) => string
+  tailscaleOfflineSection: (n: number) => string
+  tailscaleNoPeers: string
+  tailscalePeerDetailTitle: string
+  tailscalePeerOsLabel: string
+  tailscalePeerLastSeenLabel: string
+  tailscalePeerKeyExpiryLabel: string
+  tailscalePingBtn: string
+  tailscalePinging: string
+  tailscalePingDirect: (ms: number) => string
+  tailscalePingRelayed: (via: string, ms: number) => string
+  tailscaleDetourSection: string
+  tailscaleDetourDirect: string
+  tailscaleDetourProxy: string
+  tailscaleDetourNote: string
+  tailscaleHostnameLabel: string
+  tailscaleHostnameHint: string
+  tailscaleEphemeralLabel: string
+  tailscaleRoutingSection: string
+  tailscaleAcceptRoutesLabel: string
+  tailscaleExitLanLabel: string
+  tailscaleSignInSection: string
+  tailscaleControlUrlLabel: string
+  tailscaleControlUrlHint: string
+  tailscaleControlUrlInvalid: string
+  tailscaleAuthKeyLabel: string
+  tailscaleAuthKeyHint: string
+  tailscaleSaveSettings: string
+  tailscaleSettingsSaved: string
+  tailscaleSignOutBtn: string
+  tailscaleSignOutTitle: string
+  tailscaleSignOutHint: string
+  tailscaleSignOutDone: string
+  tailscaleOutboundLabel: string
 }
 
 const PRESET_ZH_CN: Record<string, string> = {
@@ -667,6 +744,14 @@ const ZH_CN: DesktopStrings = {
   columnsCycleTip: (cur, next, max) => `当前 ${cur} 列，点击切换为 ${next} 列（最多 ${max} 列）`,
   columnsSingleOnlyTip: '当前窗口宽度仅支持单列显示，拉宽窗口可切换多列',
   clearTestResults: '清除测速',
+  exportAllNodes: '导出本组节点',
+  exportedAllNodes: (exported, skipped) =>
+    skipped > 0
+      ? `已导出 ${exported} 个节点链接到剪贴板（跳过 ${skipped} 个不支持导出的节点）`
+      : `已导出 ${exported} 个节点链接到剪贴板`,
+  exportNoNodes: '当前分组没有可导出的节点',
+  deduplicateNodes: '删除重复节点',
+  deduplicatedNodes: (n) => (n > 0 ? `已删除 ${n} 个重复节点` : '没有重复节点'),
   deleteTimedOutNodes: '清理超时',
   deletedTimedOut: (n) => (n > 0 ? `已清理 ${n} 个超时节点` : '没有超时节点'),
   noNodesYet: '暂无节点',
@@ -1082,7 +1167,78 @@ const ZH_CN: DesktopStrings = {
   trafficFilterDirect: '统计直连流量',
   trafficFilterMinTitle: '隐藏小流量',
   trafficFilterUnlimited: '不限',
-  trafficFilterCustomValue: '自定义阈值'
+  trafficFilterCustomValue: '自定义阈值',
+  tailscaleTitle: 'Tailscale',
+  tailscaleTabStatus: '状态与设备',
+  tailscaleTabSettings: '设置',
+  tailscaleOff: '未开启',
+  tailscaleIdle: '启动后连接',
+  tailscaleConnecting: '连接中',
+  tailscaleNeedsLogin: '需要登录',
+  tailscaleNeedsApproval: '等待批准',
+  tailscaleConnected: '已连接',
+  tailscaleFailed: '连接失败',
+  tailscaleEnableBtn: '启用 Tailscale',
+  tailscaleEnableLabel: '启用 Tailscale',
+  tailscaleEnableHint: '启用后可直连同一 Tailnet 内的设备，支持 MagicDNS、子网路由与出口节点。',
+  tailscaleStartHint: '启动核心代理服务后，Tailscale 会自动连接。',
+  tailscaleConnectingDesc: '正在向控制服务器获取网络信息。',
+  tailscaleSignInTitle: '需要登录 Tailscale',
+  tailscaleSignInDesc: '在浏览器中完成授权后，本机将自动加入网络。',
+  tailscaleOpenBrowserLogin: '使用浏览器登录',
+  tailscaleCopyLoginLink: '复制登录链接',
+  tailscaleApprovalTitle: '等待管理员批准',
+  tailscaleApprovalDesc: '已完成登录，管理员在控制台批准此设备后将自动连接。',
+  tailscaleFailedHint: '请检查网络连接、前置代理或控制服务器地址。',
+  tailscaleNotLoadedInConfig: '当前配置未加载',
+  tailscaleNotLoadedDesc: '当前运行配置（如完整自定义 JSON）未包含 Tailscale 端点。',
+  tailscaleTunOffNote: '未开启 TUN 时，仅经由本地代理的应用可访问 Tailscale 网络。',
+  tailscaleSubnetBypassNote: '开启「绕过局域网」时，10.0.0.0/8 和 192.168.0.0/16 内的子网路由不经过 TUN。',
+  tailscaleExitNodeLabel: '出口节点',
+  tailscaleExitNodeNone: '不使用',
+  tailscaleExitNodeNoneAvailable: '无可用出口设备',
+  tailscaleExitNodeNote: '出口节点用于路由规则中指向 Tailscale 的流量。',
+  tailscaleSavedExitLabel: (name) => `已保存的出口节点：${name}`,
+  tailscaleCurrentExitBadge: '当前出口',
+  tailscaleExitOptionBadge: '可作出口',
+  tailscaleThisDevice: '本机',
+  tailscaleDeviceName: '设备名称',
+  tailscaleMagicDnsLabel: 'MagicDNS 域名',
+  tailscaleDevicesSection: '网络设备',
+  tailscaleOnlineSection: (n) => `在线设备 (${n})`,
+  tailscaleOfflineSection: (n) => `离线设备 (${n})`,
+  tailscaleNoPeers: '当前网络暂无其他设备',
+  tailscalePeerDetailTitle: '设备详情',
+  tailscalePeerOsLabel: '系统',
+  tailscalePeerLastSeenLabel: '上次在线',
+  tailscalePeerKeyExpiryLabel: '密钥过期',
+  tailscalePingBtn: '延迟测试',
+  tailscalePinging: '测试中…',
+  tailscalePingDirect: (ms) => `直连 ${ms} ms`,
+  tailscalePingRelayed: (via, ms) => (via ? `经 ${via} 中继 ${ms} ms` : `中继 ${ms} ms`),
+  tailscaleDetourSection: '前置代理',
+  tailscaleDetourDirect: '直连',
+  tailscaleDetourProxy: '跟随当前代理',
+  tailscaleDetourNote: '仅影响 Tailscale 控制面与 DERP 中继通信；受限网络环境下建议选择「跟随当前代理」。',
+  tailscaleHostnameLabel: '设备主机名',
+  tailscaleHostnameHint: '留空则自动使用本机系统主机名',
+  tailscaleEphemeralLabel: '临时设备',
+  tailscaleRoutingSection: '路由',
+  tailscaleAcceptRoutesLabel: '接受子网路由',
+  tailscaleExitLanLabel: '使用出口节点时允许访问局域网',
+  tailscaleSignInSection: '登录与服务器',
+  tailscaleControlUrlLabel: '控制服务器',
+  tailscaleControlUrlHint: '留空使用 Tailscale 官方服务器，或填写自建 Headscale 地址',
+  tailscaleControlUrlInvalid: '控制服务器地址必须为有效的 http:// 或 https:// 链接',
+  tailscaleAuthKeyLabel: '认证密钥 (Auth Key)',
+  tailscaleAuthKeyHint: '可选，仅保存在本机且不参与云同步；留空时使用浏览器登录',
+  tailscaleSaveSettings: '保存设置',
+  tailscaleSettingsSaved: 'Tailscale 设置已保存',
+  tailscaleSignOutBtn: '退出登录',
+  tailscaleSignOutTitle: '退出 Tailscale 登录？',
+  tailscaleSignOutHint: '退出后本机将离开当前 Tailnet，并清除本机认证密钥，需重新登录才能连接。',
+  tailscaleSignOutDone: '已退出 Tailscale 登录',
+  tailscaleOutboundLabel: 'Tailscale'
 }
 
 const ZH_TW: DesktopStrings = {
@@ -1449,6 +1605,14 @@ const EN: DesktopStrings = {
   columnsCycleTip: (cur, next, max) => `${cur} Cols, click for ${next} (max ${max})`,
   columnsSingleOnlyTip: 'Current window width fits 1 column; widen window for multi-column',
   clearTestResults: 'Clear Tests',
+  exportAllNodes: 'Export Group Nodes',
+  exportedAllNodes: (exported, skipped) =>
+    skipped > 0
+      ? `Copied ${exported} node link(s) (${skipped} unsupported skipped)`
+      : `Copied ${exported} node link(s) to clipboard`,
+  exportNoNodes: 'No exportable nodes in this group',
+  deduplicateNodes: 'Remove Duplicates',
+  deduplicatedNodes: (n) => (n > 0 ? `Removed ${n} duplicate node(s)` : 'No duplicate nodes'),
   deleteTimedOutNodes: 'Prune Timeouts',
   deletedTimedOut: (n) => (n > 0 ? `Removed ${n} timed-out node(s)` : 'No timed-out nodes'),
   noNodesYet: 'No Proxy Nodes Yet',
@@ -1864,7 +2028,78 @@ const EN: DesktopStrings = {
   trafficFilterDirect: 'Include Direct',
   trafficFilterMinTitle: 'Hide Below',
   trafficFilterUnlimited: 'No limit',
-  trafficFilterCustomValue: 'Custom threshold'
+  trafficFilterCustomValue: 'Custom threshold',
+  tailscaleTitle: 'Tailscale',
+  tailscaleTabStatus: 'Status & Devices',
+  tailscaleTabSettings: 'Settings',
+  tailscaleOff: 'Off',
+  tailscaleIdle: 'On Start',
+  tailscaleConnecting: 'Connecting',
+  tailscaleNeedsLogin: 'Sign-In Required',
+  tailscaleNeedsApproval: 'Pending Approval',
+  tailscaleConnected: 'Connected',
+  tailscaleFailed: 'Failed',
+  tailscaleEnableBtn: 'Enable Tailscale',
+  tailscaleEnableLabel: 'Enable Tailscale',
+  tailscaleEnableHint: 'Connect directly to devices in your tailnet with MagicDNS, subnet routes, and exit nodes.',
+  tailscaleStartHint: 'Tailscale connects automatically once the proxy core is running.',
+  tailscaleConnectingDesc: 'Fetching network map from the coordination server.',
+  tailscaleSignInTitle: 'Sign in to Tailscale',
+  tailscaleSignInDesc: 'Complete sign-in in your browser and this device will connect automatically.',
+  tailscaleOpenBrowserLogin: 'Sign in via Browser',
+  tailscaleCopyLoginLink: 'Copy Sign-In Link',
+  tailscaleApprovalTitle: 'Waiting for Approval',
+  tailscaleApprovalDesc: 'Signed in. This device will connect once approved in your admin console.',
+  tailscaleFailedHint: 'Check your network connection, detour proxy, or custom control server URL.',
+  tailscaleNotLoadedInConfig: 'Not loaded in current config',
+  tailscaleNotLoadedDesc: 'The active runtime config (such as a full custom JSON) does not include a Tailscale endpoint.',
+  tailscaleTunOffNote: 'Without TUN mode, only apps routed through the local proxy can reach your tailnet.',
+  tailscaleSubnetBypassNote: 'When LAN Bypass is enabled, 10.0.0.0/8 and 192.168.0.0/16 subnet routes bypass TUN.',
+  tailscaleExitNodeLabel: 'Exit Node',
+  tailscaleExitNodeNone: 'None',
+  tailscaleExitNodeNoneAvailable: 'No exit nodes available',
+  tailscaleExitNodeNote: 'Exit nodes apply to traffic routed to Tailscale via routing rules.',
+  tailscaleSavedExitLabel: (name) => `Saved exit node: ${name}`,
+  tailscaleCurrentExitBadge: 'Current Exit',
+  tailscaleExitOptionBadge: 'Exit Node',
+  tailscaleThisDevice: 'This Device',
+  tailscaleDeviceName: 'Device Name',
+  tailscaleMagicDnsLabel: 'MagicDNS',
+  tailscaleDevicesSection: 'Devices',
+  tailscaleOnlineSection: (n) => `Online (${n})`,
+  tailscaleOfflineSection: (n) => `Offline (${n})`,
+  tailscaleNoPeers: 'No other devices in this tailnet',
+  tailscalePeerDetailTitle: 'Device Details',
+  tailscalePeerOsLabel: 'OS',
+  tailscalePeerLastSeenLabel: 'Last Seen',
+  tailscalePeerKeyExpiryLabel: 'Key Expiry',
+  tailscalePingBtn: 'Ping Peer',
+  tailscalePinging: 'Pinging…',
+  tailscalePingDirect: (ms) => `Direct ${ms} ms`,
+  tailscalePingRelayed: (via, ms) => (via ? `Relayed via ${via} · ${ms} ms` : `Relayed · ${ms} ms`),
+  tailscaleDetourSection: 'Control Plane Proxy',
+  tailscaleDetourDirect: 'Direct',
+  tailscaleDetourProxy: 'Follow Proxy',
+  tailscaleDetourNote: 'Applies only to Tailscale coordination and DERP relays; use Follow Proxy on restricted networks.',
+  tailscaleHostnameLabel: 'Hostname',
+  tailscaleHostnameHint: 'Leave empty to use this device’s system hostname',
+  tailscaleEphemeralLabel: 'Ephemeral Device',
+  tailscaleRoutingSection: 'Routing',
+  tailscaleAcceptRoutesLabel: 'Accept Subnet Routes',
+  tailscaleExitLanLabel: 'Allow LAN Access with Exit Node',
+  tailscaleSignInSection: 'Sign-In & Server',
+  tailscaleControlUrlLabel: 'Control Server',
+  tailscaleControlUrlHint: 'Leave empty for official Tailscale, or enter a custom Headscale URL',
+  tailscaleControlUrlInvalid: 'Control URL must be a valid http:// or https:// address',
+  tailscaleAuthKeyLabel: 'Auth Key',
+  tailscaleAuthKeyHint: 'Optional, stored locally only (excluded from cloud sync); leave empty for browser sign-in',
+  tailscaleSaveSettings: 'Save Settings',
+  tailscaleSettingsSaved: 'Tailscale settings saved',
+  tailscaleSignOutBtn: 'Sign Out',
+  tailscaleSignOutTitle: 'Sign out of Tailscale?',
+  tailscaleSignOutHint: 'This device will leave the tailnet and clear any local auth key. You will need to sign in again.',
+  tailscaleSignOutDone: 'Signed out of Tailscale',
+  tailscaleOutboundLabel: 'Tailscale'
 }
 
 export function resolveStrings(lang: AppLanguage): DesktopStrings {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-shared/controller"
+	"github.com/hacrubin/hacbox/core-shared/override"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
@@ -225,6 +226,11 @@ func (s *Store) normalizeLocked() {
 	}
 	if s.data.PolicyGroups == nil {
 		s.data.PolicyGroups = []model.PolicyGroup{}
+	}
+	if !strings.EqualFold(strings.TrimSpace(s.data.Settings.Tailscale.DetourMode), "PROXY") {
+		s.data.Settings.Tailscale.DetourMode = "DIRECT"
+	} else {
+		s.data.Settings.Tailscale.DetourMode = "PROXY"
 	}
 	for i := range s.data.PolicyGroups {
 		if s.data.PolicyGroups[i].ID >= s.data.NextPolicyGroupID {
@@ -786,6 +792,7 @@ func (s *Store) DeleteGroup(id int64) error {
 	if s.data.Settings.LastProfileByGroup != nil {
 		delete(s.data.Settings.LastProfileByGroup, id)
 	}
+
 	if !s.profileExistsLocked(s.data.Settings.SelectedProfileId) {
 		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
 	}
@@ -1425,6 +1432,7 @@ func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
 		kept = append(kept, p)
 	}
 	s.data.Profiles = kept
+
 	if !s.profileExistsLocked(s.data.Settings.SelectedProfileId) {
 		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
 	}
@@ -1433,6 +1441,323 @@ func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
 		return 0, err
 	}
 	return removed, nil
+}
+
+// ProfileConfigFingerprint returns a canonical string representing a node's effective
+// connection configuration, ignoring display name, latency, traffic, and subscription provenance.
+func ProfileConfigFingerprint(c model.ProxyConfig) string {
+	norm := c
+	norm.SourceProvider = ""
+	norm.SourceName = ""
+	server := strings.TrimSpace(norm.Server)
+	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") && len(server) > 2 {
+		server = server[1 : len(server)-1]
+	}
+	norm.Server = strings.ToLower(server)
+	norm.Method = strings.ToLower(strings.TrimSpace(norm.Method))
+	norm.Security = strings.ToLower(strings.TrimSpace(norm.Security))
+	norm.PacketEncoding = strings.ToLower(strings.TrimSpace(norm.PacketEncoding))
+	norm.Transport = strings.ToLower(strings.TrimSpace(norm.Transport))
+	if norm.Transport == "" {
+		norm.Transport = "tcp"
+	}
+	norm.Sni = strings.ToLower(strings.TrimSpace(norm.Sni))
+	norm.TransportHost = strings.ToLower(strings.TrimSpace(norm.TransportHost))
+	norm.UtlsFingerprint = strings.ToLower(strings.TrimSpace(norm.UtlsFingerprint))
+	norm.CongestionControl = strings.ToLower(strings.TrimSpace(norm.CongestionControl))
+	norm.UdpRelayMode = strings.ToLower(strings.TrimSpace(norm.UdpRelayMode))
+	if len(norm.TransportHeaders) == 0 {
+		norm.TransportHeaders = nil
+	}
+	if len(norm.WgAmnezia) == 0 {
+		norm.WgAmnezia = nil
+	}
+	if len(norm.RealmStun) == 0 {
+		norm.RealmStun = nil
+	}
+	if len(norm.Alpn) == 0 {
+		norm.Alpn = nil
+	}
+	if len(norm.ServerPorts) == 0 {
+		norm.ServerPorts = nil
+	}
+	if len(norm.SshHostKey) == 0 {
+		norm.SshHostKey = nil
+	}
+	if len(norm.WgLocalAddresses) == 0 {
+		norm.WgLocalAddresses = nil
+	}
+	if len(norm.WgReserved) == 0 {
+		norm.WgReserved = nil
+	}
+	if len(norm.MasqueLocalAddresses) == 0 {
+		norm.MasqueLocalAddresses = nil
+	}
+	if len(norm.OvpnPeerFingerprints) == 0 {
+		norm.OvpnPeerFingerprints = nil
+	}
+	if len(norm.OvpnDataCiphers) == 0 {
+		norm.OvpnDataCiphers = nil
+	}
+	if len(norm.OvpnLocalAddresses) == 0 {
+		norm.OvpnLocalAddresses = nil
+	}
+	if len(norm.ServerDnsFallbacks) == 0 {
+		norm.ServerDnsFallbacks = nil
+	}
+	if len(norm.ChainHops) == 0 {
+		norm.ChainHops = nil
+	}
+	if raw := strings.TrimSpace(norm.RawSingBoxJson); raw != "" {
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			if canonical, err := json.Marshal(parsed); err == nil {
+				norm.RawSingBoxJson = string(canonical)
+			} else {
+				norm.RawSingBoxJson = raw
+			}
+		} else {
+			norm.RawSingBoxJson = raw
+		}
+	}
+	raw, _ := json.Marshal(norm)
+	return string(raw)
+}
+
+func dedupCandidateBetter(a, b model.ProxyProfile, selectedID int64) bool {
+	aSel := a.ID == selectedID
+	bSel := b.ID == selectedID
+	if aSel != bSel {
+		return aSel
+	}
+	aPos := a.LatencyMs > 0
+	bPos := b.LatencyMs > 0
+	if aPos != bPos {
+		return aPos
+	}
+	if aPos && bPos && a.LatencyMs != b.LatencyMs {
+		return a.LatencyMs < b.LatencyMs
+	}
+	aTimedOut := a.LatencyMs == 0
+	bTimedOut := b.LatencyMs == 0
+	if aTimedOut != bTimedOut {
+		return !aTimedOut
+	}
+	if a.OrderIndex != b.OrderIndex {
+		return a.OrderIndex < b.OrderIndex
+	}
+	return a.ID < b.ID
+}
+
+func remapNodeRefString(raw string, remapped map[int64]int64) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	prefix := ""
+	switch {
+	case strings.HasPrefix(trimmed, "node:"):
+		prefix = "node:"
+	case strings.HasPrefix(trimmed, "node_"):
+		prefix = "node_"
+	default:
+		return raw, false
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(trimmed, prefix), 10, 64)
+	if err != nil {
+		return raw, false
+	}
+	nextID, ok := remapped[id]
+	if !ok || nextID == id {
+		return raw, false
+	}
+	return fmt.Sprintf("node:%d", nextID), true
+}
+
+func evaluateDynamicFilterSignatures(
+	profiles []model.ProxyProfile,
+	policyGroups []model.PolicyGroup,
+	overrideJSON string,
+) map[int64]string {
+	pgInputs := make([]topology.PolicyGroupInput, 0, len(policyGroups))
+	for _, pg := range policyGroups {
+		pgInputs = append(pgInputs, topology.PolicyGroupInput{
+			Tag:             pg.Tag,
+			Type:            pg.Type,
+			MemberRefs:      append([]string(nil), pg.MemberRefs...),
+			SourceGroupIds:  append([]int64(nil), pg.SourceGroupIds...),
+			IncludeAllNodes: pg.IncludeAllNodes,
+			IncludeRegex:    pg.IncludeRegex,
+			ExcludeRegex:    pg.ExcludeRegex,
+			OriginGroupID:   pg.OriginGroupId,
+		})
+	}
+	if strings.TrimSpace(overrideJSON) != "" {
+		var ov override.Config
+		if json.Unmarshal([]byte(overrideJSON), &ov) == nil && ov.Enabled {
+			pgInputs = override.ApplyToPolicyGroups(pgInputs, ov)
+		}
+	}
+	profInputs := make([]topology.DynamicFilterProfileInput, 0, len(profiles))
+	for _, p := range profiles {
+		profInputs = append(profInputs, topology.DynamicFilterProfileInput{
+			ID:         p.ID,
+			GroupID:    p.GroupID,
+			Name:       p.Name,
+			SourceName: p.Config.SourceName,
+		})
+	}
+	return topology.EvaluateDynamicFilterSignatures(topology.DynamicFilterSignatureRequest{
+		Profiles:     profInputs,
+		PolicyGroups: pgInputs,
+	}).Signatures
+}
+
+// DeduplicateProfiles removes profiles with identical effective connection configuration
+// within groupID (or within each group independently when groupID <= 0), preserving the
+// best representative (active selection > fastest positive latency > untested > earliest),
+// keeping candidates whose names evaluate differently under regex-filtered dynamic policy
+// groups, and remapping references in settings, overrideJson.appendNodeGroups, policy groups,
+// routing rules, and chained nodes.
+func (s *Store) DeduplicateProfiles(groupID int64) (int, map[int64]int64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := clonePersistedData(s.data)
+	protectedIDs := override.UnparseableOverrideProtectedNodeIDs(s.data.Settings.OverrideJson)
+	dynSigs := evaluateDynamicFilterSignatures(s.data.Profiles, s.data.PolicyGroups, s.data.Settings.OverrideJson)
+
+	type bucketKey struct {
+		groupID int64
+		fp      string
+		dynSig  string
+	}
+	buckets := make(map[bucketKey][]int)
+	for i, p := range s.data.Profiles {
+		if groupID > 0 && p.GroupID != groupID {
+			continue
+		}
+		if protectedIDs[p.ID] {
+			continue
+		}
+		k := bucketKey{
+			groupID: p.GroupID,
+			fp:      ProfileConfigFingerprint(p.Config),
+			dynSig:  dynSigs[p.ID],
+		}
+		buckets[k] = append(buckets[k], i)
+	}
+
+	selectedID := s.data.Settings.SelectedProfileId
+	remapped := make(map[int64]int64)
+	removedSet := make(map[int64]bool)
+
+	for _, indices := range buckets {
+		if len(indices) <= 1 {
+			continue
+		}
+		bestIdx := indices[0]
+		for _, idx := range indices[1:] {
+			if dedupCandidateBetter(s.data.Profiles[idx], s.data.Profiles[bestIdx], selectedID) {
+				bestIdx = idx
+			}
+		}
+		keepID := s.data.Profiles[bestIdx].ID
+		for _, idx := range indices {
+			if idx == bestIdx {
+				continue
+			}
+			dup := s.data.Profiles[idx]
+			remapped[dup.ID] = keepID
+			removedSet[dup.ID] = true
+			s.data.Profiles[bestIdx].TxBytes += dup.TxBytes
+			s.data.Profiles[bestIdx].RxBytes += dup.RxBytes
+		}
+	}
+
+	if len(removedSet) == 0 {
+		return 0, nil, false, nil
+	}
+
+	kept := make([]model.ProxyProfile, 0, len(s.data.Profiles)-len(removedSet))
+	for _, p := range s.data.Profiles {
+		if removedSet[p.ID] {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	s.data.Profiles = kept
+
+	changedRuntime := false
+	if nextID, ok := remapped[s.data.Settings.SelectedProfileId]; ok {
+		s.data.Settings.SelectedProfileId = nextID
+		changedRuntime = true
+	}
+	for gid, pid := range s.data.Settings.LastProfileByGroup {
+		if nextID, ok := remapped[pid]; ok {
+			s.data.Settings.LastProfileByGroup[gid] = nextID
+		}
+	}
+	for i := range s.data.PolicyGroups {
+		pg := &s.data.PolicyGroups[i]
+		if nextSel, changed := remapNodeRefString(pg.Selected, remapped); changed {
+			pg.Selected = nextSel
+			changedRuntime = true
+		}
+		if len(pg.MemberRefs) > 0 {
+			seen := make(map[string]bool, len(pg.MemberRefs))
+			nextRefs := make([]string, 0, len(pg.MemberRefs))
+			refsChanged := false
+			for _, ref := range pg.MemberRefs {
+				if nextRef, changed := remapNodeRefString(ref, remapped); changed {
+					ref = nextRef
+					refsChanged = true
+				}
+				if !seen[ref] {
+					seen[ref] = true
+					nextRefs = append(nextRefs, ref)
+				} else {
+					refsChanged = true
+				}
+			}
+			if refsChanged {
+				pg.MemberRefs = nextRefs
+				changedRuntime = true
+			}
+		}
+	}
+	for i := range s.data.Rules {
+		if nextOb, changed := remapNodeRefString(s.data.Rules[i].Outbound, remapped); changed {
+			s.data.Rules[i].Outbound = nextOb
+			changedRuntime = true
+		}
+	}
+	for i := range s.data.Profiles {
+		p := &s.data.Profiles[i]
+		if nextDetour, changed := remapNodeRefString(p.Config.DetourRef, remapped); changed {
+			p.Config.DetourRef = nextDetour
+			changedRuntime = true
+		}
+		if len(p.Config.ChainHops) > 0 {
+			for j, hop := range p.Config.ChainHops {
+				if nextHop, changed := remapNodeRefString(hop, remapped); changed {
+					p.Config.ChainHops[j] = nextHop
+					changedRuntime = true
+				}
+			}
+		}
+	}
+
+	if nextOverride, ovChanged := override.RemapAppendNodeGroupRefs(s.data.Settings.OverrideJson, remapped); ovChanged {
+		s.data.Settings.OverrideJson = nextOverride
+		changedRuntime = true
+	}
+
+	if !s.profileExistsLocked(s.data.Settings.SelectedProfileId) {
+		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
+		changedRuntime = true
+	}
+	s.syncSelectedGroupToProfileLocked()
+	if err := s.commitLocked(prev); err != nil {
+		return 0, nil, false, err
+	}
+	return len(removedSet), remapped, changedRuntime, nil
 }
 
 func isLikelyInfoNode(p model.ProxyProfile) bool {
@@ -2043,6 +2368,8 @@ func (s *Store) ExportBackupJSON() (string, error) {
 	defer s.mu.RUnlock()
 	backup := s.data
 	backup.Settings.ExternalController = controller.Defaults()
+	// Tailscale settings (especially local authKey, exitNode, and login state) are device-local.
+	backup.Settings.Tailscale = model.TailscaleConfig{}
 	raw, err := json.MarshalIndent(backup, "", "  ")
 	if err != nil {
 		return "", err
@@ -2066,6 +2393,8 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
 	d.Settings.ExternalController = prev.Settings.ExternalController
+	// Always preserve the local device's Tailscale configuration across backup imports.
+	d.Settings.Tailscale = prev.Settings.Tailscale
 	s.data = d
 	s.normalizeLocked()
 	return s.commitLocked(prev)

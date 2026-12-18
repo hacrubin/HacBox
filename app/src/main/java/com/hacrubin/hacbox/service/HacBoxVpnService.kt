@@ -61,6 +61,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FileDescriptor
@@ -170,6 +176,58 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             "192.168.*",
         )
 
+        @Volatile
+        private var activeInstance: HacBoxVpnService? = null
+
+        suspend fun notifyTailscaleLoggedOut() {
+            activeInstance?.syncTailscaleLogoutOnLastGood()
+        }
+
+        suspend fun notifyTailscaleExitNodeChanged(exitNodeValue: String) {
+            activeInstance?.syncTailscaleExitNodeOnLastGood(exitNodeValue)
+        }
+
+        /**
+         * Updates or strips sensitive/mutable Tailscale fields (`auth_key`, `exit_node`) from a cached
+         * sing-box runtime JSON snapshot so a later rollback can never resurrect cleared credentials
+         * or a stale exit node. Returns `null` if the JSON cannot be safely parsed.
+         */
+        internal fun sanitizeTailscaleSingBoxJson(
+            rawJson: String,
+            stripAuthKey: Boolean,
+            replaceExitNode: String? = null,
+        ): String? = runCatching {
+            val root = Json.parseToJsonElement(rawJson).jsonObject
+            val endpoints = root["endpoints"] as? JsonArray ?: return@runCatching rawJson
+            var changed = false
+            val updatedEndpoints = endpoints.map { el ->
+                val obj = el as? JsonObject ?: return@map el
+                val type = (obj["type"] as? JsonPrimitive)?.content
+                if (type != "tailscale") return@map el
+                val map = obj.toMutableMap()
+                if (stripAuthKey && map.remove("auth_key") != null) {
+                    changed = true
+                }
+                if (replaceExitNode != null) {
+                    val trimmed = replaceExitNode.trim()
+                    if (trimmed.isEmpty()) {
+                        if (map.remove("exit_node") != null) changed = true
+                    } else {
+                        val prev = (map["exit_node"] as? JsonPrimitive)?.content
+                        if (prev != trimmed) {
+                            map["exit_node"] = JsonPrimitive(trimmed)
+                            changed = true
+                        }
+                    }
+                }
+                JsonObject(map)
+            }
+            if (!changed) return@runCatching rawJson
+            val updatedRoot = root.toMutableMap()
+            updatedRoot["endpoints"] = JsonArray(updatedEndpoints)
+            Json.encodeToString(JsonObject.serializer(), JsonObject(updatedRoot))
+        }.getOrNull()
+
         fun startService(context: Context, action: String = ACTION_START) {
             val intent = Intent(context, HacBoxVpnService::class.java).apply {
                 this.action = action
@@ -225,6 +283,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val validAllowedPackages: List<String>,
         val settings: AppSettings,
         val settingsRevision: Long,
+        val tailscaleAuthEpoch: Long = 0L,
+        val tailscaleExitEpoch: Long = 0L,
     ) {
         fun decompressSingBoxJson(): String = decompressUtf8Gzip(singBoxJsonGzip)
     }
@@ -250,6 +310,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         cachedConnectivityManager = getSystemService(ConnectivityManager::class.java)
         cachedNotificationManager = getSystemService(NotificationManager::class.java)
         cachedPowerManager = getSystemService(PowerManager::class.java)
@@ -326,6 +387,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         app.coreController.setMonitorWakeCallback(null)
         unregisterPowerReceiver()
         unregisterNetworkCallback()
@@ -503,6 +567,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         // Build and validate the full candidate config BEFORE stopping the live core so any
         // config compilation, missing rule-set, or override error preserves the running tunnel.
         val observedSettingsRev = controller.currentSettingsRevision()
+        val observedTailscaleAuthEpoch = controller.currentTailscaleAuthEpoch()
+        val observedTailscaleExitEpoch = controller.currentTailscaleExitEpoch()
         val template = controller.pendingPolicyTemplate.forRevision(observedSettingsRev)
         val storedSettings = repo.settings.current()
         val settings = if (template == null) storedSettings else storedSettings.copy(policyGroupsEnabled = true)
@@ -862,6 +928,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             validAllowedPackages = validAllowedPackages,
             settings = effectiveSettings,
             settingsRevision = observedSettingsRev,
+            tailscaleAuthEpoch = observedTailscaleAuthEpoch,
+            tailscaleExitEpoch = observedTailscaleExitEpoch,
         )
         val activeCtrlStatus = ActiveControllerStatus(
             clashActive = activeController.enabled,
@@ -904,7 +972,12 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val controller = app.coreController
         val lastGood = lastGoodRuntime
         if (isReloadOnly && CoreBridge.isRunning() && lastGood != null) {
-            revertAttemptedSettingsLocked(lastGood.settings, attemptedSettings)
+            val effectiveLastGoodSettings = if (lastGood.tailscaleAuthEpoch != controller.currentTailscaleAuthEpoch()) {
+                lastGood.settings.copy(tailscale = lastGood.settings.tailscale.copy(authKey = "", exitNode = ""))
+            } else {
+                lastGood.settings
+            }
+            revertAttemptedSettingsLocked(effectiveLastGoodSettings, attemptedSettings)
             val appliedClashOrigin = if (lastGood.activeController.enabled) {
                 ExternalControllerSettings.canonicalPanelOrigin(lastGood.activeController.panelUrl).orEmpty()
             } else {
@@ -968,7 +1041,76 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             if (lastGoodSettings.activeRoutingProfileId != attemptedSettings.activeRoutingProfileId && cur.activeRoutingProfileId == attemptedSettings.activeRoutingProfileId) {
                 next = next.copy(activeRoutingProfileId = lastGoodSettings.activeRoutingProfileId)
             }
+            if (lastGoodSettings.tailscale != attemptedSettings.tailscale) {
+                val lgTs = lastGoodSettings.tailscale
+                val attTs = attemptedSettings.tailscale
+                var nextTs = cur.tailscale
+                if (lgTs.enabled != attTs.enabled && nextTs.enabled == attTs.enabled) nextTs = nextTs.copy(enabled = lgTs.enabled)
+                if (lgTs.hostname != attTs.hostname && nextTs.hostname == attTs.hostname) nextTs = nextTs.copy(hostname = lgTs.hostname)
+                if (lgTs.controlUrl != attTs.controlUrl && nextTs.controlUrl == attTs.controlUrl) nextTs = nextTs.copy(controlUrl = lgTs.controlUrl)
+                // Never resurrect a non-empty authKey over a cleared/empty authKey (e.g., concurrent logout),
+                // and never roll back exitNode (managed out-of-band via setTailscaleExitNode / logoutTailscale).
+                if (lgTs.authKey != attTs.authKey && attTs.authKey.isNotEmpty() && nextTs.authKey == attTs.authKey) {
+                    nextTs = nextTs.copy(authKey = lgTs.authKey)
+                }
+                if (lgTs.ephemeral != attTs.ephemeral && nextTs.ephemeral == attTs.ephemeral) nextTs = nextTs.copy(ephemeral = lgTs.ephemeral)
+                if (lgTs.acceptRoutes != attTs.acceptRoutes && nextTs.acceptRoutes == attTs.acceptRoutes) nextTs = nextTs.copy(acceptRoutes = lgTs.acceptRoutes)
+                if (lgTs.exitNodeAllowLanAccess != attTs.exitNodeAllowLanAccess && nextTs.exitNodeAllowLanAccess == attTs.exitNodeAllowLanAccess) {
+                    nextTs = nextTs.copy(exitNodeAllowLanAccess = lgTs.exitNodeAllowLanAccess)
+                }
+                if (lgTs.detourMode != attTs.detourMode && nextTs.detourMode == attTs.detourMode) nextTs = nextTs.copy(detourMode = lgTs.detourMode)
+                if (nextTs != cur.tailscale) {
+                    next = next.copy(tailscale = nextTs)
+                }
+            }
             next
+        }
+    }
+
+    private suspend fun syncTailscaleLogoutOnLastGood() {
+        coreOpMutex.withLock {
+            val cur = lastGoodRuntime ?: return@withLock
+            val sanitized = sanitizeTailscaleSingBoxJson(
+                rawJson = cur.decompressSingBoxJson(),
+                stripAuthKey = true,
+                replaceExitNode = "",
+            )
+            if (sanitized == null) {
+                // Fail closed: never retain a cached rollback snapshot that may still contain a cleared auth_key.
+                lastGoodRuntime = null
+                return@withLock
+            }
+            lastGoodRuntime = cur.copy(
+                singBoxJsonGzip = compressUtf8Gzip(sanitized),
+                settings = cur.settings.copy(
+                    tailscale = cur.settings.tailscale.copy(authKey = "", exitNode = ""),
+                ),
+                tailscaleAuthEpoch = app.coreController.currentTailscaleAuthEpoch(),
+                tailscaleExitEpoch = app.coreController.currentTailscaleExitEpoch(),
+            )
+        }
+    }
+
+    private suspend fun syncTailscaleExitNodeOnLastGood(exitNodeValue: String) {
+        val trimmed = exitNodeValue.trim()
+        coreOpMutex.withLock {
+            val cur = lastGoodRuntime ?: return@withLock
+            val sanitized = sanitizeTailscaleSingBoxJson(
+                rawJson = cur.decompressSingBoxJson(),
+                stripAuthKey = false,
+                replaceExitNode = trimmed,
+            )
+            if (sanitized == null) {
+                lastGoodRuntime = null
+                return@withLock
+            }
+            lastGoodRuntime = cur.copy(
+                singBoxJsonGzip = compressUtf8Gzip(sanitized),
+                settings = cur.settings.copy(
+                    tailscale = cur.settings.tailscale.copy(exitNode = trimmed),
+                ),
+                tailscaleExitEpoch = app.coreController.currentTailscaleExitEpoch(),
+            )
         }
     }
 
@@ -1011,14 +1153,30 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             initialSnapshot?.handle ?: 0L,
             initialSnapshot?.dnsServers?.joinToString(",").orEmpty(),
         )
+        val currentSettings = app.repository.settings.current()
+        val authEpochChanged = lastGood.tailscaleAuthEpoch != controller.currentTailscaleAuthEpoch()
+        val exitEpochChanged = lastGood.tailscaleExitEpoch != controller.currentTailscaleExitEpoch()
+        var rollbackJson = lastGood.decompressSingBoxJson()
+        if (authEpochChanged || exitEpochChanged || (currentSettings.tailscale.authKey.isBlank() && rollbackJson.contains("\"auth_key\""))) {
+            rollbackJson = sanitizeTailscaleSingBoxJson(
+                rawJson = rollbackJson,
+                stripAuthKey = authEpochChanged || currentSettings.tailscale.authKey.isBlank(),
+                replaceExitNode = currentSettings.tailscale.exitNode,
+            ) ?: return false
+        }
         val restoreRes = CoreBridge.start(
-            lastGood.decompressSingBoxJson(), rollbackTunFd, this, lastGood.activeController,
+            rollbackJson, rollbackTunFd, this, lastGood.activeController,
             lastGood.activeProfileId, lastGood.profileNames,
         )
         if (restoreRes.isFailure) {
             return false
         }
-        revertAttemptedSettingsLocked(lastGood.settings, attemptedSettings)
+        val effectiveLastGoodSettings = if (authEpochChanged) {
+            lastGood.settings.copy(tailscale = lastGood.settings.tailscale.copy(authKey = "", exitNode = ""))
+        } else {
+            lastGood.settings
+        }
+        revertAttemptedSettingsLocked(effectiveLastGoodSettings, attemptedSettings)
         CoreBridge.setDirectIpv6Enabled(lastGood.directIpv6)
         controller.applyStartupSelections(lastGood.desiredSelections)
         val appliedClashOrigin = if (lastGood.activeController.enabled) {
@@ -1082,18 +1240,21 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         // (keeping 172.19.0.0/30, 198.18.0.0/15, fc00::/18 FakeIP & fdfe:dcba:9876::/126 intact for TUN!).
         if (settings.bypassLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             // Split 172.16.0.0/12 around 172.19.0.0/16 so 172.19.0.0/30 (TUN + DNS 172.19.0.2) is never excluded.
-            val lanPrefixesV4 = listOf(
-                "10.0.0.0" to 8,
-                "100.64.0.0" to 10,
-                "169.254.0.0" to 16,
-                "172.16.0.0" to 15,
-                "172.18.0.0" to 16,
-                "172.20.0.0" to 14,
-                "172.24.0.0" to 13,
-                "192.168.0.0" to 16,
-                "224.0.0.0" to 4,
-                "240.0.0.0" to 4,
-            )
+            // Keep 100.64.0.0/10 inside VPN TUN when Tailscale is enabled so tailnet CGNAT IPs reach sing-box.
+            val lanPrefixesV4 = buildList {
+                add("10.0.0.0" to 8)
+                if (!settings.tailscale.enabled) {
+                    add("100.64.0.0" to 10)
+                }
+                add("169.254.0.0" to 16)
+                add("172.16.0.0" to 15)
+                add("172.18.0.0" to 16)
+                add("172.20.0.0" to 14)
+                add("172.24.0.0" to 13)
+                add("192.168.0.0" to 16)
+                add("224.0.0.0" to 4)
+                add("240.0.0.0" to 4)
+            }
             lanPrefixesV4.forEach { (addr, prefixLen) ->
                 runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefixLen)) }
             }

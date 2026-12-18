@@ -246,6 +246,7 @@ fun RoutingScreen(
                             rule.outbound.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
                             rule.outbound.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
                             rule.outbound.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
+                            rule.outbound.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
                             rule.outbound.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
                                 rule.outbound.removePrefix("pg:"),
                                 stripGroupEmojis,
@@ -422,6 +423,7 @@ fun RoutingScreen(
             target.outbound.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
             target.outbound.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
             target.outbound.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
+            target.outbound.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
             target.outbound.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
                 target.outbound.removePrefix("pg:"),
                 stripGroupEmojis,

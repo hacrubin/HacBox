@@ -148,8 +148,8 @@ jobs:
       - name: Run Go core-shared & core-daemon tests
         shell: bash
         run: |
-          (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect" ./...)
-          (cd core-daemon && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect" ./...)
+          (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale" ./...)
+          (cd core-daemon && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale" ./...)
 
       - name: Install desktop dependencies & stamp package version
         working-directory: desktop
@@ -351,8 +351,8 @@ jobs:
       - name: Run Go core-shared & core-daemon tests
         shell: bash
         run: |
-          (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect" ./...)
-          (cd core-daemon && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect" ./...)
+          (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale" ./...)
+          (cd core-daemon && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale" ./...)
 
       - name: Install desktop dependencies & stamp package version
         working-directory: desktop

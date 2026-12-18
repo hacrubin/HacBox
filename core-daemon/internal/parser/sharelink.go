@@ -1683,6 +1683,368 @@ func parseOpenVPNLink(line string) (*ParsedProxy, bool) {
 }
 
 func ExportShareLink(name string, c model.ProxyConfig) string {
+	// Nodes with local detour references or local chain hops cannot round-trip faithfully
+	// through standalone share URIs without silently altering proxy routing paths.
+	if c.Protocol == model.ProtocolChain || strings.TrimSpace(c.DetourRef) != "" {
+		return ""
+	}
+	if c.Protocol == model.ProtocolCustom {
+		return c.RawSingBoxJson
+	}
+	link := exportShareLinkRaw(name, c)
+	trimmed := strings.TrimSpace(link)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return ""
+	}
+	parsed, ok := ParseShareLink(trimmed)
+	if !ok || !configsRoundTripEquivalent(c, parsed.Config) {
+		return ""
+	}
+	return trimmed
+}
+
+func normalizeConfigForRoundTrip(c model.ProxyConfig) model.ProxyConfig {
+	out := c
+	out.SourceProvider = ""
+	out.SourceName = ""
+	out.RawSingBoxJson = ""
+
+	srv := strings.TrimSpace(out.Server)
+	if strings.HasPrefix(srv, "[") && strings.HasSuffix(srv, "]") && len(srv) > 2 {
+		srv = srv[1 : len(srv)-1]
+	}
+	out.Server = strings.ToLower(srv)
+	out.Sni = strings.ToLower(strings.TrimSpace(out.Sni))
+	out.TransportHost = strings.ToLower(strings.TrimSpace(out.TransportHost))
+	out.UtlsFingerprint = strings.ToLower(strings.TrimSpace(out.UtlsFingerprint))
+	out.Transport = strings.ToLower(strings.TrimSpace(out.Transport))
+	if out.Transport == "" {
+		out.Transport = "tcp"
+	}
+
+	// Normalize transport headers: fold single Host header into TransportHost on HTTP-family
+	// transports, while strictly preserving all other custom headers and multi-value headers.
+	if len(out.TransportHeaders) > 0 {
+		cleaned := make(map[string][]string, len(out.TransportHeaders))
+		for k, vals := range out.TransportHeaders {
+			ck := strings.ToLower(strings.TrimSpace(k))
+			if ck == "" {
+				continue
+			}
+			var cleanVals []string
+			for _, v := range vals {
+				if tv := strings.TrimSpace(v); tv != "" {
+					cleanVals = append(cleanVals, tv)
+				}
+			}
+			if len(cleanVals) == 0 {
+				continue
+			}
+			if ck == "host" && len(cleanVals) == 1 &&
+				(out.Transport == "ws" || out.Transport == "http" || out.Transport == "h2" || out.Transport == "httpupgrade" || out.Transport == "xhttp") {
+				hv := strings.ToLower(cleanVals[0])
+				if out.TransportHost == "" {
+					out.TransportHost = hv
+					continue
+				}
+				if out.TransportHost == hv {
+					continue
+				}
+			}
+			cleaned[ck] = cleanVals
+		}
+		if len(cleaned) > 0 {
+			out.TransportHeaders = cleaned
+		} else {
+			out.TransportHeaders = nil
+		}
+	} else {
+		out.TransportHeaders = nil
+	}
+
+	if out.Transport == "grpc" {
+		out.GrpcServiceName = firstNonEmpty(out.GrpcServiceName, out.TransportPath)
+		out.TransportPath = ""
+	}
+	if out.Transport == "ws" || out.Transport == "http" || out.Transport == "h2" || out.Transport == "httpupgrade" || out.Transport == "xhttp" {
+		if strings.TrimSpace(out.TransportPath) == "" {
+			out.TransportPath = "/"
+		}
+	}
+	if out.WsEarlyData <= 0 {
+		out.WsEarlyData = 0
+		out.WsEarlyDataHeader = ""
+	} else {
+		if strings.TrimSpace(out.WsEarlyDataHeader) == "" {
+			out.WsEarlyDataHeader = "sec-websocket-protocol"
+		} else {
+			out.WsEarlyDataHeader = strings.ToLower(strings.TrimSpace(out.WsEarlyDataHeader))
+		}
+	}
+
+	if len(out.Alpn) > 0 {
+		var alpn []string
+		for _, a := range out.Alpn {
+			if ta := strings.TrimSpace(a); ta != "" {
+				alpn = append(alpn, ta)
+			}
+		}
+		out.Alpn = alpn
+	} else {
+		out.Alpn = nil
+	}
+
+	if !out.MuxEnabled {
+		out.MuxProtocol = ""
+		out.MuxMaxConnections = 0
+		out.MuxMinStreams = 0
+		out.MuxMaxStreams = 0
+		out.MuxPadding = false
+	} else if strings.TrimSpace(out.MuxProtocol) == "" {
+		out.MuxProtocol = "h2mux"
+	} else {
+		out.MuxProtocol = strings.ToLower(strings.TrimSpace(out.MuxProtocol))
+	}
+
+	if !out.EchEnabled {
+		out.EchConfig = ""
+	}
+	if out.RealityEnabled {
+		out.TlsEnabled = true
+	}
+	switch out.Protocol {
+	case model.ProtocolTrojan, model.ProtocolHysteria2, model.ProtocolHysteria, model.ProtocolTUIC,
+		model.ProtocolAnyTLS, model.ProtocolShadowTLS, model.ProtocolNaive, model.ProtocolJuicity,
+		model.ProtocolTrustTunnel, model.ProtocolMasque, model.ProtocolOpenConnect:
+		out.TlsEnabled = true
+	}
+	switch out.Protocol {
+	case model.ProtocolNaive, model.ProtocolJuicity, model.ProtocolTrustTunnel, model.ProtocolMasque:
+		if out.Sni == out.Server {
+			out.Sni = ""
+		}
+	}
+
+	// Zero out protocol-irrelevant default fields while preserving every protocol-active field.
+	if out.Protocol == model.ProtocolShadowsocks {
+		out.Method = topology.SSCipher(out.Method)
+		out.Plugin = topology.SSPlugin(out.Plugin)
+		if out.Plugin != "" {
+			out.PluginOpts = topology.SSPluginOptions(out.Plugin, out.PluginOpts)
+		} else {
+			out.PluginOpts = ""
+		}
+		// Shadowsocks outbounds in sing-box do not read top-level TLS/uTLS fields
+		// (e.g. restls carries client-fingerprint inside plugin_opts).
+		out.TlsEnabled = false
+		out.Sni = ""
+		out.UtlsFingerprint = ""
+		out.Alpn = nil
+		out.AllowInsecure = false
+		out.TlsCertificate = ""
+		out.EchEnabled = false
+		out.EchConfig = ""
+		out.RealityEnabled = false
+		out.RealityPublicKey = ""
+		out.RealityShortId = ""
+	} else if out.Protocol == model.ProtocolShadowsocksR {
+		out.Method = firstNonEmpty(strings.ToLower(strings.TrimSpace(out.Method)), "aes-256-cfb")
+		out.SsrProtocol = firstNonEmpty(strings.TrimSpace(out.SsrProtocol), "origin")
+		out.SsrObfs = firstNonEmpty(strings.TrimSpace(out.SsrObfs), "plain")
+		out.Plugin = ""
+		out.PluginOpts = ""
+		out.SsUotVersion = 0
+	} else {
+		out.Method = ""
+		out.Plugin = ""
+		out.PluginOpts = ""
+		out.SsUotVersion = 0
+	}
+	if out.Protocol == model.ProtocolHysteria2 {
+		if strings.TrimSpace(out.RealmUrl) != "" {
+			if normURL, _, ok := topology.NormalizeRealmURL(out.RealmUrl); ok {
+				out.RealmUrl = normURL
+				if gw, err := url.Parse(normURL); err == nil {
+					if strings.Trim(gw.EscapedPath(), "/") == "" {
+						out.RealmUrl = gw.Scheme + "://" + gw.Host
+					}
+					out.Server = strings.ToLower(gw.Hostname())
+					if p, err := strconv.Atoi(gw.Port()); err == nil && p > 0 {
+						out.ServerPort = p
+					} else if gw.Scheme == "http" {
+						out.ServerPort = 80
+					} else {
+						out.ServerPort = 443
+					}
+				}
+			}
+		}
+		if strings.TrimSpace(out.ObfsType) == "" {
+			out.ObfsPassword = ""
+		}
+	}
+	if out.Protocol == model.ProtocolHysteria {
+		if out.UpMbps <= 0 {
+			out.UpMbps = 50
+		}
+		if out.DownMbps <= 0 {
+			out.DownMbps = 100
+		}
+		if strings.TrimSpace(out.ObfsPassword) != "" {
+			out.ObfsType = "xplus"
+		} else {
+			out.ObfsType = ""
+		}
+	}
+	if out.Protocol == model.ProtocolShadowTLS {
+		if out.ProtocolVersion < 1 || out.ProtocolVersion > 3 {
+			out.ProtocolVersion = 3
+		}
+	}
+	if out.Protocol == model.ProtocolSnell {
+		if out.ProtocolVersion != 6 {
+			out.ProtocolVersion = 4
+		}
+	}
+	if out.Protocol == model.ProtocolSSH {
+		if strings.TrimSpace(out.Username) == "" {
+			out.Username = "root"
+		}
+	}
+	if out.Protocol == model.ProtocolMieru {
+		out.MieruTransport = firstNonEmpty(strings.ToUpper(strings.TrimSpace(out.MieruTransport)), "TCP")
+		if out.MieruMtu < 576 {
+			out.MieruMtu = 0
+		}
+	}
+	if out.Protocol == model.ProtocolOpenVPN {
+		out.OvpnPeerFingerprints = topology.NormalizeOpenVPNPeerFingerprints(out.OvpnPeerFingerprints)
+		out.OvpnMode = strings.ToLower(strings.TrimSpace(out.OvpnMode))
+		out.OvpnNetwork = strings.ToLower(strings.TrimSpace(out.OvpnNetwork))
+		if out.OvpnMtu < 576 {
+			out.OvpnMtu = 0
+		}
+	}
+	if out.Protocol == model.ProtocolVMESS {
+		out.Security = strings.ToLower(strings.TrimSpace(out.Security))
+		if out.Security == "" {
+			out.Security = "auto"
+		}
+	} else {
+		out.Security = ""
+		out.AlterID = 0
+	}
+	if out.Protocol == model.ProtocolVLESS {
+		out.VlessEncryption = strings.ToLower(strings.TrimSpace(out.VlessEncryption))
+		if out.VlessEncryption == "" {
+			out.VlessEncryption = "none"
+		}
+		out.Flow = normalizeVlessFlow(out.Flow)
+	} else {
+		out.VlessEncryption = ""
+		out.Flow = ""
+	}
+	if out.Protocol == model.ProtocolVLESS || out.Protocol == model.ProtocolVMESS {
+		out.PacketEncoding = strings.ToLower(strings.TrimSpace(out.PacketEncoding))
+		if out.PacketEncoding == "" {
+			out.PacketEncoding = "xudp"
+		}
+	} else {
+		out.PacketEncoding = ""
+	}
+	if out.Protocol == model.ProtocolSOCKS5 {
+		out.SocksVersion = strings.ToLower(strings.TrimSpace(out.SocksVersion))
+		if out.SocksVersion == "" {
+			out.SocksVersion = "5"
+		}
+	} else {
+		out.SocksVersion = ""
+	}
+	if out.Protocol == model.ProtocolTUIC {
+		out.CongestionControl = strings.ToLower(strings.TrimSpace(out.CongestionControl))
+		if out.CongestionControl == "" {
+			out.CongestionControl = "bbr"
+		}
+		out.UdpRelayMode = strings.ToLower(strings.TrimSpace(out.UdpRelayMode))
+		if out.UdpRelayMode == "" {
+			out.UdpRelayMode = "native"
+		}
+	} else {
+		if out.Protocol == model.ProtocolJuicity || out.Protocol == model.ProtocolTrustTunnel || out.Protocol == model.ProtocolMasque {
+			out.CongestionControl = strings.ToLower(strings.TrimSpace(out.CongestionControl))
+		} else {
+			out.CongestionControl = ""
+		}
+		out.UdpRelayMode = ""
+		out.ZeroRttHandshake = false
+	}
+	if out.Protocol == model.ProtocolWireGuard {
+		if out.WgMtu <= 0 {
+			out.WgMtu = 1280
+		}
+		if len(out.WgLocalAddresses) == 0 {
+			out.WgLocalAddresses = []string{"10.0.0.2/32"}
+		}
+		if len(out.WgReserved) == 0 {
+			out.WgReserved = nil
+		}
+		if len(out.WgAmnezia) == 0 {
+			out.WgAmnezia = nil
+		}
+	} else {
+		out.WgPrivateKey = ""
+		out.WgPeerPublicKey = ""
+		out.WgPreSharedKey = ""
+		out.WgLocalAddresses = nil
+		out.WgReserved = nil
+		out.WgMtu = 0
+		out.WgAmnezia = nil
+	}
+	if out.Protocol != model.ProtocolNaive {
+		out.NaiveQuic = false
+		out.NaiveUot = false
+		out.NaiveInsecureConcurrency = 0
+	}
+	if len(out.ServerPorts) == 0 {
+		out.ServerPorts = nil
+	}
+	if len(out.SshHostKey) == 0 {
+		out.SshHostKey = nil
+	}
+	if len(out.RealmStun) == 0 {
+		out.RealmStun = nil
+	}
+	if len(out.MasqueLocalAddresses) == 0 {
+		out.MasqueLocalAddresses = nil
+	}
+	if len(out.OvpnPeerFingerprints) == 0 {
+		out.OvpnPeerFingerprints = nil
+	}
+	if len(out.OvpnDataCiphers) == 0 {
+		out.OvpnDataCiphers = nil
+	}
+	if len(out.OvpnLocalAddresses) == 0 {
+		out.OvpnLocalAddresses = nil
+	}
+	if len(out.ServerDnsFallbacks) == 0 {
+		out.ServerDnsFallbacks = nil
+	}
+	if len(out.ChainHops) == 0 {
+		out.ChainHops = nil
+	}
+	return out
+}
+
+func configsRoundTripEquivalent(orig, reparsed model.ProxyConfig) bool {
+	a, err1 := json.Marshal(normalizeConfigForRoundTrip(orig))
+	b, err2 := json.Marshal(normalizeConfigForRoundTrip(reparsed))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return string(a) == string(b)
+}
+
+func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 	frag := "#" + url.QueryEscape(name)
 	hostPort := net.JoinHostPort(c.Server, strconv.Itoa(c.ServerPort))
 	switch c.Protocol {
@@ -2367,9 +2729,33 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 			return fmt.Sprintf("%s://%s:%s@%s%s", scheme, url.PathEscape(c.Username), url.PathEscape(c.Password), hostPort, frag)
 		}
 		return fmt.Sprintf("%s://%s%s", scheme, hostPort, frag)
+	case model.ProtocolChain:
+		return ""
 	default:
 		return c.RawSingBoxJson
 	}
+}
+
+// ExportGroupShareLinks exports all portable URI links in order, skipping raw custom JSON,
+// chained nodes, detour-bound nodes, or protocols that cannot round-trip as single-line URIs.
+func ExportGroupShareLinks(profiles []model.ProxyProfile) (links string, exported int, skipped int) {
+	lines := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		if p.Config.Protocol == model.ProtocolCustom ||
+			p.Config.Protocol == model.ProtocolChain ||
+			strings.TrimSpace(p.Config.DetourRef) != "" {
+			skipped++
+			continue
+		}
+		link := strings.TrimSpace(ExportShareLink(p.Name, p.Config))
+		if link == "" || strings.ContainsAny(link, "\r\n") {
+			skipped++
+			continue
+		}
+		lines = append(lines, link)
+		exported++
+	}
+	return strings.Join(lines, "\n"), exported, skipped
 }
 
 // ExtractSubscriptionURL resolves a single subscription URL from plain HTTP(S), base64 sub://,

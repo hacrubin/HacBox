@@ -14,7 +14,9 @@ import com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto
 import com.hacrubin.hacbox.data.model.ParsedFullProxyDto
 import com.hacrubin.hacbox.data.model.PolicyTemplate
 import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.parser.ParsedProxy
+import com.hacrubin.hacbox.data.parser.ShareLinkParser
 import com.hacrubin.hacbox.data.parser.SubscriptionCompat
 import com.hacrubin.hacbox.data.parser.SubscriptionParser
 import com.hacrubin.hacbox.data.prefs.SettingsRepository
@@ -35,6 +37,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Credentials
@@ -233,8 +236,11 @@ class HacBoxRepository(
     }
 
     fun decodeConfig(entity: ProxyProfileEntity): ProxyConfig =
-        runCatching { json.decodeFromString<ProxyConfig>(entity.configJson) }
-            .getOrDefault(ProxyConfig(protocol = entity.protocolEnum, server = entity.server, serverPort = entity.serverPort))
+        decodeConfigOrNull(entity)
+            ?: ProxyConfig(protocol = entity.protocolEnum, server = entity.server, serverPort = entity.serverPort)
+
+    fun decodeConfigOrNull(entity: ProxyProfileEntity): ProxyConfig? =
+        runCatching { json.decodeFromString<ProxyConfig>(entity.configJson) }.getOrNull()
 
     fun encodeConfig(config: ProxyConfig): String = json.encodeToString(config)
 
@@ -1476,6 +1482,485 @@ class HacBoxRepository(
             next?.id ?: -1L
         }
         repairDanglingNodePolicySelections(replacementId, activeGroupId)
+    }
+
+    data class BatchExportResult(
+        val links: String,
+        val exported: Int,
+        val skipped: Int,
+    )
+
+    data class DeduplicateResult(
+        val removed: Int,
+        val needsReload: Boolean,
+    )
+
+    private data class CompiledDynamicFilterGroup(
+        val originGroupId: Long,
+        val tag: String,
+        val sourceGroupIds: Set<Long>,
+        val hasSourceLimit: Boolean,
+        val includeActive: Boolean,
+        val includeRaw: String,
+        val excludeRaw: String,
+        val includeRe: Regex?,
+        val excludeRe: Regex?,
+        val regexInvalid: Boolean,
+    )
+
+    private fun compileDynamicFilterGroups(
+        policyGroups: List<com.hacrubin.hacbox.data.model.PolicyGroupDto>,
+        overrideJson: String,
+    ): List<CompiledDynamicFilterGroup> {
+        val effectiveGroups = if (overrideJson.isNotBlank()) {
+            runCatching {
+                com.hacrubin.hacbox.service.CoreBridge.applyPolicyGroupOverrides(policyGroups, overrideJson)
+            }.getOrDefault(policyGroups)
+        } else {
+            policyGroups
+        }
+        val out = mutableListOf<CompiledDynamicFilterGroup>()
+        for (pg in effectiveGroups) {
+            val incRaw = pg.includeRegex.trim()
+            val excRaw = pg.excludeRegex.trim()
+            if (!(pg.includeAllNodes || pg.sourceGroupIds.isNotEmpty()) || (incRaw.isEmpty() && excRaw.isEmpty())) {
+                continue
+            }
+            var invalid = false
+            val incRe = if (incRaw.isNotEmpty()) {
+                runCatching { Regex(translateGoRe2ToJvmRegex(incRaw)) }.getOrElse { invalid = true; null }
+            } else {
+                null
+            }
+            val excRe = if (excRaw.isNotEmpty()) {
+                runCatching { Regex(translateGoRe2ToJvmRegex(excRaw)) }.getOrElse { invalid = true; null }
+            } else {
+                null
+            }
+            val explicitIds = pg.sourceGroupIds.filter { it > 0L }.toSet()
+            out += CompiledDynamicFilterGroup(
+                originGroupId = pg.originGroupId,
+                tag = pg.tag,
+                sourceGroupIds = explicitIds,
+                hasSourceLimit = pg.sourceGroupIds.isNotEmpty(),
+                includeActive = pg.sourceGroupIds.any { it == -1L },
+                includeRaw = incRaw,
+                excludeRaw = excRaw,
+                includeRe = incRe,
+                excludeRe = excRe,
+                regexInvalid = invalid,
+            )
+        }
+        out.sortWith(compareBy({ it.originGroupId }, { it.tag }, { it.includeRaw }, { it.excludeRaw }))
+        return out
+    }
+
+    /**
+     * Translates Go RE2 ASCII word-boundary/character-class shorthands (`\b`, `\B`, `\w`, `\W`, `\d`, `\D`)
+     * to explicit ASCII equivalents so JVM/ICU fallback matches Go RE2 (`regexp/syntax`) when native
+     * libcore evaluation is unavailable (e.g., pure-JVM unit tests).
+     */
+    private fun translateGoRe2ToJvmRegex(pattern: String): String {
+        val sb = StringBuilder(pattern.length + 32)
+        var inClass = false
+        var inQuote = false
+        var i = 0
+        while (i < pattern.length) {
+            val ch = pattern[i]
+            if (inQuote) {
+                if (ch == '\\' && i + 1 < pattern.length && pattern[i + 1] == 'E') {
+                    sb.append("\\E")
+                    inQuote = false
+                    i += 2
+                } else {
+                    sb.append(ch)
+                    i++
+                }
+                continue
+            }
+            if (ch == '\\' && i + 1 < pattern.length) {
+                val next = pattern[i + 1]
+                if (!inClass && next == 'Q') {
+                    sb.append("\\Q")
+                    inQuote = true
+                    i += 2
+                    continue
+                }
+                when {
+                    !inClass && next == 'b' -> {
+                        sb.append("(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))")
+                        i += 2
+                        continue
+                    }
+                    !inClass && next == 'B' -> {
+                        sb.append("(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))")
+                        i += 2
+                        continue
+                    }
+                    !inClass && next == 'w' -> {
+                        sb.append("[A-Za-z0-9_]")
+                        i += 2
+                        continue
+                    }
+                    !inClass && next == 'W' -> {
+                        sb.append("[^A-Za-z0-9_]")
+                        i += 2
+                        continue
+                    }
+                    !inClass && next == 'd' -> {
+                        sb.append("[0-9]")
+                        i += 2
+                        continue
+                    }
+                    !inClass && next == 'D' -> {
+                        sb.append("[^0-9]")
+                        i += 2
+                        continue
+                    }
+                    inClass && next == 'w' -> {
+                        sb.append("A-Za-z0-9_")
+                        i += 2
+                        continue
+                    }
+                    inClass && next == 'd' -> {
+                        sb.append("0-9")
+                        i += 2
+                        continue
+                    }
+                }
+                sb.append(ch).append(next)
+                i += 2
+                continue
+            }
+            if (ch == '[' && !inClass) {
+                inClass = true
+                sb.append(ch)
+                i++
+                if (i < pattern.length && pattern[i] == '^') {
+                    sb.append('^')
+                    i++
+                }
+                if (i < pattern.length && pattern[i] == ']') {
+                    sb.append(']')
+                    i++
+                }
+                continue
+            }
+            if (ch == ']' && inClass) {
+                inClass = false
+            }
+            sb.append(ch)
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun dynamicFilterSignatureForProfile(
+        entity: ProxyProfileEntity,
+        cfg: ProxyConfig,
+        groups: List<CompiledDynamicFilterGroup>,
+    ): String {
+        if (groups.isEmpty()) return ""
+        val sb = StringBuilder()
+        groups.forEachIndexed { i, dg ->
+            if (dg.hasSourceLimit) {
+                val inScope = entity.groupId in dg.sourceGroupIds ||
+                    (dg.includeActive && (dg.originGroupId <= 0L || dg.originGroupId == entity.groupId))
+                if (!inScope) return@forEachIndexed
+            }
+            val matchName = if (dg.originGroupId > 0L && cfg.sourceName.isNotBlank()) {
+                cfg.sourceName.trim()
+            } else {
+                entity.name
+            }
+            if (dg.regexInvalid) {
+                sb.append('|').append(i).append(":raw=").append(matchName)
+            } else {
+                val incOk = dg.includeRe?.containsMatchIn(matchName) ?: true
+                val excOk = dg.excludeRe?.containsMatchIn(matchName)?.not() ?: true
+                sb.append('|').append(i).append(if (incOk && excOk) ":1" else ":0")
+            }
+        }
+        return sb.toString()
+    }
+
+    suspend fun exportGroupShareLinks(groupId: Long): BatchExportResult = withContext(Dispatchers.IO) {
+        val list = if (groupId > 0L) db.profileDao().getByGroup(groupId) else db.profileDao().getAll()
+        val lines = mutableListOf<String>()
+        var exported = 0
+        var skipped = 0
+        for (entity in list) {
+            val cfg = decodeConfigOrNull(entity)
+            if (cfg == null ||
+                cfg.protocol == ProxyProtocol.CUSTOM ||
+                cfg.protocol == ProxyProtocol.CHAIN ||
+                cfg.detourRef.isNotBlank()
+            ) {
+                skipped++
+                continue
+            }
+            val link = ShareLinkParser.exportLink(entity.name, cfg).trim()
+            if (link.isEmpty() || '\n' in link || '\r' in link) {
+                skipped++
+                continue
+            }
+            lines += link
+            exported++
+        }
+        BatchExportResult(
+            links = lines.joinToString("\n"),
+            exported = exported,
+            skipped = skipped,
+        )
+    }
+
+    suspend fun deduplicateGroupProfiles(groupId: Long): DeduplicateResult = withContext(Dispatchers.IO) {
+        nodeTrafficMutex.withLock {
+            val cur = settings.current()
+            var removed = 0
+            var needsReload = false
+            var remapped = emptyMap<Long, Long>()
+            var nextSelectedId = cur.selectedProfileId
+            var nextGroupId = cur.selectedGroupId
+
+            db.withTransaction {
+                val targetProfiles = if (groupId > 0L) {
+                    db.profileDao().getByGroup(groupId)
+                } else {
+                    db.profileDao().getAll()
+                }
+                val allPolicyGroupEntities = db.policyGroupDao().getAll()
+                val decodedPolicyGroups = allPolicyGroupEntities.map { decodePolicyGroup(it) }
+                val decodedConfigs = LinkedHashMap<Long, ProxyConfig>(targetProfiles.size)
+                for (entity in targetProfiles) {
+                    val cfg = decodeConfigOrNull(entity) ?: continue
+                    decodedConfigs[entity.id] = cfg
+                }
+                val protectedOverrideIds = unparseableOverrideProtectedNodeIds(cur.overrideJson)
+                val nativeDynSigs = com.hacrubin.hacbox.service.CoreBridge.evaluateDynamicFilterSignatures(
+                    profiles = targetProfiles,
+                    decodedConfigs = decodedConfigs,
+                    policyGroups = decodedPolicyGroups,
+                    overrideJson = cur.overrideJson,
+                )
+                val fallbackDynGroups = if (nativeDynSigs == null) {
+                    compileDynamicFilterGroups(
+                        policyGroups = decodedPolicyGroups,
+                        overrideJson = cur.overrideJson,
+                    )
+                } else {
+                    emptyList()
+                }
+                val buckets = LinkedHashMap<Triple<Long, String, String>, MutableList<ProxyProfileEntity>>()
+                for (entity in targetProfiles) {
+                    val cfg = decodedConfigs[entity.id] ?: continue
+                    val fp = canonicalConfigFingerprint(cfg)
+                    val dynSig = if (entity.id in protectedOverrideIds) {
+                        "__override_protected_${entity.id}"
+                    } else {
+                        nativeDynSigs?.get(entity.id)
+                            ?: dynamicFilterSignatureForProfile(entity, cfg, fallbackDynGroups)
+                    }
+                    buckets.getOrPut(Triple(entity.groupId, fp, dynSig)) { mutableListOf() }.add(entity)
+                }
+
+                val map = LinkedHashMap<Long, Long>()
+                val toDelete = mutableListOf<ProxyProfileEntity>()
+                for (items in buckets.values) {
+                    if (items.size <= 1) continue
+                    var best = items.first()
+                    for (idx in 1 until items.size) {
+                        if (isBetterDedupSurvivor(items[idx], best, cur.selectedProfileId)) {
+                            best = items[idx]
+                        }
+                    }
+                    var extraUp = 0L
+                    var extraDown = 0L
+                    for (item in items) {
+                        if (item.id == best.id) continue
+                        map[item.id] = best.id
+                        toDelete += item
+                        extraUp += item.uplinkBytes
+                        extraDown += item.downlinkBytes
+                    }
+                    if (extraUp > 0L || extraDown > 0L) {
+                        db.profileDao().addTraffic(best.id, extraUp, extraDown)
+                    }
+                }
+
+                if (map.isEmpty()) return@withTransaction
+
+                remapped = map
+                removed = toDelete.size
+                toDelete.forEach { db.profileDao().delete(it) }
+                db.trafficStatsDao().remapNodeHistory(map)
+
+                // Remap references in policy groups
+                for (pg in allPolicyGroupEntities) {
+                    val (nextSel, selChanged) = remapNodeRefString(pg.selected, map)
+                    val parsedRefs = runCatching {
+                        json.decodeFromString<List<String>>(pg.memberRefsJson)
+                    }.getOrDefault(emptyList())
+                    var refsChanged = false
+                    val dedupRefs = LinkedHashSet<String>()
+                    for (ref in parsedRefs) {
+                        val (mappedRef, changed) = remapNodeRefString(ref, map)
+                        if (changed) refsChanged = true
+                        if (!dedupRefs.add(mappedRef)) refsChanged = true
+                    }
+                    if (selChanged || refsChanged) {
+                        val nextRefsJson = if (refsChanged) json.encodeToString(dedupRefs.toList()) else pg.memberRefsJson
+                        db.policyGroupDao().update(pg.copy(selected = nextSel, memberRefsJson = nextRefsJson))
+                        needsReload = true
+                    }
+                }
+
+                // Remap references in routing rules
+                val allRules = db.routingRuleDao().getAll()
+                for (rule in allRules) {
+                    val (nextOb, obChanged) = remapNodeRefString(rule.outbound, map)
+                    if (obChanged) {
+                        db.routingRuleDao().update(rule.copy(outbound = nextOb))
+                        needsReload = true
+                    }
+                }
+
+                // Remap detourRef / chainHops in surviving profiles (skipping any undecodable rows)
+                val remaining = db.profileDao().getAll()
+                for (prof in remaining) {
+                    val cfg = decodeConfigOrNull(prof) ?: continue
+                    val (nextDetour, detourChanged) = remapNodeRefString(cfg.detourRef, map)
+                    var hopsChanged = false
+                    val nextHops = if (cfg.chainHops.isEmpty()) {
+                        cfg.chainHops
+                    } else {
+                        cfg.chainHops.map { hop ->
+                            val (mappedHop, changed) = remapNodeRefString(hop, map)
+                            if (changed) hopsChanged = true
+                            mappedHop
+                        }
+                    }
+                    if (detourChanged || hopsChanged) {
+                        val updatedCfg = cfg.copy(detourRef = nextDetour, chainHops = nextHops)
+                        db.profileDao().update(prof.copy(configJson = encodeConfig(updatedCfg)))
+                        needsReload = true
+                    }
+                }
+
+                val mappedSel = map[cur.selectedProfileId]
+                if (mappedSel != null) {
+                    nextSelectedId = mappedSel
+                    needsReload = true
+                } else if (cur.selectedProfileId > 0L && db.profileDao().getById(cur.selectedProfileId) == null) {
+                    val fallback = db.profileDao().getByGroup(groupId).firstOrNull()
+                        ?: db.profileDao().getAll().firstOrNull()
+                    nextSelectedId = fallback?.id ?: -1L
+                    nextGroupId = fallback?.groupId ?: cur.selectedGroupId
+                    needsReload = true
+                }
+
+                val updatedLastByGroup = cur.lastProfileByGroup.mapValues { (_, pid) -> map[pid] ?: pid }
+                val updatedOverrideJson = remapOverrideJson(cur.overrideJson, map)
+                val overrideChanged = updatedOverrideJson != cur.overrideJson
+                if (overrideChanged) {
+                    needsReload = true
+                }
+                if (nextSelectedId != cur.selectedProfileId ||
+                    nextGroupId != cur.selectedGroupId ||
+                    updatedLastByGroup != cur.lastProfileByGroup ||
+                    overrideChanged
+                ) {
+                    settings.update {
+                        it.copy(
+                            selectedProfileId = nextSelectedId,
+                            selectedGroupId = nextGroupId,
+                            lastProfileByGroup = updatedLastByGroup,
+                            overrideJson = if (overrideChanged) remapOverrideJson(it.overrideJson, map) else it.overrideJson,
+                        )
+                    }
+                }
+                repairDanglingNodePolicySelections(nextSelectedId, nextGroupId)
+            }
+
+            if (remapped.isNotEmpty()) {
+                nodeTrafficIds.remap(remapped)
+                if (cur.policyGroupsEnabled) {
+                    needsReload = true
+                }
+            }
+            DeduplicateResult(removed = removed, needsReload = needsReload)
+        }
+    }
+
+    internal fun canonicalConfigFingerprint(config: ProxyConfig): String {
+        val rawServer = config.server.trim()
+        val unwrappedServer = if (rawServer.startsWith("[") && rawServer.endsWith("]") && rawServer.length > 2) {
+            rawServer.substring(1, rawServer.length - 1)
+        } else {
+            rawServer
+        }
+        val normalizedRawJson = config.rawSingBoxJson.trim().let { raw ->
+            if (raw.isEmpty()) ""
+            else runCatching {
+                canonicalizeJsonElement(json.parseToJsonElement(raw)).toString()
+            }.getOrDefault(raw)
+        }
+        val normalized = config.copy(
+            server = unwrappedServer.lowercase(),
+            method = config.method.trim().lowercase(),
+            security = config.security.trim().lowercase(),
+            packetEncoding = config.packetEncoding.trim().lowercase(),
+            transport = config.transport.trim().lowercase().ifEmpty { "tcp" },
+            transportHeaders = config.transportHeaders.toSortedMap(),
+            wgAmnezia = config.wgAmnezia.toSortedMap(),
+            sni = config.sni.trim().lowercase(),
+            transportHost = config.transportHost.trim().lowercase(),
+            utlsFingerprint = config.utlsFingerprint.trim().lowercase(),
+            congestionControl = config.congestionControl.trim().lowercase(),
+            udpRelayMode = config.udpRelayMode.trim().lowercase(),
+            rawSingBoxJson = normalizedRawJson,
+            sourceProvider = "",
+            sourceName = "",
+        )
+        return json.encodeToString(normalized)
+    }
+
+    private fun canonicalizeJsonElement(el: JsonElement): JsonElement = when (el) {
+        is JsonObject -> JsonObject(el.entries.sortedBy { it.key }.associate { it.key to canonicalizeJsonElement(it.value) })
+        is JsonArray -> JsonArray(el.map { canonicalizeJsonElement(it) })
+        else -> el
+    }
+
+    private fun isBetterDedupSurvivor(
+        a: ProxyProfileEntity,
+        b: ProxyProfileEntity,
+        selectedId: Long,
+    ): Boolean {
+        val aSel = a.id == selectedId
+        val bSel = b.id == selectedId
+        if (aSel != bSel) return aSel
+        val aPos = a.latencyMs > 0
+        val bPos = b.latencyMs > 0
+        if (aPos != bPos) return aPos
+        if (aPos && bPos && a.latencyMs != b.latencyMs) return a.latencyMs < b.latencyMs
+        val aTimedOut = a.latencyMs == 0
+        val bTimedOut = b.latencyMs == 0
+        if (aTimedOut != bTimedOut) return !aTimedOut
+        if (a.orderIndex != b.orderIndex) return a.orderIndex < b.orderIndex
+        return a.id < b.id
+    }
+
+    private fun remapNodeRefString(raw: String, remapped: Map<Long, Long>): Pair<String, Boolean> {
+        val trimmed = raw.trim()
+        val prefix = when {
+            trimmed.startsWith("node:") -> "node:"
+            trimmed.startsWith("node_") -> "node_"
+            else -> return raw to false
+        }
+        val id = trimmed.removePrefix(prefix).toLongOrNull() ?: return raw to false
+        val next = remapped[id] ?: return raw to false
+        if (next == id) return raw to false
+        return "node:$next" to true
     }
 
     suspend fun addTrafficToProfile(profileId: Long, up: Long, down: Long) {
@@ -2782,8 +3267,25 @@ class HacBoxRepository(
             return if (newId == oldId) raw else "node:$newId"
         }
 
-        // Patch only node references. Re-encoding a typed override would discard
-        // fields added by a newer client during a cross-device sync.
+        private val rawNodeRefPattern = Regex("""node:(\d+)""")
+
+        /**
+         * Returns any `node:<id>` IDs referenced in a non-blank overrideJson that fails JSON parsing,
+         * so deduplication refuses to delete those nodes rather than leaving dangling references.
+         */
+        internal fun unparseableOverrideProtectedNodeIds(raw: String): Set<Long> {
+            if (raw.isBlank()) return emptySet()
+            val parsed = runCatching { remapJson.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            if (parsed != null) return emptySet()
+            val out = LinkedHashSet<Long>()
+            for (m in rawNodeRefPattern.findAll(raw)) {
+                m.groupValues.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L }?.let { out.add(it) }
+            }
+            return out
+        }
+
+        // Patch only node references (remapping and deduplicating order-preservingly).
+        // Re-encoding a typed override would discard fields added by a newer client during sync.
         internal fun remapOverrideJson(raw: String, remap: Map<Long, Long>): String {
             if (raw.isBlank() || remap.isEmpty()) return raw
             val root = runCatching { remapJson.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return raw
@@ -2791,11 +3293,16 @@ class HacBoxRepository(
             val updated = groups.map { item ->
                 val group = item as? JsonObject ?: return@map item
                 val refs = group["memberRefs"] as? JsonArray ?: return@map item
-                val next = refs.map { value ->
+                val next = mutableListOf<JsonElement>()
+                val seenStrings = LinkedHashSet<String>()
+                for (value in refs) {
                     if (value is JsonPrimitive && value.isString) {
-                        JsonPrimitive(remapNodeRef(value.content, remap))
+                        val mapped = remapNodeRef(value.content, remap)
+                        if (seenStrings.add(mapped)) {
+                            next += JsonPrimitive(mapped)
+                        }
                     } else {
-                        value
+                        next += value
                     }
                 }
                 if (next == refs) group else JsonObject(group + ("memberRefs" to JsonArray(next)))

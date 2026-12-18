@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -364,6 +365,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	mainPause = service.FromContext[pause.Manager](ctx)
 	coreRunning.Store(true)
 	instanceMu.Unlock()
+	startTailscaleWatcher(instance, ctx)
 	scheduleStartupMemoryTrim(ctx)
 	return nil
 }
@@ -404,6 +406,7 @@ func stopLocked(resetDirectIPv6 bool) error {
 		directIPv6Enabled.Store(true)
 	}
 	instanceMu.Unlock()
+	resetTailscaleWatcher()
 	debug.SetMemoryLimit(minSoftMemoryLimitBytes)
 	runtime.GC()
 	debug.FreeOSMemory()
@@ -793,6 +796,38 @@ func ApplyPolicyGroupOverridesJson(policyGroupsJson string, overrideJson string)
 	}
 	merged := override.ApplyToPolicyGroups(groups, cfg)
 	raw, err := json.Marshal(merged)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// EvaluateDynamicFilterSignaturesJson evaluates regex-based dynamic policy group signatures
+// using the exact Go RE2 engine shared with the topology compiler.
+func EvaluateDynamicFilterSignaturesJson(profilesJson string, policyGroupsJson string, overrideJson string) (string, error) {
+	var profiles []topology.DynamicFilterProfileInput
+	if strings.TrimSpace(profilesJson) != "" {
+		if err := json.Unmarshal([]byte(profilesJson), &profiles); err != nil {
+			return "", err
+		}
+	}
+	var groups []topology.PolicyGroupInput
+	if strings.TrimSpace(policyGroupsJson) != "" {
+		if err := json.Unmarshal([]byte(policyGroupsJson), &groups); err != nil {
+			return "", err
+		}
+	}
+	if strings.TrimSpace(overrideJson) != "" {
+		var cfg override.Config
+		if err := json.Unmarshal([]byte(overrideJson), &cfg); err == nil && cfg.Enabled {
+			groups = override.ApplyToPolicyGroups(groups, cfg)
+		}
+	}
+	res := topology.EvaluateDynamicFilterSignatures(topology.DynamicFilterSignatureRequest{
+		Profiles:     profiles,
+		PolicyGroups: groups,
+	})
+	raw, err := json.Marshal(res)
 	if err != nil {
 		return "", err
 	}

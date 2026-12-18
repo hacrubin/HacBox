@@ -382,6 +382,68 @@ type AppSettings struct {
 	WebdavPassword         string          `json:"webdavPassword"`
 
 	ExternalController controller.Settings `json:"externalController"`
+	Tailscale          TailscaleConfig     `json:"tailscale"`
+}
+
+// TailscaleConfig stores device-local Tailscale mesh networking settings.
+// AuthKey is a local secret and must remain excluded from cloud sync payloads.
+type TailscaleConfig struct {
+	Enabled                bool   `json:"enabled"`
+	Hostname               string `json:"hostname,omitempty"`
+	ControlUrl             string `json:"controlUrl,omitempty"`
+	AuthKey                string `json:"authKey,omitempty"`
+	Ephemeral              bool   `json:"ephemeral,omitempty"`
+	AcceptRoutes           bool   `json:"acceptRoutes,omitempty"`
+	ExitNode               string `json:"exitNode,omitempty"`
+	ExitNodeAllowLanAccess bool   `json:"exitNodeAllowLanAccess,omitempty"`
+	DetourMode             string `json:"detourMode,omitempty"` // DIRECT | PROXY
+}
+
+func DefaultTailscaleConfig() TailscaleConfig {
+	return TailscaleConfig{
+		DetourMode: "DIRECT",
+	}
+}
+
+type TailscalePeerStatus struct {
+	StableID       string   `json:"stableId"`
+	HostName       string   `json:"hostName"`
+	DNSName        string   `json:"dnsName"`
+	OS             string   `json:"os,omitempty"`
+	TailscaleIPs   []string `json:"tailscaleIps"`
+	Online         bool     `json:"online"`
+	ExitNode       bool     `json:"exitNode"`
+	ExitNodeOption bool     `json:"exitNodeOption"`
+	Expired        bool     `json:"expired"`
+	Active         bool     `json:"active"`
+	RxBytes        int64    `json:"rxBytes,omitempty"`
+	TxBytes        int64    `json:"txBytes,omitempty"`
+	LastSeen       int64    `json:"lastSeen,omitempty"`
+	KeyExpiry      int64    `json:"keyExpiry,omitempty"`
+}
+
+type TailscaleStatusSnapshot struct {
+	Running        bool                  `json:"running"`
+	EndpointActive bool                  `json:"endpointActive"`
+	BackendState   string                `json:"backendState"`
+	AuthURL        string                `json:"authUrl,omitempty"`
+	NetworkName    string                `json:"networkName,omitempty"`
+	MagicDNSSuffix string                `json:"magicDnsSuffix,omitempty"`
+	KeyAuth        bool                  `json:"keyAuth,omitempty"`
+	Self           *TailscalePeerStatus  `json:"self,omitempty"`
+	ExitNode       *TailscalePeerStatus  `json:"exitNode,omitempty"`
+	Peers          []TailscalePeerStatus `json:"peers"`
+	Error          string                `json:"error,omitempty"`
+}
+
+type TailscalePingResult struct {
+	LatencyMs      float64 `json:"latencyMs"`
+	IsDirect       bool    `json:"isDirect"`
+	Endpoint       string  `json:"endpoint,omitempty"`
+	PeerRelay      string  `json:"peerRelay,omitempty"`
+	DERPRegionID   int32   `json:"derpRegionId,omitempty"`
+	DERPRegionCode string  `json:"derpRegionCode,omitempty"`
+	Error          string  `json:"error,omitempty"`
 }
 
 func DefaultTunMTU() int {
@@ -398,6 +460,7 @@ func DefaultAppSettings() AppSettings {
 		TunEnabled:           false,
 		MixedPort:            2080,
 		ExternalController:   controller.Defaults(),
+		Tailscale:            DefaultTailscaleConfig(),
 		AllowLan:             false,
 		StrictRoute:          true,
 		Ipv6Mode:             "ENABLE",
@@ -690,6 +753,7 @@ type StateSnapshot struct {
 	PolicyGroups            []PolicyGroup           `json:"policyGroups"`
 	RuntimeGroups    []OutboundGroupSnapshot `json:"runtimeGroups"`
 	Status           CoreStatus              `json:"status"`
+	TailscaleStatus  TailscaleStatusSnapshot `json:"tailscaleStatus"`
 	Privilege        PrivilegeStatus         `json:"privilege"`
 	Timestamp        int64                   `json:"timestamp"`
 }

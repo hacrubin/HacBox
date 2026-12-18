@@ -103,6 +103,8 @@ export const ProxiesPage: React.FC = () => {
   const testProfiles = useAppStore((s) => s.testProfiles)
   const clearLatencies = useAppStore((s) => s.clearLatencies)
   const deleteTimedOut = useAppStore((s) => s.deleteTimedOut)
+  const deduplicateProfiles = useAppStore((s) => s.deduplicateProfiles)
+  const exportGroupLinks = useAppStore((s) => s.exportGroupLinks)
   const savePolicyGroup = useAppStore((s) => s.savePolicyGroup)
   const deletePolicyGroup = useAppStore((s) => s.deletePolicyGroup)
   const applyPolicyTemplate = useAppStore((s) => s.applyPolicyTemplate)
@@ -268,6 +270,10 @@ export const ProxiesPage: React.FC = () => {
   const handleCopyLink = async (profileId: number) => {
     try {
       const res = await window.hacbox.rpc<{ link: string }>('profile/exportLink', { profileId })
+      if (!res.link?.trim()) {
+        toast(strings.exportNoNodes, 'info')
+        return
+      }
       await window.hacbox.writeClipboard(res.link)
       toast(strings.copied, 'success')
     } catch (err) {
@@ -366,6 +372,35 @@ export const ProxiesPage: React.FC = () => {
                     }
                   ]
                 : [
+                    {
+                      label: strings.exportAllNodes,
+                      glyph: 'Export',
+                      onClick: async () => {
+                        try {
+                          const res = await exportGroupLinks(activeGroupId)
+                          if (res.exported <= 0 || !res.links.trim()) {
+                            toast(strings.exportNoNodes, 'info')
+                            return
+                          }
+                          await window.hacbox.writeClipboard(res.links)
+                          toast(strings.exportedAllNodes(res.exported, res.skipped), 'success')
+                        } catch (err) {
+                          toast((err as Error).message, 'error')
+                        }
+                      }
+                    },
+                    {
+                      label: strings.deduplicateNodes,
+                      glyph: 'Deduplicate',
+                      onClick: async () => {
+                        try {
+                          const n = await deduplicateProfiles(activeGroupId)
+                          toast(strings.deduplicatedNodes(n), n > 0 ? 'success' : 'info')
+                        } catch (err) {
+                          toast((err as Error).message, 'error')
+                        }
+                      }
+                    },
                     {
                       label: strings.clearTestResults,
                       glyph: 'Sync',

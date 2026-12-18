@@ -24,6 +24,9 @@ import type {
   RuleSetsListResponse,
   RunningProcessInfo,
   StateSnapshot,
+  TailscaleConfig,
+  TailscalePingResult,
+  TailscaleStatusSnapshot,
   TrafficRange,
   TrafficStatsResponse
 } from '@shared/types'
@@ -35,6 +38,7 @@ export type ToolDetailKey =
   | 'logs'
   | 'singbox_dashboard'
   | 'routing'
+  | 'tailscale'
   | 'win_bridge'
   | 'app_proxy'
   | 'cloud_sync'
@@ -86,6 +90,7 @@ interface AppStoreState {
   focusedPolicyGroupTag: string | null
   egressTargetGroupTag: string | null
   status: CoreStatus | null
+  tailscaleStatus: TailscaleStatusSnapshot
   privilege: PrivilegeStatus | null
   stats: CoreStatsSnapshot
   trafficHistory: TrafficPoint[]
@@ -128,7 +133,8 @@ interface AppStoreState {
   toggleCore: () => Promise<void>
   updateSettings: (
     patch: Partial<AppSettings>,
-    reloadIfRunning?: boolean
+    reloadIfRunning?: boolean,
+    tailscaleFields?: string[]
   ) => Promise<{
     ok: boolean
     busyPort?: boolean
@@ -158,6 +164,12 @@ interface AppStoreState {
   fetchTrafficStats: (range: TrafficRange) => Promise<TrafficStatsResponse>
   resetAllTrafficHistory: () => Promise<void>
   deleteTimedOut: (groupId: number) => Promise<number>
+  deduplicateProfiles: (groupId: number) => Promise<number>
+  exportGroupLinks: (groupId: number) => Promise<{ links: string; exported: number; skipped: number }>
+  refreshTailscaleStatus: () => Promise<TailscaleStatusSnapshot>
+  setTailscaleExitNode: (stableId: string, exitNode: string) => Promise<void>
+  pingTailscalePeer: (peerIp: string, timeoutMs?: number) => Promise<TailscalePingResult>
+  logoutTailscale: () => Promise<void>
   testProfiles: (profileIds: number[]) => Promise<void>
   saveRule: (rule: RoutingRule) => Promise<void>
   deleteRule: (ruleId: number) => Promise<void>
@@ -585,6 +597,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   focusedPolicyGroupTag: null,
   egressTargetGroupTag: null,
   status: null,
+  tailscaleStatus: {
+    running: false,
+    endpointActive: false,
+    backendState: '',
+    peers: []
+  },
   privilege: null,
   stats: emptyStats,
   trafficHistory: Array.from({ length: 40 }, (_, i) => ({
@@ -690,6 +708,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       policyGroups: snap.policyGroups ?? get().policyGroups,
       runtimeGroups: snap.runtimeGroups ?? (effectiveStatus.state === 'RUNNING' ? get().runtimeGroups : []),
       status: effectiveStatus,
+      tailscaleStatus: snap.tailscaleStatus ?? get().tailscaleStatus,
       privilege: snap.privilege
     })
 
@@ -724,6 +743,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       window.hacbox.onCoreEvent((ev) => {
         if (ev.method === 'event/stateSync') {
           get().applySnapshot(ev.params as StateSnapshot)
+        } else if (ev.method === 'event/tailscaleStatus') {
+          const ts = ev.params as TailscaleStatusSnapshot
+          if (ts && typeof ts === 'object') {
+            set({ tailscaleStatus: { ...ts, peers: ts.peers || [] } })
+          }
         } else if (ev.method === 'event/coreState') {
           const st = ev.params as CoreStatus
           if (!snapshotGuard.acceptStatus(st)) {
@@ -932,7 +956,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  updateSettings: async (patch, reloadIfRunning = false) => {
+  updateSettings: async (patch, reloadIfRunning = false, tailscaleFields) => {
     if (coreDisconnected) return { ok: false, error: 'disconnected' }
     const startEpoch = connectionEpoch
     if (snapshotResyncPromise) {
@@ -951,7 +975,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
     const current = get().settings
     if (!current) return { ok: false, error: 'missing settings' }
-    const merged: AppSettings = { ...current, ...patch }
+    let nextPatch = patch
+    if (patch.tailscale && tailscaleFields && tailscaleFields.length > 0 && current.tailscale) {
+      const projected: Record<string, unknown> = { ...current.tailscale }
+      const incoming = patch.tailscale as unknown as Record<string, unknown>
+      for (const key of tailscaleFields) {
+        if (key in incoming) projected[key] = incoming[key]
+      }
+      nextPatch = { ...patch, tailscale: projected as unknown as TailscaleConfig }
+    }
+    const merged: AppSettings = { ...current, ...nextPatch }
     set({ settings: merged })
     try {
       if (typeof patch.launchAtLogin === 'boolean') {
@@ -961,11 +994,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       }
       const fields = Object.keys(patch).filter((k) => (patch as Record<string, unknown>)[k] !== undefined)
-      const snap = await window.hacbox.rpc<StateSnapshot>('settings/update', {
+      const payload: Record<string, unknown> = {
         settings: merged,
         fields,
         reloadIfRunning
-      })
+      }
+      if (tailscaleFields && tailscaleFields.length > 0) {
+        payload.tailscaleFields = tailscaleFields
+      }
+      const snap = await window.hacbox.rpc<StateSnapshot>('settings/update', payload)
       if (startEpoch === connectionEpoch) {
         get().applySnapshot(snap)
       }
@@ -1147,6 +1184,52 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     })
     get().applySnapshot(res.state)
     return res.removed
+  },
+
+  deduplicateProfiles: async (groupId) => {
+    if (!Number.isInteger(groupId) || groupId <= 0) {
+      throw new Error('Invalid groupId')
+    }
+    const res = await window.hacbox.rpc<{ removed: number; state: StateSnapshot }>('profiles/deduplicate', {
+      groupId
+    })
+    get().applySnapshot(res.state)
+    return res.removed
+  },
+
+  exportGroupLinks: async (groupId) => {
+    if (!Number.isInteger(groupId) || groupId <= 0) {
+      throw new Error('Invalid groupId')
+    }
+    return window.hacbox.rpc<{ links: string; exported: number; skipped: number }>('profiles/exportLinks', {
+      groupId
+    })
+  },
+
+  refreshTailscaleStatus: async () => {
+    const ts = await window.hacbox.rpc<TailscaleStatusSnapshot>('tailscale/status')
+    const normalized = { ...ts, peers: ts?.peers || [] }
+    set({ tailscaleStatus: normalized })
+    return normalized
+  },
+
+  setTailscaleExitNode: async (stableId, exitNode) => {
+    const res = await window.hacbox.rpc<{ status: TailscaleStatusSnapshot; state: StateSnapshot }>(
+      'tailscale/setExitNode',
+      { stableId, exitNode }
+    )
+    if (res.state) get().applySnapshot(res.state)
+    if (res.status) set({ tailscaleStatus: { ...res.status, peers: res.status.peers || [] } })
+  },
+
+  pingTailscalePeer: async (peerIp, timeoutMs = 8000) => {
+    return window.hacbox.rpc<TailscalePingResult>('tailscale/ping', { peerIp, timeoutMs })
+  },
+
+  logoutTailscale: async () => {
+    const res = await window.hacbox.rpc<{ status: TailscaleStatusSnapshot; state: StateSnapshot }>('tailscale/logout')
+    if (res.state) get().applySnapshot(res.state)
+    if (res.status) set({ tailscaleStatus: { ...res.status, peers: res.status.peers || [] } })
   },
 
   testProfiles: async (profileIds) => {

@@ -9,6 +9,7 @@ import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.ServiceMode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
@@ -70,9 +71,16 @@ object SingBoxConfigBuilder {
         require(isDirectOnly || SubscriptionCompat.canSelect(config)) {
             "Unsupported node settings. Refresh the subscription or select another node."
         }
+        if (settings.tailscale.enabled) {
+            require(isValidTailscaleControlUrl(settings.tailscale.controlUrl)) {
+                "Invalid Tailscale control URL: must be a valid http:// or https:// URL."
+            }
+        }
 
         val enabledRules = if (settings.outboundMode == OutboundMode.RULE) {
-            rules.filter { it.enabled }
+            rules.filter {
+                it.enabled && (settings.tailscale.enabled || !it.outbound.trim().equals(TAILSCALE_ENDPOINT_TAG, ignoreCase = true))
+            }
         } else {
             emptyList()
         }
@@ -151,6 +159,7 @@ object SingBoxConfigBuilder {
                     directIpv6Enabled = directIpv6,
                     clientInbounds = clientInbounds,
                     includeLocalDnsSuffixes = settings.outboundMode != OutboundMode.GLOBAL,
+                    includeTailscale = settings.tailscale.enabled,
                 ),
             )
 
@@ -178,17 +187,21 @@ object SingBoxConfigBuilder {
                 }
             }
 
-            if (isWireGuard) {
-                putJsonArray("endpoints") {
+            val endpointsList = buildList<JsonObject> {
+                if (isWireGuard) {
                     add(buildWireGuardEndpoint(config, "proxy"))
-                }
-            } else if (isOpenConnect) {
-                putJsonArray("endpoints") {
+                } else if (isOpenConnect) {
                     add(buildOpenConnectEndpoint(config, "proxy"))
-                }
-            } else if (isOpenVpn) {
-                putJsonArray("endpoints") {
+                } else if (isOpenVpn) {
                     add(buildOpenVpnEndpoint(config, "proxy"))
+                }
+                if (settings.tailscale.enabled) {
+                    add(buildTailscaleEndpoint(settings.tailscale, detourTag = if (!isDirectOnly) "proxy" else ""))
+                }
+            }
+            if (endpointsList.isNotEmpty()) {
+                putJsonArray("endpoints") {
+                    endpointsList.forEach { add(it) }
                 }
             }
 
@@ -249,6 +262,9 @@ object SingBoxConfigBuilder {
                     addJsonObject {
                         put("protocol", "dns")
                         put("action", "hijack-dns")
+                    }
+                    if (settings.tailscale.enabled) {
+                        addTailscaleRouteRules()
                     }
                     if (settings.outboundMode != OutboundMode.GLOBAL && !(settings.resolveDestination && !settings.enableFakeDns)) {
                         val localDnsSuffixes = normalizeDomainSuffixTokens(settings.localDnsDomainSuffixes)
@@ -445,6 +461,9 @@ object SingBoxConfigBuilder {
         directIpv6Enabled: Boolean = settings.ipv6Enabled,
         clientInbounds: List<String> = emptyList(),
         includeLocalDnsSuffixes: Boolean = false,
+        includeTailscale: Boolean = false,
+        tailscaleEndpointTag: String = TAILSCALE_ENDPOINT_TAG,
+        tailscaleDnsTag: String = TAILSCALE_DNS_TAG,
     ): JsonObject = buildJsonObject {
         val useFakeIp = includeRemote &&
             settings.enableFakeDns &&
@@ -496,6 +515,9 @@ object SingBoxConfigBuilder {
             addJsonObject {
                 put("type", "local")
                 put("tag", "dns-local")
+            }
+            if (includeTailscale) {
+                add(buildTailscaleDnsServer(tailscaleDnsTag, tailscaleEndpointTag))
             }
             if (localDnsSuffixes.isNotEmpty()) {
                 addJsonObject {
@@ -556,6 +578,9 @@ object SingBoxConfigBuilder {
             // DNS lookups unaffected.
             if (!tunIpv6Enabled && clientInbounds.isNotEmpty()) {
                 addClientQuerySuppression(queryTypes = listOf("AAAA"))
+            }
+            if (includeTailscale) {
+                dnsRuleObjects += buildTailscaleDnsRule(tailscaleDnsTag)
             }
 
             // User-configured domain suffixes resolved via the active physical underlying network DNS
@@ -766,6 +791,9 @@ object SingBoxConfigBuilder {
                     put("action", "predefined")
                     put("rcode", "NOERROR")
                 }
+            }
+            if (includeTailscale) {
+                directDnsRuleObjects += buildTailscaleDnsRule(tailscaleDnsTag)
             }
             if (localDnsSuffixes.isNotEmpty()) {
                 directDnsRuleObjects += buildJsonObject {
@@ -1688,8 +1716,15 @@ object SingBoxConfigBuilder {
         defaultFinalOutbound: String = "proxy",
     ): String {
         val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
+        if (settings.tailscale.enabled) {
+            require(isValidTailscaleControlUrl(settings.tailscale.controlUrl)) {
+                "Invalid Tailscale control URL: must be a valid http:// or https:// URL."
+            }
+        }
         val enabledRules = if (settings.outboundMode == OutboundMode.RULE) {
-            rules.filter { it.enabled }
+            rules.filter {
+                it.enabled && (settings.tailscale.enabled || !it.outbound.trim().equals(TAILSCALE_ENDPOINT_TAG, ignoreCase = true))
+            }
         } else {
             emptyList()
         }
@@ -1715,6 +1750,29 @@ object SingBoxConfigBuilder {
         }
         val serverStrat = settings.serverDomainStrategy.singBoxValue
         val primaryTag = compiled.primaryTag.ifBlank { "proxy" }
+        val usedTagsLower = mutableSetOf("direct", "block")
+        compiled.outbounds.forEach { el ->
+            (el as? JsonObject)?.get("tag")?.let { (it as? JsonPrimitive)?.content }
+                ?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { usedTagsLower += it }
+        }
+        compiled.endpoints.forEach { el ->
+            (el as? JsonObject)?.get("tag")?.let { (it as? JsonPrimitive)?.content }
+                ?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { usedTagsLower += it }
+        }
+        val usedDnsTagsLower = mutableSetOf("dns-remote", "dns-direct", "dns-local", "dns-fakeip", NODE_DEFAULT_DNS_TAG, PHYSICAL_DNS_TAG)
+        compiled.nodeDnsServers.keys.forEach { k ->
+            k.trim().lowercase().takeIf { it.isNotEmpty() }?.let { usedDnsTagsLower += it }
+        }
+        val resolvedTsTag = if (settings.tailscale.enabled) resolveTailscaleEndpointTag(usedTagsLower) else TAILSCALE_ENDPOINT_TAG
+        val resolvedTsDnsTag = if (settings.tailscale.enabled) resolveTailscaleDnsTag(usedDnsTagsLower) else TAILSCALE_DNS_TAG
+        val effectiveRuleOutboundMap = if (settings.tailscale.enabled && resolvedTsTag != TAILSCALE_ENDPOINT_TAG) {
+            compiled.ruleOutboundMap.mapValues { (k, v) ->
+                if (k.trim().equals(TAILSCALE_ENDPOINT_TAG, ignoreCase = true)) resolvedTsTag else v
+            }
+        } else {
+            compiled.ruleOutboundMap
+        }
+
         val resolvedFinal = when {
             isDirectOnly -> "direct"
             settings.outboundMode == OutboundMode.RULE && defaultFinalOutbound.equals("direct", ignoreCase = true) -> "direct"
@@ -1726,7 +1784,7 @@ object SingBoxConfigBuilder {
                 availableRuleSets = activeRuleSetTags,
                 finalOutbound = resolvedFinal,
                 primaryTag = primaryTag,
-                outboundMap = compiled.ruleOutboundMap,
+                outboundMap = effectiveRuleOutboundMap,
             )
         }
 
@@ -1765,6 +1823,9 @@ object SingBoxConfigBuilder {
                     directIpv6Enabled = directIpv6,
                     clientInbounds = clientInbounds,
                     includeLocalDnsSuffixes = settings.outboundMode != OutboundMode.GLOBAL,
+                    includeTailscale = settings.tailscale.enabled,
+                    tailscaleEndpointTag = resolvedTsTag,
+                    tailscaleDnsTag = resolvedTsDnsTag,
                 ),
             )
 
@@ -1792,9 +1853,21 @@ object SingBoxConfigBuilder {
                 }
             }
 
-            if (compiled.endpoints.isNotEmpty()) {
+            val allEndpoints = buildList<kotlinx.serialization.json.JsonElement> {
+                addAll(compiled.endpoints)
+                if (settings.tailscale.enabled) {
+                    add(
+                        buildTailscaleEndpoint(
+                            settings.tailscale,
+                            detourTag = if (!isDirectOnly) primaryTag else "",
+                            endpointTag = resolvedTsTag,
+                        ),
+                    )
+                }
+            }
+            if (allEndpoints.isNotEmpty()) {
                 putJsonArray("endpoints") {
-                    compiled.endpoints.forEach { add(it) }
+                    allEndpoints.forEach { add(it) }
                 }
             }
 
@@ -1842,6 +1915,9 @@ object SingBoxConfigBuilder {
                         put("protocol", "dns")
                         put("action", "hijack-dns")
                     }
+                    if (settings.tailscale.enabled) {
+                        addTailscaleRouteRules(resolvedTsTag)
+                    }
                     if (settings.outboundMode != OutboundMode.GLOBAL && !(settings.resolveDestination && !settings.enableFakeDns)) {
                         val localDnsSuffixes = normalizeDomainSuffixTokens(settings.localDnsDomainSuffixes)
                         if (localDnsSuffixes.isNotEmpty()) {
@@ -1876,8 +1952,14 @@ object SingBoxConfigBuilder {
                         }
                         if (settings.outboundMode == OutboundMode.RULE) {
                             enabledRules.forEach { rule ->
-                                val resolvedOb = compiled.ruleOutboundMap[rule.outbound]
-                                    ?: if (rule.outbound.equals("proxy", ignoreCase = true)) primaryTag else rule.outbound
+                                val resolvedOb = if (settings.tailscale.enabled &&
+                                    rule.outbound.trim().equals(TAILSCALE_ENDPOINT_TAG, ignoreCase = true)
+                                ) {
+                                    resolvedTsTag
+                                } else {
+                                    effectiveRuleOutboundMap[rule.outbound]
+                                        ?: if (rule.outbound.equals("proxy", ignoreCase = true)) primaryTag else rule.outbound
+                                }
                                 buildRouteRules(rule.copy(outbound = resolvedOb), activeRuleSetTags).forEach { add(it) }
                             }
                         }
@@ -1929,6 +2011,116 @@ object SingBoxConfigBuilder {
             }
         }
         return prettyJson.encodeToString(JsonObject.serializer(), root)
+    }
+
+    const val TAILSCALE_ENDPOINT_TAG = "tailscale"
+    const val TAILSCALE_DNS_TAG = "dns-tailscale"
+
+    fun resolveTailscaleEndpointTag(usedLower: Set<String>): String {
+        if (TAILSCALE_ENDPOINT_TAG !in usedLower) return TAILSCALE_ENDPOINT_TAG
+        val base = "__hacbox_tailscale"
+        if (base !in usedLower) return base
+        var idx = 2
+        while ("${base}_$idx" in usedLower) idx++
+        return "${base}_$idx"
+    }
+
+    fun resolveTailscaleDnsTag(usedLower: Set<String>): String {
+        if (TAILSCALE_DNS_TAG !in usedLower) return TAILSCALE_DNS_TAG
+        val base = "__hacbox_dns_tailscale"
+        if (base !in usedLower) return base
+        var idx = 2
+        while ("${base}_$idx" in usedLower) idx++
+        return "${base}_$idx"
+    }
+
+    fun isValidTailscaleControlUrl(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return true
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+    }
+
+    private fun defaultAndroidTailscaleHostname(): String {
+        val model = runCatching { android.os.Build.MODEL }.getOrNull().orEmpty().trim()
+        if (model.isEmpty()) return ""
+        return model
+            .replace(Regex("[^A-Za-z0-9-]+"), "-")
+            .trim('-')
+            .take(63)
+    }
+
+    private fun buildTailscaleEndpoint(
+        cfg: com.hacrubin.hacbox.data.model.TailscaleConfig,
+        detourTag: String,
+        endpointTag: String = TAILSCALE_ENDPOINT_TAG,
+    ): JsonObject = buildJsonObject {
+        val resolvedTag = endpointTag.trim().ifEmpty { TAILSCALE_ENDPOINT_TAG }
+        put("type", "tailscale")
+        put("tag", resolvedTag)
+        put("state_directory", "tailscale")
+        put("udp_timeout", "5m")
+        val hostname = cfg.hostname.trim().ifEmpty { defaultAndroidTailscaleHostname() }
+        if (hostname.isNotEmpty()) put("hostname", hostname)
+        val controlUrl = cfg.controlUrl.trim()
+        if (controlUrl.isNotEmpty()) put("control_url", controlUrl)
+        val authKey = cfg.authKey.trim()
+        if (authKey.isNotEmpty()) put("auth_key", authKey)
+        if (cfg.ephemeral) put("ephemeral", true)
+        if (cfg.acceptRoutes) put("accept_routes", true)
+        val exitNode = cfg.exitNode.trim()
+        if (exitNode.isNotEmpty()) put("exit_node", exitNode)
+        if (cfg.exitNodeAllowLanAccess) put("exit_node_allow_lan_access", true)
+        val detour = detourTag.trim()
+        if (cfg.detourMode.equals("PROXY", ignoreCase = true) &&
+            detour.isNotEmpty() &&
+            !detour.equals("direct", ignoreCase = true) &&
+            !detour.equals(resolvedTag, ignoreCase = true)
+        ) {
+            put("detour", detour)
+        }
+    }
+
+    private fun buildTailscaleDnsServer(
+        dnsTag: String = TAILSCALE_DNS_TAG,
+        endpointTag: String = TAILSCALE_ENDPOINT_TAG,
+    ): JsonObject = buildJsonObject {
+        put("type", "tailscale")
+        put("tag", dnsTag.trim().ifEmpty { TAILSCALE_DNS_TAG })
+        put("endpoint", endpointTag.trim().ifEmpty { TAILSCALE_ENDPOINT_TAG })
+        put("accept_default_resolvers", false)
+        put("accept_search_domain", true)
+    }
+
+    private fun buildTailscaleDnsRule(
+        dnsTag: String = TAILSCALE_DNS_TAG,
+    ): JsonObject = buildJsonObject {
+        val tag = dnsTag.trim().ifEmpty { TAILSCALE_DNS_TAG }
+        put("preferred_by", tag)
+        put("action", "route")
+        put("server", tag)
+    }
+
+    private fun JsonArrayBuilder.addTailscaleRouteRules(
+        endpointTag: String = TAILSCALE_ENDPOINT_TAG,
+    ) {
+        // sing-box rewrites connections to this device's Tailscale IPs to loopback.
+        // Deliver them locally even in global mode or with LAN bypass disabled.
+        addJsonObject {
+            putJsonArray("inbound") { add(endpointTag) }
+            putJsonArray("ip_cidr") {
+                add("127.0.0.1/32")
+                add("::1/128")
+            }
+            put("action", "route")
+            put("outbound", "direct")
+        }
+        addJsonObject {
+            put("preferred_by", endpointTag)
+            put("action", "route")
+            put("outbound", endpointTag)
+        }
     }
 
     internal data class NormalizedRealmUrl(

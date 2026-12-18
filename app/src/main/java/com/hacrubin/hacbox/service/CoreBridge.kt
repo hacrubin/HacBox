@@ -1,6 +1,7 @@
 package com.hacrubin.hacbox.service
 
 import com.hacrubin.hacbox.BuildConfig
+import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.model.ActiveConnection
 import com.hacrubin.hacbox.data.model.AppTrafficDelta
 import com.hacrubin.hacbox.data.model.CoreLogEntry
@@ -14,6 +15,7 @@ import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
 import com.hacrubin.hacbox.data.model.TopologyCompileResultDto
 import com.hacrubin.hacbox.libcore.AndroidPlatform
 import com.hacrubin.hacbox.libcore.Libcore
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -367,6 +369,32 @@ object CoreBridge {
         }.getOrDefault(CoreStatsSnapshot())
     }
 
+    fun getTailscaleStatus(): com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot {
+        if (!libcoreInitialized) return com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot()
+        return runCatching {
+            json.decodeFromString<com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot>(
+                Libcore.getTailscaleStatusJson(),
+            )
+        }.getOrDefault(com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot())
+    }
+
+    fun setTailscaleExitNode(stableId: String): Result<Unit> = runCatching {
+        ensureInitialized()
+        Libcore.setTailscaleExitNode(stableId.trim())
+    }
+
+    fun pingTailscalePeer(peerIp: String, timeoutMs: Int = 8000): Result<com.hacrubin.hacbox.data.model.TailscalePingResult> =
+        runCatching {
+            ensureInitialized()
+            val raw = Libcore.pingTailscalePeerJson(peerIp.trim(), timeoutMs)
+            json.decodeFromString<com.hacrubin.hacbox.data.model.TailscalePingResult>(raw)
+        }
+
+    fun logoutTailscale(): Result<Unit> = runCatching {
+        ensureInitialized()
+        Libcore.logoutTailscale()
+    }
+
     fun getConnections(): List<ActiveConnection> {
         if (!libcoreInitialized) return emptyList()
         return runCatching {
@@ -548,6 +576,46 @@ object CoreBridge {
         ensureInitialized()
         val raw = Libcore.parseFullSubscriptionWithProvidersJson(rawContent, proxyPort, userAgent)
         json.decodeFromString<FullSubscriptionBundleDto>(raw)
+    }
+
+    @Serializable
+    private data class DynamicFilterProfileInputDto(
+        val id: Long,
+        val groupId: Long,
+        val name: String,
+        val sourceName: String = "",
+    )
+
+    @Serializable
+    private data class DynamicFilterSignatureResultDto(
+        val signatures: Map<String, String> = emptyMap(),
+    )
+
+    fun evaluateDynamicFilterSignatures(
+        profiles: List<ProxyProfileEntity>,
+        decodedConfigs: Map<Long, ProxyConfig>,
+        policyGroups: List<PolicyGroupDto>,
+        overrideJson: String,
+    ): Map<Long, String>? {
+        if (profiles.isEmpty()) return emptyMap()
+        return runCatching {
+            ensureInitialized()
+            val inputs = profiles.map { p ->
+                DynamicFilterProfileInputDto(
+                    id = p.id,
+                    groupId = p.groupId,
+                    name = p.name,
+                    sourceName = decodedConfigs[p.id]?.sourceName.orEmpty(),
+                )
+            }
+            val raw = Libcore.evaluateDynamicFilterSignaturesJson(
+                json.encodeToString(inputs),
+                json.encodeToString(policyGroups),
+                overrideJson,
+            )
+            val decoded = json.decodeFromString<DynamicFilterSignatureResultDto>(raw)
+            decoded.signatures.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        }.getOrNull()
     }
 
     fun applyPolicyGroupOverrides(

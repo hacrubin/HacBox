@@ -129,6 +129,8 @@ fun ProxiesScreen(
     onCopyShareLink: (ProxyProfileEntity) -> Unit,
     onDeleteProfile: (ProxyProfileEntity) -> Unit,
     onToggleGridColumns: () -> Unit,
+    onExportAllNodes: (Long) -> Unit = {},
+    onDeduplicateNodes: (Long) -> Unit = {},
     onClearLatencies: (Long) -> Unit,
     onRemoveFailed: (Long) -> Unit,
 ) {
@@ -887,22 +889,47 @@ fun ProxiesScreen(
                             } else {
                                 listOf(
                                     PrismMenuAction(
-                                        title = strings.defaultOrder,
+                                        title = strings.sortMenuTitle,
                                         glyph = HacGlyph.Sort,
-                                        selected = sortMode == ProxySortMode.DEFAULT,
-                                        onClick = { onSelectSortMode(ProxySortMode.DEFAULT) },
+                                        subActions = listOf(
+                                            PrismMenuAction(
+                                                title = strings.defaultOrder,
+                                                selected = sortMode == ProxySortMode.DEFAULT,
+                                                onClick = { onSelectSortMode(ProxySortMode.DEFAULT) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.sortByLatency,
+                                                selected = sortMode == ProxySortMode.LATENCY_ASC,
+                                                onClick = { onSelectSortMode(ProxySortMode.LATENCY_ASC) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.sortByName,
+                                                selected = sortMode == ProxySortMode.NAME_ASC,
+                                                onClick = { onSelectSortMode(ProxySortMode.NAME_ASC) },
+                                            ),
+                                        ),
                                     ),
                                     PrismMenuAction(
-                                        title = strings.sortByLatency,
-                                        glyph = HacGlyph.Speed,
-                                        selected = sortMode == ProxySortMode.LATENCY_ASC,
-                                        onClick = { onSelectSortMode(ProxySortMode.LATENCY_ASC) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.sortByName,
-                                        glyph = HacGlyph.List,
-                                        selected = sortMode == ProxySortMode.NAME_ASC,
-                                        onClick = { onSelectSortMode(ProxySortMode.NAME_ASC) },
+                                        title = strings.nodeManageMenuTitle,
+                                        glyph = HacGlyph.Tune,
+                                        subActions = listOf(
+                                            PrismMenuAction(
+                                                title = strings.exportAllNodes,
+                                                onClick = { onExportAllNodes(selectedGroupId) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.deduplicateNodes,
+                                                onClick = { onDeduplicateNodes(selectedGroupId) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.clearTestResults,
+                                                onClick = { onClearLatencies(selectedGroupId) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.deleteTimedOutNodes,
+                                                onClick = { onRemoveFailed(selectedGroupId) },
+                                            ),
+                                        ),
                                     ),
                                     PrismMenuAction(
                                         title = strings.newNodeTitle,
@@ -923,17 +950,6 @@ fun ProxiesScreen(
                                         title = strings.importFromClipboard,
                                         glyph = HacGlyph.Clipboard,
                                         onClick = { onImportClipboard(selectedGroupId) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.clearTestResults,
-                                        glyph = HacGlyph.Sync,
-                                        onClick = { onClearLatencies(selectedGroupId) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.deleteTimedOutNodes,
-                                        glyph = HacGlyph.Delete,
-                                        destructive = true,
-                                        onClick = { onRemoveFailed(selectedGroupId) },
                                     ),
                                 )
                             },

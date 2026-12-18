@@ -34,7 +34,9 @@ class SubscriptionCompatTest {
         assertEquals("obfs-local", c.plugin)
         assertEquals("obfs=tls;obfs-host=cdn.example.org", c.pluginOpts)
         assertEquals("1", outbound(c)["udp_over_tcp"]!!.jsonObject["version"]!!.jsonPrimitive.content)
-        val link = ShareLinkParser.exportLink("Edge", c)
+        // SIP002 share links cannot represent Shadowsocks UDP-over-TCP losslessly.
+        assertEquals("", ShareLinkParser.exportLink("Edge", c))
+        val link = ShareLinkParser.exportLink("Edge", c.copy(ssUotVersion = 0))
         val back = ShareLinkParser.parseLine(link)!!.config
         assertEquals(c.serverPort, back.serverPort)
         assertEquals(c.plugin, back.plugin)

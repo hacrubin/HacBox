@@ -28,12 +28,22 @@ func BuildRuntimeConfig(
 		return cfg.RawSingBoxJson, nil
 	}
 
+	if settings.Tailscale.Enabled {
+		if err := ValidateTailscaleConfig(settings.Tailscale); err != nil {
+			return "", err
+		}
+	}
+
 	var enabledRules []model.RoutingRule
 	if strings.EqualFold(settings.OutboundMode, "RULE") {
 		for _, r := range rules {
-			if r.Enabled {
-				enabledRules = append(enabledRules, r)
+			if !r.Enabled {
+				continue
 			}
+			if strings.EqualFold(strings.TrimSpace(r.Outbound), TailscaleEndpointTag) && !settings.Tailscale.Enabled {
+				continue
+			}
+			enabledRules = append(enabledRules, r)
 		}
 	}
 
@@ -111,6 +121,7 @@ func BuildRuntimeConfig(
 		tunIPv6,
 		directIPv6,
 		clientInbounds,
+		settings.Tailscale.Enabled,
 	)
 
 	inbounds := []any{}
@@ -140,9 +151,14 @@ func BuildRuntimeConfig(
 		if settings.BypassLan {
 			// Exclude private LAN CIDRs directly at OS route table layer without colliding with
 			// 172.19.0.0/30 (TUN), 198.18.0.0/15 (FakeIPv4), fc00::/18 (FakeIPv6), or fdfe::/126 (TUN v6).
+			// Keep 100.64.0.0/10 routed into TUN when Tailscale is enabled so peer CGNAT IPs work.
 			excludes := []string{
 				"10.0.0.0/8",
-				"100.64.0.0/10",
+			}
+			if !settings.Tailscale.Enabled {
+				excludes = append(excludes, "100.64.0.0/10")
+			}
+			excludes = append(excludes,
 				"169.254.0.0/16",
 				"172.16.0.0/15",
 				"172.18.0.0/16",
@@ -150,7 +166,7 @@ func BuildRuntimeConfig(
 				"172.24.0.0/13",
 				"192.168.0.0/16",
 				"224.0.0.0/4",
-			}
+			)
 			if tunIPv6 {
 				excludes = append(excludes, "fe80::/10", "ff00::/8")
 			}
@@ -171,12 +187,27 @@ func BuildRuntimeConfig(
 	})
 	root["inbounds"] = inbounds
 
+	var endpoints []any
 	if isWireGuard {
-		root["endpoints"] = []any{buildWireGuardEndpoint(cfg, "proxy")}
+		endpoints = append(endpoints, buildWireGuardEndpoint(cfg, "proxy"))
 	} else if isOpenConnect {
-		root["endpoints"] = []any{topology.BuildOpenConnectEndpoint(cfg.TopologyConfig(), "proxy", "")}
+		endpoints = append(endpoints, topology.BuildOpenConnectEndpoint(cfg.TopologyConfig(), "proxy", ""))
 	} else if isOpenVPN {
-		root["endpoints"] = []any{buildOpenVPNEndpoint(cfg, "proxy")}
+		endpoints = append(endpoints, buildOpenVPNEndpoint(cfg, "proxy"))
+	}
+	if settings.Tailscale.Enabled {
+		tsDetour := ""
+		if !isDirectOnly {
+			tsDetour = "proxy"
+		}
+		tsEp, err := BuildTailscaleEndpoint(settings.Tailscale, tsDetour)
+		if err != nil {
+			return "", err
+		}
+		endpoints = append(endpoints, tsEp)
+	}
+	if len(endpoints) > 0 {
+		root["endpoints"] = endpoints
 	}
 
 	outbounds := []any{}
@@ -265,6 +296,10 @@ func BuildRuntimeConfig(
 				"outbound":           "direct",
 			})
 		}
+	}
+
+	if settings.Tailscale.Enabled {
+		routeRules = append(routeRules, buildTailscaleRouteRules(TailscaleEndpointTag)...)
 	}
 
 	// Desktop Per-App Proxy rules (process_path_regex + process_name)
@@ -624,6 +659,7 @@ func buildDnsObjectWithDetour(
 		ipv6Enabled,
 		ipv6Enabled,
 		nil,
+		false,
 	)
 }
 
@@ -640,7 +676,52 @@ func buildDnsObjectWithOptions(
 	tunIPv6 bool,
 	directIPv6 bool,
 	clientInbounds []string,
+	includeTailscale bool,
 ) map[string]any {
+	tsEpTag := ""
+	tsDnsTag := ""
+	if includeTailscale {
+		tsEpTag = TailscaleEndpointTag
+		tsDnsTag = TailscaleDNSTag
+	}
+	return buildDnsObjectWithTailscaleTags(
+		settings,
+		rules,
+		includeRemote,
+		preferDualStack,
+		availableRuleSets,
+		extraNodeDnsServers,
+		suppressHttpsSvcb,
+		enableOptimistic,
+		proxyDetourTag,
+		tunIPv6,
+		directIPv6,
+		clientInbounds,
+		tsEpTag,
+		tsDnsTag,
+	)
+}
+
+func buildDnsObjectWithTailscaleTags(
+	settings model.AppSettings,
+	rules []model.RoutingRule,
+	includeRemote bool,
+	preferDualStack bool,
+	availableRuleSets map[string]bool,
+	extraNodeDnsServers map[string][]string,
+	suppressHttpsSvcb bool,
+	enableOptimistic bool,
+	proxyDetourTag string,
+	tunIPv6 bool,
+	directIPv6 bool,
+	clientInbounds []string,
+	tailscaleEndpointTag string,
+	tailscaleDnsTag string,
+) map[string]any {
+	includeTailscale := strings.TrimSpace(tailscaleEndpointTag) != ""
+	if includeTailscale && strings.TrimSpace(tailscaleDnsTag) == "" {
+		tailscaleDnsTag = TailscaleDNSTag
+	}
 	if strings.TrimSpace(proxyDetourTag) == "" {
 		proxyDetourTag = "proxy"
 	}
@@ -686,6 +767,9 @@ func buildDnsObjectWithOptions(
 		"type": "local",
 		"tag":  "dns-local",
 	})
+	if includeTailscale {
+		servers = append(servers, TailscaleDNSServerWithTags(tailscaleDnsTag, tailscaleEndpointTag))
+	}
 	if useFakeIp {
 		fakeIpV6 := strings.EqualFold(settings.Ipv6Mode, "PREFER") || strings.EqualFold(settings.Ipv6Mode, "ONLY")
 		fip := map[string]any{
@@ -809,6 +893,9 @@ func buildDnsObjectWithOptions(
 	if includeRemote {
 		if !tunIPv6 && len(clientInbounds) > 0 {
 			addClientQuerySuppression([]string{"AAAA"}, nil, nil, nil, nil)
+		}
+		if includeTailscale {
+			dnsRules = append(dnsRules, TailscaleDNSRuleWithTag(tailscaleDnsTag))
 		}
 		isRuleMode := settings.EnableDnsRouting && strings.EqualFold(settings.OutboundMode, "RULE")
 		if isRuleMode {
@@ -979,6 +1066,9 @@ func buildDnsObjectWithOptions(
 	} else {
 		if !directIPv6 && len(clientInbounds) > 0 {
 			addClientQuerySuppression([]string{"AAAA", "HTTPS", "SVCB"}, nil, nil, nil, nil)
+		}
+		if includeTailscale {
+			dnsRules = append(dnsRules, TailscaleDNSRuleWithTag(tailscaleDnsTag))
 		}
 		if !directIsLocal && settings.BypassLanInCore {
 			appendDirectDnsRules(nil, false)

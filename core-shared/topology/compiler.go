@@ -393,7 +393,7 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 		// Also emit any explicit node:<id> targets referenced by enabled routing rules!
 		for _, rawOb := range req.RuleOutbounds {
 			rawOb = strings.TrimSpace(rawOb)
-			if rawOb == "" || strings.EqualFold(rawOb, "direct") || strings.EqualFold(rawOb, "block") || strings.EqualFold(rawOb, "proxy") {
+			if rawOb == "" || strings.EqualFold(rawOb, "direct") || strings.EqualFold(rawOb, "block") || strings.EqualFold(rawOb, "proxy") || strings.EqualFold(rawOb, "tailscale") {
 				continue
 			}
 			if pid, isNodeRef := parseNodeRef(rawOb); isNodeRef {
@@ -472,6 +472,8 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 			res.RuleOutboundMap[rawOb] = "direct"
 		case "block":
 			res.RuleOutboundMap[rawOb] = "block"
+		case "tailscale":
+			res.RuleOutboundMap[rawOb] = "tailscale"
 		case "proxy":
 			res.RuleOutboundMap[rawOb] = primaryTag
 		default:

@@ -44,6 +44,10 @@ type Engine struct {
 	tracker    *TrafficTracker
 	logHub     *LogHub
 	primaryTag string
+	tsGen      uint64
+	tsActive   bool
+	tsStatus   *model.TailscaleStatusSnapshot
+	tsListener func(model.TailscaleStatusSnapshot)
 }
 
 func New(workingDir, tempDir string) *Engine {
@@ -241,6 +245,7 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	e.cancel = cancel
 	e.pauseMgr = service.FromContext[pause.Manager](ctx)
 	e.tracker = tracker
+	e.startTailscaleWatcherLocked(ctx)
 	e.trimTimer = time.AfterFunc(10*time.Second, func() {
 		if ctx.Err() == nil {
 			debug.FreeOSMemory()
@@ -282,6 +287,18 @@ func (e *Engine) stopLocked() error {
 	e.pauseMgr = nil
 	e.tracker = nil
 	e.primaryTag = ""
+	e.tsGen++
+	hadTailscale := e.tsActive
+	e.tsActive = false
+	e.tsStatus = nil
+	tsCb := e.tsListener
+	if hadTailscale && tsCb != nil {
+		go tsCb(model.TailscaleStatusSnapshot{
+			Running:        false,
+			EndpointActive: false,
+			Peers:          []model.TailscalePeerStatus{},
+		})
+	}
 	runtime.GC()
 	debug.FreeOSMemory()
 	return firstErr

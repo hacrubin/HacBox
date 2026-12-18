@@ -8,6 +8,7 @@ import { LogsPage } from '@/pages/LogsPage'
 import { RoutingPage } from '@/pages/RoutingPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { SingBoxDashboardPage } from '@/pages/SingBoxDashboardPage'
+import { TailscalePage } from '@/pages/TailscalePage'
 import { TrafficStatsPage } from '@/pages/TrafficStatsPage'
 import { UpdatePage } from '@/pages/UpdatePage'
 import { WinBridgePage } from '@/pages/WinBridgePage'
@@ -26,6 +27,7 @@ export const ToolsPage: React.FC = () => {
   const stats = useAppStore((s) => s.stats)
   const logCount = useAppStore((s) => s.logCount)
   const status = useAppStore((s) => s.status)
+  const tailscaleStatus = useAppStore((s) => s.tailscaleStatus)
   const coreDisconnected = useAppStore((s) => s.coreDisconnected)
   const meta = useAppStore((s) => s.meta)
   const updateState = useAppStore((s) => s.updateState)
@@ -65,6 +67,23 @@ export const ToolsPage: React.FC = () => {
       ? `${strings.appProxyBypass} ${tunPerAppCount}`
       : `${strings.appProxyAllowlist} ${tunPerAppCount}`
 
+  const tsCfg = settings?.tailscale
+  const tailscaleSummary = !tsCfg?.enabled
+    ? strings.tailscaleOff
+    : status?.state !== 'RUNNING'
+      ? strings.tailscaleIdle
+      : tailscaleStatus.running && !tailscaleStatus.endpointActive && !tailscaleStatus.error
+        ? strings.tailscaleNotLoadedInConfig
+        : tailscaleStatus.backendState === 'Running'
+          ? strings.tailscaleConnected
+          : tailscaleStatus.backendState === 'NeedsLogin'
+            ? strings.tailscaleNeedsLogin
+            : tailscaleStatus.backendState === 'NeedsMachineAuth'
+              ? strings.tailscaleNeedsApproval
+              : tailscaleStatus.error
+                ? strings.tailscaleFailed
+                : strings.tailscaleConnecting
+
   const handleSelect = (key: ToolDetailKey, isSplit: boolean) => {
     setToolsDetail(key)
     if (!isSplit) openSubPage(key)
@@ -80,6 +99,8 @@ export const ToolsPage: React.FC = () => {
         return <SingBoxDashboardPage embedded />
       case 'routing':
         return <RoutingPage embedded />
+      case 'tailscale':
+        return <TailscalePage embedded />
       case 'win_bridge':
         return <WinBridgePage embedded />
       case 'app_proxy':
@@ -175,6 +196,14 @@ export const ToolsPage: React.FC = () => {
               valueText: `${enabledRules}`,
               selected: isSplit && toolsDetail === 'routing',
               onClick: () => handleSelect('routing', isSplit)
+            },
+            {
+              id: 'tailscale',
+              glyph: 'Tailscale',
+              title: strings.tailscaleTitle,
+              valueText: tailscaleSummary,
+              selected: isSplit && toolsDetail === 'tailscale',
+              onClick: () => handleSelect('tailscale', isSplit)
             },
             ...(isWindows
               ? [

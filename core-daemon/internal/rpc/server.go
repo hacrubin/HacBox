@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -425,6 +426,9 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 
 	eng.LogHub().SetListener(func(entry model.CoreLogEntry) {
 		srv.broadcastLog(entry)
+	})
+	eng.SetTailscaleStatusListener(func(snap model.TailscaleStatusSnapshot) {
+		srv.broadcast("event/tailscaleStatus", snap)
 	})
 
 	go srv.monitorLoop()
@@ -1175,8 +1179,12 @@ func (s *Server) stateSnapshot() model.StateSnapshot {
 	s.opMu.Unlock()
 
 	var runtimeGroups []model.OutboundGroupSnapshot
+	var tailscaleStatus model.TailscaleStatusSnapshot
 	if s.engine != nil {
 		runtimeGroups = s.engine.OutboundGroups()
+		tailscaleStatus = s.engine.TailscaleStatus()
+	} else {
+		tailscaleStatus = model.TailscaleStatusSnapshot{Peers: []model.TailscalePeerStatus{}}
 	}
 	return model.StateSnapshot{
 		SnapshotRevision:        status.StatusRevision,
@@ -1190,6 +1198,7 @@ func (s *Server) stateSnapshot() model.StateSnapshot {
 		PolicyGroups:            ss.PolicyGroups,
 		RuntimeGroups:           runtimeGroups,
 		Status:                  status,
+		TailscaleStatus:         tailscaleStatus,
 		Privilege:               elevate.Status(s.execPath),
 		Timestamp:               model.NowMs(),
 	}
@@ -1989,13 +1998,48 @@ func projectAppSettingsFields(base, incoming model.AppSettings, fields []string)
 	return out
 }
 
+// projectTailscaleFields overlays only the specified JSON sub-fields of TailscaleConfig
+// onto base so a settings save that only edited hostname/controlUrl cannot resurrect an
+// authKey or exitNode that was cleared concurrently by logout or exit-node switching.
+func projectTailscaleFields(base, incoming model.TailscaleConfig, fields []string) model.TailscaleConfig {
+	if len(fields) == 0 {
+		return incoming
+	}
+	wanted := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		if f = strings.TrimSpace(f); f != "" {
+			wanted[f] = struct{}{}
+		}
+	}
+	out := base
+	outVal := reflect.ValueOf(&out).Elem()
+	inVal := reflect.ValueOf(incoming)
+	t := outVal.Type()
+	for i := 0; i < t.NumField(); i++ {
+		tag := t.Field(i).Tag.Get("json")
+		if tag == "" || tag == "-" {
+			continue
+		}
+		name := strings.Split(tag, ",")[0]
+		if _, ok := wanted[name]; !ok {
+			continue
+		}
+		if outVal.Field(i).CanSet() {
+			outVal.Field(i).Set(cloneReflectValue(inVal.Field(i)))
+		}
+	}
+	return out
+}
+
 // applyAppSettingsDiff writes only fields where candidate differs from baseline onto current,
-// so independent concurrent store commits (e.g. cloud sync metadata or profile selection)
-// landing between snapshot read and store write are never overwritten.
+// so independent concurrent store commits (e.g. cloud sync metadata, profile selection, or
+// Tailscale logout / exit-node switches) landing between snapshot read and store write are
+// never overwritten.
 func applyAppSettingsDiff(current *model.AppSettings, baseline, candidate model.AppSettings) {
 	curVal := reflect.ValueOf(current).Elem()
 	baseVal := reflect.ValueOf(baseline)
 	candVal := reflect.ValueOf(candidate)
+	tailscaleType := reflect.TypeOf(model.TailscaleConfig{})
 	for i := 0; i < curVal.NumField(); i++ {
 		cf := curVal.Field(i)
 		if !cf.CanSet() {
@@ -2006,17 +2050,33 @@ func applyAppSettingsDiff(current *model.AppSettings, baseline, candidate model.
 		if settingsFieldEqual(bf, nf) {
 			continue
 		}
+		if cf.Type() == tailscaleType {
+			for j := 0; j < cf.NumField(); j++ {
+				scf := cf.Field(j)
+				if !scf.CanSet() {
+					continue
+				}
+				sbf := bf.Field(j)
+				snf := nf.Field(j)
+				if settingsFieldEqual(sbf, snf) {
+					continue
+				}
+				scf.Set(cloneReflectValue(snf))
+			}
+			continue
+		}
 		cf.Set(cloneReflectValue(nf))
 	}
 }
 
 // rollbackAppSettingsFields reverts only fields modified by attempted (previous.F != attempted.F)
 // whose stored value still equals attempted.F. Any untouched field or independent concurrent
-// commit (e.g. SyncLastAtMs / SyncLastDevice) is preserved intact.
+// commit (e.g. SyncLastAtMs / SyncLastDevice / Tailscale logout) is preserved intact.
 func rollbackAppSettingsFields(current *model.AppSettings, previous, attempted model.AppSettings) {
 	curVal := reflect.ValueOf(current).Elem()
 	prevVal := reflect.ValueOf(previous)
 	attVal := reflect.ValueOf(attempted)
+	tailscaleType := reflect.TypeOf(model.TailscaleConfig{})
 	for i := 0; i < curVal.NumField(); i++ {
 		cf := curVal.Field(i)
 		if !cf.CanSet() {
@@ -2025,6 +2085,32 @@ func rollbackAppSettingsFields(current *model.AppSettings, previous, attempted m
 		pf := prevVal.Field(i)
 		af := attVal.Field(i)
 		if settingsFieldEqual(pf, af) {
+			continue
+		}
+		if cf.Type() == tailscaleType {
+			t := cf.Type()
+			for j := 0; j < cf.NumField(); j++ {
+				scf := cf.Field(j)
+				if !scf.CanSet() {
+					continue
+				}
+				spf := pf.Field(j)
+				saf := af.Field(j)
+				if settingsFieldEqual(spf, saf) {
+					continue
+				}
+				fieldName := t.Field(j).Name
+				// Never resurrect a cleared authKey or clobber runtime-managed exitNode on reload rollback.
+				if fieldName == "ExitNode" {
+					continue
+				}
+				if fieldName == "AuthKey" && strings.TrimSpace(scf.String()) == "" {
+					continue
+				}
+				if settingsFieldEqual(scf, saf) {
+					scf.Set(cloneReflectValue(spf))
+				}
+			}
 			continue
 		}
 		if settingsFieldEqual(cf, af) {
@@ -2303,7 +2389,9 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if p.OverrideJson != nil {
 			ovJson = *p.OverrideJson
 		}
-		built, _, err := s.buildCandidateRuntimeConfig(settings, ovJson)
+		previewSettings := settings
+		previewSettings.Tailscale.AuthKey = ""
+		built, _, err := s.buildCandidateRuntimeConfig(previewSettings, ovJson)
 		if err != nil {
 			return map[string]any{"configJson": "", "valid": false, "error": err.Error()}, nil
 		}
@@ -2321,9 +2409,10 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 
 	case "settings/update":
 		var p struct {
-			Settings    model.AppSettings `json:"settings"`
-			Fields      []string          `json:"fields,omitempty"`
-			ReloadIfRun bool              `json:"reloadIfRunning"`
+			Settings        model.AppSettings `json:"settings"`
+			Fields          []string          `json:"fields,omitempty"`
+			TailscaleFields []string          `json:"tailscaleFields,omitempty"`
+			ReloadIfRun     bool              `json:"reloadIfRunning"`
 		}
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
@@ -2341,6 +2430,9 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			candidate.SyncLastAtMs = prev.SyncLastAtMs
 			candidate.SyncLastDevice = prev.SyncLastDevice
 		}
+		if len(p.TailscaleFields) > 0 {
+			candidate.Tailscale = projectTailscaleFields(prev.Tailscale, p.Settings.Tailscale, p.TailscaleFields)
+		}
 		external := candidate.ExternalController
 		if external == (controller.Settings{}) {
 			// Settings posted by an older desktop build omit this field.
@@ -2357,6 +2449,12 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		candidate.ExternalController = external
 		if err := external.Validate(candidate.MixedPort); err != nil {
 			return nil, err
+		}
+		candidate.Tailscale = config.NormalizeTailscaleConfig(candidate.Tailscale)
+		if candidate.Tailscale.Enabled {
+			if err := config.ValidateTailscaleConfig(candidate.Tailscale); err != nil {
+				return nil, err
+			}
 		}
 		// Keep TUN and WinDivert non-TUN bridge mutually exclusive before validating candidate config.
 		if !prev.WinBridgeEnabled && candidate.WinBridgeEnabled {
@@ -2432,6 +2530,7 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			candidate.PolicyGroupsEnabled != prev.PolicyGroupsEnabled
 		runtimeRelevantChange := ctrlChanged ||
 			overrideOrPolicyChanged ||
+			candidate.Tailscale != prev.Tailscale ||
 			candidate.MixedPort != prev.MixedPort ||
 			candidate.AllowLan != prev.AllowLan ||
 			candidate.OutboundMode != prev.OutboundMode ||
@@ -2818,6 +2917,88 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		}
 		return model.TrafficStatsResponse{Range: "day"}, nil
 
+	case "tailscale/status":
+		if s.engine == nil {
+			return model.TailscaleStatusSnapshot{Peers: []model.TailscalePeerStatus{}}, nil
+		}
+		return s.engine.TailscaleStatus(), nil
+
+	case "tailscale/setExitNode":
+		var p struct {
+			StableID string `json:"stableId"`
+			ExitNode string `json:"exitNode"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if s.engine != nil && s.engine.TailscaleStatus().EndpointActive {
+			if err := s.engine.SetTailscaleExitNode(ctx, strings.TrimSpace(p.StableID)); err != nil {
+				return nil, err
+			}
+		}
+		exitVal := strings.TrimSpace(p.ExitNode)
+		if strings.TrimSpace(p.StableID) == "" {
+			exitVal = ""
+		}
+		if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+			st.Tailscale.ExitNode = exitVal
+		}); err != nil {
+			return nil, err
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return map[string]any{
+			"status": snap.TailscaleStatus,
+			"state":  snap,
+		}, nil
+
+	case "tailscale/ping":
+		var p struct {
+			PeerIP    string `json:"peerIp"`
+			TimeoutMs int    `json:"timeoutMs"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if s.engine == nil {
+			return nil, fmt.Errorf("core is not running")
+		}
+		timeout := time.Duration(p.TimeoutMs) * time.Millisecond
+		if timeout <= 0 || timeout > 30*time.Second {
+			timeout = 8 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
+		defer cancel()
+		return s.engine.PingTailscalePeer(ctx, p.PeerIP, timeout)
+
+	case "tailscale/logout":
+		if s.engine == nil {
+			return nil, fmt.Errorf("core is not running")
+		}
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := s.engine.LogoutTailscale(ctx); err != nil {
+			return nil, err
+		}
+		if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+			st.Tailscale.AuthKey = ""
+			st.Tailscale.ExitNode = ""
+		}); err != nil {
+			return nil, err
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return map[string]any{
+			"status": snap.TailscaleStatus,
+			"state":  snap,
+		}, nil
+
 	case "profiles/deleteTimedOut":
 		var p struct {
 			GroupID int64 `json:"groupId"`
@@ -2854,6 +3035,74 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		s.broadcast("event/stateSync", snap)
 		return map[string]any{"removed": removed, "state": snap}, nil
 
+	case "profiles/deduplicate":
+		targetGroupID, err := s.parseScopedGroupParam(rawParams)
+		if err != nil {
+			return nil, err
+		}
+		var removed int
+		var remapped map[int64]int64
+		s.opMu.Lock()
+		dedupErr := s.applyStagedRuntimeMutationLocked("deduplicate profiles", func(staged *store.Store) (bool, error) {
+			prevSel := staged.Settings().SelectedProfileId
+			var changedRuntime bool
+			var err error
+			removed, remapped, changedRuntime, err = staged.DeduplicateProfiles(targetGroupID)
+			if err != nil {
+				return false, err
+			}
+			if removed == 0 {
+				return false, nil
+			}
+			if err := s.repairPolicySelections(staged, 0, nil); err != nil {
+				return false, err
+			}
+			return changedRuntime || staged.Settings().SelectedProfileId != prevSel || staged.Settings().PolicyGroupsEnabled, nil
+		})
+		s.opMu.Unlock()
+		if dedupErr != nil {
+			return nil, dedupErr
+		}
+		if len(remapped) > 0 && s.traffic != nil {
+			s.trafficMu.Lock()
+			s.traffic.RemapNodes(remapped)
+			if err := s.traffic.Flush(); err != nil {
+				s.engine.LogHub().AppendSystem(3, "failed to persist remapped deduplicated node traffic: "+err.Error())
+			}
+			s.trafficMu.Unlock()
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return map[string]any{"removed": removed, "state": snap}, nil
+
+	case "profiles/exportLinks":
+		targetGroupID, err := s.parseScopedGroupParam(rawParams)
+		if err != nil {
+			return nil, err
+		}
+		all := s.store.Profiles()
+		filtered := make([]model.ProxyProfile, 0, len(all))
+		for _, prof := range all {
+			if targetGroupID <= 0 || prof.GroupID == targetGroupID {
+				filtered = append(filtered, prof)
+			}
+		}
+		sort.SliceStable(filtered, func(i, j int) bool {
+			if filtered[i].GroupID != filtered[j].GroupID {
+				return filtered[i].GroupID < filtered[j].GroupID
+			}
+			if filtered[i].OrderIndex != filtered[j].OrderIndex {
+				return filtered[i].OrderIndex < filtered[j].OrderIndex
+			}
+			return filtered[i].ID < filtered[j].ID
+		})
+		links, exported, skipped := parser.ExportGroupShareLinks(filtered)
+		return map[string]any{
+			"links":    links,
+			"exported": exported,
+			"skipped":  skipped,
+		}, nil
+
 	case "subscription/refreshAll":
 		groups := s.store.Groups()
 		updatedGroups := 0
@@ -2883,7 +3132,11 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if !ok {
 			return nil, fmt.Errorf("profile not found")
 		}
-		return map[string]any{"link": parser.ExportShareLink(prof.Name, prof.Config)}, nil
+		link := parser.ExportShareLink(prof.Name, prof.Config)
+		if strings.TrimSpace(link) == "" {
+			return nil, fmt.Errorf("this node cannot be exported as a portable share link")
+		}
+		return map[string]any{"link": link}, nil
 
 	case "import/text":
 		var p struct {
@@ -4929,4 +5182,34 @@ func syncPrimarySelectorToNode(staged *store.Store, target model.ProxyProfile, f
 		}
 	}
 	return staged.UpdatePolicyGroupSelectionForOrigin(primary.Tag, fmt.Sprintf("node:%d", target.ID), primary.OriginGroupId)
+}
+
+func (s *Server) parseScopedGroupParam(rawParams json.RawMessage) (int64, error) {
+	trimmed := strings.TrimSpace(string(rawParams))
+	if trimmed == "" || trimmed == "null" {
+		return 0, fmt.Errorf("groupId is required")
+	}
+	var p struct {
+		GroupID   *int64 `json:"groupId"`
+		AllGroups bool   `json:"allGroups"`
+	}
+	if err := json.Unmarshal(rawParams, &p); err != nil {
+		return 0, fmt.Errorf("invalid groupId parameter: %w", err)
+	}
+	if p.AllGroups {
+		if p.GroupID != nil {
+			return 0, fmt.Errorf("groupId and allGroups cannot be combined")
+		}
+		return 0, nil
+	}
+	if p.GroupID == nil || *p.GroupID <= 0 {
+		return 0, fmt.Errorf("valid positive groupId is required")
+	}
+	targetID := *p.GroupID
+	for _, g := range s.store.Groups() {
+		if g.ID == targetID {
+			return targetID, nil
+		}
+	}
+	return 0, fmt.Errorf("group %d not found", targetID)
 }

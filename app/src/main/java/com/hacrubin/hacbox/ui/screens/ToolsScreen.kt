@@ -55,6 +55,7 @@ fun ToolsScreen(
     settings: AppSettings,
     coreState: CoreState = CoreState.STOPPED,
     activeControllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
+    tailscaleStatus: com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot = com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot(),
     coreVersion: String,
     hasAppUpdate: Boolean = false,
     hazeState: HazeState = remember { HazeState() },
@@ -67,6 +68,7 @@ fun ToolsScreen(
     onOpenRouting: () -> Unit,
     onOpenRuleSets: () -> Unit = {},
     onOpenAppProxy: () -> Unit,
+    onOpenTailscale: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenCloudSync: () -> Unit = {},
     onOpenAppUpdates: () -> Unit = {},
@@ -152,6 +154,17 @@ fun ToolsScreen(
                         strings.perAppAllowSub(settings.perAppPackages.size)
                     }
 
+                    val tailscaleSummary = when {
+                        !settings.tailscale.enabled -> strings.tailscaleOff
+                        coreState != CoreState.RUNNING -> strings.tailscaleIdle
+                        tailscaleStatus.running && !tailscaleStatus.endpointActive && tailscaleStatus.error.isBlank() -> strings.tailscaleNotLoadedInConfig
+                        tailscaleStatus.backendState == "Running" -> strings.tailscaleConnected
+                        tailscaleStatus.backendState == "NeedsLogin" -> strings.tailscaleNeedsLogin
+                        tailscaleStatus.backendState == "NeedsMachineAuth" -> strings.tailscaleNeedsApproval
+                        tailscaleStatus.error.isNotBlank() -> strings.tailscaleFailed
+                        else -> strings.tailscaleConnecting
+                    }
+
                     PrismGroupedCard {
                         PrismSettingRow(
                             title = strings.routingRulesTitle,
@@ -172,6 +185,13 @@ fun ToolsScreen(
                             glyph = HacGlyph.Apps,
                             valueText = perAppValue,
                             onClick = onOpenAppProxy,
+                        )
+                        PrismHairlineDivider(startIndent = 52.dp)
+                        PrismSettingRow(
+                            title = strings.tailscaleTitle,
+                            glyph = HacGlyph.Tailscale,
+                            valueText = tailscaleSummary,
+                            onClick = onOpenTailscale,
                         )
                     }
                 }

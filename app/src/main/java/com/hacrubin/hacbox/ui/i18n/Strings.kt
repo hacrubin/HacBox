@@ -70,9 +70,16 @@ interface HacBoxStrings {
     val noNodesYet: String
     val noNodesHint: String
     val importFromClipboard: String
+    val sortMenuTitle: String
+    val nodeManageMenuTitle: String
     val sortByLatency: String
     val sortByName: String
     val defaultOrder: String
+    val exportAllNodes: String
+    val exportedAllNodes: (Int, Int) -> String
+    val exportNoNodes: String
+    val deduplicateNodes: String
+    val deduplicatedNodes: (Int) -> String
     val clearTestResults: String
     val deleteTimedOutNodes: String
     val testLatency: String
@@ -554,6 +561,81 @@ interface HacBoxStrings {
     val trafficFilterUnlimited: String
     val trafficFilterCustomValue: String
     val showSystemApps: String
+    // Tailscale
+    val tailscaleTitle: String
+    val tailscaleTabStatus: String
+    val tailscaleTabSettings: String
+    val tailscaleOff: String
+    val tailscaleIdle: String
+    val tailscaleConnecting: String
+    val tailscaleNeedsLogin: String
+    val tailscaleNeedsApproval: String
+    val tailscaleConnected: String
+    val tailscaleFailed: String
+    val tailscaleEnableBtn: String
+    val tailscaleEnableLabel: String
+    val tailscaleEnableHint: String
+    val tailscaleStartHint: String
+    val tailscaleConnectingDesc: String
+    val tailscaleSignInTitle: String
+    val tailscaleSignInDesc: String
+    val tailscaleOpenBrowserLogin: String
+    val tailscaleCopyLoginLink: String
+    val tailscaleApprovalTitle: String
+    val tailscaleApprovalDesc: String
+    val tailscaleFailedHint: String
+    val tailscaleTunOffNote: String
+    val tailscaleSubnetBypassNote: String
+    val tailscaleExitNodeLabel: String
+    val tailscaleExitNodeNone: String
+    val tailscaleExitNodeNoneAvailable: String
+    val tailscaleExitNodeNote: String
+    val tailscaleSavedExitLabel: (String) -> String
+    val tailscaleCurrentExitBadge: String
+    val tailscaleExitOptionBadge: String
+    val tailscaleThisDevice: String
+    val tailscaleDeviceName: String
+    val tailscaleMagicDnsLabel: String
+    val tailscaleOnlineSection: (Int) -> String
+    val tailscaleOfflineSection: (Int) -> String
+    val tailscaleNoPeers: String
+    val tailscalePeerOsLabel: String
+    val tailscalePeerLastSeenLabel: String
+    val tailscalePeerKeyExpiryLabel: String
+    val tailscalePingBtn: String
+    val tailscalePinging: String
+    val tailscalePingDirect: (Int) -> String
+    val tailscalePingRelayed: (String, Int) -> String
+    val tailscaleDetourSection: String
+    val tailscaleDetourDirect: String
+    val tailscaleDetourProxy: String
+    val tailscaleDetourNote: String
+    val tailscaleHostnameLabel: String
+    val tailscaleHostnameHint: String
+    val tailscaleEphemeralLabel: String
+    val tailscaleRoutingSection: String
+    val tailscaleAcceptRoutesLabel: String
+    val tailscaleExitLanLabel: String
+    val tailscaleSignInSection: String
+    val tailscaleControlUrlLabel: String
+    val tailscaleControlUrlHint: String
+    val tailscaleControlUrlInvalid: String
+    val tailscaleAuthKeyLabel: String
+    val tailscaleAuthKeyHint: String
+    val tailscaleSettingsSaved: String
+    val tailscaleSignOutBtn: String
+    val tailscaleSignOutTitle: String
+    val tailscaleSignOutHint: String
+    val tailscaleSignOutDone: String
+    val tailscaleOutboundLabel: String
+    val tailscaleNetworkSection: String
+    val tailscaleAdvancedSection: String
+    val tailscaleAutoValue: String
+    val tailscaleOfficialServer: String
+    val tailscaleConfiguredValue: String
+    val tailscaleNotSetValue: String
+    val tailscaleNotLoadedInConfig: String
+    val tailscaleNotLoadedDesc: String
     fun dashboardStyleLabel(style: DashboardStyle): String = when (style) {
         DashboardStyle.CLASSIC -> dashboardStyleClassic
         DashboardStyle.LANDMARK -> dashboardStyleLandmark
@@ -668,9 +750,21 @@ object StringsZhCn : HacBoxStrings {
     override val noNodesYet = "暂无节点"
     override val noNodesHint = "在配置页导入订阅或添加节点"
     override val importFromClipboard = "从剪贴板导入"
+    override val sortMenuTitle = "排序方式"
+    override val nodeManageMenuTitle = "节点管理"
     override val sortByLatency = "按延迟排序"
     override val sortByName = "按名称排序"
     override val defaultOrder = "默认排序"
+    override val exportAllNodes = "导出本组节点"
+    override val exportedAllNodes: (Int, Int) -> String = { exported, skipped ->
+        if (skipped > 0) "已导出 $exported 个节点到剪贴板（跳过 $skipped 个不支持导出）"
+        else "已导出 $exported 个节点到剪贴板"
+    }
+    override val exportNoNodes = "当前分组暂无可导出的节点"
+    override val deduplicateNodes = "删除重复节点"
+    override val deduplicatedNodes: (Int) -> String = { n ->
+        if (n > 0) "已删除 $n 个重复节点" else "没有重复节点"
+    }
     override val clearTestResults = "清除测速结果"
     override val deleteTimedOutNodes = "删除超时节点"
     override val testLatency = "延迟测试"
@@ -1144,6 +1238,82 @@ object StringsZhCn : HacBoxStrings {
     override val trafficFilterUnlimited = "不限"
     override val trafficFilterCustomValue = "自定义阈值"
     override val showSystemApps = "显示系统应用"
+    override val tailscaleTitle = "Tailscale"
+    override val tailscaleTabStatus = "状态与设备"
+    override val tailscaleTabSettings = "设置"
+    override val tailscaleOff = "未开启"
+    override val tailscaleIdle = "启动后连接"
+    override val tailscaleConnecting = "连接中"
+    override val tailscaleNeedsLogin = "需要登录"
+    override val tailscaleNeedsApproval = "等待批准"
+    override val tailscaleConnected = "已连接"
+    override val tailscaleFailed = "连接失败"
+    override val tailscaleEnableBtn = "启用 Tailscale"
+    override val tailscaleEnableLabel = "启用 Tailscale"
+    override val tailscaleEnableHint = "启用后可直连同一 Tailnet 内的设备，支持 MagicDNS、子网路由与出口节点。"
+    override val tailscaleStartHint = "启动核心代理服务后，Tailscale 会自动连接。"
+    override val tailscaleConnectingDesc = "正在向控制服务器获取网络信息。"
+    override val tailscaleSignInTitle = "需要登录 Tailscale"
+    override val tailscaleSignInDesc = "在浏览器中完成授权后，本机将自动加入网络。"
+    override val tailscaleOpenBrowserLogin = "使用浏览器登录"
+    override val tailscaleCopyLoginLink = "复制登录链接"
+    override val tailscaleApprovalTitle = "等待管理员批准"
+    override val tailscaleApprovalDesc = "已完成登录，管理员批准此设备后将自动连接。"
+    override val tailscaleFailedHint = "请检查网络连接、前置代理或控制服务器地址。"
+    override val tailscaleTunOffNote = "仅代理模式下，只有经由本地代理的应用可访问 Tailscale 网络。"
+    override val tailscaleSubnetBypassNote = "开启「绕过局域网」时，10.0.0.0/8 和 192.168.0.0/16 内的子网路由不经过 VPN。"
+    override val tailscaleExitNodeLabel = "出口节点"
+    override val tailscaleExitNodeNone = "不使用"
+    override val tailscaleExitNodeNoneAvailable = "无可用出口设备"
+    override val tailscaleExitNodeNote = "出口节点用于路由规则中指向 Tailscale 的流量。"
+    override val tailscaleSavedExitLabel: (String) -> String = { "已保存的出口节点：$it" }
+    override val tailscaleCurrentExitBadge = "当前出口"
+    override val tailscaleExitOptionBadge = "可作出口"
+    override val tailscaleThisDevice = "本机"
+    override val tailscaleDeviceName = "设备名称"
+    override val tailscaleMagicDnsLabel = "MagicDNS 域名"
+    override val tailscaleOnlineSection: (Int) -> String = { "在线设备 ($it)" }
+    override val tailscaleOfflineSection: (Int) -> String = { "离线设备 ($it)" }
+    override val tailscaleNoPeers = "当前网络暂无其他设备"
+    override val tailscalePeerOsLabel = "系统"
+    override val tailscalePeerLastSeenLabel = "上次在线"
+    override val tailscalePeerKeyExpiryLabel = "密钥过期"
+    override val tailscalePingBtn = "延迟测试"
+    override val tailscalePinging = "测试中…"
+    override val tailscalePingDirect: (Int) -> String = { "直连 $it ms" }
+    override val tailscalePingRelayed: (String, Int) -> String = { via, ms ->
+        if (via.isNotBlank()) "经 $via 中继 $ms ms" else "中继 $ms ms"
+    }
+    override val tailscaleDetourSection = "前置代理"
+    override val tailscaleDetourDirect = "直连"
+    override val tailscaleDetourProxy = "跟随当前代理"
+    override val tailscaleDetourNote = "仅影响 Tailscale 控制面与 DERP 中继通信；受限网络建议选择「跟随当前代理」。"
+    override val tailscaleHostnameLabel = "设备主机名"
+    override val tailscaleHostnameHint = "留空则自动使用本机设备型号"
+    override val tailscaleEphemeralLabel = "临时设备"
+    override val tailscaleRoutingSection = "路由"
+    override val tailscaleAcceptRoutesLabel = "接受子网路由"
+    override val tailscaleExitLanLabel = "出口允许局域网"
+    override val tailscaleSignInSection = "登录与服务器"
+    override val tailscaleControlUrlLabel = "控制服务器"
+    override val tailscaleControlUrlHint = "留空使用 Tailscale 官方服务器，或填写自建 Headscale 地址"
+    override val tailscaleControlUrlInvalid = "控制服务器地址必须为有效的 http:// 或 https:// 链接"
+    override val tailscaleAuthKeyLabel = "认证密钥"
+    override val tailscaleAuthKeyHint = "可选，仅保存在本机且不参与云同步与系统备份；留空时使用浏览器登录"
+    override val tailscaleSettingsSaved = "Tailscale 设置已保存"
+    override val tailscaleSignOutBtn = "退出登录"
+    override val tailscaleSignOutTitle = "退出 Tailscale 登录？"
+    override val tailscaleSignOutHint = "退出后本机将离开当前 Tailnet，并清除本机认证密钥，需重新登录才能连接。"
+    override val tailscaleSignOutDone = "已退出 Tailscale 登录"
+    override val tailscaleOutboundLabel = "Tailscale"
+    override val tailscaleNetworkSection = "网络"
+    override val tailscaleAdvancedSection = "设备与服务器"
+    override val tailscaleAutoValue = "自动"
+    override val tailscaleOfficialServer = "官方默认"
+    override val tailscaleConfiguredValue = "已配置"
+    override val tailscaleNotSetValue = "未设置"
+    override val tailscaleNotLoadedInConfig = "当前配置未加载"
+    override val tailscaleNotLoadedDesc = "当前运行配置（如完整自定义 JSON）未包含 Tailscale 端点。"
 }
 
 object StringsZhTw : HacBoxStrings {
@@ -1197,9 +1367,21 @@ object StringsZhTw : HacBoxStrings {
     override val noNodesYet = "尚無節點"
     override val noNodesHint = "在設定檔頁匯入訂閱或新增節點"
     override val importFromClipboard = "從剪貼簿匯入"
+    override val sortMenuTitle = "排序方式"
+    override val nodeManageMenuTitle = "節點管理"
     override val sortByLatency = "依延遲排序"
     override val sortByName = "依名稱排序"
     override val defaultOrder = "預設排序"
+    override val exportAllNodes = "匯出本組節點"
+    override val exportedAllNodes: (Int, Int) -> String = { exported, skipped ->
+        if (skipped > 0) "已匯出 $exported 個節點到剪貼簿（略過 $skipped 個不支援匯出）"
+        else "已匯出 $exported 個節點到剪貼簿"
+    }
+    override val exportNoNodes = "目前群組沒有可匯出的節點"
+    override val deduplicateNodes = "刪除重複節點"
+    override val deduplicatedNodes: (Int) -> String = { n ->
+        if (n > 0) "已刪除 $n 個重複節點" else "沒有重複節點"
+    }
     override val clearTestResults = "清除測速結果"
     override val deleteTimedOutNodes = "刪除逾時節點"
     override val testLatency = "延遲測試"
@@ -1673,6 +1855,82 @@ object StringsZhTw : HacBoxStrings {
     override val trafficFilterUnlimited = "不限"
     override val trafficFilterCustomValue = "自訂門檻"
     override val showSystemApps = "顯示系統應用"
+    override val tailscaleTitle = "Tailscale"
+    override val tailscaleTabStatus = "狀態與裝置"
+    override val tailscaleTabSettings = "設定"
+    override val tailscaleOff = "未開啟"
+    override val tailscaleIdle = "啟動後連線"
+    override val tailscaleConnecting = "連線中"
+    override val tailscaleNeedsLogin = "需要登入"
+    override val tailscaleNeedsApproval = "等待核准"
+    override val tailscaleConnected = "已連線"
+    override val tailscaleFailed = "連線失敗"
+    override val tailscaleEnableBtn = "啟用 Tailscale"
+    override val tailscaleEnableLabel = "啟用 Tailscale"
+    override val tailscaleEnableHint = "啟用後可直連同一 Tailnet 內的裝置，支援 MagicDNS、子網路路由與出口節點。"
+    override val tailscaleStartHint = "啟動核心代理服務後，Tailscale 會自動連線。"
+    override val tailscaleConnectingDesc = "正在向控制伺服器取得網路資訊。"
+    override val tailscaleSignInTitle = "需要登入 Tailscale"
+    override val tailscaleSignInDesc = "在瀏覽器完成授權後，本機將自動加入網路。"
+    override val tailscaleOpenBrowserLogin = "使用瀏覽器登入"
+    override val tailscaleCopyLoginLink = "複製登入連結"
+    override val tailscaleApprovalTitle = "等待管理員核准"
+    override val tailscaleApprovalDesc = "已完成登入，管理員核准此裝置後將自動連線。"
+    override val tailscaleFailedHint = "請檢查網路連線、前置代理或控制伺服器位址。"
+    override val tailscaleTunOffNote = "僅代理模式下，只有經由本機代理的應用可存取 Tailscale 網路。"
+    override val tailscaleSubnetBypassNote = "開啟「繞過區域網路」時，10.0.0.0/8 與 192.168.0.0/16 的子網路路由不經過 VPN。"
+    override val tailscaleExitNodeLabel = "出口節點"
+    override val tailscaleExitNodeNone = "不使用"
+    override val tailscaleExitNodeNoneAvailable = "無可用出口裝置"
+    override val tailscaleExitNodeNote = "出口節點用於路由規則中指向 Tailscale 的流量。"
+    override val tailscaleSavedExitLabel: (String) -> String = { "已儲存的出口節點：$it" }
+    override val tailscaleCurrentExitBadge = "目前出口"
+    override val tailscaleExitOptionBadge = "可作出口"
+    override val tailscaleThisDevice = "本機"
+    override val tailscaleDeviceName = "裝置名稱"
+    override val tailscaleMagicDnsLabel = "MagicDNS 網域"
+    override val tailscaleOnlineSection: (Int) -> String = { "線上裝置 ($it)" }
+    override val tailscaleOfflineSection: (Int) -> String = { "離線裝置 ($it)" }
+    override val tailscaleNoPeers = "目前網路沒有其他裝置"
+    override val tailscalePeerOsLabel = "系統"
+    override val tailscalePeerLastSeenLabel = "上次上線"
+    override val tailscalePeerKeyExpiryLabel = "金鑰到期"
+    override val tailscalePingBtn = "延遲測試"
+    override val tailscalePinging = "測試中…"
+    override val tailscalePingDirect: (Int) -> String = { "直連 $it ms" }
+    override val tailscalePingRelayed: (String, Int) -> String = { via, ms ->
+        if (via.isNotBlank()) "經 $via 中繼 $ms ms" else "中繼 $ms ms"
+    }
+    override val tailscaleDetourSection = "前置代理"
+    override val tailscaleDetourDirect = "直連"
+    override val tailscaleDetourProxy = "跟隨目前代理"
+    override val tailscaleDetourNote = "僅影響 Tailscale 控制面與 DERP 中繼通訊；受限網路建議選擇「跟隨目前代理」。"
+    override val tailscaleHostnameLabel = "裝置主機名稱"
+    override val tailscaleHostnameHint = "留空則自動使用本機裝置型號"
+    override val tailscaleEphemeralLabel = "臨時裝置"
+    override val tailscaleRoutingSection = "路由"
+    override val tailscaleAcceptRoutesLabel = "接受子網路路由"
+    override val tailscaleExitLanLabel = "出口允許區域網路"
+    override val tailscaleSignInSection = "登入與伺服器"
+    override val tailscaleControlUrlLabel = "控制伺服器"
+    override val tailscaleControlUrlHint = "留空使用 Tailscale 官方伺服器，或填寫自建 Headscale 位址"
+    override val tailscaleControlUrlInvalid = "控制伺服器位址必須為有效的 http:// 或 https:// 連結"
+    override val tailscaleAuthKeyLabel = "認證金鑰"
+    override val tailscaleAuthKeyHint = "選填，僅儲存於本機且不參與雲端同步與系統備份；留空時使用瀏覽器登入"
+    override val tailscaleSettingsSaved = "Tailscale 設定已儲存"
+    override val tailscaleSignOutBtn = "登出"
+    override val tailscaleSignOutTitle = "登出 Tailscale？"
+    override val tailscaleSignOutHint = "登出後本機將離開目前 Tailnet 並清除本機認證金鑰，需重新登入才能連線。"
+    override val tailscaleSignOutDone = "已登出 Tailscale"
+    override val tailscaleOutboundLabel = "Tailscale"
+    override val tailscaleNetworkSection = "網路"
+    override val tailscaleAdvancedSection = "裝置與伺服器"
+    override val tailscaleAutoValue = "自動"
+    override val tailscaleOfficialServer = "官方預設"
+    override val tailscaleConfiguredValue = "已設定"
+    override val tailscaleNotSetValue = "未設定"
+    override val tailscaleNotLoadedInConfig = "目前設定未載入"
+    override val tailscaleNotLoadedDesc = "目前執行設定（如完整自訂 JSON）未包含 Tailscale 端點。"
 }
 
 object StringsEn : HacBoxStrings {
@@ -1726,9 +1984,21 @@ object StringsEn : HacBoxStrings {
     override val noNodesYet = "No nodes"
     override val noNodesHint = "Import a subscription or add nodes in Profiles"
     override val importFromClipboard = "Import from Clipboard"
+    override val sortMenuTitle = "Sort"
+    override val nodeManageMenuTitle = "Node Management"
     override val sortByLatency = "Sort by Latency"
     override val sortByName = "Sort by Name"
     override val defaultOrder = "Default Order"
+    override val exportAllNodes = "Export Group Nodes"
+    override val exportedAllNodes: (Int, Int) -> String = { exported, skipped ->
+        if (skipped > 0) "Copied $exported node link(s) ($skipped unsupported skipped)"
+        else "Copied $exported node link(s) to clipboard"
+    }
+    override val exportNoNodes = "No exportable nodes in this group"
+    override val deduplicateNodes = "Remove Duplicates"
+    override val deduplicatedNodes: (Int) -> String = { n ->
+        if (n > 0) "Removed $n duplicate node(s)" else "No duplicate nodes"
+    }
     override val clearTestResults = "Clear Test Results"
     override val deleteTimedOutNodes = "Delete Timed-out"
     override val testLatency = "Test Latency"
@@ -2202,6 +2472,82 @@ object StringsEn : HacBoxStrings {
     override val trafficFilterUnlimited = "No limit"
     override val trafficFilterCustomValue = "Custom threshold"
     override val showSystemApps = "System Apps"
+    override val tailscaleTitle = "Tailscale"
+    override val tailscaleTabStatus = "Status & Devices"
+    override val tailscaleTabSettings = "Settings"
+    override val tailscaleOff = "Off"
+    override val tailscaleIdle = "On Start"
+    override val tailscaleConnecting = "Connecting"
+    override val tailscaleNeedsLogin = "Sign-In Required"
+    override val tailscaleNeedsApproval = "Pending Approval"
+    override val tailscaleConnected = "Connected"
+    override val tailscaleFailed = "Failed"
+    override val tailscaleEnableBtn = "Enable Tailscale"
+    override val tailscaleEnableLabel = "Enable Tailscale"
+    override val tailscaleEnableHint = "Connect directly to devices in your tailnet with MagicDNS, subnet routes, and exit nodes."
+    override val tailscaleStartHint = "Tailscale connects automatically once the proxy core is running."
+    override val tailscaleConnectingDesc = "Fetching network map from the coordination server."
+    override val tailscaleSignInTitle = "Sign in to Tailscale"
+    override val tailscaleSignInDesc = "Complete sign-in in your browser and this device will connect automatically."
+    override val tailscaleOpenBrowserLogin = "Sign in via Browser"
+    override val tailscaleCopyLoginLink = "Copy Sign-In Link"
+    override val tailscaleApprovalTitle = "Waiting for Approval"
+    override val tailscaleApprovalDesc = "Signed in. This device will connect once approved in your admin console."
+    override val tailscaleFailedHint = "Check your network connection, detour proxy, or custom control server URL."
+    override val tailscaleTunOffNote = "In proxy-only mode, only apps routed through the local proxy can reach your tailnet."
+    override val tailscaleSubnetBypassNote = "When LAN Bypass is enabled, 10.0.0.0/8 and 192.168.0.0/16 subnet routes bypass VPN."
+    override val tailscaleExitNodeLabel = "Exit Node"
+    override val tailscaleExitNodeNone = "None"
+    override val tailscaleExitNodeNoneAvailable = "No exit nodes available"
+    override val tailscaleExitNodeNote = "Exit nodes apply to traffic routed to Tailscale via routing rules."
+    override val tailscaleSavedExitLabel: (String) -> String = { "Saved exit node: $it" }
+    override val tailscaleCurrentExitBadge = "Current Exit"
+    override val tailscaleExitOptionBadge = "Exit Node"
+    override val tailscaleThisDevice = "This Device"
+    override val tailscaleDeviceName = "Device Name"
+    override val tailscaleMagicDnsLabel = "MagicDNS"
+    override val tailscaleOnlineSection: (Int) -> String = { "Online ($it)" }
+    override val tailscaleOfflineSection: (Int) -> String = { "Offline ($it)" }
+    override val tailscaleNoPeers = "No other devices in this tailnet"
+    override val tailscalePeerOsLabel = "OS"
+    override val tailscalePeerLastSeenLabel = "Last Seen"
+    override val tailscalePeerKeyExpiryLabel = "Key Expiry"
+    override val tailscalePingBtn = "Ping Peer"
+    override val tailscalePinging = "Pinging…"
+    override val tailscalePingDirect: (Int) -> String = { "Direct $it ms" }
+    override val tailscalePingRelayed: (String, Int) -> String = { via, ms ->
+        if (via.isNotBlank()) "Relayed via $via · $ms ms" else "Relayed · $ms ms"
+    }
+    override val tailscaleDetourSection = "Control Plane Proxy"
+    override val tailscaleDetourDirect = "Direct"
+    override val tailscaleDetourProxy = "Follow Proxy"
+    override val tailscaleDetourNote = "Applies only to Tailscale coordination and DERP relays; use Follow Proxy on restricted networks."
+    override val tailscaleHostnameLabel = "Hostname"
+    override val tailscaleHostnameHint = "Leave empty to use this device's model name"
+    override val tailscaleEphemeralLabel = "Ephemeral Device"
+    override val tailscaleRoutingSection = "Routing"
+    override val tailscaleAcceptRoutesLabel = "Accept Subnet Routes"
+    override val tailscaleExitLanLabel = "Allow LAN via Exit Node"
+    override val tailscaleSignInSection = "Sign-In & Server"
+    override val tailscaleControlUrlLabel = "Control Server"
+    override val tailscaleControlUrlHint = "Leave empty for official Tailscale, or enter a custom Headscale URL"
+    override val tailscaleControlUrlInvalid = "Control URL must be a valid http:// or https:// address"
+    override val tailscaleAuthKeyLabel = "Auth Key"
+    override val tailscaleAuthKeyHint = "Optional, stored locally only (excluded from cloud sync & backup); leave empty for browser sign-in"
+    override val tailscaleSettingsSaved = "Tailscale settings saved"
+    override val tailscaleSignOutBtn = "Sign Out"
+    override val tailscaleSignOutTitle = "Sign out of Tailscale?"
+    override val tailscaleSignOutHint = "This device will leave the tailnet and clear any local auth key. You will need to sign in again."
+    override val tailscaleSignOutDone = "Signed out of Tailscale"
+    override val tailscaleOutboundLabel = "Tailscale"
+    override val tailscaleNetworkSection = "Network"
+    override val tailscaleAdvancedSection = "Device & Server"
+    override val tailscaleAutoValue = "Auto"
+    override val tailscaleOfficialServer = "Official"
+    override val tailscaleConfiguredValue = "Configured"
+    override val tailscaleNotSetValue = "Not Set"
+    override val tailscaleNotLoadedInConfig = "Not loaded in current config"
+    override val tailscaleNotLoadedDesc = "The active runtime config (such as a full custom JSON) does not include a Tailscale endpoint."
 }
 
 fun resolveStrings(language: AppLanguage): HacBoxStrings = when (language) {

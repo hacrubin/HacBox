@@ -257,14 +257,24 @@ func BuildRuntimeConfigWithScopedTopology(
 		}
 	}
 
+	if settings.Tailscale.Enabled {
+		if err := ValidateTailscaleConfig(settings.Tailscale); err != nil {
+			return nil, err
+		}
+	}
+
 	var enabledRules []model.RoutingRule
 	var ruleOutbounds []string
 	if strings.EqualFold(settings.OutboundMode, "RULE") {
 		for _, r := range rules {
-			if r.Enabled {
-				enabledRules = append(enabledRules, r)
-				ruleOutbounds = append(ruleOutbounds, r.Outbound)
+			if !r.Enabled {
+				continue
 			}
+			if strings.EqualFold(strings.TrimSpace(r.Outbound), TailscaleEndpointTag) && !settings.Tailscale.Enabled {
+				continue
+			}
+			enabledRules = append(enabledRules, r)
+			ruleOutbounds = append(ruleOutbounds, r.Outbound)
 		}
 	}
 
@@ -356,7 +366,37 @@ func BuildRuntimeConfigWithScopedTopology(
 		}
 	}
 
-	root["dns"] = buildDnsObjectWithOptions(
+	usedTagsLower := map[string]bool{
+		"direct": true,
+		"block":  true,
+	}
+	for _, ob := range compiled.Outbounds {
+		if tag, ok := ob["tag"].(string); ok && strings.TrimSpace(tag) != "" {
+			usedTagsLower[strings.ToLower(strings.TrimSpace(tag))] = true
+		}
+	}
+	for _, ep := range compiled.Endpoints {
+		if tag, ok := ep["tag"].(string); ok && strings.TrimSpace(tag) != "" {
+			usedTagsLower[strings.ToLower(strings.TrimSpace(tag))] = true
+		}
+	}
+	usedDnsTagsLower := map[string]bool{
+		"dns-remote": true,
+		"dns-direct": true,
+		"dns-local":  true,
+		"dns-fakeip": true,
+	}
+	for tag := range compiled.NodeDnsServers {
+		usedDnsTagsLower[strings.ToLower(strings.TrimSpace(tag))] = true
+	}
+	resolvedTsTag := ""
+	resolvedTsDnsTag := ""
+	if settings.Tailscale.Enabled {
+		resolvedTsTag = ResolveTailscaleEndpointTag(usedTagsLower)
+		resolvedTsDnsTag = ResolveTailscaleDNSTag(usedDnsTagsLower)
+	}
+
+	root["dns"] = buildDnsObjectWithTailscaleTags(
 		settings,
 		enabledRules,
 		!isDirectOnly,
@@ -369,6 +409,8 @@ func BuildRuntimeConfigWithScopedTopology(
 		tunIPv6,
 		directIPv6,
 		clientInbounds,
+		resolvedTsTag,
+		resolvedTsDnsTag,
 	)
 
 	inbounds := []any{}
@@ -398,7 +440,11 @@ func BuildRuntimeConfigWithScopedTopology(
 		if settings.BypassLan {
 			excludes := []string{
 				"10.0.0.0/8",
-				"100.64.0.0/10",
+			}
+			if !settings.Tailscale.Enabled {
+				excludes = append(excludes, "100.64.0.0/10")
+			}
+			excludes = append(excludes,
 				"169.254.0.0/16",
 				"172.16.0.0/15",
 				"172.18.0.0/16",
@@ -406,7 +452,7 @@ func BuildRuntimeConfigWithScopedTopology(
 				"172.24.0.0/13",
 				"192.168.0.0/16",
 				"224.0.0.0/4",
-			}
+			)
 			if tunIPv6 {
 				excludes = append(excludes, "fe80::/10", "ff00::/8")
 			}
@@ -427,11 +473,22 @@ func BuildRuntimeConfigWithScopedTopology(
 	})
 	root["inbounds"] = inbounds
 
-	if len(compiled.Endpoints) > 0 {
-		eps := make([]any, len(compiled.Endpoints))
-		for i, e := range compiled.Endpoints {
-			eps[i] = e
+	eps := make([]any, 0, len(compiled.Endpoints)+1)
+	for _, e := range compiled.Endpoints {
+		eps = append(eps, e)
+	}
+	if settings.Tailscale.Enabled {
+		tsDetour := ""
+		if !isDirectOnly {
+			tsDetour = compiled.PrimaryTag
 		}
+		tsEp, err := BuildTailscaleEndpointWithTag(settings.Tailscale, tsDetour, resolvedTsTag)
+		if err != nil {
+			return nil, err
+		}
+		eps = append(eps, tsEp)
+	}
+	if len(eps) > 0 {
 		root["endpoints"] = eps
 	}
 
@@ -506,6 +563,10 @@ func BuildRuntimeConfigWithScopedTopology(
 		}
 	}
 
+	if settings.Tailscale.Enabled {
+		routeRules = append(routeRules, buildTailscaleRouteRules(resolvedTsTag)...)
+	}
+
 	if settings.TunEnabled && settings.PerAppEnabled && !isDirectOnly {
 		routeRules = append(routeRules, buildPerAppRouteRules(settings)...)
 	}
@@ -533,7 +594,9 @@ func BuildRuntimeConfigWithScopedTopology(
 		if strings.EqualFold(settings.OutboundMode, "RULE") {
 			for _, r := range enabledRules {
 				mapped := r
-				if target, ok := compiled.RuleOutboundMap[r.Outbound]; ok && target != "" {
+				if settings.Tailscale.Enabled && strings.EqualFold(strings.TrimSpace(r.Outbound), TailscaleEndpointTag) {
+					mapped.Outbound = resolvedTsTag
+				} else if target, ok := compiled.RuleOutboundMap[r.Outbound]; ok && target != "" {
 					mapped.Outbound = target
 				} else if strings.EqualFold(strings.TrimSpace(r.Outbound), "proxy") {
 					mapped.Outbound = compiled.PrimaryTag
@@ -554,7 +617,19 @@ func BuildRuntimeConfigWithScopedTopology(
 		finalOutbound = "direct"
 	}
 	if strings.EqualFold(settings.OutboundMode, "RULE") {
-		rsWarnings, err := validateRuleSetDependencies(enabledRules, activeRuleSetTags, finalOutbound, compiled.PrimaryTag, compiled.RuleOutboundMap)
+		effectiveRuleMap := compiled.RuleOutboundMap
+		if settings.Tailscale.Enabled && resolvedTsTag != TailscaleEndpointTag {
+			cloned := make(map[string]string, len(compiled.RuleOutboundMap)+1)
+			for k, v := range compiled.RuleOutboundMap {
+				if strings.EqualFold(strings.TrimSpace(k), TailscaleEndpointTag) {
+					cloned[k] = resolvedTsTag
+				} else {
+					cloned[k] = v
+				}
+			}
+			effectiveRuleMap = cloned
+		}
+		rsWarnings, err := validateRuleSetDependencies(enabledRules, activeRuleSetTags, finalOutbound, compiled.PrimaryTag, effectiveRuleMap)
 		if err != nil {
 			return nil, err
 		}

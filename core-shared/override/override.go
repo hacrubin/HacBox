@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,108 @@ import (
 	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
+
+var overrideNodeRefPattern = regexp.MustCompile(`(?i)node:(\d+)`)
+
+// UnparseableOverrideProtectedNodeIDs returns node IDs that appear inside raw overrideJSON
+// when raw overrideJSON cannot be safely parsed as a structured JSON object, so callers
+// such as deduplication can avoid deleting nodes that an unparseable override may depend on.
+func UnparseableOverrideProtectedNodeIDs(overrideJSON string) map[int64]bool {
+	trimmed := strings.TrimSpace(overrideJSON)
+	if trimmed == "" {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj != nil {
+		return nil
+	}
+	matches := overrideNodeRefPattern.FindAllStringSubmatch(trimmed, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make(map[int64]bool, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		if id, err := strconv.ParseInt(m[1], 10, 64); err == nil && id > 0 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// RemapAppendNodeGroupRefs rewrites node:<id> references inside overrideJSON.appendNodeGroups
+// (whether enabled or temporarily disabled) using remapped, preserving order and deduplicating
+// memberRefs while leaving all other override fields untouched.
+func RemapAppendNodeGroupRefs(overrideJSON string, remapped map[int64]int64) (string, bool) {
+	trimmed := strings.TrimSpace(overrideJSON)
+	if trimmed == "" || len(remapped) == 0 {
+		return overrideJSON, false
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &root); err != nil || root == nil {
+		return overrideJSON, false
+	}
+	rawGroups, ok := root["appendNodeGroups"].([]any)
+	if !ok || len(rawGroups) == 0 {
+		return overrideJSON, false
+	}
+	anyChanged := false
+	for i, item := range rawGroups {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		rawRefs, ok := entry["memberRefs"].([]any)
+		if !ok || len(rawRefs) == 0 {
+			continue
+		}
+		seen := make(map[string]bool, len(rawRefs))
+		nextRefs := make([]any, 0, len(rawRefs))
+		entryChanged := false
+		for _, r := range rawRefs {
+			s, ok := r.(string)
+			if !ok {
+				nextRefs = append(nextRefs, r)
+				continue
+			}
+			clean := strings.TrimSpace(s)
+			mapped := clean
+			if strings.HasPrefix(strings.ToLower(clean), "node:") {
+				if id, err := strconv.ParseInt(strings.TrimSpace(clean[5:]), 10, 64); err == nil {
+					if nextID, exists := remapped[id]; exists && nextID != id {
+						mapped = fmt.Sprintf("node:%d", nextID)
+						entryChanged = true
+					}
+				}
+			}
+			if mapped == "" {
+				continue
+			}
+			if !seen[mapped] {
+				seen[mapped] = true
+				nextRefs = append(nextRefs, mapped)
+			} else {
+				entryChanged = true
+			}
+		}
+		if entryChanged {
+			entry["memberRefs"] = nextRefs
+			rawGroups[i] = entry
+			anyChanged = true
+		}
+	}
+	if !anyChanged {
+		return overrideJSON, false
+	}
+	root["appendNodeGroups"] = rawGroups
+	encoded, err := json.Marshal(root)
+	if err != nil {
+		return overrideJSON, false
+	}
+	return string(encoded), true
+}
 
 // GroupNodeAppend injects custom/chain node refs into target policy group(s) on every compile,
 // surviving subscription refreshes in FULL_CONFIG or NODES_ONLY mode.

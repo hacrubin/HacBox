@@ -60,7 +60,7 @@ execFileSync(
     '-ldflags',
     ldflagsParts.join(' '),
     '-tags',
-    'with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect',
+    'with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale',
     '-o',
     outFile,
     './cmd/hacbox-core'

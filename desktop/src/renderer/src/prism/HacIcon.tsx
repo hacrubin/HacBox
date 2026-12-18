@@ -62,6 +62,10 @@ export type HacGlyph =
   | 'Filter'
   | 'Reset'
   | 'BarChart'
+  | 'Export'
+  | 'Deduplicate'
+  | 'Tailscale'
+  | 'Logout'
 
 export const HacIcon: React.FC<{
   glyph: HacGlyph
@@ -423,9 +427,10 @@ export const HacIcon: React.FC<{
       case 'Sort':
         return (
           <>
-            <line x1="4.5" y1="7.2" x2="19.5" y2="7.2" stroke={color} strokeWidth="2.2" strokeLinecap="round" />
-            <line x1="7.2" y1="12" x2="16.8" y2="12" stroke={color} strokeWidth="2.2" strokeLinecap="round" />
-            <line x1="10" y1="16.8" x2="14" y2="16.8" stroke={color} strokeWidth="2.2" strokeLinecap="round" />
+            <line x1="8.2" y1="18.2" x2="8.2" y2="5.8" stroke={color} strokeWidth={sw} strokeLinecap="round" />
+            <path d="M5 9L8.2 5.8L11.4 9" fill="none" stroke={color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" />
+            <line x1="15.8" y1="5.8" x2="15.8" y2="18.2" stroke={color} strokeWidth={sw} strokeLinecap="round" />
+            <path d="M12.6 15L15.8 18.2L19 15" fill="none" stroke={color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" />
           </>
         )
       case 'Code':
@@ -650,6 +655,67 @@ export const HacIcon: React.FC<{
             {RRect(4.2, 12.6, 3.8, 7.6, 1.9)}
             {RRect(10.1, 4.2, 3.8, 16.0, 1.9)}
             {RRect(16.0, 8.8, 3.8, 11.4, 1.9)}
+          </>
+        )
+      case 'Export':
+        return (
+          <>
+            <line x1="12" y1="14.5" x2="12" y2="4.6" stroke={color} strokeWidth={sw} strokeLinecap="round" />
+            <path d="M8.2 8.4L12 4.6L15.8 8.4" fill="none" stroke={color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" />
+            <path
+              d="M5 13.8V16.8C5 18.4 6.1 19.5 7.7 19.5H16.3C17.9 19.5 19 18.4 19 16.8V13.8"
+              fill="none"
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </>
+        )
+      case 'Deduplicate':
+        return (
+          <>
+            <path
+              d="M8.5 7.4V5.9C8.5 4.7 9.4 3.8 10.6 3.8H18.1C19.3 3.8 20.2 4.7 20.2 5.9V13.4C20.2 14.6 19.3 15.5 18.1 15.5H16.6"
+              fill="none"
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeOpacity="0.65"
+            />
+            {RRect(3.8, 8.5, 11.7, 11.7, 2.8)}
+            <line x1="7.2" y1="14.35" x2="12.1" y2="14.35" stroke={filled ? '#FFFFFF' : color} strokeWidth={sw} strokeLinecap="round" />
+          </>
+        )
+      case 'Tailscale':
+        return (
+          <>
+            {/* Iconic 3x3 Tailscale dot grid: top row subtle, middle row + bottom-center solid */}
+            <circle cx="6.2" cy="6.2" r="2.0" fill={color} fillOpacity="0.28" />
+            <circle cx="12" cy="6.2" r="2.0" fill={color} fillOpacity="0.28" />
+            <circle cx="17.8" cy="6.2" r="2.0" fill={color} fillOpacity="0.28" />
+            <circle cx="6.2" cy="12" r="2.1" fill={color} />
+            <circle cx="12" cy="12" r="2.1" fill={color} />
+            <circle cx="17.8" cy="12" r="2.1" fill={color} />
+            <circle cx="6.2" cy="17.8" r="2.0" fill={color} fillOpacity="0.28" />
+            <circle cx="12" cy="17.8" r="2.1" fill={color} />
+            <circle cx="17.8" cy="17.8" r="2.0" fill={color} fillOpacity="0.28" />
+          </>
+        )
+      case 'Logout':
+        return (
+          <>
+            <path
+              d="M10.2 4.6H6.8C5.4 4.6 4.4 5.6 4.4 7V17C4.4 18.4 5.4 19.4 6.8 19.4H10.2"
+              fill="none"
+              stroke={color}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <line x1="10.4" y1="12" x2="19.6" y2="12" stroke={color} strokeWidth={sw} strokeLinecap="round" />
+            <path d="M16 8.4L19.6 12L16 15.6" fill="none" stroke={color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" />
           </>
         )
     }

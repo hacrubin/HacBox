@@ -302,11 +302,69 @@ enum class CloudSyncProvider {
 }
 
 @Immutable
+@Serializable
+data class TailscaleConfig(
+    val enabled: Boolean = false,
+    val hostname: String = "",
+    val controlUrl: String = "",
+    val authKey: String = "",
+    val ephemeral: Boolean = false,
+    val acceptRoutes: Boolean = false,
+    val exitNode: String = "",
+    val exitNodeAllowLanAccess: Boolean = false,
+    val detourMode: String = "DIRECT", // DIRECT | PROXY
+)
+
+@Serializable
+data class TailscalePeerStatus(
+    val stableId: String = "",
+    val hostName: String = "",
+    val dnsName: String = "",
+    val os: String = "",
+    val tailscaleIps: List<String> = emptyList(),
+    val online: Boolean = false,
+    val exitNode: Boolean = false,
+    val exitNodeOption: Boolean = false,
+    val expired: Boolean = false,
+    val active: Boolean = false,
+    val rxBytes: Long = 0L,
+    val txBytes: Long = 0L,
+    val lastSeen: Long = 0L,
+    val keyExpiry: Long = 0L,
+)
+
+@Serializable
+data class TailscaleStatusSnapshot(
+    val running: Boolean = false,
+    val endpointActive: Boolean = false,
+    val backendState: String = "",
+    val authUrl: String = "",
+    val networkName: String = "",
+    val magicDnsSuffix: String = "",
+    val keyAuth: Boolean = false,
+    val self: TailscalePeerStatus? = null,
+    val exitNode: TailscalePeerStatus? = null,
+    val peers: List<TailscalePeerStatus> = emptyList(),
+    val error: String = "",
+)
+
+@Serializable
+data class TailscalePingResult(
+    val latencyMs: Double = 0.0,
+    val isDirect: Boolean = false,
+    val endpoint: String = "",
+    val peerRelay: String = "",
+    val derpRegionId: Int = 0,
+    val derpRegionCode: String = "",
+    val error: String = "",
+)
+
 data class AppSettings(
     val outboundMode: OutboundMode = OutboundMode.RULE,
     val serviceMode: ServiceMode = ServiceMode.VPN,
     val mixedPort: Int = 2080,
     val externalController: ExternalControllerSettings = ExternalControllerSettings(),
+    val tailscale: TailscaleConfig = TailscaleConfig(),
     val appendHttpProxy: Boolean = false,
     val allowLan: Boolean = false,
     val strictRoute: Boolean = true,

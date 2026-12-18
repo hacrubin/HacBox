@@ -1725,6 +1725,300 @@ object ShareLinkParser {
     }
 
     fun exportLink(name: String, config: ProxyConfig): String {
+        // Nodes with local detour references or local chain hops cannot round-trip faithfully
+        // through standalone share URIs without silently altering proxy routing paths.
+        if (config.protocol == ProxyProtocol.CHAIN || config.detourRef.isNotBlank()) {
+            return ""
+        }
+        if (config.protocol == ProxyProtocol.CUSTOM) {
+            return config.rawSingBoxJson
+        }
+        val link = exportLinkRaw(name, config).trim()
+        if (link.isEmpty() || '\n' in link || '\r' in link) {
+            return ""
+        }
+        val parsed = parseLine(link) ?: return ""
+        return if (configsRoundTripEquivalent(config, parsed.config)) link else ""
+    }
+
+    private fun normalizeConfigForRoundTrip(c: ProxyConfig): ProxyConfig {
+        val rawSrv = c.server.trim()
+        val unwrappedSrv = if (rawSrv.startsWith("[") && rawSrv.endsWith("]") && rawSrv.length > 2) {
+            rawSrv.substring(1, rawSrv.length - 1)
+        } else {
+            rawSrv
+        }
+        var server = unwrappedSrv.lowercase()
+        var serverPort = c.serverPort
+        var sni = c.sni.trim().lowercase()
+        var transportHost = c.transportHost.trim().lowercase()
+        var utlsFingerprint = c.utlsFingerprint.trim().lowercase()
+        val transport = c.transport.trim().lowercase().ifEmpty { "tcp" }
+        val isHttpFamily = transport in setOf("ws", "http", "h2", "httpupgrade", "xhttp")
+
+        val cleanedHeaders = linkedMapOf<String, List<String>>()
+        for ((k, vals) in c.transportHeaders) {
+            val ck = k.trim().lowercase()
+            if (ck.isEmpty()) continue
+            val cleanVals = vals.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleanVals.isEmpty()) continue
+            if (ck == "host" && cleanVals.size == 1 && isHttpFamily) {
+                val hv = cleanVals[0].lowercase()
+                if (transportHost.isEmpty()) {
+                    transportHost = hv
+                    continue
+                }
+                if (transportHost == hv) {
+                    continue
+                }
+            }
+            cleanedHeaders[ck] = cleanVals
+        }
+        val sortedHeaders = cleanedHeaders.toSortedMap()
+
+        var grpcServiceName = c.grpcServiceName.trim()
+        var transportPath = c.transportPath.trim()
+        if (transport == "grpc") {
+            grpcServiceName = grpcServiceName.ifEmpty { transportPath }
+            transportPath = ""
+        } else if (isHttpFamily && transportPath.isEmpty()) {
+            transportPath = "/"
+        }
+
+        val wsEarlyData = if (c.wsEarlyData > 0) c.wsEarlyData else 0
+        val wsEarlyDataHeader = if (wsEarlyData > 0) {
+            c.wsEarlyDataHeader.trim().lowercase().ifEmpty { "sec-websocket-protocol" }
+        } else {
+            ""
+        }
+
+        var alpn = c.alpn.map { it.trim() }.filter { it.isNotEmpty() }
+        val muxProtocol = if (c.muxEnabled) c.muxProtocol.trim().lowercase().ifEmpty { "h2mux" } else ""
+        val muxMaxConnections = if (c.muxEnabled) c.muxMaxConnections else 0
+        val muxMinStreams = if (c.muxEnabled) c.muxMinStreams else 0
+        val muxMaxStreams = if (c.muxEnabled) c.muxMaxStreams else 0
+        val muxPadding = if (c.muxEnabled) c.muxPadding else false
+
+        var echEnabled = c.echEnabled
+        var echConfig = if (c.echEnabled) c.echConfig else ""
+        var realityEnabled = c.realityEnabled
+        var realityPublicKey = c.realityPublicKey
+        var realityShortId = c.realityShortId
+        var allowInsecure = c.allowInsecure
+        var tlsCertificate = c.tlsCertificate
+        var tlsEnabled = c.tlsEnabled || realityEnabled || c.protocol in setOf(
+            ProxyProtocol.TROJAN,
+            ProxyProtocol.HYSTERIA2,
+            ProxyProtocol.HYSTERIA,
+            ProxyProtocol.TUIC,
+            ProxyProtocol.ANYTLS,
+            ProxyProtocol.SHADOWTLS,
+            ProxyProtocol.NAIVE,
+            ProxyProtocol.JUICITY,
+            ProxyProtocol.TRUSTTUNNEL,
+            ProxyProtocol.MASQUE,
+            ProxyProtocol.OPENCONNECT,
+        )
+
+        var method = ""
+        var plugin = ""
+        var pluginOpts = ""
+        var ssUotVersion = 0
+        var ssrProtocol = c.ssrProtocol
+        var ssrObfs = c.ssrObfs
+        when (c.protocol) {
+            ProxyProtocol.SHADOWSOCKS -> {
+                method = SubscriptionCompat.cipher(c.method)
+                plugin = SubscriptionCompat.plugin(c.plugin)
+                pluginOpts = if (plugin.isNotEmpty()) SubscriptionCompat.pluginOptions(plugin, c.pluginOpts) else ""
+                ssUotVersion = c.ssUotVersion
+                // Shadowsocks outbounds in sing-box do not read top-level TLS/uTLS fields
+                // (e.g. restls carries client-fingerprint inside plugin_opts).
+                tlsEnabled = false
+                sni = ""
+                utlsFingerprint = ""
+                alpn = emptyList()
+                allowInsecure = false
+                tlsCertificate = ""
+                echEnabled = false
+                echConfig = ""
+                realityEnabled = false
+                realityPublicKey = ""
+                realityShortId = ""
+            }
+            ProxyProtocol.SHADOWSOCKSR -> {
+                method = c.method.trim().lowercase().ifEmpty { "aes-256-cfb" }
+                ssrProtocol = c.ssrProtocol.trim().ifEmpty { "origin" }
+                ssrObfs = c.ssrObfs.trim().ifEmpty { "plain" }
+            }
+            else -> Unit
+        }
+
+        var realmUrl = c.realmUrl
+        var obfsType = c.obfsType
+        var obfsPassword = c.obfsPassword
+        var upMbps = c.upMbps
+        var downMbps = c.downMbps
+        if (c.protocol == ProxyProtocol.HYSTERIA2) {
+            if (realmUrl.isNotBlank()) {
+                val norm = SingBoxConfigBuilder.normalizeRealmUrl(realmUrl)
+                if (norm != null) {
+                    realmUrl = if (norm.path.trim('/').isEmpty()) "${norm.scheme}://${norm.authority}" else norm.url
+                    server = norm.host.lowercase()
+                    serverPort = norm.port
+                }
+            }
+            if (obfsType.isBlank()) {
+                obfsPassword = ""
+            }
+        }
+        if (c.protocol == ProxyProtocol.HYSTERIA) {
+            if (upMbps <= 0) upMbps = 50
+            if (downMbps <= 0) downMbps = 100
+            obfsType = if (obfsPassword.isNotBlank()) "xplus" else ""
+        }
+        if (c.protocol in setOf(ProxyProtocol.NAIVE, ProxyProtocol.JUICITY, ProxyProtocol.TRUSTTUNNEL, ProxyProtocol.MASQUE)) {
+            if (sni == server) sni = ""
+        }
+
+        val protocolVersion = when (c.protocol) {
+            ProxyProtocol.SHADOWTLS -> c.protocolVersion.takeIf { it in 1..3 } ?: 3
+            ProxyProtocol.SNELL -> if (c.protocolVersion == 6) 6 else 4
+            else -> c.protocolVersion
+        }
+        val username = if (c.protocol == ProxyProtocol.SSH) c.username.ifBlank { "root" } else c.username
+        val mieruTransport = if (c.protocol == ProxyProtocol.MIERU) c.mieruTransport.trim().uppercase().ifEmpty { "TCP" } else c.mieruTransport
+        val mieruMtu = if (c.protocol == ProxyProtocol.MIERU && c.mieruMtu < 576) 0 else c.mieruMtu
+        val ovpnPeerFingerprints = if (c.protocol == ProxyProtocol.OPENVPN) {
+            SingBoxConfigBuilder.normalizeOpenVpnPeerFingerprints(c.ovpnPeerFingerprints)
+        } else {
+            c.ovpnPeerFingerprints
+        }
+        val ovpnMode = if (c.protocol == ProxyProtocol.OPENVPN) c.ovpnMode.trim().lowercase() else c.ovpnMode
+        val ovpnNetwork = if (c.protocol == ProxyProtocol.OPENVPN) c.ovpnNetwork.trim().lowercase() else c.ovpnNetwork
+        val ovpnMtu = if (c.protocol == ProxyProtocol.OPENVPN && c.ovpnMtu < 576) 0 else c.ovpnMtu
+        val ocFlavor = if (c.protocol == ProxyProtocol.OPENCONNECT) c.ocFlavor.trim().lowercase().ifEmpty { "anyconnect" } else c.ocFlavor
+        val ocPath = if (c.protocol == ProxyProtocol.OPENCONNECT) c.ocPath.trim().trimStart('/') else c.ocPath
+
+        val security = if (c.protocol == ProxyProtocol.VMESS) c.security.trim().lowercase().ifEmpty { "auto" } else ""
+        val alterId = if (c.protocol == ProxyProtocol.VMESS) c.alterId else 0
+        val vlessEncryption = if (c.protocol == ProxyProtocol.VLESS) c.vlessEncryption.trim().lowercase().ifEmpty { "none" } else ""
+        val flow = if (c.protocol == ProxyProtocol.VLESS) {
+            val f = c.flow.trim()
+            if (f.startsWith("xtls-rprx-vision")) "xtls-rprx-vision" else f
+        } else {
+            ""
+        }
+        val packetEncoding = if (c.protocol == ProxyProtocol.VLESS || c.protocol == ProxyProtocol.VMESS) {
+            c.packetEncoding.trim().lowercase().ifEmpty { "xudp" }
+        } else {
+            ""
+        }
+        val socksVersion = if (c.protocol == ProxyProtocol.SOCKS5) {
+            c.socksVersion.trim().lowercase().ifEmpty { "5" }
+        } else {
+            ""
+        }
+        val congestionControl = when (c.protocol) {
+            ProxyProtocol.TUIC -> c.congestionControl.trim().lowercase().ifEmpty { "bbr" }
+            ProxyProtocol.JUICITY, ProxyProtocol.TRUSTTUNNEL, ProxyProtocol.MASQUE -> c.congestionControl.trim().lowercase()
+            else -> ""
+        }
+        val udpRelayMode = if (c.protocol == ProxyProtocol.TUIC) c.udpRelayMode.trim().lowercase().ifEmpty { "native" } else ""
+        val zeroRttHandshake = if (c.protocol == ProxyProtocol.TUIC) c.zeroRttHandshake else false
+
+        val wgPrivateKey = if (c.protocol == ProxyProtocol.WIREGUARD) c.wgPrivateKey else ""
+        val wgPeerPublicKey = if (c.protocol == ProxyProtocol.WIREGUARD) c.wgPeerPublicKey else ""
+        val wgPreSharedKey = if (c.protocol == ProxyProtocol.WIREGUARD) c.wgPreSharedKey else ""
+        val wgLocalAddresses = if (c.protocol == ProxyProtocol.WIREGUARD) {
+            c.wgLocalAddresses.ifEmpty { listOf("10.0.0.2/32") }
+        } else {
+            emptyList()
+        }
+        val wgReserved = if (c.protocol == ProxyProtocol.WIREGUARD) c.wgReserved else emptyList()
+        val wgMtu = if (c.protocol == ProxyProtocol.WIREGUARD) (if (c.wgMtu > 0) c.wgMtu else 1280) else 0
+        val wgAmnezia = if (c.protocol == ProxyProtocol.WIREGUARD) c.wgAmnezia.toSortedMap() else emptyMap()
+
+        val naiveQuic = if (c.protocol == ProxyProtocol.NAIVE) c.naiveQuic else false
+        val naiveUot = if (c.protocol == ProxyProtocol.NAIVE) c.naiveUot else false
+        val naiveInsecureConcurrency = if (c.protocol == ProxyProtocol.NAIVE) c.naiveInsecureConcurrency else 0
+
+        return c.copy(
+            server = server,
+            serverPort = serverPort,
+            username = username,
+            method = method,
+            alterId = alterId,
+            security = security,
+            flow = flow,
+            packetEncoding = packetEncoding,
+            plugin = plugin,
+            pluginOpts = pluginOpts,
+            ssUotVersion = ssUotVersion,
+            transport = transport,
+            transportHeaders = sortedHeaders,
+            transportPath = transportPath,
+            transportHost = transportHost,
+            grpcServiceName = grpcServiceName,
+            vlessEncryption = vlessEncryption,
+            wsEarlyData = wsEarlyData,
+            wsEarlyDataHeader = wsEarlyDataHeader,
+            wgAmnezia = wgAmnezia,
+            realmUrl = realmUrl,
+            ocFlavor = ocFlavor,
+            ocPath = ocPath,
+            tlsEnabled = tlsEnabled,
+            sni = sni,
+            alpn = alpn,
+            allowInsecure = allowInsecure,
+            tlsCertificate = tlsCertificate,
+            utlsFingerprint = utlsFingerprint,
+            realityEnabled = realityEnabled,
+            realityPublicKey = realityPublicKey,
+            realityShortId = realityShortId,
+            echEnabled = echEnabled,
+            echConfig = echConfig,
+            muxProtocol = muxProtocol,
+            muxMaxConnections = muxMaxConnections,
+            muxMinStreams = muxMinStreams,
+            muxMaxStreams = muxMaxStreams,
+            muxPadding = muxPadding,
+            naiveQuic = naiveQuic,
+            naiveUot = naiveUot,
+            naiveInsecureConcurrency = naiveInsecureConcurrency,
+            socksVersion = socksVersion,
+            upMbps = upMbps,
+            downMbps = downMbps,
+            obfsType = obfsType,
+            obfsPassword = obfsPassword,
+            protocolVersion = protocolVersion,
+            congestionControl = congestionControl,
+            udpRelayMode = udpRelayMode,
+            zeroRttHandshake = zeroRttHandshake,
+            wgPrivateKey = wgPrivateKey,
+            wgPeerPublicKey = wgPeerPublicKey,
+            wgPreSharedKey = wgPreSharedKey,
+            wgLocalAddresses = wgLocalAddresses,
+            wgReserved = wgReserved,
+            wgMtu = wgMtu,
+            ssrProtocol = ssrProtocol,
+            ssrObfs = ssrObfs,
+            mieruTransport = mieruTransport,
+            mieruMtu = mieruMtu,
+            ovpnMode = ovpnMode,
+            ovpnNetwork = ovpnNetwork,
+            ovpnPeerFingerprints = ovpnPeerFingerprints,
+            ovpnMtu = ovpnMtu,
+            rawSingBoxJson = "",
+            sourceProvider = "",
+            sourceName = "",
+        )
+    }
+
+    private fun configsRoundTripEquivalent(orig: ProxyConfig, reparsed: ProxyConfig): Boolean =
+        normalizeConfigForRoundTrip(orig) == normalizeConfigForRoundTrip(reparsed)
+
+    private fun exportLinkRaw(name: String, config: ProxyConfig): String {
         val frag = encodeUrl(name)
         val host = if (config.server.contains(":")) "[${config.server}]" else config.server
         return when (config.protocol) {
@@ -2109,7 +2403,7 @@ object ShareLinkParser {
                 val auth = if (config.username.isNotBlank()) "${encodeUrl(config.username)}:${encodeUrl(config.password)}@" else ""
                 "$scheme://$auth$host:${config.serverPort}#$frag"
             }
-            ProxyProtocol.CHAIN -> "hacbox-chain://${encodeUrl(name)}?hops=${encodeUrl(config.chainHops.joinToString(","))}"
+            ProxyProtocol.CHAIN -> ""
             ProxyProtocol.CUSTOM -> config.rawSingBoxJson
         }
     }

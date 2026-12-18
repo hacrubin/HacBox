@@ -84,6 +84,7 @@ func TestIPv4OnlyAdaptedDNSValidatesWithSingBox(t *testing.T) {
 		false, // tunIPv6 = false (IPv4-only host)
 		false, // directIPv6 = false
 		[]string{"tun-in", "mixed-in"},
+		false,
 	)
 
 	doc := map[string]any{

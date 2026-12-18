@@ -308,6 +308,7 @@ export interface AppSettings {
   winBridgeEnabled: boolean
   mixedPort: number
   externalController: ExternalControllerSettings
+  tailscale?: TailscaleConfig
   allowLan: boolean
   strictRoute: boolean
   ipv6Mode: 'DISABLE' | 'ENABLE' | 'PREFER' | 'ONLY'
@@ -367,6 +368,59 @@ export interface AppSettings {
   webdavUrl: string
   webdavUsername: string
   webdavPassword: string
+}
+
+export interface TailscaleConfig {
+  enabled: boolean
+  hostname?: string
+  controlUrl?: string
+  authKey?: string
+  ephemeral?: boolean
+  acceptRoutes?: boolean
+  exitNode?: string
+  exitNodeAllowLanAccess?: boolean
+  detourMode?: 'DIRECT' | 'PROXY' | string
+}
+
+export interface TailscalePeerStatus {
+  stableId: string
+  hostName: string
+  dnsName: string
+  os?: string
+  tailscaleIps: string[]
+  online: boolean
+  exitNode: boolean
+  exitNodeOption: boolean
+  expired: boolean
+  active: boolean
+  rxBytes?: number
+  txBytes?: number
+  lastSeen?: number
+  keyExpiry?: number
+}
+
+export interface TailscaleStatusSnapshot {
+  running: boolean
+  endpointActive: boolean
+  backendState: string
+  authUrl?: string
+  networkName?: string
+  magicDnsSuffix?: string
+  keyAuth?: boolean
+  self?: TailscalePeerStatus
+  exitNode?: TailscalePeerStatus
+  peers: TailscalePeerStatus[]
+  error?: string
+}
+
+export interface TailscalePingResult {
+  latencyMs: number
+  isDirect: boolean
+  endpoint?: string
+  peerRelay?: string
+  derpRegionId?: number
+  derpRegionCode?: string
+  error?: string
 }
 
 export interface CloudRemoteMeta {
@@ -795,6 +849,7 @@ export interface StateSnapshot {
   policyGroups?: PolicyGroup[]
   runtimeGroups?: OutboundGroupSnapshot[]
   status: CoreStatus
+  tailscaleStatus?: TailscaleStatusSnapshot
   privilege: PrivilegeStatus
   timestamp: number
 }

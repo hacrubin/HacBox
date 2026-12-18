@@ -148,6 +148,13 @@ func TestSubscriptionStreamPluginRoundTrips(t *testing.T) {
 		if cfg.PluginOpts == "" || cfg.PluginOpts != full.Proxies[i].Config.PluginOpts {
 			t.Fatal("inconsistent plugin options")
 		}
+		if cfg.SsUotVersion > 0 {
+			// SIP002 share links cannot represent Shadowsocks UDP-over-TCP losslessly.
+			if got := ExportShareLink(node.Name, cfg); got != "" {
+				t.Errorf("%s with UoT v%d should refuse lossy SIP002 export, got %q", node.Name, cfg.SsUotVersion, got)
+			}
+			cfg.SsUotVersion = 0
+		}
 		link := ExportShareLink(node.Name, cfg)
 		back, ok := ParseShareLink(link)
 		if !ok || back.Config.Password != cfg.Password || back.Config.Plugin != cfg.Plugin || back.Config.PluginOpts != cfg.PluginOpts {
