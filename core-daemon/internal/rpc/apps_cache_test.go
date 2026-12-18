@@ -793,4 +793,38 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 			t.Fatalf("expected custom VS Code dir after warm retry, got %+v", latest)
 		}
 	})
+
+	t.Run("installedPathsCache strips redundant IconData while UI cache retains icons", func(t *testing.T) {
+		srv := &Server{
+			scanInstalledAppsFn: func(string) ([]model.InstalledAppInfo, error) {
+				return []model.InstalledAppInfo{
+					{
+						ID:         "vscode",
+						Name:       "Visual Studio Code",
+						ExecPath:   `C:\Apps\VSCode\Code.exe`,
+						InstallDir: `C:\Apps\VSCode`,
+						IconData:   "data:image/png;base64,AAAA",
+						Platform:   "windows",
+					},
+				}, nil
+			},
+		}
+
+		uiApps := srv.getInstalledAppsCached(true)
+		if len(uiApps) != 1 || uiApps[0].IconData == "" {
+			t.Fatalf("expected UI cache to retain IconData, got %+v", uiApps)
+		}
+
+		srv.appsCacheMu.Lock()
+		pathsCached := append([]model.InstalledAppInfo(nil), srv.installedPathsCache...)
+		srv.appsCacheMu.Unlock()
+		if len(pathsCached) != 1 || pathsCached[0].IconData != "" || pathsCached[0].InstallDir != `C:\Apps\VSCode` {
+			t.Fatalf("expected installedPathsCache to strip IconData while preserving paths, got %+v", pathsCached)
+		}
+
+		coreApps := srv.getInstalledAppsForCore()
+		if len(coreApps) != 1 || coreApps[0].IconData != "" || coreApps[0].ExecPath != `C:\Apps\VSCode\Code.exe` {
+			t.Fatalf("expected getInstalledAppsForCore to return icon-free entries, got %+v", coreApps)
+		}
+	})
 }

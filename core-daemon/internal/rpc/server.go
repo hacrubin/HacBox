@@ -1000,6 +1000,18 @@ type appScanRun struct {
 	err  error
 }
 
+func stripInstalledAppIcons(apps []model.InstalledAppInfo) []model.InstalledAppInfo {
+	if len(apps) == 0 {
+		return nil
+	}
+	out := make([]model.InstalledAppInfo, len(apps))
+	for i, a := range apps {
+		a.IconData = ""
+		out[i] = a
+	}
+	return out
+}
+
 func (s *Server) startAppScanLocked(full bool) *appScanRun {
 	s.appsScanSeq++
 	seq := s.appsScanSeq
@@ -1047,9 +1059,9 @@ func (s *Server) startAppScanLocked(full bool) *appScanRun {
 					s.installedCacheDoneSeq = seq
 				}
 				// Monotonic path freshness: either full or path-only scan updates the shared
-				// path cache, and an older scan finishing late can never clobber a newer snapshot.
+				// path cache without retaining redundant base64 icon payloads.
 				if seq >= s.installedPathsAppliedSeq {
-					s.installedPathsCache = append([]model.InstalledAppInfo(nil), apps...)
+					s.installedPathsCache = stripInstalledAppIcons(apps)
 					s.installedPathsCacheValid = true
 					s.installedPathsCacheAt = now
 					s.installedPathsAppliedSeq = seq
@@ -1059,7 +1071,7 @@ func (s *Server) startAppScanLocked(full bool) *appScanRun {
 				// Preserve non-authoritative partial discovery (e.g. Registry succeeded while
 				// Start Menu timed out) when no valid complete snapshot exists yet, so running
 				// rules can still pick up known install dirs while keeping catch-up pending.
-				s.installedPathsPartial = append([]model.InstalledAppInfo(nil), apps...)
+				s.installedPathsPartial = stripInstalledAppIcons(apps)
 				s.installedPathsPartialSeq = seq
 			}
 			if full {
@@ -1118,7 +1130,7 @@ func (s *Server) bestCoreInstalledSnapshotWithCompleteLocked() ([]model.Installe
 		return append([]model.InstalledAppInfo(nil), s.installedPathsCache...), s.installedPathsAppliedSeq, true, true
 	}
 	if s.installedCacheValid {
-		return append([]model.InstalledAppInfo(nil), s.installedCache...), s.installedCacheDoneSeq, true, true
+		return stripInstalledAppIcons(s.installedCache), s.installedCacheDoneSeq, true, true
 	}
 	if len(s.installedPathsPartial) > 0 {
 		return append([]model.InstalledAppInfo(nil), s.installedPathsPartial...), s.installedPathsPartialSeq, false, true
@@ -1211,7 +1223,7 @@ func (s *Server) getInstalledAppsForCoreWithMeta() ([]model.InstalledAppInfo, ui
 		return cp, seq, false
 	}
 	if noScansInFlight && s.installedCacheValid && time.Since(s.installedCacheAt) < 60*time.Second && s.installedCacheDoneSeq >= s.installedPathsAppliedSeq {
-		cp := append([]model.InstalledAppInfo(nil), s.installedCache...)
+		cp := stripInstalledAppIcons(s.installedCache)
 		seq := s.installedCacheDoneSeq
 		s.appsCacheMu.Unlock()
 		return cp, seq, false
@@ -1291,7 +1303,7 @@ func (s *Server) waitCoreScanRun(run *appScanRun, waitTimeout time.Duration) ([]
 	// On cold partial failure (no valid complete snapshot yet, scan failed with partial Registry entries),
 	// still supply partial Registry entries for immediate matching while keeping degraded=true.
 	if !timedOut && !hasComplete && run.err != nil && len(run.apps) > 0 {
-		best = append([]model.InstalledAppInfo(nil), run.apps...)
+		best = stripInstalledAppIcons(run.apps)
 	}
 	s.appsCacheMu.Unlock()
 	return best, seq, degraded
