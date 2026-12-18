@@ -2,6 +2,7 @@
   "name": "hacbox-desktop",
   "productName": "HacBox",
   "version": "0.2.9",
+  "displayVersion": "0.2.9.1",
   "description": "HacBox Desktop — Modern cross-platform sing-box proxy client for Windows & macOS",
   "author": "hacrubin",
   "license": "GPL-3.0-or-later",

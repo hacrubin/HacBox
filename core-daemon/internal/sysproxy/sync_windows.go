@@ -183,7 +183,10 @@ func SyncUserProxy(ctx context.Context, target string, bypass []string, clear bo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	bypassStr := strings.Join(bypass, ";")
+	if len(bypass) == 0 {
+		bypass = DefaultBypassDomains
+	}
+	bypassStr := formatWinINetBypass(bypass)
 	priorLAN := state.lan
 	// If WinINet already has a manual proxy pointing to target, passive sync must not
 	// silently adopt or rewrite a pre-existing manual proxy without HacBox ownership proof.

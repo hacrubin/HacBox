@@ -5,7 +5,9 @@ package sysproxy
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -79,7 +81,7 @@ func Enable(host string, port int, bypass []string, userSID string) error {
 		bypass = DefaultBypassDomains
 	}
 	serverStr := fmt.Sprintf("%s:%d", host, port)
-	overrideStr := strings.Join(bypass, ";")
+	overrideStr := formatWinINetBypass(bypass)
 
 	if strings.TrimSpace(userSID) == "" {
 		priorLAN, err := activeOwnDriver.readLAN()
@@ -281,4 +283,124 @@ func setWinINetPerConnectionProxy(flags uintptr, serverStr, overrideStr string) 
 func notifyWinINet() {
 	_, _, _ = procInternetSetOptW.Call(0, internetOptionSettingsChanged, 0, 0)
 	_, _, _ = procInternetSetOptW.Call(0, internetOptionRefresh, 0, 0)
+}
+
+func isValidBypassPort(raw string) bool {
+	if raw == "*" {
+		return true
+	}
+	port, err := strconv.Atoi(raw)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+func isValidBypassScheme(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeWinINetBypassHost(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	if strings.HasPrefix(s, "[") {
+		end := strings.IndexByte(s, ']')
+		if end <= 1 {
+			return "", false
+		}
+		addr, err := netip.ParseAddr(s[1:end])
+		if err != nil || !addr.Is6() {
+			return "", false
+		}
+		rest := s[end+1:]
+		normalized := "[" + addr.WithZone("").String() + "]"
+		if rest == "" {
+			return normalized, true
+		}
+		if !strings.HasPrefix(rest, ":") || !isValidBypassPort(rest[1:]) {
+			return "", false
+		}
+		return normalized + rest, true
+	}
+	if strings.ContainsAny(s, "[]") {
+		return "", false
+	}
+	if addr, err := netip.ParseAddr(s); err == nil && addr.Is6() {
+		return "[" + addr.WithZone("").String() + "]", true
+	}
+	colon := strings.IndexByte(s, ':')
+	if colon < 0 {
+		return s, true
+	}
+	if colon == 0 || strings.Count(s, ":") != 1 {
+		return "", false
+	}
+	if !isValidBypassPort(s[colon+1:]) {
+		return "", false
+	}
+	return s, true
+}
+
+// formatWinINetBypass formats proxy bypass entries for Windows WinINet
+// (INTERNET_PER_CONN_PROXY_BYPASS / ProxyOverride).
+// WinINet treats unbracketed colons as host:port separators and rejects bare IPv6
+// literals like "::1" with ERROR_INVALID_PARAMETER (87); IPv6 addresses must be
+// bracketed (e.g. "[::1]").
+func formatWinINetBypass(bypass []string) string {
+	out := make([]string, 0, len(bypass))
+	seen := make(map[string]struct{}, len(bypass))
+	for _, raw := range bypass {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		invalidChar := false
+		for i := 0; i < len(s); i++ {
+			if s[i] <= 0x20 || s[i] == 0x7f || s[i] == ';' {
+				invalidChar = true
+				break
+			}
+		}
+		if invalidChar {
+			continue
+		}
+		var normalized string
+		var ok bool
+		if idx := strings.Index(s, "://"); idx >= 0 {
+			scheme := s[:idx]
+			rest := s[idx+3:]
+			if !isValidBypassScheme(scheme) || strings.Contains(rest, "/") {
+				continue
+			}
+			hostNorm, hostOK := normalizeWinINetBypassHost(rest)
+			if !hostOK {
+				continue
+			}
+			normalized, ok = scheme+"://"+hostNorm, true
+		} else {
+			normalized, ok = normalizeWinINetBypassHost(s)
+		}
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(normalized)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, normalized)
+	}
+	return strings.Join(out, ";")
 }

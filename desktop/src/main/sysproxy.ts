@@ -395,7 +395,7 @@ export class UserSessionSysProxy {
             if ((err as { code?: number }).code === PROXY_CHANGED) return
             if (next !== this.desired || this.shuttingDown) return
             if (attempt < RETRY_DELAYS_MS.length) {
-              this.schedule(next, RETRY_DELAYS_MS[attempt], attempt + 1, false, allowStaleRecovery, disabledPortTarget)
+              this.schedule(next, RETRY_DELAYS_MS[attempt], true, attempt + 1, false, allowStaleRecovery, disabledPortTarget)
             } else {
               console.warn('[sysproxy] failed to clear Windows proxy after retries')
               this.report('FAILED')
@@ -448,7 +448,7 @@ export class UserSessionSysProxy {
         }
         if (next !== this.desired || this.shuttingDown) return
         if (attempt < RETRY_DELAYS_MS.length) {
-          this.schedule(next, RETRY_DELAYS_MS[attempt], attempt + 1, verify)
+          this.schedule(next, RETRY_DELAYS_MS[attempt], restore, attempt + 1, verify)
         } else {
           console.warn('[sysproxy] failed to synchronize Windows proxy after retries')
           this.report('FAILED')
@@ -460,7 +460,7 @@ export class UserSessionSysProxy {
       this.report('ACTIVE')
       // Network profiles can settle after the resume notification. Check once more
       // without retaining the full snapshot or polling throughout the session.
-      if (verify) this.schedule(next, VERIFY_DELAY_MS, 0, false)
+      if (verify) this.schedule(next, VERIFY_DELAY_MS, true, 0, false)
     })
   }
 
@@ -508,6 +508,7 @@ export class UserSessionSysProxy {
   private schedule(
     next: ProxyTarget,
     delay: number,
+    restore: boolean,
     attempt: number,
     verify: boolean,
     allowStaleRecovery = false,
@@ -515,7 +516,7 @@ export class UserSessionSysProxy {
   ): void {
     this.timer = setTimeout(() => {
       this.timer = undefined
-      this.enqueue(next, true, attempt, verify, allowStaleRecovery, disabledPortTarget)
+      this.enqueue(next, restore, attempt, verify, allowStaleRecovery, disabledPortTarget)
     }, delay)
   }
 

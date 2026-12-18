@@ -525,3 +525,26 @@ test('provisional recoverStale does not pollute first real RUNNING snapshot sema
     }
   }
 })
+
+test('explicit --set-sysproxy retries preserve --set-sysproxy instead of downgrading to --sync-sysproxy', async () => {
+  const { proxy, child, calls, tick, timers, states } = fixture()
+  proxy.syncFromSnapshot({ status: { state: 'STOPPED' }, settings: { systemProxyEnabled: true, mixedPort: 7890 } })
+  await flush()
+  let attempt = 0
+  child.run = (done) => {
+    attempt++
+    if (attempt === 1) done(Object.assign(new Error('transient error'), { code: 1 }))
+    else done()
+  }
+  proxy.syncFromSnapshot(on)
+  await flush()
+  assert.deepEqual(calls.slice(1), [['--set-sysproxy', target]])
+  await tick(1000)
+  assert.deepEqual(calls.slice(1), [
+    ['--set-sysproxy', target],
+    ['--set-sysproxy', target]
+  ])
+  assert.equal(proxy.state, 'ACTIVE')
+  assert.equal(states.includes('EXTERNAL'), false)
+  assert.equal(timers.size, 0)
+})

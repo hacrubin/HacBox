@@ -95,6 +95,22 @@ export const WINBRIDGE_RUNNING = [
 
 export const RELEASES = [
   {
+    version: 'v0.2.9.1',
+    badgeZh: 'Windows 专项修复',
+    badgeEn: 'Windows Hotfix',
+    platform: 'win',
+    titleZh: '修复 Windows 系统代理无法开启与误报“已被接管”',
+    titleEn: 'Fix Windows System Proxy Enable Failure & False Override Warning',
+    notesZh: [
+      '<strong>修复 Windows 系统代理开启失败</strong>：修正默认绕过列表中的 IPv6 回环地址格式，解决部分环境下开启系统代理失败或持续提示“已被接管”的问题。',
+      '<strong>修复系统代理失败重试误判</strong>：手动开启或切换系统代理端口遇到短暂失败时，重试不再误判为被其他软件接管。'
+    ],
+    notesEn: [
+      '<strong>Fixed Windows System Proxy Enable Failure</strong>: Corrected IPv6 loopback formatting in the Windows proxy bypass list so enabling System Proxy no longer fails or gets stuck showing overridden.',
+      '<strong>Fixed Retry Misclassification</strong>: Retrying an explicit System Proxy enable or port switch after a transient error no longer falsely reports an external takeover.'
+    ]
+  },
+  {
     version: 'v0.2.9',
     badgeZh: 'Android / Windows',
     badgeEn: 'Android & Windows',
