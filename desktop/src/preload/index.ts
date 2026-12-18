@@ -69,10 +69,18 @@ const api = {
     return () => ipcRenderer.removeListener('hacbox:updateState', handler)
   },
 
+  consumePendingRoute: (): Promise<string | null> => ipcRenderer.invoke('hacbox:nav:consumePending'),
+  onNavigate: (cb: (route: string) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, route: string) => cb(route)
+    ipcRenderer.on('hacbox:navigate', handler)
+    return () => ipcRenderer.removeListener('hacbox:navigate', handler)
+  },
+
   trayGetState: (): Promise<TrayMenuState | null> => ipcRenderer.invoke('hacbox:tray:getState'),
   trayAction: (
     payload:
       | { type: 'showMain' }
+      | { type: 'openUpdates' }
       | { type: 'toggleCore' }
       | { type: 'setMode'; mode: OutboundMode }
       | { type: 'selectProfile'; profileId: number }

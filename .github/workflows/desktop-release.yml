@@ -66,17 +66,24 @@ jobs:
             MAC_RUNNER="macos-26"
           fi
           MAC_RUNNER="${MAC_RUNNER:-macos-26}"
+          # macOS is no longer maintained by default; only build macOS when explicitly requested.
           RUN_WIN="true"
-          RUN_MAC="true"
-          if [[ "${PLAT}" == "windows" ]]; then
+          RUN_MAC="false"
+          if [[ "${PLAT}" == "all" ]]; then
+            RUN_MAC="true"
+          elif [[ "${PLAT}" == "windows" ]]; then
             RUN_MAC="false"
           elif [[ "${PLAT}" == "macos" ]]; then
             RUN_WIN="false"
+            RUN_MAC="true"
           elif [[ "${PLAT}" == "auto" && -f "release-notes/${TAG}.platforms" ]]; then
             HINT="$(tr '[:upper:]' '[:lower:]' < "release-notes/${TAG}.platforms" | tr '\r\n' ' ')"
             if [[ -n "${HINT// /}" ]]; then
-              [[ "${HINT}" == *"win"* ]] && RUN_WIN="true" || RUN_WIN="false"
-              [[ "${HINT}" == *"mac"* || "${HINT}" == *"darwin"* ]] && RUN_MAC="true" || RUN_MAC="false"
+              if printf '%s\n' "${HINT}" | grep -Eiq '(^|[^a-z])(win|windows|win32)([^a-z]|$)'; then
+                RUN_WIN="true"
+              else
+                RUN_WIN="false"
+              fi
             fi
           fi
           echo "run_win=${RUN_WIN}" >> "${GITHUB_OUTPUT}"

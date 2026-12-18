@@ -239,4 +239,217 @@ class UpdateNetworkTest {
             }
         }
     }
+
+    @Test
+    fun staticFeedWinsInSingleRequestWithoutCallingGitHubApi() = runBlocking {
+        assertEquals(
+            "https://hacrubin.github.io/HacBox/updates/latest.json",
+            UpdateManager.STATIC_UPDATE_FEED_URL,
+        )
+        val downloadUrl = "https://github.com/hacrubin/HacBox/releases/download/v2.0.0/HacBox-v2.0.0-arm64-v8a.apk"
+        val feedJson = """
+            {
+              "schemaVersion": 1,
+              "generatedAt": "2026-12-18T12:00:00Z",
+              "android": {
+                "tag": "v2.0.0",
+                "version": "2.0.0",
+                "versionCode": 20099,
+                "name": "HacBox v2.0.0",
+                "releaseNotes": "Fast CDN feed",
+                "htmlUrl": "https://github.com/hacrubin/HacBox/releases/tag/v2.0.0",
+                "assets": [
+                  {
+                    "assetId": "777",
+                    "name": "HacBox-v2.0.0-arm64-v8a.apk",
+                    "size": 123456,
+                    "downloadUrl": "$downloadUrl",
+                    "sha256": "$hash"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        Endpoint { Reply(feedJson) }.use { feed ->
+            Endpoint { Reply(release("http://127.0.0.1")) }.use { api ->
+                val result = UpdateManager.checkForUpdates(null, api.url, "${feed.url}/updates/latest.json").getOrThrow()
+                assertEquals("2.0.0", result.app?.latestVersion)
+                assertEquals(20099, result.app?.versionCode)
+                assertEquals(hash, result.app?.apk?.sha256)
+                assertEquals(downloadUrl, result.app?.apk?.downloadUrl)
+                assertEquals(1, feed.paths.size)
+                assertTrue(api.paths.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun invalidOrUntrustedStaticFeedFallsBackToGitHubApi() = runBlocking {
+        val badFeeds = listOf(
+            Reply("not found", status = 404),
+            Reply("<html>captive portal</html>"),
+            Reply("""{"schemaVersion":2,"android":{"tag":"v9.0.0","version":"9.0.0","assets":[]}}"""),
+            // Missing SHA-256 must be rejected on static feed
+            Reply(
+                """
+                {"schemaVersion":1,"android":{"tag":"v9.0.0","version":"9.0.0","assets":[
+                  {"name":"HacBox-v9.0.0-arm64-v8a.apk","downloadUrl":"https://github.com/hacrubin/HacBox/releases/download/v9.0.0/HacBox-v9.0.0-arm64-v8a.apk","sha256":""}
+                ]}}
+                """.trimIndent(),
+            ),
+            // Foreign download host must be rejected
+            Reply(
+                """
+                {"schemaVersion":1,"android":{"tag":"v9.0.0","version":"9.0.0","assets":[
+                  {"name":"HacBox-v9.0.0-arm64-v8a.apk","downloadUrl":"https://evil.example/HacBox-v9.0.0-arm64-v8a.apk","sha256":"$hash"}
+                ]}}
+                """.trimIndent(),
+            ),
+            // Path traversal in GitHub download URL must be rejected
+            Reply(
+                """
+                {"schemaVersion":1,"android":{"tag":"v9.0.0","version":"9.0.0","assets":[
+                  {"name":"HacBox-v9.0.0-arm64-v8a.apk","downloadUrl":"https://github.com/hacrubin/HacBox/releases/download/v9.0.0/../../other/repo.apk","sha256":"$hash"}
+                ]}}
+                """.trimIndent(),
+            ),
+        )
+        Endpoint { Reply(release("http://127.0.0.1")) }.use { api ->
+            for (bad in badFeeds) {
+                Endpoint { bad }.use { feed ->
+                    val res = UpdateManager.checkForUpdates(null, api.url, "${feed.url}/latest.json").getOrThrow()
+                    assertEquals("1.2.3", res.app?.latestVersion)
+                }
+            }
+            assertEquals(badFeeds.size, api.paths.size)
+        }
+    }
+
+    @Test
+    fun staticFeedSanitizesUntrustedHtmlUrlAndRacesProxyAgainstDirect() = runBlocking {
+        val validFeed = """
+            {
+              "schemaVersion": 1,
+              "android": {
+                "tag": "v2.1.0",
+                "version": "2.1.0",
+                "versionCode": 21099,
+                "htmlUrl": "https://evil.example/phish",
+                "assets": [
+                  {
+                    "assetId": "888",
+                    "name": "HacBox-v2.1.0-arm64-v8a.apk",
+                    "size": 1000,
+                    "downloadUrl": "https://github.com/hacrubin/HacBox/releases/download/v2.1.0/HacBox-v2.1.0-arm64-v8a.apk",
+                    "sha256": "$hash"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        Endpoint { Reply(validFeed) }.use { feed ->
+            Endpoint { Reply("<html>proxy portal</html>") }.use { proxy ->
+                Endpoint { Reply("[]") }.use { api ->
+                    val res = UpdateManager.checkForUpdates(proxy.port, api.url, "${feed.url}/latest.json").getOrThrow()
+                    assertEquals("2.1.0", res.app?.latestVersion)
+                    assertEquals(UpdateManager.GITHUB_RELEASES_URL, res.app?.htmlUrl)
+                    assertEquals(1, proxy.paths.size)
+                    assertEquals(1, feed.paths.size)
+                    assertTrue(api.paths.isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun staleStaticFeedVerifiesAgainstGitHubApiAndProtectsExistingDownload() = runBlocking {
+        val staleFeed = """
+            {
+              "schemaVersion": 1,
+              "android": {
+                "tag": "v1.0.0",
+                "version": "1.0.0",
+                "versionCode": 10099,
+                "assets": [
+                  {
+                    "assetId": "10",
+                    "name": "HacBox-v1.0.0-arm64-v8a.apk",
+                    "size": 100,
+                    "downloadUrl": "https://github.com/hacrubin/HacBox/releases/download/v1.0.0/HacBox-v1.0.0-arm64-v8a.apk",
+                    "sha256": "$hash"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val knownRelease = AppReleaseInfo(latestTag = "v1.2.3", latestVersion = "1.2.3", versionCode = 12399)
+        val pausedDownload = UpdateDownloadState(
+            phase = DownloadPhase.PAUSED,
+            targetVersionName = "1.2.3",
+            targetVersionCode = 12399,
+            asset = ApkAssetInfo(assetId = "20", name = "app.apk", sha256 = hash),
+        )
+
+        // When GitHub API fails, stale feed must fail rather than downgrading or wiping paused download.
+        Endpoint { Reply(staleFeed) }.use { feed ->
+            Endpoint { Reply("{}", status = 503) }.use { api ->
+                val res = UpdateManager.checkForUpdates(
+                    proxyPort = null,
+                    apiUrl = api.url,
+                    feedUrl = "${feed.url}/latest.json",
+                    knownRelease = knownRelease,
+                    knownDownload = pausedDownload,
+                )
+                assertFalse(res.isSuccess)
+                assertEquals(1, api.paths.size)
+            }
+        }
+
+        // When GitHub API confirms the newer 1.2.3 release, it wins over the stale feed.
+        Endpoint { Reply(staleFeed) }.use { feed ->
+            Endpoint { Reply(release("http://127.0.0.1")) }.use { api ->
+                val res = UpdateManager.checkForUpdates(
+                    proxyPort = null,
+                    apiUrl = api.url,
+                    feedUrl = "${feed.url}/latest.json",
+                    knownRelease = knownRelease,
+                    knownDownload = pausedDownload,
+                ).getOrThrow()
+                assertEquals("1.2.3", res.app?.latestVersion)
+                assertEquals(1, api.paths.size)
+            }
+        }
+    }
+
+    @Test
+    fun stableChannelExcludesPrereleaseOnlyFeedsAndApiResponses() = runBlocking {
+        val betaApi = """
+            [{
+              "tag_name": "v1.5.0-beta.1",
+              "prerelease": true,
+              "assets": [{"name": "HacBox-v1.5.0-beta.1-arm64-v8a.apk", "browser_download_url": "http://127.0.0.1/beta.apk"}]
+            }]
+        """.trimIndent()
+        val betaFeed = """
+            {
+              "schemaVersion": 1,
+              "android": {
+                "tag": "v1.5.0-beta.1",
+                "version": "1.5.0-beta.1",
+                "prerelease": true,
+                "assets": [{
+                  "name": "HacBox-v1.5.0-beta.1-arm64-v8a.apk",
+                  "downloadUrl": "https://github.com/hacrubin/HacBox/releases/download/v1.5.0-beta.1/HacBox-v1.5.0-beta.1-arm64-v8a.apk",
+                  "sha256": "$hash"
+                }]
+              }
+            }
+        """.trimIndent()
+        Endpoint { Reply(betaFeed) }.use { feed ->
+            Endpoint { Reply(betaApi) }.use { api ->
+                val res = UpdateManager.checkForUpdates(null, api.url, "${feed.url}/latest.json").getOrThrow()
+                assertNull(res.app)
+            }
+        }
+    }
 }

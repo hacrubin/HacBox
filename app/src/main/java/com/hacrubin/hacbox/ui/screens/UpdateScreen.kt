@@ -207,9 +207,14 @@ fun UpdateScreen(
     fun launchInstall(file: File) {
         if (installing) return
         installing = true
+        updater.setInstalling(true)
         scope.launch {
-            val result = withContext(Dispatchers.IO) { UpdateManager.installApk(context, file) }
-            installing = false
+            val result = try {
+                withContext(Dispatchers.IO) { UpdateManager.installApk(context, file) }
+            } finally {
+                installing = false
+                updater.setInstalling(false)
+            }
             result.fold(
                 onSuccess = { outcome ->
                     if (outcome == InstallLaunchResult.NEED_UNKNOWN_SOURCES_PERMISSION) {
@@ -224,7 +229,7 @@ fun UpdateScreen(
     }
 
     fun startDownload(apk: ApkAssetInfo, testDownload: Boolean = false) {
-        if (checking || download.active) return
+        if (download.active) return
         errorMessage = null
         val isTest = testDownload || (download.testDownload && download.asset == apk)
         try {

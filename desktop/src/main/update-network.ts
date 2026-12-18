@@ -24,21 +24,38 @@ export async function fetchUpdateResource(url: string, init: RequestInit, proxyP
 }
 
 // Bound the entire check, including the core snapshot and any follow-up manifests.
-// A late IPC response cannot publish state after the deadline.
-export async function withUpdateDeadline<T>(load: (signal: AbortSignal) => Promise<T>): Promise<T> {
+// A late IPC response cannot publish state after the deadline or external cancellation.
+export async function withUpdateDeadline<T>(
+  load: (signal: AbortSignal) => Promise<T>,
+  externalSignal?: AbortSignal
+): Promise<T> {
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
+  let onExternalAbort: (() => void) | undefined
   const deadline = new Promise<never>((_, reject) => {
+    const abortWith = (reason: unknown) => {
+      reject(reason)
+      controller.abort(reason)
+    }
+    if (externalSignal?.aborted) {
+      abortWith(externalSignal.reason ?? new Error('检查更新已取消'))
+      return
+    }
+    if (externalSignal) {
+      onExternalAbort = () => abortWith(externalSignal.reason ?? new Error('检查更新已取消'))
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
     timer = setTimeout(() => {
-      const error = new Error('检查更新超时，请稍后重试')
-      reject(error)
-      controller.abort(error)
+      abortWith(new Error('检查更新超时，请稍后重试'))
     }, CHECK_TIMEOUT_MS)
   })
   try {
     return await Promise.race([load(controller.signal), deadline])
   } finally {
     clearTimeout(timer)
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
   }
 }
 

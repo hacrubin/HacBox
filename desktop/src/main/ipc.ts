@@ -12,7 +12,8 @@ export function registerIpcHandlers(
   tray: TrayController,
   updater: DesktopUpdater,
   onSnapshot?: (snap: StateSnapshot) => void,
-  onResetSnapshotGuard?: () => void
+  onResetSnapshotGuard?: () => void,
+  consumePendingRoute?: () => string | null
 ): void {
   const longRunningRpcMethods = new Set([
     'policy/testGroup',
@@ -173,6 +174,8 @@ export function registerIpcHandlers(
   ipcMain.handle('hacbox:update:pause', () => updater.pause())
   ipcMain.handle('hacbox:update:cancel', () => updater.cancel())
   ipcMain.handle('hacbox:update:installAndRestart', () => updater.installAndRestart())
+
+  ipcMain.handle('hacbox:nav:consumePending', () => consumePendingRoute?.() ?? null)
 
   ipcMain.handle('hacbox:tray:getState', () => tray.getMenuState())
   ipcMain.handle('hacbox:tray:action', (_event, payload: TrayActionPayload) => tray.performAction(payload))

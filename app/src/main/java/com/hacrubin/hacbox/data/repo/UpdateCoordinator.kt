@@ -6,6 +6,7 @@ import com.hacrubin.hacbox.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -70,12 +71,51 @@ fun isAppUpdateAvailable(
     }
 }
 
+enum class AutoCheckTrigger {
+    STARTUP,
+    FOREGROUND,
+    PROXY_CONNECTED,
+}
+
+internal data class AutoCheckDecision(
+    val shouldStart: Boolean = false,
+    val queueProxyRetry: Boolean = false,
+)
+
 /**
- * Process-wide owner for GitHub Releases update metadata and resumable APK download state.
+ * Process-wide owner for update metadata and resumable APK download state.
  * Observing or opening the update page never triggers implicit network calls.
  */
-class UpdateCoordinator(context: Context) {
-    private val dir = File(context.filesDir, "updates").apply { mkdirs() }
+class UpdateCoordinator internal constructor(
+    private val dir: File,
+    private val checkerWithContext: suspend (Int?, PersistedUpdateState, Boolean) -> Result<AppUpdateResult>,
+    private val nowMs: () -> Long,
+) {
+    internal constructor(
+        dir: File,
+        checker: suspend (Int?) -> Result<AppUpdateResult>,
+        nowMs: () -> Long,
+    ) : this(
+        dir = dir,
+        checkerWithContext = { port, _, _ -> checker(port) },
+        nowMs = nowMs,
+    )
+
+    constructor(context: Context) : this(
+        dir = File(context.filesDir, "updates").apply { mkdirs() },
+        checkerWithContext = { port, snapshot, silent ->
+            UpdateManager.checkForUpdates(
+                proxyPort = port,
+                knownRelease = snapshot.result?.app,
+                knownDownload = snapshot.download,
+                verifyAuthoritativeOnNoUpdate = !silent,
+                currentVersionName = BuildConfig.VERSION_NAME,
+                currentVersionCode = BuildConfig.VERSION_CODE,
+            )
+        },
+        nowMs = System::currentTimeMillis,
+    )
+
     val partialFile = File(dir, "pending.apk.part")
 
     private val disk = AtomicFile(File(dir, "state.json"))
@@ -103,8 +143,23 @@ class UpdateCoordinator(context: Context) {
     @Volatile
     private var activeCall: Call? = null
     private var lastDiskWrite = 0L
-    private val startupCheckAttempted = AtomicBoolean(false)
+    private var lastAutoAttemptAtMs = 0L
+    private var lastAutoFailed = false
+    private var lastProxyRetryAtMs = 0L
+    private var proxyRetryUsedSinceLastSuccess = false
+    private var activeCheckUsedProxy = false
+    private var activeCheckJob: Job? = null
+    private var checkSeq = 0L
+    private var pendingProxyRetry: (suspend () -> Int?)? = null
     private val activeCheckSilent = AtomicBoolean(false)
+    private val installing = AtomicBoolean(false)
+
+    private val isTransferOrInstallBusy: Boolean
+        get() = _state.value.download.active || installing.get()
+
+    fun setInstalling(active: Boolean) {
+        installing.set(active)
+    }
 
     val hasUpdate: Boolean
         get() = isAppUpdateAvailable(
@@ -191,43 +246,114 @@ class UpdateCoordinator(context: Context) {
     }
 
     fun checkOnStartupIfDue(proxyPort: Int?) {
-        if (!startupCheckAttempted.compareAndSet(false, true)) return
-        val lastChecked = state.value.checkedAt
-        if (lastChecked > 0L && System.currentTimeMillis() - lastChecked < STARTUP_CHECK_COOLDOWN_MS) {
-            return
+        checkAutoIfDue(proxyPort = proxyPort, trigger = AutoCheckTrigger.STARTUP)
+    }
+
+    fun clearPendingAutoRetries() {
+        synchronized(lock) {
+            pendingProxyRetry = null
         }
-        check(proxyPort = proxyPort, silent = true)
+    }
+
+    fun checkAutoIfDue(
+        proxyPort: Int?,
+        trigger: AutoCheckTrigger,
+        canAutoCheck: suspend () -> Boolean = { true },
+        resolveProxyPort: (suspend () -> Int?)? = null,
+    ) {
+        val now = nowMs()
+        val effectiveResolver: suspend () -> Int? = resolveProxyPort ?: {
+            if (canAutoCheck()) proxyPort else null
+        }
+        val launchedSeq: Long? = synchronized(lock) {
+            val current = _state.value
+            val evaluated = evaluateAutoCheck(
+                trigger = trigger,
+                proxyPort = proxyPort,
+                nowMs = now,
+                lastSuccessAtMs = current.checkedAt,
+                lastAutoAttemptAtMs = lastAutoAttemptAtMs,
+                lastAutoFailed = lastAutoFailed,
+                lastProxyRetryAtMs = lastProxyRetryAtMs,
+                proxyRetryUsedSinceLastSuccess = proxyRetryUsedSinceLastSuccess,
+                checking = _checking.value,
+                activeCheckUsedProxy = activeCheckUsedProxy,
+                downloadActive = isTransferOrInstallBusy,
+            )
+            if (evaluated.queueProxyRetry && proxyPort != null) {
+                pendingProxyRetry = effectiveResolver
+                null
+            } else if (evaluated.shouldStart) {
+                lastAutoAttemptAtMs = now
+                if (trigger == AutoCheckTrigger.PROXY_CONNECTED) {
+                    lastProxyRetryAtMs = now
+                    proxyRetryUsedSinceLastSuccess = true
+                }
+                pendingProxyRetry = null
+                _checking.value = true
+                activeCheckUsedProxy = proxyPort != null
+                activeCheckSilent.set(true)
+                ++checkSeq
+            } else {
+                null
+            }
+        }
+        if (launchedSeq != null) {
+            launchCheck(seq = launchedSeq, proxyPort = proxyPort, initialSilent = true)
+        }
     }
 
     fun check(proxyPort: Int?, silent: Boolean = false) {
-        if (state.value.download.active) return
-        if (!_checking.compareAndSet(expect = false, update = true)) {
-            if (!silent) {
-                activeCheckSilent.set(false)
-                _error.value = null
+        val launchedSeq: Long? = synchronized(lock) {
+            if (isTransferOrInstallBusy) return
+            if (_checking.value) {
+                if (!silent) {
+                    activeCheckSilent.set(false)
+                    _error.value = null
+                }
+                null
+            } else {
+                _checking.value = true
+                activeCheckUsedProxy = proxyPort != null
+                activeCheckSilent.set(silent)
+                if (!silent) {
+                    _error.value = null
+                }
+                ++checkSeq
             }
-            return
         }
-        activeCheckSilent.set(silent)
-        if (!silent) {
-            _error.value = null
+        if (launchedSeq != null) {
+            launchCheck(seq = launchedSeq, proxyPort = proxyPort, initialSilent = silent)
         }
-        scope.launch {
+    }
+
+    private fun launchCheck(seq: Long, proxyPort: Int?, initialSilent: Boolean) {
+        val snapshotAtStart = _state.value
+        val job = scope.launch {
+            var followUpResolver: (suspend () -> Int?)? = null
             try {
-                UpdateManager.checkForUpdates(proxyPort = proxyPort).fold(
-                    onSuccess = { result ->
+                val result = checkerWithContext(proxyPort, snapshotAtStart, initialSilent)
+                val stale = synchronized(lock) { seq != checkSeq || isTransferOrInstallBusy }
+                if (stale) return@launch
+                result.fold(
+                    onSuccess = { updateResult ->
                         val hasNewUpdate = isAppUpdateAvailable(
-                            info = result.app,
+                            info = updateResult.app,
                             versionName = BuildConfig.VERSION_NAME,
                             versionCode = BuildConfig.VERSION_CODE,
                         )
-                        if (!activeCheckSilent.get() && hasNewUpdate && result.app?.apk?.sha256?.isBlank() == true) {
+                        if (!activeCheckSilent.get() && hasNewUpdate && updateResult.app?.apk?.sha256?.isBlank() == true) {
                             _error.value = "此版本未提供 SHA-256，安装前仍会检查应用签名"
+                        } else {
+                            _error.value = null
                         }
                         change { current ->
+                            if (seq != checkSeq || current.download.active || installing.get()) {
+                                return@change current
+                            }
                             val resetDownload = shouldResetStaleDownload(
                                 download = current.download,
-                                latestApk = result.app?.apk,
+                                latestApk = updateResult.app?.apk,
                                 currentVersionName = BuildConfig.VERSION_NAME,
                                 currentVersionCode = BuildConfig.VERSION_CODE,
                             )
@@ -235,22 +361,63 @@ class UpdateCoordinator(context: Context) {
                                 partialFile.delete()
                                 cleanupStaleApkFiles()
                             }
+                            lastAutoFailed = false
+                            proxyRetryUsedSinceLastSuccess = false
+                            pendingProxyRetry = null
                             current.copy(
-                                result = result,
-                                checkedAt = System.currentTimeMillis(),
+                                result = updateResult,
+                                checkedAt = nowMs(),
                                 download = if (resetDownload) UpdateDownloadState() else current.download,
                             )
                         }
                     },
                     onFailure = { err ->
+                        val failedAt = nowMs()
+                        synchronized(lock) {
+                            if (seq != checkSeq) return@synchronized
+                            lastAutoFailed = true
+                            if (proxyPort != null) {
+                                lastProxyRetryAtMs = failedAt
+                            } else {
+                                // A fresh unproxied failure opens a new proxy-connected retry slot.
+                                proxyRetryUsedSinceLastSuccess = false
+                                if (!isTransferOrInstallBusy) {
+                                    followUpResolver = pendingProxyRetry
+                                    pendingProxyRetry = null
+                                }
+                            }
+                        }
                         if (!activeCheckSilent.get()) {
                             _error.value = err.message ?: "检查更新失败"
                         }
                     },
                 )
             } finally {
-                activeCheckSilent.set(false)
-                _checking.value = false
+                synchronized(lock) {
+                    if (seq == checkSeq) {
+                        activeCheckSilent.set(false)
+                        activeCheckUsedProxy = false
+                        activeCheckJob = null
+                        _checking.value = false
+                    }
+                }
+            }
+            val resolver = followUpResolver
+            if (resolver != null) {
+                // Re-resolve live proxy state & auto-check preference so a disconnect or switch to DIRECT aborts cleanly.
+                val livePort = runCatching { resolver() }.getOrNull()
+                if (livePort != null) {
+                    checkAutoIfDue(
+                        proxyPort = livePort,
+                        trigger = AutoCheckTrigger.PROXY_CONNECTED,
+                        resolveProxyPort = resolver,
+                    )
+                }
+            }
+        }
+        synchronized(lock) {
+            if (seq == checkSeq && _checking.value) {
+                activeCheckJob = job
             }
         }
     }
@@ -259,8 +426,23 @@ class UpdateCoordinator(context: Context) {
         asset: ApkAssetInfo,
         testDownload: Boolean = false,
     ) {
-        check(!_checking.value) { "正在检查更新" }
-        check(!state.value.download.active) { "更新包正在下载" }
+        synchronized(lock) {
+            if (_checking.value) {
+                if (activeCheckSilent.get()) {
+                    // User-initiated download always preempts an in-flight silent background check.
+                    checkSeq++
+                    activeCheckJob?.cancel()
+                    activeCheckJob = null
+                    activeCheckSilent.set(false)
+                    activeCheckUsedProxy = false
+                    pendingProxyRetry = null
+                    _checking.value = false
+                } else {
+                    error("正在检查更新")
+                }
+            }
+            check(!isTransferOrInstallBusy) { "更新包正在下载" }
+        }
         val old = state.value.download
         val needsReset = old.asset != asset ||
             old.phase == DownloadPhase.IDLE ||
@@ -407,8 +589,60 @@ class UpdateCoordinator(context: Context) {
     }
 
     companion object {
-        private const val STARTUP_CHECK_COOLDOWN_MS = 6L * 60L * 60L * 1000L
+        internal const val AUTO_CHECK_SUCCESS_COOLDOWN_MS = 12L * 60L * 60L * 1000L
+        internal const val AUTO_CHECK_FAILURE_RETRY_MS = 10L * 60L * 1000L
+        internal const val PROXY_RETRY_MIN_INTERVAL_MS = 60L * 1000L
         private val SAFE_TOKEN_REGEX = Regex("[^A-Za-z0-9._-]+")
+
+        internal fun evaluateAutoCheck(
+            trigger: AutoCheckTrigger,
+            proxyPort: Int?,
+            nowMs: Long,
+            lastSuccessAtMs: Long,
+            lastAutoAttemptAtMs: Long,
+            lastAutoFailed: Boolean,
+            lastProxyRetryAtMs: Long,
+            proxyRetryUsedSinceLastSuccess: Boolean,
+            checking: Boolean,
+            activeCheckUsedProxy: Boolean,
+            downloadActive: Boolean,
+        ): AutoCheckDecision {
+            if (downloadActive) return AutoCheckDecision()
+            if (lastSuccessAtMs > 0L &&
+                nowMs >= lastSuccessAtMs &&
+                nowMs - lastSuccessAtMs < AUTO_CHECK_SUCCESS_COOLDOWN_MS
+            ) {
+                return AutoCheckDecision()
+            }
+            val proxyCooling = lastProxyRetryAtMs > 0L &&
+                nowMs >= lastProxyRetryAtMs &&
+                nowMs - lastProxyRetryAtMs < PROXY_RETRY_MIN_INTERVAL_MS
+            if (checking) {
+                val canQueueProxy = trigger == AutoCheckTrigger.PROXY_CONNECTED &&
+                    proxyPort != null &&
+                    !activeCheckUsedProxy &&
+                    !proxyRetryUsedSinceLastSuccess &&
+                    !proxyCooling
+                return AutoCheckDecision(shouldStart = false, queueProxyRetry = canQueueProxy)
+            }
+            return when (trigger) {
+                AutoCheckTrigger.PROXY_CONNECTED -> {
+                    val allowed = proxyPort != null &&
+                        !proxyRetryUsedSinceLastSuccess &&
+                        !proxyCooling
+                    AutoCheckDecision(shouldStart = allowed)
+                }
+                AutoCheckTrigger.STARTUP,
+                AutoCheckTrigger.FOREGROUND,
+                -> {
+                    val coolingAfterAttempt = lastAutoAttemptAtMs > 0L &&
+                        nowMs >= lastAutoAttemptAtMs &&
+                        nowMs - lastAutoAttemptAtMs < AUTO_CHECK_FAILURE_RETRY_MS
+                    val allowed = !coolingAfterAttempt || (!lastAutoFailed && lastAutoAttemptAtMs <= 0L)
+                    AutoCheckDecision(shouldStart = allowed)
+                }
+            }
+        }
 
         /**
          * Builds a version- and content-unique APK filename so Android package installers

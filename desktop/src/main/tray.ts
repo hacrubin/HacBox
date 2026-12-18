@@ -4,7 +4,7 @@ import { app, BrowserWindow, Menu, nativeImage, screen, Tray, type Rectangle } f
 import type { CoreClient } from './core-client'
 import type { UserSessionSysProxy } from './sysproxy'
 import type { OutboundMode, StateSnapshot } from '../shared/types'
-import { buildTrayState, type TrayMenuState } from '../shared/tray-state'
+import { buildTrayState, type TrayMenuState, type TrayUpdateNotice } from '../shared/tray-state'
 
 // Preserve the full settings for updates, but release the rest of the core snapshot.
 type TraySnapshot = Pick<StateSnapshot, 'settings' | 'status' | 'serverInstanceId' | 'snapshotRevision'> & {
@@ -13,6 +13,7 @@ type TraySnapshot = Pick<StateSnapshot, 'settings' | 'status' | 'serverInstanceI
 
 export type TrayActionPayload =
   | { type: 'showMain' }
+  | { type: 'openUpdates' }
   | { type: 'toggleCore' }
   | { type: 'setMode'; mode: OutboundMode }
   | { type: 'selectProfile'; profileId: number }
@@ -40,6 +41,7 @@ export class TrayController {
   private lastServerInstanceId = ''
   private previousServerInstanceId = ''
   private retiredInstanceIds = new Set<string>()
+  private updateInfo: { hasUpdate: boolean; version: string; ready: boolean } | null = null
 
   private static readonly POPUP_READY_TIMEOUT_MS = 5_000
   private static readonly POPUP_OPENING_MS = 200
@@ -53,8 +55,39 @@ export class TrayController {
     private readonly onQuit: () => void,
     private readonly showMain: () => void,
     private readonly onSnapshot: (snapshot: StateSnapshot) => void,
-    private readonly sysProxy?: UserSessionSysProxy
+    private readonly sysProxy?: UserSessionSysProxy,
+    private readonly onOpenUpdates?: () => void
   ) {}
+
+  private resolveUpdateNotice(settings?: StateSnapshot['settings']): TrayUpdateNotice | null {
+    const info = this.updateInfo
+    if (!info || !info.hasUpdate || !info.version) return null
+    if (settings?.dismissedUpdateVersion && settings.dismissedUpdateVersion === info.version) {
+      return null
+    }
+    return { version: info.version, ready: info.ready }
+  }
+
+  public setUpdateState(info: { hasUpdate: boolean; version: string; ready: boolean } | null): void {
+    this.updateInfo = info
+    if (!this.lastSnapshot) return
+    const nextNotice = this.resolveUpdateNotice(this.lastSnapshot.settings)
+    const prevNotice = this.lastSnapshot.menu.updateAvailable || null
+    if (prevNotice?.version === nextNotice?.version && Boolean(prevNotice?.ready) === Boolean(nextNotice?.ready)) {
+      return
+    }
+    const menu: TrayMenuState = { ...this.lastSnapshot.menu, updateAvailable: nextNotice }
+    this.lastSnapshot = { ...this.lastSnapshot, menu }
+    if (this.tray) {
+      if (process.platform === 'win32') {
+        if (this.popup && !this.popup.isDestroyed()) {
+          this.popup.webContents.send('hacbox:trayState', menu)
+        }
+      } else {
+        this.rebuildNativeMenu()
+      }
+    }
+  }
 
   private resolveIconPath(active: boolean): string {
     const isWin = process.platform === 'win32'
@@ -506,7 +539,7 @@ export class TrayController {
       return false
     }
     const { settings, status, serverInstanceId, snapshotRevision } = snapshot
-    const menu = buildTrayState(snapshot)
+    const menu = buildTrayState(snapshot, this.resolveUpdateNotice(settings))
     this.lastSnapshot = { settings, status, serverInstanceId, snapshotRevision, menu }
     this.onSnapshot(snapshot)
     this.sysProxy?.syncFromSnapshot(snapshot)
@@ -574,6 +607,11 @@ export class TrayController {
       case 'showMain': {
         this.hidePopup()
         this.showMain()
+        return
+      }
+      case 'openUpdates': {
+        this.hidePopup()
+        ;(this.onOpenUpdates || this.showMain)()
         return
       }
       case 'toggleCore': {
@@ -658,11 +696,28 @@ export class TrayController {
           }))
         : [{ label: isZh ? '暂无节点' : 'No nodes', enabled: false }]
 
+    const updateNotice = snap?.menu.updateAvailable
+    const updateMenuItems: Electron.MenuItemConstructorOptions[] = updateNotice?.version
+      ? [
+          {
+            label: updateNotice.ready
+              ? isZh
+                ? `更新已就绪 v${updateNotice.version}`
+                : `Update Ready v${updateNotice.version}`
+              : isZh
+                ? `发现新版本 v${updateNotice.version}`
+                : `Update Available v${updateNotice.version}`,
+            click: () => void this.performAction({ type: 'openUpdates' })
+          }
+        ]
+      : []
+
     const menu = Menu.buildFromTemplate([
       {
         label: isZh ? '显示主窗口' : 'Show HacBox',
         click: () => void this.performAction({ type: 'showMain' })
       },
+      ...updateMenuItems,
       { type: 'separator' },
       {
         label: running ? (isZh ? '断开代理' : 'Disconnect') : (isZh ? '连接代理' : 'Connect'),

@@ -7,8 +7,8 @@ import { getAppVersion } from './app-version'
 import { registerIpcHandlers } from './ipc'
 import { UserSessionSysProxy } from './sysproxy'
 import { TrayController } from './tray'
-import { DesktopUpdater } from './updater'
-import type { CoreStatus, StateSnapshot } from '../shared/types'
+import { DesktopUpdater, type AutoCheckTrigger } from './updater'
+import type { CoreStatus, DesktopUpdateState, StateSnapshot } from '../shared/types'
 import { SnapshotVersionGuard } from '../shared/types'
 
 app.setName('HacBox')
@@ -18,6 +18,7 @@ if (process.platform === 'win32') {
 
 let mainWindow: BrowserWindow | null = null
 let mainWindowPainted = false
+let rendererNavReady = false
 let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null
 let isQuitting = false
 let quitCleanupStarted = false
@@ -26,6 +27,19 @@ let autoCheckUpdate = true
 let updater: DesktopUpdater
 let windowReady = false
 let showRequested = false
+let mainReadyAtMs = 0
+let pendingRoute: string | null = null
+let lastProxyAvailable = false
+let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null
+let proxyRetryUpdateTimer: ReturnType<typeof setTimeout> | null = null
+let resumeUpdateTimer: ReturnType<typeof setTimeout> | null = null
+let periodicUpdateTimer: ReturnType<typeof setTimeout> | null = null
+
+const STARTUP_UPDATE_DELAY_MS = 2_500
+const PROXY_RETRY_UPDATE_DELAY_MS = 3_000
+const RESUME_UPDATE_DELAY_MS = 3_000
+const FOREGROUND_STARTUP_GRACE_MS = 5_000
+const PERIODIC_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000
 const forceShowOnLaunch = process.argv.includes('--show')
 const lightweight = new LightweightController(enterLightweight)
 
@@ -78,6 +92,103 @@ if (!gotLock) {
 
 const core = new CoreClient()
 const sysProxy = new UserSessionSysProxy(() => core.coreBinaryPath)
+function clearProxyRetryTimer(): void {
+  if (proxyRetryUpdateTimer) {
+    clearTimeout(proxyRetryUpdateTimer)
+    proxyRetryUpdateTimer = null
+  }
+}
+
+function clearUpdateTimers(): void {
+  if (startupUpdateTimer) {
+    clearTimeout(startupUpdateTimer)
+    startupUpdateTimer = null
+  }
+  clearProxyRetryTimer()
+  if (resumeUpdateTimer) {
+    clearTimeout(resumeUpdateTimer)
+    resumeUpdateTimer = null
+  }
+  if (periodicUpdateTimer) {
+    clearTimeout(periodicUpdateTimer)
+    periodicUpdateTimer = null
+  }
+}
+
+function syncTrayUpdateState(state: DesktopUpdateState): void {
+  tray.setUpdateState({
+    hasUpdate: Boolean(state.hasUpdate && state.release?.latestVersion),
+    version: state.release?.latestVersion || '',
+    ready: state.phase === 'READY'
+  })
+}
+
+function triggerAutoUpdate(trigger: AutoCheckTrigger): void {
+  if (isQuitting || !autoCheckUpdate || !updater) return
+  void updater
+    .check({
+      silent: true,
+      trigger,
+      canAutoCheck: () =>
+        autoCheckUpdate && !isQuitting && (trigger !== 'proxy_connected' || lastProxyAvailable)
+    })
+    .catch(() => undefined)
+}
+
+function triggerForegroundUpdateIfPastGrace(): void {
+  if (windowReady && performance.now() - mainReadyAtMs >= FOREGROUND_STARTUP_GRACE_MS) {
+    triggerAutoUpdate('foreground')
+  }
+}
+
+function scheduleStartupUpdateCheck(): void {
+  if (isQuitting || !autoCheckUpdate || startupUpdateTimer) return
+  startupUpdateTimer = setTimeout(() => {
+    startupUpdateTimer = null
+    triggerAutoUpdate('startup')
+  }, STARTUP_UPDATE_DELAY_MS)
+}
+
+function scheduleProxyConnectedUpdateCheck(): void {
+  if (isQuitting || !autoCheckUpdate) return
+  clearProxyRetryTimer()
+  proxyRetryUpdateTimer = setTimeout(() => {
+    proxyRetryUpdateTimer = null
+    if (!lastProxyAvailable) return
+    triggerAutoUpdate('proxy_connected')
+  }, PROXY_RETRY_UPDATE_DELAY_MS)
+}
+
+function scheduleResumeUpdateCheck(): void {
+  if (isQuitting || !autoCheckUpdate) return
+  if (resumeUpdateTimer) clearTimeout(resumeUpdateTimer)
+  resumeUpdateTimer = setTimeout(() => {
+    resumeUpdateTimer = null
+    triggerAutoUpdate('resume')
+  }, RESUME_UPDATE_DELAY_MS)
+}
+
+function ensurePeriodicUpdateTimer(): void {
+  if (isQuitting || !autoCheckUpdate || periodicUpdateTimer) return
+  periodicUpdateTimer = setTimeout(() => {
+    periodicUpdateTimer = null
+    triggerAutoUpdate('periodic')
+    ensurePeriodicUpdateTimer()
+  }, PERIODIC_UPDATE_INTERVAL_MS)
+}
+
+function openUpdatesFromTray(): void {
+  if (isQuitting) return
+  if (mainWindow && !mainWindow.isDestroyed() && (rendererNavReady || mainWindowPainted)) {
+    pendingRoute = null
+    showMainWindow()
+    mainWindow.webContents.send('hacbox:navigate', 'updates')
+    return
+  }
+  pendingRoute = 'updates'
+  showMainWindow()
+}
+
 const tray = new TrayController(
   core,
   () => mainWindow,
@@ -88,7 +199,26 @@ const tray = new TrayController(
   showMainWindow,
   (snap) => {
     closeToTray = snap.settings.closeToTray
-    autoCheckUpdate = snap.settings.autoCheckUpdate !== false
+    const nextAutoCheck = snap.settings.autoCheckUpdate !== false
+    if (autoCheckUpdate !== nextAutoCheck) {
+      autoCheckUpdate = nextAutoCheck
+      if (!autoCheckUpdate) {
+        clearUpdateTimers()
+        updater?.clearPendingAutoRetries()
+      } else if (windowReady) {
+        ensurePeriodicUpdateTimer()
+      }
+    }
+    const proxyAvailable = snap.status.state === 'RUNNING' && snap.settings.outboundMode !== 'DIRECT'
+    if (windowReady) {
+      if (proxyAvailable && !lastProxyAvailable) {
+        scheduleProxyConnectedUpdateCheck()
+      } else if (!proxyAvailable) {
+        clearProxyRetryTimer()
+        updater?.clearPendingAutoRetries()
+      }
+    }
+    lastProxyAvailable = proxyAvailable
     const { themeMode, pureBlackDark } = snap.settings
     if (themeMode !== lastThemeMode || pureBlackDark !== lastPureBlackDark) {
       syncWindowThemeBg(mainWindow, themeMode, pureBlackDark)
@@ -96,7 +226,8 @@ const tray = new TrayController(
     lightweight.configure(snap.settings, snap.status.state === 'RUNNING')
     finishSnapshotRefresh(snap)
   },
-  sysProxy
+  sysProxy,
+  openUpdatesFromTray
 )
 
 // A pushed snapshot or an IPC reply can satisfy the same refresh. Only a
@@ -217,7 +348,10 @@ function createWindow(): BrowserWindow {
   win.on('minimize', () => {
     if (!isQuitting) lightweight.setHidden(true)
   })
-  win.on('restore', () => lightweight.setHidden(false))
+  win.on('restore', () => {
+    lightweight.setHidden(false)
+    triggerForegroundUpdateIfPastGrace()
+  })
   win.on('hide', () => {
     if (!isQuitting) lightweight.setHidden(true)
     if (hiddenTrimTimer) clearTimeout(hiddenTrimTimer)
@@ -229,16 +363,21 @@ function createWindow(): BrowserWindow {
     }, 30_000)
   })
   win.on('show', () => {
-    lightweight.setHidden(win.isMinimized())
+    const minimized = win.isMinimized()
+    lightweight.setHidden(minimized)
     if (hiddenTrimTimer) {
       clearTimeout(hiddenTrimTimer)
       hiddenTrimTimer = null
+    }
+    if (!minimized) {
+      triggerForegroundUpdateIfPastGrace()
     }
   })
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null
       mainWindowPainted = false
+      rendererNavReady = false
       // macOS keeps the application alive even when close doesn't emit hide.
       if (isMac && !isQuitting) lightweight.setHidden(true)
     }
@@ -299,6 +438,7 @@ function showMainWindow(): void {
   if (!windowReady) return
   if (!mainWindow || mainWindow.isDestroyed()) {
     mainWindowPainted = false
+    rendererNavReady = false
     mainWindow = createWindow()
     const win = mainWindow
     win.once('ready-to-show', () => {
@@ -307,6 +447,11 @@ function showMainWindow(): void {
       if (!isQuitting && !lightweight.isHidden()) {
         win.show()
         win.focus()
+      }
+      if (pendingRoute && rendererNavReady && !win.isDestroyed()) {
+        const route = pendingRoute
+        pendingRoute = null
+        win.webContents.send('hacbox:navigate', route)
       }
     })
     return
@@ -349,6 +494,7 @@ async function enterLightweight(mode: LightweightMode, current: () => boolean): 
   // Normal Quit stops the daemon and clears WinINet. Only the explicit
   // core-only handoff leaves both running for the next desktop launch.
   isQuitting = true
+  clearUpdateTimers()
   tray.destroy()
   app.exit(0)
   return 'done'
@@ -370,8 +516,10 @@ app.whenReady().then(async () => {
     () => {
       isQuitting = true
       app.quit()
-    }
+    },
+    (state) => syncTrayUpdateState(state)
   )
+  syncTrayUpdateState(updater.getState())
 
   registerIpcHandlers(
     core,
@@ -384,6 +532,12 @@ app.whenReady().then(async () => {
     () => {
       dashboardStatusGuard.reset()
       liveNativeDashboardPort = 0
+    },
+    () => {
+      rendererNavReady = true
+      const route = pendingRoute
+      pendingRoute = null
+      return route
     }
   )
   tray.init()
@@ -439,6 +593,7 @@ app.whenReady().then(async () => {
       }
       await core.call('core/powerEvent', { event: 'resume', source: 'electron' }, 5000).catch(() => undefined)
       refreshCoreSnapshot(true)
+      scheduleResumeUpdateCheck()
     })()
   })
 
@@ -474,22 +629,19 @@ app.whenReady().then(async () => {
   }
 
   windowReady = true
+  mainReadyAtMs = performance.now()
   if (!startMinimized || showRequested) {
     showMainWindow()
   } else {
     // The tray and core already handle background work. Use the same first-show
     // path as restoring from tray-only mode, without starting an unseen renderer.
     lightweight.setHidden(true)
-
-    // App.tsx normally schedules this check. Let it take over if the user
-    // opens the window first. DesktopUpdater shares the in-flight check and cooldown.
-    if (autoCheckUpdate) {
-      setTimeout(() => {
-        if (!isQuitting && !showRequested && autoCheckUpdate) {
-          void updater.check({ silent: true }).catch(() => undefined)
-        }
-      }, 2500)
-    }
+  }
+  // Main process owns all automatic update scheduling (startup, proxy-connected retry,
+  // foreground/resume recheck, and 24h periodic checks) so tray-only and windowed runs behave identically.
+  if (autoCheckUpdate) {
+    scheduleStartupUpdateCheck()
+    ensurePeriodicUpdateTimer()
   }
 
   app.on('activate', showMainWindow)
@@ -497,6 +649,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', async (e) => {
   isQuitting = true
+  clearUpdateTimers()
   finishSnapshotRefresh()
   lightweight.setHidden(false)
   if (!quitCleanupStarted) {

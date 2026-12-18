@@ -44,7 +44,6 @@ export default function App(): React.ReactElement {
   const closeTunPrompt = useAppStore((s) => s.closeTunPrompt)
   const openSubPage = useAppStore((s) => s.openSubPage)
   const setUpdateTab = useAppStore((s) => s.setUpdateTab)
-  const checkDesktopUpdateSilent = useAppStore((s) => s.checkDesktopUpdateSilent)
   const installPrivilege = useAppStore((s) => s.installPrivilege)
   const updateSettings = useAppStore((s) => s.updateSettings)
   const setAppForeground = useAppStore((s) => s.setAppForeground)
@@ -52,7 +51,6 @@ export default function App(): React.ReactElement {
 
   const stageRef = useRef<HTMLElement>(null)
   const autoPromptCheckedRef = useRef(false)
-  const startupUpdateCheckedRef = useRef(false)
   const [privBusy, setPrivBusy] = useState(false)
   const [sessionDismissedUpdateVersion, setSessionDismissedUpdateVersion] = useState('')
   const [systemDark, setSystemDark] = useState(
@@ -104,31 +102,21 @@ export default function App(): React.ReactElement {
     }
   }, [ready, privilege, profiles.length, openOnboarding, openTunPrompt])
 
-  // Delayed, visibility-aware silent startup update check (at most once per renderer session; 6h cooldown in main).
+  // Navigate to updates (or other main-requested subpages) when launched from the tray notice.
   useEffect(() => {
-    if (!ready || !settings || settings.autoCheckUpdate === false || startupUpdateCheckedRef.current) return
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const schedule = () => {
-      if (startupUpdateCheckedRef.current || document.hidden || timer !== null) return
-      timer = setTimeout(() => {
-        timer = null
-        if (startupUpdateCheckedRef.current || document.hidden) return
-        const latest = useAppStore.getState().settings
-        if (latest?.autoCheckUpdate === false) return
-        startupUpdateCheckedRef.current = true
-        void checkDesktopUpdateSilent()
-      }, 2500)
+    const applyRoute = (route: string | null | undefined) => {
+      if (route === 'updates') {
+        setUpdateTab('app')
+        openSubPage('updates')
+      }
     }
-    schedule()
-    const onVis = () => {
-      if (!document.hidden) schedule()
-    }
-    document.addEventListener('visibilitychange', onVis)
-    return () => {
-      document.removeEventListener('visibilitychange', onVis)
-      if (timer !== null) clearTimeout(timer)
-    }
-  }, [ready, settings?.autoCheckUpdate, checkDesktopUpdateSilent])
+    const off = window.hacbox.onNavigate(applyRoute)
+    void window.hacbox
+      .consumePendingRoute()
+      .then(applyRoute)
+      .catch(() => undefined)
+    return off
+  }, [openSubPage, setUpdateTab])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

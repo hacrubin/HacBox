@@ -115,6 +115,29 @@ async function run() {
   const large = buildTrayState({ settings, status, profiles })
   assert.equal(large.profiles.length, 12)
   assert.equal(large.activeProfile.id, 14)
+
+  // Update available notice renders in the tray popup and triggers openUpdates on click.
+  const withUpdate = buildTrayState({ settings, status, profiles }, { version: '0.2.9', ready: false })
+  assert.equal(withUpdate.updateAvailable.version, '0.2.9')
+  assert.equal(withUpdate.updateAvailable.ready, false)
+  await win.webContents.loadURL('about:blank')
+  const requestedUpd = once(events, 'request')
+  const measuredUpd = once(events, 'resize')
+  await win.loadFile(join(out, 'renderer', 'index.html'), { hash: 'tray' })
+  const [replyUpd] = await requestedUpd
+  replyUpd(withUpdate)
+  await measuredUpd
+  const updText = await win.webContents.executeJavaScript(`
+    new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(document.body.innerText)))
+    })
+  `)
+  assert.match(updText, /Update v0\.2\.9/)
+  const clickedUpd = once(events, 'action')
+  await win.webContents.executeJavaScript('document.querySelectorAll("button")[1].click()')
+  const [updAction] = await clickedUpd
+  assert.equal(updAction.type, 'openUpdates')
+
   console.log('Tray menu regression checks passed')
 }
 

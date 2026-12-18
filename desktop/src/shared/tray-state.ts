@@ -2,9 +2,14 @@ import type { ProxyProfile, StateSnapshot } from './types'
 
 type TrayProfile = Pick<ProxyProfile, 'id' | 'name' | 'latencyMs'>
 
+export interface TrayUpdateNotice {
+  version: string
+  ready: boolean
+}
+
 // Both menus use the same selector scope. Keep credentials, rules and full
 // subscriptions out of the popup renderer, including while it is hidden.
-export function buildTrayState(snapshot: StateSnapshot) {
+export function buildTrayState(snapshot: StateSnapshot, updateAvailable?: TrayUpdateNotice | null) {
   const { settings, status } = snapshot
   const nodes = snapshot.profiles || []
   // The compiled primary group comes first even when hidden.
@@ -55,7 +60,8 @@ export function buildTrayState(snapshot: StateSnapshot) {
       winBridgeState: status.winBridgeState
     },
     profiles,
-    activeProfile: active && { id: active.id, name: active.name }
+    activeProfile: active && { id: active.id, name: active.name },
+    updateAvailable: updateAvailable?.version ? { version: updateAvailable.version, ready: Boolean(updateAvailable.ready) } : null
   }
 }
 

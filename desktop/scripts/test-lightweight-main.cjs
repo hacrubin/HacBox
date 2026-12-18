@@ -24,8 +24,18 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = []) {
   let now = 0
   const timers = new Set()
   const events = []
-  const settings = { autoLightweight: true, lightweightMode: 'CORE', lightweightDelaySec: 60, ...overrides }
-  const snapshot = (state, revision = 1) => ({ settings, profiles: [{ id: 1 }], status: { state, statusRevision: revision } })
+  const settings = {
+    autoLightweight: true,
+    lightweightMode: 'CORE',
+    lightweightDelaySec: 60,
+    autoCheckUpdate: false,
+    ...overrides
+  }
+  const snapshot = (state, revision = 1, settingsOverride = {}) => ({
+    settings: { ...settings, ...settingsOverride },
+    profiles: [{ id: 1 }],
+    status: { state, statusRevision: revision }
+  })
   const app = Object.assign(new EventEmitter(), {
     isPackaged: true,
     setName() {},
@@ -35,12 +45,22 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = []) {
     whenReady: () => Promise.resolve(),
     exit: () => events.push('exit')
   })
+  const sentMessages = []
+  let consumePendingRouteFn = null
   const win = Object.assign(new EventEmitter(), {
-    webContents: Object.assign(new EventEmitter(), { send() {} }),
+    webContents: Object.assign(new EventEmitter(), {
+      send(channel, payload) {
+        sentMessages.push({ channel, payload })
+      }
+    }),
     loadFile: () => Promise.resolve().then(() => win.emit('ready-to-show')),
     isDestroyed: () => false,
     isVisible: () => true,
     isMinimized: () => false,
+    restore() {
+      win.isMinimized = () => false
+      win.emit('restore')
+    },
     show() { win.emit('show') },
     focus() {},
     destroy() {
@@ -64,12 +84,20 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = []) {
   const updater = {
     busy: false,
     checks: 0,
+    triggers: [],
+    clearedRetries: 0,
+    state: { phase: 'IDLE', hasUpdate: false, release: null },
+    onStateChange: null,
+    getState: () => updater.state,
+    clearPendingAutoRetries: () => { updater.clearedRetries++ },
     isPackageBusy: () => updater.busy,
     async check(opts) {
       assert.equal(opts.silent, true)
       updater.checks++
+      updater.triggers.push(opts.trigger || 'startup')
     }
   }
+  let capturedTray = null
   const mocks = {
     electron: {
       app,
@@ -83,7 +111,12 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = []) {
     'node:fs': { existsSync: () => false },
     './app-version': { getAppVersion: () => '1.0.0' },
     './core-client': { CoreClient: function () { return core } },
-    './ipc': { registerIpcHandlers() {} },
+    './ipc': {
+      registerIpcHandlers(_core, _getWin, trayInstance, _updater, _onSnap, _onReset, consumePending) {
+        capturedTray = trayInstance
+        consumePendingRouteFn = consumePending
+      }
+    },
     './sysproxy': {
       UserSessionSysProxy: class {
         clearSync() {}
@@ -92,13 +125,18 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = []) {
         async readyForBackground() { return true }
       }
     },
-    './updater': { DesktopUpdater: function () { return updater } }
+    './updater': {
+      DesktopUpdater: function (_core, _getWin, _onQuit, onStateChange) {
+        updater.onStateChange = onStateChange
+        return updater
+      }
+    }
   }
   function load(script) {
     const exports = {}
     script.runInNewContext({
       exports, __dirname,
-      process: { platform: 'win32', argv, resourcesPath: '.' },
+      process: { platform: 'win32', argv, resourcesPath: '.', env: {} },
       require: (name) => mocks[name] || require(name),
       performance: { now: () => now },
       setTimeout(fn, ms) {
@@ -138,7 +176,21 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = []) {
     core.emit('event', { method: 'event/' + method, params })
     await flush()
   }
-  return { advance, app, core, emit, events, snapshot, timers, updater, win }
+  return {
+    advance,
+    app,
+    core,
+    emit,
+    events,
+    powerMonitor: mocks.electron.powerMonitor,
+    sentMessages,
+    snapshot,
+    timers,
+    tray: capturedTray,
+    updater,
+    win,
+    consumePendingRoute: () => consumePendingRouteFn?.()
+  }
 }
 
 test('silent startup connects without a renderer and opens once on demand', async () => {
@@ -164,21 +216,99 @@ test('silent startup connects without a renderer and opens once on demand', asyn
   assert.deepEqual(events, ['start', 'window'])
 })
 
-test('silent startup preserves the update preference and defers to an opened window', async () => {
-  const silent = await fixture('STOPPED', { startMinimized: true })
+test('main process schedules startup, proxy-connected, foreground, resume and 24h update checks', async () => {
+  const silent = await fixture('STOPPED', { startMinimized: true, autoCheckUpdate: true, autoLightweight: false })
   await silent.advance(2499)
   assert.equal(silent.updater.checks, 0)
   await silent.advance(1)
-  assert.equal(silent.updater.checks, 1)
+  assert.deepEqual(silent.updater.triggers, ['startup'])
 
-  const disabled = await fixture('STOPPED', { startMinimized: true, autoCheckUpdate: false })
+  // Connecting proxy triggers proxy_connected 3s later
+  await silent.emit('stateSync', silent.snapshot('RUNNING', 2, { outboundMode: 'RULE' }))
+  await silent.advance(2999)
+  assert.equal(silent.updater.triggers.length, 1)
+  await silent.advance(1)
+  assert.deepEqual(silent.updater.triggers, ['startup', 'proxy_connected'])
+
+  // Switching to DIRECT cancels a pending proxy_connected retry and clears queued retries in updater
+  const clearedBefore = silent.updater.clearedRetries
+  await silent.emit('stateSync', silent.snapshot('STOPPED', 3, { outboundMode: 'RULE' }))
+  await silent.emit('stateSync', silent.snapshot('RUNNING', 4, { outboundMode: 'RULE' }))
+  await silent.advance(1000)
+  await silent.emit('stateSync', silent.snapshot('RUNNING', 5, { outboundMode: 'DIRECT' }))
+  await silent.advance(3000)
+  assert.equal(silent.updater.triggers.length, 2)
+  assert.ok(silent.updater.clearedRetries > clearedBefore)
+
+  // Resume from sleep triggers resume check 3s later
+  silent.powerMonitor.emit('resume')
+  await flush()
+  await silent.advance(3000)
+  assert.deepEqual(silent.updater.triggers, ['startup', 'proxy_connected', 'resume'])
+
+  // 24h idle triggers periodic check
+  await silent.advance(24 * 60 * 60 * 1000)
+  assert.ok(silent.updater.triggers.includes('periodic'))
+
+  // Disabling autoCheckUpdate clears all update timers and pending retries
+  const clearedBeforeDisable = silent.updater.clearedRetries
+  await silent.emit('stateSync', silent.snapshot('RUNNING', 6, { autoCheckUpdate: false }))
+  assert.equal(silent.timers.size, 0)
+  assert.equal(silent.updater.clearedRetries, clearedBeforeDisable + 1)
+
+  const disabled = await fixture('STOPPED', { startMinimized: true, autoCheckUpdate: false, autoLightweight: false })
   await disabled.advance(3000)
   assert.equal(disabled.updater.checks, 0)
+  assert.equal(disabled.timers.size, 0)
 
-  const opened = await fixture('STOPPED', { startMinimized: true })
-  opened.app.emit('activate')
-  await opened.advance(3000)
-  assert.equal(opened.updater.checks, 0)
+  // Windowed startup also runs via main and foreground restore past grace triggers foreground check
+  const windowed = await fixture('STOPPED', { startMinimized: false, autoCheckUpdate: true, autoLightweight: false })
+  await windowed.advance(2500)
+  assert.deepEqual(windowed.updater.triggers, ['startup'])
+  await windowed.advance(3000)
+  windowed.win.isMinimized = () => false
+  windowed.win.emit('restore')
+  await flush()
+  assert.deepEqual(windowed.updater.triggers, ['startup', 'foreground'])
+  windowed.app.emit('before-quit', { preventDefault() {} })
+  await flush()
+  assert.equal(windowed.timers.size, 0)
+})
+
+test('tray openUpdates navigates directly on painted windows and queues pending route on cold windows', async () => {
+  const cold = await fixture('STOPPED', { startMinimized: true, autoCheckUpdate: false, autoLightweight: false })
+  cold.updater.onStateChange({
+    phase: 'IDLE',
+    hasUpdate: true,
+    release: { latestVersion: '0.2.9' }
+  })
+  assert.equal(cold.tray.getMenuState().updateAvailable.version, '0.2.9')
+  assert.equal(cold.tray.getMenuState().updateAvailable.ready, false)
+  await cold.tray.performAction({ type: 'openUpdates' })
+  assert.equal(cold.consumePendingRoute(), 'updates')
+  assert.equal(cold.consumePendingRoute(), null)
+
+  // Dismissing the version hides the tray notice immediately
+  await cold.emit('stateSync', cold.snapshot('STOPPED', 2, { dismissedUpdateVersion: '0.2.9' }))
+  assert.equal(cold.tray.getMenuState().updateAvailable, null)
+
+  // Hot painted window receives direct IPC navigation message
+  const hot = await fixture('STOPPED', { startMinimized: false, autoCheckUpdate: false, autoLightweight: false })
+  await hot.tray.performAction({ type: 'openUpdates' })
+  assert.ok(hot.sentMessages.some((m) => m.channel === 'hacbox:navigate' && m.payload === 'updates'))
+
+  // Renderer consumes empty pending route BEFORE ready-to-show, then tray openUpdates fires before ready-to-show -> must deliver immediately.
+  const race = await fixture('STOPPED', { startMinimized: true, autoCheckUpdate: false, autoLightweight: false })
+  let finishLoad
+  race.win.loadFile = () => new Promise((resolve) => { finishLoad = resolve })
+  race.app.emit('activate')
+  assert.equal(race.consumePendingRoute(), null)
+  await race.tray.performAction({ type: 'openUpdates' })
+  assert.ok(race.sentMessages.some((m) => m.channel === 'hacbox:navigate' && m.payload === 'updates'))
+  assert.equal(race.consumePendingRoute(), null)
+  race.win.emit('ready-to-show')
+  finishLoad()
+  await flush()
 })
 
 test('silent startup still hands off when the core starts while hidden', async () => {

@@ -36,6 +36,7 @@ async function run() {
   ipcMain.handle('hacbox:window:isMaximized', () => false)
   ipcMain.handle('hacbox:window:setBg', () => {})
   ipcMain.handle('hacbox:update:getState', () => null)
+  ipcMain.handle('hacbox:nav:consumePending', () => null)
   ipcMain.handle('hacbox:rpc', (_, { method, params }) => {
     calls.push({ method, params })
     if (['state/get', 'profile/select', 'policy/select'].includes(method)) return snapshot

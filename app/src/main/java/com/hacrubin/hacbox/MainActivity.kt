@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -29,6 +30,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -39,6 +41,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +67,7 @@ import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ServiceMode
 import com.hacrubin.hacbox.data.parser.ShareLinkParser
 import com.hacrubin.hacbox.data.parser.SubscriptionParser
+import com.hacrubin.hacbox.data.repo.AutoCheckTrigger
 import com.hacrubin.hacbox.data.repo.DownloadPhase
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.UpdateNetwork
@@ -338,9 +344,69 @@ private fun HacBoxRoot(
             val latest = app.settingsRepository.current()
             if (latest.autoCheckUpdate) {
                 val proxyPort = UpdateNetwork.proxyPort(latest, app.coreController.coreState.value)
-                app.updates.checkOnStartupIfDue(proxyPort)
+                app.updates.checkAutoIfDue(
+                    proxyPort = proxyPort,
+                    trigger = AutoCheckTrigger.STARTUP,
+                    canAutoCheck = { app.settingsRepository.current().autoCheckUpdate },
+                )
             }
         }
+    }
+
+    LaunchedEffect(settingsLoaded, settings.autoCheckUpdate) {
+        if (settingsLoaded && !settings.autoCheckUpdate) {
+            app.updates.clearPendingAutoRetries()
+        }
+    }
+
+    // Retry silently once after proxy connects if the initial unproxied startup check failed or is overdue.
+    LaunchedEffect(settingsLoaded, settings.autoCheckUpdate, coreStateRoot, settings.outboundMode, settings.mixedPort) {
+        if (!settingsLoaded || !settings.autoCheckUpdate) return@LaunchedEffect
+        if (coreStateRoot != CoreState.RUNNING || settings.outboundMode == OutboundMode.DIRECT) {
+            app.updates.clearPendingAutoRetries()
+            return@LaunchedEffect
+        }
+        delay(3_000L)
+        val latest = app.settingsRepository.current()
+        val proxyPort = UpdateNetwork.proxyPort(latest, app.coreController.coreState.value)
+        if (latest.autoCheckUpdate && proxyPort != null) {
+            app.updates.checkAutoIfDue(
+                proxyPort = proxyPort,
+                trigger = AutoCheckTrigger.PROXY_CONNECTED,
+                resolveProxyPort = {
+                    val liveSettings = app.settingsRepository.current()
+                    if (!liveSettings.autoCheckUpdate) {
+                        null
+                    } else {
+                        UpdateNetwork.proxyPort(liveSettings, app.coreController.coreState.value)
+                    }
+                },
+            )
+        }
+    }
+
+    // Re-check with 12h success cooldown / 10m failure backoff whenever the app returns to foreground.
+    val rootLifecycleOwner = LocalLifecycleOwner.current
+    val rootCreatedElapsedMs = remember { SystemClock.elapsedRealtime() }
+    DisposableEffect(rootLifecycleOwner, app) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                SystemClock.elapsedRealtime() - rootCreatedElapsedMs >= 5_000L
+            ) {
+                scope.launch {
+                    val latest = app.settingsRepository.current()
+                    if (!latest.autoCheckUpdate) return@launch
+                    val proxyPort = UpdateNetwork.proxyPort(latest, app.coreController.coreState.value)
+                    app.updates.checkAutoIfDue(
+                        proxyPort = proxyPort,
+                        trigger = AutoCheckTrigger.FOREGROUND,
+                        canAutoCheck = { app.settingsRepository.current().autoCheckUpdate },
+                    )
+                }
+            }
+        }
+        rootLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { rootLifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Single source of truth for all top-level tabs (mirrors FlClash's currentPageLabelProvider).

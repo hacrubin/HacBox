@@ -6,7 +6,20 @@ on:
       - main
     paths:
       - 'site/**'
+      - 'scripts/generate_update_feed.mjs'
+      - 'scripts/test_update_feed.mjs'
       - '.github/workflows/pages.yml'
+  release:
+    types:
+      - published
+      - edited
+      - deleted
+  workflow_run:
+    workflows:
+      - Release
+      - Desktop Release (Windows MSI & macOS DMG)
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -20,7 +33,8 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy HacBox Website
+    name: Deploy HacBox Website & Update Feed
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -28,6 +42,23 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate static update manifest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node --test scripts/test_update_feed.mjs
+          rm -rf _site
+          cp -R site _site
+          node scripts/generate_update_feed.mjs _site/updates/latest.json
+          ls -lh _site/updates/latest.json
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -35,8 +66,25 @@ jobs:
       - name: Upload static site artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: _site
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verify live update manifest endpoint
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          BASE_URL="${PAGE_URL%/}"
+          FEED_URL="${BASE_URL}/updates/latest.json"
+          echo "Verifying ${FEED_URL}"
+          for attempt in 1 2 3 4; do
+            if curl -fsSL --max-time 15 "${FEED_URL}" -o /tmp/live-latest.json; then
+              node -e "const d = JSON.parse(require('node:fs').readFileSync('/tmp/live-latest.json','utf8')); if (d.schemaVersion !== 1 || (!d.android && !d.desktop?.['win32-x64'])) process.exit(1); console.log('Verified live feed:', d.android?.tag, d.desktop?.['win32-x64']?.tag);"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Failed to verify deployed update manifest at ${FEED_URL}"
+          exit 1

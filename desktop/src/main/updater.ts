@@ -32,6 +32,105 @@ export const GITHUB_OWNER = 'hacrubin'
 export const GITHUB_REPO = 'HacBox'
 export const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`
 const GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=8`
+export const STATIC_UPDATE_FEED_URL = `https://${GITHUB_OWNER}.github.io/${GITHUB_REPO}/updates/latest.json`
+
+const STATIC_FEED_SCHEMA_VERSION = 1
+export const AUTO_CHECK_SUCCESS_COOLDOWN_MS = 12 * 60 * 60 * 1000
+export const AUTO_CHECK_FAILURE_RETRY_MS = 10 * 60 * 1000
+export const PROXY_RETRY_MIN_INTERVAL_MS = 60 * 1000
+
+export type AutoCheckTrigger = 'startup' | 'foreground' | 'resume' | 'periodic' | 'proxy_connected'
+
+interface StaticFeedAsset {
+  assetId?: string
+  name?: string
+  size?: number
+  downloadUrl?: string
+  sha256?: string
+}
+
+interface StaticDesktopRelease {
+  tag?: string
+  version?: string
+  singBoxVersion?: string
+  publishedAt?: string
+  prerelease?: boolean
+  releaseNotes?: string
+  htmlUrl?: string
+  assets?: Record<string, StaticFeedAsset>
+}
+
+interface StaticUpdateFeed {
+  schemaVersion?: number
+  generatedAt?: string
+  repository?: string
+  desktop?: Record<string, StaticDesktopRelease>
+}
+
+export function isTrustedReleaseDownloadUrl(rawUrl: string, allowLoopbackFeedUrl?: string | null): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(String(rawUrl || '').trim())
+  } catch {
+    return false
+  }
+  const rawPath = parsed.pathname || ''
+  if (
+    !rawPath ||
+    rawPath.includes('\\') ||
+    rawPath.includes('..') ||
+    /%2e|%2f|%5c/i.test(rawPath)
+  ) {
+    return false
+  }
+  if (
+    parsed.protocol === 'https:' &&
+    parsed.hostname.toLowerCase() === 'github.com' &&
+    !parsed.port &&
+    !parsed.username &&
+    !parsed.password
+  ) {
+    const prefix = `/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/`.toLowerCase()
+    return rawPath.toLowerCase().startsWith(prefix) && rawPath.length > prefix.length
+  }
+  if (allowLoopbackFeedUrl) {
+    try {
+      const origin = new URL(allowLoopbackFeedUrl)
+      if (origin.protocol === 'http:' && origin.hostname === '127.0.0.1' && origin.port) {
+        return (
+          parsed.protocol === 'http:' &&
+          parsed.hostname === '127.0.0.1' &&
+          parsed.port === origin.port &&
+          !parsed.username &&
+          !parsed.password
+        )
+      }
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+export function isTrustedReleaseHtmlUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim())
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname.toLowerCase() !== 'github.com' ||
+      parsed.port ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return false
+    }
+    const prefix = `/${GITHUB_OWNER}/${GITHUB_REPO}/releases`.toLowerCase()
+    const path = parsed.pathname.toLowerCase()
+    return path === prefix || path.startsWith(`${prefix}/`)
+  } catch {
+    return false
+  }
+}
 
 interface RawGitHubAsset {
   id?: number | string
@@ -88,14 +187,20 @@ function decodeReleases(text: string): RawGitHubRelease[] {
   return releases
 }
 
+export function isPrereleaseTag(raw?: string): boolean {
+  const clean = String(raw || '').trim().replace(/^v/i, '').split('+')[0]
+  return clean.includes('-')
+}
+
 function classifyDesktopAssetKey(name: string): string {
-  const lower = String(name || '').toLowerCase()
-  if (lower.includes('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi'
-  if (lower.includes('-win-x64.zip')) return 'win32-x64-zip'
-  if (lower.includes('-macos-arm64.dmg') || lower.includes('-darwin-arm64.dmg')) return 'darwin-arm64-dmg'
-  if (lower.includes('-macos-arm64.zip') || lower.includes('-darwin-arm64.zip')) return 'darwin-arm64-zip'
-  if (lower.includes('-macos-x64.dmg') || lower.includes('-darwin-x64.dmg')) return 'darwin-x64-dmg'
-  if (lower.includes('-macos-x64.zip') || lower.includes('-darwin-x64.zip')) return 'darwin-x64-zip'
+  const lower = String(name || '').trim().toLowerCase()
+  if (!lower) return ''
+  if (lower.endsWith('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi'
+  if (lower.endsWith('-win-x64.zip')) return 'win32-x64-zip'
+  if (lower.endsWith('-macos-arm64.dmg') || lower.endsWith('-darwin-arm64.dmg')) return 'darwin-arm64-dmg'
+  if (lower.endsWith('-macos-arm64.zip') || lower.endsWith('-darwin-arm64.zip')) return 'darwin-arm64-zip'
+  if (lower.endsWith('-macos-x64.dmg') || lower.endsWith('-darwin-x64.dmg')) return 'darwin-x64-dmg'
+  if (lower.endsWith('-macos-x64.zip') || lower.endsWith('-darwin-x64.zip')) return 'darwin-x64-zip'
   return ''
 }
 
@@ -198,22 +303,42 @@ export function buildWindowsUpdatePlan(
 export class DesktopUpdater {
   private readonly updatesDir: string
   private readonly statePath: string
+  private readonly feedUrl: string | null
+  private readonly apiUrl: string
+  private readonly now: () => number
   private state: DesktopUpdateState
   private abortController: AbortController | null = null
+  private checkAbortController: AbortController | null = null
   private checking: Promise<DesktopUpdateState> | null = null
   private downloading: Promise<DesktopUpdateState> | null = null
   private downloadSeq = 0
   private downloadCancelled = false
+  private checkSilentOnly = false
+  private checkSeq = 0
+  private activeCheckUsedProxy = false
+  private lastAutoAttemptAtMs = 0
+  private lastProxyRetryAtMs = 0
+  private proxyRetryUsedSinceLastSuccess = false
+  private pendingProxyRetry: { canAutoCheck?: () => boolean } | null = null
 
   constructor(
     private readonly core: CoreClient,
     private readonly getWindow: () => BrowserWindow | null,
-    private readonly onQuitForUpdate: () => void
+    private readonly onQuitForUpdate: () => void,
+    private readonly onStateChange?: (state: DesktopUpdateState) => void,
+    opts?: { feedUrl?: string | null; apiUrl?: string; now?: () => number }
   ) {
     this.updatesDir = join(app.getPath('userData'), 'updates')
     mkdirSync(this.updatesDir, { recursive: true })
     this.statePath = join(this.updatesDir, 'state.json')
+    this.feedUrl = opts && 'feedUrl' in opts ? (opts.feedUrl ?? null) : STATIC_UPDATE_FEED_URL
+    this.apiUrl = opts?.apiUrl || GITHUB_RELEASES_API_URL
+    this.now = opts?.now || (() => Date.now())
     this.state = this.loadPersistedState()
+  }
+
+  public clearPendingAutoRetries(): void {
+    this.pendingProxyRetry = null
   }
 
   public getState(): DesktopUpdateState {
@@ -226,9 +351,11 @@ export class DesktopUpdater {
   }
 
   private emit(): void {
+    const snap = this.getState()
+    this.onStateChange?.(snap)
     const win = this.getWindow()
     if (win && !win.isDestroyed()) {
-      win.webContents.send('hacbox:updateState', this.getState())
+      win.webContents.send('hacbox:updateState', snap)
     }
   }
 
@@ -371,18 +498,115 @@ export class DesktopUpdater {
     return { updateAsset: null, installerAsset: null }
   }
 
-  private async fetchRelease(signal: AbortSignal): Promise<DesktopReleaseInfo | null> {
-    const proxyPort = await this.getProxyPort()
-    const headers = { 'User-Agent': `HacBox-Desktop-Updater/${getAppVersion()}` }
+  private currentDesktopTarget(): string {
+    const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
+    if (process.platform === 'win32') return 'win32-x64'
+    if (process.platform === 'darwin') return `darwin-${arch}`
+    return ''
+  }
+
+  private decodeStaticFeed(text: string, allowLoopbackFeedUrl: string | null): DesktopReleaseInfo {
+    let feed: StaticUpdateFeed
+    try {
+      feed = JSON.parse(text) as StaticUpdateFeed
+    } catch {
+      throw new Error('更新清单格式无效')
+    }
+    if (!feed || typeof feed !== 'object' || feed.schemaVersion !== STATIC_FEED_SCHEMA_VERSION) {
+      throw new Error('不支持的更新清单版本')
+    }
+    const target = this.currentDesktopTarget()
+    const entry = target ? feed.desktop?.[target] : undefined
+    if (!entry || typeof entry !== 'object') {
+      throw new Error('更新清单缺少当前平台信息')
+    }
+    const tag = String(entry.tag || '').trim()
+    const version = String(entry.version || '').trim() || tag.replace(/^v/i, '')
+    if (!tag || !version) {
+      throw new Error('更新清单缺少版本号')
+    }
+    if (entry.prerelease || isPrereleaseTag(tag) || isPrereleaseTag(version)) {
+      throw new Error('稳定更新通道不接受预发布版本')
+    }
+    const classified: Record<string, ReleaseAssetInfo> = {}
+    const rawAssets = entry.assets && typeof entry.assets === 'object' ? entry.assets : {}
+    for (const [rawKey, item] of Object.entries(rawAssets)) {
+      if (!item || typeof item !== 'object') continue
+      const name = String(item.name || '').trim()
+      const key = classifyDesktopAssetKey(name)
+      const downloadUrl = String(item.downloadUrl || '').trim()
+      const sha256 = normalizeSha256(item.sha256)
+      if (!name || !key || key !== rawKey) {
+        throw new Error('更新清单资产类型无效')
+      }
+      if (!sha256 || !isTrustedReleaseDownloadUrl(downloadUrl, allowLoopbackFeedUrl)) {
+        throw new Error('更新清单资产校验失败')
+      }
+      if (!classified[key]) {
+        classified[key] = {
+          assetId: String(item.assetId || ''),
+          name,
+          size: Math.max(0, Number(item.size || 0)),
+          downloadUrl,
+          sha256
+        }
+      }
+    }
+    const { updateAsset, installerAsset } = this.selectAssets(classified)
+    if (!updateAsset || !updateAsset.sha256) {
+      throw new Error('更新清单缺少可验证的安装包')
+    }
+    const htmlUrl = isTrustedReleaseHtmlUrl(String(entry.htmlUrl || ''))
+      ? String(entry.htmlUrl).trim()
+      : GITHUB_RELEASES_URL
+    return {
+      latestTag: tag,
+      latestVersion: version,
+      singBoxVersion: String(entry.singBoxVersion || ''),
+      publishedAt: String(entry.publishedAt || ''),
+      prerelease: false,
+      releaseNotes: String(entry.releaseNotes || ''),
+      htmlUrl,
+      updateAsset,
+      installerAsset
+    }
+  }
+
+  private isStaticFeedStaleOrConflicting(candidate: DesktopReleaseInfo): boolean {
+    const knownVersion = this.state.release?.latestVersion || ''
+    if (knownVersion && compareSemver(candidate.latestVersion, knownVersion) < 0) {
+      return true
+    }
+    if ((this.state.phase === 'READY' || this.state.phase === 'PAUSED') && this.state.targetVersion) {
+      const cmp = compareSemver(candidate.latestVersion, this.state.targetVersion)
+      if (cmp < 0) return true
+      const prevAsset = this.state.release?.updateAsset
+      const nextAsset = candidate.updateAsset
+      if (cmp === 0 && prevAsset && nextAsset) {
+        const sameAsset =
+          prevAsset.name === nextAsset.name &&
+          (!prevAsset.assetId || !nextAsset.assetId || prevAsset.assetId === nextAsset.assetId) &&
+          prevAsset.sha256 === nextAsset.sha256
+        if (!sameAsset) return true
+      }
+    }
+    return false
+  }
+
+  private async fetchFromGitHubApi(
+    headers: Record<string, string>,
+    proxyPort: number,
+    signal: AbortSignal
+  ): Promise<DesktopReleaseInfo | null> {
     const rawList = await fetchUpdateMetadata(
-      GITHUB_RELEASES_API_URL,
+      this.apiUrl,
       { ...headers, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
       proxyPort,
       signal,
       decodeReleases
     )
 
-    const published = rawList.filter((r) => !r.draft)
+    const published = rawList.filter((r) => !r.draft && !r.prerelease && !isPrereleaseTag(r.tag_name))
     const currentArch = process.arch === 'arm64' ? 'arm64' : 'x64'
     const currentPlatformPrefix =
       process.platform === 'win32'
@@ -398,14 +622,7 @@ export class DesktopUpdater {
     const withDesktop = published.filter((r) =>
       (r.assets || []).some((a) => Boolean(classifyDesktopAssetKey(a.name || '')))
     )
-    const chosen =
-      withCurrentPlatform.find((r) => !r.prerelease) ||
-      withCurrentPlatform[0] ||
-      withDesktop.find((r) => !r.prerelease) ||
-      withDesktop[0] ||
-      published.find((r) => !r.prerelease) ||
-      published[0] ||
-      null
+    const chosen = withCurrentPlatform[0] || withDesktop[0] || published[0] || null
 
     if (!chosen?.tag_name) return null
 
@@ -480,7 +697,7 @@ export class DesktopUpdater {
       latestVersion: deskMeta?.version?.trim() || tag.replace(/^v/i, ''),
       singBoxVersion: String(deskMeta?.singBoxVersion || ''),
       publishedAt: String(chosen.published_at || ''),
-      prerelease: Boolean(chosen.prerelease),
+      prerelease: false,
       releaseNotes: String(chosen.body || ''),
       htmlUrl: String(chosen.html_url || GITHUB_RELEASES_URL),
       updateAsset,
@@ -488,38 +705,149 @@ export class DesktopUpdater {
     }
   }
 
-  private checkSilentOnly = false
-  private checkSeq = 0
+  private async fetchRelease(
+    signal: AbortSignal,
+    proxyPort: number,
+    verifyAuthoritativeOnNoUpdate: boolean
+  ): Promise<DesktopReleaseInfo | null> {
+    const headers = { 'User-Agent': `HacBox-Desktop-Updater/${getAppVersion()}` }
+    if (this.feedUrl) {
+      const loopbackHint = this.feedUrl !== STATIC_UPDATE_FEED_URL ? this.feedUrl : null
+      let feedRelease: DesktopReleaseInfo | null = null
+      try {
+        feedRelease = await fetchUpdateMetadata(
+          this.feedUrl,
+          { ...headers, Accept: 'application/json' },
+          proxyPort,
+          signal,
+          (text) => this.decodeStaticFeed(text, loopbackHint)
+        )
+      } catch {
+        signal.throwIfAborted()
+        feedRelease = null
+      }
+      if (feedRelease) {
+        if (this.isStaticFeedStaleOrConflicting(feedRelease)) {
+          // Verify suspected rollback/stale CDN manifest against GitHub Releases API;
+          // if the authoritative check fails, abort to protect existing READY/PAUSED downloads.
+          return this.fetchFromGitHubApi(headers, proxyPort, signal)
+        }
+        const feedHasUpdate =
+          Boolean(feedRelease.updateAsset) && compareSemver(feedRelease.latestVersion, getAppVersion()) > 0
+        if (verifyAuthoritativeOnNoUpdate && !feedHasUpdate) {
+          try {
+            return await this.fetchFromGitHubApi(headers, proxyPort, signal)
+          } catch {
+            signal.throwIfAborted()
+            return feedRelease
+          }
+        }
+        return feedRelease
+      }
+    }
+    return this.fetchFromGitHubApi(headers, proxyPort, signal)
+  }
 
-  public check(opts?: { silent?: boolean }): Promise<DesktopUpdateState> {
+  public check(opts?: {
+    silent?: boolean
+    trigger?: AutoCheckTrigger
+    canAutoCheck?: () => boolean
+  }): Promise<DesktopUpdateState> {
     const silent = Boolean(opts?.silent)
-    if (this.checking) {
-      if (!silent && this.checkSilentOnly) {
+    const trigger: AutoCheckTrigger = opts?.trigger || 'startup'
+    const now = this.now()
+    if (this.isPackageBusy()) {
+      return Promise.resolve(this.getState())
+    }
+    const prevProxyRetryState = {
+      used: this.proxyRetryUsedSinceLastSuccess,
+      lastAt: this.lastProxyRetryAtMs,
+      lastAttemptAt: this.lastAutoAttemptAtMs
+    }
+    if (silent) {
+      const checkedAt = this.state.checkedAtMs
+      if (checkedAt > 0 && now >= checkedAt && now - checkedAt < AUTO_CHECK_SUCCESS_COOLDOWN_MS) {
+        return Promise.resolve(this.getState())
+      }
+      const proxyCooling =
+        this.lastProxyRetryAtMs > 0 &&
+        now >= this.lastProxyRetryAtMs &&
+        now - this.lastProxyRetryAtMs < PROXY_RETRY_MIN_INTERVAL_MS
+      if (this.checking) {
+        if (
+          trigger === 'proxy_connected' &&
+          !this.activeCheckUsedProxy &&
+          !this.proxyRetryUsedSinceLastSuccess &&
+          !proxyCooling
+        ) {
+          this.pendingProxyRetry = { canAutoCheck: opts?.canAutoCheck }
+        }
+        return this.checking
+      }
+      if (trigger === 'proxy_connected') {
+        if (this.proxyRetryUsedSinceLastSuccess || proxyCooling) {
+          return Promise.resolve(this.getState())
+        }
+        this.proxyRetryUsedSinceLastSuccess = true
+        this.lastProxyRetryAtMs = now
+        this.lastAutoAttemptAtMs = now
+      } else {
+        const attemptCooling =
+          this.lastAutoAttemptAtMs > 0 &&
+          now >= this.lastAutoAttemptAtMs &&
+          now - this.lastAutoAttemptAtMs < AUTO_CHECK_FAILURE_RETRY_MS
+        if (attemptCooling) {
+          return Promise.resolve(this.getState())
+        }
+        this.lastAutoAttemptAtMs = now
+      }
+      this.pendingProxyRetry = null
+    } else if (this.checking) {
+      if (this.checkSilentOnly) {
         this.checkSilentOnly = false
         this.setState({ phase: 'CHECKING', error: null }, false)
       }
       return this.checking
     }
-    if (this.isPackageBusy()) {
-      return Promise.resolve(this.getState())
-    }
-    const STARTUP_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000
-    if (silent && this.state.checkedAtMs > 0 && Date.now() - this.state.checkedAtMs < STARTUP_CHECK_COOLDOWN_MS) {
-      return Promise.resolve(this.getState())
-    }
+
     const seq = ++this.checkSeq
     this.checkSilentOnly = silent
-    const promise = this.runCheck(seq).finally(() => {
-      if (this.checking === promise) {
+    this.activeCheckUsedProxy = false
+    const checkController = new AbortController()
+    this.checkAbortController = checkController
+    const promise = this.runCheck(seq, trigger, checkController.signal, prevProxyRetryState).finally(() => {
+      const isCurrent = this.checking === promise
+      const usedProxy = this.activeCheckUsedProxy
+      const queued = isCurrent ? this.pendingProxyRetry : null
+      if (isCurrent) {
         this.checking = null
+        this.checkAbortController = null
         this.checkSilentOnly = false
+        this.activeCheckUsedProxy = false
+        this.pendingProxyRetry = null
+      }
+      const checkedAt = this.state.checkedAtMs
+      const nowAfter = this.now()
+      const withinCooldown =
+        checkedAt > 0 && nowAfter >= checkedAt && nowAfter - checkedAt < AUTO_CHECK_SUCCESS_COOLDOWN_MS
+      if (queued && !usedProxy && !this.isPackageBusy() && !withinCooldown) {
+        if (!queued.canAutoCheck || queued.canAutoCheck()) {
+          void this.check({ silent: true, trigger: 'proxy_connected', canAutoCheck: queued.canAutoCheck }).catch(
+            () => undefined
+          )
+        }
       }
     })
     this.checking = promise
     return promise
   }
 
-  private async runCheck(seq: number): Promise<DesktopUpdateState> {
+  private async runCheck(
+    seq: number,
+    trigger: AutoCheckTrigger,
+    cancelSignal: AbortSignal,
+    prevProxyRetryState: { used: boolean; lastAt: number; lastAttemptAt: number }
+  ): Promise<DesktopUpdateState> {
     const prevPhase = this.state.phase
     const prevError = this.state.error
     const prevAsset = this.state.release?.updateAsset || null
@@ -528,15 +856,33 @@ export class DesktopUpdater {
     }
 
     try {
-      const release = await withUpdateDeadline((signal) => this.fetchRelease(signal))
-      if (seq !== this.checkSeq || this.isPackageBusy()) {
+      const release = await withUpdateDeadline(async (signal) => {
+        const proxyPort = await this.getProxyPort()
+        signal.throwIfAborted()
+        if (seq !== this.checkSeq || this.isPackageBusy()) {
+          return undefined
+        }
+        // A proxy_connected retry must not fall back to an extra direct request if the
+        // core disconnected or switched to DIRECT before the check actually launched.
+        if (trigger === 'proxy_connected' && this.checkSilentOnly && proxyPort <= 0) {
+          this.proxyRetryUsedSinceLastSuccess = prevProxyRetryState.used
+          this.lastProxyRetryAtMs = prevProxyRetryState.lastAt
+          this.lastAutoAttemptAtMs = prevProxyRetryState.lastAttemptAt
+          return undefined
+        }
+        this.activeCheckUsedProxy = proxyPort > 0
+        return this.fetchRelease(signal, proxyPort, !this.checkSilentOnly)
+      }, cancelSignal)
+      if (release === undefined || seq !== this.checkSeq || this.isPackageBusy()) {
         return this.getState()
       }
+      this.proxyRetryUsedSinceLastSuccess = false
+      this.pendingProxyRetry = null
       if (!release) {
         return this.setState(
           {
             phase: 'IDLE',
-            checkedAtMs: Date.now(),
+            checkedAtMs: this.now(),
             hasUpdate: false,
             release: null,
             error: null
@@ -561,7 +907,7 @@ export class DesktopUpdater {
       return this.setState(
         {
           phase: keepReady ? 'READY' : keepPaused ? 'PAUSED' : 'IDLE',
-          checkedAtMs: Date.now(),
+          checkedAtMs: this.now(),
           hasUpdate,
           release,
           error: !this.checkSilentOnly && hasUpdate && updateAsset && !updateAsset.sha256 ? '此版本未提供 SHA-256 校验信息' : null,
@@ -575,6 +921,11 @@ export class DesktopUpdater {
     } catch (err) {
       if (seq !== this.checkSeq || this.isPackageBusy()) {
         return this.getState()
+      }
+      if (this.activeCheckUsedProxy) {
+        this.lastProxyRetryAtMs = this.now()
+      } else {
+        this.proxyRetryUsedSinceLastSuccess = false
       }
       if (this.checkSilentOnly) {
         return this.setState(
@@ -597,8 +948,21 @@ export class DesktopUpdater {
 
   public download(): Promise<DesktopUpdateState> {
     if (this.downloading) return this.downloading
-    if (this.checking || this.isPackageBusy()) {
+    if (this.isPackageBusy()) {
       return Promise.resolve(this.getState())
+    }
+    if (this.checking) {
+      if (!this.checkSilentOnly) {
+        return Promise.resolve(this.getState())
+      }
+      // Manual download preempts an in-flight silent background check so the UI button always responds.
+      this.checkSeq++
+      this.checkAbortController?.abort(new Error('download_preempted'))
+      this.checkAbortController = null
+      this.checking = null
+      this.checkSilentOnly = false
+      this.activeCheckUsedProxy = false
+      this.pendingProxyRetry = null
     }
 
     // The core snapshot and a cached package check can both yield before DOWNLOADING.

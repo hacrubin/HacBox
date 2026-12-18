@@ -78,6 +78,7 @@ function fixture(fetch, platform = 'win32', arch = 'x64', opts = {}) {
       AbortController,
       AbortSignal,
       TextDecoder,
+      URL,
       setTimeout(fn, ms) {
         const timer = { fn, ms }
         timers.add(timer)
@@ -88,8 +89,19 @@ function fixture(fetch, platform = 'win32', arch = 'x64', opts = {}) {
     return exports
   }
   mocks['./update-network'] = load(network)
-  const { DesktopUpdater, buildWindowsUpdatePlan } = load(updater)
-  const app = new DesktopUpdater(core, () => null, () => {})
+  const { DesktopUpdater, buildWindowsUpdatePlan, STATIC_UPDATE_FEED_URL } = load(updater)
+  let nowMs = opts.nowMs ?? 1_000_000_000
+  const stateEvents = []
+  const updaterOpts = opts.useDefaultFeed
+    ? { now: () => nowMs }
+    : { feedUrl: 'feedUrl' in opts ? opts.feedUrl : null, now: () => nowMs }
+  const app = new DesktopUpdater(
+    core,
+    () => null,
+    () => {},
+    (st) => stateEvents.push(st),
+    updaterOpts
+  )
   async function fire(ms) {
     await flush()
     const timer = [...timers].find((t) => t.ms === ms)
@@ -97,7 +109,19 @@ function fixture(fetch, platform = 'win32', arch = 'x64', opts = {}) {
     timers.delete(timer)
     timer.fn()
   }
-  return { app, snapshot, core, requests, timers, fire, buildWindowsUpdatePlan }
+  return {
+    app,
+    snapshot,
+    core,
+    requests,
+    timers,
+    fire,
+    buildWindowsUpdatePlan,
+    STATIC_UPDATE_FEED_URL,
+    stateEvents,
+    advanceClock: (delta) => { nowMs += delta },
+    setClock: (v) => { nowMs = v }
+  }
 }
 
 function pendingBody() {
@@ -440,4 +464,332 @@ test('corrupted package transitions to FAILED even if rmSync throws EBUSY', asyn
   await assert.rejects(app.installAndRestart(), /EBUSY|SHA-256/)
   assert.equal(app.getState().phase, 'FAILED')
   assert.equal(app.getState().readyFilePath, '')
+})
+
+test('static update feed resolves Windows update in one request and avoids GitHub API', async () => {
+  const EXPECTED_FEED_URL = 'https://hacrubin.github.io/HacBox/updates/latest.json'
+  const feedPayload = JSON.stringify({
+    schemaVersion: 1,
+    generatedAt: '2026-12-18T12:00:00Z',
+    desktop: {
+      'win32-x64': {
+        tag: 'v1.4.0',
+        version: '1.4.0',
+        singBoxVersion: '1.14.6',
+        releaseNotes: 'Fast CDN manifest',
+        htmlUrl: 'https://github.com/hacrubin/HacBox/releases/tag/v1.4.0',
+        assets: {
+          'win32-x64-zip': {
+            assetId: '501',
+            name: 'HacBox-v1.4.0-win-x64.zip',
+            size: 12345,
+            downloadUrl: 'https://github.com/hacrubin/HacBox/releases/download/v1.4.0/HacBox-v1.4.0-win-x64.zip',
+            sha256: hash
+          }
+        }
+      }
+    }
+  })
+  const { app, requests, stateEvents, STATIC_UPDATE_FEED_URL } = fixture(
+    ({ url }) => {
+      if (url === EXPECTED_FEED_URL) return new Response(feedPayload)
+      throw new Error('GitHub API must not be called when static feed succeeds')
+    },
+    'win32',
+    'x64',
+    { useDefaultFeed: true }
+  )
+  assert.equal(STATIC_UPDATE_FEED_URL, EXPECTED_FEED_URL)
+  const res = await app.check()
+  assert.equal(res.hasUpdate, true)
+  assert.equal(res.release.latestVersion, '1.4.0')
+  assert.equal(res.release.updateAsset.sha256, hash)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].url, EXPECTED_FEED_URL)
+  assert.ok(stateEvents.some((s) => s.hasUpdate && s.release?.latestVersion === '1.4.0'))
+})
+
+test('invalid, missing-checksum, or untrusted static feed falls back to GitHub Releases API', async () => {
+  const badResponses = [
+    () => new Response('not found', { status: 404 }),
+    () => new Response('<html>portal</html>'),
+    () => new Response(JSON.stringify({ schemaVersion: 2, desktop: {} })),
+    () =>
+      new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          desktop: {
+            'win32-x64': {
+              tag: 'v9.0.0',
+              version: '9.0.0',
+              assets: {
+                'win32-x64-zip': {
+                  name: 'HacBox-v9.0.0-win-x64.zip',
+                  downloadUrl: 'https://github.com/hacrubin/HacBox/releases/download/v9.0.0/HacBox-v9.0.0-win-x64.zip',
+                  sha256: ''
+                }
+              }
+            }
+          }
+        })
+      ),
+    () =>
+      new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          desktop: {
+            'win32-x64': {
+              tag: 'v9.0.0',
+              version: '9.0.0',
+              assets: {
+                'win32-x64-zip': {
+                  name: 'HacBox-v9.0.0-win-x64.zip',
+                  downloadUrl: 'https://evil.example/HacBox-v9.0.0-win-x64.zip',
+                  sha256: hash
+                }
+              }
+            }
+          }
+        })
+      ),
+    () =>
+      new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          desktop: {
+            'win32-x64': {
+              tag: 'v9.0.0',
+              version: '9.0.0',
+              assets: {
+                'win32-x64-zip': {
+                  name: 'HacBox-v9.0.0-win-x64.zip',
+                  downloadUrl: 'https://github.com/hacrubin/HacBox/releases/download/v9.0.0/../../other/win.zip',
+                  sha256: hash
+                }
+              }
+            }
+          }
+        })
+      )
+  ]
+  for (const makeBad of badResponses) {
+    const { app, requests, STATIC_UPDATE_FEED_URL } = fixture(
+      ({ url }) => (url === STATIC_UPDATE_FEED_URL ? makeBad() : new Response(listing())),
+      'win32',
+      'x64',
+      { useDefaultFeed: true }
+    )
+    const res = await app.check()
+    assert.equal(res.hasUpdate, true)
+    assert.equal(res.release.latestVersion, '1.2.3')
+    assert.ok(requests.some((r) => r.url === STATIC_UPDATE_FEED_URL))
+    assert.ok(requests.some((r) => r.url.includes('api.github.com')))
+  }
+})
+
+test('silent auto-checks enforce 12h cooldown, 10m backoff, immediate proxy retry and in-flight handoff', async () => {
+  const HOUR = 60 * 60 * 1000
+  const MIN = 60 * 1000
+
+  // 1) Unproxied startup fails -> foreground within 10m backs off -> proxy_connected retries immediately and succeeds -> 12h cooldown
+  let allowSucceed = false
+  const f1 = fixture(({ proxy }) => {
+    if (!proxy && !allowSucceed) return new Response('blocked', { status: 503 })
+    return new Response(listing())
+  })
+  f1.snapshot.status.state = 'STOPPED'
+  await f1.app.check({ silent: true, trigger: 'startup' })
+  assert.equal(f1.requests.length, 1)
+  assert.equal(f1.app.getState().checkedAtMs, 0)
+
+  f1.advanceClock(3 * MIN)
+  await f1.app.check({ silent: true, trigger: 'foreground' })
+  assert.equal(f1.requests.length, 1, 'foreground within 10m failure backoff must be skipped')
+
+  f1.advanceClock(5_000)
+  f1.snapshot.status.state = 'RUNNING'
+  await f1.app.check({ silent: true, trigger: 'proxy_connected' })
+  assert.equal(f1.requests.length, 2, 'proxy_connected must bypass 10m direct backoff')
+  assert.equal(f1.requests[1].proxy, true)
+  assert.equal(f1.app.getState().hasUpdate, true)
+
+  f1.advanceClock(11 * HOUR)
+  await f1.app.check({ silent: true, trigger: 'foreground' })
+  await f1.app.check({ silent: true, trigger: 'periodic' })
+  assert.equal(f1.requests.length, 2, '12h success cooldown must suppress repeat auto checks')
+
+  f1.advanceClock(HOUR)
+  await f1.app.check({ silent: true, trigger: 'periodic' })
+  assert.equal(f1.requests.length, 3, 'periodic check runs after 12h cooldown expires')
+
+  // Clock rollback must not permanently stall auto checks
+  f1.advanceClock(-2 * HOUR)
+  await f1.app.check({ silent: true, trigger: 'foreground' })
+  assert.equal(f1.requests.length, 4)
+
+  // 2) Unproxied startup still in flight when proxy connects -> queued follow-up fires automatically after direct fails
+  let rejectDirect
+  const f2 = fixture(({ proxy }) => {
+    if (!proxy) return new Promise((_res, rej) => { rejectDirect = rej })
+    return new Response(listing())
+  })
+  f2.snapshot.status.state = 'STOPPED'
+  const directPending = f2.app.check({ silent: true, trigger: 'startup' })
+  await flush()
+  f2.snapshot.status.state = 'RUNNING'
+  f2.app.check({ silent: true, trigger: 'proxy_connected', canAutoCheck: () => true })
+  assert.equal(f2.requests.length, 1)
+  rejectDirect(new Error('direct timeout'))
+  await directPending
+  await flush()
+  await flush()
+  assert.equal(f2.requests.length, 2)
+  assert.equal(f2.requests[1].proxy, true)
+  assert.equal(f2.app.getState().hasUpdate, true)
+
+  // 3) Disabling autoCheck cancels the queued proxy follow-up
+  let rejectDirect3
+  let canAuto3 = true
+  const f3 = fixture(({ proxy }) => {
+    if (!proxy) return new Promise((_res, rej) => { rejectDirect3 = rej })
+    return new Response(listing())
+  })
+  f3.snapshot.status.state = 'STOPPED'
+  const p3 = f3.app.check({ silent: true, trigger: 'startup' })
+  await flush()
+  f3.snapshot.status.state = 'RUNNING'
+  f3.app.check({ silent: true, trigger: 'proxy_connected', canAutoCheck: () => canAuto3 })
+  canAuto3 = false
+  f3.app.clearPendingAutoRetries()
+  rejectDirect3(new Error('direct timeout'))
+  await p3
+  await flush()
+  assert.equal(f3.requests.length, 1)
+})
+
+test('stale static feed verifies with GitHub API and never drops READY package on verification failure', async () => {
+  const EXPECTED_FEED_URL = 'https://hacrubin.github.io/HacBox/updates/latest.json'
+  const staleFeed = JSON.stringify({
+    schemaVersion: 1,
+    desktop: {
+      'win32-x64': {
+        tag: 'v1.0.0',
+        version: '1.0.0',
+        assets: {
+          'win32-x64-zip': {
+            name: 'HacBox-v1.0.0-win-x64.zip',
+            downloadUrl: 'https://github.com/hacrubin/HacBox/releases/download/v1.0.0/HacBox-v1.0.0-win-x64.zip',
+            sha256: hash
+          }
+        }
+      }
+    }
+  })
+
+  let phaseMode = 'initial-api'
+  const f = fixture(
+    ({ url }) => {
+      if (phaseMode === 'initial-api') {
+        if (url === EXPECTED_FEED_URL) return new Response('missing', { status: 404 })
+        return new Response(listing())
+      }
+      if (phaseMode === 'stale-api-down') {
+        if (url === EXPECTED_FEED_URL) return new Response(staleFeed)
+        return new Response('unavailable', { status: 503 })
+      }
+      if (url === EXPECTED_FEED_URL) return new Response(staleFeed)
+      return new Response(listing([zip], 'sha256:' + hash, 'v1.0.0'))
+    },
+    'win32',
+    'x64',
+    { useDefaultFeed: true }
+  )
+
+  await f.app.check()
+  const initialCheckedAt = f.app.getState().checkedAtMs
+  f.app.setState({ phase: 'READY', readyFilePath: 'ready.zip', targetVersion: '1.2.3', sha256Verified: true })
+
+  // Stale feed + GitHub API unavailable -> must keep READY 1.2.3 and not advance checkedAtMs cooldown.
+  f.advanceClock(13 * 60 * 60 * 1000)
+  phaseMode = 'stale-api-down'
+  const silentRes = await f.app.check({ silent: true, trigger: 'foreground' })
+  assert.equal(silentRes.phase, 'READY')
+  assert.equal(silentRes.hasUpdate, true)
+  assert.equal(silentRes.release.latestVersion, '1.2.3')
+  assert.equal(silentRes.checkedAtMs, initialCheckedAt)
+
+  // Genuine rollback confirmed by authoritative GitHub Releases API is accepted.
+  phaseMode = 'confirmed-rollback'
+  const rollbackRes = await f.app.check()
+  assert.equal(rollbackRes.hasUpdate, false)
+  assert.equal(rollbackRes.release.latestVersion, '1.0.0')
+})
+
+test('proxy_connected aborts without direct request if disconnected, and download preempts silent check', async () => {
+  // 1) proxy_connected must not send a direct request when core switches to DIRECT before launch.
+  const f1 = fixture(() => new Response(listing()))
+  f1.snapshot.settings.outboundMode = 'DIRECT'
+  await f1.app.check({ silent: true, trigger: 'proxy_connected' })
+  assert.equal(f1.requests.length, 0)
+  // Retry slot must still be available once proxy returns.
+  f1.snapshot.settings.outboundMode = 'RULE'
+  await f1.app.check({ silent: true, trigger: 'proxy_connected' })
+  assert.equal(f1.requests.length, 1)
+  assert.equal(f1.requests[0].proxy, true)
+
+  // 2) Manual download during an in-flight silent check preempts the check and starts downloading immediately.
+  let holdCheck = false
+  let abortedSilent = false
+  let dlRequests = 0
+  const f2 = fixture(({ url, signal }) => {
+    if (url.includes(zip)) {
+      dlRequests++
+      return new Response(mockPackageBytes, { status: 200 })
+    }
+    if (holdCheck) {
+      return new Promise((_res, rej) => {
+        signal.addEventListener('abort', () => {
+          abortedSilent = true
+          rej(signal.reason || new Error('aborted'))
+        })
+      })
+    }
+    return new Response(listing())
+  })
+  await f2.app.check()
+  assert.equal(f2.app.getState().hasUpdate, true)
+  f2.advanceClock(13 * 60 * 60 * 1000)
+  holdCheck = true
+  const silentCheck = f2.app.check({ silent: true, trigger: 'foreground' })
+  await flush()
+  f2.app.fetchWithFallback = async () => {
+    dlRequests++
+    return { res: new Response(mockPackageBytes, { status: 200 }), viaProxy: true }
+  }
+  const dlPromise = f2.app.download()
+  await flush()
+  assert.equal(abortedSilent, true)
+  assert.equal(dlRequests > 0 || f2.app.getState().phase === 'READY' || f2.app.getState().phase === 'DOWNLOADING', true)
+  await silentCheck.catch(() => undefined)
+  await dlPromise.catch(() => undefined)
+
+  // 3) Prerelease-only repository & .zip.sha256 sidecar must never be advertised as a stable update.
+  const f3 = fixture(() =>
+    new Response(
+      JSON.stringify([
+        {
+          tag_name: 'v1.5.0-beta.1',
+          prerelease: true,
+          assets: [{ name: 'HacBox-v1.5.0-beta.1-win-x64.zip', browser_download_url: 'https://example.org/beta.zip', digest: 'sha256:' + hash }]
+        },
+        {
+          tag_name: 'v1.4.0',
+          prerelease: false,
+          assets: [{ name: 'HacBox-v1.4.0-win-x64.zip.sha256', browser_download_url: 'https://example.org/win.zip.sha256', digest: 'sha256:' + hash }]
+        }
+      ])
+    )
+  )
+  const r3 = await f3.app.check()
+  assert.equal(r3.hasUpdate, false)
 })

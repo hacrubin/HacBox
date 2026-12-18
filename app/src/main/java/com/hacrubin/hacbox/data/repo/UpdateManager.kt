@@ -18,6 +18,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Request
 import java.io.File
+import java.net.URI
 import java.security.MessageDigest
 import java.time.Instant
 
@@ -92,11 +93,43 @@ internal data class ReleaseMetaAssetDto(
     val sha256: String = "",
 )
 
+@Serializable
+internal data class StaticApkAssetDto(
+    val assetId: String = "",
+    val name: String = "",
+    val size: Long = 0L,
+    val downloadUrl: String = "",
+    val sha256: String = "",
+)
+
+@Serializable
+internal data class StaticAndroidReleaseDto(
+    val tag: String = "",
+    val version: String = "",
+    val versionCode: Int = 0,
+    val name: String = "",
+    val publishedAt: String = "",
+    val prerelease: Boolean = false,
+    val releaseNotes: String = "",
+    val htmlUrl: String = "",
+    val assets: List<StaticApkAssetDto> = emptyList(),
+)
+
+@Serializable
+internal data class StaticUpdateFeedDto(
+    val schemaVersion: Int = 0,
+    val generatedAt: String = "",
+    val repository: String = "",
+    val android: StaticAndroidReleaseDto? = null,
+)
+
 /**
- * Open-source in-app updater backed directly by public GitHub Releases:
- * - Queries GitHub Releases REST API (`hacrubin/HacBox`)
+ * Open-source in-app updater backed by the static GitHub Pages update feed
+ * with automatic fallback to public GitHub Releases REST API:
+ * - Prefers `hacrubin.github.io/hacbox/updates/latest.json` (single CDN request, no API rate limit)
+ * - Falls back to GitHub Releases REST API (`hacrubin/HacBox`) if the static feed is unavailable or invalid
  * - Selects the matching APK asset for the current device ABI
- * - Verifies SHA-256 checksums via GitHub asset digest, `release-meta.json`, or `SHA256SUMS.txt`
+ * - Verifies SHA-256 checksums via feed manifest, GitHub asset digest, `release-meta.json`, or `SHA256SUMS.txt`
  * - Installs verified updates via Android FileProvider + PackageInstaller intent
  */
 object UpdateManager {
@@ -104,7 +137,9 @@ object UpdateManager {
     const val GITHUB_REPO = "HacBox"
     const val GITHUB_RELEASES_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
     const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=8"
+    const val STATIC_UPDATE_FEED_URL = "https://$GITHUB_OWNER.github.io/$GITHUB_REPO/updates/latest.json"
 
+    private const val STATIC_FEED_SCHEMA_VERSION = 1
     private const val CHECK_TIMEOUT_MS = 30_000L
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
@@ -117,13 +152,158 @@ object UpdateManager {
     internal fun decodeGitHubReleases(raw: String): List<GitHubReleaseDto> =
         json.decodeFromString(raw)
 
+    internal fun isPrereleaseTag(raw: String): Boolean {
+        val clean = raw.trim().removePrefix("v").removePrefix("V").substringBefore("+")
+        return clean.contains("-")
+    }
+
+    internal fun compareAppReleases(
+        candidateVersion: String,
+        candidateCode: Int,
+        referenceVersion: String,
+        referenceCode: Int,
+    ): Int {
+        if (candidateCode > 0 && referenceCode > 0 && candidateCode != referenceCode) {
+            return candidateCode.compareTo(referenceCode)
+        }
+        return compareSemVer(candidateVersion, referenceVersion)
+    }
+
+    internal fun isStaticFeedStaleOrConflicting(
+        candidate: AppReleaseInfo,
+        knownRelease: AppReleaseInfo?,
+        knownDownload: UpdateDownloadState?,
+    ): Boolean {
+        if (knownRelease != null && knownRelease.latestVersion.isNotBlank()) {
+            val cmp = compareAppReleases(
+                candidateVersion = candidate.latestVersion,
+                candidateCode = candidate.versionCode,
+                referenceVersion = knownRelease.latestVersion,
+                referenceCode = knownRelease.versionCode,
+            )
+            if (cmp < 0) return true
+        }
+        if (knownDownload != null &&
+            (knownDownload.phase == DownloadPhase.READY || knownDownload.phase == DownloadPhase.PAUSED) &&
+            (knownDownload.targetVersionName.isNotBlank() || knownDownload.targetVersionCode > 0)
+        ) {
+            val cmp = compareAppReleases(
+                candidateVersion = candidate.latestVersion,
+                candidateCode = candidate.versionCode,
+                referenceVersion = knownDownload.targetVersionName,
+                referenceCode = knownDownload.targetVersionCode,
+            )
+            if (cmp < 0) return true
+            if (cmp == 0 && knownDownload.asset != null && candidate.apk != null && candidate.apk != knownDownload.asset) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun isTrustedDownloadUrl(
+        rawUrl: String,
+        allowLoopbackFeedUrl: String? = null,
+    ): Boolean {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+        val rawPath = uri.rawPath.orEmpty()
+        if (rawPath.isBlank() ||
+            rawPath.contains('\\') ||
+            rawPath.contains("..") ||
+            rawPath.contains("%2e", ignoreCase = true) ||
+            rawPath.contains("%2f", ignoreCase = true) ||
+            rawPath.contains("%5c", ignoreCase = true)
+        ) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        val host = uri.host?.lowercase().orEmpty()
+        if (scheme == "https" &&
+            host == "github.com" &&
+            uri.port == -1 &&
+            uri.userInfo == null
+        ) {
+            val expectedPrefix = "/$GITHUB_OWNER/$GITHUB_REPO/releases/download/".lowercase()
+            return rawPath.lowercase().startsWith(expectedPrefix) && rawPath.length > expectedPrefix.length
+        }
+        // Only allow a matching loopback origin when unit tests explicitly override feedUrl.
+        val testOrigin = allowLoopbackFeedUrl?.let { runCatching { URI(it.trim()) }.getOrNull() }
+        if (testOrigin != null &&
+            testOrigin.scheme.equals("http", ignoreCase = true) &&
+            testOrigin.host == "127.0.0.1" &&
+            testOrigin.port > 0
+        ) {
+            return scheme == "http" &&
+                host == "127.0.0.1" &&
+                uri.port == testOrigin.port &&
+                uri.userInfo == null
+        }
+        return false
+    }
+
+    internal fun isTrustedHtmlUrl(rawUrl: String): Boolean {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.host.equals("github.com", ignoreCase = true)) return false
+        if (uri.port != -1 || uri.userInfo != null) return false
+        val path = uri.rawPath.orEmpty().lowercase()
+        val prefix = "/$GITHUB_OWNER/$GITHUB_REPO/releases".lowercase()
+        return path == prefix || path.startsWith("$prefix/")
+    }
+
     suspend fun checkForUpdates(
         proxyPort: Int? = null,
         apiUrl: String = GITHUB_RELEASES_API_URL,
+        feedUrl: String? = if (apiUrl == GITHUB_RELEASES_API_URL) STATIC_UPDATE_FEED_URL else null,
+        knownRelease: AppReleaseInfo? = null,
+        knownDownload: UpdateDownloadState? = null,
+        verifyAuthoritativeOnNoUpdate: Boolean = false,
+        currentVersionName: String = "",
+        currentVersionCode: Int = 0,
     ): Result<AppUpdateResult> = withContext(Dispatchers.IO) {
         try {
             val result = withTimeoutOrNull(CHECK_TIMEOUT_MS) {
-                fetchRelease(apiUrl, proxyPort)
+                if (!feedUrl.isNullOrBlank()) {
+                    val feedResult = try {
+                        fetchFromStaticFeed(feedUrl, proxyPort)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val feedApp = feedResult?.app
+                    if (feedResult != null && feedApp != null) {
+                        val staleOrConflicting = isStaticFeedStaleOrConflicting(
+                            candidate = feedApp,
+                            knownRelease = knownRelease,
+                            knownDownload = knownDownload,
+                        )
+                        if (staleOrConflicting) {
+                            // Verify suspected rollback/stale CDN manifest against GitHub Releases API.
+                            // On API failure, abort so existing READY/PAUSED downloads and known results survive.
+                            fetchRelease(apiUrl, proxyPort)
+                        } else if (verifyAuthoritativeOnNoUpdate &&
+                            currentVersionName.isNotBlank() &&
+                            !isAppUpdateAvailable(feedApp, currentVersionName, currentVersionCode)
+                        ) {
+                            // Manual check saw no update in the CDN feed: confirm with GitHub API,
+                            // but gracefully keep the verified CDN result if the API is rate-limited.
+                            try {
+                                fetchRelease(apiUrl, proxyPort)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                feedResult
+                            }
+                        } else {
+                            feedResult
+                        }
+                    } else {
+                        fetchRelease(apiUrl, proxyPort)
+                    }
+                } else {
+                    fetchRelease(apiUrl, proxyPort)
+                }
             } ?: error("检查更新超时，请稍后重试")
             Result.success(result)
         } catch (cancelled: CancellationException) {
@@ -131,6 +311,88 @@ object UpdateManager {
         } catch (error: Exception) {
             Result.failure(error)
         }
+    }
+
+    private suspend fun fetchFromStaticFeed(feedUrl: String, proxyPort: Int?): AppUpdateResult {
+        val supportedAbis = runCatching { Build.SUPPORTED_ABIS.toList() }.getOrDefault(emptyList())
+        val req = Request.Builder()
+            .url(feedUrl)
+            .header("Accept", "application/json")
+            .header("User-Agent", "HacBox-Updater")
+            .get()
+            .build()
+        return UpdateNetwork.executeFastGet(req, proxyPort) { text ->
+            decodeStaticFeed(
+                raw = text,
+                supportedAbis = supportedAbis,
+                allowLoopbackFeedUrl = feedUrl.takeIf { it != STATIC_UPDATE_FEED_URL },
+            )
+        }
+    }
+
+    internal fun decodeStaticFeed(
+        raw: String,
+        supportedAbis: List<String>,
+        allowLoopbackFeedUrl: String? = null,
+    ): AppUpdateResult {
+        val feed = runCatching { json.decodeFromString<StaticUpdateFeedDto>(raw) }
+            .getOrElse { error("更新清单格式无效") }
+        check(feed.schemaVersion == STATIC_FEED_SCHEMA_VERSION) { "不支持的更新清单版本" }
+        val android = feed.android ?: error("更新清单缺少 Android 发布信息")
+        val tag = android.tag.trim()
+        val version = android.version.trim().ifBlank { tag.removePrefix("v").removePrefix("V") }
+        check(tag.isNotBlank() && version.isNotBlank()) { "更新清单缺少版本号" }
+        check(!android.prerelease && !isPrereleaseTag(tag) && !isPrereleaseTag(version)) {
+            "稳定更新通道不接受预发布版本"
+        }
+
+        val verifiedCandidates = android.assets.mapNotNull { asset ->
+            val sha = normalizeSha256(asset.sha256)
+            if (asset.name.isBlank() ||
+                !asset.name.endsWith(".apk", ignoreCase = true) ||
+                sha.isBlank() ||
+                !isTrustedDownloadUrl(asset.downloadUrl, allowLoopbackFeedUrl)
+            ) {
+                return@mapNotNull null
+            }
+            GitHubAssetDto(
+                id = asset.assetId.toLongOrNull() ?: 0L,
+                name = asset.name.trim(),
+                size = asset.size.coerceAtLeast(0L),
+                browserDownloadUrl = asset.downloadUrl.trim(),
+                digest = "sha256:$sha",
+            )
+        }
+        val best = selectBestApkAsset(verifiedCandidates, supportedAbis)
+            ?: error("更新清单缺少可验证的安装包")
+        val bestRaw = android.assets.firstOrNull {
+            it.name.trim().equals(best.name, ignoreCase = true) &&
+                it.downloadUrl.trim() == best.browserDownloadUrl
+        }
+        val bestSha = extractSha256FromDigest(best.digest)
+        check(bestSha.isNotEmpty()) { "更新清单缺少 SHA-256 校验信息" }
+
+        val htmlUrl = android.htmlUrl.trim().takeIf { isTrustedHtmlUrl(it) } ?: GITHUB_RELEASES_URL
+        return AppUpdateResult(
+            checkedAt = Instant.now().toString(),
+            app = AppReleaseInfo(
+                latestTag = tag,
+                latestVersion = version,
+                versionCode = android.versionCode.coerceAtLeast(0),
+                name = android.name.trim().ifBlank { tag },
+                publishedAt = android.publishedAt.trim(),
+                prerelease = android.prerelease,
+                releaseNotes = android.releaseNotes,
+                htmlUrl = htmlUrl,
+                apk = ApkAssetInfo(
+                    assetId = bestRaw?.assetId?.trim().orEmpty().ifBlank { best.id.toString() },
+                    name = best.name,
+                    size = best.size,
+                    downloadUrl = best.browserDownloadUrl,
+                    sha256 = bestSha,
+                ),
+            ),
+        )
     }
 
     private suspend fun fetchRelease(apiUrl: String, proxyPort: Int?): AppUpdateResult {
@@ -244,9 +506,12 @@ object UpdateManager {
 
     internal fun selectAndroidRelease(releases: List<GitHubReleaseDto>): GitHubReleaseDto? {
         val withApk = releases.filter { r ->
-            r.assets.any { it.name.endsWith(".apk", ignoreCase = true) && it.browserDownloadUrl.isNotBlank() }
+            !r.draft &&
+                !r.prerelease &&
+                !isPrereleaseTag(r.tagName) &&
+                r.assets.any { it.name.endsWith(".apk", ignoreCase = true) && it.browserDownloadUrl.isNotBlank() }
         }
-        return withApk.firstOrNull { !it.prerelease } ?: withApk.firstOrNull()
+        return withApk.firstOrNull()
     }
 
     internal fun selectBestApkAsset(

@@ -86,15 +86,23 @@ export const TrayMenuView: React.FC = () => {
     const ro = new ResizeObserver(report)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [initialized, nodesOpen, snap?.settings.language])
+  }, [
+    initialized,
+    nodesOpen,
+    snap?.settings.language,
+    snap?.updateAvailable?.version,
+    snap?.updateAvailable?.ready
+  ])
 
   if (!initialized) return null
 
   const lang = snap?.settings.language || 'ZH_CN'
   const strings = resolveStrings(lang)
   const isEn = lang === 'EN'
+  const isTw = lang === 'ZH_TW'
   const running = snap?.status.state === 'RUNNING'
   const outboundMode: OutboundMode = snap?.settings.outboundMode || 'RULE'
+  const updateAvailable = snap?.updateAvailable?.version ? snap.updateAvailable : null
 
   const profiles = snap?.profiles || []
   const activeProfile = snap?.activeProfile
@@ -123,6 +131,35 @@ export const TrayMenuView: React.FC = () => {
             <span>{isEn ? 'Show HacBox' : '显示主窗口'}</span>
           </span>
         </button>
+
+        {updateAvailable && (
+          <button
+            type="button"
+            className={rowCls}
+            style={{
+              backgroundColor: 'rgba(var(--hb-primary-rgb), 0.10)',
+              color: 'var(--hb-primary)'
+            }}
+            onClick={() => void window.hacbox.trayAction({ type: 'openUpdates' })}
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <HacIcon glyph="Update" size={14} color="var(--hb-primary)" />
+              <span className="truncate">
+                {updateAvailable.ready
+                  ? isEn
+                    ? `Install v${updateAvailable.version}`
+                    : isTw
+                      ? `更新已就緒 v${updateAvailable.version}`
+                      : `更新已就绪 v${updateAvailable.version}`
+                  : isEn
+                    ? `Update v${updateAvailable.version}`
+                    : isTw
+                      ? `發現新版本 v${updateAvailable.version}`
+                      : `发现新版本 v${updateAvailable.version}`}
+              </span>
+            </span>
+          </button>
+        )}
 
         <div className="my-1 mx-2" style={{ height: 1, backgroundColor: 'var(--hb-divider)' }} />
 
