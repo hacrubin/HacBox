@@ -95,6 +95,28 @@ export const WINBRIDGE_RUNNING = [
 
 export const RELEASES = [
   {
+    version: 'v0.2.9',
+    badgeZh: 'Android / Windows',
+    badgeEn: 'Android & Windows',
+    platform: 'all',
+    titleZh: 'Tailscale 组网、双端内存优化与 Windows 代理恢复加固',
+    titleEn: 'Tailscale, memory optimization & Windows proxy recovery',
+    notesZh: [
+      '<strong>支持 Tailscale 组网（Android / Windows）</strong>：可直接在软件内开启并登录 Tailscale，支持查看在线设备、切换出口节点、测速与退出登录，异地也能直接访问本机服务。',
+      '<strong>节点批量导出与智能去重（Android / Windows）</strong>：支持按分组一键批量导出节点链接并提示无法完整导出的节点；支持一键清理重复节点，自动保护策略组正在使用的节点，避免误删。',
+      '<strong>双端深度内存与流畅度优化</strong>：Android 端大幅降低后台、冷启动及打开内置面板时的内存占用；Windows 桌面端静默启动更省资源，大订阅列表滑动更流畅，整体运行更轻快。',
+      '<strong>更新体验与界面优化</strong>：未连代理也能稳定获取更新提醒，Windows 托盘新增更新提示，Android 节点页菜单收拢为二级下拉菜单。',
+      '<strong>修复 Windows 关机与休眠后的代理异常</strong>：开着系统代理直接关机、注销或意外退出后不再残留失效代理，下次开机自动恢复原有网络设置；休眠唤醒后自动恢复代理状态，被其他软件接管时会在首页与托盘提示。'
+    ],
+    notesEn: [
+      '<strong>Tailscale Networking (Android / Windows)</strong>: Sign in and manage Tailscale directly in-app with device status, exit-node switching, peer ping, logout, and remote loopback access.',
+      '<strong>Batch Export & Smart Deduplication (Android / Windows)</strong>: Export node links by group with skipped-item feedback and remove duplicate nodes safely while protecting active policy-group selections.',
+      '<strong>Cross-Platform Memory & Smoothness</strong>: Major memory reduction across Android cold start, background, and built-in dashboard; lighter Windows silent startup and smoother large-subscription scrolling.',
+      '<strong>Updates & UI Polish</strong>: More reliable update notifications even without an active proxy, Windows tray update indicator, and streamlined Android node menu submenus.',
+      '<strong>Windows Shutdown & Resume Proxy Fixes</strong>: Prevents stale system proxy leftovers after shutdown, sign-out, or unexpected exits with automatic restoration, and reliably recovers proxy state after sleep/wake.'
+    ]
+  },
+  {
     version: 'v0.2.8',
     badgeZh: '全平台',
     badgeEn: 'All Platforms',
