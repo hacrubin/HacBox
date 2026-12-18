@@ -485,6 +485,8 @@ export type CoreState = 'STOPPED' | 'STARTING' | 'RUNNING' | 'STOPPING'
 
 export type WinBridgeState = 'OFF' | 'STANDBY' | 'ACTIVE' | 'WAITING_NETWORK' | 'RECOVERING' | 'FAILED'
 
+export type SystemProxyCheck = 'OFF' | 'CHECKING' | 'ACTIVE' | 'EXTERNAL' | 'FAILED'
+
 export interface CoreStatus {
   state: CoreState
   statusRevision?: number
@@ -493,6 +495,7 @@ export interface CoreStatus {
   activeProfileName: string
   connectedSinceMs: number
   systemProxyActive: boolean
+  systemProxyWaiting?: boolean
   tunActive: boolean
   winBridgeActive: boolean
   winBridgeState?: WinBridgeState
@@ -855,6 +858,7 @@ export interface StateSnapshot {
 }
 
 export interface DesktopMeta {
+  systemProxyCheck?: SystemProxyCheck
   appVersion: string
   platform: NodeJS.Platform
   arch: string

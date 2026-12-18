@@ -12,7 +12,7 @@ import {
 } from '@/components/DashboardStylesDesktop'
 import { buildDesktopPolicyModels } from '@/components/PolicyGroupsPanel'
 import { TrafficChart } from '@/components/TrafficChart'
-import { resolveStrings } from '@/i18n/strings'
+import { resolveStrings, systemProxyBadge } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { PrismFluidGrid, PrismMasonryColumns, PrismPageShell } from '@/prism/PrismLayout'
 import {
@@ -39,6 +39,7 @@ import { resolveWinBridgeRuntimeState, type OutboundMode } from '@shared/types'
 export const DashboardPage: React.FC = () => {
   const settings = useAppStore((s) => s.settings)
   const status = useAppStore((s) => s.status)
+  const proxyCheck = useAppStore((s) => s.systemProxyCheck)
   const privilege = useAppStore((s) => s.privilege)
   const stats = useAppStore((s) => s.stats)
   const history = useAppStore((s) => s.trafficHistory)
@@ -232,6 +233,19 @@ export const DashboardPage: React.FC = () => {
     }
   }
 
+  const proxyEnabled = Boolean(settings?.systemProxyEnabled)
+  const proxyNotice = isWindows && isRunning && proxyEnabled
+    ? systemProxyBadge(strings, status?.systemProxyWaiting, proxyCheck)
+    : undefined
+  const proxyFailed = proxyNotice && !status?.systemProxyWaiting && proxyCheck === 'FAILED'
+  const proxyTile: Pick<DesktopIntakeItem, 'active' | 'armed' | 'badge' | 'badgeColor' | 'statusTone'> = {
+    active: isRunning && proxyEnabled && !proxyNotice,
+    armed: !isRunning && proxyEnabled,
+    badge: proxyNotice || (!isRunning && proxyEnabled ? strings.winBridgeStandbyTag : undefined),
+    badgeColor: proxyNotice ? (proxyFailed ? 'var(--hb-red)' : 'var(--hb-amber)') : undefined,
+    statusTone: proxyNotice ? (proxyFailed ? 'danger' : 'warning') : 'normal'
+  }
+
   const winBridgeRuntimeState = resolveWinBridgeRuntimeState(status, settings)
   const winBridgeActuallyActive = winBridgeRuntimeState === 'ACTIVE'
   const winBridgeStandby = winBridgeRuntimeState === 'STANDBY'
@@ -260,7 +274,7 @@ export const DashboardPage: React.FC = () => {
 
   const activeIntakeLabels = useMemo(() => {
     const parts: string[] = []
-    if (settings?.systemProxyEnabled) parts.push(strings.systemProxy)
+    if (proxyEnabled) parts.push(proxyNotice ? `${strings.systemProxy} (${proxyNotice})` : strings.systemProxy)
     if (isWindows && settings?.winBridgeEnabled && !settings?.tunEnabled && settings?.outboundMode !== 'DIRECT') {
       if (winBridgeActuallyActive) {
         parts.push(strings.winBridgeShort)
@@ -273,7 +287,8 @@ export const DashboardPage: React.FC = () => {
     if (settings?.tunEnabled) parts.push('TUN')
     return parts
   }, [
-    settings?.systemProxyEnabled,
+    proxyEnabled,
+    proxyNotice,
     settings?.winBridgeEnabled,
     settings?.tunEnabled,
     settings?.outboundMode,
@@ -318,10 +333,8 @@ export const DashboardPage: React.FC = () => {
       id: 'sys_proxy',
       glyph: 'LocalProxy',
       title: strings.systemProxy,
-      active: isRunning && Boolean(settings?.systemProxyEnabled),
-      armed: !isRunning && Boolean(settings?.systemProxyEnabled),
-      checked: Boolean(settings?.systemProxyEnabled),
-      badge: !isRunning && settings?.systemProxyEnabled ? (isEnglish ? 'Standby' : '待机') : undefined,
+      ...proxyTile,
+      checked: proxyEnabled,
       onChange: (v) => void handleToggleSysProxy(v)
     },
     ...(isWindows
@@ -393,9 +406,8 @@ export const DashboardPage: React.FC = () => {
       <IntakeSwitchTile
         glyph="LocalProxy"
         title={strings.systemProxy}
-        active={isRunning && Boolean(settings?.systemProxyEnabled)}
-        armed={!isRunning && Boolean(settings?.systemProxyEnabled)}
-        badge={!isRunning && settings?.systemProxyEnabled ? (isEnglish ? 'Standby' : '待机') : undefined}
+        {...proxyTile}
+        switchChecked={isRunning && proxyEnabled}
         onChange={(v) => void handleToggleSysProxy(v)}
       />
       {isWindows && (
@@ -986,9 +998,8 @@ export const DashboardPage: React.FC = () => {
           <IntakeSwitchTile
             glyph="LocalProxy"
             title={strings.systemProxy}
-            active={isRunning && Boolean(settings?.systemProxyEnabled)}
-            armed={!isRunning && Boolean(settings?.systemProxyEnabled)}
-            badge={!isRunning && settings?.systemProxyEnabled ? (isEnglish ? 'Standby' : '待机') : undefined}
+            {...proxyTile}
+            switchChecked={isRunning && proxyEnabled}
             onChange={(v) => void handleToggleSysProxy(v)}
           />
           {isWindows && (

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"net"
@@ -56,6 +57,7 @@ func main() {
 		applyUpdatePriv  = flag.String("apply-update-privileged", "", "Execute privileged Windows update mirror/service restart step")
 		extractZip       = flag.String("extract-zip", "", "Extract a ZIP archive natively into --extract-dest")
 		extractDest      = flag.String("extract-dest", "", "Destination directory for --extract-zip")
+		syncSysProxy     = flag.String("sync-sysproxy", "", "Check or restore a local proxy (host:port) in the current Windows session")
 		setSysProxy      = flag.String("set-sysproxy", "", "Enable OS system proxy (host:port) in current user session and exit")
 		sysProxyBypass   = flag.String("sysproxy-bypass", "", "Extra semicolon-separated bypass domains for --set-sysproxy")
 		clearSysProxy    = flag.Bool("clear-sysproxy", false, "Disable OS system proxy in current user session and exit")
@@ -68,6 +70,14 @@ func main() {
 
 	if *showVersion {
 		fmt.Println(engine.Version())
+		return
+	}
+
+	if *syncSysProxy != "" {
+		bypass := sysproxy.MergeBypassDomains(sysproxy.SplitBypassArg(*sysProxyBypass))
+		if err := sysproxy.SyncUserProxy(context.Background(), *syncSysProxy, bypass, *clearSysProxy); err != nil {
+			os.Exit(sysproxy.HelperExitCode(err))
+		}
 		return
 	}
 

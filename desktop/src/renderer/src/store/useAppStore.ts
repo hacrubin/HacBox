@@ -9,6 +9,7 @@ import type {
   CoreLogEntry,
   CoreStatsSnapshot,
   CoreStatus,
+  SystemProxyCheck,
   DesktopMeta,
   DesktopUpdateState,
   EgressIpInfo,
@@ -77,6 +78,7 @@ interface AppStoreState {
   guideOpen: boolean
   onboardingOpen: boolean
   meta: DesktopMeta | null
+  systemProxyCheck?: SystemProxyCheck
   settings: AppSettings | null
   groups: ProxyGroup[]
   profiles: ProxyProfile[]
@@ -743,6 +745,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       window.hacbox.onCoreEvent((ev) => {
         if (ev.method === 'event/stateSync') {
           get().applySnapshot(ev.params as StateSnapshot)
+        } else if (ev.method === 'event/systemProxyCheck') {
+          set({ systemProxyCheck: ev.params as SystemProxyCheck })
         } else if (ev.method === 'event/tailscaleStatus') {
           const ts = ev.params as TailscaleStatusSnapshot
           if (ts && typeof ts === 'object') {
@@ -919,7 +923,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         window.hacbox.updateGetState().catch(() => null)
       ])
       // Desktop metadata & updater state come from Electron Main and remain valid across core reconnects.
-      set({ meta, updateState })
+      // A restored renderer may have missed a check while hidden. A newer push wins.
+      set({ meta, updateState, systemProxyCheck: get().systemProxyCheck ?? meta.systemProxyCheck })
       if (bootEpoch !== connectionEpoch) {
         // Core disconnected/reconnected while bootstrap was in flight; discard stale backend snapshot.
         return

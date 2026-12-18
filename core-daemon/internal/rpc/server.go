@@ -75,12 +75,14 @@ type sysProxyDriver struct {
 	isActive func() bool
 	enable   func(host string, port int, bypass []string, userSID string) error
 	disable  func(userSID string) error
+	syncUser func(ctx context.Context, target string, bypass []string, clear bool) error
 }
 
 var defaultSysProxyDriver = sysProxyDriver{
 	isActive: sysproxy.IsActive,
 	enable:   sysproxy.Enable,
 	disable:  sysproxy.Disable,
+	syncUser: sysproxy.SyncUserProxy,
 }
 
 type outboundFrame struct {
@@ -374,8 +376,9 @@ type Server struct {
 	endpointMu sync.Mutex
 	endpoint   *rpcEndpoint
 
-	clientsMu sync.RWMutex
-	clients   map[*clientConn]struct{}
+	clientsMu   sync.RWMutex
+	clients     map[*clientConn]struct{}
+	proxyCancel context.CancelFunc
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -439,6 +442,8 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
+		s.cancelBackgroundProxy()
+		s.clearDetachedProxyOnShutdown()
 		s.clientsMu.Lock()
 		for c := range s.clients {
 			c.closeAsync()
@@ -548,6 +553,15 @@ func (s *Server) serveListener(ln net.Listener, stopCh <-chan struct{}, backgrou
 	}
 }
 
+func (s *Server) cancelBackgroundProxy() {
+	s.clientsMu.Lock()
+	defer s.clientsMu.Unlock()
+	if s.proxyCancel != nil {
+		s.proxyCancel()
+		s.proxyCancel = nil
+	}
+}
+
 func (s *Server) addClient(c *clientConn) {
 	s.clientsMu.Lock()
 	s.clients[c] = struct{}{}
@@ -651,17 +665,14 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 		if s.requireAuth && !cc.authed {
 			if req.Method == "auth" {
 				var p struct {
-					Token   string `json:"token"`
-					UserSID string `json:"userSid"`
+					Token string `json:"token"`
 				}
 				_ = json.Unmarshal(req.Params, &p)
 				if p.Token == s.authToken || req.Token == s.authToken {
 					s.clientsMu.Lock()
 					cc.authed = true
-					if p.UserSID != "" && s.userSID == "" {
-						s.userSID = p.UserSID
-					}
 					s.clientsMu.Unlock()
+					s.cancelBackgroundProxy()
 					_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
 						"ok":         true,
 						"background": cc.exitBackground != nil,
@@ -930,7 +941,7 @@ func (s *Server) monitorLoop() {
 func (s *Server) manageSysProxyInCore() bool {
 	// On Windows, a LocalSystem Windows Service runs in Session 0 where WinINet
 	// cannot update the logged-in user's Connections\DefaultConnectionSettings blob
-	// or broadcast WM_SETTINGCHANGE to desktop browsers. Electron Main handles it in user session.
+	// or broadcast WM_SETTINGCHANGE to desktop browsers. Use the interactive session instead.
 	return !(runtime.GOOS == "windows" && elevate.IsRunningAsService())
 }
 
@@ -1143,6 +1154,7 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 		ActiveProfileName:    s.activeProfile,
 		ConnectedSinceMs:     s.connectedSinceMs,
 		SystemProxyActive:    sysProxyActive,
+		SystemProxyWaiting:   runtime.GOOS == "windows" && settings.SystemProxyEnabled && (s.pendingResume.active || s.wantRunningAfterRecovery),
 		TunActive:            s.tunActive,
 		WinBridgeActive:      winBridgeActive,
 		WinBridgeState:       winBridgeState,
@@ -1270,6 +1282,7 @@ func (s *Server) startCore() error {
 
 type startCoreOptions struct {
 	allowControllerFallback bool
+	preserveSystemProxy     bool
 	keepClashDegraded       bool
 	keepNativeDegraded      bool
 	preservedWarning        string
@@ -1309,6 +1322,7 @@ func runtimeProfiles(source *store.Store, built *config.RuntimeBuildOutput, acti
 }
 
 func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, opts startCoreOptions) error {
+	s.cancelBackgroundProxy()
 	s.runtimeGen++
 	ownerGen := s.runtimeGen
 	s.deviceSuspended = false
@@ -1328,7 +1342,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
 	_ = s.engine.Stop()
-	if s.manageSysProxyInCore() {
+	if !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().disable(s.userSID); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
 		}
@@ -1523,7 +1537,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 
 	s.activeSysProxy = settings.SystemProxyEnabled
-	if settings.SystemProxyEnabled && s.manageSysProxyInCore() {
+	if settings.SystemProxyEnabled && !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings), s.userSID); err != nil {
 			s.activeSysProxy = false
 			warning := "system proxy enable warning: " + err.Error()
@@ -1571,6 +1585,7 @@ func (s *Server) stopCore() error {
 		s.winBridgeWaiting ||
 		s.winBridgeRecovering ||
 		s.winBridgeFailed
+	s.cancelBackgroundProxy()
 	s.stopGen++
 	s.runtimeGen++
 	s.wantRunningAfterRecovery = false
@@ -1591,6 +1606,7 @@ func (s *Server) stopCore() error {
 		s.winBridge.Stop()
 	}
 	if s.state == model.StateStopped {
+		s.activeSysProxy = false
 		var err error
 		if s.manageSysProxyInCore() {
 			err = s.sysProxyOps().disable(s.userSID)

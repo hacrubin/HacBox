@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path'
 import { app, BrowserWindow, Menu, nativeImage, screen, Tray, type Rectangle } from 'electron'
 import type { CoreClient } from './core-client'
 import type { UserSessionSysProxy } from './sysproxy'
-import type { OutboundMode, StateSnapshot } from '../shared/types'
+import type { OutboundMode, StateSnapshot, SystemProxyCheck } from '../shared/types'
 import { buildTrayState, type TrayMenuState, type TrayUpdateNotice } from '../shared/tray-state'
 
 // Preserve the full settings for updates, but release the rest of the core snapshot.
@@ -534,12 +534,26 @@ export class TrayController {
     return true
   }
 
+  public updateSystemProxyCheck(check: SystemProxyCheck): void {
+    const win = this.getWindow()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('hacbox:coreEvent', { method: 'event/systemProxyCheck', params: check })
+    }
+    if (!this.lastSnapshot) return
+    const { menu } = this.lastSnapshot
+    menu.status.systemProxyCheck = check
+    if (this.popup && !this.popup.isDestroyed()) {
+      this.popup.webContents.send('hacbox:trayState', menu)
+    }
+  }
+
   public updateState(snapshot: StateSnapshot): boolean {
     if (!this.acceptSnapshotVersion(snapshot)) {
       return false
     }
     const { settings, status, serverInstanceId, snapshotRevision } = snapshot
-    const menu = buildTrayState(snapshot, this.resolveUpdateNotice(settings))
+    const check = process.platform === 'win32' ? this.sysProxy?.state : undefined
+    const menu = buildTrayState(snapshot, this.resolveUpdateNotice(settings), check)
     this.lastSnapshot = { settings, status, serverInstanceId, snapshotRevision, menu }
     this.onSnapshot(snapshot)
     this.sysProxy?.syncFromSnapshot(snapshot)

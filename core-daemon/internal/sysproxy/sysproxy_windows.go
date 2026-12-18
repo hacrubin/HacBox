@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -23,9 +24,12 @@ const (
 	internetPerConnectionFlags       = 1
 	internetPerConnectionProxyServer = 2
 	internetPerConnectionProxyBypass = 3
+	internetPerConnectionFlagsUI     = 10
 
-	proxyTypeDirect = 0x00000001
-	proxyTypeProxy  = 0x00000002
+	proxyTypeDirect     = 0x00000001
+	proxyTypeProxy      = 0x00000002
+	proxyTypeAutoURL    = 0x00000004
+	proxyTypeAutoDetect = 0x00000008
 )
 
 // Win32 INTERNET_PER_CONNECTION_OPTIONW (16 bytes on amd64/arm64, value offset 8).
@@ -44,11 +48,12 @@ type internetPerConnectionOptionList struct {
 }
 
 var (
-	wininetDLL          = syscall.NewLazyDLL("wininet.dll")
-	procInternetSetOptW = wininetDLL.NewProc("InternetSetOptionW")
+	wininetDLL            = syscall.NewLazyDLL("wininet.dll")
+	procInternetSetOptW   = wininetDLL.NewProc("InternetSetOptionW")
+	procInternetQueryOptW = wininetDLL.NewProc("InternetQueryOptionW")
 
-	mu     sync.Mutex
-	active bool
+	mu           sync.Mutex
+	activeServer string
 )
 
 // Enable configures Windows per-user WinINet proxy using INTERNET_OPTION_PER_CONNECTION_OPTION.
@@ -69,10 +74,10 @@ func Enable(host string, port int, bypass []string, userSID string) error {
 	overrideStr := strings.Join(bypass, ";")
 
 	if strings.TrimSpace(userSID) == "" {
-		if err := setWinINetPerConnectionProxy(true, serverStr, overrideStr); err != nil {
+		if err := setWinINetPerConnectionProxy(proxyTypeDirect|proxyTypeProxy, serverStr, overrideStr); err != nil {
 			return err
 		}
-		active = true
+		activeServer = serverStr
 		return nil
 	}
 
@@ -93,46 +98,107 @@ func Enable(host string, port int, bypass []string, userSID string) error {
 		return err
 	}
 	notifyWinINet()
-	active = true
+	activeServer = serverStr
 	return nil
 }
 
+// Disable releases only the endpoint installed by this core. The legacy
+// --clear-sysproxy helper has no in-process owner and uses Clear instead.
 func Disable(userSID string) error {
 	mu.Lock()
 	defer mu.Unlock()
-
-	if strings.TrimSpace(userSID) == "" {
-		if err := setWinINetPerConnectionProxy(false, "", ""); err != nil {
-			active = false
-			return err
-		}
-		active = false
+	if activeServer == "" {
 		return nil
 	}
+	return clearLocked(userSID, activeServer)
+}
 
-	k, err := registry.OpenKey(registry.USERS, strings.TrimSpace(userSID)+`\`+internetSettingsPath, registry.QUERY_VALUE|registry.SET_VALUE)
-	if err != nil {
-		active = false
-		return err
+func Clear(userSID string) error {
+	mu.Lock()
+	defer mu.Unlock()
+	return clearLocked(userSID, "")
+}
+
+func clearLocked(userSID, owner string) error {
+	if strings.TrimSpace(userSID) == "" {
+		lan, err := readLANProxy()
+		if err != nil {
+			return err
+		}
+		if flags, ok := lan.withoutProxy(owner); ok {
+			if err := setWinINetPerConnectionProxy(flags, "", ""); err != nil {
+				return err
+			}
+		}
+	} else {
+		k, err := registry.OpenKey(registry.USERS, strings.TrimSpace(userSID)+`\`+internetSettingsPath, registry.QUERY_VALUE|registry.SET_VALUE)
+		if err != nil {
+			return err
+		}
+		defer k.Close()
+		if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
+			return err
+		}
+		notifyWinINet()
 	}
-	defer k.Close()
-	_ = k.SetDWordValue("ProxyEnable", 0)
-	notifyWinINet()
-	active = false
+	activeServer = ""
 	return nil
 }
 
 func IsActive() bool {
 	mu.Lock()
 	defer mu.Unlock()
-	return active
+	return activeServer != ""
 }
 
-func setWinINetPerConnectionProxy(enable bool, serverStr, overrideStr string) error {
+type lanProxy struct {
+	flags  uintptr
+	server string
+}
+
+// Only change the default LAN connection. The active VPN can have a different
+// proxy, and clearing our manual endpoint must preserve PAC and auto-detection.
+func (lan lanProxy) withoutProxy(owner string) (uintptr, bool) {
+	if lan.flags&proxyTypeProxy == 0 || (owner != "" && lan.server != owner) {
+		return lan.flags, false
+	}
+	flags := lan.flags &^ proxyTypeProxy
+	if flags == 0 {
+		flags = proxyTypeDirect
+	}
+	return flags, true
+}
+
+func readLANProxy() (lanProxy, error) {
+	options := []internetPerConnectionOption{
+		{dwOption: internetPerConnectionFlagsUI},
+		{dwOption: internetPerConnectionProxyServer},
+	}
+	list := internetPerConnectionOptionList{
+		dwOptionCount: uint32(len(options)),
+		pOptions:      &options[0],
+	}
+	list.dwSize = uint32(unsafe.Sizeof(list))
+	size := list.dwSize
+	ok, _, err := procInternetQueryOptW.Call(0, internetOptionPerConnectionOption,
+		uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&size)))
+	if ok == 0 {
+		return lanProxy{}, fmt.Errorf("query LAN proxy: %w", err)
+	}
+	lan := lanProxy{flags: options[0].value}
+	// The option's value is a Win32 union. WinINet allocates returned strings.
+	if ptr := *(**uint16)(unsafe.Pointer(&options[1].value)); ptr != nil {
+		lan.server = strings.TrimSpace(windows.UTF16PtrToString(ptr))
+		globalFree.Call(uintptr(unsafe.Pointer(ptr)))
+	}
+	return lan, nil
+}
+
+func setWinINetPerConnectionProxy(flags uintptr, serverStr, overrideStr string) error {
 	var options []internetPerConnectionOption
 	var serverUTF16, bypassUTF16 *uint16
 
-	if enable {
+	if flags&proxyTypeProxy != 0 {
 		var err error
 		serverUTF16, err = syscall.UTF16PtrFromString(serverStr)
 		if err != nil {
@@ -143,13 +209,13 @@ func setWinINetPerConnectionProxy(enable bool, serverStr, overrideStr string) er
 			return err
 		}
 		options = []internetPerConnectionOption{
-			{dwOption: internetPerConnectionFlags, value: uintptr(proxyTypeDirect | proxyTypeProxy)},
+			{dwOption: internetPerConnectionFlags, value: flags},
 			{dwOption: internetPerConnectionProxyServer, value: uintptr(unsafe.Pointer(serverUTF16))},
 			{dwOption: internetPerConnectionProxyBypass, value: uintptr(unsafe.Pointer(bypassUTF16))},
 		}
 	} else {
 		options = []internetPerConnectionOption{
-			{dwOption: internetPerConnectionFlags, value: uintptr(proxyTypeDirect)},
+			{dwOption: internetPerConnectionFlags, value: flags},
 		}
 	}
 
@@ -173,7 +239,7 @@ func setWinINetPerConnectionProxy(enable bool, serverStr, overrideStr string) er
 	runtime.KeepAlive(&list)
 
 	if ret == 0 {
-		return fmt.Errorf("InternetSetOptionW(PER_CONNECTION_OPTION) failed (err=%v, optErr=%d)", callErr, list.dwOptionError)
+		return fmt.Errorf("InternetSetOptionW(PER_CONNECTION_OPTION) failed (err=%w, optErr=%d)", callErr, list.dwOptionError)
 	}
 	notifyWinINet()
 	return nil

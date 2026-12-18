@@ -3,6 +3,7 @@ package rpc
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ func init() {
 		isActive: func() bool { return false },
 		enable:   func(string, int, []string, string) error { return nil },
 		disable:  func(string) error { return nil },
+		syncUser: func(context.Context, string, []string, bool) error { return nil },
 	}
 }
 

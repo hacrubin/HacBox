@@ -64,6 +64,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('hacbox:meta', (): DesktopMeta => ({
     appVersion: getAppVersion(),
+    systemProxyCheck: tray.getMenuState()?.status.systemProxyCheck,
     platform: process.platform,
     arch: process.arch,
     dataDir: core.dataDir,

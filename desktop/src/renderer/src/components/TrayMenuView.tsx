@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { resolveStrings } from '@/i18n/strings'
+import { resolveStrings, systemProxyBadge } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { applyPrismTheme } from '@/theme/palettes'
 import { resolveWinBridgeRuntimeState, type OutboundMode } from '@shared/types'
@@ -304,10 +304,16 @@ export const TrayMenuView: React.FC = () => {
                         : '待机'
                       : null
               : null
+          const check = snap?.status.systemProxyCheck
+          const proxyStatusText = key === 'systemProxyEnabled' && checked && running && check && check !== 'OFF'
+            ? systemProxyBadge(strings, snap?.status.systemProxyWaiting, check)
+            : undefined
+          const proxyFailed = proxyStatusText && !snap?.status.systemProxyWaiting && check === 'FAILED'
+          const statusText = proxyStatusText || bridgeStatusText
           const statusColor =
-            bridgeState === 'FAILED'
+            bridgeState === 'FAILED' || proxyFailed
               ? 'var(--hb-red)'
-              : bridgeState === 'WAITING_NETWORK' || bridgeState === 'RECOVERING'
+              : proxyStatusText || bridgeState === 'WAITING_NETWORK' || bridgeState === 'RECOVERING'
                 ? 'var(--hb-amber)'
                 : 'var(--hb-primary)'
           return (
@@ -318,9 +324,9 @@ export const TrayMenuView: React.FC = () => {
               onClick={() => void window.hacbox.trayAction({ type: 'toggleFlag', key })}
             >
               <span style={{ color: checked ? 'var(--hb-text)' : 'var(--hb-text-muted)' }}>{label}</span>
-              {bridgeStatusText ? (
+              {statusText ? (
                 <span className="text-[10.5px] font-medium shrink-0" style={{ color: statusColor }}>
-                  {bridgeStatusText}
+                  {statusText}
                 </span>
               ) : checked ? (
                 <HacIcon glyph="Check" size={13} color="var(--hb-primary)" />

@@ -415,7 +415,33 @@ func (s *Server) recoverCoreLocked() error {
 	if s.recoverCoreLockedFn != nil {
 		return s.recoverCoreLockedFn()
 	}
-	return s.startCoreLocked()
+	// Keep the Windows proxy in place while the mixed listener is recycled.
+	// The desktop or the detached core will check ownership once recovery succeeds.
+	return s.startCoreWithOptionsLocked(nil, startCoreOptions{
+		allowControllerFallback: true,
+		preserveSystemProxy:     runtime.GOOS == "windows",
+	})
+}
+
+// Exhaustion is the only automatic failure path that releases the proxy.
+// Keep it installed through both the immediate and watchdog retry windows.
+func (s *Server) exhaustRecoveryLocked(attempts int, message string) {
+	s.wantRunningAfterRecovery = false
+	s.recoveryOrigSince = 0
+	s.recoveryWantBridge = false
+	s.pendingResume = pendingResumeState{}
+	s.recoveryCycleEpoch = s.powerEpoch
+	s.recoveryCycleActive = false
+	s.recoveryCycleRecovered = false
+	s.recoveryCycleExhausted = true
+	s.recoveryCycleAttempts = attempts
+	s.winBridgeWaiting = false
+	s.winBridgeRecovering = false
+	s.winBridgeFailed = true
+	s.winBridgeFailureMsg = message
+	if runtime.GOOS == "windows" && s.state == model.StateStopped && s.activeSysProxy && s.store != nil {
+		go s.restoreBackgroundProxy(s.runtimeGen, s.powerEpoch, true)
+	}
 }
 
 func (s *Server) isRecoveryTargetLocked() bool {
@@ -487,6 +513,7 @@ func (s *Server) HandlePowerEvent(event, source string) {
 	case "suspend", "sleep":
 		// Strict lock order: opMu -> powerMu.
 		s.opMu.Lock()
+		s.cancelBackgroundProxy()
 		s.powerEpoch++
 		epoch := s.powerEpoch
 		s.deviceSuspended = true
@@ -570,6 +597,7 @@ func (s *Server) HandlePowerEvent(event, source string) {
 			s.logDiagnostic(4, fmt.Sprintf("[power] debounced wake (ev=%s, source=%s, epoch=%d, reason=%s)", ev, source, activeEpoch, reason))
 			return
 		}
+		s.cancelBackgroundProxy()
 		s.deviceSuspended = false
 		s.powerEpoch = candidateEpoch
 		// Capture whether a recovery target actually existed at wake acceptance time along with
@@ -659,6 +687,8 @@ func (s *Server) recoverAfterResumeTarget(
 			s.winBridgeRecovering = false
 			s.winBridgeFailed = false
 			s.winBridgeFailureMsg = "waiting for network route after wake"
+		}
+		if wantBridge || (runtime.GOOS == "windows" && s.activeSysProxy) {
 			statusSnap = s.commitStatusLocked()
 			broadcastStatus = true
 		}
@@ -755,20 +785,7 @@ func (s *Server) finalizeAbortedRecovery(
 	if s.runtimeGen == activeGen && s.powerEpoch == expectedPowerEpoch {
 		if requeuePending && !s.deviceSuspended && s.isRecoveryTargetLocked() {
 			if attemptsUsed >= recoveryMaxTotalAttempts {
-				// Global attempt budget for this recovery episode is exhausted; do not requeue.
-				s.wantRunningAfterRecovery = false
-				s.recoveryOrigSince = 0
-				s.recoveryWantBridge = false
-				s.pendingResume = pendingResumeState{}
-				if s.recoveryCycleEpoch == expectedPowerEpoch {
-					s.recoveryCycleActive = false
-					s.recoveryCycleExhausted = true
-					s.recoveryCycleAttempts = attemptsUsed
-				}
-				s.winBridgeWaiting = false
-				s.winBridgeRecovering = false
-				s.winBridgeFailed = true
-				s.winBridgeFailureMsg = waitMsg
+				s.exhaustRecoveryLocked(attemptsUsed, waitMsg)
 				status = s.commitStatusLocked()
 				shouldBroadcast = true
 			} else {
@@ -1027,6 +1044,7 @@ func (s *Server) executeControlledRecoveryWithBudget(
 
 			// Only emit event/networkResumed if this recovered generation is still alive and healthy.
 			s.opMu.Lock()
+			restoreProxy := runtime.GOOS == "windows" && s.activeSysProxy && s.store != nil
 			stillHealthy := s.state == model.StateRunning &&
 				s.runtimeGen == activeGen &&
 				!s.deviceSuspended &&
@@ -1035,6 +1053,9 @@ func (s *Server) executeControlledRecoveryWithBudget(
 				!s.winBridgeRecovering &&
 				(!s.activeWinBridge || s.isWinBridgeActive() || s.isWinBridgeStandby())
 			s.opMu.Unlock()
+			if restoreProxy {
+				go s.restoreBackgroundProxy(activeGen, expectedPowerEpoch, false)
+			}
 			if stillHealthy {
 				s.broadcast("event/networkResumed", map[string]any{
 					"source":      source,
@@ -1047,21 +1068,7 @@ func (s *Server) executeControlledRecoveryWithBudget(
 		// Exhaust budget immediately once total actual start attempts hit the hard cap, even if
 		// previous rounds were interrupted by route flaps before attempt 2.
 		if attemptsUsed >= recoveryMaxTotalAttempts {
-			s.wantRunningAfterRecovery = false
-			s.recoveryOrigSince = 0
-			s.recoveryWantBridge = false
-			s.pendingResume = pendingResumeState{}
-			if s.powerEpoch == expectedPowerEpoch {
-				s.recoveryCycleEpoch = expectedPowerEpoch
-				s.recoveryCycleActive = false
-				s.recoveryCycleRecovered = false
-				s.recoveryCycleExhausted = true
-				s.recoveryCycleAttempts = attemptsUsed
-			}
-			s.winBridgeWaiting = false
-			s.winBridgeRecovering = false
-			s.winBridgeFailed = true
-			s.winBridgeFailureMsg = lastErr.Error()
+			s.exhaustRecoveryLocked(attemptsUsed, lastErr.Error())
 			status := s.commitStatusLocked()
 			s.opMu.Unlock()
 
@@ -1099,21 +1106,7 @@ func (s *Server) executeControlledRecoveryWithBudget(
 				s.winBridgeFailed = false
 				s.winBridgeFailureMsg = fmt.Sprintf("retry scheduled in %v after error: %v", nextDelay, lastErr)
 			} else {
-				s.wantRunningAfterRecovery = false
-				s.recoveryOrigSince = 0
-				s.recoveryWantBridge = false
-				s.pendingResume = pendingResumeState{}
-				if s.powerEpoch == expectedPowerEpoch {
-					s.recoveryCycleEpoch = expectedPowerEpoch
-					s.recoveryCycleActive = false
-					s.recoveryCycleRecovered = false
-					s.recoveryCycleExhausted = true
-					s.recoveryCycleAttempts = attemptsUsed
-				}
-				s.winBridgeWaiting = false
-				s.winBridgeRecovering = false
-				s.winBridgeFailed = true
-				s.winBridgeFailureMsg = lastErr.Error()
+				s.exhaustRecoveryLocked(attemptsUsed, lastErr.Error())
 			}
 		} else {
 			// Preserve wantRunningAfterRecovery across attempt-2 backoff and any intervening suspend.

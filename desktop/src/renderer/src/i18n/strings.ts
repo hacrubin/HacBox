@@ -1,4 +1,4 @@
-import type { AppLanguage } from '@shared/types'
+import type { AppLanguage, SystemProxyCheck } from '@shared/types'
 
 export interface DesktopStrings {
   // Navigation
@@ -31,6 +31,9 @@ export interface DesktopStrings {
   winBridgeShort: string
   winBridgeReadyTag: string
   winBridgeMissingTag: string
+  proxyCheckingTag: string
+  proxyExternalTag: string
+  proxyFailedTag: string
   winBridgeWaitingTag: string
   winBridgeRecoveringTag: string
   winBridgeFailedTag: string
@@ -665,6 +668,9 @@ const ZH_CN: DesktopStrings = {
   winBridgeShort: '透明代理',
   winBridgeReadyTag: 'WinDivert 就绪',
   winBridgeMissingTag: '缺少驱动',
+  proxyCheckingTag: '校验中',
+  proxyExternalTag: '已被接管',
+  proxyFailedTag: '未生效',
   winBridgeWaitingTag: '等待网络',
   winBridgeRecoveringTag: '恢复中',
   winBridgeFailedTag: '已失效',
@@ -1428,6 +1434,9 @@ const ZH_TW: DesktopStrings = {
   winBridgeShort: '透明代理',
   winBridgeReadyTag: 'WinDivert 就緒',
   winBridgeMissingTag: '缺少驅動',
+  proxyCheckingTag: '驗證中',
+  proxyExternalTag: '已被接管',
+  proxyFailedTag: '未生效',
   winBridgeWaitingTag: '等待網路',
   winBridgeRecoveringTag: '恢復中',
   winBridgeFailedTag: '已失效',
@@ -1526,6 +1535,9 @@ const EN: DesktopStrings = {
   winBridgeShort: 'App Bridge',
   winBridgeReadyTag: 'WinDivert Ready',
   winBridgeMissingTag: 'Driver Missing',
+  proxyCheckingTag: 'Checking',
+  proxyExternalTag: 'Overridden',
+  proxyFailedTag: 'Inactive',
   winBridgeWaitingTag: 'Waiting Net',
   winBridgeRecoveringTag: 'Recovering',
   winBridgeFailedTag: 'Inactive',
@@ -2100,6 +2112,13 @@ const EN: DesktopStrings = {
   tailscaleSignOutHint: 'This device will leave the tailnet and clear any local auth key. You will need to sign in again.',
   tailscaleSignOutDone: 'Signed out of Tailscale',
   tailscaleOutboundLabel: 'Tailscale'
+}
+
+export function systemProxyBadge(strings: DesktopStrings, waiting?: boolean, check?: SystemProxyCheck): string | undefined {
+  if (waiting) return strings.winBridgeWaitingTag
+  if (check === 'EXTERNAL') return strings.proxyExternalTag
+  if (check === 'FAILED') return strings.proxyFailedTag
+  if (check === 'CHECKING') return strings.proxyCheckingTag
 }
 
 export function resolveStrings(lang: AppLanguage): DesktopStrings {

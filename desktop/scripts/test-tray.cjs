@@ -116,6 +116,39 @@ async function run() {
   assert.equal(large.profiles.length, 12)
   assert.equal(large.activeProfile.id, 14)
 
+  // The switch reflects user intent. The live check belongs to the Windows session.
+  const connected = { settings: { ...settings, systemProxyEnabled: true }, status: { state: 'RUNNING' } }
+  for (const [check, waiting, expected] of [
+    ['CHECKING', false, 'Checking'],
+    [undefined, false, ''],
+    ['FAILED', false, 'Inactive'],
+    ['OFF', false, ''],
+    ['EXTERNAL', false, 'Overridden'],
+    ['ACTIVE', true, 'Waiting Net'],
+    ['ACTIVE', false, '']
+  ]) {
+    connected.status.systemProxyWaiting = waiting
+    // Hidden Chromium windows can throttle requestAnimationFrame to 1 Hz.
+    // Each case changes the label, so wait for that DOM update directly.
+    const expectedLabel = 'System Proxy' + expected
+    win.webContents.send('hacbox:trayState', buildTrayState(connected, null, check))
+    const label = await win.webContents.executeJavaScript(`
+      new Promise((resolve) => {
+        const read = () => {
+          const button = Array.from(document.querySelectorAll('button')).find(el => el.textContent.includes('System Proxy'))
+          if (button?.textContent === ${JSON.stringify(expectedLabel)}) {
+            observer.disconnect()
+            resolve(button.textContent)
+          }
+        }
+        const observer = new MutationObserver(read)
+        observer.observe(document.body, { subtree: true, childList: true, characterData: true })
+        read()
+      })
+    `)
+    assert.equal(label, expectedLabel)
+  }
+
   // Update available notice renders in the tray popup and triggers openUpdates on click.
   const withUpdate = buildTrayState({ settings, status, profiles }, { version: '0.2.9', ready: false })
   assert.equal(withUpdate.updateAvailable.version, '0.2.9')

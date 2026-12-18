@@ -1,6 +1,6 @@
 import { execFile, execFileSync, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import type { RoutingRule, StateSnapshot } from '../shared/types'
+import type { RoutingRule, StateSnapshot, SystemProxyCheck } from '../shared/types'
 
 function resolveActiveScopedRules(snap: StateSnapshot): RoutingRule[] {
   const all = snap.rules || []
@@ -176,6 +176,26 @@ function extractDirectBypassArg(snap: StateSnapshot): string {
   return out.join(';')
 }
 
+const VERIFY_DELAY_MS = 2500
+const RETRY_DELAYS_MS = [1000, 3000]
+const PROXY_CHANGED = 3 // sysproxy.ProxyChangedExitCode
+
+interface ProxyTarget {
+  target: string | null
+  bypass: string
+  key: string | null
+}
+
+function proxyTarget(snap: StateSnapshot): ProxyTarget {
+  const { settings, status } = snap
+  if (status.state !== 'RUNNING' || !settings.systemProxyEnabled || settings.mixedPort <= 0) {
+    return { target: null, bypass: '', key: null }
+  }
+  const target = `127.0.0.1:${settings.mixedPort}`
+  const bypass = extractDirectBypassArg(snap)
+  return { target, bypass, key: `${target}|${bypass}` }
+}
+
 /**
  * Manages Windows per-user WinINet system proxy from Electron Main (the interactive
  * desktop user session) so Connections\DefaultConnectionSettings and WM_SETTINGCHANGE
@@ -183,161 +203,177 @@ function extractDirectBypassArg(snap: StateSnapshot): string {
  * when hacbox-core runs in Session 0 as LocalSystem Windows Service.
  */
 export class UserSessionSysProxy {
-  private lastKey: string | null = null
-  private confirmedKey: string | null = null
-  private hasConfirmed = false
-  private ownedProxy = false
-  private appliedOnce = false
+  private desired?: ProxyTarget
+  private beforeRestart?: ProxyTarget
+  private check: SystemProxyCheck = 'OFF'
+  private ownedTarget: string | null = null
+  private inflightTarget: string | null = null
   private shuttingDown = false
-  private inflightSet = false
   private activeChild: ChildProcess | null = null
+  private timer?: ReturnType<typeof setTimeout>
   private queue: Promise<void> = Promise.resolve()
 
-  constructor(private readonly getCoreBinaryPath: () => string) {}
+  constructor(
+    private readonly getCoreBinaryPath: () => string,
+    private readonly onCheck?: (check: SystemProxyCheck) => void
+  ) {}
+
+  public get state(): SystemProxyCheck {
+    return this.check
+  }
+
+  private report(check: SystemProxyCheck): void {
+    if (this.check === check || this.shuttingDown) return
+    this.check = check
+    this.onCheck?.(check)
+  }
 
   public syncFromSnapshot(snap: StateSnapshot): void {
-    if (process.platform !== 'win32' || this.shuttingDown) return
-
-    const wantEnable =
-      snap.status.state === 'RUNNING' &&
-      Boolean(snap.settings.systemProxyEnabled) &&
-      snap.settings.mixedPort > 0
-
-    const target = wantEnable ? `127.0.0.1:${snap.settings.mixedPort}` : null
-    const extraBypass = wantEnable ? extractDirectBypassArg(snap) : ''
-    const key = target ? `${target}|${extraBypass}` : null
-    if (!this.appliedOnce && !this.ownedProxy && key === null) {
-      // Do not disturb existing OS proxy on cold startup while HacBox core is stopped
-      this.appliedOnce = true
-      this.confirmedKey = null
-      this.hasConfirmed = true
-      return
-    }
-    this.appliedOnce = true
-
-    this.queue = this.queue
-      .then(async () => {
-        if (this.shuttingDown) {
-          return
-        }
-        // Deduplicate only against an actually confirmed OS state so a failed set/clear
-        // helper call is retried on the next snapshot or forceResync.
-        if (this.hasConfirmed && key === this.confirmedKey) {
-          return
-        }
-        if (key === null && !this.ownedProxy) {
-          this.confirmedKey = null
-          this.hasConfirmed = true
-          this.lastKey = null
-          return
-        }
-        try {
-          await this.applyAsync(target, extraBypass)
-          if (this.shuttingDown) {
-            return
-          }
-          this.confirmedKey = key
-          this.hasConfirmed = true
-          this.lastKey = key
-          this.ownedProxy = key !== null
-        } catch {
-          // Keep confirmedKey/ownedProxy unchanged so subsequent syncs or forceResync retry.
-        }
-      })
-      .catch(() => undefined)
+    this.syncSnapshot(snap, false)
   }
 
   public forceResync(snap: StateSnapshot): void {
-    if (process.platform !== 'win32' || this.shuttingDown) return
-    // Force re-application without erasing ownedProxy, so a previously failed clear still retries.
-    this.hasConfirmed = false
-    this.syncFromSnapshot(snap)
+    this.syncSnapshot(snap, true)
   }
 
-  public async readyForBackground(snapshot: StateSnapshot): Promise<boolean> {
+  private syncSnapshot(snap: StateSnapshot, force: boolean): void {
+    if (process.platform !== 'win32' || this.shuttingDown) return
+    const { settings, status } = snap
+    const previous = this.desired ?? this.beforeRestart
+    // A failed attempt can briefly report STOPPED while the wake retry is pending.
+    // Retire the old work without releasing the proxy or forgetting its owner.
+    if (settings.systemProxyEnabled && (
+      status.state === 'STARTING' || (status.state === 'STOPPED' && status.systemProxyWaiting)
+    )) {
+      this.cancelPending()
+      this.beforeRestart = previous
+      return
+    }
+
+    const next = proxyTarget(snap)
+    if (!force && this.desired?.key === next.key) return
+    // An explicit enable or port change may replace the current proxy. Reattaching
+    // to an existing core and changing only bypass rules require an ownership check.
+    const restore = force || !previous || previous.target === next.target
+    this.cancelPending()
+    this.desired = next
+    this.report(next.target ? 'CHECKING' : 'OFF')
+    this.enqueue(next, restore, 0, restore && next.target !== null)
+  }
+
+  public cancelPending(): void {
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = undefined
+    this.desired = undefined
+    this.beforeRestart = undefined
+  }
+
+  private enqueue(next: ProxyTarget, restore: boolean, attempt: number, verify: boolean): void {
+    // A newer wake owns its own check, even if an older helper finishes with the same key.
+    this.queue = this.queue.then(async () => {
+      if (this.shuttingDown || next !== this.desired) return
+      const { target, bypass } = next
+      const endpoint = target || this.ownedTarget
+      if (!endpoint) return
+
+      try {
+        await this.applyAsync(endpoint, bypass, restore, !target)
+        this.ownedTarget = target
+      } catch (err) {
+        if ((err as { code?: number }).code === PROXY_CHANGED) {
+          // PAC and a manual proxy can coexist. The guarded clear will remove
+          // only our own LAN endpoint, leaving any automatic settings intact.
+          this.ownedTarget = target
+          if (next === this.desired && target) this.report('EXTERNAL')
+          return
+        }
+        // A timeout may follow a successful write. Cleanup still checks the
+        // endpoint in WinINet before touching it.
+        if (target && !this.ownedTarget) this.ownedTarget = target
+        if (next !== this.desired || this.shuttingDown) return
+        if (attempt < RETRY_DELAYS_MS.length) {
+          this.schedule(next, RETRY_DELAYS_MS[attempt], attempt + 1, verify)
+        } else {
+          console.warn('[sysproxy] failed to synchronize Windows proxy after retries')
+          this.report('FAILED')
+        }
+        return
+      }
+
+      if (next !== this.desired || this.shuttingDown) return
+      this.report(target ? 'ACTIVE' : 'OFF')
+      // Network profiles can settle after the resume notification. Check once more
+      // without retaining the full snapshot or polling throughout the session.
+      if (verify) this.schedule(next, VERIFY_DELAY_MS, 0, false)
+    })
+  }
+
+  private schedule(next: ProxyTarget, delay: number, attempt: number, verify: boolean): void {
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      this.enqueue(next, true, attempt, verify)
+    }, delay)
+  }
+
+  public async readyForBackground(snap: StateSnapshot): Promise<boolean> {
     if (process.platform !== 'win32') return true
+    const next = this.desired
+    const expected = proxyTarget(snap)
+    if (!next || next.key !== expected.key) return false
     await this.queue
-    if (this.shuttingDown || this.activeChild || !this.hasConfirmed) return false
-    const expected = snapshot.settings.systemProxyEnabled
-      ? `127.0.0.1:${snapshot.settings.mixedPort}|${extractDirectBypassArg(snapshot)}`
-      : null
-    return this.confirmedKey === expected
+    if (this.shuttingDown || next !== this.desired || this.timer || this.check === 'EXTERNAL') return false
+    if (next.target) {
+      // The last successful write may predate a Windows network change.
+      this.enqueue(next, true, 0, false)
+      await this.queue
+    }
+    return !this.shuttingDown && next === this.desired && !this.timer && this.check === (next.target ? 'ACTIVE' : 'OFF')
   }
 
   public clearSync(): void {
     if (process.platform !== 'win32') return
     this.shuttingDown = true
+    this.cancelPending()
     if (this.activeChild) {
       try {
         this.activeChild.kill()
       } catch {
-        // ignore if helper already exited
+        // The helper may already have exited.
       }
       this.activeChild = null
     }
-    if (!this.ownedProxy && this.lastKey === null && !this.inflightSet) return
+    const pending = this.inflightTarget
+    if (pending) this.clearOwned(pending)
+    if (this.ownedTarget && this.ownedTarget !== pending) this.clearOwned(this.ownedTarget)
+  }
+
+  private clearOwned(owner: string): void {
     const bin = this.getCoreBinaryPath()
     if (!existsSync(bin)) return
     try {
-      execFileSync(bin, ['--clear-sysproxy'], { windowsHide: true, timeout: 3000 })
-      this.lastKey = null
-      this.confirmedKey = null
-      this.hasConfirmed = true
-      this.ownedProxy = false
+      execFileSync(bin, ['--clear-sysproxy', '--sync-sysproxy', owner], { windowsHide: true, timeout: 3000 })
+      if (this.ownedTarget === owner) this.ownedTarget = null
     } catch {
-      // ignore during app shutdown
+      // Another application may have taken ownership before shutdown.
     }
   }
 
-  private applyAsync(target: string | null, extraBypass: string): Promise<void> {
-    if (this.shuttingDown && target !== null) {
-      return Promise.reject(new Error('sysproxy shutting down'))
-    }
+  private applyAsync(endpoint: string, bypass: string, restore: boolean, clear: boolean): Promise<void> {
     const bin = this.getCoreBinaryPath()
-    if (!existsSync(bin)) {
-      return Promise.reject(new Error(`hacbox-core binary not found at ${bin}`))
-    }
-    const args = target
-      ? extraBypass
-        ? ['--set-sysproxy', target, '--sysproxy-bypass', extraBypass]
-        : ['--set-sysproxy', target]
-      : ['--clear-sysproxy']
-    if (target !== null) {
-      this.inflightSet = true
-    }
+    if (!existsSync(bin)) return Promise.reject(new Error('hacbox-core binary not found'))
+    const args = clear
+      ? ['--clear-sysproxy', '--sync-sysproxy', endpoint]
+      : [restore ? '--sync-sysproxy' : '--set-sysproxy', endpoint]
+    if (bypass) args.push('--sysproxy-bypass', bypass)
+    this.inflightTarget = clear ? null : endpoint
     return new Promise((resolve, reject) => {
-      let child: ChildProcess | null = null
-      let settled = false
-      child =
-        execFile(bin, args, { windowsHide: true, timeout: 4000 }, (err) => {
-          settled = true
-          if (child && this.activeChild === child) {
-            this.activeChild = null
-          }
-          if (target !== null) {
-            this.inflightSet = false
-          }
-          if (err) {
-            console.warn('[sysproxy] failed to apply', args.join(' '), err.message)
-            reject(err)
-            return
-          }
-          if (target !== null && this.shuttingDown) {
-            // An in-flight --set-sysproxy completed after clearSync() ran during shutdown;
-            // immediately clear again so OS proxy is never left pointing at a dead local port.
-            try {
-              execFileSync(bin, ['--clear-sysproxy'], { windowsHide: true, timeout: 3000 })
-            } catch {
-              // ignore during shutdown
-            }
-            reject(new Error('sysproxy cleared during shutdown'))
-            return
-          }
-          resolve()
-        }) ?? null
-      if (!settled) {
-        this.activeChild = child
-      }
+      this.activeChild = execFile(bin, args, { windowsHide: true, timeout: 4000 }, (err) => {
+        this.activeChild = null
+        this.inflightTarget = null
+        if (!err && !clear && this.shuttingDown) this.clearOwned(endpoint)
+        if (err) reject(err)
+        else resolve()
+      })
     })
   }
 }

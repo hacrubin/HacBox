@@ -543,6 +543,7 @@ type CoreStatus struct {
 	ActiveProfileName    string         `json:"activeProfileName"`
 	ConnectedSinceMs     int64          `json:"connectedSinceMs"`
 	SystemProxyActive    bool           `json:"systemProxyActive"`
+	SystemProxyWaiting   bool           `json:"systemProxyWaiting,omitempty"`
 	TunActive            bool           `json:"tunActive"`
 	WinBridgeActive      bool           `json:"winBridgeActive"`
 	WinBridgeState       WinBridgeState `json:"winBridgeState"`

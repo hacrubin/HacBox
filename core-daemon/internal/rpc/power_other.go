@@ -4,6 +4,9 @@ package rpc
 
 import "net"
 
+func (*Server) restoreBackgroundProxy(_, _ uint64, _ bool) {}
+func (*Server) clearDetachedProxyOnShutdown()              {}
+
 func probePlatformNetwork() networkReadiness {
 	ifaces, err := net.Interfaces()
 	if err != nil {

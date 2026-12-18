@@ -120,6 +120,7 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = []) {
     './sysproxy': {
       UserSessionSysProxy: class {
         clearSync() {}
+        cancelPending() {}
         syncFromSnapshot() {}
         forceResync() { events.push('resync') }
         async readyForBackground() { return true }
@@ -392,7 +393,7 @@ test('a pushed snapshot completes a pending network resync exactly once', async 
   assert.deepEqual(events, ['resync', 'destroy', 'exit'])
 })
 
-test('disconnect retires the previous transport and ignores its late reply', async () => {
+test('reconnect checks the proxy once and ignores a late reply from the previous transport', async () => {
   const { advance, core, emit, events, snapshot } = await fixture()
   let release
   core.read = () => new Promise((resolve) => { release = resolve })
@@ -403,7 +404,7 @@ test('disconnect retires the previous transport and ignores its late reply', asy
   release(snapshot('STOPPED', 3))
   await flush()
   await advance(60000)
-  assert.deepEqual(events, ['destroy', 'exit'])
+  assert.deepEqual(events, ['resync', 'destroy', 'exit'])
 })
 
 test('package work blocks both window release and the final core handoff', async () => {

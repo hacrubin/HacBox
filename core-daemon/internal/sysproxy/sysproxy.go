@@ -1,12 +1,65 @@
 package sysproxy
 
 import (
+	"errors"
+	"fmt"
 	"strings"
+	"syscall"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
 
 const maxCustomBypassEntries = 64
+
+// Cross-session helpers cannot inherit stderr. Return only the failure class
+// or a Win32 error number, never command-line arguments or bypass domains.
+const (
+	ProxyChangedExitCode = 3
+	proxyUnavailableExit = 4
+	proxyNotAppliedExit  = 5
+	win32ExitBase        = 1 << 16
+)
+
+var (
+	ErrProxyChanged     = errors.New("another proxy configuration is active")
+	errProxyUnavailable = errors.New("local proxy listener is unavailable")
+	errProxyNotApplied  = errors.New("system proxy did not take effect after wake")
+)
+
+func HelperExitCode(err error) int {
+	var errno syscall.Errno
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, ErrProxyChanged):
+		return ProxyChangedExitCode
+	case errors.Is(err, errProxyUnavailable):
+		return proxyUnavailableExit
+	case errors.Is(err, errProxyNotApplied):
+		return proxyNotAppliedExit
+	case errors.As(err, &errno) && errno > 0 && errno < win32ExitBase:
+		return win32ExitBase + int(errno)
+	default:
+		return 1
+	}
+}
+
+func HelperError(code uint32) error {
+	switch code {
+	case 0:
+		return nil
+	case ProxyChangedExitCode:
+		return ErrProxyChanged
+	case proxyUnavailableExit:
+		return errProxyUnavailable
+	case proxyNotAppliedExit:
+		return errProxyNotApplied
+	}
+	if code > win32ExitBase && code < 2*win32ExitBase {
+		return fmt.Errorf("proxy helper Win32 error %d: %w", code-win32ExitBase, syscall.Errno(code-win32ExitBase))
+	}
+	return fmt.Errorf("desktop proxy helper exited with code %d", code)
+}
 
 var DefaultBypassDomains = []string{
 	"*jd.com",

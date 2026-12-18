@@ -91,7 +91,11 @@ if (!gotLock) {
 }
 
 const core = new CoreClient()
-const sysProxy = new UserSessionSysProxy(() => core.coreBinaryPath)
+const sysProxy = new UserSessionSysProxy(
+  () => core.coreBinaryPath,
+  (check) => tray.updateSystemProxyCheck(check)
+)
+
 function clearProxyRetryTimer(): void {
   if (proxyRetryUpdateTimer) {
     clearTimeout(proxyRetryUpdateTimer)
@@ -546,6 +550,7 @@ app.whenReady().then(async () => {
     if (isQuitting) return
     if (ev.method === 'event/coreDisconnected') {
       finishSnapshotRefresh()
+      sysProxy.cancelPending()
       tray.resetSnapshotGuard()
       dashboardStatusGuard.reset()
       liveNativeDashboardPort = 0
@@ -564,7 +569,8 @@ app.whenReady().then(async () => {
       tray.updateState(snap)
     }
     if (ev.method === 'event/coreState' || ev.method === 'event/networkResumed' || ev.method === 'event/coreReconnected') {
-      refreshCoreSnapshot(ev.method === 'event/networkResumed')
+      // A transport gap can swallow the final networkResumed notification.
+      refreshCoreSnapshot(ev.method !== 'event/coreState')
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
       // Keep the renderer asleep while hidden to tray by skipping high-frequency telemetry ticks;
@@ -588,6 +594,7 @@ app.whenReady().then(async () => {
         try {
           await core.reconnect()
         } catch {
+          refreshCoreSnapshot(true)
           return
         }
       }
