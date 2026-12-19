@@ -1,4 +1,4 @@
-name: Desktop Release (Windows MSI & macOS DMG)
+name: Desktop Release (Windows & Linux)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing git tag to release (e.g. v0.2.8)'
+        description: 'Existing git tag to release (e.g. v0.3.0)'
         required: true
         type: string
       ref:
@@ -24,20 +24,14 @@ on:
           - auto
           - all
           - windows
-          - macos
-      mac_runner:
-        description: 'GitHub-hosted macOS runner image to try'
-        required: false
-        default: 'macos-26'
-        type: choice
-        options:
-          - macos-26
-          - macos-26-intel
-          - macos-15
-          - macos-15-intel
+          - linux
 
 permissions:
   contents: write
+
+# macOS release builds are currently retired while macOS is unmaintained.
+# Clean extension seams remain in desktop/crates/hacbox-platform/src/macos/ and
+# core-daemon/*_other.go so macOS jobs can be re-enabled in the future.
 
 jobs:
   plan-desktop:
@@ -45,8 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run_win: ${{ steps.plan.outputs.run_win }}
-      run_mac: ${{ steps.plan.outputs.run_mac }}
-      mac_runner: ${{ steps.plan.outputs.mac_runner }}
+      run_linux: ${{ steps.plan.outputs.run_linux }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,40 +52,42 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG="${{ inputs.tag }}"
             PLAT="${{ inputs.platform }}"
-            MAC_RUNNER="${{ inputs.mac_runner }}"
           else
             TAG="${GITHUB_REF_NAME}"
             PLAT="auto"
-            MAC_RUNNER="macos-26"
           fi
-          MAC_RUNNER="${MAC_RUNNER:-macos-26}"
-          # macOS is no longer maintained by default; only build macOS when explicitly requested.
           RUN_WIN="true"
-          RUN_MAC="false"
+          RUN_LINUX="true"
           if [[ "${PLAT}" == "all" ]]; then
-            RUN_MAC="true"
+            RUN_WIN="true"
+            RUN_LINUX="true"
           elif [[ "${PLAT}" == "windows" ]]; then
-            RUN_MAC="false"
-          elif [[ "${PLAT}" == "macos" ]]; then
+            RUN_WIN="true"
+            RUN_LINUX="false"
+          elif [[ "${PLAT}" == "linux" ]]; then
             RUN_WIN="false"
-            RUN_MAC="true"
+            RUN_LINUX="true"
           elif [[ "${PLAT}" == "auto" && -f "release-notes/${TAG}.platforms" ]]; then
             HINT="$(tr '[:upper:]' '[:lower:]' < "release-notes/${TAG}.platforms" | tr '\r\n' ' ')"
             if [[ -n "${HINT// /}" ]]; then
-              if printf '%s\n' "${HINT}" | grep -Eiq '(^|[^a-z])(win|windows|win32)([^a-z]|$)'; then
+              if printf '%s\n' "${HINT}" | grep -Eiq '(^|[^a-z])(win|windows|win32|desktop|all)([^a-z]|$)'; then
                 RUN_WIN="true"
               else
                 RUN_WIN="false"
               fi
+              if printf '%s\n' "${HINT}" | grep -Eiq '(^|[^a-z])(linux|appimage|deb|desktop|all)([^a-z]|$)'; then
+                RUN_LINUX="true"
+              else
+                RUN_LINUX="false"
+              fi
             fi
           fi
           echo "run_win=${RUN_WIN}" >> "${GITHUB_OUTPUT}"
-          echo "run_mac=${RUN_MAC}" >> "${GITHUB_OUTPUT}"
-          echo "mac_runner=${MAC_RUNNER}" >> "${GITHUB_OUTPUT}"
-          echo "Desktop release targets for ${TAG} (mode=${PLAT}): windows=${RUN_WIN} macos=${RUN_MAC} (mac_runner=${MAC_RUNNER})"
+          echo "run_linux=${RUN_LINUX}" >> "${GITHUB_OUTPUT}"
+          echo "Desktop release targets for ${TAG} (mode=${PLAT}): windows=${RUN_WIN} linux=${RUN_LINUX}"
 
   build-windows:
-    name: Build Windows (x64)
+    name: Build Windows (x64 Rust/Rune)
     needs: plan-desktop
     if: needs.plan-desktop.outputs.run_win == 'true'
     runs-on: windows-latest
@@ -138,12 +133,28 @@ jobs:
           go-version: '1.26.x'
           cache-dependency-path: core-daemon/go.sum
 
-      - name: Set up Node.js 22
+      - name: Set up Rust 1.99.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry, git checkouts & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-release-${{ runner.os }}-
+
+      - name: Set up Node.js 22 (dashboard fetcher)
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: desktop/package-lock.json
 
       - name: Run Go core-shared & core-daemon tests
         shell: bash
@@ -151,57 +162,106 @@ jobs:
           (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale" ./...)
           (cd core-daemon && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale" ./...)
 
-      - name: Install desktop dependencies & stamp package version
+      - name: Stamp workspace Cargo.toml version & verify Rust workspace
         working-directory: desktop
         shell: bash
+        env:
+          HACBOX_APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          npm install --no-audit --no-fund
-          node -e "const fs=require('node:fs'); const [pkgVer, dispVer]=process.argv.slice(1); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.version=pkgVer; if (dispVer) p.displayVersion=dispVer; else delete p.displayVersion; fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');" "${{ steps.ver.outputs.pkg_version }}" "${{ steps.ver.outputs.display_version }}"
+          if [[ ! -f build/tray-idle.png || ! -f build/icons/256x256.png ]]; then
+            node scripts/generate-icons.mjs
+          fi
+          node - "${{ steps.ver.outputs.pkg_version }}" <<'EOF'
+          const fs = require('node:fs');
+          const ver = process.argv[2];
+          const orig = fs.readFileSync('Cargo.toml', 'utf8');
+          const next = orig.replace(/(\[workspace\.package\][\s\S]*?^version\s*=\s*")[^"]+(")/m, `$1${ver}$2`);
+          if (next === orig && !orig.includes(`version = "${ver}"`)) {
+            throw new Error(`Failed to locate [workspace.package] version in Cargo.toml`);
+          }
+          if (next !== orig) fs.writeFileSync('Cargo.toml', next, 'utf8');
+          EOF
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Fetch bundled sing-box dashboard
         uses: ./.github/actions/sing-box-dashboard
         with:
           dest: desktop/resources/sb-dashboard
 
-      - name: Generate icons, typecheck & build Electron bundle
-        working-directory: desktop
-        run: |
-          npm run build:icons
-          npm run typecheck
-          npm run build
-
-      - name: Compile core & package Windows (x64 MSI+ZIP)
-        working-directory: desktop
+      - name: Build Go core-daemon, Rust Rune desktop & package Windows ZIP
         shell: bash
         env:
-          HACBOX_TARGET_OS: windows
-          HACBOX_TARGET_ARCH: amd64
-          # Optional signing hooks (left empty = unsigned release)
-          CSC_LINK: ${{ secrets.DESKTOP_CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.DESKTOP_CSC_KEY_PASSWORD }}
+          SING_BOX_VER: ${{ steps.ver.outputs.sing_box_version }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          HACBOX_APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          npm run build:core
-          test -s resources/bin/hacbox-core.exe
-          test -s resources/bin/WinDivert.dll
-          test -s resources/bin/WinDivert64.sys
-          test -s resources/bin/WinDivert-LICENSE.txt
-          EB_ARGS=(--win msi zip --x64 --publish never)
-          if [[ -n "${{ steps.ver.outputs.display_version }}" ]]; then
-            EB_ARGS+=(
-              "-c.buildNumber=${{ steps.ver.outputs.build_number }}"
-              "-c.buildVersion=${{ steps.ver.outputs.display_version }}"
-              '-c.win.artifactName=HacBox-v${{ steps.ver.outputs.display_version }}-win-${arch}.${ext}'
-            )
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
+          LDFLAGS="-s -w -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsmlkem=0 -X github.com/sagernet/sing-box/constant.Version=${SING_BOX_VER}"
+          REPO_WIN="$(pwd -W)"
+          CORE_OUT="${REPO_WIN}/desktop/resources/bin/hacbox-core.exe"
+          mkdir -p desktop/resources/bin desktop/dist
+
+          # Build hacbox-core.exe (also serves as the native zero-UAC Windows updater when copied to hacbox-updater.exe).
+          (
+            cd core-daemon
+            env -u GOOS -u GOARCH \
+              HACBOX_TARGET_OS=windows HACBOX_TARGET_ARCH=amd64 CGO_ENABLED=0 \
+              go run ../scripts/with_clash_names.go go build -trimpath -ldflags "${LDFLAGS}" -tags "${TAGS}" \
+              -o "${CORE_OUT}" ./cmd/hacbox-core
+          )
+
+          # Build pure-Rust Rune desktop client.
+          cargo build --manifest-path desktop/Cargo.toml --profile release-thin -p hacbox-desktop
+
+          STAGE_DIR="${REPO_WIN}/desktop/dist/stage-win32-x64"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}/resources/bin" "${STAGE_DIR}/resources/rulesets" "${STAGE_DIR}/resources/icons" "${STAGE_DIR}/resources/licenses"
+
+          # Stage desktop binary as HacBox.exe to preserve WindowsNativeUpdateApplier & existing user compatibility.
+          cp desktop/target/release-thin/hacbox-desktop.exe "${STAGE_DIR}/HacBox.exe"
+          cp desktop/resources/bin/hacbox-core.exe "${STAGE_DIR}/resources/bin/hacbox-core.exe"
+          cp desktop/resources/windivert/WinDivert.dll "${STAGE_DIR}/resources/bin/WinDivert.dll"
+          cp desktop/resources/windivert/WinDivert64.sys "${STAGE_DIR}/resources/bin/WinDivert64.sys"
+          cp desktop/resources/windivert/WinDivert-LICENSE.txt "${STAGE_DIR}/resources/bin/WinDivert-LICENSE.txt"
+
+          shopt -s nullglob
+          SRS_FILES=(app/src/main/assets/rulesets/*.srs)
+          if [[ "${#SRS_FILES[@]}" -gt 0 ]]; then
+            cp "${SRS_FILES[@]}" "${STAGE_DIR}/resources/rulesets/"
           fi
-          npx electron-builder "${EB_ARGS[@]}"
+          shopt -u nullglob
+
+          if [[ -f desktop/resources/sb-dashboard/index.html ]]; then
+            mkdir -p "${STAGE_DIR}/resources/sb-dashboard"
+            cp -R desktop/resources/sb-dashboard/. "${STAGE_DIR}/resources/sb-dashboard/"
+          fi
+          if [[ -f app/src/main/assets/licenses/ss-plugins.txt ]]; then
+            cp app/src/main/assets/licenses/ss-plugins.txt "${STAGE_DIR}/resources/licenses/ss-plugins.txt"
+          fi
+          for icon in desktop/build/icon.ico desktop/build/icon.png desktop/build/tray-*.ico desktop/build/tray-*.png; do
+            [[ -f "${icon}" ]] && cp "${icon}" "${STAGE_DIR}/resources/icons/"
+          done
+
+          test -s "${STAGE_DIR}/HacBox.exe"
+          test -s "${STAGE_DIR}/resources/bin/hacbox-core.exe"
+          test -s "${STAGE_DIR}/resources/bin/WinDivert.dll"
+          test -s "${STAGE_DIR}/resources/bin/WinDivert64.sys"
+          test -s "${STAGE_DIR}/resources/bin/WinDivert-LICENSE.txt"
+
+          ZIP_OUT="${REPO_WIN}/desktop/dist/HacBox-v${RELEASE_VERSION}-win32-x64.zip"
+          rm -f "${ZIP_OUT}"
+          powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -Path '${STAGE_DIR}/*' -DestinationPath '${ZIP_OUT}' -CompressionLevel Optimal"
+          test -s "${ZIP_OUT}"
+          ls -lh "${ZIP_OUT}"
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: hacbox-desktop-windows
           path: |
-            desktop/dist/*.msi
-            desktop/dist/*.zip
+            desktop/dist/HacBox-v*-win32-x64.zip
           if-no-files-found: error
 
   publish-windows:
@@ -250,6 +310,19 @@ jobs:
           const fs = require('node:fs');
           const crypto = require('node:crypto');
           const [tag, version, singBoxVersion, sourceCommit, prevMetaPath] = process.argv.slice(2);
+          const BLOCKED = ['.sha256', '.sha256sum', '.sha512', '.sig', '.asc', '.minisig', '.zsync', '.blockmap', '.txt', '.json'];
+          function classifyAssetKey(name) {
+            const lower = String(name || '').trim().toLowerCase();
+            if (!lower || BLOCKED.some((s) => lower.endsWith(s))) return '';
+            if (lower.endsWith('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi';
+            if (lower.endsWith('-win-x64.zip') || lower.endsWith('-win32-x64.zip')) return 'win32-x64-zip';
+            if (!lower.includes('arm64') && !lower.includes('aarch64')) {
+              if (/(?:-linux-(?:x64|x86_64|amd64))\.appimage$/.test(lower)) return 'linux-x64-appimage';
+              if (/(?:-linux-(?:x64|x86_64|amd64)|_amd64)\.deb$/.test(lower)) return 'linux-x64-deb';
+              if (/(?:-linux-(?:x64|x86_64|amd64))\.tar\.gz$/.test(lower)) return 'linux-x64-tar.gz';
+            }
+            return '';
+          }
           const assets = {};
           if (prevMetaPath && fs.existsSync(prevMetaPath)) {
             try {
@@ -259,20 +332,14 @@ jobs:
               }
             } catch { /* ignore invalid prior metadata */ }
           }
-          const files = fs.readdirSync('.').filter((f) => /\.(msi|dmg|zip)$/i.test(f)).sort();
+          const files = fs.readdirSync('.').sort();
           for (const name of files) {
-            const lower = name.toLowerCase();
-            let key = null;
-            if (lower.includes('-win-x64.msi')) key = 'win32-x64-msi';
-            else if (lower.includes('-win-x64.zip')) key = 'win32-x64-zip';
-            else if (lower.includes('-macos-arm64.dmg')) key = 'darwin-arm64-dmg';
-            else if (lower.includes('-macos-arm64.zip')) key = 'darwin-arm64-zip';
-            else if (lower.includes('-macos-x64.dmg')) key = 'darwin-x64-dmg';
-            else if (lower.includes('-macos-x64.zip')) key = 'darwin-x64-zip';
+            const key = classifyAssetKey(name);
             if (!key) continue;
             const buf = fs.readFileSync(name);
             const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
             assets[key] = { name, size: buf.length, sha256 };
+            fs.writeFileSync(`${name}.sha256`, `${sha256}  ${name}\n`);
           }
           const meta = { tag, version, singBoxVersion, sourceCommit, builtAt: new Date().toISOString(), assets };
           fs.writeFileSync('desktop-release-meta.json', JSON.stringify(meta, null, 2) + '\n');
@@ -294,12 +361,12 @@ jobs:
           body_path: release-notes/${{ steps.ver.outputs.tag }}.md
           files: desktop_assets/*
 
-  build-macos:
-    name: Build macOS (arm64+x64)
+  build-linux:
+    name: Build Linux (x64 Rust/Rune)
     needs: plan-desktop
-    if: needs.plan-desktop.outputs.run_mac == 'true'
-    runs-on: ${{ needs.plan-desktop.outputs.mac_runner }}
-    timeout-minutes: 60
+    if: needs.plan-desktop.outputs.run_linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
 
     steps:
       - name: Checkout repository
@@ -341,12 +408,37 @@ jobs:
           go-version: '1.26.x'
           cache-dependency-path: core-daemon/go.sum
 
-      - name: Set up Node.js 22
+      - name: Set up Rust 1.99.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry, git checkouts & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-release-${{ runner.os }}-
+
+      - name: Set up Node.js 22 (dashboard fetcher)
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install appimagetool (x86_64)
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/tools"
+          curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+            -o "${RUNNER_TEMP}/tools/appimagetool"
+          chmod 0755 "${RUNNER_TEMP}/tools/appimagetool"
 
       - name: Run Go core-shared & core-daemon tests
         shell: bash
@@ -354,66 +446,63 @@ jobs:
           (cd core-shared && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale" ./...)
           (cd core-daemon && go test -v -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale" ./...)
 
-      - name: Install desktop dependencies & stamp package version
+      - name: Stamp workspace Cargo.toml version & verify Rust workspace
         working-directory: desktop
         shell: bash
+        env:
+          HACBOX_APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          npm install --no-audit --no-fund
-          node -e "const fs=require('node:fs'); const [pkgVer, dispVer]=process.argv.slice(1); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.version=pkgVer; if (dispVer) p.displayVersion=dispVer; else delete p.displayVersion; fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');" "${{ steps.ver.outputs.pkg_version }}" "${{ steps.ver.outputs.display_version }}"
+          if [[ ! -f build/tray-idle.png || ! -f build/icons/256x256.png ]]; then
+            node scripts/generate-icons.mjs
+          fi
+          node - "${{ steps.ver.outputs.pkg_version }}" <<'EOF'
+          const fs = require('node:fs');
+          const ver = process.argv[2];
+          const orig = fs.readFileSync('Cargo.toml', 'utf8');
+          const next = orig.replace(/(\[workspace\.package\][\s\S]*?^version\s*=\s*")[^"]+(")/m, `$1${ver}$2`);
+          if (next === orig && !orig.includes(`version = "${ver}"`)) {
+            throw new Error(`Failed to locate [workspace.package] version in Cargo.toml`);
+          }
+          if (next !== orig) fs.writeFileSync('Cargo.toml', next, 'utf8');
+          EOF
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Fetch bundled sing-box dashboard
         uses: ./.github/actions/sing-box-dashboard
         with:
           dest: desktop/resources/sb-dashboard
 
-      - name: Generate icons, typecheck & build Electron bundle
-        working-directory: desktop
-        run: |
-          npm run build:icons
-          npm run typecheck
-          npm run build
-
-      - name: Compile core & package macOS (arm64 + x64 DMG+ZIP)
-        working-directory: desktop
+      - name: Build & package Linux x64 (AppImage + deb + tar.gz)
         shell: bash
         env:
-          # Optional signing hooks (left empty = unsigned release)
-          CSC_LINK: ${{ secrets.DESKTOP_CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.DESKTOP_CSC_KEY_PASSWORD }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          HACBOX_VERSION: ${{ steps.ver.outputs.version }}
+          HACBOX_APP_VERSION: ${{ steps.ver.outputs.version }}
+          APPIMAGETOOL: ${{ runner.temp }}/tools/appimagetool
+          REQUIRE_ALL_FORMATS: '1'
+          SKIP_DASHBOARD_FETCH: '1'
         run: |
-          EB_EXTRA=()
-          if [[ -n "${{ steps.ver.outputs.display_version }}" ]]; then
-            EB_EXTRA+=(
-              "-c.buildNumber=${{ steps.ver.outputs.build_number }}"
-              "-c.buildVersion=${{ steps.ver.outputs.display_version }}"
-              '-c.mac.artifactName=HacBox-v${{ steps.ver.outputs.display_version }}-macos-${arch}.${ext}'
-              "-c.dmg.title=HacBox ${{ steps.ver.outputs.display_version }}"
-            )
-          fi
-          HACBOX_TARGET_OS=darwin HACBOX_TARGET_ARCH=arm64 npm run build:core
-          file resources/bin/hacbox-core | grep -q 'arm64'
-          npx electron-builder --mac dmg zip --arm64 --publish never "${EB_EXTRA[@]}"
+          bash scripts/build_desktop_linux.sh amd64
+          test -s "desktop/dist/HacBox-v${HACBOX_VERSION}-linux-x64.AppImage"
+          test -s "desktop/dist/HacBox-v${HACBOX_VERSION}-linux-x64.deb"
+          test -s "desktop/dist/HacBox-v${HACBOX_VERSION}-linux-x64.tar.gz"
+          ls -lh desktop/dist/HacBox-v*-linux-x64.*
 
-          HACBOX_TARGET_OS=darwin HACBOX_TARGET_ARCH=amd64 npm run build:core
-          file resources/bin/hacbox-core | grep -q 'x86_64'
-          npx electron-builder --mac dmg zip --x64 --publish never "${EB_EXTRA[@]}"
-
-      - name: Upload macOS release artifacts
+      - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hacbox-desktop-darwin
+          name: hacbox-desktop-linux
           path: |
-            desktop/dist/*.zip
-            desktop/dist/*.dmg
+            desktop/dist/HacBox-v*-linux-x64.AppImage
+            desktop/dist/HacBox-v*-linux-x64.deb
+            desktop/dist/HacBox-v*-linux-x64.tar.gz
           if-no-files-found: error
 
-  publish-macos:
-    name: Publish macOS Release Assets
-    needs: [plan-desktop, build-macos, publish-windows]
-    if: ${{ always() && needs.plan-desktop.outputs.run_mac == 'true' && needs.build-macos.result == 'success' }}
+  publish-linux:
+    name: Publish Linux Release Assets
+    needs: [plan-desktop, build-linux, publish-windows]
+    if: ${{ always() && !cancelled() && needs.plan-desktop.outputs.run_linux == 'true' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -421,10 +510,10 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref != '' && inputs.ref || format('refs/tags/{0}', inputs.tag)) || '' }}
 
-      - name: Download macOS artifacts
+      - name: Download Linux artifacts
         uses: actions/download-artifact@v4
         with:
-          name: hacbox-desktop-darwin
+          name: hacbox-desktop-linux
           path: desktop_assets
 
       - name: Merge metadata & checksums
@@ -456,6 +545,19 @@ jobs:
           const fs = require('node:fs');
           const crypto = require('node:crypto');
           const [tag, version, singBoxVersion, sourceCommit, prevMetaPath] = process.argv.slice(2);
+          const BLOCKED = ['.sha256', '.sha256sum', '.sha512', '.sig', '.asc', '.minisig', '.zsync', '.blockmap', '.txt', '.json'];
+          function classifyAssetKey(name) {
+            const lower = String(name || '').trim().toLowerCase();
+            if (!lower || BLOCKED.some((s) => lower.endsWith(s))) return '';
+            if (lower.endsWith('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi';
+            if (lower.endsWith('-win-x64.zip') || lower.endsWith('-win32-x64.zip')) return 'win32-x64-zip';
+            if (!lower.includes('arm64') && !lower.includes('aarch64')) {
+              if (/(?:-linux-(?:x64|x86_64|amd64))\.appimage$/.test(lower)) return 'linux-x64-appimage';
+              if (/(?:-linux-(?:x64|x86_64|amd64)|_amd64)\.deb$/.test(lower)) return 'linux-x64-deb';
+              if (/(?:-linux-(?:x64|x86_64|amd64))\.tar\.gz$/.test(lower)) return 'linux-x64-tar.gz';
+            }
+            return '';
+          }
           const assets = {};
           if (prevMetaPath && fs.existsSync(prevMetaPath)) {
             try {
@@ -465,20 +567,14 @@ jobs:
               }
             } catch { /* ignore invalid prior metadata */ }
           }
-          const files = fs.readdirSync('.').filter((f) => /\.(msi|dmg|zip)$/i.test(f)).sort();
+          const files = fs.readdirSync('.').sort();
           for (const name of files) {
-            const lower = name.toLowerCase();
-            let key = null;
-            if (lower.includes('-win-x64.msi')) key = 'win32-x64-msi';
-            else if (lower.includes('-win-x64.zip')) key = 'win32-x64-zip';
-            else if (lower.includes('-macos-arm64.dmg')) key = 'darwin-arm64-dmg';
-            else if (lower.includes('-macos-arm64.zip')) key = 'darwin-arm64-zip';
-            else if (lower.includes('-macos-x64.dmg')) key = 'darwin-x64-dmg';
-            else if (lower.includes('-macos-x64.zip')) key = 'darwin-x64-zip';
+            const key = classifyAssetKey(name);
             if (!key) continue;
             const buf = fs.readFileSync(name);
             const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
             assets[key] = { name, size: buf.length, sha256 };
+            fs.writeFileSync(`${name}.sha256`, `${sha256}  ${name}\n`);
           }
           const meta = { tag, version, singBoxVersion, sourceCommit, builtAt: new Date().toISOString(), assets };
           fs.writeFileSync('desktop-release-meta.json', JSON.stringify(meta, null, 2) + '\n');
@@ -491,7 +587,7 @@ jobs:
           console.log(JSON.stringify(meta, null, 2));
           EOF
 
-      - name: Upload macOS assets to Release
+      - name: Upload Linux assets to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}

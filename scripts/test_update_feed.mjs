@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   buildUpdateFeed,
   classifyDesktopAssetKey,
+  desktopTargetForAssetKey,
   isTrustedReleaseDownloadUrl,
   isTrustedReleaseHtmlUrl
 } from './generate_update_feed.mjs'
@@ -12,6 +13,9 @@ const BASE = `https://github.com/${REPO}/releases/download`
 const HASH_A = 'a'.repeat(64)
 const HASH_B = 'b'.repeat(64)
 const HASH_C = 'c'.repeat(64)
+const HASH_D = 'd'.repeat(64)
+const HASH_E = 'e'.repeat(64)
+const HASH_F = 'f'.repeat(64)
 
 test('trusted release URL validation rejects foreign hosts, http, userinfo and path traversal', () => {
   assert.equal(isTrustedReleaseDownloadUrl(`${BASE}/v0.2.8/HacBox-v0.2.8-arm64-v8a.apk`, REPO), true)
@@ -119,7 +123,280 @@ test('Windows-only hotfix keeps latest Android APK separate and resolves checksu
   assert.equal(feed.android.assets[0].sha256, HASH_A)
   assert.equal(feed.desktop['win32-x64'].tag, 'v0.2.9.1')
   assert.equal(feed.desktop['win32-x64'].assets['win32-x64-zip'].sha256, HASH_B)
+  assert.equal(feed.desktop['linux-x64'], undefined)
   assert.equal(feed.desktop['darwin-arm64'], undefined)
+  assert.equal(feed.desktop['darwin-x64'], undefined)
+})
+
+test('Desktop asset classification matches Rust hacbox-platform keys and rejects sidecars and retired macOS', () => {
+  // Windows x64 (both pure-Rust `-win32-x64.zip` and legacy `-win-x64.zip` / `.msi`)
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-win32-x64.zip'), 'win32-x64-zip')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.2.9.1-win-x64.zip'), 'win32-x64-zip')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.2.9-win-x64.msi'), 'win32-x64-msi')
+  assert.equal(desktopTargetForAssetKey('win32-x64-zip'), 'win32-x64')
+  assert.equal(desktopTargetForAssetKey('win32-x64-msi'), 'win32-x64')
+
+  // Linux x64 (key `linux-x64-tar.gz` matches desktop/crates/hacbox-platform/src/target.rs)
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.AppImage'), 'linux-x64-appimage')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x86_64.AppImage'), 'linux-x64-appimage')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.deb'), 'linux-x64-deb')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-amd64.deb'), 'linux-x64-deb')
+  assert.equal(classifyDesktopAssetKey('hacbox_0.3.0_amd64.deb'), 'linux-x64-deb')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.tar.gz'), 'linux-x64-tar.gz')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x86_64.tar.gz'), 'linux-x64-tar.gz')
+  assert.equal(desktopTargetForAssetKey('linux-x64-appimage'), 'linux-x64')
+  assert.equal(desktopTargetForAssetKey('linux-x64-deb'), 'linux-x64')
+  assert.equal(desktopTargetForAssetKey('linux-x64-tar.gz'), 'linux-x64')
+
+  // Checksum, signature, and metadata sidecars must NEVER classify as installers.
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-win32-x64.zip.sha256'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.AppImage.sha256'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.deb.sha256'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.tar.gz.sha256'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.tar.gz.sha512'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.tar.gz.sha256sum'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.AppImage.sig'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.AppImage.zsync'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-x64.deb.asc'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-arm64.AppImage'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-linux-arm64.deb'), '')
+
+  // Retired macOS assets must be ignored on the active feed.
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.2.8-macos-arm64.dmg'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.2.8-macos-arm64.zip'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.2.8-macos-x64.dmg'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.2.8-darwin-x64.zip'), '')
+  assert.equal(desktopTargetForAssetKey('darwin-arm64-dmg'), '')
+})
+
+test('Linux x64 and pure-Rust Windows ZIP resolve independently of Android with sidecar/meta/sums verification', async () => {
+  const releases = [
+    {
+      tag_name: 'v0.3.0.1',
+      name: 'HacBox v0.3.0.1',
+      body: 'Linux hotfix',
+      draft: false,
+      prerelease: false,
+      published_at: '2026-12-20T10:00:00Z',
+      html_url: `https://github.com/${REPO}/releases/tag/v0.3.0.1`,
+      assets: [
+        {
+          id: 301,
+          name: 'HacBox-v0.3.0.1-linux-x64.AppImage',
+          size: 26000000,
+          browser_download_url: `${BASE}/v0.3.0.1/HacBox-v0.3.0.1-linux-x64.AppImage`,
+          digest: ''
+        },
+        {
+          id: 302,
+          name: 'HacBox-v0.3.0.1-linux-x64.AppImage.sha256',
+          size: 100,
+          browser_download_url: `${BASE}/v0.3.0.1/HacBox-v0.3.0.1-linux-x64.AppImage.sha256`
+        },
+        {
+          id: 303,
+          name: 'HacBox-v0.3.0.1-linux-x64.deb',
+          size: 24000000,
+          browser_download_url: `${BASE}/v0.3.0.1/HacBox-v0.3.0.1-linux-x64.deb`,
+          digest: ''
+        },
+        {
+          id: 304,
+          name: 'HacBox-v0.3.0.1-linux-x64.tar.gz',
+          size: 25000000,
+          browser_download_url: `${BASE}/v0.3.0.1/HacBox-v0.3.0.1-linux-x64.tar.gz`,
+          digest: ''
+        },
+        {
+          id: 305,
+          name: 'HacBox-v0.3.0.1-linux-x64.tar.gz.sha256',
+          size: 100,
+          browser_download_url: `${BASE}/v0.3.0.1/HacBox-v0.3.0.1-linux-x64.tar.gz.sha256`
+        },
+        {
+          id: 306,
+          name: 'desktop-release-meta.json',
+          size: 512,
+          browser_download_url: `${BASE}/v0.3.0.1/desktop-release-meta.json`
+        },
+        {
+          id: 307,
+          name: 'SHA256SUMS-desktop.txt',
+          size: 256,
+          browser_download_url: `${BASE}/v0.3.0.1/SHA256SUMS-desktop.txt`
+        }
+      ]
+    },
+    {
+      tag_name: 'v0.3.0',
+      name: 'HacBox v0.3.0',
+      body: 'Pure-Rust Rune Desktop + Android release',
+      draft: false,
+      prerelease: false,
+      published_at: '2026-12-19T10:00:00Z',
+      html_url: `https://github.com/${REPO}/releases/tag/v0.3.0`,
+      assets: [
+        {
+          id: 401,
+          name: 'HacBox-v0.3.0-arm64-v8a.apk',
+          size: 55000000,
+          browser_download_url: `${BASE}/v0.3.0/HacBox-v0.3.0-arm64-v8a.apk`,
+          digest: `sha256:${HASH_A}`
+        },
+        {
+          id: 402,
+          name: 'release-meta.json',
+          size: 300,
+          browser_download_url: `${BASE}/v0.3.0/release-meta.json`
+        },
+        {
+          id: 403,
+          name: 'HacBox-v0.3.0-win32-x64.zip',
+          size: 28000000,
+          browser_download_url: `${BASE}/v0.3.0/HacBox-v0.3.0-win32-x64.zip`,
+          digest: `sha256:${HASH_C}`
+        },
+        {
+          id: 404,
+          name: 'HacBox-v0.3.0-win32-x64.zip.sha256',
+          size: 100,
+          browser_download_url: `${BASE}/v0.3.0/HacBox-v0.3.0-win32-x64.zip.sha256`
+        },
+        {
+          id: 405,
+          name: 'HacBox-v0.3.0-linux-x64.AppImage.sha256',
+          size: 100,
+          browser_download_url: `${BASE}/v0.3.0/HacBox-v0.3.0-linux-x64.AppImage.sha256`
+        },
+        {
+          id: 406,
+          name: 'HacBox-v0.3.0-macos-arm64.dmg',
+          size: 99000000,
+          browser_download_url: `${BASE}/v0.3.0/HacBox-v0.3.0-macos-arm64.dmg`,
+          digest: `sha256:${HASH_D}`
+        }
+      ]
+    }
+  ]
+
+  const remoteFiles = {
+    [`${BASE}/v0.3.0.1/desktop-release-meta.json`]: JSON.stringify({
+      version: '0.3.0.1',
+      singBoxVersion: '1.14.6',
+      assets: {
+        'linux-x64-appimage': { name: 'HacBox-v0.3.0.1-linux-x64.AppImage', sha256: HASH_D }
+      }
+    }),
+    [`${BASE}/v0.3.0.1/SHA256SUMS-desktop.txt`]: `${HASH_E}  HacBox-v0.3.0.1-linux-x64.deb\n`,
+    [`${BASE}/v0.3.0.1/HacBox-v0.3.0.1-linux-x64.tar.gz.sha256`]: `${HASH_F}  HacBox-v0.3.0.1-linux-x64.tar.gz\n`,
+    [`${BASE}/v0.3.0/release-meta.json`]: JSON.stringify({
+      version: '0.3.0',
+      versionCode: 30099,
+      apkName: 'HacBox-v0.3.0-arm64-v8a.apk'
+    })
+  }
+
+  const feed = await buildUpdateFeed(releases, {
+    repository: REPO,
+    generatedAt: '2026-12-20T12:00:00Z',
+    fetchText: async (url) => {
+      if (!(url in remoteFiles)) throw new Error(`unexpected fetch ${url}`)
+      return remoteFiles[url]
+    }
+  })
+
+  assert.equal(feed.android.tag, 'v0.3.0')
+  assert.equal(feed.android.versionCode, 30099)
+  assert.equal(feed.desktop['win32-x64'].tag, 'v0.3.0')
+  assert.deepEqual(Object.keys(feed.desktop['win32-x64'].assets), ['win32-x64-zip'])
+  assert.equal(feed.desktop['win32-x64'].assets['win32-x64-zip'].sha256, HASH_C)
+
+  const linux = feed.desktop['linux-x64']
+  assert.ok(linux)
+  assert.equal(linux.tag, 'v0.3.0.1')
+  assert.equal(linux.version, '0.3.0.1')
+  assert.equal(linux.singBoxVersion, '1.14.6')
+  assert.deepEqual(Object.keys(linux.assets).sort(), ['linux-x64-appimage', 'linux-x64-deb', 'linux-x64-tar.gz'])
+  assert.equal(linux.assets['linux-x64-appimage'].sha256, HASH_D)
+  assert.equal(linux.assets['linux-x64-deb'].sha256, HASH_E)
+  assert.equal(linux.assets['linux-x64-tar.gz'].sha256, HASH_F)
+  assert.equal(feed.desktop['darwin-arm64'], undefined)
+  assert.equal(feed.desktop['darwin-x64'], undefined)
+})
+
+test('Linux release with mismatched .sha256 sidecar filename fails instead of accepting bad checksum', async () => {
+  await assert.rejects(
+    buildUpdateFeed(
+      [
+        {
+          tag_name: 'v0.3.1',
+          draft: false,
+          prerelease: false,
+          assets: [
+            {
+              id: 501,
+              name: 'HacBox-v0.3.1-linux-x64.tar.gz',
+              browser_download_url: `${BASE}/v0.3.1/HacBox-v0.3.1-linux-x64.tar.gz`,
+              digest: ''
+            },
+            {
+              id: 502,
+              name: 'HacBox-v0.3.1-linux-x64.tar.gz.sha256',
+              browser_download_url: `${BASE}/v0.3.1/HacBox-v0.3.1-linux-x64.tar.gz.sha256`
+            }
+          ]
+        }
+      ],
+      {
+        repository: REPO,
+        fetchText: async () => `${HASH_F}  HacBox-v0.3.1-linux-x64.AppImage\n`
+      }
+    ),
+    /SHA-256/
+  )
+})
+
+test('Android SHA-256 fallback ignores Linux per-artifact .sha256 sidecars', async () => {
+  const fetched = []
+  await assert.rejects(
+    buildUpdateFeed(
+      [
+        {
+          tag_name: 'v0.3.2',
+          draft: false,
+          prerelease: false,
+          assets: [
+            {
+              id: 601,
+              name: 'HacBox-v0.3.2-arm64-v8a.apk',
+              browser_download_url: `${BASE}/v0.3.2/HacBox-v0.3.2-arm64-v8a.apk`,
+              digest: ''
+            },
+            {
+              id: 602,
+              name: 'HacBox-v0.3.2-linux-x64.AppImage',
+              browser_download_url: `${BASE}/v0.3.2/HacBox-v0.3.2-linux-x64.AppImage`,
+              digest: `sha256:${HASH_D}`
+            },
+            {
+              id: 603,
+              name: 'HacBox-v0.3.2-linux-x64.AppImage.sha256',
+              browser_download_url: `${BASE}/v0.3.2/HacBox-v0.3.2-linux-x64.AppImage.sha256`
+            }
+          ]
+        }
+      ],
+      {
+        repository: REPO,
+        fetchText: async (url) => {
+          fetched.push(url)
+          return `${HASH_D}\n`
+        }
+      }
+    ),
+    /SHA-256/
+  )
+  assert.deepEqual(fetched, [])
 })
 
 test('skips prereleases and rejects missing checksums or failed advertised metadata instead of downgrading', async () => {

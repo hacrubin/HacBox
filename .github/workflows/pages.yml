@@ -17,7 +17,7 @@ on:
   workflow_run:
     workflows:
       - Release
-      - Desktop Release (Windows MSI & macOS DMG)
+      - Desktop Release (Windows & Linux)
     types:
       - completed
   workflow_dispatch:
@@ -81,7 +81,7 @@ jobs:
           echo "Verifying ${FEED_URL}"
           for attempt in 1 2 3 4; do
             if curl -fsSL --max-time 15 "${FEED_URL}" -o /tmp/live-latest.json; then
-              node -e "const d = JSON.parse(require('node:fs').readFileSync('/tmp/live-latest.json','utf8')); if (d.schemaVersion !== 1 || (!d.android && !d.desktop?.['win32-x64'])) process.exit(1); console.log('Verified live feed:', d.android?.tag, d.desktop?.['win32-x64']?.tag);"
+              node -e "const d = JSON.parse(require('node:fs').readFileSync('/tmp/live-latest.json','utf8')); if (d.schemaVersion !== 1 || (!d.android && !d.desktop?.['win32-x64'] && !d.desktop?.['linux-x64'])) process.exit(1); console.log('Verified live feed:', 'android=' + (d.android?.tag || 'none'), 'win32-x64=' + (d.desktop?.['win32-x64']?.tag || 'none'), 'linux-x64=' + (d.desktop?.['linux-x64']?.tag || 'none'));"
               exit 0
             fi
             sleep 5

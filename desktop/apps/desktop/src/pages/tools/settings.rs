@@ -1,0 +1,1651 @@
+//! Settings & Desktop Self-Updater screens.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hacbox_linux_runtime::{
+    LinuxPrivilegeEnvironment, LinuxPrivilegeHint, evaluate_linux_privilege_hint,
+};
+use hacbox_platform::{DesktopTarget, PlatformKind};
+use hacbox_ui::{
+    AlertTone, DashboardStyleKind, HACBOX_PALETTES, HacTheme, StatusTone, TextFieldSpec, ToastTone,
+    UiStrings, action_bar, chip_row, collapsible_section, dashboard_style_card, filter_chip,
+    format_bytes, format_speed, format_timestamp_datetime, hairline_divider, inline_alert_banner,
+    key_value_row, labeled_password_input, labeled_text_input, labeled_textarea, page_header,
+    pill_button, prism_card, progress_bar, section_title, segmented_control, setting_select_row,
+    setting_toggle_row, status_badge,
+};
+use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::SelectOption;
+
+use crate::app_state::{ActiveModal, DashboardStyle, HacAppState, OverridesDraft};
+use crate::commands::AppCommand;
+
+fn generate_controller_secret() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mix = nanos ^ (nanos.rotate_left(37).wrapping_mul(0x517C_C1B7_2722_0A95));
+    format!("{mix:024x}")
+}
+
+fn save_single_field(st: &HacAppState, field: &str, reload_if_running: bool) {
+    st.dispatch(AppCommand::SaveSettings {
+        settings: Box::new(st.settings.clone()),
+        fields: vec![field.to_string()],
+        reload_if_running,
+    });
+}
+
+fn view_palette_swatches(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
+    let active_idx = state.settings.seed_color_index.clamp(0, 7) as usize;
+    let is_dark = theme.is_dark();
+
+    let mut swatches = row().w_full().flex_wrap().gap(10.0).center_y();
+    for (idx, pal) in HACBOX_PALETTES.iter().enumerate() {
+        let selected = idx == active_idx;
+        let fill_color = pal.primary(is_dark);
+        let name = s.accent_color_names[idx];
+        let tile = col()
+            .key(format!("settings-palette-{idx}"))
+            .role("radio")
+            .label(name)
+            .a11y_selected(selected)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .center()
+            .gap(4.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(theme.tokens.radii.control)
+            .fill(if selected {
+                theme.tokens.primary_soft
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                if selected { 1.5 } else { 1.0 },
+                if selected {
+                    theme.tokens.primary
+                } else {
+                    theme.tokens.card_border
+                },
+            )
+            .hover_fill(if selected {
+                theme.tokens.primary_soft
+            } else {
+                theme.tokens.hover
+            })
+            .on_press(move |st: &mut HacAppState| {
+                st.settings.seed_color_index = idx as i32;
+                save_single_field(st, "seedColorIndex", false);
+            })
+            .child(
+                el().size(22.0, 22.0)
+                    .radius(11.0)
+                    .fill(fill_color)
+                    .border(
+                        if selected { 2.0 } else { 1.0 },
+                        if selected {
+                            theme.tokens.text
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .a11y_hidden(),
+            )
+            .child(
+                text(name)
+                    .font(theme.kit.ty.small)
+                    .color(if selected {
+                        theme.tokens.primary
+                    } else {
+                        theme.tokens.text_muted
+                    })
+                    .single_line(),
+            );
+        swatches = swatches.child(tile);
+    }
+
+    col()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .child(
+            text(s.accent_color)
+                .font(theme.kit.ty.ui)
+                .color(theme.tokens.text),
+        )
+        .child(swatches)
+}
+
+fn view_dashboard_style_picker(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
+    let current = state.dashboard_style.to_kind();
+    let mut cards = row().w_full().gap(10.0);
+    for kind in DashboardStyleKind::ALL {
+        let key = format!("settings-dash-style-{}", kind.as_id().to_ascii_lowercase());
+        cards = cards.child(dashboard_style_card(
+            theme,
+            kind,
+            kind.label(s),
+            current == kind,
+            key,
+            move |st: &mut HacAppState| {
+                let next = DashboardStyle::from_kind(kind);
+                st.dashboard_style = next;
+                st.settings.dashboard_style = next.as_code().to_string();
+                st.settings.extra.remove("dashboardStyle");
+                save_single_field(st, "dashboardStyle", false);
+            },
+        ));
+    }
+
+    col()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .child(
+            text(s.dashboard_style_title)
+                .font(theme.kit.ty.ui)
+                .color(theme.tokens.text),
+        )
+        .child(cards)
+}
+
+fn view_privilege_section(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
+    let p = &state.privilege;
+
+    let mut rows = Vec::new();
+    match state.platform {
+        PlatformKind::Windows => {
+            let service_ok = p.service_running || p.is_elevated;
+            let status_text = if service_ok {
+                s.priv_ready_win
+            } else if p.service_installed {
+                s.priv_need_update_win
+            } else {
+                s.priv_need_win
+            };
+            rows.push(inline_alert_banner(
+                theme,
+                if service_ok {
+                    AlertTone::Success
+                } else {
+                    AlertTone::Warning
+                },
+                Some("HacBoxCoreService (Windows)"),
+                status_text,
+                None,
+            ));
+            rows.push(key_value_row(
+                theme,
+                s.tun_mode,
+                if p.tun_ready {
+                    s.tun_ready_tag
+                } else {
+                    s.tun_need_auth_tag
+                },
+                false,
+                Some(status_badge(
+                    theme,
+                    if p.tun_ready {
+                        s.tun_ready_tag
+                    } else {
+                        s.tun_need_auth_tag
+                    },
+                    if p.tun_ready {
+                        StatusTone::Success
+                    } else {
+                        StatusTone::Warning
+                    },
+                )),
+            ));
+            rows.push(key_value_row(
+                theme,
+                s.win_bridge_mode,
+                if p.win_bridge_available {
+                    s.win_bridge_ready_tag
+                } else {
+                    s.win_bridge_missing_tag
+                },
+                false,
+                Some(status_badge(
+                    theme,
+                    if p.win_bridge_available {
+                        s.win_bridge_ready_tag
+                    } else {
+                        s.win_bridge_missing_tag
+                    },
+                    if p.win_bridge_available {
+                        StatusTone::Success
+                    } else {
+                        StatusTone::Neutral
+                    },
+                )),
+            ));
+            if let Some(msg) = p.message.as_deref().filter(|m| !m.trim().is_empty()) {
+                rows.push(
+                    text(msg.to_owned())
+                        .font(theme.kit.ty.small)
+                        .color(theme.tokens.text_muted)
+                        .wrap()
+                        .w_full(),
+                );
+            }
+            rows.push(action_bar(
+                theme,
+                vec![pill_button(
+                    theme,
+                    "priv-refresh",
+                    s.refresh,
+                    false,
+                    false,
+                    |st: &mut HacAppState| st.dispatch(AppCommand::RefreshPrivilegeStatus),
+                )],
+                vec![
+                    pill_button(
+                        theme,
+                        "priv-install-btn",
+                        if p.service_installed {
+                            s.priv_update_win
+                        } else {
+                            s.priv_install_win
+                        },
+                        !service_ok,
+                        false,
+                        |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
+                    ),
+                    pill_button(
+                        theme,
+                        "priv-uninstall-btn",
+                        s.priv_uninstall_win,
+                        false,
+                        !p.service_installed,
+                        |st: &mut HacAppState| st.dispatch(AppCommand::UninstallService),
+                    ),
+                ],
+            ));
+        }
+        PlatformKind::Linux => {
+            let env = state
+                .tools
+                .linux_priv_env
+                .clone()
+                .unwrap_or(LinuxPrivilegeEnvironment {
+                    has_systemd: true,
+                    has_pkexec: true,
+                    unit_installed: p.service_installed,
+                    staged_core_present: p.service_installed,
+                    service_socket_present: p.service_running,
+                });
+            let hint = evaluate_linux_privilege_hint(p, &env);
+            let (tone, desc, manual_cmd) = match &hint {
+                LinuxPrivilegeHint::ReadySystemdService
+                | LinuxPrivilegeHint::ReadyRootOrCapabilities => {
+                    (AlertTone::Success, s.priv_ready_linux, None)
+                }
+                LinuxPrivilegeHint::CanInstallViaPkexec => {
+                    (AlertTone::Warning, s.priv_need_linux, None)
+                }
+                LinuxPrivilegeHint::MissingPkexec { manual_command }
+                | LinuxPrivilegeHint::MissingSystemd { manual_command } => (
+                    AlertTone::Warning,
+                    s.priv_need_linux,
+                    Some(manual_command.clone()),
+                ),
+            };
+            rows.push(inline_alert_banner(
+                theme,
+                tone,
+                Some("Linux Service / CAP_NET_ADMIN"),
+                desc,
+                None,
+            ));
+            if let Some(cmd_text) = manual_cmd {
+                let copy_cmd = cmd_text.clone();
+                rows.push(key_value_row(
+                    theme,
+                    "Manual Command",
+                    cmd_text,
+                    true,
+                    Some(pill_button(
+                        theme,
+                        "priv-copy-linux-cmd",
+                        s.copy_ip,
+                        false,
+                        false,
+                        move |st: &mut HacAppState, tx: &mut Tx| {
+                            st.copy_text_with_toast(tx, copy_cmd.clone());
+                        },
+                    )),
+                ));
+            }
+            rows.push(action_bar(
+                theme,
+                vec![pill_button(
+                    theme,
+                    "priv-refresh",
+                    s.refresh,
+                    false,
+                    false,
+                    |st: &mut HacAppState| st.dispatch(AppCommand::RefreshPrivilegeStatus),
+                )],
+                vec![
+                    pill_button(
+                        theme,
+                        "priv-install-btn",
+                        s.priv_install_linux,
+                        !p.tun_ready && !p.service_running,
+                        false,
+                        |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
+                    ),
+                    pill_button(
+                        theme,
+                        "priv-uninstall-btn",
+                        s.priv_uninstall_linux,
+                        false,
+                        !p.service_installed,
+                        |st: &mut HacAppState| st.dispatch(AppCommand::UninstallService),
+                    ),
+                ],
+            ));
+        }
+        PlatformKind::MacOS => {
+            let ok = p.tun_ready || p.mac_setuid_granted || p.is_elevated;
+            rows.push(inline_alert_banner(
+                theme,
+                if ok {
+                    AlertTone::Success
+                } else {
+                    AlertTone::Info
+                },
+                Some("macOS Privilege Seam"),
+                if ok {
+                    s.priv_ready_mac
+                } else {
+                    s.priv_need_mac
+                },
+                None,
+            ));
+            rows.push(action_bar(
+                theme,
+                vec![pill_button(
+                    theme,
+                    "priv-refresh",
+                    s.refresh,
+                    false,
+                    false,
+                    |st: &mut HacAppState| st.dispatch(AppCommand::RefreshPrivilegeStatus),
+                )],
+                vec![
+                    pill_button(
+                        theme,
+                        "priv-install-btn",
+                        s.priv_install_mac,
+                        !ok,
+                        false,
+                        |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
+                    ),
+                    pill_button(
+                        theme,
+                        "priv-uninstall-btn",
+                        s.priv_uninstall_mac,
+                        false,
+                        !p.mac_setuid_granted,
+                        |st: &mut HacAppState| st.dispatch(AppCommand::UninstallService),
+                    ),
+                ],
+            ));
+        }
+    }
+
+    collapsible_section(
+        theme,
+        "settings-sec-privilege",
+        "Privilege & System Service",
+        state.tools.sec_privilege_open,
+        Some(status_badge(
+            theme,
+            if p.tun_ready || p.service_running {
+                s.tun_ready_tag
+            } else {
+                s.tun_need_auth_tag
+            },
+            if p.tun_ready || p.service_running {
+                StatusTone::Success
+            } else {
+                StatusTone::Warning
+            },
+        )),
+        rows,
+        |st: &mut HacAppState| st.tools.sec_privilege_open = !st.tools.sec_privilege_open,
+    )
+}
+
+pub fn view_settings(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    _cx: &mut Cx<HacAppState>,
+    layer: &mut Vec<El>,
+) -> El {
+    let header = page_header(
+        theme,
+        s.nav_settings,
+        Some(&format!(
+            "HacBox v{} · {}",
+            state.app_version,
+            DesktopTarget::current().feed_key()
+        )),
+        vec![
+            pill_button(
+                theme,
+                "settings-mode-guide-btn",
+                s.mode_guide_title,
+                false,
+                false,
+                |st: &mut HacAppState| {
+                    st.modal = ActiveModal::ModeGuide;
+                    st.sync_modal_edits_from_active();
+                },
+            ),
+            pill_button(
+                theme,
+                "settings-onboarding-btn",
+                s.onboarding_title,
+                false,
+                false,
+                |st: &mut HacAppState| {
+                    st.modal = ActiveModal::Onboarding;
+                    st.sync_modal_edits_from_active();
+                },
+            ),
+        ],
+    );
+
+    // --- 1. Appearance Section ---
+    let theme_idx = match state
+        .settings
+        .theme_mode
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "LIGHT" => 1,
+        "DARK" => 2,
+        _ => 0,
+    };
+    let theme_row = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(s.settings_appearance)
+                .font(theme.kit.ty.ui)
+                .color(theme.tokens.text),
+        )
+        .child(segmented_control(
+            theme,
+            "settings-theme-seg",
+            &[s.theme_system, s.theme_light, s.theme_dark],
+            theme_idx,
+            false,
+            |st: &mut HacAppState, idx, _| {
+                st.settings.theme_mode = match idx {
+                    1 => "LIGHT".to_string(),
+                    2 => "DARK".to_string(),
+                    _ => "SYSTEM".to_string(),
+                };
+                save_single_field(st, "themeMode", false);
+            },
+        ));
+
+    let lang_idx = match state.settings.language.trim().to_ascii_uppercase().as_str() {
+        "ZH_CN" | "ZH-CN" => 1,
+        "ZH_TW" | "ZH-TW" => 2,
+        "EN" | "EN_US" | "EN-US" => 3,
+        _ => 0,
+    };
+    let lang_row = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(s.language)
+                .font(theme.kit.ty.ui)
+                .color(theme.tokens.text),
+        )
+        .child(segmented_control(
+            theme,
+            "settings-lang-seg",
+            &[s.lang_system, "简体中文", "繁體中文", "English"],
+            lang_idx,
+            false,
+            |st: &mut HacAppState, idx, _| {
+                st.settings.language = match idx {
+                    1 => "ZH_CN".to_string(),
+                    2 => "ZH_TW".to_string(),
+                    3 => "EN".to_string(),
+                    _ => "SYSTEM".to_string(),
+                };
+                save_single_field(st, "language", false);
+            },
+        ));
+
+    let appearance_sec = collapsible_section(
+        theme,
+        "settings-sec-appearance",
+        s.settings_appearance,
+        state.tools.sec_appearance_open,
+        None,
+        vec![
+            theme_row,
+            setting_toggle_row(
+                theme,
+                "settings-oled-toggle",
+                s.pure_black,
+                Some(s.pure_black_sub),
+                state.settings.pure_black_dark,
+                false,
+                |st: &mut HacAppState| {
+                    st.settings.pure_black_dark = !st.settings.pure_black_dark;
+                    save_single_field(st, "pureBlackDark", false);
+                },
+            ),
+            hairline_divider(theme),
+            view_palette_swatches(state, theme, s),
+            hairline_divider(theme),
+            view_dashboard_style_picker(state, theme, s),
+            hairline_divider(theme),
+            lang_row,
+        ],
+        |st: &mut HacAppState| st.tools.sec_appearance_open = !st.tools.sec_appearance_open,
+    );
+
+    // --- 2. System & Startup Section ---
+    let lw_mode_idx = if !state.settings.auto_lightweight.unwrap_or(false) {
+        0
+    } else if state
+        .settings
+        .lightweight_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("CORE"))
+    {
+        2
+    } else {
+        1
+    };
+
+    let lw_hint = match lw_mode_idx {
+        1 => Some(s.lightweight_tray_hint),
+        2 => Some(s.lightweight_core_hint),
+        _ => None,
+    };
+
+    let lw_row = col()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text(s.lightweight_mode_label)
+                        .font(theme.kit.ty.ui)
+                        .color(theme.tokens.text),
+                )
+                .child(segmented_control(
+                    theme,
+                    "settings-lw-seg",
+                    &[s.off_label, s.lightweight_tray, s.lightweight_core],
+                    lw_mode_idx,
+                    false,
+                    |st: &mut HacAppState, idx, _| {
+                        match idx {
+                            0 => {
+                                st.settings.auto_lightweight = Some(false);
+                            }
+                            1 => {
+                                st.settings.auto_lightweight = Some(true);
+                                st.settings.lightweight_mode = Some("TRAY".to_string());
+                            }
+                            _ => {
+                                st.settings.auto_lightweight = Some(true);
+                                st.settings.lightweight_mode = Some("CORE".to_string());
+                            }
+                        }
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings: Box::new(st.settings.clone()),
+                            fields: vec!["autoLightweight".into(), "lightweightMode".into()],
+                            reload_if_running: false,
+                        });
+                    },
+                )),
+        )
+        .child(if let Some(h) = lw_hint {
+            text(h)
+                .font(theme.kit.ty.small)
+                .color(theme.tokens.text_muted)
+                .wrap()
+                .w_full()
+        } else {
+            el().size(0.0, 0.0)
+        });
+
+    let mut sys_children = vec![
+        setting_toggle_row(
+            theme,
+            "settings-autostart-toggle",
+            s.launch_at_login_label,
+            None,
+            state.autostart_enabled,
+            false,
+            |st: &mut HacAppState| {
+                let next = !st.autostart_enabled;
+                st.autostart_enabled = next;
+                st.settings.launch_at_login = next;
+                st.dispatch(AppCommand::SetAutostart(next));
+                save_single_field(st, "launchAtLogin", false);
+            },
+        ),
+        setting_toggle_row(
+            theme,
+            "settings-autoconnect-toggle",
+            s.auto_connect_label,
+            None,
+            state.settings.auto_connect,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.auto_connect = !st.settings.auto_connect;
+                save_single_field(st, "autoConnect", false);
+            },
+        ),
+        setting_toggle_row(
+            theme,
+            "settings-close-tray-toggle",
+            s.close_to_tray_label,
+            None,
+            state.settings.close_to_tray,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.close_to_tray = !st.settings.close_to_tray;
+                save_single_field(st, "closeToTray", false);
+            },
+        ),
+        setting_toggle_row(
+            theme,
+            "settings-start-min-toggle",
+            s.start_minimized_label,
+            None,
+            state.settings.start_minimized,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.start_minimized = !st.settings.start_minimized;
+                save_single_field(st, "startMinimized", false);
+            },
+        ),
+        hairline_divider(theme),
+        lw_row,
+    ];
+
+    if lw_mode_idx != 0 {
+        let cur_delay = state.settings.lightweight_delay_sec.unwrap_or(120);
+        let delay_presets = chip_row(vec![
+            filter_chip(
+                theme,
+                "lw-delay-60",
+                "60s",
+                None,
+                cur_delay == 60,
+                |st: &mut HacAppState| {
+                    st.settings.lightweight_delay_sec = Some(60);
+                    st.tools.lw_delay_edit.replace_text("60");
+                    save_single_field(st, "lightweightDelaySec", false);
+                },
+            ),
+            filter_chip(
+                theme,
+                "lw-delay-120",
+                "120s",
+                None,
+                cur_delay == 120,
+                |st: &mut HacAppState| {
+                    st.settings.lightweight_delay_sec = Some(120);
+                    st.tools.lw_delay_edit.replace_text("120");
+                    save_single_field(st, "lightweightDelaySec", false);
+                },
+            ),
+            filter_chip(
+                theme,
+                "lw-delay-300",
+                "300s",
+                None,
+                cur_delay == 300,
+                |st: &mut HacAppState| {
+                    st.settings.lightweight_delay_sec = Some(300);
+                    st.tools.lw_delay_edit.replace_text("300");
+                    save_single_field(st, "lightweightDelaySec", false);
+                },
+            ),
+            filter_chip(
+                theme,
+                "lw-delay-600",
+                "600s",
+                None,
+                cur_delay == 600,
+                |st: &mut HacAppState| {
+                    st.settings.lightweight_delay_sec = Some(600);
+                    st.tools.lw_delay_edit.replace_text("600");
+                    save_single_field(st, "lightweightDelaySec", false);
+                },
+            ),
+        ]);
+        sys_children.push(
+            col()
+                .w_full()
+                .px(12.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .child(labeled_text_input(
+                                    theme,
+                                    &TextFieldSpec::new(
+                                        "settings-lw-delay-input",
+                                        s.lightweight_delay_label,
+                                    )
+                                    .placeholder("120")
+                                    .mono(),
+                                    &state.tools.lw_delay_edit,
+                                    |st: &mut HacAppState| &mut st.tools.lw_delay_edit,
+                                )),
+                        )
+                        .child(col().pt(20.0).child(pill_button(
+                            theme,
+                            "settings-lw-delay-save",
+                            s.save,
+                            false,
+                            false,
+                            |st: &mut HacAppState| {
+                                if let Ok(sec) = st.tools.lw_delay_edit.text.trim().parse::<i64>() {
+                                    let clamped = sec.clamp(10, 86_400);
+                                    st.settings.lightweight_delay_sec = Some(clamped);
+                                    st.tools.lw_delay_edit.replace_text(clamped.to_string());
+                                    save_single_field(st, "lightweightDelaySec", false);
+                                }
+                            },
+                        ))),
+                )
+                .child(delay_presets),
+        );
+    }
+
+    let system_sec = collapsible_section(
+        theme,
+        "settings-sec-system",
+        s.settings_system,
+        state.tools.sec_system_open,
+        None,
+        sys_children,
+        |st: &mut HacAppState| st.tools.sec_system_open = !st.tools.sec_system_open,
+    );
+
+    // --- 3. Core, Network, DNS & External Controller Section ---
+    let ipv6_options = [
+        SelectOption::new("DISABLE", "Disable"),
+        SelectOption::new("ENABLE", "Enable"),
+        SelectOption::new("PREFER", "Prefer"),
+        SelectOption::new("ONLY", "IPv6 Only"),
+    ];
+    let cur_ipv6 = if state.settings.ipv6_mode.is_empty() {
+        "DISABLE"
+    } else {
+        state.settings.ipv6_mode.as_str()
+    };
+
+    let tun_stack_options = [
+        SelectOption::new("system", "System"),
+        SelectOption::new("gvisor", "gVisor"),
+        SelectOption::new("mixed", "Mixed"),
+    ];
+    let cur_stack = if state.settings.tun_stack.is_empty() {
+        "system"
+    } else {
+        state.settings.tun_stack.as_str()
+    };
+
+    let sb_dash_url = state.singbox_dashboard_url();
+    let ctrl_host_display = state
+        .settings
+        .external_controller
+        .host
+        .as_deref()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or("127.0.0.1");
+    let ctrl_port_display = if state.settings.external_controller.port > 0 {
+        state.settings.external_controller.port
+    } else {
+        9090
+    };
+    let ctrl_addr = format!("http://{ctrl_host_display}:{ctrl_port_display}");
+    let ctrl_addr_copy = ctrl_addr.clone();
+    let ctrl_secret_copy = state.settings.external_controller.secret.clone();
+
+    let mut core_children = vec![
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(labeled_text_input(
+                        theme,
+                        &TextFieldSpec::new("settings-mixed-port", s.mixed_port_label)
+                            .placeholder("7890")
+                            .mono(),
+                        &state.tools.mixed_port_edit,
+                        |st: &mut HacAppState| &mut st.tools.mixed_port_edit,
+                    )),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(labeled_text_input(
+                        theme,
+                        &TextFieldSpec::new("settings-tun-mtu", s.tun_mtu_label)
+                            .placeholder("9000")
+                            .mono(),
+                        &state.tools.tun_mtu_edit,
+                        |st: &mut HacAppState| &mut st.tools.tun_mtu_edit,
+                    )),
+            ),
+        setting_toggle_row(
+            theme,
+            "settings-allow-lan",
+            s.allow_lan_label,
+            None,
+            state.settings.allow_lan,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.allow_lan = !st.settings.allow_lan;
+                save_single_field(st, "allowLan", true);
+            },
+        ),
+        setting_select_row(
+            theme,
+            "settings-ipv6-select",
+            "IPv6 Mode",
+            None,
+            &ipv6_options,
+            Some(cur_ipv6),
+            &state.select_states.ipv6_mode,
+            |st: &mut HacAppState| &mut st.select_states.ipv6_mode,
+            |st: &mut HacAppState, id, _| {
+                st.settings.ipv6_mode = id.to_string();
+                save_single_field(st, "ipv6Mode", true);
+            },
+            layer,
+        ),
+        setting_select_row(
+            theme,
+            "settings-tun-stack-select",
+            s.tun_stack_label,
+            None,
+            &tun_stack_options,
+            Some(cur_stack),
+            &state.select_states.tun_stack,
+            |st: &mut HacAppState| &mut st.select_states.tun_stack,
+            |st: &mut HacAppState, id, _| {
+                st.settings.tun_stack = id.to_string();
+                save_single_field(st, "tunStack", true);
+            },
+            layer,
+        ),
+        setting_toggle_row(
+            theme,
+            "settings-strict-route",
+            s.strict_route_label,
+            None,
+            state.settings.strict_route,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.strict_route = !st.settings.strict_route;
+                save_single_field(st, "strictRoute", true);
+            },
+        ),
+        setting_toggle_row(
+            theme,
+            "settings-sniff",
+            s.sniff_label,
+            None,
+            state.settings.sniff_enabled,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.sniff_enabled = !st.settings.sniff_enabled;
+                save_single_field(st, "sniffEnabled", true);
+            },
+        ),
+        setting_toggle_row(
+            theme,
+            "settings-bypass-lan",
+            s.bypass_lan_label,
+            None,
+            state.settings.bypass_lan,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.bypass_lan = !st.settings.bypass_lan;
+                save_single_field(st, "bypassLan", true);
+            },
+        ),
+        setting_toggle_row(
+            theme,
+            "settings-fakedns",
+            s.enable_fake_dns_label,
+            None,
+            state.settings.enable_fake_dns,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.enable_fake_dns = !st.settings.enable_fake_dns;
+                save_single_field(st, "enableFakeDns", true);
+            },
+        ),
+        hairline_divider(theme),
+        section_title(theme, s.settings_dns, None),
+        labeled_text_input(
+            theme,
+            &TextFieldSpec::new("settings-remote-dns", s.remote_dns_label)
+                .placeholder("https://1.1.1.1/dns-query")
+                .mono(),
+            &state.tools.remote_dns_edit,
+            |st: &mut HacAppState| &mut st.tools.remote_dns_edit,
+        ),
+        labeled_text_input(
+            theme,
+            &TextFieldSpec::new("settings-direct-dns", s.direct_dns_label)
+                .placeholder("223.5.5.5")
+                .mono(),
+            &state.tools.direct_dns_edit,
+            |st: &mut HacAppState| &mut st.tools.direct_dns_edit,
+        ),
+        action_bar(
+            theme,
+            vec![],
+            vec![pill_button(
+                theme,
+                "settings-save-core-btn",
+                s.save,
+                true,
+                false,
+                |st: &mut HacAppState| {
+                    if let Ok(port) = st.tools.mixed_port_edit.text.trim().parse::<u16>()
+                        && port >= 1024
+                    {
+                        st.settings.mixed_port = port;
+                    }
+                    if let Ok(mtu) = st.tools.tun_mtu_edit.text.trim().parse::<u32>()
+                        && (1280..=65535).contains(&mtu)
+                    {
+                        st.settings.tun_mtu = mtu;
+                    }
+                    st.settings.remote_dns = st.tools.remote_dns_edit.text.trim().to_string();
+                    st.settings.direct_dns = st.tools.direct_dns_edit.text.trim().to_string();
+                    st.dispatch(AppCommand::SaveSettings {
+                        settings: Box::new(st.settings.clone()),
+                        fields: vec![
+                            "mixedPort".into(),
+                            "tunMtu".into(),
+                            "remoteDns".into(),
+                            "directDns".into(),
+                        ],
+                        reload_if_running: true,
+                    });
+                },
+            )],
+        ),
+        hairline_divider(theme),
+        section_title(
+            theme,
+            s.controller_title,
+            Some(status_badge(
+                theme,
+                if sb_dash_url.is_some() {
+                    s.sb_dash_running_tag
+                } else {
+                    s.sb_dash_stopped_tag
+                },
+                if sb_dash_url.is_some() {
+                    StatusTone::Success
+                } else {
+                    StatusTone::Neutral
+                },
+            )),
+        ),
+        setting_toggle_row(
+            theme,
+            "settings-ctrl-enable",
+            s.controller_title,
+            Some(s.sb_dash_browser_hint),
+            state.settings.external_controller.enabled,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.external_controller.enabled = !st.settings.external_controller.enabled;
+                save_single_field(st, "externalController", true);
+            },
+        ),
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.5)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(labeled_text_input(
+                        theme,
+                        &TextFieldSpec::new("settings-ctrl-host", s.controller_host)
+                            .placeholder("127.0.0.1")
+                            .mono(),
+                        &state.tools.ctrl_host_edit,
+                        |st: &mut HacAppState| &mut st.tools.ctrl_host_edit,
+                    )),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(labeled_text_input(
+                        theme,
+                        &TextFieldSpec::new("settings-ctrl-port", s.controller_port)
+                            .placeholder("9090")
+                            .mono(),
+                        &state.tools.ctrl_port_edit,
+                        |st: &mut HacAppState| &mut st.tools.ctrl_port_edit,
+                    )),
+            ),
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(labeled_password_input(
+                        theme,
+                        &TextFieldSpec::new("settings-ctrl-secret", s.controller_secret).mono(),
+                        &state.tools.ctrl_secret_edit,
+                        state.tools.ctrl_secret_revealed,
+                        |st: &mut HacAppState| &mut st.tools.ctrl_secret_edit,
+                    )),
+            )
+            .child(
+                row()
+                    .pt(20.0)
+                    .gap(6.0)
+                    .child(pill_button(
+                        theme,
+                        "settings-ctrl-reveal",
+                        if state.tools.ctrl_secret_revealed {
+                            "Hide"
+                        } else {
+                            "Show"
+                        },
+                        false,
+                        false,
+                        |st: &mut HacAppState| {
+                            st.tools.ctrl_secret_revealed = !st.tools.ctrl_secret_revealed;
+                        },
+                    ))
+                    .child(pill_button(
+                        theme,
+                        "settings-ctrl-gen",
+                        s.controller_generate,
+                        false,
+                        false,
+                        |st: &mut HacAppState| {
+                            let sec = generate_controller_secret();
+                            st.tools.ctrl_secret_edit.replace_text(sec.clone());
+                            st.settings.external_controller.secret = sec;
+                        },
+                    )),
+            ),
+        key_value_row(
+            theme,
+            s.controller_address,
+            &ctrl_addr,
+            true,
+            Some(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(pill_button(
+                        theme,
+                        "settings-ctrl-copy-url",
+                        s.controller_copy_address,
+                        false,
+                        false,
+                        move |st: &mut HacAppState, tx: &mut Tx| {
+                            st.copy_text_with_toast(tx, ctrl_addr_copy.clone());
+                        },
+                    ))
+                    .child(pill_button(
+                        theme,
+                        "settings-ctrl-copy-secret",
+                        s.controller_secret,
+                        false,
+                        ctrl_secret_copy.is_empty(),
+                        move |st: &mut HacAppState, tx: &mut Tx| {
+                            st.copy_text_with_toast(tx, ctrl_secret_copy.clone());
+                        },
+                    )),
+            ),
+        ),
+        action_bar(
+            theme,
+            vec![pill_button(
+                theme,
+                "settings-open-sb-dash",
+                s.sb_dash_open_browser,
+                sb_dash_url.is_some(),
+                sb_dash_url.is_none(),
+                |st: &mut HacAppState| st.dispatch(AppCommand::OpenSingBoxDashboard),
+            )],
+            vec![pill_button(
+                theme,
+                "settings-save-ctrl-btn",
+                s.save,
+                false,
+                false,
+                |st: &mut HacAppState| {
+                    let host = st.tools.ctrl_host_edit.text.trim();
+                    st.settings.external_controller.host =
+                        (!host.is_empty()).then(|| host.to_string());
+                    if let Ok(p) = st.tools.ctrl_port_edit.text.trim().parse::<u16>()
+                        && p >= 1024
+                    {
+                        st.settings.external_controller.port = p;
+                    }
+                    st.settings.external_controller.secret =
+                        st.tools.ctrl_secret_edit.text.trim().to_string();
+                    save_single_field(st, "externalController", true);
+                },
+            )],
+        ),
+        hairline_divider(theme),
+        action_bar(
+            theme,
+            vec![
+                pill_button(
+                    theme,
+                    "settings-open-data-dir",
+                    s.open_data_dir,
+                    false,
+                    false,
+                    |st: &mut HacAppState| st.dispatch(AppCommand::OpenDataDir),
+                ),
+                pill_button(
+                    theme,
+                    "settings-preview-config",
+                    s.preview_config_btn,
+                    false,
+                    false,
+                    |st: &mut HacAppState| {
+                        let existing = st.settings.override_json.clone().unwrap_or_default();
+                        st.open_overrides_editor(OverridesDraft {
+                            override_json: existing.clone(),
+                            preview_output: None,
+                            check_error: None,
+                        });
+                        st.dispatch(AppCommand::PreviewConfig {
+                            override_json: (!existing.trim().is_empty()).then_some(existing),
+                        });
+                    },
+                ),
+            ],
+            vec![
+                pill_button(
+                    theme,
+                    "settings-export-backup",
+                    s.export_backup_btn,
+                    false,
+                    false,
+                    |st: &mut HacAppState| st.dispatch(AppCommand::ExportBackup),
+                ),
+                pill_button(
+                    theme,
+                    "settings-import-backup-toggle",
+                    s.import_backup_btn,
+                    false,
+                    false,
+                    |st: &mut HacAppState| {
+                        st.tools.show_backup_import = !st.tools.show_backup_import;
+                    },
+                ),
+            ],
+        ),
+    ];
+
+    if state.tools.show_backup_import {
+        core_children.push(labeled_textarea(
+            theme,
+            "settings-backup-import-json",
+            s.import_backup_btn,
+            "{ \"settings\": ... }",
+            None,
+            4,
+            &state.tools.backup_import_edit,
+            |st: &mut HacAppState| &mut st.tools.backup_import_edit,
+        ));
+        core_children.push(action_bar(
+            theme,
+            vec![],
+            vec![pill_button(
+                theme,
+                "settings-import-backup-apply",
+                s.confirm,
+                true,
+                state.tools.backup_import_edit.text.trim().is_empty(),
+                |st: &mut HacAppState| {
+                    let json = st.tools.backup_import_edit.text.trim().to_string();
+                    if !json.is_empty() {
+                        st.dispatch(AppCommand::ImportBackup { json });
+                        st.tools.backup_import_edit.clear();
+                        st.tools.show_backup_import = false;
+                    }
+                },
+            )],
+        ));
+    }
+
+    let core_sec = collapsible_section(
+        theme,
+        "settings-sec-core",
+        s.settings_core,
+        state.tools.sec_core_open,
+        None,
+        core_children,
+        |st: &mut HacAppState| st.tools.sec_core_open = !st.tools.sec_core_open,
+    );
+
+    // --- 4. Privilege & Service Section ---
+    let priv_sec = view_privilege_section(state, theme, s);
+
+    // --- 5. About Card ---
+    let about_card = prism_card(
+        theme,
+        vec![
+            section_title(theme, s.settings_about, None),
+            key_value_row(theme, "Desktop Version", &state.app_version, true, None),
+            key_value_row(
+                theme,
+                "Target",
+                DesktopTarget::current().feed_key(),
+                true,
+                None,
+            ),
+            key_value_row(
+                theme,
+                "Core / sing-box",
+                format!(
+                    "{} / {}",
+                    if state.status.core_version.is_empty() {
+                        "--"
+                    } else {
+                        state.status.core_version.as_str()
+                    },
+                    if state.status.sing_box_version.is_empty() {
+                        "--"
+                    } else {
+                        state.status.sing_box_version.as_str()
+                    }
+                ),
+                true,
+                None,
+            ),
+            key_value_row(theme, "Data Directory", &state.data_dir, true, None),
+        ],
+    );
+
+    col()
+        .key("page-settings")
+        .w_full()
+        .gap(14.0)
+        .child(header)
+        .child(appearance_sec)
+        .child(system_sec)
+        .child(core_sec)
+        .child(priv_sec)
+        .child(about_card)
+}
+
+pub fn view_updates(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    _cx: &mut Cx<HacAppState>,
+    _layer: &mut Vec<El>,
+) -> El {
+    let upd = &state.update_state;
+    let checking = upd.phase == DesktopUpdatePhase::Checking;
+    let downloading = upd.phase == DesktopUpdatePhase::Downloading;
+    let paused = upd.phase == DesktopUpdatePhase::Paused;
+    let verifying = upd.phase == DesktopUpdatePhase::Verifying;
+    let ready = upd.phase == DesktopUpdatePhase::Ready;
+    let installing = upd.phase == DesktopUpdatePhase::Installing;
+
+    let (phase_label, phase_tone) = match upd.phase {
+        DesktopUpdatePhase::Checking => (s.update_checking, StatusTone::Info),
+        DesktopUpdatePhase::Downloading => (s.update_downloading, StatusTone::Info),
+        DesktopUpdatePhase::Paused => ("Paused", StatusTone::Warning),
+        DesktopUpdatePhase::Verifying => ("Verifying SHA-256", StatusTone::Info),
+        DesktopUpdatePhase::Ready => (s.update_ready_title, StatusTone::Success),
+        DesktopUpdatePhase::Installing => ("Installing...", StatusTone::Info),
+        DesktopUpdatePhase::Failed => ("Failed", StatusTone::Danger),
+        DesktopUpdatePhase::Idle => {
+            if upd.has_update {
+                (s.update_available_title, StatusTone::Info)
+            } else {
+                (s.update_up_to_date, StatusTone::Success)
+            }
+        }
+    };
+
+    let target_key = DesktopTarget::current().feed_key();
+    let header = page_header(
+        theme,
+        s.updates_title,
+        Some(&format!("v{} · {target_key}", state.app_version)),
+        vec![pill_button(
+            theme,
+            "updates-check-now",
+            if checking {
+                s.update_checking
+            } else {
+                s.check_updates_now
+            },
+            true,
+            checking || downloading || verifying || installing,
+            |st: &mut HacAppState| {
+                st.dispatch(AppCommand::CheckUpdates {
+                    silent: false,
+                    trigger: AutoCheckTrigger::Foreground,
+                });
+            },
+        )],
+    );
+
+    let status_card = prism_card(
+        theme,
+        vec![
+            section_title(
+                theme,
+                s.updates_title,
+                Some(status_badge(theme, phase_label, phase_tone)),
+            ),
+            key_value_row(
+                theme,
+                "Current Version",
+                format!("v{}", state.app_version),
+                true,
+                None,
+            ),
+            key_value_row(theme, "Platform Target", target_key, true, None),
+            key_value_row(
+                theme,
+                "Last Checked",
+                format_timestamp_datetime(upd.checked_at_ms),
+                true,
+                None,
+            ),
+            hairline_divider(theme),
+            setting_toggle_row(
+                theme,
+                "updates-auto-check-toggle",
+                s.auto_check_update_label,
+                None,
+                state.settings.auto_check_update.unwrap_or(true),
+                false,
+                |st: &mut HacAppState| {
+                    let next = !st.settings.auto_check_update.unwrap_or(true);
+                    st.settings.auto_check_update = Some(next);
+                    save_single_field(st, "autoCheckUpdate", false);
+                },
+            ),
+        ],
+    );
+
+    let mut page = col()
+        .key("page-updates")
+        .w_full()
+        .gap(14.0)
+        .child(header)
+        .child(status_card);
+
+    if let Some(err) = upd.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        page = page.child(
+            inline_alert_banner(theme, AlertTone::Danger, Some("Update Error"), err, None)
+                .key("updates-error-banner"),
+        );
+    }
+
+    if let Some(rel) = &upd.release {
+        let mut release_rows = vec![section_title(
+            theme,
+            format!("{} v{}", s.update_available_title, rel.latest_version),
+            Some(status_badge(
+                theme,
+                match upd.sha256_verified {
+                    Some(true) => "SHA-256 Verified",
+                    Some(false) => "SHA-256 Mismatch",
+                    None if rel
+                        .update_asset
+                        .as_ref()
+                        .is_some_and(|a| !a.sha256.is_empty()) =>
+                    {
+                        "SHA-256 Protected"
+                    }
+                    None => "GitHub Release",
+                },
+                match upd.sha256_verified {
+                    Some(true) => StatusTone::Success,
+                    Some(false) => StatusTone::Danger,
+                    None => StatusTone::Info,
+                },
+            )),
+        )];
+
+        if !rel.sing_box_version.is_empty() {
+            release_rows.push(key_value_row(
+                theme,
+                "sing-box Core",
+                &rel.sing_box_version,
+                true,
+                None,
+            ));
+        }
+        if !rel.published_at.is_empty() {
+            release_rows.push(key_value_row(
+                theme,
+                "Published",
+                &rel.published_at,
+                true,
+                None,
+            ));
+        }
+        if let Some(via_proxy) = upd.via_proxy {
+            release_rows.push(key_value_row(
+                theme,
+                "Route",
+                if via_proxy { "Local Proxy" } else { "Direct" },
+                false,
+                None,
+            ));
+        }
+
+        if downloading || paused || verifying || ready {
+            let ratio = if upd.total_bytes > 0 {
+                (upd.downloaded_bytes as f32 / upd.total_bytes as f32).clamp(0.0, 1.0)
+            } else if ready {
+                1.0
+            } else {
+                0.0
+            };
+            let pct = (ratio * 100.0).round() as u32;
+            let progress_meta = format!(
+                "{} / {} ({pct}%) · {}",
+                format_bytes(upd.downloaded_bytes),
+                format_bytes(upd.total_bytes),
+                format_speed(upd.speed_bytes_per_sec)
+            );
+            release_rows.push(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(progress_bar(theme, ratio, true))
+                    .child(
+                        text(progress_meta)
+                            .font(theme.kit.ty.mono)
+                            .color(theme.tokens.text_muted),
+                    ),
+            );
+        }
+
+        if !rel.release_notes.trim().is_empty() {
+            release_rows.push(hairline_divider(theme));
+            release_rows.push(
+                text(s.startup_update_notes_label)
+                    .font(theme.kit.ty.small_medium)
+                    .color(theme.tokens.text_muted),
+            );
+            release_rows.push(
+                col()
+                    .key("updates-notes-scroll")
+                    .w_full()
+                    .max_h(220.0)
+                    .padding(10.0)
+                    .radius(theme.tokens.radii.control)
+                    .fill(theme.tokens.block)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        text(rel.release_notes.clone())
+                            .font(theme.kit.ty.small)
+                            .color(theme.tokens.text)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        }
+
+        let mut left_actions = Vec::new();
+        if !rel.html_url.trim().is_empty() {
+            let html_url = rel.html_url.clone();
+            left_actions.push(pill_button(
+                theme,
+                "updates-open-release-url",
+                "Release Page",
+                false,
+                false,
+                move |st: &mut HacAppState| {
+                    st.dispatch(AppCommand::OpenExternalUrl(html_url.clone()));
+                },
+            ));
+        }
+        if upd.has_update && !ready && !downloading && !verifying && !installing {
+            let ver = rel.latest_version.clone();
+            left_actions.push(pill_button(
+                theme,
+                "updates-skip-version",
+                s.update_skip_version,
+                false,
+                false,
+                move |st: &mut HacAppState| {
+                    st.dispatch(AppCommand::DismissUpdateVersion(ver.clone()));
+                    st.push_toast(ToastTone::Info, format!("Skipped v{ver}"));
+                },
+            ));
+        }
+
+        let mut right_actions = Vec::new();
+        if downloading {
+            right_actions.push(pill_button(
+                theme,
+                "updates-pause-btn",
+                s.pause_logs,
+                false,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::PauseUpdate),
+            ));
+            right_actions.push(pill_button(
+                theme,
+                "updates-cancel-btn",
+                s.cancel,
+                false,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::CancelUpdate),
+            ));
+        } else if paused {
+            right_actions.push(pill_button(
+                theme,
+                "updates-resume-btn",
+                s.resume_logs,
+                true,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::DownloadUpdate),
+            ));
+            right_actions.push(pill_button(
+                theme,
+                "updates-cancel-btn",
+                s.cancel,
+                false,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::CancelUpdate),
+            ));
+        } else if ready {
+            right_actions.push(pill_button(
+                theme,
+                "updates-install-btn",
+                s.update_install_action,
+                true,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::ApplyUpdate),
+            ));
+        } else if upd.has_update {
+            right_actions.push(pill_button(
+                theme,
+                "updates-download-btn",
+                s.update_download_action,
+                true,
+                checking || verifying || installing,
+                |st: &mut HacAppState| st.dispatch(AppCommand::DownloadUpdate),
+            ));
+        }
+
+        release_rows.push(hairline_divider(theme));
+        release_rows.push(action_bar(theme, left_actions, right_actions));
+
+        page = page.child(prism_card(theme, release_rows).key("updates-release-card"));
+    }
+
+    page
+}

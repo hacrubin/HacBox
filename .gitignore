@@ -46,13 +46,13 @@ libcore/build/
 .DS_Store
 Thumbs.db
 
-# Desktop (Electron + Go core-daemon) build artifacts
-desktop/node_modules/
-desktop/out/
+# Desktop (Pure-Rust/Rune + Go core-daemon) build artifacts
+!desktop/build/
+!desktop/build/**
+desktop/target/
 desktop/dist/
 desktop/resources/bin/
 desktop/resources/rulesets/
 desktop/resources/sb-dashboard/
-*.tsbuildinfo
 core-daemon/bin/
 

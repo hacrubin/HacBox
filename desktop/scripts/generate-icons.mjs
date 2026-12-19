@@ -8,7 +8,7 @@ const buildDir = resolve(__dirname, '..', 'build')
 mkdirSync(buildDir, { recursive: true })
 
 // Exact HacBoxAppIcon visual language with 4x4 MSAA supersampling & small-size optical tuning
-// so 16/20/24/32px Windows tray frames and 22/44px macOS Retina frames render razor-sharp.
+// so Windows multi-DPI tray ICO frames and Linux/cross-platform PNG icons render razor-sharp.
 function sdfRoundRect(px, py, cx, cy, hw, hh, r) {
   const qx = Math.abs(px - cx) - (hw - r)
   const qy = Math.abs(py - cy) - (hh - r)
@@ -310,10 +310,20 @@ writeFileSync(
   encodeICO(trayIcoSizes.map((s) => encodeICOFrame(s, renderHacBoxRGBA(s, IDLE_RGB, { isTraySmall: true, isIdle: true }))))
 )
 
-// 3. macOS / fallback crisp 1x (22px) + Retina 2x (44px) PNGs
+// 3. Cross-platform crisp 1x (22px) + HiDPI 2x (44px) tray PNGs (embedded by Rune desktop)
 writeFileSync(resolve(buildDir, 'tray-active.png'), encodePNG(22, renderHacBoxRGBA(22, ACTIVE_RGB, { isTraySmall: true })))
 writeFileSync(resolve(buildDir, 'tray-active@2x.png'), encodePNG(44, renderHacBoxRGBA(44, ACTIVE_RGB, { isTraySmall: true })))
 writeFileSync(resolve(buildDir, 'tray-idle.png'), encodePNG(22, renderHacBoxRGBA(22, IDLE_RGB, { isTraySmall: true, isIdle: true })))
 writeFileSync(resolve(buildDir, 'tray-idle@2x.png'), encodePNG(44, renderHacBoxRGBA(44, IDLE_RGB, { isTraySmall: true, isIdle: true })))
 
-console.log('[generate-icons] Generated HiDPI 4x-MSAA icon.png, icon.ico, tray-{active,idle}.ico (16..64px), and @1x/@2x PNGs')
+// 4. Linux XDG hicolor app icons (16..512px) for .deb & .AppImage packaging
+const hicolorDir = resolve(buildDir, 'icons')
+mkdirSync(hicolorDir, { recursive: true })
+for (const size of [16, 24, 32, 48, 64, 128, 256, 512]) {
+  writeFileSync(
+    resolve(hicolorDir, `${size}x${size}.png`),
+    encodePNG(size, renderHacBoxRGBA(size, ACTIVE_RGB, { isTraySmall: size <= 32 }))
+  )
+}
+
+console.log('[generate-icons] Generated HiDPI 4x-MSAA icon.png, icon.ico, tray-{active,idle}.{ico,png}, and hicolor icons (16..512px)')

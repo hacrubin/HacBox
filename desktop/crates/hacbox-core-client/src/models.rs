@@ -1,0 +1,1128 @@
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use hacbox_platform::SystemProxyCheckState;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+pub type SystemProxyCheck = SystemProxyCheckState;
+
+/// Deserializes JSON `null` (emitted by Go for empty/nil slices and maps) as `T::default()`
+/// instead of failing with `invalid type: null, expected a sequence`.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub server_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_insecure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_short_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detour_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_hops: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_sing_box_json: Option<String>,
+    /// Preserves all remaining protocol-specific fields losslessly across JSON round-trips.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyGroup {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default, rename = "type")]
+    pub group_type: String,
+    #[serde(default)]
+    pub selected: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub member_refs: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_group_ids: Vec<i64>,
+    #[serde(default)]
+    pub include_all_nodes: bool,
+    #[serde(default)]
+    pub include_regex: String,
+    #[serde(default)]
+    pub exclude_regex: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub interval_sec: i64,
+    #[serde(default)]
+    pub tolerance_ms: i64,
+    #[serde(default)]
+    pub idle_timeout_sec: i64,
+    #[serde(default)]
+    pub interrupt_exist_connections: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub order_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_group_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundGroupSnapshot {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default, rename = "type")]
+    pub group_type: String,
+    #[serde(default)]
+    pub selected: String,
+    #[serde(default)]
+    pub resolved: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub chain: Vec<String>,
+    #[serde(default)]
+    pub delay_ms: i64,
+    #[serde(default)]
+    pub selectable: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub all: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delays: Option<BTreeMap<String, i64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyGroup {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub group_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub auto_update_interval_hr: i64,
+    #[serde(default)]
+    pub last_updated_ms: i64,
+    #[serde(default)]
+    pub upload_bytes: i64,
+    #[serde(default)]
+    pub download_bytes: i64,
+    #[serde(default)]
+    pub total_bytes: i64,
+    #[serde(default)]
+    pub expire_ms: i64,
+    #[serde(default)]
+    pub order_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyProfile {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub group_id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub config: ProxyConfig,
+    #[serde(default)]
+    pub latency_ms: i64,
+    #[serde(default)]
+    pub order_index: i64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub tx_bytes: i64,
+    #[serde(default)]
+    pub rx_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingRule {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub order_index: i64,
+    #[serde(default)]
+    pub domains: String,
+    #[serde(default)]
+    pub domain_suffixes: String,
+    #[serde(default)]
+    pub domain_keywords: String,
+    #[serde(default)]
+    pub ip_cidrs: String,
+    #[serde(default)]
+    pub rule_sets: String,
+    #[serde(default)]
+    pub ports: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<String>,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub process_names: String,
+    #[serde(default)]
+    pub process_paths: String,
+    #[serde(default)]
+    pub process_path_regexes: String,
+    #[serde(default)]
+    pub outbound: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_group_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub default_outbound: String,
+    #[serde(default)]
+    pub order_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_group_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupNodeAppend {
+    #[serde(default)]
+    pub target_group_tag: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub member_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OverrideConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepend_rules: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_rules: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_dns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_dns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_node_groups: Option<Vec<GroupNodeAppend>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_merge_patch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PerAppEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub exec_path: String,
+    #[serde(default)]
+    pub match_mode: String,
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeControllerEndpoint {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub dashboard: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalControllerSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub native: NativeControllerEndpoint,
+    #[serde(default)]
+    pub panel_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_routes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node_allow_lan_access: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detour_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscalePeerStatus {
+    #[serde(default)]
+    pub stable_id: String,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub dns_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tailscale_ips: Vec<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub exit_node: bool,
+    #[serde(default)]
+    pub exit_node_option: bool,
+    #[serde(default)]
+    pub expired: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_expiry: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleStatusSnapshot {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub endpoint_active: bool,
+    #[serde(default)]
+    pub backend_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_dns_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_auth: Option<bool>,
+    #[serde(default, rename = "self", skip_serializing_if = "Option::is_none")]
+    pub self_peer: Option<TailscalePeerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node: Option<TailscalePeerStatus>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub peers: Vec<TailscalePeerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscalePingResult {
+    #[serde(default)]
+    pub latency_ms: f64,
+    #[serde(default)]
+    pub is_direct: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derp_region_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derp_region_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default)]
+    pub outbound_mode: String,
+    #[serde(default)]
+    pub system_proxy_enabled: bool,
+    #[serde(default)]
+    pub tun_enabled: bool,
+    #[serde(default)]
+    pub win_bridge_enabled: bool,
+    #[serde(default)]
+    pub mixed_port: u16,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub external_controller: ExternalControllerSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<TailscaleConfig>,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub strict_route: bool,
+    #[serde(default)]
+    pub ipv6_mode: String,
+    #[serde(default)]
+    pub tun_mtu: u32,
+    #[serde(default)]
+    pub tun_stack: String,
+    #[serde(default)]
+    pub sniff_enabled: bool,
+    #[serde(default)]
+    pub resolve_destination: bool,
+    #[serde(default)]
+    pub bypass_lan: bool,
+    #[serde(default)]
+    pub bypass_lan_in_core: bool,
+    #[serde(default)]
+    pub rule_set_source: String,
+    #[serde(default)]
+    pub remote_dns: String,
+    #[serde(default)]
+    pub remote_dns_strategy: String,
+    #[serde(default)]
+    pub direct_dns: String,
+    #[serde(default)]
+    pub direct_dns_strategy: String,
+    #[serde(default)]
+    pub server_domain_strategy: String,
+    #[serde(default)]
+    pub enable_dns_routing: bool,
+    #[serde(default)]
+    pub enable_fake_dns: bool,
+    #[serde(default)]
+    pub per_app_enabled: bool,
+    #[serde(default)]
+    pub per_app_bypass_mode: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub per_app_entries: Vec<PerAppEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_app_bypass_entries: Option<Vec<PerAppEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_app_proxy_entries: Option<Vec<PerAppEntry>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tun_app_bundles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_bypass_bundles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_proxy_bundles: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub win_bridge_bundles: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub win_bridge_entries: Vec<PerAppEntry>,
+    #[serde(default)]
+    pub url_test_url: String,
+    #[serde(default)]
+    pub url_test_concurrency: u32,
+    #[serde(default)]
+    pub theme_mode: String,
+    #[serde(default)]
+    pub pure_black_dark: bool,
+    #[serde(default)]
+    pub seed_color_index: i32,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dashboard_style: String,
+    #[serde(default)]
+    pub selected_profile_id: i64,
+    #[serde(default)]
+    pub selected_group_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_routing_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_profile_by_group: Option<BTreeMap<String, i64>>,
+    #[serde(default)]
+    pub proxy_grid_columns: i32,
+    #[serde(default)]
+    pub proxy_sort_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_groups_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_group_emojis: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_json: Option<String>,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_lightweight: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightweight_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightweight_delay_sec: Option<i64>,
+    #[serde(default)]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub auto_connect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_check_update: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_update_version: Option<String>,
+    #[serde(default)]
+    pub sync_provider: String,
+    #[serde(default)]
+    pub sync_file_name: String,
+    #[serde(default)]
+    pub sync_encryption_password: String,
+    #[serde(default)]
+    pub sync_last_at_ms: i64,
+    #[serde(default)]
+    pub sync_last_device: String,
+    #[serde(default)]
+    pub webdav_url: String,
+    #[serde(default)]
+    pub webdav_username: String,
+    #[serde(default)]
+    pub webdav_password: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRemoteMeta {
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub group_count: i64,
+    #[serde(default)]
+    pub profile_count: i64,
+    #[serde(default)]
+    pub rule_count: i64,
+    #[serde(default)]
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CoreState {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WinBridgeState {
+    #[default]
+    Off,
+    Standby,
+    Active,
+    WaitingNetwork,
+    Recovering,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreStatus {
+    #[serde(default)]
+    pub state: CoreState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_instance_id: Option<String>,
+    #[serde(default)]
+    pub active_profile_id: i64,
+    #[serde(default)]
+    pub active_profile_name: String,
+    #[serde(default)]
+    pub connected_since_ms: i64,
+    #[serde(default)]
+    pub system_proxy_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy_waiting: Option<bool>,
+    #[serde(default)]
+    pub tun_active: bool,
+    #[serde(default)]
+    pub win_bridge_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_bridge_state: Option<WinBridgeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_bridge_message: Option<String>,
+    #[serde(default)]
+    pub mixed_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_clash_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_clash_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_native_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_dashboard_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub core_version: String,
+    #[serde(default)]
+    pub sing_box_version: String,
+    #[serde(default)]
+    pub running_as_service: bool,
+    #[serde(default)]
+    pub privilege_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreStatsSnapshot {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub uplink_total: i64,
+    #[serde(default)]
+    pub downlink_total: i64,
+    #[serde(default)]
+    pub proxy_uplink_total: i64,
+    #[serde(default)]
+    pub proxy_downlink_total: i64,
+    #[serde(default)]
+    pub direct_uplink_total: i64,
+    #[serde(default)]
+    pub direct_downlink_total: i64,
+    #[serde(default)]
+    pub uplink_rate: i64,
+    #[serde(default)]
+    pub downlink_rate: i64,
+    #[serde(default)]
+    pub proxy_up_rate: i64,
+    #[serde(default)]
+    pub proxy_down_rate: i64,
+    #[serde(default)]
+    pub direct_up_rate: i64,
+    #[serde(default)]
+    pub direct_down_rate: i64,
+    #[serde(default)]
+    pub active_connections: i64,
+    #[serde(default)]
+    pub memory_bytes: i64,
+    #[serde(default)]
+    pub goroutines: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveConnection {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub destination: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub outbound: String,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub process_name: String,
+    #[serde(default)]
+    pub start_time_ms: i64,
+    #[serde(default)]
+    pub upload: i64,
+    #[serde(default)]
+    pub download: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficTimeBucket {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub proxy_bytes: i64,
+    #[serde(default)]
+    pub direct_bytes: i64,
+    #[serde(default)]
+    pub total_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppTrafficRankItem {
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    #[serde(default)]
+    pub proxy_up: i64,
+    #[serde(default)]
+    pub proxy_down: i64,
+    #[serde(default)]
+    pub direct_up: i64,
+    #[serde(default)]
+    pub direct_down: i64,
+    #[serde(default)]
+    pub total_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainTrafficRankItem {
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub proxy_up: i64,
+    #[serde(default)]
+    pub proxy_down: i64,
+    #[serde(default)]
+    pub direct_up: i64,
+    #[serde(default)]
+    pub direct_down: i64,
+    #[serde(default)]
+    pub total_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeTrafficTotals {
+    #[serde(default)]
+    pub tx_bytes: i64,
+    #[serde(default)]
+    pub rx_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficStatsResponse {
+    #[serde(default)]
+    pub range: String,
+    #[serde(default)]
+    pub total_bytes: i64,
+    #[serde(default)]
+    pub proxy_up: i64,
+    #[serde(default)]
+    pub proxy_down: i64,
+    #[serde(default)]
+    pub direct_up: i64,
+    #[serde(default)]
+    pub direct_down: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub buckets: Vec<TrafficTimeBucket>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub apps: Vec<AppTrafficRankItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<DomainTrafficRankItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<BTreeMap<String, NodeTrafficTotals>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetEntry {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source_type: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub mirror_aware: bool,
+    #[serde(default)]
+    pub auto_update_interval_hr: i64,
+    #[serde(default)]
+    pub file_size_bytes: i64,
+    #[serde(default)]
+    pub last_updated_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogRuleSet {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetsListResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub entries: Vec<RuleSetEntry>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub catalog: Vec<CatalogRuleSet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreLogEntry {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub timestamp_ms: i64,
+    #[serde(default)]
+    pub level: i32,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Deterministic total ordering for merged Go LogHub entries (positive monotonic IDs)
+/// and desktop-client `[core]` stderr entries (negative decrementing IDs: -1 older than -2).
+pub fn compare_log_entries(a: &CoreLogEntry, b: &CoreLogEntry) -> Ordering {
+    if a.timestamp_ms != b.timestamp_ms {
+        return a.timestamp_ms.cmp(&b.timestamp_ms);
+    }
+    if a.id < 0 && b.id < 0 {
+        return b.id.cmp(&a.id);
+    }
+    if a.id >= 0 && b.id >= 0 {
+        return a.id.cmp(&b.id);
+    }
+    if a.id >= 0 {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressIpInfo {
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub country_code: String,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub org: String,
+    #[serde(default)]
+    pub asn: String,
+    #[serde(default)]
+    pub ip_type: String,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abuser_score: Option<f64>,
+    #[serde(default)]
+    pub is_proxy_or_vpn: bool,
+    #[serde(default)]
+    pub is_direct: bool,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub checked_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledAppInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub exec_path: String,
+    #[serde(default)]
+    pub install_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data: Option<String>,
+    #[serde(default)]
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningProcessInfo {
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub exec_path: String,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppBundleInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub process_hints: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub detected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data: Option<String>,
+    #[serde(default)]
+    pub supports_sync: bool,
+    #[serde(default)]
+    pub sync_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivilegeStatus {
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub is_elevated: bool,
+    #[serde(default)]
+    pub service_installed: bool,
+    #[serde(default)]
+    pub service_running: bool,
+    #[serde(default)]
+    pub mac_setuid_granted: bool,
+    #[serde(default)]
+    pub tun_ready: bool,
+    #[serde(default)]
+    pub win_bridge_available: bool,
+    #[serde(default)]
+    pub core_executable_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StateSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_instance_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub settings: AppSettings,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub groups: Vec<ProxyGroup>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub profiles: Vec<ProxyProfile>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub rules: Vec<RoutingRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_profiles: Option<Vec<RoutingProfile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_sys_proxy_bypass: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_groups: Option<Vec<PolicyGroup>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_groups: Option<Vec<OutboundGroupSnapshot>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: CoreStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_status: Option<TailscaleStatusSnapshot>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub privilege: PrivilegeStatus,
+    #[serde(default)]
+    pub timestamp: i64,
+}
+
+/// Go `policy/list` response envelope (`{"policyGroups": [...], "runtimeGroups": [...]}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyListResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub policy_groups: Vec<PolicyGroup>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub runtime_groups: Vec<OutboundGroupSnapshot>,
+}
+
+/// Go `core/previewConfig` response envelope (`{"configJson": ..., "valid": ..., "error": ..., "warnings": [...]}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewConfigResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub config_json: String,
+    #[serde(default)]
+    pub valid: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub error: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy_check: Option<SystemProxyCheck>,
+    pub app_version: String,
+    pub platform: String,
+    pub arch: String,
+    pub data_dir: String,
+    pub is_dev: bool,
+}
+
+pub fn is_status_revision_stale(
+    incoming: Option<&CoreStatus>,
+    last_accepted_revision: i64,
+) -> bool {
+    if last_accepted_revision <= 0 {
+        return false;
+    }
+    let rev = incoming.and_then(|s| s.status_revision).unwrap_or(0);
+    if rev <= 0 {
+        return true;
+    }
+    rev < last_accepted_revision
+}
+
+pub fn resolve_win_bridge_runtime_state(
+    status: Option<&CoreStatus>,
+    settings: Option<&AppSettings>,
+) -> WinBridgeState {
+    let want_bridge = settings.is_some_and(|s| {
+        s.win_bridge_enabled
+            && !s.tun_enabled
+            && !s.outbound_mode.trim().eq_ignore_ascii_case("DIRECT")
+    });
+    if !want_bridge {
+        return WinBridgeState::Off;
+    }
+    if let Some(st) = status {
+        if let Some(reported) = st.win_bridge_state
+            && reported != WinBridgeState::Off
+        {
+            if reported == WinBridgeState::Active && !st.win_bridge_active {
+                return WinBridgeState::Failed;
+            }
+            return reported;
+        }
+        if st.state != CoreState::Running {
+            return WinBridgeState::Off;
+        }
+        if st.win_bridge_active {
+            WinBridgeState::Active
+        } else {
+            WinBridgeState::Failed
+        }
+    } else {
+        WinBridgeState::Off
+    }
+}

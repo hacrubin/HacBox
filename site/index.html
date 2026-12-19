@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>HacBox — 跨平台代理客户端</title>
-  <meta name="description" content="基于 sing-box 的跨平台代理客户端。下载适用于 Windows、Android 或 macOS 的 HacBox。" />
+  <meta name="description" content="基于 sing-box 的跨平台代理客户端。下载适用于 Windows、Linux 或 Android 的 HacBox。" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="stylesheet" href="./styles.css" />
   <link rel="stylesheet" href="./bridge.css" />
@@ -100,10 +100,6 @@
             </svg>
             <span id="heroDownloadLabel">选择下载版本</span>
           </a>
-          <div id="macChoices" class="package-links" hidden>
-            <a href="#download" data-installer="macos-arm64.dmg">macOS · Apple Silicon</a>
-            <a href="#download" data-installer="macos-x64.dmg">macOS · Intel</a>
-          </div>
           <a id="otherDownloads" href="#download" data-i18n="otherPlatforms" hidden>其他平台</a>
         </div>
       </div>
@@ -185,8 +181,15 @@
         <div class="download-row">
           <h3>Windows <span>10 / 11 · x64</span></h3>
           <div class="package-links">
-            <a data-package="win-x64.msi" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.3/HacBox-v0.2.6.3-win-x64.msi">MSI</a>
-            <a data-package="win-x64.zip" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.3/HacBox-v0.2.6.3-win-x64.zip">ZIP</a>
+            <a data-package="win32-x64.zip" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.3/HacBox-v0.2.6.3-win-x64.zip">ZIP</a>
+          </div>
+        </div>
+        <div class="download-row">
+          <h3>Linux <span>x64</span></h3>
+          <div class="package-links">
+            <a data-package="linux-x64.AppImage" href="https://github.com/hacrubin/HacBox/releases">AppImage</a>
+            <a data-package="linux-x64.deb" href="https://github.com/hacrubin/HacBox/releases">DEB</a>
+            <a data-package="linux-x64.tar.gz" href="https://github.com/hacrubin/HacBox/releases">TAR.GZ</a>
           </div>
         </div>
         <div class="download-row">
@@ -195,27 +198,13 @@
             <a data-package="arm64-v8a.apk" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-arm64-v8a.apk">APK</a>
           </div>
         </div>
-        <div class="download-row">
-          <h3>macOS <span>Apple Silicon</span></h3>
-          <div class="package-links">
-            <a data-package="macos-arm64.dmg" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-macos-arm64.dmg">DMG</a>
-            <a data-package="macos-arm64.zip" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-macos-arm64.zip">ZIP</a>
-          </div>
-        </div>
-        <div class="download-row">
-          <h3>macOS <span>Intel</span></h3>
-          <div class="package-links">
-            <a data-package="macos-x64.dmg" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-macos-x64.dmg">DMG</a>
-            <a data-package="macos-x64.zip" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-macos-x64.zip">ZIP</a>
-          </div>
-        </div>
       </div>
-      <details class="mac-tip">
-        <summary data-i18n="macTip">macOS 首次打开提示无法验证开发者？</summary>
-        <p data-i18n="macSteps">确认安装包来源后，将 HacBox 拖入「应用程序」，在终端执行以下命令。</p>
-        <div class="mac-command">
-          <code class="hb-mono">sudo xattr -rd com.apple.quarantine /Applications/HacBox.app</code>
-          <button type="button" id="copyMacCmd" class="ctrl-pill" data-i18n="copyBtn">复制</button>
+      <details class="platform-tip">
+        <summary data-i18n="linuxTip">Linux 使用 AppImage 或 DEB 安装提示</summary>
+        <p data-i18n="linuxSteps">AppImage 下载后赋予可执行权限即可直接运行；Debian / Ubuntu 用户也可直接安装 .deb 包。</p>
+        <div class="platform-command">
+          <code class="hb-mono">chmod +x HacBox-*-linux-x64.AppImage &amp;&amp; ./HacBox-*-linux-x64.AppImage</code>
+          <button type="button" id="copyLinuxCmd" class="ctrl-pill" data-i18n="copyBtn">复制</button>
         </div>
       </details>
     </section>

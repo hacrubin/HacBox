@@ -1,0 +1,251 @@
+//! Unified off-thread command enum bridging Rune UI handlers and tray actions
+//! to `hacbox-core-client`, `hacbox-updater`, and OS runtimes.
+
+use std::sync::mpsc::Sender;
+
+use hacbox_core_client::{
+    AppSettings, PerAppEntry, PolicyGroup, ProxyGroup, ProxyProfile, RoutingProfile, RoutingRule,
+    RuleSetEntry, TailscaleConfig,
+};
+use hacbox_updater::AutoCheckTrigger;
+
+/// Every user- or lifecycle-initiated asynchronous action executed off the Rune UI thread.
+#[derive(Debug, Clone)]
+pub enum AppCommand {
+    // Core transport & lifecycle
+    ReconnectCore,
+    RefreshState,
+    Connect,
+    Disconnect,
+    ToggleConnect,
+    ReloadCore,
+    ResetNetwork,
+    PowerEvent {
+        event: String,
+        source: String,
+    },
+    CheckConfig {
+        config_json: String,
+    },
+    PreviewConfig {
+        override_json: Option<String>,
+    },
+
+    // Nodes, groups & subscriptions
+    SelectNode(i64),
+    ActivateGroup(i64),
+    SaveNode(Box<ProxyProfile>),
+    DeleteNode(i64),
+    ClearLatencies(i64),
+    ResetProfileTraffic,
+    DeleteTimedOut(i64),
+    DeduplicateNodes(i64),
+    BatchExportNodes(i64),
+    ExportSingleNode(i64),
+    ImportLinks {
+        text: String,
+        group_id: i64,
+        group_name: String,
+    },
+    ImportQrImageBytes {
+        png_bytes: Vec<u8>,
+        group_id: i64,
+    },
+    AddSubscription {
+        url: String,
+        name: String,
+        import_mode: String,
+        user_agent: String,
+        auto_update: bool,
+        interval_hr: i64,
+    },
+    ImportRawSubscription {
+        name: String,
+        content: String,
+        import_mode: String,
+    },
+    UpdateSubscription(i64),
+    UpdateAllSubscriptions,
+    SaveGroup(Box<ProxyGroup>),
+    DeleteGroup(i64),
+
+    // URL latency tests
+    TestNode(i64),
+    TestNodes(Vec<i64>),
+    TestAllNodes(i64),
+    CancelUrlTests,
+
+    // Policy groups
+    RefreshPolicyGroups,
+    SavePolicyGroup(Box<PolicyGroup>),
+    DeletePolicyGroup(i64),
+    ReorderPolicyGroups(Vec<i64>),
+    ApplyDefaultPolicyGroups {
+        language: String,
+    },
+    SelectGroupMember {
+        group_tag: String,
+        target_tag: String,
+        sub_group_id: i64,
+    },
+    TestPolicyGroup {
+        group_tag: String,
+        timeout_ms: u32,
+    },
+
+    // Routing rules, profiles & rule-sets
+    SaveRoutingRule(Box<RoutingRule>),
+    DeleteRoutingRule(i64),
+    ToggleRoutingRule {
+        rule_id: i64,
+        enabled: bool,
+    },
+    ResetDefaultRules {
+        profile_id: String,
+    },
+    SaveRoutingProfile {
+        profile: RoutingProfile,
+        seed_default_rules: bool,
+    },
+    DuplicateRoutingProfile {
+        source_id: String,
+        name: String,
+    },
+    DeleteRoutingProfile(String),
+    SelectRoutingProfile(String),
+    RefreshRuleSets,
+    SaveRuleSet(Box<RuleSetEntry>),
+    UpdateRuleSet(String),
+    DeleteRuleSet(String),
+    UpdateAllRuleSets,
+
+    // Per-app proxy, WinBridge & local CLI tool sync
+    RefreshInstalledApps {
+        force: bool,
+    },
+    RefreshRunningProcesses,
+    RefreshAppBundles {
+        force: bool,
+        scope: String,
+    },
+    SyncLocalTool {
+        id: String,
+        enable: bool,
+        scope: String,
+    },
+    SaveAppProxy {
+        enabled: bool,
+        bypass_mode: bool,
+        entries: Vec<PerAppEntry>,
+        bundles: Vec<String>,
+    },
+    SaveWinBridge {
+        enabled: bool,
+        entries: Vec<PerAppEntry>,
+        bundles: Vec<String>,
+    },
+
+    // Traffic, connections, logs & egress IP
+    RefreshTrafficStats {
+        range: String,
+    },
+    ResetTrafficStats {
+        include_profiles: bool,
+    },
+    RefreshConnections,
+    CloseConnection(String),
+    CloseAllConnections,
+    SetLogStream(bool),
+    RefreshRecentLogs,
+    ClearLogs,
+    InspectEgress {
+        outbound_tag: String,
+    },
+
+    // Tailscale
+    RefreshTailscale,
+    TailscaleLogin {
+        config: TailscaleConfig,
+    },
+    TailscaleLogout,
+    TailscaleSetExitNode {
+        stable_id: String,
+        exit_node: String,
+    },
+    TailscalePing {
+        peer_ip: String,
+        timeout_ms: u32,
+    },
+
+    // Cloud sync & backup
+    CloudSyncTest,
+    CloudSyncInspect,
+    CloudSyncUpload,
+    CloudSyncDownload,
+    ExportBackup,
+    ImportBackup {
+        json: String,
+    },
+
+    // Settings, modes & privileges
+    SaveSettings {
+        settings: Box<AppSettings>,
+        fields: Vec<String>,
+        reload_if_running: bool,
+    },
+    SetOutboundMode(String),
+    ToggleSystemProxy,
+    ToggleTun,
+    ToggleWinBridge,
+    InstallService,
+    UninstallService,
+    RefreshPrivilegeStatus,
+    SetAutostart(bool),
+
+    // Desktop self-updater
+    CheckUpdates {
+        silent: bool,
+        trigger: AutoCheckTrigger,
+    },
+    DownloadUpdate,
+    PauseUpdate,
+    CancelUpdate,
+    ApplyUpdate,
+    DismissUpdateVersion(String),
+
+    // External URLs, dashboard & window/app lifecycle
+    OpenSingBoxDashboard,
+    OpenExternalUrl(String),
+    OpenDataDir,
+    WindowVisibilityChanged(bool),
+    ShowMainWindow,
+    HideToTray,
+    QuitApp,
+}
+
+/// Thread-safe handle embedded in `HacAppState` so UI handlers can dispatch commands
+/// without blocking the UI thread or knowing about transport internals.
+#[derive(Clone)]
+pub struct CommandBus {
+    tx: Option<Sender<AppCommand>>,
+}
+
+impl Default for CommandBus {
+    fn default() -> Self {
+        Self::disconnected()
+    }
+}
+
+impl CommandBus {
+    pub fn new(tx: Sender<AppCommand>) -> Self {
+        Self { tx: Some(tx) }
+    }
+
+    pub fn disconnected() -> Self {
+        Self { tx: None }
+    }
+
+    pub fn send(&self, cmd: AppCommand) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(cmd).is_ok())
+    }
+}

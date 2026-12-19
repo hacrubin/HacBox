@@ -1,0 +1,21 @@
+[package]
+name = "hacbox-win-runtime"
+version = "0.3.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Windows desktop reliability runtime for HacBox: Win32 SessionEndWatcher, UserSessionSysProxy state machine, LightweightController, and native updater plan launcher."
+
+[dependencies]
+hacbox-core-client = { path = "../hacbox-core-client" }
+hacbox-platform = { path = "../hacbox-platform" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+] }

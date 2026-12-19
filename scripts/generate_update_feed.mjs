@@ -85,22 +85,42 @@ export function isPrereleaseTag(tag) {
   return clean.includes('-')
 }
 
+const BLOCKED_ASSET_SUFFIXES = [
+  '.sha256',
+  '.sha256sum',
+  '.sha512',
+  '.sig',
+  '.asc',
+  '.minisig',
+  '.zsync',
+  '.blockmap',
+  '.txt',
+  '.json'
+]
+
 export function classifyDesktopAssetKey(name) {
   const lower = String(name || '').trim().toLowerCase()
   if (!lower) return ''
+  // Explicitly reject checksum, signature, and metadata sidecars before matching package suffixes.
+  if (BLOCKED_ASSET_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+    return ''
+  }
   if (lower.endsWith('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi'
-  if (lower.endsWith('-win-x64.zip')) return 'win32-x64-zip'
-  if (lower.endsWith('-macos-arm64.dmg') || lower.endsWith('-darwin-arm64.dmg')) return 'darwin-arm64-dmg'
-  if (lower.endsWith('-macos-arm64.zip') || lower.endsWith('-darwin-arm64.zip')) return 'darwin-arm64-zip'
-  if (lower.endsWith('-macos-x64.dmg') || lower.endsWith('-darwin-x64.dmg')) return 'darwin-x64-dmg'
-  if (lower.endsWith('-macos-x64.zip') || lower.endsWith('-darwin-x64.zip')) return 'darwin-x64-zip'
+  if (lower.endsWith('-win-x64.zip') || lower.endsWith('-win32-x64.zip')) return 'win32-x64-zip'
+
+  // Linux x64 (aligned 1:1 with desktop/crates/hacbox-platform/src/target.rs & hacbox-updater/src/feed.rs)
+  const isArm64 = lower.includes('arm64') || lower.includes('aarch64')
+  if (!isArm64) {
+    if (/(?:-linux-(?:x64|x86_64|amd64))\.appimage$/.test(lower)) return 'linux-x64-appimage'
+    if (/(?:-linux-(?:x64|x86_64|amd64)|_amd64)\.deb$/.test(lower)) return 'linux-x64-deb'
+    if (/(?:-linux-(?:x64|x86_64|amd64))\.tar\.gz$/.test(lower)) return 'linux-x64-tar.gz'
+  }
   return ''
 }
 
 export function desktopTargetForAssetKey(key) {
   if (key.startsWith('win32-x64-')) return 'win32-x64'
-  if (key.startsWith('darwin-arm64-')) return 'darwin-arm64'
-  if (key.startsWith('darwin-x64-')) return 'darwin-x64'
+  if (key.startsWith('linux-x64-')) return 'linux-x64'
   return ''
 }
 
@@ -223,7 +243,11 @@ async function resolveAndroidRelease(releases, fetchText, repository) {
     assets.find((a) => a.name.toLowerCase() === 'sha256sums.txt') ||
     assets.find((a) => {
       const lower = a.name.toLowerCase()
-      return lower.includes('sha256') && !lower.includes('desktop')
+      return (
+        lower.includes('sha256') &&
+        !lower.includes('desktop') &&
+        (!lower.endsWith('.sha256') || lower.endsWith('.apk.sha256'))
+      )
     })
 
   // Never silently drop advertised metadata or fall back to an older release on transient failure.
@@ -373,6 +397,16 @@ async function resolveDesktopTargetRelease(releases, target, fetchText, reposito
   }
 
   for (const item of Object.values(matched)) {
+    if (item.sha256) continue
+    const sidecarName = `${item.name}.sha256`.toLowerCase()
+    const sidecarAsset = assets.find((a) => a.name.toLowerCase() === sidecarName)
+    if (sidecarAsset) {
+      const sidecarText = await readAssetTextStrict(sidecarAsset, fetchText, repository)
+      item.sha256 = parseSha256ForAsset(sidecarText, item.name)
+    }
+  }
+
+  for (const item of Object.values(matched)) {
     if (!item.sha256) {
       throw new Error(`Missing verified SHA-256 for desktop asset ${item.name} in ${release.tag_name}`)
     }
@@ -401,8 +435,7 @@ async function resolveDesktopTargetRelease(releases, target, fetchText, reposito
 
 /**
  * Builds the platform-separated update feed from a GitHub Releases API payload.
- * Currently maintains Android and Windows x64 as primary targets; historical targets
- * remain ignored unless explicitly passed via `desktopTargets`.
+ * Maintains Android, Windows x64, and Linux x64 as primary targets.
  */
 export async function buildUpdateFeed(
   releases,
@@ -410,7 +443,7 @@ export async function buildUpdateFeed(
     fetchText,
     repository = DEFAULT_REPOSITORY,
     generatedAt = new Date().toISOString(),
-    desktopTargets = ['win32-x64']
+    desktopTargets = ['win32-x64', 'linux-x64']
   }
 ) {
   if (!Array.isArray(releases)) {

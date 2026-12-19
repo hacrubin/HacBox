@@ -1,0 +1,152 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/desktop",
+    "crates/hacbox-platform",
+    "crates/hacbox-core-client",
+    "crates/hacbox-win-runtime",
+    "crates/hacbox-linux-runtime",
+    "crates/hacbox-updater",
+    "crates/hacbox-ui",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.3.0"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+# Pinned to anomalyco/opencode v2.6.4 verified rev.
+# Lean feature set: omits unused layer-effects (rune-render-fx + effects shader blobs),
+# svg/svg-raster, ico, rune-json, and native-file-dialog while keeping cpu-boot (`CpuFirst::Only`),
+# desktop-shell (tray, single-instance, power events), a11y, virtual-list, and Wayland/X11.
+rune = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false, features = [
+    "a11y-tree",
+    "accessibility",
+    "cpu-boot",
+    "dbus",
+    "desktop-shell",
+    "embedded-fonts",
+    "full-runtime",
+    "icons",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+    "x11",
+] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false, features = [
+    "chart",
+] }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false, features = [
+    "chart",
+] }
+rune-shell = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false, features = [
+    "dbus",
+    "desktop-shell",
+    "png",
+    "text-edit",
+    "x11",
+] }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e" }
+rune-text = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false, features = ["text-full"] }
+rune-dbus = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e" }
+rune-win32 = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e" }
+
+# RAM guard (per upstream anomalyco/rune & opencode): full debuginfo OOMs linkers (18-23 GB RAM).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+opt-level = 0
+debug = false
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev-fast]
+inherits = "dev"
+debug = 0
+codegen-units = 64
+
+# Upstream-aligned compact release profiles: -Oz + panic=abort + symbol stripping cuts `.text`
+# drastically while keeping compute-dense inner-loop crates (`rune-cpu-boot`, `rune-paint`,
+# `rune-layout`, `rune-motion`, `rune-shape`) at -O3 for crisp 60+ FPS CPU rendering.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false
+
+[profile.release.build-override]
+opt-level = 0
+debug = 0
+
+[profile.release-thin]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release-thin.package.rune-cpu-boot]
+opt-level = 3
+codegen-units = 4
+
+[profile.release-thin.package.rune-motion]
+opt-level = 3
+
+[profile.release-thin.package.rune-paint]
+opt-level = 3
+
+[profile.release-thin.package.rune-layout]
+opt-level = 3
+
+[profile.release-thin.package.rune-shape]
+opt-level = 3
+
+[profile.release-thin.package.rune]
+codegen-units = 16
+
+[profile.release-thin.package.rune-runtime]
+codegen-units = 16
+
+[profile.release-thin.package.rune-runtime-a11y]
+codegen-units = 16
+
+[profile.release-thin.package.rune-runtime-paint]
+codegen-units = 16
+
+[profile.release-thin.package.rune-host]
+codegen-units = 16
+
+[profile.release-thin.package.rune-shell]
+codegen-units = 16
+
+[profile.release-thin.package.rune-el]
+codegen-units = 8
+
+[profile.release-thin.package.rune-text]
+codegen-units = 8
+
+[profile.release-thin.package.rune-text-fonts]
+codegen-units = 8
+
+[profile.release-thin.package.rune-text-raster]
+codegen-units = 8
+
+[profile.release-thin.package.rune-render-core]
+codegen-units = 8
+
+[profile.release-thin.package.rune-gpu]
+codegen-units = 8
+
+[profile.release-thin.package.rune-window]
+codegen-units = 8

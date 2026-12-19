@@ -350,6 +350,7 @@ type AppSettings struct {
 	ThemeMode              string          `json:"themeMode"` // SYSTEM | LIGHT | DARK
 	PureBlackDark          bool            `json:"pureBlackDark"`
 	SeedColorIndex         int             `json:"seedColorIndex"`
+	DashboardStyle         string          `json:"dashboardStyle,omitempty"` // landmark | classic | focus | compact
 	Language               string          `json:"language"` // SYSTEM | ZH_CN | ZH_TW | EN
 	SelectedProfileId       int64           `json:"selectedProfileId"`
 	SelectedGroupId         int64           `json:"selectedGroupId"`

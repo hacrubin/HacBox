@@ -127,3 +127,120 @@ jobs:
           name: HacBox-arm64-v8a-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
+
+  core-daemon:
+    name: Go Core Daemon (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: core-daemon/go.sum
+
+      - name: Run Go core-shared & core-daemon unit tests
+        shell: bash
+        run: |
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
+          (cd core-shared && go test -v -tags "${TAGS}" ./...)
+          (cd core-daemon && go test -v -tags "${TAGS}" ./...)
+
+      - name: Build core-daemon (linux/amd64, windows/amd64) & verify darwin/arm64 seam
+        shell: bash
+        run: |
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
+          SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
+          SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
+          LDFLAGS="-s -w -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsmlkem=0 -X github.com/sagernet/sing-box/constant.Version=${SING_BOX_VER}"
+          OUT_DIR="$(pwd -W 2>/dev/null || pwd)/.ci-core-bin"
+          mkdir -p "${OUT_DIR}"
+          (
+            cd core-daemon
+            HACBOX_TARGET_OS=linux HACBOX_TARGET_ARCH=amd64 CGO_ENABLED=0 \
+              go run ../scripts/with_clash_names.go go build -trimpath -ldflags "${LDFLAGS}" -tags "${TAGS}" \
+              -o "${OUT_DIR}/hacbox-core-linux-amd64" ./cmd/hacbox-core
+            HACBOX_TARGET_OS=windows HACBOX_TARGET_ARCH=amd64 CGO_ENABLED=0 \
+              go run ../scripts/with_clash_names.go go build -trimpath -ldflags "${LDFLAGS}" -tags "${TAGS}" \
+              -o "${OUT_DIR}/hacbox-core-windows-amd64.exe" ./cmd/hacbox-core
+            # Verify future macOS extension seam compiles cleanly via *_other.go fallbacks.
+            GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet -tags "${TAGS}" ./...
+            GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "${LDFLAGS}" -tags "${TAGS}" \
+              -o "${OUT_DIR}/hacbox-core-darwin-arm64-seam" ./cmd/hacbox-core
+          )
+          test -s "${OUT_DIR}/hacbox-core-linux-amd64"
+          test -s "${OUT_DIR}/hacbox-core-windows-amd64.exe"
+          test -s "${OUT_DIR}/hacbox-core-darwin-arm64-seam"
+          if command -v file >/dev/null 2>&1; then
+            file "${OUT_DIR}/hacbox-core-linux-amd64" | grep -Eq 'ELF 64-bit.*x86-64'
+            file "${OUT_DIR}/hacbox-core-windows-amd64.exe" | grep -Eq 'PE32\+.*x86-64'
+          fi
+
+  desktop-rust:
+    name: Desktop Rust/Rune Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Pure-Rust Rune desktop requires ZERO -dev C headers on Linux (runtime dlopen + pure-Rust rune-dbus).
+      - name: Set up Rust 1.99.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry, git checkouts & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/target
+          key: cargo-desktop-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-desktop-${{ runner.os }}-
+
+      - name: Set up Node.js 22 (update feed tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify update feed tests, icons & Linux packaging script syntax
+        shell: bash
+        run: |
+          node --test scripts/test_update_feed.mjs
+          if [[ ! -f desktop/build/tray-idle.png || ! -f desktop/build/icons/256x256.png ]]; then
+            node desktop/scripts/generate-icons.mjs
+          fi
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            bash -n scripts/build_desktop_linux.sh
+          fi
+
+      - name: Check formatting, clippy, unit tests & release-thin build
+        working-directory: desktop
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo build --profile release-thin -p hacbox-desktop

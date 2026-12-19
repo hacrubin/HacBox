@@ -1,6 +1,6 @@
 import { ACKNOWLEDGEMENTS, PALETTES, PROTOCOLS, RELEASES } from './data.js'
 import { initWinBridge } from './bridge.js'
-import { detectPlatform, installerFor, macArchitecture, refreshPackages } from './downloads.js'
+import { detectPlatform, installerFor, refreshPackages } from './downloads.js'
 
 const I18N = {
   zh: {
@@ -17,8 +17,8 @@ const I18N = {
     preview: 'HacBox 桌面端和 Android 仪表盘',
     chooseDownload: '选择下载版本',
     windows: '下载 Windows 版',
+    linux: '下载 Linux 版',
     android: '下载 Android 版',
-    mac: '下载 macOS 版',
     otherPlatforms: '其他平台',
     proxy: '代理协议',
     vpn: 'VPN 隧道',
@@ -38,8 +38,8 @@ const I18N = {
     clShowMore: '更多版本',
     clShowLess: '收起',
     dlTitle: '下载 HacBox',
-    macTip: 'macOS 首次打开提示无法验证开发者？',
-    macSteps: '确认安装包来源后，将 HacBox 拖入「应用程序」，在终端执行以下命令。',
+    linuxTip: 'Linux 使用 AppImage 或 DEB 安装提示',
+    linuxSteps: 'AppImage 下载后赋予可执行权限即可直接运行；Debian / Ubuntu 用户也可直接安装 .deb 包。',
     copyBtn: '复制',
     copiedBtn: '已复制',
     copyFailed: '请手动复制',
@@ -59,8 +59,8 @@ const I18N = {
     preview: 'HacBox desktop and Android dashboards',
     chooseDownload: 'Choose a download',
     windows: 'Download for Windows',
+    linux: 'Download for Linux',
     android: 'Download for Android',
-    mac: 'Download for macOS',
     otherPlatforms: 'Other platforms',
     proxy: 'Proxy',
     vpn: 'VPN tunnels',
@@ -80,8 +80,8 @@ const I18N = {
     clShowMore: 'More versions',
     clShowLess: 'Show less',
     dlTitle: 'Download HacBox',
-    macTip: 'Can’t verify the developer on macOS?',
-    macSteps: 'Check the download source, drag HacBox into Applications and run this command in Terminal.',
+    linuxTip: 'Installing on Linux (AppImage / DEB)',
+    linuxSteps: 'Mark the AppImage as executable to run directly, or install the .deb package on Debian / Ubuntu.',
     copyBtn: 'Copy',
     copiedBtn: 'Copied',
     copyFailed: 'Copy manually',
@@ -110,7 +110,6 @@ const state = {
   theme: preference('hb_site_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
   accentIdx: Number(preference('hb_site_accent')) || 0,
   platform: detectPlatform(navigator),
-  architecture: null,
   changelogExpanded: false
 }
 
@@ -190,22 +189,15 @@ function applyI18n() {
 
 function renderDownload() {
   const button = $('#heroDownload')
-  const suffix = installerFor(state.platform, state.architecture)
+  const suffix = installerFor(state.platform)
   const link = suffix && $(`#download [data-package="${suffix}"]`)
-  const chooseMac = state.platform === 'mac' && !link
+  const hasDirectDownload = Boolean(link && /\/releases\/download\//.test(link.href))
 
-  button.hidden = chooseMac
-  button.href = link ? link.href : '#download'
-  button.title = link ? link.href.split('/').pop() : ''
-  $('#heroDownloadLabel').textContent = t(state.platform || 'chooseDownload')
-  $('#otherDownloads').hidden = !state.platform
-
-  $('#macChoices').hidden = !chooseMac
-  if (chooseMac) {
-    for (const choice of $$('#macChoices a')) {
-      choice.href = $(`#download [data-package="${choice.dataset.installer}"]`).href
-    }
-  }
+  button.hidden = false
+  button.href = hasDirectDownload ? link.href : '#download'
+  button.title = hasDirectDownload ? link.href.split('/').pop() : ''
+  $('#heroDownloadLabel').textContent = t(hasDirectDownload ? state.platform : 'chooseDownload')
+  $('#otherDownloads').hidden = !hasDirectDownload
 }
 
 // Show the names first. Detailed transport options stay inside their own group.
@@ -290,7 +282,7 @@ async function initDownloads() {
   let pendingLink = null
   function waitForPackages(event) {
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
-    const link = event.target.closest('#heroDownload, [data-installer], [data-package]')
+    const link = event.target.closest('#heroDownload, [data-package]')
     if (!link || link.hash === '#download') return
 
     event.preventDefault()
@@ -341,10 +333,10 @@ function initEvents() {
     renderChangelog()
   })
 
-  $('#copyMacCmd').addEventListener('click', async () => {
-    const button = $('#copyMacCmd')
+  $('#copyLinuxCmd').addEventListener('click', async () => {
+    const button = $('#copyLinuxCmd')
     try {
-      await navigator.clipboard.writeText($('.mac-command code').textContent)
+      await navigator.clipboard.writeText($('.platform-command code').textContent)
       button.textContent = t('copiedBtn')
     } catch {
       button.textContent = t('copyFailed')
@@ -361,9 +353,3 @@ initEvents()
 applyI18n()
 
 initDownloads()
-if (state.platform === 'mac') {
-  macArchitecture(navigator).then((architecture) => {
-    state.architecture = architecture
-    renderDownload()
-  })
-}

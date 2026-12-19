@@ -1,0 +1,18 @@
+//! Telemetry, diagnostics, system & modal screens (Wave 3B exclusive slice B):
+//! Traffic Stats, Connections, Logs, Tailscale, Cloud Sync, Settings, Updates, and Active Modals.
+//!
+//! All function signatures are stable contracts wired into `pages::view_active_page` and `main.rs`.
+
+#[path = "tools/modals.rs"]
+mod modals;
+#[path = "tools/services.rs"]
+mod services;
+#[path = "tools/settings.rs"]
+mod settings;
+#[path = "tools/telemetry.rs"]
+mod telemetry;
+
+pub use modals::view_active_modal;
+pub use services::{view_cloud_sync, view_tailscale};
+pub use settings::{view_settings, view_updates};
+pub use telemetry::{view_connections, view_logs, view_traffic_stats};

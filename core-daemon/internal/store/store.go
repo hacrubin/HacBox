@@ -415,6 +415,7 @@ func (s *Store) normalizeLocked() {
 	if s.data.Settings.ProxyViewMode != "POLICY" && s.data.Settings.ProxyViewMode != "NODES" {
 		s.data.Settings.ProxyViewMode = "NODES"
 	}
+	s.data.Settings.DashboardStyle = strings.TrimSpace(s.data.Settings.DashboardStyle)
 	if s.data.Version < 1 {
 		s.data.Version = 1
 	}

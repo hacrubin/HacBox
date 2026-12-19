@@ -1,0 +1,22 @@
+[package]
+name = "hacbox-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["tls"]
+tls = ["hacbox-updater/tls"]
+
+[dependencies]
+hacbox-core-client = { path = "../../crates/hacbox-core-client" }
+hacbox-linux-runtime = { path = "../../crates/hacbox-linux-runtime" }
+hacbox-platform = { path = "../../crates/hacbox-platform" }
+hacbox-ui = { path = "../../crates/hacbox-ui" }
+hacbox-updater = { path = "../../crates/hacbox-updater", default-features = false }
+hacbox-win-runtime = { path = "../../crates/hacbox-win-runtime" }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+rune-shell = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

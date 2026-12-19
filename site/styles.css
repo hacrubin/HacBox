@@ -441,23 +441,8 @@ a[aria-busy="true"] {
 #otherDownloads:hover,
 .section-head a:hover,
 .site-footer a:hover,
-.mac-tip summary:hover {
+.platform-tip summary:hover {
   color: var(--hb-primary);
-}
-
-#macChoices {
-  flex-wrap: wrap;
-}
-
-#macChoices a {
-  min-height: 46px;
-  padding-inline: 18px;
-  background: var(--hb-primary);
-  color: var(--hb-on-primary);
-}
-
-#macChoices a:hover {
-  opacity: 0.9;
 }
 
 .hero-preview img {
@@ -489,7 +474,7 @@ a[aria-busy="true"] {
 
 .section-head a,
 #changelogToggleBtn,
-.mac-tip {
+.platform-tip {
   color: var(--hb-text-muted);
   font-size: 14px;
 }
@@ -652,15 +637,15 @@ a[aria-busy="true"] {
   background: rgba(var(--hb-primary-rgb), 0.16);
 }
 
-.mac-tip {
+.platform-tip {
   margin-top: 18px;
 }
 
-.mac-tip p {
+.platform-tip p {
   margin-block: 10px;
 }
 
-.mac-command {
+.platform-command {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -733,7 +718,7 @@ a[aria-busy="true"] {
     text-align: center;
   }
 
-  .hero-actions, #macChoices {
+  .hero-actions {
     justify-content: center;
   }
 
