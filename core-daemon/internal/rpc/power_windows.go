@@ -281,3 +281,8 @@ func interfaceHasUsableFamilyAddr(ifIndex int, family uint16) bool {
 	}
 	return false
 }
+
+func platformServiceDelegatesSysProxy() bool { return true }
+func platformSupportsPowerProxySync() bool   { return true }
+func platformSupportsNativeRouteProbe() bool { return true }
+func platformRequiresIPv4DefaultRoute() bool { return true }

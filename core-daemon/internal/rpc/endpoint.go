@@ -15,10 +15,12 @@ import (
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 )
 
 type ServiceEndpointFile struct {
 	Addr         string `json:"addr"`
+	SocketPath   string `json:"socketPath,omitempty"`
 	Token        string `json:"token"`
 	PID          int    `json:"pid"`
 	StartedAt    int64  `json:"startedAt"`
@@ -43,31 +45,43 @@ func fileSHA256Hex(path string) (string, error) {
 }
 
 type rpcEndpoint struct {
-	listener net.Listener
-	path     string
-	raw      []byte
+	listener     net.Listener
+	unixListener net.Listener
+	socketPath   string
+	path         string
+	raw          []byte
 }
 
 func (s *Server) openEndpoint(path string) (net.Listener, error) {
+	ln, _, err := s.openEndpointWithMode(path, false)
+	return ln, err
+}
+
+func (s *Server) openEndpointWithMode(path string, service bool) (net.Listener, net.Listener, error) {
 	s.endpointMu.Lock()
 	defer s.endpointMu.Unlock()
 	select {
 	case <-s.stopCh:
-		return nil, net.ErrClosed
+		return nil, nil, net.ErrClosed
 	default:
 	}
 	if s.endpoint != nil {
-		return nil, errors.New("RPC endpoint already open")
+		return nil, nil, errors.New("RPC endpoint already open")
 	}
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	unixLn, sockPath, unixErr := openPlatformUnixListener(filepath.Dir(path), service, s.userSID)
+	if unixErr != nil {
+		s.LogDiagnostic(3, fmt.Sprintf("[service] unix socket listener unavailable (using loopback TCP): %v", unixErr))
+	}
+
 	binPath := strings.TrimSpace(s.execPath)
 	if binPath == "" {
 		binPath, _ = os.Executable()
@@ -79,6 +93,7 @@ func (s *Server) openEndpoint(path string) (net.Listener, error) {
 
 	ep := ServiceEndpointFile{
 		Addr:         ln.Addr().String(),
+		SocketPath:   sockPath,
 		Token:        hex.EncodeToString(tokenBytes),
 		PID:          os.Getpid(),
 		StartedAt:    model.NowMs(),
@@ -91,22 +106,31 @@ func (s *Server) openEndpoint(path string) (net.Listener, error) {
 	}
 	if err != nil {
 		_ = ln.Close()
-		return nil, err
+		if unixLn != nil {
+			_ = unixLn.Close()
+		}
+		return nil, nil, err
 	}
 	s.authToken = ep.Token
-	s.endpoint = &rpcEndpoint{ln, path, epRaw}
-	return ln, nil
+	s.endpoint = &rpcEndpoint{
+		listener:     ln,
+		unixListener: unixLn,
+		socketPath:   sockPath,
+		path:         path,
+		raw:          epRaw,
+	}
+	return ln, unixLn, nil
 }
 
-// Publish a complete, owner-only record. A setuid core must leave the
-// credentials readable by the desktop user who launched it.
+// Publish a complete, owner-only record readable by the desktop user who owns dataDir.
 func publishEndpoint(path string, raw []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".endpoint-*")
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".endpoint-*")
 	if err != nil {
 		return err
 	}
-	if _, err = f.Write(raw); err == nil && os.Geteuid() != os.Getuid() {
-		err = f.Chown(os.Getuid(), -1)
+	if _, err = f.Write(raw); err == nil {
+		err = userfile.ChownNewFile(f, dir)
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
@@ -131,6 +155,9 @@ func (s *Server) closeEndpoint() {
 	}
 	s.endpoint = nil
 	_ = ep.listener.Close()
+	if ep.unixListener != nil {
+		_ = ep.unixListener.Close()
+	}
 	if raw, err := os.ReadFile(ep.path); err == nil && bytes.Equal(raw, ep.raw) {
 		_ = os.Remove(ep.path)
 	}

@@ -3,7 +3,6 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"runtime"
 	"sort"
 	"strings"
 
@@ -434,8 +433,8 @@ func BuildRuntimeConfigWithScopedTopology(
 			"stack":        stack,
 			"udp_timeout":  "1m",
 		}
-		if runtime.GOOS == "windows" {
-			tunObj["interface_name"] = "HacBoxTUN"
+		if ifName := defaultTunInterfaceName(); ifName != "" {
+			tunObj["interface_name"] = ifName
 		}
 		if settings.BypassLan {
 			excludes := []string{

@@ -1,4 +1,4 @@
-//go:build !darwin && !windows
+//go:build !windows && !linux
 
 package sysproxy
 

@@ -145,8 +145,8 @@ func BuildRuntimeConfig(
 			"stack":        stack,
 			"udp_timeout":  "1m",
 		}
-		if runtime.GOOS == "windows" {
-			tunObj["interface_name"] = "HacBoxTUN"
+		if ifName := defaultTunInterfaceName(); ifName != "" {
+			tunObj["interface_name"] = ifName
 		}
 		if settings.BypassLan {
 			// Exclude private LAN CIDRs directly at OS route table layer without colliding with
@@ -373,6 +373,18 @@ func BuildRuntimeConfig(
 		return "", err
 	}
 	return string(raw), nil
+}
+
+func defaultTunInterfaceName() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "HacBoxTUN"
+	case "linux":
+		return "hacbox0"
+	default:
+		// Reserve empty interface_name for future platforms (e.g. macOS utun auto-assignment).
+		return ""
+	}
 }
 
 func buildSelfProcessRegex(selfExecPath string) string {

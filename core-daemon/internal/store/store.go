@@ -8,12 +8,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/override"
 	"github.com/hacrubin/hacbox/core-shared/topology"
@@ -531,10 +533,10 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	var f *os.File
-	setuid := os.Getuid() != os.Geteuid()
-	if setuid {
-		// Transfer ownership only on a new private file. A macOS setuid
-		// core writes on behalf of the desktop user who will reopen it.
+	elevatedUnix := runtime.GOOS != "windows" && (os.Getuid() != os.Geteuid() || os.Geteuid() == 0)
+	if elevatedUnix {
+		// Transfer ownership only on a new private file so root-service or elevated
+		// writes remain readable and writable by the desktop user.
 		f, err = os.CreateTemp(filepath.Dir(s.filePath), ".hacbox-state-*")
 	} else {
 		f, err = os.OpenFile(s.filePath+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -542,8 +544,8 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	if _, err = f.Write(raw); err == nil && setuid {
-		err = f.Chown(os.Getuid(), -1)
+	if _, err = f.Write(raw); err == nil && elevatedUnix {
+		err = userfile.ChownNewFile(f, filepath.Dir(s.filePath))
 	}
 	if err == nil {
 		err = f.Sync()

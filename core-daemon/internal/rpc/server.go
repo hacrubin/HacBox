@@ -412,6 +412,7 @@ type Server struct {
 }
 
 func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
+	userfile.SetTargetOwnerFromSpec(userSID)
 	st, err := store.Open(dataDir)
 	if err != nil {
 		return nil, err
@@ -494,6 +495,7 @@ func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
 	// Reserve the authenticated loopback endpoint before acknowledging the
 	// handoff. Only start accepting clients once all stdio RPCs have drained.
 	var listener net.Listener
+	var unixListener net.Listener
 	path := filepath.Join(s.dataDir, "background-endpoint.json")
 	cc := &clientConn{writer: w, authed: true}
 	cc.prepareBackground = func() error {
@@ -507,7 +509,7 @@ func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
 			return errors.New("background mode requires a running core")
 		}
 		var err error
-		listener, err = s.openEndpoint(path)
+		listener, unixListener, err = s.openEndpointWithMode(path, false)
 		if err == nil {
 			s.muteNotifications(cc, true)
 		}
@@ -517,6 +519,7 @@ func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
 		if listener != nil {
 			s.closeEndpoint()
 			listener = nil
+			unixListener = nil
 			s.muteNotifications(cc, false)
 		}
 	}
@@ -527,20 +530,20 @@ func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
 	if listener == nil {
 		return err
 	}
-	return s.serveListener(listener, nil, true)
+	return s.serveListeners(listener, unixListener, nil, true)
 }
 
 func (s *Server) ServeTCPService(stopCh <-chan struct{}) error {
 	path := filepath.Join(s.dataDir, "service-endpoint.json")
-	listener, err := s.openEndpoint(path)
+	listener, unixListener, err := s.openEndpointWithMode(path, true)
 	if err != nil {
 		return err
 	}
 	defer s.closeEndpoint()
-	return s.serveListener(listener, stopCh, false)
+	return s.serveListeners(listener, unixListener, stopCh, false)
 }
 
-func (s *Server) serveListener(ln net.Listener, stopCh <-chan struct{}, background bool) error {
+func (s *Server) serveListeners(ln, unixLn net.Listener, stopCh <-chan struct{}, background bool) error {
 	s.clientsMu.Lock()
 	s.requireAuth = true
 	s.clientsMu.Unlock()
@@ -551,6 +554,29 @@ func (s *Server) serveListener(ln net.Listener, stopCh <-chan struct{}, backgrou
 			case <-stopCh:
 				s.Shutdown()
 			case <-s.stopCh:
+			}
+		}()
+	}
+
+	acceptConn := func(c net.Conn) {
+		defer c.Close()
+		cc := &clientConn{writer: c, closer: c, authed: false}
+		if background {
+			cc.exitBackground = s.Shutdown
+		}
+		s.addClient(cc)
+		defer s.removeClient(cc)
+		_ = s.serveStream(cc, c)
+	}
+
+	if unixLn != nil {
+		go func() {
+			for {
+				conn, err := unixLn.Accept()
+				if err != nil {
+					return
+				}
+				go acceptConn(conn)
 			}
 		}()
 	}
@@ -570,16 +596,7 @@ func (s *Server) serveListener(ln net.Listener, stopCh <-chan struct{}, backgrou
 				return err
 			}
 		}
-		go func(c net.Conn) {
-			defer c.Close()
-			cc := &clientConn{writer: c, closer: c, authed: false}
-			if background {
-				cc.exitBackground = s.Shutdown
-			}
-			s.addClient(cc)
-			defer s.removeClient(cc)
-			_ = s.serveStream(cc, c)
-		}(conn)
+		go acceptConn(conn)
 	}
 }
 
@@ -986,10 +1003,10 @@ func (s *Server) monitorLoop() {
 }
 
 func (s *Server) manageSysProxyInCore() bool {
-	// On Windows, a LocalSystem Windows Service runs in Session 0 where WinINet
-	// cannot update the logged-in user's Connections\DefaultConnectionSettings blob
-	// or broadcast WM_SETTINGCHANGE to desktop browsers. Use the interactive session instead.
-	return !(runtime.GOOS == "windows" && elevate.IsRunningAsService())
+	// On platforms where an elevated system service runs outside the interactive
+	// desktop user session (Windows Session 0, Linux root systemd service, or
+	// future macOS LaunchDaemon), delegate system proxy mutations to the user session.
+	return !(platformServiceDelegatesSysProxy() && elevate.IsRunningAsService())
 }
 
 type appScanRun struct {
@@ -1813,7 +1830,7 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 		ActiveProfileName:    s.activeProfile,
 		ConnectedSinceMs:     s.connectedSinceMs,
 		SystemProxyActive:    sysProxyActive,
-		SystemProxyWaiting:   runtime.GOOS == "windows" && settings.SystemProxyEnabled && (s.pendingResume.active || s.wantRunningAfterRecovery),
+		SystemProxyWaiting:   platformSupportsPowerProxySync() && settings.SystemProxyEnabled && (s.pendingResume.active || s.wantRunningAfterRecovery),
 		TunActive:            s.tunActive,
 		WinBridgeActive:      winBridgeActive,
 		WinBridgeState:       winBridgeState,

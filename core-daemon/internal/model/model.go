@@ -1,7 +1,6 @@
 package model
 
 import (
-	"runtime"
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/controller"
@@ -447,9 +446,6 @@ type TailscalePingResult struct {
 }
 
 func DefaultTunMTU() int {
-	if runtime.GOOS == "darwin" {
-		return 1500
-	}
 	return 9000
 }
 

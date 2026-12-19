@@ -3,25 +3,28 @@ package appbundle
 import (
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
 
 type bundleSpec struct {
-	ID             string
-	Name           string
-	Category       string // ai_ide | dev_tools | chat_media | browser | gaming
-	WinProcesses   []string
-	WinDirKeywords []string // matched against installed app paths / names
-	WinRelHomeDirs []string // relative to resolved user home (e.g. ".gemini/antigravity", "AppData/Local/Programs/Antigravity")
-	MacAppNames    []string
-	MacProcesses   []string
-	MacRelHomeDirs []string
-	CLIProbeNames  []string
-	SupportsSync   bool
+	ID               string
+	Name             string
+	Category         string // ai_ide | dev_tools | chat_media | browser | gaming
+	WinProcesses     []string
+	WinDirKeywords   []string // matched against installed app paths / names
+	WinRelHomeDirs   []string // relative to resolved user home (e.g. ".gemini/antigravity", "AppData/Local/Programs/Antigravity")
+	LinuxProcesses   []string
+	LinuxDesktopIDs  []string
+	LinuxDirKeywords []string
+	LinuxRelHomeDirs []string
+	CLIProbeNames    []string
+	SupportsSync     bool
 }
 
 var catalog = []bundleSpec{
@@ -37,67 +40,81 @@ var catalog = []bundleSpec{
 			`.antigravity`,
 			`.gemini\antigravity`,
 		},
-		MacAppNames:    []string{"Antigravity.app"},
-		MacProcesses:   []string{"language_server", "language_server_macos_arm", "language_server_macos_arm64", "language_server_macos_x64", "agy", "antigravity-cli"},
-		MacRelHomeDirs: []string{".antigravity", ".gemini/antigravity"},
+		LinuxProcesses:   []string{"antigravity", "language_server", "language_server_linux_x64", "language_server_linux_arm64", "agy", "antigravity-cli"},
+		LinuxDesktopIDs:  []string{"antigravity"},
+		LinuxDirKeywords: []string{"antigravity"},
+		LinuxRelHomeDirs: []string{".antigravity", ".gemini/antigravity"},
 	},
 	{
-		ID:             "cursor",
-		Name:           "Cursor",
-		Category:       "ai_ide",
-		WinProcesses:   []string{"Cursor.exe", "cursor-tunnel.exe"},
-		WinDirKeywords: []string{`\cursor\`, `cursor.exe`},
-		WinRelHomeDirs: []string{`AppData\Local\Programs\cursor`},
-		MacAppNames:    []string{"Cursor.app"},
-		MacProcesses:   []string{"cursor-tunnel"},
+		ID:               "cursor",
+		Name:             "Cursor",
+		Category:         "ai_ide",
+		WinProcesses:     []string{"Cursor.exe", "cursor-tunnel.exe"},
+		WinDirKeywords:   []string{`\cursor\`, `cursor.exe`},
+		WinRelHomeDirs:   []string{`AppData\Local\Programs\cursor`},
+		LinuxProcesses:   []string{"cursor", "cursor-tunnel"},
+		LinuxDesktopIDs:  []string{"cursor"},
+		LinuxDirKeywords: []string{"/cursor"},
+		LinuxRelHomeDirs: []string{".cursor"},
 	},
 	{
-		ID:             "vscode",
-		Name:           "VS Code",
-		Category:       "ai_ide",
-		WinProcesses:   []string{"Code.exe", "code-tunnel.exe", "cloudcode_cli.exe"},
-		WinDirKeywords: []string{"microsoft vs code", `code.exe`, `cloud-code`},
-		WinRelHomeDirs: []string{`AppData\Local\Programs\Microsoft VS Code`, `AppData\Local\cloud-code`},
-		MacAppNames:    []string{"Visual Studio Code.app"},
-		MacProcesses:   []string{"code-tunnel", "cloudcode_cli"},
+		ID:               "vscode",
+		Name:             "VS Code",
+		Category:         "ai_ide",
+		WinProcesses:     []string{"Code.exe", "code-tunnel.exe", "cloudcode_cli.exe"},
+		WinDirKeywords:   []string{"microsoft vs code", `code.exe`, `cloud-code`},
+		WinRelHomeDirs:   []string{`AppData\Local\Programs\Microsoft VS Code`, `AppData\Local\cloud-code`},
+		LinuxProcesses:   []string{"code", "code-insiders", "code-tunnel", "cloudcode_cli"},
+		LinuxDesktopIDs:  []string{"code", "code-insiders", "com.visualstudio.code"},
+		LinuxDirKeywords: []string{"/usr/share/code", "/vscode", "visual studio code"},
+		LinuxRelHomeDirs: []string{".vscode", ".vscode-server"},
 	},
 	{
-		ID:             "windsurf",
-		Name:           "Windsurf",
-		Category:       "ai_ide",
-		WinProcesses:   []string{"Windsurf.exe"},
-		WinDirKeywords: []string{"windsurf"},
-		WinRelHomeDirs: []string{`AppData\Local\Programs\Windsurf`, `.codeium`},
-		MacAppNames:    []string{"Windsurf.app"},
+		ID:               "windsurf",
+		Name:             "Windsurf",
+		Category:         "ai_ide",
+		WinProcesses:     []string{"Windsurf.exe"},
+		WinDirKeywords:   []string{"windsurf"},
+		WinRelHomeDirs:   []string{`AppData\Local\Programs\Windsurf`, `.codeium`},
+		LinuxProcesses:   []string{"windsurf"},
+		LinuxDesktopIDs:  []string{"windsurf"},
+		LinuxDirKeywords: []string{"windsurf"},
+		LinuxRelHomeDirs: []string{".codeium", ".windsurf"},
 	},
 	{
-		ID:             "trae",
-		Name:           "Trae",
-		Category:       "ai_ide",
-		WinProcesses:   []string{"Trae.exe"},
-		WinDirKeywords: []string{`\trae\`, `trae.exe`},
-		WinRelHomeDirs: []string{`AppData\Local\Programs\Trae`},
-		MacAppNames:    []string{"Trae.app"},
+		ID:               "trae",
+		Name:             "Trae",
+		Category:         "ai_ide",
+		WinProcesses:     []string{"Trae.exe"},
+		WinDirKeywords:   []string{`\trae\`, `trae.exe`},
+		WinRelHomeDirs:   []string{`AppData\Local\Programs\Trae`},
+		LinuxProcesses:   []string{"trae"},
+		LinuxDesktopIDs:  []string{"trae"},
+		LinuxDirKeywords: []string{"/trae"},
 	},
 	{
-		ID:             "codex_claude",
-		Name:           "Codex / Claude / Gemini CLI",
-		Category:       "ai_ide",
-		WinProcesses:   []string{"codex.exe", "claude.exe", "gemini.exe", "opencode.exe"},
-		WinDirKeywords: []string{"codex", "claude"},
-		WinRelHomeDirs: []string{`AppData\Local\Programs\claude-desktop`, `AppData\Local\AnthropicClaude`},
-		MacAppNames:    []string{"Claude.app", "Codex.app"},
-		MacProcesses:   []string{"codex", "claude", "gemini", "opencode"},
-		CLIProbeNames:  []string{"codex", "claude", "gemini", "opencode"},
+		ID:               "codex_claude",
+		Name:             "Codex / Claude / Gemini CLI",
+		Category:         "ai_ide",
+		WinProcesses:     []string{"codex.exe", "claude.exe", "gemini.exe", "opencode.exe"},
+		WinDirKeywords:   []string{"codex", "claude"},
+		WinRelHomeDirs:   []string{`AppData\Local\Programs\claude-desktop`, `AppData\Local\AnthropicClaude`},
+		LinuxProcesses:   []string{"codex", "claude", "gemini", "opencode"},
+		LinuxDesktopIDs:  []string{"claude-desktop", "opencode"},
+		LinuxDirKeywords: []string{"claude-desktop", "opencode"},
+		CLIProbeNames:    []string{"codex", "claude", "gemini", "opencode"},
 	},
 	{
-		ID:             "jetbrains",
-		Name:           "JetBrains IDE",
-		Category:       "ai_ide",
-		WinProcesses:   []string{"idea64.exe", "pycharm64.exe", "goland64.exe", "webstorm64.exe", "clion64.exe", "rider64.exe", "datagrip64.exe", "studio64.exe", "jetbrains-toolbox.exe"},
-		WinDirKeywords: []string{"jetbrains", "android studio"},
-		WinRelHomeDirs: []string{`AppData\Local\Programs\IntelliJ IDEA Ultimate`, `AppData\Local\JetBrains`},
-		MacAppNames:    []string{"IntelliJ IDEA.app", "PyCharm.app", "GoLand.app", "WebStorm.app", "CLion.app", "Android Studio.app"},
+		ID:               "jetbrains",
+		Name:             "JetBrains IDE",
+		Category:         "ai_ide",
+		WinProcesses:     []string{"idea64.exe", "pycharm64.exe", "goland64.exe", "webstorm64.exe", "clion64.exe", "rider64.exe", "datagrip64.exe", "studio64.exe", "jetbrains-toolbox.exe"},
+		WinDirKeywords:   []string{"jetbrains", "android studio"},
+		WinRelHomeDirs:   []string{`AppData\Local\Programs\IntelliJ IDEA Ultimate`, `AppData\Local\JetBrains`},
+		LinuxProcesses:   []string{"idea", "pycharm", "goland", "webstorm", "clion", "rider", "datagrip", "studio", "jetbrains-toolbox"},
+		LinuxDesktopIDs:  []string{"jetbrains-idea", "jetbrains-pycharm", "jetbrains-goland", "jetbrains-webstorm", "jetbrains-clion", "android-studio"},
+		LinuxDirKeywords: []string{"jetbrains", "android-studio"},
+		LinuxRelHomeDirs: []string{".local/share/JetBrains"},
 	},
 
 	// Dev Tools (with optional 1-click local proxy config sync)
@@ -107,149 +124,174 @@ var catalog = []bundleSpec{
 		Category:       "dev_tools",
 		WinProcesses:   []string{"git.exe", "git-remote-https.exe", "git-remote-http.exe", "ssh.exe"},
 		WinDirKeywords: []string{`\git\`, "git-bash"},
-		MacProcesses:   []string{"git", "git-remote-https", "git-remote-http", "ssh"},
+		LinuxProcesses: []string{"git", "git-remote-https", "git-remote-http", "ssh"},
 		CLIProbeNames:  []string{"git"},
 		SupportsSync:   true,
 	},
 	{
-		ID:            "npm_pnpm",
-		Name:          "npm / pnpm / yarn",
-		Category:      "dev_tools",
-		WinProcesses:  []string{"pnpm.exe", "bun.exe", "corepack.exe"},
-		MacProcesses:  []string{"pnpm", "bun"},
-		CLIProbeNames: []string{"npm", "pnpm", "yarn", "bun"},
-		SupportsSync:  true,
-	},
-	{
-		ID:            "python_uv",
-		Name:          "pip / uv",
-		Category:      "dev_tools",
-		WinProcesses:  []string{"uv.exe", "pip.exe", "pip3.exe"},
-		MacProcesses:  []string{"uv", "pip", "pip3"},
-		CLIProbeNames: []string{"uv", "pip", "pip3", "python"},
-		SupportsSync:  true,
-	},
-	{
-		ID:             "docker",
-		Name:           "Docker Desktop",
+		ID:             "npm_pnpm",
+		Name:           "npm / pnpm / yarn",
 		Category:       "dev_tools",
-		WinProcesses:   []string{"Docker Desktop.exe", "com.docker.backend.exe", "com.docker.proxy.exe", "docker.exe"},
-		WinDirKeywords: []string{`\docker\`},
-		MacAppNames:    []string{"Docker.app"},
-		MacProcesses:   []string{"docker", "com.docker.backend"},
-		CLIProbeNames:  []string{"docker"},
+		WinProcesses:   []string{"pnpm.exe", "bun.exe", "corepack.exe"},
+		LinuxProcesses: []string{"pnpm", "bun", "yarn", "corepack"},
+		CLIProbeNames:  []string{"npm", "pnpm", "yarn", "bun"},
+		SupportsSync:   true,
 	},
 	{
-		ID:            "cargo_go",
-		Name:          "Cargo / Go",
-		Category:      "dev_tools",
-		WinProcesses:  []string{"cargo.exe", "rustup.exe", "go.exe"},
-		MacProcesses:  []string{"cargo", "rustup", "go"},
-		CLIProbeNames: []string{"cargo", "go"},
-		SupportsSync:  true,
+		ID:             "python_uv",
+		Name:           "pip / uv",
+		Category:       "dev_tools",
+		WinProcesses:   []string{"uv.exe", "pip.exe", "pip3.exe"},
+		LinuxProcesses: []string{"uv", "pip", "pip3"},
+		CLIProbeNames:  []string{"uv", "pip", "pip3", "python3", "python"},
+		SupportsSync:   true,
+	},
+	{
+		ID:               "docker",
+		Name:             "Docker Desktop",
+		Category:         "dev_tools",
+		WinProcesses:     []string{"Docker Desktop.exe", "com.docker.backend.exe", "com.docker.proxy.exe", "docker.exe"},
+		WinDirKeywords:   []string{`\docker\`},
+		LinuxProcesses:   []string{"docker", "dockerd", "containerd", "com.docker.backend"},
+		LinuxDesktopIDs:  []string{"docker-desktop"},
+		LinuxDirKeywords: []string{"/opt/docker-desktop"},
+		CLIProbeNames:    []string{"docker"},
+	},
+	{
+		ID:             "cargo_go",
+		Name:           "Cargo / Go",
+		Category:       "dev_tools",
+		WinProcesses:   []string{"cargo.exe", "rustup.exe", "go.exe"},
+		LinuxProcesses: []string{"cargo", "rustup", "go"},
+		CLIProbeNames:  []string{"cargo", "go"},
+		SupportsSync:   true,
 	},
 
 	// Chat & Productivity
 	{
-		ID:             "telegram",
-		Name:           "Telegram",
-		Category:       "chat_media",
-		WinProcesses:   []string{"Telegram.exe"},
-		WinDirKeywords: []string{"telegram"},
-		WinRelHomeDirs: []string{`AppData\Roaming\Telegram Desktop`},
-		MacAppNames:    []string{"Telegram.app", "Telegram Desktop.app"},
+		ID:               "telegram",
+		Name:             "Telegram",
+		Category:         "chat_media",
+		WinProcesses:     []string{"Telegram.exe"},
+		WinDirKeywords:   []string{"telegram"},
+		WinRelHomeDirs:   []string{`AppData\Roaming\Telegram Desktop`},
+		LinuxProcesses:   []string{"telegram-desktop", "Telegram"},
+		LinuxDesktopIDs:  []string{"org.telegram.desktop", "telegramdesktop"},
+		LinuxDirKeywords: []string{"telegram"},
 	},
 	{
-		ID:             "discord",
-		Name:           "Discord",
-		Category:       "chat_media",
-		WinProcesses:   []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"},
-		WinDirKeywords: []string{`\discord`},
-		WinRelHomeDirs: []string{`AppData\Local\Discord`},
-		MacAppNames:    []string{"Discord.app"},
+		ID:               "discord",
+		Name:             "Discord",
+		Category:         "chat_media",
+		WinProcesses:     []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"},
+		WinDirKeywords:   []string{`\discord`},
+		WinRelHomeDirs:   []string{`AppData\Local\Discord`},
+		LinuxProcesses:   []string{"Discord", "DiscordPTB", "DiscordCanary", "discord"},
+		LinuxDesktopIDs:  []string{"discord", "com.discordapp.Discord"},
+		LinuxDirKeywords: []string{"/discord"},
 	},
 	{
-		ID:             "slack",
-		Name:           "Slack",
-		Category:       "chat_media",
-		WinProcesses:   []string{"slack.exe"},
-		WinDirKeywords: []string{`\slack\`},
-		WinRelHomeDirs: []string{`AppData\Local\slack`},
-		MacAppNames:    []string{"Slack.app"},
+		ID:               "slack",
+		Name:             "Slack",
+		Category:         "chat_media",
+		WinProcesses:     []string{"slack.exe"},
+		WinDirKeywords:   []string{`\slack\`},
+		WinRelHomeDirs:   []string{`AppData\Local\slack`},
+		LinuxProcesses:   []string{"slack"},
+		LinuxDesktopIDs:  []string{"slack", "com.slack.Slack"},
+		LinuxDirKeywords: []string{"/slack"},
 	},
 	{
-		ID:             "notion",
-		Name:           "Notion",
-		Category:       "chat_media",
-		WinProcesses:   []string{"Notion.exe"},
-		WinDirKeywords: []string{`\notion\`},
-		WinRelHomeDirs: []string{`AppData\Local\Programs\Notion`},
-		MacAppNames:    []string{"Notion.app"},
+		ID:               "notion",
+		Name:             "Notion",
+		Category:         "chat_media",
+		WinProcesses:     []string{"Notion.exe"},
+		WinDirKeywords:   []string{`\notion\`},
+		WinRelHomeDirs:   []string{`AppData\Local\Programs\Notion`},
+		LinuxProcesses:   []string{"notion-app", "notion-app-enhanced"},
+		LinuxDesktopIDs:  []string{"notion-app", "notion-app-enhanced"},
+		LinuxDirKeywords: []string{"/notion"},
 	},
 
 	// Browsers
 	{
-		ID:             "chrome",
-		Name:           "Google Chrome",
-		Category:       "browser",
-		WinProcesses:   []string{"chrome.exe"},
-		WinDirKeywords: []string{`google\chrome`},
-		MacAppNames:    []string{"Google Chrome.app"},
+		ID:               "chrome",
+		Name:             "Google Chrome",
+		Category:         "browser",
+		WinProcesses:     []string{"chrome.exe"},
+		WinDirKeywords:   []string{`google\chrome`},
+		LinuxProcesses:   []string{"chrome", "google-chrome", "google-chrome-stable"},
+		LinuxDesktopIDs:  []string{"google-chrome", "com.google.Chrome"},
+		LinuxDirKeywords: []string{"/opt/google/chrome", "google-chrome"},
 	},
 	{
-		ID:             "edge",
-		Name:           "Microsoft Edge",
-		Category:       "browser",
-		WinProcesses:   []string{"msedge.exe"},
-		WinDirKeywords: []string{`microsoft\edge`},
-		MacAppNames:    []string{"Microsoft Edge.app"},
+		ID:               "edge",
+		Name:             "Microsoft Edge",
+		Category:         "browser",
+		WinProcesses:     []string{"msedge.exe"},
+		WinDirKeywords:   []string{`microsoft\edge`},
+		LinuxProcesses:   []string{"msedge", "microsoft-edge", "microsoft-edge-stable"},
+		LinuxDesktopIDs:  []string{"microsoft-edge", "com.microsoft.Edge"},
+		LinuxDirKeywords: []string{"/opt/microsoft/msedge", "microsoft-edge"},
 	},
 	{
-		ID:             "firefox",
-		Name:           "Firefox",
-		Category:       "browser",
-		WinProcesses:   []string{"firefox.exe"},
-		WinDirKeywords: []string{"mozilla firefox"},
-		MacAppNames:    []string{"Firefox.app"},
+		ID:               "firefox",
+		Name:             "Firefox",
+		Category:         "browser",
+		WinProcesses:     []string{"firefox.exe"},
+		WinDirKeywords:   []string{"mozilla firefox"},
+		LinuxProcesses:   []string{"firefox", "firefox-bin", "firefox-esr"},
+		LinuxDesktopIDs:  []string{"firefox", "firefox-esr", "org.mozilla.firefox"},
+		LinuxDirKeywords: []string{"/usr/lib/firefox", "/opt/firefox", "mozilla.firefox"},
 	},
 	{
-		ID:             "brave_arc",
-		Name:           "Brave / Arc",
-		Category:       "browser",
-		WinProcesses:   []string{"brave.exe", "Arc.exe"},
-		WinDirKeywords: []string{"bravesoftware", `\arc\`},
-		MacAppNames:    []string{"Brave Browser.app", "Arc.app"},
+		ID:               "brave_arc",
+		Name:             "Brave / Arc",
+		Category:         "browser",
+		WinProcesses:     []string{"brave.exe", "Arc.exe"},
+		WinDirKeywords:   []string{"bravesoftware", `\arc\`},
+		LinuxProcesses:   []string{"brave", "brave-browser"},
+		LinuxDesktopIDs:  []string{"brave-browser", "com.brave.Browser"},
+		LinuxDirKeywords: []string{"/opt/brave.com", "brave-browser"},
 	},
 
 	// Gaming
 	{
-		ID:             "steam",
-		Name:           "Steam",
-		Category:       "gaming",
-		WinProcesses:   []string{"steam.exe", "steamwebhelper.exe", "steamservice.exe"},
-		WinDirKeywords: []string{`\steam\`},
-		MacAppNames:    []string{"Steam.app"},
+		ID:               "steam",
+		Name:             "Steam",
+		Category:         "gaming",
+		WinProcesses:     []string{"steam.exe", "steamwebhelper.exe", "steamservice.exe"},
+		WinDirKeywords:   []string{`\steam\`},
+		LinuxProcesses:   []string{"steam", "steamwebhelper"},
+		LinuxDesktopIDs:  []string{"steam", "com.valvesoftware.Steam"},
+		LinuxDirKeywords: []string{"/steam"},
+		LinuxRelHomeDirs: []string{".local/share/Steam"},
 	},
 	{
-		ID:             "epic",
-		Name:           "Epic Games",
-		Category:       "gaming",
-		WinProcesses:   []string{"EpicGamesLauncher.exe", "EpicWebHelper.exe"},
-		WinDirKeywords: []string{"epic games"},
-		MacAppNames:    []string{"Epic Games Launcher.app"},
+		ID:               "epic",
+		Name:             "Epic Games",
+		Category:         "gaming",
+		WinProcesses:     []string{"EpicGamesLauncher.exe", "EpicWebHelper.exe"},
+		WinDirKeywords:   []string{"epic games"},
+		LinuxProcesses:   []string{"heroic", "legendary"},
+		LinuxDesktopIDs:  []string{"com.heroicgameslauncher.hgl", "heroic"},
+		LinuxDirKeywords: []string{"heroic"},
 	},
 	{
-		ID:             "battlenet",
-		Name:           "Battle.net",
-		Category:       "gaming",
-		WinProcesses:   []string{"Battle.net.exe", "Agent.exe"},
-		WinDirKeywords: []string{"battle.net"},
-		MacAppNames:    []string{"Battle.net.app"},
+		ID:               "battlenet",
+		Name:             "Battle.net",
+		Category:         "gaming",
+		WinProcesses:     []string{"Battle.net.exe", "Agent.exe"},
+		WinDirKeywords:   []string{"battle.net"},
+		LinuxProcesses:   []string{"lutris"},
+		LinuxDesktopIDs:  []string{"net.lutris.Lutris", "lutris"},
+		LinuxDirKeywords: []string{"lutris"},
 	},
 }
 
-// ResolveUserHome derives the real logged-in user home directory from dataDir (%APPDATA%\HacBox)
-// so LocalSystem Windows Services still find the user's apps, .gitconfig, .npmrc, and .gemini dirs.
+// ResolveUserHome derives the real logged-in user home directory from dataDir
+// (%APPDATA%\HacBox on Windows or ~/.config/HacBox on Linux) so elevated system
+// services still find the desktop user's apps, .gitconfig, .npmrc, and .gemini dirs.
 func ResolveUserHome(dataDir string) string {
 	if runtime.GOOS == "windows" && dataDir != "" {
 		// dataDir is typically C:\Users\<user>\AppData\Roaming\HacBox
@@ -259,6 +301,32 @@ func ResolveUserHome(dataDir string) string {
 			candidate := clean[:idx]
 			if st, err := os.Stat(candidate); err == nil && st.IsDir() {
 				return candidate
+			}
+		}
+	}
+	if runtime.GOOS == "linux" {
+		if dataDir != "" {
+			clean := filepath.Clean(dataDir)
+			if idx := strings.Index(clean, "/.config/"); idx > 0 {
+				candidate := clean[:idx]
+				if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+					return candidate
+				}
+			}
+			if filepath.Base(clean) == ".hacbox" {
+				candidate := filepath.Dir(clean)
+				if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+					return candidate
+				}
+			}
+		}
+		for _, envName := range []string{"PKEXEC_UID", "SUDO_UID"} {
+			if raw := strings.TrimSpace(os.Getenv(envName)); raw != "" {
+				if uid, err := strconv.Atoi(raw); err == nil && uid > 0 {
+					if usr, err := user.LookupId(strconv.Itoa(uid)); err == nil && usr.HomeDir != "" {
+						return usr.HomeDir
+					}
+				}
 			}
 		}
 	}
@@ -277,9 +345,8 @@ func ListBundles(dataDir string, enabledIDs []string, installed []model.Installe
 	for _, spec := range catalog {
 		detected, cliFound, icon := detectBundle(spec, userHome, installed)
 		hints := spec.WinProcesses
-		if runtime.GOOS == "darwin" {
-			hints = append([]string(nil), spec.MacAppNames...)
-			hints = append(hints, spec.MacProcesses...)
+		if runtime.GOOS == "linux" {
+			hints = append([]string(nil), spec.LinuxProcesses...)
 		}
 		if len(hints) == 0 {
 			hints = spec.WinProcesses
@@ -358,22 +425,26 @@ func ExpandBundlesToEntries(dataDir string, bundleIDs []string, installed []mode
 					addEntry(spec.Name, model.MatchModeDirPrefix, d)
 				}
 			}
-		} else if runtime.GOOS == "darwin" {
-			for _, d := range detected {
-				if strings.HasSuffix(strings.ToLower(d), ".app") {
-					addEntry(spec.Name, model.MatchModeBundlePrefix, d)
-				}
+		} else if runtime.GOOS == "linux" {
+			for _, p := range spec.LinuxProcesses {
+				addEntry(spec.Name, model.MatchModeProcessName, p)
 			}
-			for _, appName := range spec.MacAppNames {
-				addEntry(spec.Name, model.MatchModeBundlePrefix, filepath.Join("/Applications", appName))
+			for _, d := range detected {
+				if st, err := os.Stat(d); err == nil {
+					if st.IsDir() && !isBroadSystemDir(d, userHome) {
+						addEntry(spec.Name, model.MatchModeDirPrefix, d)
+					} else if !st.IsDir() {
+						addEntry(spec.Name, model.MatchModeExactPath, d)
+					}
+				}
 			}
 			if userHome != "" {
-				for _, rel := range spec.MacRelHomeDirs {
-					addEntry(spec.Name, model.MatchModeDirPrefix, filepath.Join(userHome, rel))
+				for _, rel := range spec.LinuxRelHomeDirs {
+					cand := filepath.Join(userHome, rel)
+					if st, err := os.Stat(cand); err == nil && st.IsDir() && !isBroadSystemDir(cand, userHome) {
+						addEntry(spec.Name, model.MatchModeDirPrefix, cand)
+					}
 				}
-			}
-			for _, p := range spec.MacProcesses {
-				addEntry(spec.Name, model.MatchModeProcessName, p)
 			}
 		}
 	}
@@ -440,22 +511,44 @@ func detectBundle(spec bundleSpec, userHome string, installed []model.InstalledA
 				}
 			}
 		}
-	} else if runtime.GOOS == "darwin" {
-		for _, appName := range spec.MacAppNames {
-			for _, root := range []string{"/Applications", filepath.Join(userHome, "Applications")} {
-				cand := filepath.Join(root, appName)
-				if st, err := os.Stat(cand); err == nil && st.IsDir() {
-					addPath(cand)
+	} else if runtime.GOOS == "linux" {
+		procSet := make(map[string]bool, len(spec.LinuxProcesses))
+		for _, p := range spec.LinuxProcesses {
+			procSet[strings.ToLower(p)] = true
+		}
+		desktopSet := make(map[string]bool, len(spec.LinuxDesktopIDs))
+		for _, id := range spec.LinuxDesktopIDs {
+			desktopSet[strings.ToLower(id)] = true
+		}
+		for _, app := range installed {
+			base := strings.ToLower(filepath.Base(app.ExecPath))
+			bundleLow := strings.ToLower(strings.TrimSuffix(app.BundleID, ".desktop"))
+			fullLow := strings.ToLower(app.ExecPath + " " + app.InstallDir + " " + app.Name + " " + app.BundleID)
+			matched := procSet[base] || desktopSet[bundleLow]
+			if !matched {
+				for _, kw := range spec.LinuxDirKeywords {
+					if strings.Contains(fullLow, strings.ToLower(kw)) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				if app.InstallDir != "" && !isBroadSystemDir(app.InstallDir, userHome) {
+					addPath(app.InstallDir)
+				} else if app.ExecPath != "" {
+					addPath(app.ExecPath)
+				}
+				if icon == "" && app.IconData != "" {
+					icon = app.IconData
 				}
 			}
 		}
-		for _, app := range installed {
-			for _, appName := range spec.MacAppNames {
-				if strings.EqualFold(filepath.Base(app.InstallDir), appName) {
-					addPath(app.InstallDir)
-					if icon == "" && app.IconData != "" {
-						icon = app.IconData
-					}
+		if userHome != "" {
+			for _, rel := range spec.LinuxRelHomeDirs {
+				cand := filepath.Join(userHome, rel)
+				if st, err := os.Stat(cand); err == nil && st.IsDir() {
+					addPath(cand)
 				}
 			}
 		}
@@ -500,19 +593,27 @@ func pruneRedundantSubdirs(paths []string) []string {
 }
 
 func isBroadSystemDir(dir, userHome string) bool {
-	norm := strings.ToLower(filepath.Clean(dir))
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	norm := strings.ToLower(clean)
+	slashNorm := strings.ToLower(filepath.ToSlash(clean))
 	if len(norm) <= 3 { // e.g. C:\ or /
 		return true
 	}
 	if userHome != "" {
 		uh := strings.ToLower(filepath.Clean(userHome))
+		uhSlash := strings.ToLower(filepath.ToSlash(filepath.Clean(userHome)))
 		if norm == uh ||
+			slashNorm == uhSlash ||
 			norm == filepath.Join(uh, "appdata") ||
 			norm == filepath.Join(uh, "appdata", "roaming") ||
 			norm == filepath.Join(uh, "appdata", "local") ||
 			norm == filepath.Join(uh, "appdata", "local", "programs") ||
 			norm == filepath.Join(uh, "appdata", "local", "microsoft", "windowsapps") ||
-			norm == filepath.Join(uh, "appdata", "roaming", "npm") {
+			norm == filepath.Join(uh, "appdata", "roaming", "npm") ||
+			slashNorm == uhSlash+"/.local" ||
+			slashNorm == uhSlash+"/.local/bin" ||
+			slashNorm == uhSlash+"/.local/share" ||
+			slashNorm == uhSlash+"/.config" {
 			return true
 		}
 	}
@@ -522,13 +623,31 @@ func isBroadSystemDir(dir, userHome string) bool {
 		`c:\program files`,
 		`c:\program files (x86)`,
 		`c:\programdata`,
-		`/usr`,
-		`/usr/bin`,
-		`/usr/local/bin`,
-		`/opt/homebrew/bin`,
-		`/applications`,
 	} {
 		if norm == blocked {
+			return true
+		}
+	}
+	for _, blockedUnix := range []string{
+		`/bin`,
+		`/sbin`,
+		`/usr`,
+		`/usr/bin`,
+		`/usr/sbin`,
+		`/usr/lib`,
+		`/usr/lib64`,
+		`/usr/share`,
+		`/usr/local`,
+		`/usr/local/bin`,
+		`/usr/local/sbin`,
+		`/opt`,
+		`/snap`,
+		`/snap/bin`,
+		`/var`,
+		`/var/lib/flatpak`,
+		`/applications`,
+	} {
+		if slashNorm == blockedUnix {
 			return true
 		}
 	}

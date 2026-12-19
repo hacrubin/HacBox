@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 )
 
 // InspectLocalToolSync checks whether a supported local CLI tool (git, npm_pnpm, python_uv, cargo_go)
@@ -124,13 +126,16 @@ func pipConfigPath(dataDir, home string) string {
 }
 
 func runGitConfig(cfgPath, key, val string) error {
-	if _, err := exec.LookPath("git"); err == nil {
-		cmd := exec.Command("git", "config", "--file", cfgPath, key, val)
-		if out, err := cmd.CombinedOutput(); err == nil {
-			return nil
-		} else {
-			// Fallback to direct INI edit if git binary fails under service account
-			_ = out
+	// Avoid spawning `git config` as root on Linux because it would leave root-owned .gitconfig files.
+	if !(runtime.GOOS == "linux" && os.Geteuid() == 0) {
+		if _, err := exec.LookPath("git"); err == nil {
+			cmd := exec.Command("git", "config", "--file", cfgPath, key, val)
+			if out, err := cmd.CombinedOutput(); err == nil {
+				return nil
+			} else {
+				// Fallback to direct INI edit if git binary fails under service account
+				_ = out
+			}
 		}
 	}
 	parts := strings.SplitN(key, ".", 2)
@@ -141,10 +146,12 @@ func runGitConfig(cfgPath, key, val string) error {
 }
 
 func runGitConfigUnset(cfgPath, key string) error {
-	if _, err := exec.LookPath("git"); err == nil {
-		cmd := exec.Command("git", "config", "--file", cfgPath, "--unset-all", key)
-		if err := cmd.Run(); err == nil {
-			return nil
+	if !(runtime.GOOS == "linux" && os.Geteuid() == 0) {
+		if _, err := exec.LookPath("git"); err == nil {
+			cmd := exec.Command("git", "config", "--file", cfgPath, "--unset-all", key)
+			if err := cmd.Run(); err == nil {
+				return nil
+			}
 		}
 	}
 	parts := strings.SplitN(key, ".", 2)
@@ -198,7 +205,7 @@ func upsertKeyValueLine(path, key, val string) error {
 			out = append(out, fmt.Sprintf("%s=%s", key, val))
 		}
 	}
-	return os.WriteFile(path, []byte(strings.TrimRight(strings.Join(out, "\n"), "\n")+"\n"), 0o644)
+	return userfile.Replace(path, []byte(strings.TrimRight(strings.Join(out, "\n"), "\n")+"\n"))
 }
 
 func removeKeyValueLine(path, key string) error {
@@ -216,7 +223,7 @@ func removeKeyValueLine(path, key string) error {
 		}
 		out = append(out, line)
 	}
-	return os.WriteFile(path, []byte(strings.TrimRight(strings.Join(out, "\n"), "\n")+"\n"), 0o644)
+	return userfile.Replace(path, []byte(strings.TrimRight(strings.Join(out, "\n"), "\n")+"\n"))
 }
 
 func readSimpleIniKey(path, section, key string) string {
@@ -298,7 +305,7 @@ func upsertIniSectionKey(path, section, key, val string, quoteVal bool) error {
 	if !secFound {
 		out = append(out, fmt.Sprintf("[%s]", section), newLine)
 	}
-	return os.WriteFile(path, []byte(strings.TrimRight(strings.Join(out, "\n"), "\n")+"\n"), 0o644)
+	return userfile.Replace(path, []byte(strings.TrimRight(strings.Join(out, "\n"), "\n")+"\n"))
 }
 
 func removeIniSectionKey(path, section, key string) error {
@@ -325,5 +332,5 @@ func removeIniSectionKey(path, section, key string) error {
 		}
 		out = append(out, line)
 	}
-	return os.WriteFile(path, []byte(strings.TrimRight(strings.Join(out, "\n"), "\n")+"\n"), 0o644)
+	return userfile.Replace(path, []byte(strings.TrimRight(strings.Join(out, "\n"), "\n")+"\n"))
 }

@@ -9,12 +9,13 @@ import (
 // Replace transfers only the newly created inode, never an existing path
 // supplied by the desktop user. Publish it after the write and chown succeed.
 func Replace(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
 	if err != nil {
 		return err
 	}
-	if _, err = f.Write(data); err == nil && os.Geteuid() != os.Getuid() {
-		err = f.Chown(os.Getuid(), -1)
+	if _, err = f.Write(data); err == nil {
+		err = ChownNewFile(f, dir)
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr

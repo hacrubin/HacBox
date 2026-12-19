@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package rpc
 
@@ -6,6 +6,11 @@ import "net"
 
 func (*Server) restoreBackgroundProxy(_, _ uint64, _ bool) {}
 func (*Server) clearDetachedProxyOnShutdown()              {}
+
+func platformServiceDelegatesSysProxy() bool { return false }
+func platformSupportsPowerProxySync() bool   { return false }
+func platformSupportsNativeRouteProbe() bool { return false }
+func platformRequiresIPv4DefaultRoute() bool { return false }
 
 func probePlatformNetwork() networkReadiness {
 	ifaces, err := net.Interfaces()

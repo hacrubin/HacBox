@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"fmt"
-	"runtime"
 	"strings"
 	"time"
 
@@ -131,7 +130,7 @@ func (n networkReadiness) readyForRecovery() bool {
 	if n.CoreDevicePaused {
 		return false
 	}
-	if runtime.GOOS == "windows" {
+	if platformRequiresIPv4DefaultRoute() {
 		// On Windows, sing-tun's defaultInterfaceMonitor queries AF_INET only;
 		// IPv6-only readiness must not prematurely trigger full recovery on dual-stack
 		// Wi-Fi while IPv4 DHCP is still negotiating or retrying.
@@ -415,11 +414,11 @@ func (s *Server) recoverCoreLocked() error {
 	if s.recoverCoreLockedFn != nil {
 		return s.recoverCoreLockedFn()
 	}
-	// Keep the Windows proxy in place while the mixed listener is recycled.
+	// Keep the OS proxy in place while the mixed listener is recycled.
 	// The desktop or the detached core will check ownership once recovery succeeds.
 	return s.startCoreWithOptionsLocked(nil, startCoreOptions{
 		allowControllerFallback: true,
-		preserveSystemProxy:     runtime.GOOS == "windows",
+		preserveSystemProxy:     platformSupportsPowerProxySync(),
 	})
 }
 
@@ -439,7 +438,7 @@ func (s *Server) exhaustRecoveryLocked(attempts int, message string) {
 	s.winBridgeRecovering = false
 	s.winBridgeFailed = true
 	s.winBridgeFailureMsg = message
-	if runtime.GOOS == "windows" && s.state == model.StateStopped && s.activeSysProxy && s.store != nil {
+	if platformSupportsPowerProxySync() && s.state == model.StateStopped && s.activeSysProxy && s.store != nil {
 		go s.restoreBackgroundProxy(s.runtimeGen, s.powerEpoch, true)
 	}
 }
@@ -688,7 +687,7 @@ func (s *Server) recoverAfterResumeTarget(
 			s.winBridgeFailed = false
 			s.winBridgeFailureMsg = "waiting for network route after wake"
 		}
-		if wantBridge || (runtime.GOOS == "windows" && s.activeSysProxy) {
+		if wantBridge || (platformSupportsPowerProxySync() && s.activeSysProxy) {
 			statusSnap = s.commitStatusLocked()
 			broadcastStatus = true
 		}
@@ -1044,7 +1043,7 @@ func (s *Server) executeControlledRecoveryWithBudget(
 
 			// Only emit event/networkResumed if this recovered generation is still alive and healthy.
 			s.opMu.Lock()
-			restoreProxy := runtime.GOOS == "windows" && s.activeSysProxy && s.store != nil
+			restoreProxy := platformSupportsPowerProxySync() && s.activeSysProxy && s.store != nil
 			stillHealthy := s.state == model.StateRunning &&
 				s.runtimeGen == activeGen &&
 				!s.deviceSuspended &&
@@ -1454,9 +1453,9 @@ func (s *Server) tickRecoveryWatchdog(now time.Time) {
 		return
 	}
 
-	// 3. Route-vs-NetworkPause desync watchdog (Windows only unless test probe injected;
+	// 3. Route-vs-NetworkPause desync watchdog (platforms with native route probe;
 	// zero OS route syscalls during healthy operation).
-	if s.state != model.StateRunning || (runtime.GOOS != "windows" && s.networkProbeFn == nil) {
+	if s.state != model.StateRunning || (!platformSupportsNativeRouteProbe() && s.networkProbeFn == nil) {
 		s.stuckPauseStreak = 0
 		s.opMu.Unlock()
 		return
@@ -1484,7 +1483,8 @@ func (s *Server) tickRecoveryWatchdog(now time.Time) {
 	probe := s.probeNetwork()
 	// Re-check live pause state AFTER probing routes: if sing-box cleared NetworkPause
 	// during the probe (or device suspended), abort without touching the healthy core.
-	if !probe.HasIPv4DefaultRoute || !probe.CoreNetworkPaused || probe.CoreDevicePaused {
+	hasRoute := probe.HasIPv4DefaultRoute || (!platformRequiresIPv4DefaultRoute() && probe.HasIPv6DefaultRoute)
+	if !hasRoute || !probe.CoreNetworkPaused || probe.CoreDevicePaused {
 		s.opMu.Lock()
 		s.stuckPauseStreak = 0
 		s.opMu.Unlock()

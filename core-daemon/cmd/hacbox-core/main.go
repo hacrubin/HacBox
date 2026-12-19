@@ -21,7 +21,18 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
 	"github.com/hacrubin/hacbox/core-daemon/internal/rpc"
 	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 )
+
+func nativePowerSource() string {
+	if runtime.GOOS == "windows" {
+		return "windows-powernotify"
+	}
+	if runtime.GOOS == "linux" {
+		return "systemd-logind"
+	}
+	return "os-powernotify"
+}
 
 func defaultDataDir() string {
 	cfgDir, err := os.UserConfigDir()
@@ -84,6 +95,7 @@ func main() {
 	if resolvedDataDir == "" {
 		resolvedDataDir = defaultDataDir()
 	}
+	userfile.SetTargetOwnerFromSpec(*userSID)
 	sysproxy.SetDataDir(resolvedDataDir)
 
 	if *recoverSysProxy {
@@ -229,13 +241,14 @@ func main() {
 			return
 		}
 		var powerSub *elevate.PowerNotifier
+		powerSrc := nativePowerSource()
 		if sub, err := elevate.StartPowerNotifier(func(ev string) {
-			srv.HandlePowerEvent(ev, "windows-powernotify")
+			srv.HandlePowerEvent(ev, powerSrc)
 		}); err != nil {
-			srv.LogDiagnostic(3, fmt.Sprintf("[power] native Windows suspend/resume notification unavailable: %v", err))
+			srv.LogDiagnostic(3, fmt.Sprintf("[power] native suspend/resume notification unavailable (%s): %v", powerSrc, err))
 		} else if sub != nil {
 			powerSub = sub
-			srv.LogDiagnostic(4, "[power] registered native Windows suspend/resume notification (PowerRegisterSuspendResumeNotification)")
+			srv.LogDiagnostic(4, fmt.Sprintf("[power] registered native suspend/resume notification (%s)", powerSrc))
 			defer func() {
 				if err := powerSub.Close(); err != nil {
 					srv.LogDiagnostic(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
@@ -254,7 +267,7 @@ func main() {
 			})
 		}
 		if watcher, err := elevate.StartSessionEndWatcher(stopService); err != nil {
-			srv.LogDiagnostic(3, fmt.Sprintf("[power] Windows session-end watcher unavailable: %v", err))
+			srv.LogDiagnostic(3, fmt.Sprintf("[power] native session-end watcher unavailable: %v", err))
 		} else if watcher != nil {
 			defer watcher.Close()
 		}
@@ -279,13 +292,14 @@ func main() {
 		signal.Ignore(syscall.SIGPIPE)
 	}
 	var stdioPowerSub *elevate.PowerNotifier
+	stdioPowerSrc := nativePowerSource()
 	if sub, err := elevate.StartPowerNotifier(func(ev string) {
-		srv.HandlePowerEvent(ev, "windows-powernotify")
+		srv.HandlePowerEvent(ev, stdioPowerSrc)
 	}); err != nil {
-		srv.LogDiagnostic(3, fmt.Sprintf("[power] native Windows suspend/resume notification unavailable: %v", err))
+		srv.LogDiagnostic(3, fmt.Sprintf("[power] native suspend/resume notification unavailable (%s): %v", stdioPowerSrc, err))
 	} else if sub != nil {
 		stdioPowerSub = sub
-		srv.LogDiagnostic(4, "[power] registered native Windows suspend/resume notification (PowerRegisterSuspendResumeNotification)")
+		srv.LogDiagnostic(4, fmt.Sprintf("[power] registered native suspend/resume notification (%s)", stdioPowerSrc))
 		defer func() {
 			if err := stdioPowerSub.Close(); err != nil {
 				srv.LogDiagnostic(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
@@ -298,7 +312,7 @@ func main() {
 		}
 		srv.Shutdown()
 	}); err != nil {
-		srv.LogDiagnostic(3, fmt.Sprintf("[power] Windows session-end watcher unavailable: %v", err))
+		srv.LogDiagnostic(3, fmt.Sprintf("[power] native session-end watcher unavailable: %v", err))
 	} else if watcher != nil {
 		defer watcher.Close()
 	}
