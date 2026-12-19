@@ -1445,6 +1445,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         isScreenInteractive = postInteractive
                         syncPowerStateFromManager(if (postInteractive) "screen-wake-poll" else "heartbeat")
                         if (!postInteractive) {
+                            CoreBridge.checkMemoryPressure()
                             scheduleUnderlyingNetworkReconcile("heartbeat")
                         }
                         continue

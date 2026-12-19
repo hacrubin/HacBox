@@ -44,21 +44,24 @@ type AndroidPlatform interface {
 }
 
 var (
-	coreMu               sync.Mutex
-	instanceMu           sync.RWMutex
-	platformMu           sync.RWMutex
-	mainBox              *box.Box
-	mainCtx              context.Context
-	mainCancel           context.CancelFunc
-	mainTracker          *trafficTracker
-	mainDirectIPv6Pool   *directIPv6SocketPool
-	mainPause            pause.Manager
-	mainPlatform         AndroidPlatform
-	coreRunning          atomic.Bool
-	eagerConnOwnerLookup atomic.Bool
-	baseDir              string
-	workingDir           string
-	tempDir              string
+	coreMu                  sync.Mutex
+	instanceMu              sync.RWMutex
+	platformMu              sync.RWMutex
+	mainBox                 *box.Box
+	mainCtx                 context.Context
+	mainCancel              context.CancelFunc
+	mainTracker             *trafficTracker
+	mainDirectIPv6Pool      *directIPv6SocketPool
+	mainPause               pause.Manager
+	mainPlatform            AndroidPlatform
+	coreRunning             atomic.Bool
+	eagerConnOwnerLookup    atomic.Bool
+	memoryLimitMu           sync.Mutex
+	lastMemoryCheckNs       atomic.Int64
+	lastHandledLimiterCycle atomic.Uint64
+	baseDir                 string
+	workingDir              string
+	tempDir                 string
 )
 
 func setCurrentPlatform(platform AndroidPlatform) {
@@ -85,42 +88,203 @@ func SingBoxVersion() string {
 }
 
 const (
-	minSoftMemoryLimitBytes int64 = 24 * 1024 * 1024
-	maxSoftMemoryLimitBytes int64 = 48 * 1024 * 1024
-	mobileGCPercent               = 25
+	// Keep GOMEMLIMIT above Go's total non-released runtime footprint (mappedReady =
+	// heap objects + unused spans + goroutine stacks + mspan/mcache/GC metadata) plus ample
+	// allocation runway. In Go's mgcpacer, once mappedReady exceeds GOMEMLIMIT, memoryLimitHeapGoal
+	// can collapse to heapMarked and trigger frequent full-heap GC on tiny allocations.
+	minSoftMemoryLimitBytes  int64 = 64 * 1024 * 1024
+	maxSoftMemoryLimitBytes  int64 = 256 * 1024 * 1024
+	minHeapRunwayBytes       int64 = 24 * 1024 * 1024
+	memoryLimitSafetyMargin  int64 = 16 * 1024 * 1024
+	mappedReadyHeadroomBytes int64 = 24 * 1024 * 1024
+	limiterBumpStepBytes     int64 = 32 * 1024 * 1024
+	mobileGCPercent                = 80
+	memoryCheckIntervalNs    int64 = int64(15 * time.Second)
+	limiterRecentCycleWindow       = uint64(8)
 )
 
-func readLiveHeapObjectsBytes() int64 {
-	samples := [1]metrics.Sample{
-		{Name: "/memory/classes/heap/objects:bytes"},
-	}
-	metrics.Read(samples[:])
-	if samples[0].Value.Kind() == metrics.KindUint64 {
-		return int64(samples[0].Value.Uint64())
-	}
-	return 0
+type goRuntimeMemorySnapshot struct {
+	totalBytes       int64
+	releasedBytes    int64
+	heapFreeBytes    int64
+	liveHeapBytes    int64
+	mappedReadyBytes int64
+	nonHeapBytes     int64
+	currentLimit     int64
+	totalCycles      uint64
+	limiterLastCycle uint64
 }
 
-// computeAdaptiveMemoryLimit returns a mobile soft memory ceiling sized to 2x live heap
-// objects, bounded to [24 MiB, 48 MiB] so small configs stay lean while large subscriptions
-// with many rule-sets never enter GC thrashing.
-func computeAdaptiveMemoryLimit(liveHeapBytes int64) int64 {
-	target := liveHeapBytes * 2
-	if target < minSoftMemoryLimitBytes {
-		return minSoftMemoryLimitBytes
+func readGoRuntimeMemorySnapshot() goRuntimeMemorySnapshot {
+	samples := [7]metrics.Sample{
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/gc/gomemlimit:bytes"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+		{Name: "/gc/limiter/last-enabled:gc-cycle"},
+	}
+	metrics.Read(samples[:])
+	readUint := func(idx int) uint64 {
+		if samples[idx].Value.Kind() == metrics.KindUint64 {
+			return samples[idx].Value.Uint64()
+		}
+		return 0
+	}
+	total := readUint(0)
+	released := readUint(1)
+	heapFree := readUint(2)
+	liveHeap := readUint(3)
+	currentLimit := readUint(4)
+	totalCycles := readUint(5)
+	limiterLastCycle := readUint(6)
+
+	var mappedReady uint64
+	if total > released {
+		mappedReady = total - released
+	}
+	var nonHeap uint64
+	if mappedReady > heapFree && mappedReady-heapFree > liveHeap {
+		nonHeap = mappedReady - heapFree - liveHeap
+	}
+	snap := goRuntimeMemorySnapshot{
+		totalBytes:       int64(total),
+		releasedBytes:    int64(released),
+		heapFreeBytes:    int64(heapFree),
+		liveHeapBytes:    int64(liveHeap),
+		mappedReadyBytes: int64(mappedReady),
+		nonHeapBytes:     int64(nonHeap),
+		totalCycles:      totalCycles,
+		limiterLastCycle: limiterLastCycle,
+	}
+	if currentLimit <= uint64(maxSoftMemoryLimitBytes*4) {
+		snap.currentLimit = int64(currentLimit)
+	}
+	return snap
+}
+
+func (s goRuntimeMemorySnapshot) gcLimiterRecentlyActive(handledCycle uint64) bool {
+	return s.limiterLastCycle > 0 &&
+		s.limiterLastCycle > handledCycle &&
+		s.totalCycles >= s.limiterLastCycle &&
+		(s.totalCycles-s.limiterLastCycle) <= limiterRecentCycleWindow
+}
+
+// computeAdaptiveMemoryLimit sizes GOMEMLIMIT from Go's full runtime memory footprint
+// (non-heap runtime/metadata + live heap + allocation runway) so memoryLimitHeapGoal stays
+// above gcPercentHeapGoal during steady-state background operation and avoids GC thrashing.
+// It returns the next limit together with the updated handled GC CPU limiter cycle so any
+// single limiter event can only trigger one extra bump.
+func computeAdaptiveMemoryLimit(snap goRuntimeMemorySnapshot, handledLimiterCycle uint64) (int64, uint64) {
+	liveHeap := snap.liveHeapBytes
+	if liveHeap < 0 {
+		liveHeap = 0
+	}
+	nonHeap := snap.nonHeapBytes
+	if nonHeap < 0 {
+		nonHeap = 0
+	}
+	mappedReady := snap.mappedReadyBytes
+	if mappedReady < 0 {
+		mappedReady = 0
+	}
+
+	runway := liveHeap
+	if runway < minHeapRunwayBytes {
+		runway = minHeapRunwayBytes
+	}
+	byStructure := nonHeap + liveHeap + runway + memoryLimitSafetyMargin
+	byMapped := mappedReady + mappedReadyHeadroomBytes
+
+	target := minSoftMemoryLimitBytes
+	if byStructure > target {
+		target = byStructure
+	}
+	if byMapped > target {
+		target = byMapped
+	}
+	nextHandled := handledLimiterCycle
+	if snap.gcLimiterRecentlyActive(handledLimiterCycle) {
+		if snap.currentLimit > 0 {
+			bumped := snap.currentLimit + limiterBumpStepBytes
+			if bumped > target {
+				target = bumped
+			}
+		}
+		nextHandled = snap.limiterLastCycle
 	}
 	if target > maxSoftMemoryLimitBytes {
-		return maxSoftMemoryLimitBytes
+		return maxSoftMemoryLimitBytes, nextHandled
 	}
-	return target
+	return target, nextHandled
+}
+
+func markObservedLimiterCycleLocked(cycle uint64) {
+	if cycle > lastHandledLimiterCycle.Load() {
+		lastHandledLimiterCycle.Store(cycle)
+	}
 }
 
 func rebalanceGoMemoryLimit() {
+	memoryLimitMu.Lock()
+	defer memoryLimitMu.Unlock()
 	if !coreRunning.Load() {
 		debug.SetMemoryLimit(minSoftMemoryLimitBytes)
 		return
 	}
-	debug.SetMemoryLimit(computeAdaptiveMemoryLimit(readLiveHeapObjectsBytes()))
+	snap := readGoRuntimeMemorySnapshot()
+	target, nextHandled := computeAdaptiveMemoryLimit(snap, lastHandledLimiterCycle.Load())
+	debug.SetMemoryLimit(target)
+	markObservedLimiterCycleLocked(nextHandled)
+	lastMemoryCheckNs.Store(time.Now().UnixNano())
+}
+
+// maybeExpandGoMemoryLimit is a throttled guard invoked during routine stats polling and
+// screen-off heartbeats. If post-startup rule-sets, policy groups, or traffic grow Go's
+// footprint near GOMEMLIMIT or trip Go's GC CPU limiter, it raises GOMEMLIMIT automatically
+// without waiting for onTrimMemory or triggering forced GC.
+func maybeExpandGoMemoryLimit() {
+	if !coreRunning.Load() {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := lastMemoryCheckNs.Load()
+	if now-prev < memoryCheckIntervalNs {
+		return
+	}
+	if !lastMemoryCheckNs.CompareAndSwap(prev, now) {
+		return
+	}
+	snap := readGoRuntimeMemorySnapshot()
+	handled := lastHandledLimiterCycle.Load()
+	nearLimit := snap.currentLimit > 0 && snap.mappedReadyBytes >= (snap.currentLimit*3)/4
+	if !nearLimit && !snap.gcLimiterRecentlyActive(handled) {
+		return
+	}
+	memoryLimitMu.Lock()
+	defer memoryLimitMu.Unlock()
+	if !coreRunning.Load() {
+		return
+	}
+	fresh := readGoRuntimeMemorySnapshot()
+	handled = lastHandledLimiterCycle.Load()
+	freshNear := fresh.currentLimit > 0 && fresh.mappedReadyBytes >= (fresh.currentLimit*3)/4
+	freshLimiter := fresh.gcLimiterRecentlyActive(handled)
+	if !freshNear && !freshLimiter {
+		return
+	}
+	target, nextHandled := computeAdaptiveMemoryLimit(fresh, handled)
+	if fresh.currentLimit <= 0 || target > fresh.currentLimit {
+		debug.SetMemoryLimit(target)
+	}
+	markObservedLimiterCycleLocked(nextHandled)
+}
+
+// CheckMemoryPressure runs the throttled, allocation-free GOMEMLIMIT expansion guard
+// without polling full traffic stats or triggering GC. Intended for screen-off heartbeats.
+func CheckMemoryPressure() {
+	maybeExpandGoMemoryLimit()
 }
 
 func scheduleStartupMemoryTrim(ctx context.Context) {
@@ -160,10 +324,15 @@ func Setup(basePath, workingPath, tempPath string) error {
 		}
 	}
 
-	// Start with a tight 24 MiB soft ceiling and GOGC=25; after core startup settles,
-	// rebalanceGoMemoryLimit adapts up to 48 MiB if a heavy subscription legitimately needs it.
+	// Start with a 64 MiB soft ceiling and GOGC=80; rebalanceGoMemoryLimit adapts up to 256 MiB
+	// based on Go's full non-released memory footprint (mappedReady + non-heap runtime overhead)
+	// so large rule-sets or policy groups avoid GC thrashing on Android.
+	memoryLimitMu.Lock()
 	debug.SetMemoryLimit(minSoftMemoryLimitBytes)
 	debug.SetGCPercent(mobileGCPercent)
+	lastMemoryCheckNs.Store(0)
+	markObservedLimiterCycleLocked(readGoRuntimeMemorySnapshot().limiterLastCycle)
+	memoryLimitMu.Unlock()
 	return nil
 }
 
@@ -285,6 +454,11 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	if mainBox != nil {
 		// Preserve caller-configured directIPv6Enabled across in-place Start() reloads.
 		stopLocked(false)
+	} else {
+		// Ignore any historical GC limiter event observed before this new core instance starts.
+		memoryLimitMu.Lock()
+		markObservedLimiterCycleLocked(readGoRuntimeMemorySnapshot().limiterLastCycle)
+		memoryLimitMu.Unlock()
 	}
 	droppedTunSubnetUDP.Store(0)
 
@@ -365,6 +539,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	mainPause = service.FromContext[pause.Manager](ctx)
 	coreRunning.Store(true)
 	instanceMu.Unlock()
+	rebalanceGoMemoryLimit()
 	startTailscaleWatcher(instance, ctx)
 	scheduleStartupMemoryTrim(ctx)
 	return nil
@@ -407,9 +582,16 @@ func stopLocked(resetDirectIPv6 bool) error {
 	}
 	instanceMu.Unlock()
 	resetTailscaleWatcher()
+	memoryLimitMu.Lock()
 	debug.SetMemoryLimit(minSoftMemoryLimitBytes)
+	lastMemoryCheckNs.Store(0)
+	markObservedLimiterCycleLocked(readGoRuntimeMemorySnapshot().limiterLastCycle)
+	memoryLimitMu.Unlock()
 	runtime.GC()
 	debug.FreeOSMemory()
+	memoryLimitMu.Lock()
+	markObservedLimiterCycleLocked(readGoRuntimeMemorySnapshot().limiterLastCycle)
+	memoryLimitMu.Unlock()
 	purgeNativeHeap(true)
 	return firstErr
 }
@@ -465,6 +647,7 @@ func DevicePause() {
 	}
 	instanceMu.RUnlock()
 	debug.FreeOSMemory()
+	rebalanceGoMemoryLimit()
 	purgeNativeHeap(false)
 }
 
@@ -857,6 +1040,7 @@ func ApplyConfigOverrideJson(configJson string, overrideJson string, subHostsJso
 // GetStatsJson returns live traffic totals (split into proxy & direct), active connection count,
 // log count, and STW-free Go runtime memory stats.
 func GetStatsJson() string {
+	maybeExpandGoMemoryLimit()
 	instanceMu.RLock()
 	running := mainBox != nil
 	tracker := mainTracker

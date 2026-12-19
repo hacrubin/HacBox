@@ -55,6 +55,7 @@ class MemoryOptimizationTest {
         assertTrue(CoreBridge.getOutboundGroups().isEmpty())
         assertTrue(CoreBridge.getRecentLogs().isEmpty())
         CoreBridge.trimMemory()
+        CoreBridge.checkMemoryPressure()
         assertFalse("Passive calls must not eagerly load libhacboxcore.so", CoreBridge.isLoaded())
     }
 

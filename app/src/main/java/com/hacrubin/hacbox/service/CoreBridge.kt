@@ -310,6 +310,11 @@ object CoreBridge {
         runCatching { Libcore.trimMemory() }
     }
 
+    fun checkMemoryPressure() {
+        if (!libcoreInitialized) return
+        runCatching { Libcore.checkMemoryPressure() }
+    }
+
     fun setLogStreamEnabled(enabled: Boolean) {
         desiredLogStreamEnabled = enabled
         if (!libcoreInitialized) return
