@@ -22,24 +22,24 @@ pub struct ThroughputChartSpec<'a> {
 }
 
 /// Builds a dual-series (`Download` + `Upload`) real-time throughput `LineChart` with hover support.
+/// Uses `rune_kit::LineChart`'s built-in hover-replacing legend and hides dense X-axis tick labels
+/// (matching Electron `TrafficChart.tsx`, while keeping timestamps in hover readout and a11y).
 pub fn throughput_line_chart<S: 'static>(
     theme: &HacTheme,
     spec: &ThroughputChartSpec<'_>,
     on_hover: impl Fn(&mut S, Option<usize>) + 'static,
 ) -> El {
-    let chart = build_throughput_base(theme, spec)
+    build_throughput_base(theme, spec)
         .hovered(spec.hovered)
         .on_hover(on_hover)
-        .build(&theme.kit);
-    wrap_throughput_legend(theme, spec, chart)
+        .build(&theme.kit)
 }
 
 /// Static (non-interactive) dual-series throughput `LineChart`.
 pub fn throughput_line_chart_static(theme: &HacTheme, spec: &ThroughputChartSpec<'_>) -> El {
-    let chart = build_throughput_base(theme, spec)
+    build_throughput_base(theme, spec)
         .hovered(spec.hovered)
-        .build(&theme.kit);
-    wrap_throughput_legend(theme, spec, chart)
+        .build(&theme.kit)
 }
 
 fn build_throughput_base(theme: &HacTheme, spec: &ThroughputChartSpec<'_>) -> LineChart {
@@ -48,6 +48,7 @@ fn build_throughput_base(theme: &HacTheme, spec: &ThroughputChartSpec<'_>) -> Li
         .label(spec.label)
         .height(spec.height.max(80.0))
         .line_width(2.0)
+        .max_x_labels(0)
         .series_colored(spec.download_label, spec.download_bps.to_vec(), t.primary)
         .series_colored(spec.upload_label, spec.upload_bps.to_vec(), t.tertiary)
         .format(|v| format_speed_f64(f64::from(v)));
@@ -56,40 +57,6 @@ fn build_throughput_base(theme: &HacTheme, spec: &ThroughputChartSpec<'_>) -> Li
         chart = chart.labels(spec.timestamps.iter().cloned());
     }
     chart
-}
-
-fn wrap_throughput_legend(theme: &HacTheme, spec: &ThroughputChartSpec<'_>, chart: El) -> El {
-    let t = &theme.tokens;
-    let legend = row()
-        .w_full()
-        .center_y()
-        .gap(14.0)
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(status_dot(t.primary, 7.0))
-                .child(
-                    text(spec.download_label.to_owned())
-                        .font(theme.kit.ty.small_medium)
-                        .color(t.text_muted)
-                        .single_line(),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(status_dot(t.tertiary, 7.0))
-                .child(
-                    text(spec.upload_label.to_owned())
-                        .font(theme.kit.ty.small_medium)
-                        .color(t.text_muted)
-                        .single_line(),
-                ),
-        );
-
-    col().w_full().gap(8.0).child(legend).child(chart)
 }
 
 /// One labeled bar entry for daily, per-app, per-domain, or per-node traffic rankings.

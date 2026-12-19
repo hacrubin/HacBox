@@ -13,18 +13,24 @@ pub mod tray;
 use std::sync::{Arc, OnceLock, mpsc};
 
 use hacbox_core_client::{CoreState, SystemProxyCheck};
+use hacbox_platform::PlatformKind;
 use hacbox_ui::{
-    HacTheme, ProxyHealthBadge, StatusTone, ToastTone, UiStrings, hairline_divider, pill_button,
-    sidebar_nav_item, status_badge, status_dot, toast_banner,
+    HacGlyph, HacTheme, PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem,
+    PrismButtonSize, PrismButtonVariant, PrismSidebarSpec, PrismTitleBarSpec, ProxyHealthBadge,
+    SegmentOption, SidebarMode, SidebarStatusSnapshot, StatusTone, ToastTone, UiStrings,
+    format_speed, prism_pill_button, prism_segmented_control, prism_sidebar, prism_title_bar,
+    prism_top_icon_button, prism_window_shell, status_badge, toast_banner,
 };
-use rune::tok::type_;
 use rune::{
-    App, AppSpec, CloseResponse, Color, ColorScheme, CpuFirst, Cursor, Cx, El, PowerEvent,
-    ScrollSpec, Tx, col, el, row, spacer, text,
+    App, AppSpec, CloseResponse, ColorScheme, CpuFirst, Cx, El, PowerEvent, ScrollSpec, Titlebar,
+    Tx, col, row,
 };
 use rune_kit::{ToastRegion, root};
 
-use crate::app_state::{HacAppState, LaunchOptions, NavPage};
+use crate::app_state::{
+    ActiveModal, ChainEditorDraft, ConfirmDialogState, DashboardStyle, HacAppState, ImportDraft,
+    LaunchOptions, NavPage, NodeEditorDraft, OverridesDraft, PolicyGroupDraft,
+};
 use crate::commands::{AppCommand, CommandBus};
 use crate::runtime::{RuntimeController, resolve_runtime_services};
 
@@ -53,208 +59,449 @@ fn proxy_health_badge(state: &HacAppState) -> ProxyHealthBadge {
     }
 }
 
-fn nav_badge_for(state: &HacAppState, page: NavPage) -> Option<String> {
-    match page {
-        NavPage::Proxies if !state.profiles.is_empty() => Some(state.profiles.len().to_string()),
-        NavPage::Connections if state.stats.active_connections > 0 => {
-            Some(state.stats.active_connections.to_string())
+fn responsive_gutter(stage_w: f32) -> f32 {
+    if stage_w < 580.0 {
+        16.0
+    } else if stage_w >= 1160.0 {
+        28.0
+    } else {
+        24.0
+    }
+}
+
+fn view_sidebar(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    mode: SidebarMode,
+) -> El {
+    let is_running = state.is_running();
+    let is_busy = matches!(
+        state.status.state,
+        CoreState::Starting | CoreState::Stopping
+    );
+    let headline = if is_running {
+        state
+            .active_profile()
+            .map(|p| p.name.as_str())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(s.status_connected)
+    } else if state.status.state == CoreState::Starting {
+        s.status_connecting
+    } else if state.status.state == CoreState::Stopping {
+        s.status_disconnecting
+    } else {
+        s.status_disconnected
+    };
+
+    let intake_label = if state.settings.tun_enabled {
+        "TUN"
+    } else if state.platform == PlatformKind::Windows && state.settings.win_bridge_enabled {
+        "WinBridge"
+    } else if state.settings.system_proxy_enabled {
+        s.system_proxy
+    } else {
+        s.off_label
+    };
+    let intake_tone = match proxy_health_badge(state) {
+        ProxyHealthBadge::Failed => StatusTone::Danger,
+        ProxyHealthBadge::ExternalTakeover
+        | ProxyHealthBadge::Checking
+        | ProxyHealthBadge::WaitingNetwork => StatusTone::Warning,
+        ProxyHealthBadge::Ok => {
+            if is_running {
+                StatusTone::Accent
+            } else {
+                StatusTone::Neutral
+            }
         }
-        NavPage::Updates if state.update_state.has_update => Some("NEW".to_string()),
+    };
+
+    let mode_label = match state
+        .settings
+        .outbound_mode
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "GLOBAL" => s.mode_global,
+        "DIRECT" => s.mode_direct,
+        _ => s.mode_rule,
+    };
+
+    let down_speed = format_speed(state.stats.downlink_rate.max(0) as u64);
+    let up_speed = format_speed(state.stats.uplink_rate.max(0) as u64);
+    let version_tag = format!("v{}", state.app_version);
+
+    let spec = PrismSidebarSpec {
+        active: state.page.primary_nav(),
+        mode,
+        top_inset: if cfg!(target_os = "macos") {
+            44.0
+        } else {
+            15.0
+        },
+        show_settings_shortcut: true,
+        strings: s,
+        status: SidebarStatusSnapshot {
+            is_running,
+            is_busy,
+            headline,
+            intake_label,
+            mode_label,
+            intake_tone,
+            down_speed: &down_speed,
+            up_speed: &up_speed,
+            version_label: Some(&version_tag),
+        },
+    };
+
+    prism_sidebar(
+        theme,
+        &spec,
+        |st: &mut HacAppState, item: PrimaryNavItem| st.navigate_primary(item),
+        |st: &mut HacAppState| st.cycle_sidebar_mode(),
+        |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
+    )
+}
+
+fn view_titlebar(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    cx: &Cx<HacAppState>,
+    eff_mode: SidebarMode,
+    stage_w: f32,
+) -> El {
+    let is_tool = state.page.is_tool_hub_member();
+    let is_split_tools = stage_w >= PRISM_TOOLS_SPLIT_BREAKPOINT;
+    let show_back = is_tool && !is_split_tools && state.tools_narrow_pushed;
+
+    let title_str = if is_tool && !show_back {
+        s.nav_tools
+    } else if state.page == NavPage::PolicyGroups {
+        s.nav_proxies
+    } else {
+        state.page.label(s)
+    };
+
+    let subtitle_owned = match state.page {
+        NavPage::Proxies | NavPage::PolicyGroups if !state.profiles.is_empty() => {
+            Some(s.nodes_count(state.profiles.len()))
+        }
+        NavPage::Profiles if !state.groups.is_empty() => Some(format!("{}", state.groups.len())),
         _ => None,
-    }
-}
-
-fn view_sidebar(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
-    let t = &theme.tokens;
-    let collapsed = state.sidebar_collapsed;
-    let width = if collapsed { 64.0 } else { 224.0 };
-
-    let brand = row()
-        .w_full()
-        .h(44.0)
-        .px(if collapsed { 8.0 } else { 12.0 })
-        .center_y()
-        .justify_between()
-        .child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(status_dot(
-                    if state.is_running() {
-                        t.green
-                    } else if state.core_connected {
-                        t.primary
-                    } else {
-                        t.amber
-                    },
-                    9.0,
-                ))
-                .child(if collapsed {
-                    el().size(0.0, 0.0)
-                } else {
-                    text("HacBox")
-                        .font(type_::TITLE)
-                        .color(t.text)
-                        .single_line()
-                }),
-        )
-        .child(
-            el().key("sidebar-collapse-btn")
-                .role("button")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(6.0)
-                .py(4.0)
-                .radius(t.radii.control)
-                .hover_fill(t.hover)
-                .on_press(|st: &mut HacAppState| {
-                    st.sidebar_collapsed = !st.sidebar_collapsed;
-                })
-                .child(
-                    text(if collapsed { "»" } else { "«" })
-                        .font(theme.kit.ty.ui_medium)
-                        .color(t.text_muted),
-                ),
-        );
-
-    let mut nav_col = col()
-        .key("hacbox-sidebar-nav")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(3.0)
-        .scroll(ScrollSpec::default());
-    for page in NavPage::ALL {
-        let badge = nav_badge_for(state, page);
-        nav_col = nav_col.child(sidebar_nav_item(
-            theme,
-            page.key(),
-            page.glyph(),
-            page.label(s),
-            badge.as_deref(),
-            state.page == page,
-            collapsed,
-            move |st: &mut HacAppState| {
-                st.navigate(page);
-            },
-        ));
-    }
-
-    let running = state.is_running();
-    let footer = col()
-        .w_full()
-        .gap(8.0)
-        .pt(8.0)
-        .child(hairline_divider(theme))
-        .child(pill_button(
-            theme,
-            "sidebar-connect-btn",
-            if collapsed {
-                if running { "■" } else { "▶" }
-            } else if running {
-                s.dashboard_action_disconnect
-            } else {
-                s.dashboard_action_connect
-            },
-            !running,
-            false,
-            |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
-        ));
-
-    col()
-        .key("hacbox-sidebar")
-        .w(width)
-        .h_full()
-        .padding(10.0)
-        .gap(8.0)
-        .fill(t.sidebar)
-        .child(brand)
-        .child(nav_col)
-        .child(footer)
-}
-
-fn view_topbar(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
-    let t = &theme.tokens;
-    let core_badge = match state.status.state {
-        CoreState::Running => status_badge(theme, s.status_connected, StatusTone::Success),
-        CoreState::Starting => status_badge(theme, s.status_connecting, StatusTone::Info),
-        CoreState::Stopping => status_badge(theme, s.status_disconnecting, StatusTone::Warning),
-        CoreState::Stopped => status_badge(theme, s.status_disconnected, StatusTone::Neutral),
     };
 
-    let current_mode = state.settings.outbound_mode.to_ascii_uppercase();
-    let mode_btn = |mode_code: &'static str, label: &'static str| {
-        let active = current_mode == mode_code;
-        el().key(format!("topbar-mode-{mode_code}"))
-            .role("button")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .px(10.0)
-            .py(4.0)
-            .radius(t.radii.pill)
-            .fill(if active {
-                t.primary
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover_fill(if active { t.primary } else { t.hover })
-            .on_press(move |st: &mut HacAppState| {
-                st.dispatch(AppCommand::SetOutboundMode(mode_code.to_string()));
-            })
-            .child(
-                text(label)
-                    .font(theme.kit.ty.small_medium)
-                    .color(if active { t.on_primary } else { t.text_muted })
-                    .single_line(),
-            )
-    };
-
-    let mode_switcher = row()
-        .center_y()
-        .gap(2.0)
-        .padding(2.0)
-        .radius(t.radii.pill)
-        .fill(t.block)
-        .child(mode_btn("RULE", s.mode_rule))
-        .child(mode_btn("GLOBAL", s.mode_global))
-        .child(mode_btn("DIRECT", s.mode_direct));
-
-    let mut bar = row()
-        .key("hacbox-topbar")
-        .w_full()
-        .h(52.0)
-        .px(20.0)
-        .gap(10.0)
-        .center_y()
-        .fill(t.page)
-        .child(core_badge)
-        .child(mode_switcher);
-
+    let mut actions: Vec<El> = Vec::new();
     if let Some(proxy_msg) = s.system_proxy_badge(proxy_health_badge(state)) {
-        bar = bar.child(status_badge(theme, proxy_msg, StatusTone::Warning));
+        actions.push(status_badge(theme, proxy_msg, StatusTone::Warning));
     }
     if state.linux_tray_host_missing {
-        bar = bar.child(status_badge(
+        actions.push(status_badge(
             theme,
             s.linux_tray_unavailable_hint,
             StatusTone::Info,
         ));
     }
-
-    bar = bar.child(spacer());
-
-    if state.singbox_dashboard_url().is_some() {
-        bar = bar.child(pill_button(
+    if state.page == NavPage::Dashboard {
+        if stage_w >= 680.0 {
+            let style_idx = match state.dashboard_style {
+                DashboardStyle::Landmark => 0,
+                DashboardStyle::Classic => 1,
+                DashboardStyle::Focus => 2,
+                DashboardStyle::Compact => 3,
+            };
+            actions.push(prism_segmented_control(
+                theme,
+                "titlebar-dashboard-style",
+                &[
+                    SegmentOption::new(s.dashboard_style_landmark),
+                    SegmentOption::new(s.dashboard_style_classic),
+                    SegmentOption::new(s.dashboard_style_focus),
+                    SegmentOption::new(s.dashboard_style_compact),
+                ],
+                style_idx,
+                false,
+                |st: &mut HacAppState, idx| {
+                    let next = match idx {
+                        1 => DashboardStyle::Classic,
+                        2 => DashboardStyle::Focus,
+                        3 => DashboardStyle::Compact,
+                        _ => DashboardStyle::Landmark,
+                    };
+                    if st.dashboard_style != next {
+                        st.dashboard_style = next;
+                        st.settings.dashboard_style = next.as_code().to_string();
+                        st.settings.extra.remove("dashboardStyle");
+                        let settings = Box::new(st.settings.clone());
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings,
+                            fields: vec!["dashboardStyle".to_string()],
+                            reload_if_running: false,
+                        });
+                    }
+                },
+            ));
+        } else {
+            actions.push(prism_top_icon_button(
+                theme,
+                "titlebar-dashboard-style-cycle",
+                HacGlyph::Layout,
+                s.dashboard_style_title,
+                false,
+                false,
+                |st: &mut HacAppState| {
+                    let next = match st.dashboard_style {
+                        DashboardStyle::Landmark => DashboardStyle::Classic,
+                        DashboardStyle::Classic => DashboardStyle::Focus,
+                        DashboardStyle::Focus => DashboardStyle::Compact,
+                        DashboardStyle::Compact => DashboardStyle::Landmark,
+                    };
+                    st.dashboard_style = next;
+                    st.settings.dashboard_style = next.as_code().to_string();
+                    st.settings.extra.remove("dashboardStyle");
+                    let settings = Box::new(st.settings.clone());
+                    st.dispatch(AppCommand::SaveSettings {
+                        settings,
+                        fields: vec!["dashboardStyle".to_string()],
+                        reload_if_running: false,
+                    });
+                },
+            ));
+        }
+        actions.push(prism_top_icon_button(
             theme,
-            "topbar-open-sb-dash",
-            s.sb_dash_open_browser,
+            "titlebar-mode-guide",
+            HacGlyph::Help,
+            s.mode_guide_title,
+            matches!(state.modal, ActiveModal::ModeGuide),
+            false,
+            |st: &mut HacAppState| {
+                st.modal = ActiveModal::ModeGuide;
+                st.sync_modal_edits_from_active();
+            },
+        ));
+    } else if state.page == NavPage::Proxies {
+        let filter_gid = if state.proxy_group_filter > 0
+            && state
+                .groups
+                .iter()
+                .any(|g| g.id == state.proxy_group_filter)
+        {
+            state.proxy_group_filter
+        } else {
+            0
+        };
+        let active_group_id = if filter_gid > 0 {
+            filter_gid
+        } else if state.settings.selected_group_id > 0 {
+            state.settings.selected_group_id
+        } else {
+            state.groups.first().map(|g| g.id).unwrap_or(0)
+        };
+        let visible_count = if filter_gid > 0 {
+            state
+                .profiles
+                .iter()
+                .filter(|p| p.group_id == filter_gid)
+                .count()
+        } else {
+            state.profiles.len()
+        };
+        let is_testing = !state.testing_profile_ids.is_empty();
+
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-proxies-import-uri",
+            HacGlyph::Clipboard,
+            s.import_dialog_title,
             false,
             false,
-            |st: &mut HacAppState| st.dispatch(AppCommand::OpenSingBoxDashboard),
+            move |st: &mut HacAppState| {
+                st.open_import_dialog(ImportDraft {
+                    group_id: filter_gid.max(0),
+                    ..Default::default()
+                });
+            },
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-proxies-import-qr",
+            HacGlyph::QrCode,
+            s.import_qr_code,
+            false,
+            false,
+            move |st: &mut HacAppState, tx: &mut Tx| {
+                st.read_qr_clipboard(tx, filter_gid.max(0));
+            },
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-proxies-add-node",
+            HacGlyph::Add,
+            s.add_node,
+            false,
+            false,
+            move |st: &mut HacAppState| {
+                st.open_node_editor(NodeEditorDraft {
+                    group_id: active_group_id.max(0),
+                    protocol: "VLESS".to_string(),
+                    server_port: "443".to_string(),
+                    ..Default::default()
+                });
+            },
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-proxies-add-chain",
+            HacGlyph::Link,
+            s.chain_editor_title,
+            false,
+            false,
+            move |st: &mut HacAppState| {
+                st.open_chain_editor(ChainEditorDraft {
+                    group_id: active_group_id.max(0),
+                    ..Default::default()
+                });
+            },
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-proxies-overrides",
+            HacGlyph::Tune,
+            s.overrides_editor_title,
+            false,
+            false,
+            |st: &mut HacAppState| {
+                let raw = st.settings.override_json.clone().unwrap_or_default();
+                st.open_overrides_editor(OverridesDraft {
+                    override_json: raw,
+                    preview_output: None,
+                    check_error: None,
+                });
+            },
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-proxies-batch-export",
+            HacGlyph::Export,
+            s.export_all_nodes,
+            false,
+            visible_count == 0,
+            move |st: &mut HacAppState| st.dispatch(AppCommand::BatchExportNodes(filter_gid)),
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-proxies-dedup",
+            HacGlyph::Deduplicate,
+            s.deduplicate_nodes,
+            false,
+            visible_count < 2,
+            move |st: &mut HacAppState| {
+                st.open_confirm(ConfirmDialogState {
+                    title: s.deduplicate_nodes.to_string(),
+                    description: s.nodes_count(visible_count),
+                    confirm_label: s.confirm.to_string(),
+                    destructive: false,
+                    on_confirm: AppCommand::DeduplicateNodes(filter_gid),
+                });
+            },
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-proxies-delete-timed-out",
+            HacGlyph::Delete,
+            s.delete_timed_out_nodes,
+            false,
+            visible_count == 0,
+            move |st: &mut HacAppState| {
+                st.open_confirm(ConfirmDialogState {
+                    title: s.delete_timed_out_nodes.to_string(),
+                    description: s.delete_timed_out_nodes.to_string(),
+                    confirm_label: s.delete.to_string(),
+                    destructive: true,
+                    on_confirm: AppCommand::DeleteTimedOut(filter_gid),
+                });
+            },
+        ));
+        if is_testing {
+            actions.push(prism_pill_button(
+                theme,
+                "titlebar-proxies-cancel-tests",
+                format!("{} ({})", s.cancel, state.testing_profile_ids.len()),
+                Some(HacGlyph::Stop),
+                PrismButtonVariant::Danger,
+                PrismButtonSize::Sm,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::CancelUrlTests),
+            ));
+        } else {
+            actions.push(prism_pill_button(
+                theme,
+                "titlebar-proxies-test-all",
+                s.test_all,
+                Some(HacGlyph::Bolt),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Sm,
+                visible_count == 0,
+                move |st: &mut HacAppState| st.dispatch(AppCommand::TestAllNodes(filter_gid)),
+            ));
+        }
+    } else if state.page == NavPage::PolicyGroups {
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-pg-refresh",
+            HacGlyph::Sync,
+            s.refresh,
+            false,
+            false,
+            |st: &mut HacAppState| st.dispatch(AppCommand::RefreshPolicyGroups),
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-pg-add",
+            HacGlyph::Add,
+            s.create,
+            false,
+            false,
+            |st: &mut HacAppState| {
+                st.open_policy_group_editor(PolicyGroupDraft {
+                    group_type: "selector".to_string(),
+                    include_all_nodes: true,
+                    ..Default::default()
+                });
+            },
         ));
     }
 
-    bar
+    let mut spec = PrismTitleBarSpec::new(title_str)
+        .sidebar_hidden(eff_mode.is_hidden())
+        .show_back(show_back)
+        .show_window_controls(!cfg!(target_os = "macos"))
+        .maximized(cx.is_maximized())
+        .gutter_x(responsive_gutter(stage_w));
+    if let Some(sub) = subtitle_owned.as_deref() {
+        spec = spec.subtitle(sub);
+    }
+
+    prism_title_bar(
+        theme,
+        &spec,
+        actions,
+        Some(|st: &mut HacAppState| st.set_sidebar_mode(SidebarMode::Expanded)),
+        Some(|st: &mut HacAppState| st.tools_narrow_pushed = false),
+        Some(|st: &mut HacAppState, tx: &mut Tx| {
+            flush_ui_side_effects(st, tx);
+            if st.settings.close_to_tray && !st.linux_tray_host_missing {
+                st.window_visible = false;
+                st.dispatch(AppCommand::WindowVisibilityChanged(false));
+            } else {
+                st.dispatch(AppCommand::QuitApp);
+            }
+            tx.close_window();
+        }),
+    )
 }
 
 fn view_toasts(state: &HacAppState, theme: &HacTheme, layer: &mut Vec<El>) {
@@ -275,50 +522,61 @@ fn view_toasts(state: &HacAppState, theme: &HacTheme, layer: &mut Vec<El>) {
     layer.push(region.build(&theme.kit));
 }
 
-/// Root Rune view function rendering Sidebar + Topbar + Active Page + Modals + Toasts.
+/// Root Rune view function rendering the Frameless 4+1 Prism Shell + Active Page + Modals + Toasts.
 pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
     let theme = state.theme(cx.system_dark());
     let s = state.strings();
+    let vp_w = cx.window_width();
+    let eff_mode = state.effective_sidebar_mode(vp_w);
+    let stage_w = state.stage_width(vp_w);
+    let gutter = responsive_gutter(stage_w);
     let mut layer = Vec::new();
 
-    let page_el = pages::view_active_page(state, &theme, s, cx, &mut layer);
+    let page_el = pages::view_active_page(state, &theme, s, cx, &mut layer, stage_w);
     pages::tool_pages::view_active_modal(state, &theme, s, cx, &mut layer);
     view_toasts(state, &theme, &mut layer);
 
-    let main_pane = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .fill(theme.tokens.page)
-        .child(view_topbar(state, &theme, s))
-        .child(hairline_divider(&theme))
-        .child(
-            col()
-                .key("hacbox-page-scroll")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .padding(20.0)
-                .scroll(ScrollSpec::default())
-                .child(page_el),
-        );
+    let sidebar = view_sidebar(state, &theme, s, eff_mode);
+    let titlebar = view_titlebar(state, &theme, s, cx, eff_mode, stage_w);
 
-    let sidebar_divider = el()
-        .w(1.0)
-        .h_full()
-        .fill(theme.tokens.divider)
-        .a11y_hidden();
+    let page_content = if state.page.is_tool_hub_member() {
+        // Tools split workspace owns its own independent master + detail scroll regions.
+        row()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .justify_center()
+            .pl(gutter)
+            .pr(gutter)
+            .pt(6.0)
+            .child(
+                col()
+                    .w_full()
+                    .max_w(1600.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .child(page_el),
+            )
+    } else {
+        col()
+            .key("hacbox-page-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                row()
+                    .w_full()
+                    .justify_center()
+                    .pl(gutter)
+                    .pr(gutter)
+                    .pt(6.0)
+                    .pb(28.0)
+                    .child(col().w_full().max_w(1600.0).child(page_el)),
+            )
+    };
 
-    let shell = row()
-        .w_full()
-        .h_full()
-        .fill(theme.tokens.page)
-        .child(view_sidebar(state, &theme, s))
-        .child(sidebar_divider)
-        .child(main_pane);
-
+    let shell = prism_window_shell(&theme, sidebar, titlebar, page_content);
     root(shell, layer)
 }
 
@@ -383,12 +641,17 @@ fn main() {
         resolved_app_version().to_string(),
         data_dir_str,
     );
-    let mut spec = AppSpec::new("HacBox", (1180.0, 760.0), HacAppState::default, view_shell);
-    spec.min_size = Some((860.0, 580.0));
+    let mut spec = AppSpec::new("HacBox", (1120.0, 740.0), HacAppState::default, view_shell);
+    spec.min_size = Some((540.0, 560.0));
 
     let mut app = App::new(spec)
         .with_state(init_state)
         .cpu_first(CpuFirst::Only)
+        .titlebar(
+            Titlebar::new(PRISM_TITLEBAR_HEIGHT)
+                .controls(false)
+                .own_frame(true),
+        )
         .keep_running()
         .release_gpu_when_closed()
         .on_close_request(|st: &mut HacAppState, tx: &mut Tx| {
@@ -518,8 +781,8 @@ mod tests {
 
         // Click sidebar connect button and verify AppCommand::ToggleConnect dispatched
         let (cx, cy) = rt
-            .find("sidebar-connect-btn")
-            .expect("connect button should be laid out");
+            .find("sidebar-quick-toggle")
+            .expect("sidebar quick toggle button should be laid out");
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
         rt.frame(1.0 / 60.0);
@@ -1232,5 +1495,677 @@ mod tests {
             crate::app_state::DashboardStyle::Focus
         );
         assert_eq!(show_override_st.settings.dashboard_style, "focus");
+    }
+
+    fn build_qa_showcase_state() -> HacAppState {
+        use hacbox_core_client::{
+            ActiveConnection, AppBundleInfo, AppTrafficRankItem, CoreLogEntry,
+            DomainTrafficRankItem, EgressIpInfo, OutboundGroupSnapshot, PolicyGroup, ProxyConfig,
+            ProxyGroup, ProxyProfile, RoutingRule, TailscaleConfig, TailscalePeerStatus,
+            TailscalePingResult, TailscaleStatusSnapshot, TrafficStatsResponse, TrafficTimeBucket,
+        };
+        use hacbox_updater::{DesktopReleaseInfo, DesktopUpdatePhase};
+
+        let mut st = HacAppState::new(
+            CommandBus::disconnected(),
+            LaunchOptions::default(),
+            "0.3.0".into(),
+            "C:\\Users\\demo\\AppData\\Roaming\\HacBox".into(),
+        );
+        st.core_connected = true;
+        st.settings.language = "ZH_CN".into();
+        st.settings.outbound_mode = "RULE".into();
+        st.settings.system_proxy_enabled = true;
+        st.settings.tun_enabled = false;
+        st.settings.mixed_port = 7890;
+        st.settings.selected_group_id = 1;
+        st.settings.selected_profile_id = 101;
+        st.settings.policy_groups_enabled = Some(true);
+        st.settings.sync_provider = "WEBDAV".into();
+        st.settings.tailscale = Some(TailscaleConfig {
+            enabled: true,
+            hostname: Some("hacbox-win".into()),
+            ..Default::default()
+        });
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_700_005_058_000);
+        st.status = CoreStatus {
+            state: CoreState::Running,
+            active_profile_id: 101,
+            active_profile_name: "JP Tokyo IEPL 01".into(),
+            connected_since_ms: now_ms.saturating_sub(5_058_000),
+            system_proxy_active: true,
+            mixed_port: 7890,
+            core_version: "0.3.0".into(),
+            sing_box_version: "1.14.6".into(),
+            ..Default::default()
+        };
+        st.stats = hacbox_core_client::CoreStatsSnapshot {
+            running: true,
+            uplink_total: 420_000_000,
+            downlink_total: 3_850_000_000,
+            proxy_uplink_total: 310_000_000,
+            proxy_downlink_total: 2_950_000_000,
+            direct_uplink_total: 110_000_000,
+            direct_downlink_total: 900_000_000,
+            uplink_rate: 1_240_000,
+            downlink_rate: 18_400_000,
+            active_connections: 34,
+            memory_bytes: 48 * 1024 * 1024,
+            ..Default::default()
+        };
+        st.egress_ip = Some(EgressIpInfo {
+            ip: "203.0.113.42".into(),
+            country_code: "JP".into(),
+            country: "Japan".into(),
+            city: "Tokyo".into(),
+            org: "Equinix Japan".into(),
+            asn: "AS15169".into(),
+            is_proxy_or_vpn: true,
+            ..Default::default()
+        });
+        for i in 0..48 {
+            let wave = ((i as f64) * 0.35).sin() * 0.5 + 0.5;
+            st.traffic_history.push(TrafficTick {
+                up_bytes_per_sec: 420_000.0 + wave * 1_100_000.0,
+                down_bytes_per_sec: 4_500_000.0 + wave * 16_000_000.0,
+                ..Default::default()
+            });
+        }
+        st.groups = vec![
+            ProxyGroup {
+                id: 1,
+                name: "Prism Cloud Global".into(),
+                group_type: "SUBSCRIPTION".into(),
+                subscription_url: Some("https://sub.example.com/prism".into()),
+                auto_update: true,
+                auto_update_interval_hr: 24,
+                upload_bytes: 85_000_000_000,
+                download_bytes: 340_000_000_000,
+                total_bytes: 1_000_000_000_000,
+                expire_ms: 1_820_000_000_000,
+                ..Default::default()
+            },
+            ProxyGroup {
+                id: 2,
+                name: "Self-Hosted Unlimited".into(),
+                group_type: "SUBSCRIPTION".into(),
+                subscription_url: Some("https://sub.example.com/self".into()),
+                auto_update: false,
+                total_bytes: 0,
+                ..Default::default()
+            },
+        ];
+        st.profiles = vec![
+            ProxyProfile {
+                id: 101,
+                group_id: 1,
+                name: "JP Tokyo IEPL 01".into(),
+                protocol: "VLESS".into(),
+                config: ProxyConfig {
+                    protocol: "VLESS".into(),
+                    server: "jp01.example.com".into(),
+                    server_port: 443,
+                    ..Default::default()
+                },
+                latency_ms: 42,
+                ..Default::default()
+            },
+            ProxyProfile {
+                id: 102,
+                group_id: 1,
+                name: "HK Victoria BGP 02".into(),
+                protocol: "HYSTERIA2".into(),
+                config: ProxyConfig {
+                    protocol: "HYSTERIA2".into(),
+                    server: "hk02.example.com".into(),
+                    server_port: 8443,
+                    ..Default::default()
+                },
+                latency_ms: 28,
+                ..Default::default()
+            },
+            ProxyProfile {
+                id: 103,
+                group_id: 1,
+                name: "SG Marina Bay 03".into(),
+                protocol: "TROJAN".into(),
+                config: ProxyConfig {
+                    protocol: "TROJAN".into(),
+                    server: "sg03.example.com".into(),
+                    server_port: 443,
+                    ..Default::default()
+                },
+                latency_ms: 68,
+                ..Default::default()
+            },
+            ProxyProfile {
+                id: 104,
+                group_id: 1,
+                name: "US San Jose 04".into(),
+                protocol: "ANYTLS".into(),
+                config: ProxyConfig {
+                    protocol: "ANYTLS".into(),
+                    server: "us04.example.com".into(),
+                    server_port: 443,
+                    ..Default::default()
+                },
+                latency_ms: 148,
+                ..Default::default()
+            },
+            ProxyProfile {
+                id: 105,
+                group_id: 1,
+                name: "GB London Direct 05".into(),
+                protocol: "SHADOWSOCKS".into(),
+                config: ProxyConfig {
+                    protocol: "SHADOWSOCKS".into(),
+                    server: "gb05.example.com".into(),
+                    server_port: 8388,
+                    ..Default::default()
+                },
+                latency_ms: 235,
+                ..Default::default()
+            },
+            ProxyProfile {
+                id: 106,
+                group_id: 2,
+                name: "TW Taipei Home 06".into(),
+                protocol: "WIREGUARD".into(),
+                config: ProxyConfig {
+                    protocol: "WIREGUARD".into(),
+                    server: "tw06.example.com".into(),
+                    server_port: 51820,
+                    ..Default::default()
+                },
+                latency_ms: 54,
+                ..Default::default()
+            },
+        ];
+        st.policy_groups = vec![PolicyGroup {
+            id: 1,
+            tag: "Proxy".into(),
+            group_type: "selector".into(),
+            include_all_nodes: true,
+            ..Default::default()
+        }];
+        st.runtime_groups = vec![OutboundGroupSnapshot {
+            tag: "Proxy".into(),
+            group_type: "selector".into(),
+            selected: "JP Tokyo IEPL 01".into(),
+            resolved: "JP Tokyo IEPL 01".into(),
+            delay_ms: 42,
+            selectable: true,
+            all: vec![
+                "JP Tokyo IEPL 01".into(),
+                "HK Victoria BGP 02".into(),
+                "SG Marina Bay 03".into(),
+                "US San Jose 04".into(),
+            ],
+            ..Default::default()
+        }];
+        st.rules = vec![
+            RoutingRule {
+                id: 1,
+                name: "Private & LAN Direct".into(),
+                enabled: true,
+                outbound: "DIRECT".into(),
+                ip_cidrs: "10.0.0.0/8,192.168.0.0/16".into(),
+                ..Default::default()
+            },
+            RoutingRule {
+                id: 2,
+                name: "OpenAI & Claude".into(),
+                enabled: true,
+                outbound: "PROXY".into(),
+                rule_sets: "geosite-openai,geosite-anthropic".into(),
+                ..Default::default()
+            },
+        ];
+        st.app_bundles = vec![
+            AppBundleInfo {
+                id: "chrome".into(),
+                name: "Google Chrome".into(),
+                category: "browser".into(),
+                installed: true,
+                enabled: true,
+                process_hints: vec!["chrome.exe".into()],
+                ..Default::default()
+            },
+            AppBundleInfo {
+                id: "vscode".into(),
+                name: "VS Code".into(),
+                category: "dev".into(),
+                installed: true,
+                enabled: true,
+                process_hints: vec!["Code.exe".into()],
+                ..Default::default()
+            },
+            AppBundleInfo {
+                id: "git".into(),
+                name: "Git CLI".into(),
+                category: "cli".into(),
+                installed: true,
+                enabled: false,
+                supports_sync: true,
+                sync_active: true,
+                process_hints: vec!["git.exe".into()],
+                ..Default::default()
+            },
+            AppBundleInfo {
+                id: "telegram".into(),
+                name: "Telegram".into(),
+                category: "chat".into(),
+                installed: true,
+                enabled: true,
+                process_hints: vec!["Telegram.exe".into()],
+                ..Default::default()
+            },
+        ];
+        st.traffic_stats = TrafficStatsResponse {
+            range: "day".into(),
+            total_bytes: 4_270_000_000,
+            proxy_up: 310_000_000,
+            proxy_down: 2_950_000_000,
+            direct_up: 110_000_000,
+            direct_down: 900_000_000,
+            buckets: vec![
+                TrafficTimeBucket {
+                    key: "00".into(),
+                    label: "00:00".into(),
+                    proxy_bytes: 540_000_000,
+                    direct_bytes: 180_000_000,
+                    total_bytes: 720_000_000,
+                },
+                TrafficTimeBucket {
+                    key: "06".into(),
+                    label: "06:00".into(),
+                    proxy_bytes: 820_000_000,
+                    direct_bytes: 290_000_000,
+                    total_bytes: 1_110_000_000,
+                },
+                TrafficTimeBucket {
+                    key: "12".into(),
+                    label: "12:00".into(),
+                    proxy_bytes: 1_100_000_000,
+                    direct_bytes: 340_000_000,
+                    total_bytes: 1_440_000_000,
+                },
+                TrafficTimeBucket {
+                    key: "18".into(),
+                    label: "18:00".into(),
+                    proxy_bytes: 800_000_000,
+                    direct_bytes: 200_000_000,
+                    total_bytes: 1_000_000_000,
+                },
+            ],
+            apps: vec![AppTrafficRankItem {
+                app_id: "chrome.exe".into(),
+                label: "Google Chrome".into(),
+                proxy_up: 120_000_000,
+                proxy_down: 1_650_000_000,
+                total_bytes: 1_770_000_000,
+                ..Default::default()
+            }],
+            domains: Some(vec![DomainTrafficRankItem {
+                domain: "github.com".into(),
+                proxy_up: 45_000_000,
+                proxy_down: 680_000_000,
+                direct_up: 0,
+                direct_down: 0,
+                total_bytes: 725_000_000,
+            }]),
+            nodes: None,
+        };
+        st.connections = vec![
+            ActiveConnection {
+                id: "c1".into(),
+                network: "tcp".into(),
+                domain: "api.github.com".into(),
+                destination: "140.82.114.6:443".into(),
+                outbound: "JP Tokyo IEPL 01".into(),
+                rule: "geosite-github".into(),
+                process_name: "Code.exe".into(),
+                upload: 245_000,
+                download: 3_480_000,
+                ..Default::default()
+            },
+            ActiveConnection {
+                id: "c2".into(),
+                network: "udp".into(),
+                domain: "dns.alidns.com".into(),
+                destination: "223.5.5.5:443".into(),
+                outbound: "DIRECT".into(),
+                rule: "geosite-cn".into(),
+                process_name: "chrome.exe".into(),
+                upload: 12_400,
+                download: 38_200,
+                ..Default::default()
+            },
+        ];
+        st.logs.replace_all(vec![
+            CoreLogEntry {
+                id: 1,
+                timestamp_ms: 1_700_000_001_000,
+                level: 4,
+                message: "inbound/mixed[mixed-in]: tcp connection accepted 127.0.0.1:7890".into(),
+            },
+            CoreLogEntry {
+                id: 2,
+                timestamp_ms: 1_700_000_002_000,
+                level: 3,
+                message: "dns: fallback query timed out, retrying via direct-dns".into(),
+            },
+        ]);
+        st.tailscale_status = TailscaleStatusSnapshot {
+            running: true,
+            endpoint_active: true,
+            backend_state: "Running".into(),
+            network_name: Some("hacbox.ts.net".into()),
+            magic_dns_suffix: Some("tail9012.ts.net".into()),
+            self_peer: Some(TailscalePeerStatus {
+                stable_id: "self".into(),
+                host_name: "hacbox-win".into(),
+                tailscale_ips: vec!["100.64.0.1".into()],
+                online: true,
+                ..Default::default()
+            }),
+            peers: vec![TailscalePeerStatus {
+                stable_id: "p1".into(),
+                host_name: "tokyo-relay".into(),
+                os: Some("linux".into()),
+                tailscale_ips: vec!["100.64.0.9".into()],
+                online: true,
+                exit_node_option: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        st.tailscale_pings.insert(
+            "100.64.0.9".into(),
+            TailscalePingResult {
+                latency_ms: 14.6,
+                is_direct: true,
+                ..Default::default()
+            },
+        );
+        st.update_state.has_update = true;
+        st.update_state.phase = DesktopUpdatePhase::Idle;
+        st.update_state.release = Some(DesktopReleaseInfo {
+            latest_tag: "v0.3.1".into(),
+            latest_version: "0.3.1".into(),
+            sing_box_version: "1.14.6".into(),
+            published_at: "2026-12-20T00:00:00Z".into(),
+            release_notes: "- Pure-Rust Rune Prism UI 1:1 visual parity\n- 13.7x lower RAM".into(),
+            html_url: "https://github.com/hacrubin/HacBox/releases/tag/v0.3.1".into(),
+            ..Default::default()
+        });
+        st.sync_tool_edits_from_settings(true);
+        st
+    }
+
+    fn capture_shell_png(
+        state: HacAppState,
+        is_dark: bool,
+        size: (f32, f32),
+        out_path: Option<&std::path::Path>,
+    ) -> Vec<u8> {
+        let mut rt = Runtime::new(state, view_shell, size, Env::new(is_dark, 1.0));
+        rt.frame(0.0);
+        if out_path.is_some() {
+            // Allow background Windows CJK font fallback (Microsoft YaHei) to settle for QA PNGs.
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        rt.frame(0.05);
+        // Capture `kit-root` (from `rune_kit::root(shell, layer)`) so overlays (modals, toasts,
+        // popovers) are included alongside the Prism shell!
+        let pixels = rt.capture_subtree_pixels("kit-root").expect(
+            "CpuFirst::Only capture_subtree_pixels(\"kit-root\") MUST succeed without NeedsGpu",
+        );
+        let png = pixels.to_png().expect("PNG encode must succeed");
+        assert!(
+            png.len() > 1024 && &png[..8] == b"\x89PNG\r\n\x1a\n",
+            "captured PNG must have valid header and payload"
+        );
+        if let Some(path) = out_path {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create screenshot output dir");
+            }
+            std::fs::write(path, &png).expect("write QA screenshot PNG");
+        }
+        png
+    }
+
+    #[test]
+    fn headless_prism_cpu_png_screenshot_gate() {
+        use crate::app_state::DashboardStyle;
+
+        #[derive(Clone, Copy)]
+        enum ModalShot {
+            None,
+            ModeGuide,
+            ImportDialog,
+        }
+
+        let dump_dir = std::env::var_os("HACBOX_DUMP_SHOTS_DIR").map(std::path::PathBuf::from);
+        let size = (1280.0, 800.0);
+
+        // Always verify core representative pages + Light/Dark modals as an automated CpuFirst::Only gate.
+        let mut shots: Vec<(&str, bool, NavPage, Option<DashboardStyle>, ModalShot)> = vec![
+            (
+                "dashboard-landmark-light.png",
+                false,
+                NavPage::Dashboard,
+                Some(DashboardStyle::Landmark),
+                ModalShot::None,
+            ),
+            (
+                "dashboard-landmark-dark.png",
+                true,
+                NavPage::Dashboard,
+                Some(DashboardStyle::Landmark),
+                ModalShot::None,
+            ),
+            (
+                "modal-mode-guide-dark.png",
+                true,
+                NavPage::Dashboard,
+                Some(DashboardStyle::Landmark),
+                ModalShot::ModeGuide,
+            ),
+            (
+                "modal-import-light.png",
+                false,
+                NavPage::Proxies,
+                None,
+                ModalShot::ImportDialog,
+            ),
+            (
+                "proxies-dark.png",
+                true,
+                NavPage::Proxies,
+                None,
+                ModalShot::None,
+            ),
+            (
+                "tools-traffic-dark.png",
+                true,
+                NavPage::TrafficStats,
+                None,
+                ModalShot::None,
+            ),
+            (
+                "settings-light.png",
+                false,
+                NavPage::Settings,
+                None,
+                ModalShot::None,
+            ),
+            (
+                "settings-dark.png",
+                true,
+                NavPage::Settings,
+                None,
+                ModalShot::None,
+            ),
+        ];
+
+        // When HACBOX_DUMP_SHOTS_DIR is set (Phase UI-3 visual QA), render the full 23-shot matrix!
+        if dump_dir.is_some() {
+            shots.extend([
+                (
+                    "dashboard-classic-dark.png",
+                    true,
+                    NavPage::Dashboard,
+                    Some(DashboardStyle::Classic),
+                    ModalShot::None,
+                ),
+                (
+                    "dashboard-focus-dark.png",
+                    true,
+                    NavPage::Dashboard,
+                    Some(DashboardStyle::Focus),
+                    ModalShot::None,
+                ),
+                (
+                    "dashboard-compact-dark.png",
+                    true,
+                    NavPage::Dashboard,
+                    Some(DashboardStyle::Compact),
+                    ModalShot::None,
+                ),
+                (
+                    "proxies-light.png",
+                    false,
+                    NavPage::Proxies,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "policy-groups-dark.png",
+                    true,
+                    NavPage::PolicyGroups,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "profiles-light.png",
+                    false,
+                    NavPage::Profiles,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "profiles-dark.png",
+                    true,
+                    NavPage::Profiles,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "tools-traffic-light.png",
+                    false,
+                    NavPage::TrafficStats,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "tools-routing-dark.png",
+                    true,
+                    NavPage::Routing,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "tools-app-proxy-dark.png",
+                    true,
+                    NavPage::AppProxy,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "tools-connections-dark.png",
+                    true,
+                    NavPage::Connections,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "tools-logs-dark.png",
+                    true,
+                    NavPage::Logs,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "tools-tailscale-dark.png",
+                    true,
+                    NavPage::Tailscale,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "tools-cloud-sync-dark.png",
+                    true,
+                    NavPage::CloudSync,
+                    None,
+                    ModalShot::None,
+                ),
+                (
+                    "tools-updates-dark.png",
+                    true,
+                    NavPage::Updates,
+                    None,
+                    ModalShot::None,
+                ),
+            ]);
+        }
+
+        let mut dash_dark_png: Option<Vec<u8>> = None;
+        let mut modal_dark_png: Option<Vec<u8>> = None;
+
+        for (file, is_dark, page, dash_style, modal_shot) in shots {
+            let mut st = build_qa_showcase_state();
+            st.settings.theme_mode = if is_dark {
+                "DARK".into()
+            } else {
+                "LIGHT".into()
+            };
+            st.navigate(page);
+            if let Some(style) = dash_style {
+                st.dashboard_style = style;
+                st.settings.dashboard_style = style.as_code().to_string();
+            }
+            match modal_shot {
+                ModalShot::None => {}
+                ModalShot::ModeGuide => {
+                    st.modal = ActiveModal::ModeGuide;
+                    st.sync_modal_edits_from_active();
+                }
+                ModalShot::ImportDialog => {
+                    st.open_import_dialog(ImportDraft {
+                        group_id: 1,
+                        ..Default::default()
+                    });
+                }
+            }
+            let out = dump_dir.as_ref().map(|d| d.join(file));
+            let png = capture_shell_png(st, is_dark, size, out.as_deref());
+            if file == "dashboard-landmark-dark.png" {
+                dash_dark_png = Some(png);
+            } else if file == "modal-mode-guide-dark.png" {
+                modal_dark_png = Some(png);
+            }
+        }
+
+        // V0 #2 regression guard: modal overlay MUST visibly render in `kit-root` capture!
+        let base = dash_dark_png.expect("dashboard-landmark-dark.png captured");
+        let with_modal = modal_dark_png.expect("modal-mode-guide-dark.png captured");
+        assert_ne!(
+            base, with_modal,
+            "modal-mode-guide-dark.png must visibly differ from dashboard-landmark-dark.png"
+        );
     }
 }

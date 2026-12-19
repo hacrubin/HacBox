@@ -7,9 +7,12 @@
 #![forbid(unsafe_code)]
 
 pub mod charts;
+pub mod chrome;
 pub mod editors;
+pub mod flags;
 pub mod format;
 pub mod i18n;
+pub mod icons;
 pub mod landmarks;
 pub mod qr;
 pub mod theme;
@@ -19,12 +22,20 @@ pub use charts::{
     ThroughputChartSpec, TrafficBarChartSpec, TrafficBarEntry, throughput_line_chart,
     throughput_line_chart_static, traffic_bar_chart, traffic_bar_chart_static, traffic_split_bar,
 };
-pub use editors::{
-    AlertTone, TableColumnSpec, TextFieldSpec, chip_row, collapsible_section, dialog_footer_row,
-    filter_chip, inline_alert_banner, key_value_row, labeled_password_input, labeled_text_input,
-    labeled_textarea, modal_dialog_frame, search_bar, segmented_control, table_data_row,
-    table_data_row_static, table_header_row,
+pub use chrome::{
+    PRISM_SIDEBAR_COLLAPSED_WIDTH, PRISM_SIDEBAR_EXPANDED_WIDTH, PRISM_SIDEBAR_FOLD_BREAKPOINT,
+    PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem, PrismSidebarSpec,
+    PrismTitleBarSpec, SidebarMode, SidebarStatusSnapshot, prism_sidebar, prism_split_workspace,
+    prism_title_bar, prism_window_shell, tools_back_header,
 };
+pub use editors::{
+    AlertTone, ModalSheetSpec, TableColumnSpec, TextFieldSpec, chip_row, collapsible_section,
+    dialog_footer_row, filter_chip, inline_alert_banner, key_value_row, labeled_password_input,
+    labeled_text_input, labeled_textarea, modal_dialog_frame, modal_sheet, prism_toolbar,
+    search_bar, search_pill, segmented_control, table_data_row, table_data_row_static,
+    table_header_row,
+};
+pub use flags::{SUPPORTED_FLAG_CODES, country_flag_svg, flag_svg_markup, is_supported_flag};
 pub use format::{
     LatencyLevel, country_code_to_flag_emoji, format_bytes, format_bytes_f64, format_country_code,
     format_duration_ms, format_latency_ms, format_speed, format_speed_f64, format_timestamp_date,
@@ -35,25 +46,36 @@ pub use i18n::{
     EN, Locale, ProxyHealthBadge, ResolvedLocale, UiStrings, ZH_CN, ZH_TW, resolve_from_tags,
     resolve_os_locale, strings, strings_for,
 };
+pub use icons::{
+    CURATED_APP_BRAND_IDS, HacGlyph, app_brand_icon, app_brand_icon_svg, hac_icon, hacbox_app_icon,
+    hacbox_app_icon_svg,
+};
 pub use landmarks::{
     DashboardStyleKind, LandmarkSilhouette, RegionHeaderSpec, RegionLandmarkMeta,
-    dashboard_style_card, infer_country_code_from_node_name, landmark_skyline_art,
-    protocol_badge_colors, protocol_color_badge, region_header_card, region_landmark_meta,
+    SUPPORTED_LANDMARK_CODES, dashboard_style_card, dashboard_style_preview,
+    dashboard_style_preview_svg, infer_country_code_from_node_name, landmark_skyline_art,
+    panoramic_landmark_art, panoramic_landmark_svg, protocol_badge_colors, protocol_color_badge,
+    region_header_card, region_landmark_meta,
 };
 pub use qr::{
     QrDecodeError, decode_qr_first_from_bytes, decode_qr_first_from_rgba, decode_qr_image_bytes,
     decode_qr_luma, decode_qr_rgba,
 };
 pub use theme::{
-    HACBOX_PALETTES, HacRadii, HacTheme, HacTokens, PaletteId, PaletteSpec, ResolvedAppearance,
-    ThemeAppearance,
+    HACBOX_PALETTES, HacRadii, HacShadows, HacTheme, HacTokens, HacTypography, PaletteId,
+    PaletteSpec, ResolvedAppearance, ThemeAppearance, color_to_hex, color_to_srgb_u8,
 };
 pub use widgets::{
-    StatusTone, ToastTone, action_bar, confirm_dialog_shell, empty_state, flag_badge,
-    hairline_divider, latency_pill, latency_pill_static, metric_tile, page_header, pill_button,
-    prism_card, prism_card_clickable, prism_card_padded, progress_bar, protocol_tag, section_title,
-    setting_select_row, setting_toggle_row, sidebar_nav_item, status_badge, status_dot,
-    toast_banner,
+    PrismButtonSize, PrismButtonVariant, PrismSettingRowSpec, SegmentOption, StatusTone, ToastTone,
+    action_bar, color_swatch_button, confirm_dialog_shell, empty_state, flag_badge,
+    hairline_divider, hairline_divider_inset, hero_connect_orb, hero_power_capsule, latency_pill,
+    latency_pill_static, metric_tile, page_header, pill_button, prism_card, prism_card_clickable,
+    prism_card_padded, prism_group_label, prism_grouped_card, prism_pill_button,
+    prism_segmented_control, prism_setting_row, prism_setting_row_static, prism_switch,
+    prism_switch_row, prism_top_icon_button, profile_traffic_bar, progress_bar, protocol_tag,
+    pulsing_status_dot, section_header_icon, section_title, setting_select_row, setting_toggle_row,
+    settings_group, sidebar_nav_item, status_badge, status_dot, theme_mode_preview_tile,
+    tiny_tag_pill, toast_banner, tool_hub_card,
 };
 
 #[cfg(test)]
@@ -917,5 +939,501 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.modal_open);
+    }
+
+    #[test]
+    fn exhaustive_svg_catalogs_rasterize_cleanly() {
+        use rune::{SvgRasterOptions, svg_rgba_with_options};
+
+        // 1. All 67 HacGlyph variants (idle + filled) have valid viewBox & SVG body.
+        assert_eq!(HacGlyph::ALL.len(), 67);
+        for glyph in HacGlyph::ALL {
+            for filled in [false, true] {
+                let icon = glyph.icon(filled);
+                let vb = icon
+                    .view_box()
+                    .unwrap_or_else(|| panic!("glyph {glyph:?} filled={filled} missing viewBox"));
+                assert!(
+                    vb[2] > 0.0 && vb[3] > 0.0,
+                    "glyph {glyph:?} filled={filled} has empty viewBox"
+                );
+                assert!(
+                    !icon.body.trim().is_empty(),
+                    "glyph {glyph:?} filled={filled} has empty body"
+                );
+            }
+        }
+
+        // 2. HacBox 72x72 layered prism app icon across Light / Dark / OLED.
+        for appearance in [
+            ResolvedAppearance::Light,
+            ResolvedAppearance::Dark,
+            ResolvedAppearance::Oled,
+        ] {
+            let theme = HacTheme::from_resolved(appearance, PaletteId::Blue);
+            let svg = hacbox_app_icon_svg(&theme);
+            let (w, h, rgba) = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(72))
+                .expect("hacbox_app_icon rasterizes");
+            assert_eq!((w, h), (72, 72));
+            assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+        }
+
+        // 3. All 23 curated app brand icons + fallback.
+        assert_eq!(CURATED_APP_BRAND_IDS.len(), 23);
+        for id in CURATED_APP_BRAND_IDS
+            .iter()
+            .copied()
+            .chain(["com.unknown.app"])
+        {
+            let svg = app_brand_icon_svg(id);
+            let (w, h, rgba) = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(48))
+                .unwrap_or_else(|e| panic!("app brand {id} failed to rasterize: {e}"));
+            assert!(w > 0 && h > 0, "app brand {id} had zero size");
+            assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+        }
+
+        // 4. All 32 country vector flags + UK->GB alias.
+        assert_eq!(SUPPORTED_FLAG_CODES.len(), 32);
+        assert!(is_supported_flag("UK"));
+        assert!(!is_supported_flag("ZZ"));
+        for code in SUPPORTED_FLAG_CODES.iter().copied().chain(["UK"]) {
+            let svg = flag_svg_markup(code).expect("supported flag markup");
+            let (w, h, rgba) = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(36))
+                .unwrap_or_else(|e| panic!("flag {code} failed to rasterize: {e}"));
+            assert!(
+                w > h && h > 0,
+                "flag {code} must have 3:2 landscape ratio, got {w}x{h}"
+            );
+            assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+        }
+
+        // 5. All 25 panoramic landmark scenes in Light & Dark.
+        assert_eq!(SUPPORTED_LANDMARK_CODES.len(), 25);
+        let light = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+        let dark = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+        for code in SUPPORTED_LANDMARK_CODES {
+            for (theme, connected) in [(&light, true), (&dark, false)] {
+                let svg = panoramic_landmark_svg(theme, code, connected);
+                let (w, h, rgba) =
+                    svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(420))
+                        .unwrap_or_else(|e| panic!("landmark {code} failed to rasterize: {e}"));
+                assert!(
+                    w > h && h > 0,
+                    "landmark {code} must be panoramic, got {w}x{h}"
+                );
+                assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+            }
+        }
+
+        // 6. All 4 Dashboard Style wireframe thumbnails in Light & Dark.
+        for style in DashboardStyleKind::ALL {
+            for theme in [&light, &dark] {
+                let svg = dashboard_style_preview_svg(theme, style);
+                let (w, h, rgba) =
+                    svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(200))
+                        .unwrap_or_else(|e| panic!("style preview {style:?} failed: {e}"));
+                assert!(w > h && h > 0, "style preview {style:?} unexpected {w}x{h}");
+                assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+            }
+        }
+    }
+
+    #[test]
+    fn prism_tokens_match_electron_light_dark_oled_ladders() {
+        let light = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+        let dark = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+        let oled = HacTheme::from_resolved(ResolvedAppearance::Oled, PaletteId::Blue);
+
+        assert_eq!(color_to_hex(light.tokens.page), "#F3F4F8");
+        assert_eq!(color_to_hex(light.tokens.sidebar), "#EBEDF3");
+        assert_eq!(color_to_hex(light.tokens.card), "#FFFFFF");
+        assert_eq!(color_to_hex(light.tokens.text), "#1C1C1E");
+
+        assert_eq!(color_to_hex(dark.tokens.page), "#0A0A0B");
+        assert_eq!(color_to_hex(dark.tokens.sidebar), "#111113");
+        assert_eq!(color_to_hex(dark.tokens.card), "#1C1C1E");
+        assert_eq!(color_to_hex(dark.tokens.block), "#262628");
+        assert_eq!(color_to_hex(dark.tokens.text), "#EBEBEB");
+
+        assert_eq!(color_to_hex(oled.tokens.page), "#000000");
+        assert_eq!(color_to_hex(oled.tokens.sidebar), "#080809");
+        assert_eq!(color_to_hex(oled.tokens.card), "#1A1A1A");
+        assert_eq!(color_to_hex(oled.tokens.block), "#262626");
+        assert_eq!(color_to_hex(oled.tokens.inset), "#333333");
+        assert_eq!(color_to_hex(oled.tokens.text), "#EBEBEB");
+
+        assert_eq!(light.tokens.radii.card, 20.0);
+        assert_eq!(light.tokens.radii.card_lg, 24.0);
+        assert_eq!(light.tokens.radii.card_hero, 26.0);
+        assert_eq!(light.tokens.radii.node, 18.0);
+        assert_eq!(light.tokens.radii.block, 14.0);
+        assert_eq!(light.tokens.radii.control, 10.0);
+        assert_eq!(light.tokens.radii.badge, 7.0);
+    }
+
+    struct PrismShellTestState {
+        nav: PrimaryNavItem,
+        sidebar_mode: SidebarMode,
+        connected: bool,
+        switch_on: bool,
+        segment: usize,
+        palette: PaletteId,
+        appearance: ThemeAppearance,
+        sheet_open: bool,
+        search: rune::TextEdit,
+        back_clicks: usize,
+        close_clicks: usize,
+    }
+
+    impl Default for PrismShellTestState {
+        fn default() -> Self {
+            Self {
+                nav: PrimaryNavItem::Dashboard,
+                sidebar_mode: SidebarMode::Expanded,
+                connected: true,
+                switch_on: true,
+                segment: 0,
+                palette: PaletteId::Blue,
+                appearance: ThemeAppearance::System,
+                sheet_open: false,
+                search: rune::TextEdit::default(),
+                back_clicks: 0,
+                close_clicks: 0,
+            }
+        }
+    }
+
+    fn prism_shell_cpu_gate_view(s: &PrismShellTestState, cx: &mut Cx<PrismShellTestState>) -> El {
+        let theme = HacTheme::new(s.appearance, s.palette, cx.system_dark());
+        let tr = strings_for(ResolvedLocale::En);
+        let mut layer = Vec::new();
+
+        let status = SidebarStatusSnapshot {
+            is_running: s.connected,
+            is_busy: false,
+            headline: "Tokyo IEPL 01",
+            intake_label: "TUN",
+            mode_label: tr.mode_rule,
+            intake_tone: StatusTone::Success,
+            down_speed: "12.4 MB/s",
+            up_speed: "1.8 MB/s",
+            version_label: Some("v0.3.0"),
+        };
+
+        let sidebar = prism_sidebar(
+            &theme,
+            &PrismSidebarSpec {
+                active: s.nav,
+                mode: s.sidebar_mode,
+                top_inset: 15.0,
+                show_settings_shortcut: true,
+                strings: tr,
+                status,
+            },
+            |st: &mut PrismShellTestState, item| st.nav = item,
+            |st: &mut PrismShellTestState| st.sidebar_mode = st.sidebar_mode.cycle(),
+            |st: &mut PrismShellTestState| st.connected = !st.connected,
+        );
+
+        let titlebar = prism_title_bar(
+            &theme,
+            &PrismTitleBarSpec::new(s.nav.label(tr))
+                .subtitle("Tokyo IEPL 01 · 38ms")
+                .sidebar_hidden(s.sidebar_mode.is_hidden())
+                .show_back(true)
+                .show_window_controls(true),
+            vec![
+                prism_top_icon_button(
+                    &theme,
+                    "tb-sheet",
+                    HacGlyph::Add,
+                    "Open sheet",
+                    false,
+                    false,
+                    |st: &mut PrismShellTestState| st.sheet_open = true,
+                ),
+                prism_pill_button(
+                    &theme,
+                    "tb-ping",
+                    "Ping",
+                    Some(HacGlyph::Sync),
+                    PrismButtonVariant::Secondary,
+                    PrismButtonSize::Sm,
+                    false,
+                    |_: &mut PrismShellTestState| {},
+                ),
+            ],
+            Some(|st: &mut PrismShellTestState| st.sidebar_mode = SidebarMode::Expanded),
+            Some(|st: &mut PrismShellTestState| st.back_clicks += 1),
+            Some(|st: &mut PrismShellTestState, _tx: &mut rune::Tx| st.close_clicks += 1),
+        );
+
+        let glyph_strip = rune::row().w_full().flex_wrap().gap(4.0).children(
+            HacGlyph::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, &g)| hac_icon(g, 16.0, theme.tokens.text, i % 2 == 1)),
+        );
+
+        let hero = prism_grouped_card(
+            &theme,
+            false,
+            vec![
+                rune::el()
+                    .w_full()
+                    .h(140.0)
+                    .clip_rounded(theme.tokens.radii.card)
+                    .child(panoramic_landmark_art(&theme, "JP", s.connected, 140.0)),
+                rune::row()
+                    .w_full()
+                    .padding(14.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(hero_power_capsule(
+                        &theme,
+                        "hero-power",
+                        s.connected,
+                        false,
+                        if s.connected { "Connected" } else { "Connect" },
+                        |st: &mut PrismShellTestState| st.connected = !st.connected,
+                    ))
+                    .child(hero_connect_orb(
+                        &theme,
+                        "hero-orb",
+                        s.connected,
+                        false,
+                        56.0,
+                        "Power",
+                        |st: &mut PrismShellTestState| st.connected = !st.connected,
+                    ))
+                    .child(flag_badge(&theme, "HK"))
+                    .child(app_brand_icon("com.google.Chrome", 24.0))
+                    .child(pulsing_status_dot(theme.tokens.green, s.connected)),
+            ],
+        );
+
+        let controls = settings_group(
+            &theme,
+            Some("Appearance & Controls"),
+            vec![
+                prism_switch_row(
+                    &theme,
+                    "prism-sw",
+                    Some(HacGlyph::LocalProxy),
+                    "TUN Virtual Interface",
+                    Some("Capture all system traffic"),
+                    s.switch_on,
+                    false,
+                    |st: &mut PrismShellTestState| st.switch_on = !st.switch_on,
+                ),
+                hairline_divider_inset(&theme, 52.0, 16.0),
+                prism_setting_row(
+                    &theme,
+                    &PrismSettingRowSpec::new("row-rules", "Routing Rules")
+                        .glyph(HacGlyph::RuleSets)
+                        .subtitle("Manage domain and IP routes")
+                        .value_text("14 active")
+                        .show_chevron(true),
+                    None,
+                    |_: &mut PrismShellTestState| {},
+                ),
+                hairline_divider_inset(&theme, 16.0, 16.0),
+                rune::col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(10.0)
+                    .child(prism_segmented_control(
+                        &theme,
+                        "prism-seg",
+                        &[
+                            SegmentOption::with_glyph(tr.mode_rule, HacGlyph::Route),
+                            SegmentOption::with_glyph(tr.mode_global, HacGlyph::Proxies),
+                            SegmentOption::with_glyph(tr.mode_direct, HacGlyph::Link),
+                        ],
+                        s.segment,
+                        true,
+                        |st: &mut PrismShellTestState, idx| st.segment = idx,
+                    ))
+                    .child(profile_traffic_bar(&theme, true, 0.62, true))
+                    .child(profile_traffic_bar(&theme, false, 0.0, true))
+                    .child(
+                        rune::row()
+                            .w_full()
+                            .gap(10.0)
+                            .child(theme_mode_preview_tile(
+                                &theme,
+                                "theme-light",
+                                ThemeAppearance::Light,
+                                "Light",
+                                false,
+                                s.appearance == ThemeAppearance::Light,
+                                |st: &mut PrismShellTestState| {
+                                    st.appearance = ThemeAppearance::Light
+                                },
+                            ))
+                            .child(theme_mode_preview_tile(
+                                &theme,
+                                "theme-dark",
+                                ThemeAppearance::Dark,
+                                "Dark",
+                                false,
+                                s.appearance == ThemeAppearance::Dark,
+                                |st: &mut PrismShellTestState| {
+                                    st.appearance = ThemeAppearance::Dark
+                                },
+                            )),
+                    )
+                    .child(
+                        rune::row()
+                            .gap(8.0)
+                            .children(PaletteId::ALL.iter().map(|&pid| {
+                                color_swatch_button(
+                                    &theme,
+                                    format!("swatch-{}", pid.spec().name.to_ascii_lowercase()),
+                                    pid,
+                                    s.palette == pid,
+                                    move |st: &mut PrismShellTestState| st.palette = pid,
+                                )
+                            })),
+                    ),
+            ],
+        );
+
+        let master = rune::col()
+            .w_full()
+            .gap(10.0)
+            .child(tools_back_header(
+                &theme,
+                "Tools",
+                "Routing Rules",
+                Some("Domain, IP, and process policies"),
+                "tools-back",
+                |st: &mut PrismShellTestState| st.back_clicks += 1,
+                vec![tiny_tag_pill(&theme, "14", Some(theme.tokens.primary))],
+            ))
+            .child(search_pill(
+                &theme,
+                "prism-search",
+                tr.search_placeholder,
+                true,
+                &s.search,
+                |st: &mut PrismShellTestState| &mut st.search,
+            ))
+            .child(tool_hub_card(
+                &theme,
+                "tool-rules",
+                HacGlyph::RuleSets,
+                "Routing Rules",
+                Some("Domain, IP, and process policies"),
+                Some("14"),
+                true,
+                |_: &mut PrismShellTestState| {},
+            ))
+            .child(glyph_strip);
+
+        let detail = rune::col().w_full().gap(12.0).child(hero).child(controls);
+        let content = prism_split_workspace(1060.0, master, detail);
+
+        modal_sheet(
+            &theme,
+            &ModalSheetSpec::new("prism-sheet", "Add Subscription", s.sheet_open)
+                .subtitle("Import remote profile or node links")
+                .width(520.0),
+            vec![
+                text("Modal sheet content")
+                    .font(theme.ty.body)
+                    .color(theme.tokens.text),
+            ],
+            vec![prism_pill_button(
+                &theme,
+                "sheet-done",
+                "Save",
+                Some(HacGlyph::Check),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Md,
+                false,
+                |st: &mut PrismShellTestState| st.sheet_open = false,
+            )],
+            |st: &mut PrismShellTestState| st.sheet_open = false,
+            &mut layer,
+        );
+
+        let shell = prism_window_shell(&theme, sidebar, titlebar, content);
+        root(shell, layer)
+    }
+
+    #[test]
+    fn prism_shell_renders_clean_cpu_png_zero_needs_gpu_and_handles_interactions() {
+        for is_dark in [false, true] {
+            let env = Env {
+                system_dark: is_dark,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(
+                PrismShellTestState::default(),
+                prism_shell_cpu_gate_view,
+                (1280.0, 900.0),
+                env,
+            );
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            // Hard CpuFirst::Only regression gate: capture_subtree_pixels runs the pure-CPU
+            // CpuPainter and returns Err if ANY NeedsGpu primitive leaked into hacbox-ui.
+            let pixels = rt
+                .capture_subtree_pixels("root")
+                .unwrap_or_else(|e| panic!("CpuFirst::Only PNG gate failed (dark={is_dark}): {e}"));
+            let png = pixels.to_png().expect("encode captured CPU pixels as PNG");
+            assert!(
+                png.len() > 1000 && png.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "expected valid PNG output, got {} bytes",
+                png.len()
+            );
+
+            // Verify key interactive controls in the Prism shell.
+            let (x, y) = rt
+                .find(PrimaryNavItem::Proxies.key())
+                .expect("sidebar proxies nav");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.nav, PrimaryNavItem::Proxies);
+
+            let (x, y) = rt.find("sidebar-collapse-btn").expect("sidebar collapse");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.sidebar_mode, SidebarMode::Collapsed);
+
+            let (x, y) = rt.find("prism-sw").expect("prism switch");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.switch_on);
+
+            let (x, y) = rt.find("prism-seg-1").expect("prism segment 1");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.segment, 1);
+
+            let (x, y) = rt.find("tb-sheet").expect("open modal sheet");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.sheet_open);
+
+            let (x, y) = rt.find("sheet-done").expect("close modal sheet");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.sheet_open);
+
+            let (x, y) = rt.find("win-ctrl-close").expect("titlebar close button");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.close_clicks, 1);
+        }
     }
 }

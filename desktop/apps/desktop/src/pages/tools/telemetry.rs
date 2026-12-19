@@ -1,17 +1,19 @@
-//! Telemetry & diagnostics screens: Traffic Analytics, Active Connections, and Live Logs.
+//! Telemetry & diagnostics screens (1:1 Electron Prism detail views):
+//! Traffic Analytics, Active Connections, and Live Logs.
 
 use std::cmp::Reverse;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hacbox_core_client::CoreLogEntry;
 use hacbox_ui::{
-    HacTheme, StatusTone, TableColumnSpec, TrafficBarChartSpec, TrafficBarEntry, UiStrings,
-    action_bar, chip_row, empty_state, filter_chip, format_bytes, format_duration_ms,
-    format_timestamp_hms, hairline_divider, metric_tile, page_header, pill_button, prism_card,
-    search_bar, section_title, segmented_control, status_badge, table_data_row_static,
-    table_header_row, traffic_bar_chart, traffic_split_bar,
+    HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, SegmentOption, StatusTone,
+    TableColumnSpec, TrafficBarChartSpec, TrafficBarEntry, UiStrings, chip_row, empty_state,
+    filter_chip, format_bytes, format_duration_ms, format_timestamp_hms, hac_icon,
+    hairline_divider, metric_tile, prism_card, prism_group_label, prism_grouped_card,
+    prism_pill_button, prism_segmented_control, prism_toolbar, search_pill, section_header_icon,
+    status_badge, table_data_row_static, table_header_row, traffic_bar_chart, traffic_split_bar,
 };
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
 
 use crate::app_state::{ConfirmDialogState, HacAppState};
 use crate::commands::AppCommand;
@@ -37,6 +39,54 @@ fn log_level_meta(level: i32, theme: &HacTheme) -> (&'static str, Color, Color) 
     } else {
         ("DEBUG", t.text_muted, t.block)
     }
+}
+
+fn embedded_detail_header(
+    theme: &HacTheme,
+    glyph: HacGlyph,
+    title: &str,
+    subtitle: Option<&str>,
+    actions: Vec<El>,
+) -> El {
+    let t = &theme.tokens;
+    let mut copy = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(title.to_owned())
+            .font(theme.ty.dialog_title)
+            .color(t.text)
+            .single_line(),
+    );
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        copy = copy.child(
+            text(sub.to_owned())
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .single_line(),
+        );
+    }
+
+    let mut hdr = row().w_full().center_y().justify_between().gap(12.0).child(
+        row()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .gap(10.0)
+            .child(
+                el().size(32.0, 32.0)
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(t.primary_soft)
+                    .center()
+                    .child(hac_icon(glyph, 16.0, t.primary, true))
+                    .a11y_hidden(),
+            )
+            .child(copy),
+    );
+
+    if !actions.is_empty() {
+        hdr = hdr.child(row().center_y().gap(8.0).children(actions));
+    }
+    hdr
 }
 
 struct TrafficBreakdown {
@@ -82,16 +132,19 @@ pub fn view_traffic_stats(
     let reset_desc = format!("{} ({})", s.traffic_stats_title, total_str);
     let confirm_lbl = s.confirm.to_owned();
 
-    let header = page_header(
+    let header = embedded_detail_header(
         theme,
+        HacGlyph::BarChart,
         s.traffic_stats_title,
         Some(&total_str),
         vec![
-            pill_button(
+            prism_pill_button(
                 theme,
                 "traffic-refresh",
                 s.refresh,
-                false,
+                Some(HacGlyph::Sync),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
                 false,
                 |st: &mut HacAppState| {
                     st.dispatch(AppCommand::RefreshTrafficStats {
@@ -99,11 +152,13 @@ pub fn view_traffic_stats(
                     });
                 },
             ),
-            pill_button(
+            prism_pill_button(
                 theme,
                 "traffic-reset-btn",
                 s.traffic_reset_history_btn,
-                false,
+                Some(HacGlyph::Delete),
+                PrismButtonVariant::Danger,
+                PrismButtonSize::Sm,
                 total == 0,
                 move |st: &mut HacAppState| {
                     st.open_confirm(ConfirmDialogState {
@@ -125,17 +180,17 @@ pub fn view_traffic_stats(
         "month" => 2,
         _ => 0,
     };
-    let range_seg = segmented_control(
+    let range_seg = prism_segmented_control(
         theme,
         "traffic-range-seg",
         &[
-            s.traffic_range_day,
-            s.traffic_range_week,
-            s.traffic_range_month,
+            SegmentOption::new(s.traffic_range_day),
+            SegmentOption::new(s.traffic_range_week),
+            SegmentOption::new(s.traffic_range_month),
         ],
         range_idx,
         false,
-        |st: &mut HacAppState, idx, _| {
+        |st: &mut HacAppState, idx| {
             let next_range = match idx {
                 1 => "week",
                 2 => "month",
@@ -149,32 +204,32 @@ pub fn view_traffic_stats(
         },
     );
 
-    let dim_seg = segmented_control(
+    let dim_seg = prism_segmented_control(
         theme,
         "traffic-dim-seg",
         &[
-            s.traffic_session_title,
-            s.traffic_tab_apps,
-            s.traffic_tab_domains,
-            s.traffic_tab_nodes,
+            SegmentOption::new(s.traffic_session_title),
+            SegmentOption::new(s.traffic_tab_apps),
+            SegmentOption::new(s.traffic_tab_domains),
+            SegmentOption::new(s.traffic_tab_nodes),
         ],
         state.tools.traffic_tab.min(3),
         false,
-        |st: &mut HacAppState, idx, _| {
+        |st: &mut HacAppState, idx| {
             st.tools.traffic_tab = idx.min(3);
             st.tools.traffic_hovered = None;
         },
     );
 
-    let toolbar = action_bar(theme, vec![range_seg], vec![dim_seg]);
+    let toolbar = prism_toolbar(vec![range_seg], vec![dim_seg]);
 
     let proxy_sub = format!(
-        "↑ {} · ↓ {}",
+        "TX {} / RX {}",
         format_bytes(proxy_up),
         format_bytes(proxy_down)
     );
     let direct_sub = format!(
-        "↑ {} · ↓ {}",
+        "TX {} / RX {}",
         format_bytes(direct_up),
         format_bytes(direct_down)
     );
@@ -218,7 +273,6 @@ pub fn view_traffic_stats(
         )],
     );
 
-    // Prepare chart entries & breakdown rows for the active dimension tab.
     let breakdown = match state.tools.traffic_tab {
         0 => {
             let entries = stats
@@ -377,7 +431,7 @@ pub fn view_traffic_stats(
                 } else {
                     s.traffic_proxy_split_label
                 },
-                110.0,
+                104.0,
             ),
             TableColumnSpec::fixed_right(
                 if is_nodes_tab {
@@ -385,9 +439,9 @@ pub fn view_traffic_stats(
                 } else {
                     s.traffic_direct_split_label
                 },
-                110.0,
+                104.0,
             ),
-            TableColumnSpec::fixed_right(s.traffic_total_label, 110.0),
+            TableColumnSpec::fixed_right(s.traffic_total_label, 104.0),
         ];
 
         let mut list = col()
@@ -401,21 +455,21 @@ pub fn view_traffic_stats(
                 &cols,
                 vec![
                     text(label)
-                        .font(theme.kit.ty.ui)
+                        .font(theme.ty.body)
                         .color(theme.tokens.text)
-                        .single_line(),
+                        .truncate(),
                     text(format_bytes(col1))
-                        .font(theme.kit.ty.mono)
+                        .font(theme.ty.mono_sm)
                         .color(theme.tokens.primary)
-                        .single_line(),
+                        .truncate(),
                     text(format_bytes(col2))
-                        .font(theme.kit.ty.mono)
+                        .font(theme.ty.mono_sm)
                         .color(theme.tokens.green)
-                        .single_line(),
+                        .truncate(),
                     text(format_bytes(tot))
-                        .font(theme.kit.ty.mono)
+                        .font(theme.ty.mono_sm)
                         .color(theme.tokens.text)
-                        .single_line(),
+                        .truncate(),
                 ],
                 idx % 2 == 1,
             ));
@@ -424,7 +478,7 @@ pub fn view_traffic_stats(
         prism_card(
             theme,
             vec![
-                section_title(theme, chart_title, None),
+                section_header_icon(theme, Some(HacGlyph::Traffic), chart_title, None),
                 chart,
                 hairline_divider(theme),
                 list,
@@ -435,7 +489,7 @@ pub fn view_traffic_stats(
     col()
         .key("page-traffic-stats")
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .child(header)
         .child(toolbar)
         .child(kpis)
@@ -497,24 +551,29 @@ pub fn view_connections(
         .collect();
 
     let subtitle = s.connections_active(total_count);
-    let header = page_header(
+    let header = embedded_detail_header(
         theme,
+        HacGlyph::Connections,
         s.nav_connections,
         Some(&subtitle),
         vec![
-            pill_button(
+            prism_pill_button(
                 theme,
                 "conn-refresh",
                 s.refresh,
-                false,
+                Some(HacGlyph::Sync),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
                 false,
                 |st: &mut HacAppState| st.dispatch(AppCommand::RefreshConnections),
             ),
-            pill_button(
+            prism_pill_button(
                 theme,
                 "conn-close-all",
                 s.close_all,
-                false,
+                Some(HacGlyph::Close),
+                PrismButtonVariant::Danger,
+                PrismButtonSize::Sm,
                 state.connections.is_empty(),
                 |st: &mut HacAppState| st.dispatch(AppCommand::CloseAllConnections),
             ),
@@ -548,32 +607,31 @@ pub fn view_connections(
         ),
     ]);
 
-    let search_card = prism_card(
-        theme,
-        vec![
-            search_bar(
-                theme,
-                "conn-search-input",
-                s.search_placeholder,
-                &state.tools.conn_search_edit,
-                |st: &mut HacAppState| &mut st.tools.conn_search_edit,
-            ),
-            filters,
-        ],
-    );
+    let search_bar_el = col()
+        .w_full()
+        .gap(10.0)
+        .child(search_pill(
+            theme,
+            "conn-search-input",
+            s.search_placeholder,
+            false,
+            &state.tools.conn_search_edit,
+            |st: &mut HacAppState| &mut st.tools.conn_search_edit,
+        ))
+        .child(filters);
 
     let table_section = if filtered.is_empty() {
         empty_state(theme, s.nav_connections, s.no_active_connections, None)
     } else {
         let now_ms = now_unix_ms();
         let cols = [
-            TableColumnSpec::flex("Host / Target", 2.1),
-            TableColumnSpec::flex("Network / Rule", 1.2),
-            TableColumnSpec::fixed("Outbound", 112.0),
-            TableColumnSpec::flex("Process", 1.1),
-            TableColumnSpec::fixed_right("↑ / ↓", 128.0),
-            TableColumnSpec::fixed_right("Time", 66.0),
-            TableColumnSpec::fixed_right("", 62.0),
+            TableColumnSpec::flex(s.conn_col_target, 1.8),
+            TableColumnSpec::flex(s.conn_col_network_rule, 1.25),
+            TableColumnSpec::fixed(s.conn_col_outbound, 136.0),
+            TableColumnSpec::flex(s.conn_col_process, 0.9),
+            TableColumnSpec::fixed_right(s.conn_col_traffic, 118.0),
+            TableColumnSpec::fixed_right(s.conn_col_duration, 58.0),
+            TableColumnSpec::fixed_right("", 72.0),
         ];
 
         let mut rows_col = col()
@@ -631,31 +689,33 @@ pub fn view_connections(
                 &cols,
                 vec![
                     text(host)
-                        .font(theme.kit.ty.mono)
+                        .font(theme.ty.mono)
                         .color(theme.tokens.text)
-                        .single_line(),
+                        .truncate(),
                     text(net_rule)
-                        .font(theme.kit.ty.small)
+                        .font(theme.ty.caption)
                         .color(theme.tokens.text_muted)
-                        .single_line(),
+                        .truncate(),
                     status_badge(theme, &conn.outbound, outbound_tone),
                     text(proc_name)
-                        .font(theme.kit.ty.small)
+                        .font(theme.ty.caption)
                         .color(theme.tokens.text)
-                        .single_line(),
+                        .truncate(),
                     text(traffic_str)
-                        .font(theme.kit.ty.mono)
+                        .font(theme.ty.mono_sm)
                         .color(theme.tokens.text_muted)
-                        .single_line(),
+                        .truncate(),
                     text(format_duration_ms(elapsed_ms))
-                        .font(theme.kit.ty.mono)
+                        .font(theme.ty.mono_sm)
                         .color(theme.tokens.text_faint)
-                        .single_line(),
-                    pill_button(
+                        .truncate(),
+                    prism_pill_button(
                         theme,
                         format!("conn-close-{idx}"),
                         s.close,
-                        false,
+                        Some(HacGlyph::Close),
+                        PrismButtonVariant::Ghost,
+                        PrismButtonSize::Sm,
                         false,
                         move |st: &mut HacAppState| {
                             st.dispatch(AppCommand::CloseConnection(conn_id.clone()));
@@ -666,15 +726,23 @@ pub fn view_connections(
             ));
         }
 
-        prism_card(theme, vec![table_header_row(theme, &cols), rows_col])
+        prism_grouped_card(
+            theme,
+            true,
+            vec![
+                table_header_row(theme, &cols),
+                hairline_divider(theme),
+                rows_col,
+            ],
+        )
     };
 
     col()
         .key("page-connections")
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .child(header)
-        .child(search_card)
+        .child(search_bar_el)
         .child(table_section)
 }
 
@@ -721,16 +789,27 @@ pub fn view_logs(
     let subtitle = s.logs_buffered(entries.len());
     let paused = state.tools.log_paused;
 
-    let header = page_header(
+    let header = embedded_detail_header(
         theme,
+        HacGlyph::Logs,
         s.nav_logs,
         Some(&subtitle),
         vec![
-            pill_button(
+            prism_pill_button(
                 theme,
                 "logs-pause-toggle",
                 if paused { s.resume_logs } else { s.pause_logs },
-                paused,
+                Some(if paused {
+                    HacGlyph::Play
+                } else {
+                    HacGlyph::Pause
+                }),
+                if paused {
+                    PrismButtonVariant::Primary
+                } else {
+                    PrismButtonVariant::Secondary
+                },
+                PrismButtonSize::Sm,
                 false,
                 |st: &mut HacAppState| {
                     st.tools.log_paused = !st.tools.log_paused;
@@ -742,21 +821,25 @@ pub fn view_logs(
                     }
                 },
             ),
-            pill_button(
+            prism_pill_button(
                 theme,
                 "logs-copy-all",
                 s.copy_logs,
-                false,
+                Some(HacGlyph::Copy),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
                 filtered.is_empty(),
                 move |st: &mut HacAppState, tx: &mut Tx| {
                     st.copy_text_with_toast(tx, copy_payload.clone());
                 },
             ),
-            pill_button(
+            prism_pill_button(
                 theme,
                 "logs-clear",
                 s.clear_logs,
-                false,
+                Some(HacGlyph::Delete),
+                PrismButtonVariant::Danger,
+                PrismButtonSize::Sm,
                 entries.is_empty(),
                 |st: &mut HacAppState| {
                     st.logs.clear();
@@ -809,16 +892,18 @@ pub fn view_logs(
         ),
     ]);
 
-    let controls = prism_card(
-        theme,
-        vec![
-            search_bar(
-                theme,
-                "logs-search-input",
-                s.search_placeholder,
-                &state.tools.log_search_edit,
-                |st: &mut HacAppState| &mut st.tools.log_search_edit,
-            ),
+    let controls = col()
+        .w_full()
+        .gap(10.0)
+        .child(search_pill(
+            theme,
+            "logs-search-input",
+            s.search_placeholder,
+            false,
+            &state.tools.log_search_edit,
+            |st: &mut HacAppState| &mut st.tools.log_search_edit,
+        ))
+        .child(
             row()
                 .w_full()
                 .center_y()
@@ -830,8 +915,7 @@ pub fn view_logs(
                 } else {
                     status_badge(theme, "LIVE", StatusTone::Success)
                 }),
-        ],
-    );
+        );
 
     let log_list = if filtered.is_empty() {
         empty_state(theme, s.nav_logs, s.no_log_output, None)
@@ -840,7 +924,7 @@ pub fn view_logs(
         let mut list = col()
             .key("logs-scroll-list")
             .w_full()
-            .max_h(520.0)
+            .max_h(540.0)
             .gap(3.0)
             .scroll(ScrollSpec::default());
 
@@ -851,10 +935,11 @@ pub fn view_logs(
                 row()
                     .key(format!("log-row-{idx}"))
                     .w_full()
-                    .px(10.0)
-                    .py(5.0)
+                    .px(12.0)
+                    .py(6.0)
                     .gap(10.0)
-                    .radius(theme.tokens.radii.control)
+                    .radius(10.0)
+                    .continuous_corners()
                     .fill(if idx % 2 == 1 {
                         theme.tokens.sidebar_well
                     } else {
@@ -862,21 +947,21 @@ pub fn view_logs(
                     })
                     .child(
                         text(ts)
-                            .font(theme.kit.ty.mono)
+                            .font(theme.ty.mono_sm)
                             .color(theme.tokens.text_faint)
                             .single_line(),
                     )
                     .child(
                         row()
-                            .px(6.0)
+                            .px(7.0)
                             .py(2.0)
                             .radius(theme.tokens.radii.badge)
                             .fill(bg)
-                            .child(text(tag).font(theme.kit.ty.mono).color(fg).single_line()),
+                            .child(text(tag).font(theme.ty.mono_sm).color(fg).single_line()),
                     )
                     .child(
                         text(entry.message.clone())
-                            .font(theme.kit.ty.mono)
+                            .font(theme.ty.mono)
                             .color(if entry.level <= 2 {
                                 theme.tokens.red
                             } else if entry.level == 3 {
@@ -892,13 +977,16 @@ pub fn view_logs(
             );
         }
 
-        prism_card(theme, vec![list])
+        col()
+            .w_full()
+            .child(prism_group_label(theme, s.nav_logs))
+            .child(prism_grouped_card(theme, true, vec![list]))
     };
 
     col()
         .key("page-logs")
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .child(header)
         .child(controls)
         .child(log_list)

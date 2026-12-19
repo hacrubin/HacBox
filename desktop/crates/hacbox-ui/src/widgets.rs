@@ -1,20 +1,26 @@
 //! Reusable HacBox Prism UI components built on `rune` and `rune-kit`.
 //!
-//! Every widget reads its colors, typography, and radii from [`HacTheme`] so all screens
-//! automatically stay synchronized across Light / Carbon Dark / OLED and all 8 accent palettes.
+//! Includes both backward-compatible foundational helpers and 1:1 Electron `PrismKit` equivalents:
+//! borderless continuous-corner cards (`prism_card`, `prism_grouped_card`, `settings_group`),
+//! `prism_setting_row`, `prism_switch`, `hero_power_capsule`, `hero_connect_orb`,
+//! `prism_segmented_control`, `prism_pill_button`, `prism_top_icon_button`, `tool_hub_card`,
+//! `profile_traffic_bar`, `theme_mode_preview_tile`, `color_swatch_button`, and vector flags.
+//!
+//! Every widget obeys the `CpuFirst::Only` safety matrix (zero `.blur`, `.backdrop_blur`,
+//! `.drop_shadow`, `.mask_linear`, or `.shader`).
 
-use rune::tok::type_;
+use std::f32::consts::FRAC_PI_2;
+
 use rune::{Color, Cursor, El, IntoPressHandler, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Dialog, Select,
     SelectAppearance, SelectOption, SelectState, Switch, Toast,
 };
 
-use crate::format::{
-    format_country_code, format_latency_ms, latency_colors, normalize_country_code,
-    protocol_short_tag,
-};
-use crate::theme::HacTheme;
+use crate::flags::country_flag_svg;
+use crate::format::{format_country_code, format_latency_ms, latency_colors, protocol_short_tag};
+use crate::icons::{HacGlyph, hac_icon};
+use crate::theme::{HacShadows, HacTheme, PaletteId, ThemeAppearance};
 
 /// Semantic visual tone for badges, pills, and indicators.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -67,6 +73,25 @@ impl ToastTone {
     }
 }
 
+/// Button emphasis variant matching Electron `PrismPillButton`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrismButtonVariant {
+    Primary,
+    #[default]
+    Secondary,
+    Danger,
+    Ghost,
+}
+
+/// Button height/padding preset matching Electron `PrismPillButton`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrismButtonSize {
+    Sm,
+    #[default]
+    Md,
+    Lg,
+}
+
 /// Standard page header with title, optional subtitle, and trailing action controls.
 pub fn page_header(
     theme: &HacTheme,
@@ -77,14 +102,14 @@ pub fn page_header(
     let t = &theme.tokens;
     let mut left = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         text(title.into())
-            .font(type_::TITLE)
+            .font(theme.ty.page_title)
             .color(t.text)
             .single_line(),
     );
     if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
         left = left.child(
             text(sub.to_owned())
-                .font(theme.kit.ty.small)
+                .font(theme.ty.caption)
                 .color(t.text_muted)
                 .single_line(),
         );
@@ -97,19 +122,21 @@ pub fn page_header(
     hdr
 }
 
-/// Clean borderless-feel Prism surface card with hairline border and rounded corners.
+/// Clean borderless-feel Prism surface card with generous `20pt` padding, continuous squircle
+/// corners, and subtle `5.5%` hairline border (1:1 Electron `PrismCard`).
 pub fn prism_card(theme: &HacTheme, children: Vec<El>) -> El {
-    prism_card_padded(theme, 16.0, children)
+    prism_card_padded(theme, 20.0, children)
 }
 
-/// Prism surface card with configurable inner padding.
+/// Prism surface card with configurable inner padding and continuous corners.
 pub fn prism_card_padded(theme: &HacTheme, padding: f32, children: Vec<El>) -> El {
     let t = &theme.tokens;
     col()
         .w_full()
         .padding(padding)
         .gap(12.0)
-        .radius(t.radii.card)
+        .radius(t.radii.card_lg)
+        .continuous_corners()
         .fill(t.card)
         .border(1.0, t.card_border)
         .children(children)
@@ -136,14 +163,60 @@ pub fn prism_card_clickable<M>(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .padding(14.0)
+        .padding(16.0)
         .gap(10.0)
-        .radius(t.radii.card)
+        .radius(t.radii.node)
+        .continuous_corners()
         .fill(fill)
         .border(if selected { 1.4 } else { 1.0 }, border)
         .hover_fill(if selected { t.primary_soft } else { t.hover })
         .on_press(on_press)
         .children(children)
+}
+
+/// Grouped preference / list container (`radius: 24`, continuous corners, zero inner gap so
+/// inset hairline dividers sit flush — 1:1 Electron `PrismGroupedCard`).
+pub fn prism_grouped_card(theme: &HacTheme, padded: bool, children: Vec<El>) -> El {
+    let t = &theme.tokens;
+    let mut card = col()
+        .w_full()
+        .radius(t.radii.card_lg)
+        .continuous_corners()
+        .clip_rounded(t.radii.card_lg)
+        .fill(t.card)
+        .border(1.0, t.card_border);
+    if padded {
+        card = card.padding(6.0).gap(2.0);
+    }
+    card.children(children)
+}
+
+/// Muted group label positioned above a [`prism_grouped_card`] (`PrismGroupLabel`).
+pub fn prism_group_label(theme: &HacTheme, label: impl Into<String>) -> El {
+    el().w_full().px(14.0).pt(4.0).pb(6.0).child(
+        text(label.into())
+            .font(theme.ty.caption_medium)
+            .color(theme.tokens.text_muted)
+            .single_line(),
+    )
+}
+
+/// Complete Apple / Electron Prism grouped settings section: optional muted group header +
+/// [`prism_grouped_card`] automatically inserting `18pt`-indented hairline dividers between rows.
+pub fn settings_group(theme: &HacTheme, label: Option<&str>, rows: Vec<El>) -> El {
+    let mut interleaved = Vec::with_capacity(rows.len().saturating_mul(2));
+    for (idx, row_el) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            interleaved.push(hairline_divider_inset(theme, 18.0, 0.0));
+        }
+        interleaved.push(row_el);
+    }
+    let card = prism_grouped_card(theme, false, interleaved);
+    let mut section = col().w_full();
+    if let Some(title) = label.filter(|s| !s.trim().is_empty()) {
+        section = section.child(prism_group_label(theme, title));
+    }
+    section.child(card)
 }
 
 /// Compact KPI / telemetry metric tile (label, prominent monospace/medium value, optional sublabel).
@@ -159,27 +232,28 @@ pub fn metric_tile(
         .grow(1.0)
         .shrink()
         .min_w(130.0)
-        .padding(14.0)
+        .padding(16.0)
         .gap(4.0)
-        .radius(t.radii.panel)
+        .radius(t.radii.card)
+        .continuous_corners()
         .fill(t.card)
         .border(1.0, t.card_border)
         .child(
             text(label.into())
-                .font(theme.kit.ty.small_medium)
+                .font(theme.ty.caption_medium)
                 .color(t.text_muted)
                 .single_line(),
         )
         .child(
             text(value.into())
-                .font(type_::TITLE)
+                .font(theme.ty.kpi)
                 .color(accent.unwrap_or(t.text))
                 .single_line(),
         );
     if let Some(sub) = sublabel.filter(|s| !s.trim().is_empty()) {
         tile = tile.child(
             text(sub.to_owned())
-                .font(theme.kit.ty.small)
+                .font(theme.ty.micro)
                 .color(t.text_faint)
                 .single_line(),
         );
@@ -193,6 +267,24 @@ pub fn status_dot(color: Color, size: f32) -> El {
         .radius(size * 0.5)
         .fill(color)
         .a11y_hidden()
+}
+
+/// Status indicator with soft outer halo ring when `active` (1:1 Electron `PulsingStatusDot`,
+/// 100% pure CPU with zero GPU shaders).
+pub fn pulsing_status_dot(color: Color, active: bool) -> El {
+    let mut holder = el().size(16.0, 16.0).center().a11y_hidden();
+    if active {
+        holder = holder.child(
+            el().size(15.0, 15.0)
+                .radius(7.5)
+                .fill(color.alpha(0.24))
+                .center()
+                .child(status_dot(color, 9.0)),
+        );
+    } else {
+        holder = holder.child(status_dot(color, 9.0));
+    }
+    holder
 }
 
 /// Semantic status pill built on `rune_kit::Badge` with optional status dot.
@@ -212,6 +304,27 @@ pub fn status_badge(theme: &HacTheme, label: impl Into<String>, tone: StatusTone
         .build(&theme.kit)
 }
 
+/// Compact inline tag pill (`TinyTagPill`, e.g. `"LAN"`, `"NEW"`, `"TUN"`).
+pub fn tiny_tag_pill(theme: &HacTheme, label: impl Into<String>, accent: Option<Color>) -> El {
+    let t = &theme.tokens;
+    let (fg, bg) = match accent {
+        Some(c) => (c, c.alpha(0.15)),
+        None => (t.text_muted, t.block),
+    };
+    row()
+        .px(7.0)
+        .py(2.5)
+        .radius(t.radii.badge)
+        .center_y()
+        .fill(bg)
+        .child(
+            text(label.into())
+                .font(theme.ty.badge)
+                .color(fg)
+                .single_line(),
+        )
+}
+
 /// Section heading with muted medium label and optional trailing control.
 pub fn section_title(theme: &HacTheme, title: impl Into<String>, trailing: Option<El>) -> El {
     let mut r = row()
@@ -223,10 +336,35 @@ pub fn section_title(theme: &HacTheme, title: impl Into<String>, trailing: Optio
         .pb(4.0)
         .child(
             text(title.into())
-                .font(theme.kit.ty.ui_medium)
+                .font(theme.ty.section_title)
                 .color(theme.tokens.text_muted)
                 .single_line(),
         );
+    if let Some(tail) = trailing {
+        r = r.child(tail);
+    }
+    r
+}
+
+/// Section heading with optional leading [`HacGlyph`] SVG icon (`SectionHeader` in `PrismKit.tsx`).
+pub fn section_header_icon(
+    theme: &HacTheme,
+    glyph: Option<HacGlyph>,
+    title: impl Into<String>,
+    trailing: Option<El>,
+) -> El {
+    let t = &theme.tokens;
+    let mut left = row().center_y().gap(8.0);
+    if let Some(g) = glyph {
+        left = left.child(hac_icon(g, 16.0, t.text_muted, false));
+    }
+    left = left.child(
+        text(title.into())
+            .font(theme.ty.section_title)
+            .color(t.text_muted)
+            .single_line(),
+    );
+    let mut r = row().w_full().center_y().justify_between().child(left);
     if let Some(tail) = trailing {
         r = r.child(tail);
     }
@@ -239,6 +377,986 @@ pub fn hairline_divider(theme: &HacTheme) -> El {
         .h(1.0)
         .fill(theme.tokens.divider)
         .a11y_hidden()
+}
+
+/// Indented 1pt horizontal hairline divider (`PrismHairlineDivider` in `PrismKit.tsx`).
+pub fn hairline_divider_inset(theme: &HacTheme, start_indent: f32, end_indent: f32) -> El {
+    el().w_full()
+        .pl(start_indent.max(0.0))
+        .pr(end_indent.max(0.0))
+        .child(hairline_divider(theme))
+        .a11y_hidden()
+}
+
+/// Configuration for [`prism_setting_row`] and [`prism_setting_row_static`].
+pub struct PrismSettingRowSpec<'a> {
+    pub key: &'a str,
+    pub title: &'a str,
+    pub subtitle: Option<&'a str>,
+    pub glyph: Option<HacGlyph>,
+    pub value_text: Option<&'a str>,
+    pub show_chevron: bool,
+    pub selected: bool,
+    pub inset: bool,
+    pub destructive: bool,
+}
+
+impl<'a> PrismSettingRowSpec<'a> {
+    pub const fn new(key: &'a str, title: &'a str) -> Self {
+        Self {
+            key,
+            title,
+            subtitle: None,
+            glyph: None,
+            value_text: None,
+            show_chevron: true,
+            selected: false,
+            inset: false,
+            destructive: false,
+        }
+    }
+
+    pub const fn subtitle(mut self, subtitle: &'a str) -> Self {
+        self.subtitle = Some(subtitle);
+        self
+    }
+
+    pub const fn glyph(mut self, glyph: HacGlyph) -> Self {
+        self.glyph = Some(glyph);
+        self
+    }
+
+    pub const fn value_text(mut self, value: &'a str) -> Self {
+        self.value_text = Some(value);
+        self
+    }
+
+    pub const fn show_chevron(mut self, show: bool) -> Self {
+        self.show_chevron = show;
+        self
+    }
+
+    pub const fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub const fn inset(mut self, inset: bool) -> Self {
+        self.inset = inset;
+        self
+    }
+
+    pub const fn destructive(mut self, destructive: bool) -> Self {
+        self.destructive = destructive;
+        self
+    }
+}
+
+fn build_setting_row_shell(
+    theme: &HacTheme,
+    spec: &PrismSettingRowSpec<'_>,
+    clickable: bool,
+    trailing: Option<El>,
+) -> El {
+    let t = &theme.tokens;
+    let has_sub = spec.subtitle.is_some_and(|s| !s.trim().is_empty());
+    let (min_h, px, py, radius) = if spec.inset {
+        (44.0, 13.0, 8.0, 16.0)
+    } else {
+        (if has_sub { 58.0 } else { 54.0 }, 18.0, 10.0, 0.0)
+    };
+
+    let icon_color = if spec.destructive {
+        t.red
+    } else if spec.selected {
+        t.primary
+    } else {
+        t.text_muted
+    };
+    let title_color = if spec.destructive {
+        t.red
+    } else if spec.selected {
+        t.primary
+    } else {
+        t.text
+    };
+
+    let mut copy = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(spec.title.to_owned())
+            .font(if spec.selected {
+                theme.ty.row_title_medium
+            } else {
+                theme.ty.row_title
+            })
+            .color(title_color)
+            .truncate(),
+    );
+    if let Some(sub) = spec.subtitle.filter(|s| !s.trim().is_empty()) {
+        copy = copy.child(
+            text(sub.to_owned())
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .truncate(),
+        );
+    }
+
+    let mut left = row().grow(1.0).shrink().min_w(0.0).center_y().gap(14.0);
+    if let Some(g) = spec.glyph {
+        left = left.child(hac_icon(g, 19.0, icon_color, spec.selected));
+    }
+    left = left.child(copy);
+
+    let right = if let Some(tail) = trailing {
+        tail
+    } else {
+        let mut r = row().center_y().gap(6.0);
+        if let Some(val) = spec.value_text.filter(|s| !s.trim().is_empty()) {
+            r = r.child(
+                text(val.to_owned())
+                    .font(theme.ty.body)
+                    .color(if spec.selected {
+                        t.primary
+                    } else {
+                        t.text_muted
+                    })
+                    .single_line(),
+            );
+        }
+        if spec.show_chevron && clickable {
+            r = r.child(hac_icon(
+                HacGlyph::ChevronRight,
+                15.0,
+                if spec.selected {
+                    t.primary
+                } else {
+                    t.text_faint
+                },
+                false,
+            ));
+        }
+        r
+    };
+
+    let fill = if spec.selected {
+        t.primary_soft
+    } else {
+        Color::TRANSPARENT
+    };
+    let mut r = row()
+        .key(spec.key.to_owned())
+        .w_full()
+        .min_h(min_h)
+        .px(px)
+        .py(py)
+        .gap(14.0)
+        .center_y()
+        .justify_between()
+        .fill(fill)
+        .child(left)
+        .child(right);
+    if radius > 0.0 {
+        r = r.radius(radius).continuous_corners();
+    }
+    r
+}
+
+/// Interactive Electron `PrismSettingRow` (leading SVG glyph, title/subtitle, value text or
+/// custom trailing control, and crisp `HacGlyph::ChevronRight` indicator).
+pub fn prism_setting_row<M>(
+    theme: &HacTheme,
+    spec: &PrismSettingRowSpec<'_>,
+    trailing: Option<El>,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let hover = if spec.selected {
+        t.primary_soft
+    } else if theme.is_dark() {
+        Color::WHITE.alpha(0.035)
+    } else {
+        Color::srgb(0x1C1C1E).alpha(0.028)
+    };
+    build_setting_row_shell(theme, spec, true, trailing)
+        .role("button")
+        .label(spec.title.to_owned())
+        .a11y_selected(spec.selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(hover)
+        .press_fill(t.pressed)
+        .on_press(on_press)
+}
+
+/// Non-interactive `PrismSettingRow` (for rows whose trailing control owns interaction, or info rows).
+pub fn prism_setting_row_static(
+    theme: &HacTheme,
+    spec: &PrismSettingRowSpec<'_>,
+    trailing: Option<El>,
+) -> El {
+    build_setting_row_shell(theme, spec, false, trailing)
+}
+
+/// Authentic Electron/Apple `PrismSwitch` (`48 × 28pt` capsule track, `22 × 22pt` elevated white
+/// circular thumb — 100% pure CPU with zero `NeedsGpu`).
+pub fn prism_switch<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    checked: bool,
+    disabled: bool,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let track_fill = if checked {
+        if disabled {
+            t.primary.alpha(0.45)
+        } else {
+            t.primary
+        }
+    } else if disabled {
+        t.inset.alpha(0.55)
+    } else {
+        t.inset
+    };
+
+    let thumb = el()
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .fill(Color::WHITE)
+        .box_shadow(t.shadows.switch_thumb)
+        .a11y_hidden();
+
+    let mut track = row()
+        .key(key.into())
+        .role("switch")
+        .label(label.into())
+        .checked(checked)
+        .size(48.0, 28.0)
+        .padding(3.0)
+        .center_y()
+        .radius(t.radii.pill)
+        .fill(track_fill);
+
+    if checked {
+        track = track.justify_end();
+    } else {
+        track = track.justify_start();
+    }
+    track = track.child(thumb);
+
+    if disabled {
+        track.disabled(true)
+    } else {
+        track
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .on_press(on_press)
+    }
+}
+
+/// Full Electron `PrismSwitchRow`: leading optional SVG glyph + title/subtitle + [`prism_switch`].
+#[allow(clippy::too_many_arguments)]
+pub fn prism_switch_row<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    glyph: Option<HacGlyph>,
+    title: impl Into<String>,
+    subtitle: Option<&str>,
+    checked: bool,
+    disabled: bool,
+    on_toggle: impl IntoPressHandler<M> + Clone,
+) -> El {
+    let key_str = key.into();
+    let title_str = title.into();
+    let switch = prism_switch(
+        theme,
+        key_str.clone(),
+        title_str.clone(),
+        checked,
+        disabled,
+        on_toggle.clone(),
+    );
+    let mut spec = PrismSettingRowSpec::new(&key_str, &title_str).show_chevron(false);
+    if let Some(g) = glyph {
+        spec = spec.glyph(g);
+    }
+    if let Some(sub) = subtitle {
+        spec = spec.subtitle(sub);
+    }
+    let row_key = format!("{key_str}-row");
+    spec.key = &row_key;
+    if disabled {
+        prism_setting_row_static(theme, &spec, Some(switch))
+    } else {
+        prism_setting_row(theme, &spec, Some(switch), on_toggle)
+    }
+}
+
+/// 1:1 Electron/Android `HeroPowerCapsule` (`64 × 39pt` pill):
+/// - Running: luminous `conic_gradient` ring border around tinted inner capsule + filled `Stop` icon
+/// - Transitioning: soft primary ring + `Sync` vector icon
+/// - Stopped: vibrant solid primary capsule + filled `Play` icon
+///
+/// 100% pure CPU under `CpuFirst::Only` (uses `Kind::Radial` conic gradient + `Kind::Shadow`).
+pub fn hero_power_capsule<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    is_running: bool,
+    is_transitioning: bool,
+    label: impl Into<String>,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let key_str = key.into();
+    let label_str = label.into();
+
+    if is_running {
+        let p = t.primary;
+        let inner_bg = rune_kit::over(p.alpha(0.13), t.card);
+        let inner = el()
+            .w_full()
+            .h_full()
+            .radius(t.radii.pill)
+            .fill(inner_bg)
+            .center()
+            .child(hac_icon(HacGlyph::Stop, 16.0, p, true));
+
+        return el()
+            .key(key_str)
+            .role("button")
+            .label(label_str)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(64.0, 39.0)
+            .padding(2.0)
+            .radius(t.radii.pill)
+            .conic_gradient(
+                [0.5, 0.5],
+                0.7,
+                [
+                    (0.0, p.alpha(0.18)),
+                    (0.50, p.alpha(0.22)),
+                    (0.72, p.alpha(0.55)),
+                    (0.86, p.alpha(0.98)),
+                    (0.95, p.alpha(0.32)),
+                    (1.0, p.alpha(0.18)),
+                ],
+            )
+            .box_shadow(HacShadows::accent_glow(p, theme.is_dark()))
+            .hover_brightness(1.06)
+            .on_press(on_press)
+            .child(inner);
+    }
+
+    if is_transitioning {
+        return el()
+            .key(key_str)
+            .role("button")
+            .label(label_str)
+            .disabled(true)
+            .size(64.0, 39.0)
+            .radius(t.radii.pill)
+            .fill(t.primary.alpha(0.14))
+            .border(1.5, t.primary.alpha(0.28))
+            .center()
+            .child(hac_icon(HacGlyph::Sync, 16.0, t.primary, false));
+    }
+
+    el().key(key_str)
+        .role("button")
+        .label(label_str)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(64.0, 39.0)
+        .radius(t.radii.pill)
+        .fill(t.primary)
+        .hover_brightness(0.92)
+        .on_press(on_press)
+        .center()
+        .child(hac_icon(HacGlyph::Play, 17.0, t.on_primary, true))
+}
+
+/// Large Focus-style circular Hero Connect Orb with luminous concentric radial aura ring
+/// (for Focus Dashboard sanctuary — 100% pure CPU, zero `NeedsGpu`).
+#[allow(clippy::too_many_arguments)]
+pub fn hero_connect_orb<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    is_running: bool,
+    is_transitioning: bool,
+    size: f32,
+    label: impl Into<String>,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let outer = size.max(72.0);
+    let inner = (outer * 0.66).round();
+    let p = t.primary;
+
+    let aura_alpha = if is_running {
+        if theme.is_dark() { 0.28 } else { 0.20 }
+    } else if theme.is_dark() {
+        0.10
+    } else {
+        0.08
+    };
+
+    let core_fill = if is_running {
+        rune_kit::over(p.alpha(0.14), t.card)
+    } else if is_transitioning {
+        t.primary.alpha(0.16)
+    } else {
+        p
+    };
+    let core_icon = if is_transitioning {
+        hac_icon(HacGlyph::Sync, inner * 0.34, p, false)
+    } else if is_running {
+        hac_icon(HacGlyph::Stop, inner * 0.34, p, true)
+    } else {
+        hac_icon(HacGlyph::Play, inner * 0.36, t.on_primary, true)
+    };
+
+    let mut button = el()
+        .key(key.into())
+        .role("button")
+        .label(label.into())
+        .size(inner, inner)
+        .radius(inner * 0.5)
+        .fill(core_fill)
+        .border(
+            if is_running { 2.0 } else { 1.0 },
+            if is_running {
+                p.alpha(0.65)
+            } else {
+                p.alpha(0.25)
+            },
+        )
+        .center()
+        .child(core_icon);
+
+    if is_running {
+        button = button.box_shadow(HacShadows::accent_glow(p, theme.is_dark()));
+    }
+
+    if is_transitioning {
+        button = button.disabled(true);
+    } else {
+        button = button
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_brightness(if is_running { 1.06 } else { 0.92 })
+            .on_press(on_press);
+    }
+
+    el().size(outer, outer)
+        .radius(outer * 0.5)
+        .radial_gradient(
+            [0.5, 0.5],
+            outer * 0.5,
+            [
+                (0.0, p.alpha(aura_alpha)),
+                (0.68, p.alpha(aura_alpha * 0.42)),
+                (1.0, p.alpha(0.0)),
+            ],
+        )
+        .center()
+        .child(button)
+}
+
+/// Circular `34 × 34pt` icon button matching Electron `PrismTopIconButton` (for TitleBar actions,
+/// back navigation, toolbar quick triggers).
+pub fn prism_top_icon_button<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    glyph: HacGlyph,
+    label: impl Into<String>,
+    active: bool,
+    disabled: bool,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let bg = if active { t.primary_soft } else { t.card };
+    let border = if active {
+        t.primary.alpha(0.22)
+    } else {
+        t.card_border
+    };
+    let fg = if active { t.primary } else { t.text_muted };
+
+    let mut btn = el()
+        .key(key.into())
+        .role("button")
+        .label(label.into())
+        .a11y_selected(active)
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .fill(bg)
+        .border(1.0, border)
+        .center()
+        .child(hac_icon(glyph, 16.0, fg, active));
+
+    if disabled {
+        btn = btn.disabled(true).opacity(0.45);
+    } else {
+        btn = btn
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(if active {
+                t.primary.alpha(0.18)
+            } else {
+                t.hover
+            })
+            .press_fill(t.pressed)
+            .on_press(on_press);
+    }
+    btn
+}
+
+/// Authentic Electron `PrismPillButton` with optional leading [`HacGlyph`], semantic variants
+/// (`Primary`, `Secondary`, `Danger`, `Ghost`), and `Sm` / `Md` / `Lg` sizing.
+#[allow(clippy::too_many_arguments)]
+pub fn prism_pill_button<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: Option<HacGlyph>,
+    variant: PrismButtonVariant,
+    size: PrismButtonSize,
+    disabled: bool,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let label_str = label.into();
+
+    let (bg, fg, border) = match variant {
+        PrismButtonVariant::Primary => (t.primary, t.on_primary, None),
+        PrismButtonVariant::Secondary => (t.card, t.text, Some(t.card_border)),
+        PrismButtonVariant::Danger => (t.red_soft, t.red, None),
+        PrismButtonVariant::Ghost => (t.block, t.text_muted, None),
+    };
+
+    let (h, px, font) = match size {
+        PrismButtonSize::Sm => (34.0, 14.0, theme.ty.caption_medium),
+        PrismButtonSize::Md => (38.0, 16.0, theme.ty.body_medium),
+        PrismButtonSize::Lg => (44.0, 20.0, theme.ty.row_title_medium),
+    };
+
+    let mut btn = row()
+        .key(key.into())
+        .role("button")
+        .label(label_str.clone())
+        .h(h)
+        .px(px)
+        .gap(6.0)
+        .center()
+        .radius(t.radii.pill)
+        .fill(bg);
+
+    if let Some(b) = border {
+        btn = btn.border(1.0, b);
+    }
+    if let Some(g) = glyph {
+        btn = btn.child(hac_icon(
+            g,
+            15.0,
+            fg,
+            matches!(variant, PrismButtonVariant::Primary),
+        ));
+    }
+    btn = btn.child(text(label_str).font(font).color(fg).single_line());
+
+    if disabled {
+        btn.disabled(true).opacity(0.45)
+    } else {
+        let mut interactive = btn.focusable(true).cursor(Cursor::Pointer);
+        interactive = match variant {
+            PrismButtonVariant::Primary => interactive.hover_brightness(0.92),
+            _ => interactive.hover_fill(t.hover).press_fill(t.pressed),
+        };
+        interactive.on_press(on_press)
+    }
+}
+
+/// Option descriptor for [`prism_segmented_control`].
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentOption<'a> {
+    pub label: &'a str,
+    pub glyph: Option<HacGlyph>,
+}
+
+impl<'a> SegmentOption<'a> {
+    pub const fn new(label: &'a str) -> Self {
+        Self { label, glyph: None }
+    }
+
+    pub const fn with_glyph(label: &'a str, glyph: HacGlyph) -> Self {
+        Self {
+            label,
+            glyph: Some(glyph),
+        }
+    }
+}
+
+/// Authentic Electron/Apple pill `PrismSegmentedControl`: `15pt` continuous-corner `--hb-block`
+/// track holding equal-width segments with elevated `12pt` `--hb-card` active pill & soft shadow.
+pub fn prism_segmented_control<S: 'static>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    options: &[SegmentOption<'_>],
+    selected: usize,
+    full_width: bool,
+    on_select: impl Fn(&mut S, usize) + Clone + 'static,
+) -> El {
+    let t = &theme.tokens;
+    let key_str = key.into();
+    let mut track = row()
+        .key(key_str.clone())
+        .role("tablist")
+        .padding(3.0)
+        .gap(2.0)
+        .radius(15.0)
+        .continuous_corners()
+        .fill(t.block);
+
+    if full_width {
+        track = track.w_full();
+    }
+
+    for (idx, opt) in options.iter().enumerate() {
+        let active = idx == selected;
+        let cb = on_select.clone();
+        let fg = if active { t.primary } else { t.text_muted };
+
+        let mut seg = row()
+            .key(format!("{key_str}-{idx}"))
+            .role("tab")
+            .label(opt.label.to_owned())
+            .a11y_selected(active)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(10.0)
+            .py(7.0)
+            .gap(6.0)
+            .center()
+            .radius(12.0)
+            .continuous_corners()
+            .on_press(move |s: &mut S| cb(s, idx));
+
+        if full_width {
+            seg = seg.grow(1.0).shrink().min_w(0.0);
+        }
+
+        if active {
+            seg = seg
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .box_shadow(t.shadows.segment_thumb);
+        } else {
+            seg = seg.fill(Color::TRANSPARENT).hover_fill(t.hover);
+        }
+
+        if let Some(g) = opt.glyph {
+            seg = seg.child(hac_icon(g, 14.0, fg, active));
+        }
+        seg = seg.child(
+            text(opt.label.to_owned())
+                .font(if active {
+                    theme.ty.caption_medium
+                } else {
+                    theme.ty.caption
+                })
+                .color(fg)
+                .single_line(),
+        );
+        track = track.child(seg);
+    }
+
+    track
+}
+
+/// Clean Tools Hub card with tinted icon well, title/subtitle, optional right value pill,
+/// and `HacGlyph::ChevronRight` indicator.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_hub_card<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    glyph: HacGlyph,
+    title: impl Into<String>,
+    subtitle: Option<&str>,
+    value_badge: Option<&str>,
+    selected: bool,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let title_str = title.into();
+
+    let icon_well = el()
+        .size(38.0, 38.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(if selected { t.primary_soft } else { t.block })
+        .center()
+        .child(hac_icon(
+            glyph,
+            19.0,
+            if selected { t.primary } else { t.text_muted },
+            selected,
+        ))
+        .a11y_hidden();
+
+    let mut copy = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(title_str.clone())
+            .font(if selected {
+                theme.ty.row_title_medium
+            } else {
+                theme.ty.row_title
+            })
+            .color(if selected { t.primary } else { t.text })
+            .truncate(),
+    );
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        copy = copy.child(
+            text(sub.to_owned())
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .truncate(),
+        );
+    }
+
+    let mut tail = row().center_y().gap(8.0);
+    if let Some(val) = value_badge.filter(|s| !s.trim().is_empty()) {
+        tail = tail.child(tiny_tag_pill(theme, val, selected.then_some(t.primary)));
+    }
+    tail = tail.child(hac_icon(
+        HacGlyph::ChevronRight,
+        15.0,
+        if selected { t.primary } else { t.text_faint },
+        false,
+    ));
+
+    row()
+        .key(key.into())
+        .role("button")
+        .label(title_str)
+        .a11y_selected(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .padding(14.0)
+        .gap(12.0)
+        .center_y()
+        .radius(t.radii.card)
+        .continuous_corners()
+        .fill(if selected { t.primary_soft } else { t.card })
+        .border(
+            if selected { 1.4 } else { 1.0 },
+            if selected {
+                t.primary_border
+            } else {
+                t.card_border
+            },
+        )
+        .hover_fill(if selected { t.primary_soft } else { t.hover })
+        .on_press(on_press)
+        .child(icon_well)
+        .child(copy)
+        .child(tail)
+}
+
+/// 1:1 Electron/Android `ProfileTrafficBar`: solid quota ratio bar OR Silk-Aurora horizontal
+/// linear gradient ribbon for unlimited subscription plans (`CpuFirst::Only` safe).
+pub fn profile_traffic_bar(theme: &HacTheme, has_quota: bool, ratio: f32, active: bool) -> El {
+    let t = &theme.tokens;
+    if has_quota {
+        return progress_bar(theme, ratio, active);
+    }
+
+    let base = if active {
+        t.primary
+    } else {
+        Color::srgb(0x8E929E)
+    };
+    let stops = if active {
+        [
+            (0.0, base.alpha(0.14)),
+            (0.28, base.alpha(0.52)),
+            (0.50, base.alpha(0.85)),
+            (0.72, base.alpha(0.52)),
+            (1.0, base.alpha(0.14)),
+        ]
+    } else {
+        [
+            (0.0, base.alpha(0.25)),
+            (0.28, base.alpha(0.58)),
+            (0.50, base.alpha(0.82)),
+            (0.72, base.alpha(0.58)),
+            (1.0, base.alpha(0.25)),
+        ]
+    };
+
+    el().w_full()
+        .h(7.0)
+        .radius(t.radii.pill)
+        .fill(t.inset)
+        .child(
+            el().w_full()
+                .h_full()
+                .radius(t.radii.pill)
+                .linear_gradient(FRAC_PI_2, stops),
+        )
+        .a11y_hidden()
+}
+
+/// 1:1 Electron/Android `ThemeModePreviewTile` (Light / Dark / Split-System preview tile).
+#[allow(clippy::too_many_arguments)]
+pub fn theme_mode_preview_tile<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    mode: ThemeAppearance,
+    label: impl Into<String>,
+    pure_black: bool,
+    selected: bool,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let label_str = label.into();
+
+    let half = |dark: bool| {
+        let bg = if !dark {
+            Color::srgb(0xE5E7EE)
+        } else if pure_black {
+            Color::BLACK
+        } else {
+            Color::srgb(0x0A0A0B)
+        };
+        let card = if !dark {
+            Color::WHITE
+        } else if pure_black {
+            Color::srgb(0x1A1A1A)
+        } else {
+            Color::srgb(0x1C1C1E)
+        };
+
+        col()
+            .grow(1.0)
+            .h_full()
+            .padding(8.0)
+            .justify_between()
+            .fill(bg)
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .h(14.0)
+                            .px(5.0)
+                            .radius(5.0)
+                            .fill(card)
+                            .center_y()
+                            .justify_end()
+                            .child(el().size(7.0, 7.0).radius(3.5).fill(t.primary)),
+                    )
+                    .child(el().w_frac(0.75).h(9.0).radius(4.0).fill(card)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .h(10.0)
+                    .padding(2.0)
+                    .radius(5.0)
+                    .fill(card)
+                    .center_y()
+                    .child(
+                        el().w_frac(0.36)
+                            .h_full()
+                            .radius(3.0)
+                            .fill(t.primary.alpha(0.30)),
+                    ),
+            )
+    };
+
+    let preview = match mode {
+        ThemeAppearance::Light => row().w_full().h(68.0).child(half(false)),
+        ThemeAppearance::Dark | ThemeAppearance::Oled => row().w_full().h(68.0).child(half(true)),
+        ThemeAppearance::System => row().w_full().h(68.0).child(half(false)).child(half(true)),
+    };
+
+    col()
+        .key(key.into())
+        .role("radio")
+        .label(label_str.clone())
+        .a11y_selected(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .shrink()
+        .min_w(88.0)
+        .gap(7.0)
+        .items_center()
+        .on_press(on_press)
+        .child(
+            preview
+                .radius(16.0)
+                .continuous_corners()
+                .clip_rounded(16.0)
+                .border(
+                    if selected { 2.2 } else { 1.0 },
+                    if selected { t.primary } else { t.card_border },
+                )
+                .a11y_hidden(),
+        )
+        .child(
+            text(label_str)
+                .font(if selected {
+                    theme.ty.caption_medium
+                } else {
+                    theme.ty.caption
+                })
+                .color(if selected { t.primary } else { t.text_muted })
+                .single_line(),
+        )
+}
+
+/// 1:1 Electron/Android `FlClashColorSwatch` (`44 × 44pt` selection ring + `32 × 32pt` dot +
+/// crisp white `HacGlyph::Check` SVG icon when selected).
+pub fn color_swatch_button<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    palette: PaletteId,
+    selected: bool,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let spec = palette.spec();
+    let dot_color = spec.primary(theme.is_dark());
+    let check_ink = spec.on_primary(theme.is_dark());
+
+    let mut dot = el().size(32.0, 32.0).radius(16.0).fill(dot_color).center();
+    if selected {
+        dot = dot.child(hac_icon(HacGlyph::Check, 15.0, check_ink, false));
+    }
+
+    el().key(key.into())
+        .role("radio")
+        .label(spec.name.to_owned())
+        .a11y_selected(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(44.0, 44.0)
+        .radius(22.0)
+        .border(
+            2.4,
+            if selected {
+                dot_color
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(dot_color.alpha(0.10))
+        .center()
+        .on_press(on_press)
+        .child(dot)
 }
 
 /// Settings toggle row pairing title + optional subtitle with a `rune_kit::Switch`.
@@ -257,14 +1375,14 @@ pub fn setting_toggle_row<S: 'static>(
 
     let mut copy = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         text(title.clone())
-            .font(theme.kit.ty.ui)
+            .font(theme.ty.row_title)
             .color(if disabled { t.text_faint } else { t.text })
             .single_line(),
     );
     if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
         copy = copy.child(
             text(sub.to_owned())
-                .font(theme.kit.ty.small)
+                .font(theme.ty.caption)
                 .color(t.text_muted)
                 .wrap()
                 .w_full(),
@@ -286,9 +1404,9 @@ pub fn setting_toggle_row<S: 'static>(
     row()
         .key(format!("{key}-row"))
         .w_full()
-        .min_h(44.0)
-        .px(12.0)
-        .py(8.0)
+        .min_h(52.0)
+        .px(16.0)
+        .py(10.0)
         .gap(12.0)
         .center_y()
         .justify_between()
@@ -316,14 +1434,14 @@ pub fn setting_select_row<S: 'static>(
 
     let mut copy = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         text(title.clone())
-            .font(theme.kit.ty.ui)
+            .font(theme.ty.row_title)
             .color(t.text)
             .single_line(),
     );
     if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
         copy = copy.child(
             text(sub.to_owned())
-                .font(theme.kit.ty.small)
+                .font(theme.ty.caption)
                 .color(t.text_muted)
                 .wrap()
                 .w_full(),
@@ -343,9 +1461,9 @@ pub fn setting_select_row<S: 'static>(
     row()
         .key(format!("{key}-row"))
         .w_full()
-        .min_h(44.0)
-        .px(12.0)
-        .py(8.0)
+        .min_h(52.0)
+        .px(16.0)
+        .py(10.0)
         .gap(12.0)
         .center_y()
         .justify_between()
@@ -377,23 +1495,20 @@ pub fn empty_state(
     let t = &theme.tokens;
     let mut body = col()
         .w_full()
-        .py(36.0)
+        .py(40.0)
         .px(24.0)
         .center()
         .gap(8.0)
-        .radius(t.radii.card)
+        .radius(t.radii.card_lg)
+        .continuous_corners()
         .fill(t.card)
         .border(1.0, t.card_border)
         .child(
             text(title.into())
-                .font(theme.kit.ty.body_medium)
+                .font(theme.ty.row_title_medium)
                 .color(t.text),
         )
-        .child(
-            text(hint.into())
-                .font(theme.kit.ty.small)
-                .color(t.text_muted),
-        );
+        .child(text(hint.into()).font(theme.ty.caption).color(t.text_muted));
     if let Some(btn) = action {
         body = body.child(el().mt(6.0).child(btn));
     }
@@ -485,8 +1600,11 @@ pub fn toast_banner<S: 'static>(
     toast.build(&theme.kit)
 }
 
-/// Sidebar navigation row supporting expanded and icon-rail collapsed modes, active accent pill,
-/// and optional right-aligned count/status badge.
+/// Legacy sidebar navigation row supporting expanded and icon-rail collapsed modes, active accent
+/// pill, and optional right-aligned count/status badge.
+///
+/// New Phase UI-2 screens should prefer [`crate::chrome::prism_sidebar`] which uses vector
+/// [`HacGlyph`] icons.
 #[allow(clippy::too_many_arguments)]
 pub fn sidebar_nav_item<M>(
     theme: &HacTheme,
@@ -518,7 +1636,7 @@ pub fn sidebar_nav_item<M>(
         })
         .child(
             text(glyph_label.to_owned())
-                .font(theme.kit.ty.small_medium)
+                .font(theme.ty.micro)
                 .color(fg)
                 .single_line(),
         )
@@ -532,11 +1650,12 @@ pub fn sidebar_nav_item<M>(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .h(36.0)
-        .px(if collapsed { 6.0 } else { 10.0 })
-        .gap(10.0)
+        .h(40.0)
+        .px(if collapsed { 6.0 } else { 12.0 })
+        .gap(12.0)
         .center_y()
-        .radius(t.radii.control)
+        .radius(14.0)
+        .continuous_corners()
         .fill(fill)
         .hover_fill(if selected { t.primary_soft } else { t.hover })
         .on_press(on_press);
@@ -547,11 +1666,11 @@ pub fn sidebar_nav_item<M>(
         item = item.child(glyph).child(
             text(label_str)
                 .font(if selected {
-                    theme.kit.ty.ui_medium
+                    theme.ty.nav_active
                 } else {
-                    theme.kit.ty.ui
+                    theme.ty.nav
                 })
-                .color(if selected { t.primary } else { t.text })
+                .color(if selected { t.primary } else { t.text_muted })
                 .single_line()
                 .grow(1.0)
                 .shrink(),
@@ -564,7 +1683,7 @@ pub fn sidebar_nav_item<M>(
                     .fill(if selected { t.primary } else { t.block })
                     .child(
                         text(badge_text.to_owned())
-                            .font(theme.kit.ty.small_medium)
+                            .font(theme.ty.badge)
                             .color(if selected { t.on_primary } else { t.text_muted })
                             .single_line(),
                     ),
@@ -595,10 +1714,10 @@ pub fn latency_pill<M>(
         .key(key.into())
         .px(8.0)
         .py(3.0)
-        .radius(t.radii.badge)
+        .radius(9.0)
         .center_y()
         .fill(bg)
-        .child(text(label).font(theme.kit.ty.mono).color(fg).single_line());
+        .child(text(label).font(theme.ty.mono_sm).color(fg).single_line());
 
     if let Some(handler) = on_press {
         pill = pill
@@ -619,10 +1738,10 @@ pub fn latency_pill_static(theme: &HacTheme, latency_ms: i64, timeout_label: &st
     row()
         .px(8.0)
         .py(3.0)
-        .radius(t.radii.badge)
+        .radius(9.0)
         .center_y()
         .fill(bg)
-        .child(text(label).font(theme.kit.ty.mono).color(fg).single_line())
+        .child(text(label).font(theme.ty.mono_sm).color(fg).single_line())
 }
 
 /// Compact proxy protocol tag (`VLESS`, `HY2`, `SS`, `WG`, etc.).
@@ -630,83 +1749,36 @@ pub fn protocol_tag(theme: &HacTheme, protocol: &str) -> El {
     let t = &theme.tokens;
     row()
         .px(7.0)
-        .py(2.5)
+        .py(3.0)
         .radius(t.radii.badge)
         .center_y()
         .fill(t.block)
         .child(
             text(protocol_short_tag(protocol))
-                .font(theme.kit.ty.small_medium)
+                .font(theme.ty.badge)
                 .color(t.text_muted)
                 .single_line(),
         )
 }
 
-/// Returns authentic primary/secondary flag accent bands `[top, bottom]` for common regions so
-/// [`flag_badge`] renders crisply across Windows & Linux without relying on monochrome flag emojis.
-fn region_flag_stripes(code: [char; 2]) -> [u32; 2] {
-    match code {
-        ['C', 'N'] => [0xDE2910, 0xFFDE00],
-        ['H', 'K'] => [0xDE2910, 0xFFFFFF],
-        ['T', 'W'] => [0x000095, 0xFE0000],
-        ['J', 'P'] => [0xFFFFFF, 0xBC002D],
-        ['K', 'R'] => [0x0047A0, 0xCD2E3A],
-        ['S', 'G'] => [0xEF3340, 0xFFFFFF],
-        ['U', 'S'] => [0x3C3B6E, 0xB22234],
-        ['G', 'B'] => [0x012169, 0xC8102E],
-        ['D', 'E'] => [0xDD0000, 0xFFCE00],
-        ['F', 'R'] => [0x002395, 0xED2939],
-        ['N', 'L'] => [0xAE1C28, 0x21468B],
-        ['C', 'A'] => [0xFF0000, 0xFFFFFF],
-        ['A', 'U'] => [0x00008B, 0xFF0000],
-        ['R', 'U'] => [0x0039A6, 0xD52B1E],
-        ['I', 'N'] => [0xFF9933, 0x138808],
-        ['T', 'R'] => [0xE30A17, 0xFFFFFF],
-        ['B', 'R'] => [0x009C3B, 0xFFDF00],
-        ['C', 'H'] => [0xFF0000, 0xFFFFFF],
-        ['S', 'E'] => [0x006AA7, 0xFECC00],
-        ['P', 'L'] => [0xFFFFFF, 0xDC143C],
-        ['I', 'T'] => [0x009246, 0xCE2B37],
-        ['E', 'S'] => [0xAA151B, 0xF1BF00],
-        ['V', 'N'] => [0xDA251D, 0xFFFF00],
-        ['T', 'H'] => [0x2D2A4A, 0xA51931],
-        ['M', 'Y'] => [0x010066, 0xCC0001],
-        ['P', 'H'] => [0x0038A8, 0xCE1126],
-        ['I', 'D'] => [0xCE1126, 0xFFFFFF],
-        ['A', 'E'] => [0x00732F, 0xFF0000],
-        ['Z', 'A'] => [0x007749, 0xFFB81C],
-        _ => [0x636366, 0x8E8E93],
-    }
-}
-
-/// Crisp vector-accented country/region badge (`HK`, `JP`, `US`, `SG`, …) that never degrades
-/// into monochrome two-letter emoji glyphs on Windows.
+/// Crisp vector-flag country/region badge (`HK`, `JP`, `US`, `SG`, …) embedding a real
+/// multi-color SVG [`country_flag_svg`] (never monochrome flag emojis or crude 2-stripe blocks).
 pub fn flag_badge(theme: &HacTheme, country_code: &str) -> El {
     let t = &theme.tokens;
     let code_text = format_country_code(country_code);
-    let stripes = normalize_country_code(country_code)
-        .map(region_flag_stripes)
-        .unwrap_or([0x636366, 0x8E8E93]);
-
-    let swatch = col()
-        .size(12.0, 9.0)
-        .radius(2.0)
-        .border(0.5, t.card_border)
-        .child(el().w_full().h(4.5).fill(Color::srgb(stripes[0])))
-        .child(el().w_full().h(4.5).fill(Color::srgb(stripes[1])))
-        .a11y_hidden();
+    let flag = country_flag_svg(theme, country_code, 18.0, 12.0);
 
     row()
         .px(7.0)
         .py(3.0)
-        .gap(5.0)
+        .gap(6.0)
         .radius(t.radii.badge)
         .center_y()
         .fill(t.block)
-        .child(swatch)
+        .child(flag)
         .child(
             text(code_text)
-                .font(theme.kit.ty.mono)
+                .font(theme.ty.mono_sm)
                 .color(t.text)
                 .single_line(),
         )

@@ -17,9 +17,11 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 # Pinned to anomalyco/opencode v2.6.4 verified rev.
-# Lean feature set: omits unused layer-effects (rune-render-fx + effects shader blobs),
-# svg/svg-raster, ico, rune-json, and native-file-dialog while keeping cpu-boot (`CpuFirst::Only`),
-# desktop-shell (tray, single-instance, power events), a11y, virtual-list, and Wayland/X11.
+# Lean feature set: enables pure-vector `svg` + `icons` (pure-Rust `rune-svg` for HacGlyph,
+# country flags, panoramic landmarks, and brand emblems) while omitting `svg-raster`,
+# `layer-effects` (effects shader blobs), `ico`, `rune-json`, and `native-file-dialog`.
+# Keeps `cpu-boot` (`CpuFirst::Only`), `desktop-shell` (tray, single-instance, power events),
+# a11y, virtual-list, and Wayland/X11.
 rune = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false, features = [
     "a11y-tree",
     "accessibility",
@@ -32,6 +34,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a
     "partial-damage",
     "png",
     "retained-paint",
+    "svg",
     "text-edit",
     "text-full",
     "text-selection",

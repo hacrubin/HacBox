@@ -10,27 +10,25 @@ use rune::{Cx, El};
 
 use crate::app_state::{HacAppState, NavPage};
 
-/// Routes the active `NavPage` to its page builder function.
+/// Routes the active `NavPage` to its page builder function (handling the Tools
+/// `PrismSplitWorkspace` cleanly while keeping all `core_pages::view_*` contracts intact).
 pub fn view_active_page(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
     cx: &mut Cx<HacAppState>,
     layer: &mut Vec<El>,
+    stage_width: f32,
 ) -> El {
+    if state.page.is_tool_hub_member() {
+        return tool_pages::view_tools_workspace(state, theme, s, cx, layer, stage_width);
+    }
     match state.page {
         NavPage::Dashboard => core_pages::view_dashboard(state, theme, s, cx, layer),
         NavPage::Proxies => core_pages::view_proxies(state, theme, s, cx, layer),
         NavPage::PolicyGroups => core_pages::view_policy_groups(state, theme, s, cx, layer),
         NavPage::Profiles => core_pages::view_profiles(state, theme, s, cx, layer),
-        NavPage::Routing => core_pages::view_routing(state, theme, s, cx, layer),
-        NavPage::AppProxy => core_pages::view_app_proxy(state, theme, s, cx, layer),
-        NavPage::TrafficStats => tool_pages::view_traffic_stats(state, theme, s, cx, layer),
-        NavPage::Connections => tool_pages::view_connections(state, theme, s, cx, layer),
-        NavPage::Logs => tool_pages::view_logs(state, theme, s, cx, layer),
-        NavPage::Tailscale => tool_pages::view_tailscale(state, theme, s, cx, layer),
-        NavPage::CloudSync => tool_pages::view_cloud_sync(state, theme, s, cx, layer),
         NavPage::Settings => tool_pages::view_settings(state, theme, s, cx, layer),
-        NavPage::Updates => tool_pages::view_updates(state, theme, s, cx, layer),
+        _ => tool_pages::view_tools_workspace(state, theme, s, cx, layer, stage_width),
     }
 }

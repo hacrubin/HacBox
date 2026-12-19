@@ -1,17 +1,68 @@
-//! Tailscale overlay networking & Cloud Sync (WebDAV / Gist) screens.
+//! Tailscale overlay networking & Cloud Sync (WebDAV / Gist) screens
+//! (1:1 Electron Prism detail workspace views).
 
 use hacbox_core_client::TailscaleConfig;
 use hacbox_ui::{
-    AlertTone, HacTheme, StatusTone, TableColumnSpec, TextFieldSpec, UiStrings, action_bar,
-    empty_state, format_bytes, format_timestamp_datetime, hairline_divider, inline_alert_banner,
-    key_value_row, labeled_password_input, labeled_text_input, page_header, pill_button,
-    prism_card, section_title, segmented_control, setting_toggle_row, status_badge,
+    AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, SegmentOption, StatusTone,
+    TableColumnSpec, TextFieldSpec, UiStrings, empty_state, format_bytes,
+    format_timestamp_datetime, hac_icon, hairline_divider, hairline_divider_inset,
+    inline_alert_banner, key_value_row, labeled_password_input, labeled_text_input, prism_card,
+    prism_group_label, prism_grouped_card, prism_pill_button, prism_segmented_control,
+    prism_switch_row, prism_toolbar, prism_top_icon_button, section_header_icon, status_badge,
     table_data_row_static, table_header_row,
 };
-use rune::{Cx, El, ScrollSpec, Tx, col, row, text};
+use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app_state::{ConfirmDialogState, HacAppState};
 use crate::commands::AppCommand;
+
+fn service_detail_header(
+    theme: &HacTheme,
+    glyph: HacGlyph,
+    title: &str,
+    subtitle: Option<&str>,
+    actions: Vec<El>,
+) -> El {
+    let t = &theme.tokens;
+    let mut copy = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(title.to_owned())
+            .font(theme.ty.dialog_title)
+            .color(t.text)
+            .single_line(),
+    );
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        copy = copy.child(
+            text(sub.to_owned())
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .single_line(),
+        );
+    }
+
+    let mut hdr = row().w_full().center_y().justify_between().gap(12.0).child(
+        row()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .gap(10.0)
+            .child(
+                el().size(32.0, 32.0)
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(t.primary_soft)
+                    .center()
+                    .child(hac_icon(glyph, 16.0, t.primary, true))
+                    .a11y_hidden(),
+            )
+            .child(copy),
+    );
+
+    if !actions.is_empty() {
+        hdr = hdr.child(row().center_y().gap(8.0).children(actions));
+    }
+    hdr
+}
 
 fn tailscale_status_label_and_tone(
     backend_state: &str,
@@ -70,24 +121,29 @@ pub fn view_tailscale(
     let logout_desc = s.tailscale_title.to_owned();
     let confirm_lbl = s.confirm.to_owned();
 
-    let header = page_header(
+    let header = service_detail_header(
         theme,
+        HacGlyph::Tailscale,
         s.tailscale_title,
         Some(status_label),
         vec![
-            pill_button(
+            prism_pill_button(
                 theme,
                 "ts-refresh",
                 s.refresh,
-                false,
+                Some(HacGlyph::Sync),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
                 false,
                 |st: &mut HacAppState| st.dispatch(AppCommand::RefreshTailscale),
             ),
-            pill_button(
+            prism_pill_button(
                 theme,
                 "ts-logout-btn",
                 s.tailscale_sign_out_btn,
-                false,
+                Some(HacGlyph::Logout),
+                PrismButtonVariant::Danger,
+                PrismButtonSize::Sm,
                 !ts_status.running && ts_status.self_peer.is_none(),
                 move |st: &mut HacAppState| {
                     st.open_confirm(ConfirmDialogState {
@@ -102,11 +158,13 @@ pub fn view_tailscale(
         ],
     );
 
-    let enable_card = prism_card(
+    let enable_card = prism_grouped_card(
         theme,
-        vec![setting_toggle_row(
+        false,
+        vec![prism_switch_row(
             theme,
             "ts-enable-toggle",
+            Some(HacGlyph::Tailscale),
             s.tailscale_enable_label,
             ts_status.network_name.as_deref(),
             ts_enabled,
@@ -120,23 +178,25 @@ pub fn view_tailscale(
         )],
     );
 
-    let tabs = segmented_control(
+    let tabs = prism_segmented_control(
         theme,
         "ts-tab-seg",
-        &[s.tailscale_tab_status, s.tailscale_tab_settings],
+        &[
+            SegmentOption::with_glyph(s.tailscale_tab_status, HacGlyph::Monitor),
+            SegmentOption::with_glyph(s.tailscale_tab_settings, HacGlyph::Settings),
+        ],
         state.tools.ts_tab.min(1),
         false,
-        |st: &mut HacAppState, idx, _| st.tools.ts_tab = idx.min(1),
+        |st: &mut HacAppState, idx| st.tools.ts_tab = idx.min(1),
     );
 
     let mut content = col()
         .key("page-tailscale")
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .child(header)
         .child(enable_card)
-        .child(action_bar(
-            theme,
+        .child(prism_toolbar(
             vec![tabs],
             vec![status_badge(theme, status_label, status_tone)],
         ));
@@ -171,21 +231,25 @@ pub fn view_tailscale(
                     row()
                         .center_y()
                         .gap(8.0)
-                        .child(pill_button(
+                        .child(prism_pill_button(
                             theme,
                             "ts-open-login-url",
                             s.tailscale_open_browser_login,
-                            true,
+                            Some(HacGlyph::Link),
+                            PrismButtonVariant::Primary,
+                            PrismButtonSize::Sm,
                             false,
                             move |st: &mut HacAppState| {
                                 st.dispatch(AppCommand::OpenExternalUrl(open_url.clone()));
                             },
                         ))
-                        .child(pill_button(
+                        .child(prism_pill_button(
                             theme,
                             "ts-copy-login-url",
                             s.tailscale_copy_login_link,
-                            false,
+                            Some(HacGlyph::Copy),
+                            PrismButtonVariant::Secondary,
+                            PrismButtonSize::Sm,
                             false,
                             move |st: &mut HacAppState, tx: &mut Tx| {
                                 st.copy_text_with_toast(tx, copy_url.clone());
@@ -198,7 +262,12 @@ pub fn view_tailscale(
     }
 
     if state.tools.ts_tab == 0 {
-        let mut status_rows = vec![section_title(theme, s.tailscale_tab_status, None)];
+        let mut status_rows = vec![section_header_icon(
+            theme,
+            Some(HacGlyph::Info),
+            s.tailscale_tab_status,
+            None,
+        )];
         if let Some(self_peer) = &ts_status.self_peer {
             let self_ip = self_peer
                 .tailscale_ips
@@ -218,11 +287,13 @@ pub fn view_tailscale(
                 "Tailscale IP",
                 &self_ip,
                 true,
-                Some(pill_button(
+                Some(prism_pill_button(
                     theme,
                     "ts-copy-self-ip",
                     s.copy_ip,
-                    false,
+                    Some(HacGlyph::Copy),
+                    PrismButtonVariant::Ghost,
+                    PrismButtonSize::Sm,
                     false,
                     move |st: &mut HacAppState, tx: &mut Tx| {
                         st.copy_text_with_toast(tx, self_ip_copy.clone());
@@ -260,11 +331,13 @@ pub fn view_tailscale(
             exit_display,
             false,
             has_exit.then(|| {
-                pill_button(
+                prism_pill_button(
                     theme,
                     "ts-clear-exit-node",
                     s.tailscale_exit_node_none,
-                    false,
+                    Some(HacGlyph::Close),
+                    PrismButtonVariant::Ghost,
+                    PrismButtonSize::Sm,
                     false,
                     |st: &mut HacAppState| {
                         st.dispatch(AppCommand::TailscaleSetExitNode {
@@ -290,11 +363,11 @@ pub fn view_tailscale(
             );
         } else {
             let cols = [
-                TableColumnSpec::flex("Device", 1.5),
-                TableColumnSpec::fixed("IP", 126.0),
-                TableColumnSpec::fixed(s.tailscale_peer_os_label, 84.0),
-                TableColumnSpec::fixed("Status", 86.0),
-                TableColumnSpec::fixed("Ping", 104.0),
+                TableColumnSpec::flex(s.ts_col_device, 1.5),
+                TableColumnSpec::fixed("IP", 122.0),
+                TableColumnSpec::fixed(s.tailscale_peer_os_label, 80.0),
+                TableColumnSpec::fixed(s.ts_col_status, 86.0),
+                TableColumnSpec::fixed("Ping", 108.0),
                 TableColumnSpec::fixed_right(s.tailscale_exit_node_label, 120.0),
             ];
 
@@ -340,7 +413,7 @@ pub fn view_tailscale(
                     let is_active = peer.exit_node;
                     let stable_id = peer.stable_id.clone();
                     let exit_ip = peer_ip.clone();
-                    pill_button(
+                    prism_pill_button(
                         theme,
                         format!("ts-peer-exit-{idx}"),
                         if is_active {
@@ -348,7 +421,13 @@ pub fn view_tailscale(
                         } else {
                             s.tailscale_exit_node_label
                         },
-                        is_active,
+                        None,
+                        if is_active {
+                            PrismButtonVariant::Primary
+                        } else {
+                            PrismButtonVariant::Secondary
+                        },
+                        PrismButtonSize::Sm,
                         false,
                         move |st: &mut HacAppState| {
                             if is_active {
@@ -366,7 +445,7 @@ pub fn view_tailscale(
                     )
                 } else {
                     text("--")
-                        .font(theme.kit.ty.small)
+                        .font(theme.ty.caption)
                         .color(theme.tokens.text_faint)
                         .single_line()
                 };
@@ -377,31 +456,37 @@ pub fn view_tailscale(
                     &cols,
                     vec![
                         text(peer.host_name.clone())
-                            .font(theme.kit.ty.ui)
+                            .font(theme.ty.body_medium)
                             .color(theme.tokens.text)
-                            .single_line(),
+                            .truncate(),
                         text(peer_ip)
-                            .font(theme.kit.ty.mono)
+                            .font(theme.ty.mono_sm)
                             .color(theme.tokens.text_muted)
-                            .single_line(),
+                            .truncate(),
                         text(peer.os.clone().unwrap_or_else(|| "--".to_string()))
-                            .font(theme.kit.ty.small)
+                            .font(theme.ty.caption)
                             .color(theme.tokens.text_muted)
-                            .single_line(),
+                            .truncate(),
                         status_badge(
                             theme,
-                            if peer.online { "Online" } else { "Offline" },
+                            if peer.online {
+                                s.ts_status_online
+                            } else {
+                                s.ts_status_offline
+                            },
                             if peer.online {
                                 StatusTone::Success
                             } else {
                                 StatusTone::Neutral
                             },
                         ),
-                        pill_button(
+                        prism_pill_button(
                             theme,
                             format!("ts-peer-ping-{idx}"),
                             ping_label,
-                            false,
+                            Some(HacGlyph::Bolt),
+                            PrismButtonVariant::Ghost,
+                            PrismButtonSize::Sm,
                             ping_disabled,
                             move |st: &mut HacAppState| {
                                 st.dispatch(AppCommand::TailscalePing {
@@ -420,8 +505,9 @@ pub fn view_tailscale(
                 prism_card(
                     theme,
                     vec![
-                        section_title(
+                        section_header_icon(
                             theme,
+                            Some(HacGlyph::Monitor),
                             s.tailscale_devices_section,
                             Some(status_badge(
                                 theme,
@@ -441,6 +527,7 @@ pub fn view_tailscale(
         let auth_key_row = row()
             .w_full()
             .gap(8.0)
+            .center_y()
             .child(
                 col()
                     .grow(1.0)
@@ -456,15 +543,16 @@ pub fn view_tailscale(
                         |st: &mut HacAppState| &mut st.tools.ts_auth_key_edit,
                     )),
             )
-            .child(col().pt(20.0).child(pill_button(
+            .child(col().pt(20.0).child(prism_top_icon_button(
                 theme,
                 "ts-auth-key-reveal",
                 if state.tools.ts_auth_key_revealed {
-                    "Hide"
+                    HacGlyph::EyeOff
                 } else {
-                    "Show"
+                    HacGlyph::Eye
                 },
-                false,
+                "Toggle Auth Key Visibility",
+                state.tools.ts_auth_key_revealed,
                 false,
                 |st: &mut HacAppState| {
                     st.tools.ts_auth_key_revealed = !st.tools.ts_auth_key_revealed;
@@ -473,28 +561,32 @@ pub fn view_tailscale(
 
         let detour_row = row()
             .w_full()
-            .px(12.0)
-            .py(6.0)
+            .px(18.0)
+            .py(10.0)
             .center_y()
             .justify_between()
+            .gap(12.0)
             .child(
                 text(s.tailscale_detour_label)
-                    .font(theme.kit.ty.ui)
+                    .font(theme.ty.row_title)
                     .color(theme.tokens.text),
             )
-            .child(segmented_control(
+            .child(prism_segmented_control(
                 theme,
                 "ts-detour-seg",
-                &[s.tailscale_detour_direct, s.tailscale_detour_proxy],
+                &[
+                    SegmentOption::new(s.tailscale_detour_direct),
+                    SegmentOption::new(s.tailscale_detour_proxy),
+                ],
                 usize::from(state.tools.ts_detour_proxy),
                 false,
-                |st: &mut HacAppState, idx, _| st.tools.ts_detour_proxy = idx == 1,
+                |st: &mut HacAppState, idx| st.tools.ts_detour_proxy = idx == 1,
             ));
 
-        let settings_card = prism_card(
+        let form_card = prism_card(
             theme,
             vec![
-                section_title(theme, s.tailscale_tab_settings, None),
+                section_header_icon(theme, Some(HacGlyph::Key), s.tailscale_tab_settings, None),
                 labeled_text_input(
                     theme,
                     &TextFieldSpec::new("ts-hostname-input", s.tailscale_hostname_label)
@@ -512,57 +604,73 @@ pub fn view_tailscale(
                     |st: &mut HacAppState| &mut st.tools.ts_control_url_edit,
                 ),
                 auth_key_row,
-                hairline_divider(theme),
-                setting_toggle_row(
+            ],
+        );
+
+        let toggles_card = prism_grouped_card(
+            theme,
+            false,
+            vec![
+                prism_switch_row(
                     theme,
                     "ts-ephemeral-toggle",
+                    None,
                     s.tailscale_ephemeral_label,
                     None,
                     state.tools.ts_ephemeral,
                     false,
                     |st: &mut HacAppState| st.tools.ts_ephemeral = !st.tools.ts_ephemeral,
                 ),
-                setting_toggle_row(
+                hairline_divider_inset(theme, 18.0, 18.0),
+                prism_switch_row(
                     theme,
                     "ts-accept-routes-toggle",
+                    None,
                     s.tailscale_accept_routes_label,
                     None,
                     state.tools.ts_accept_routes,
                     false,
                     |st: &mut HacAppState| st.tools.ts_accept_routes = !st.tools.ts_accept_routes,
                 ),
-                setting_toggle_row(
+                hairline_divider_inset(theme, 18.0, 18.0),
+                prism_switch_row(
                     theme,
                     "ts-exit-lan-toggle",
+                    None,
                     s.tailscale_exit_lan_label,
                     None,
                     state.tools.ts_exit_lan,
                     false,
                     |st: &mut HacAppState| st.tools.ts_exit_lan = !st.tools.ts_exit_lan,
                 ),
+                hairline_divider_inset(theme, 18.0, 18.0),
                 detour_row,
-                hairline_divider(theme),
-                action_bar(
-                    theme,
-                    vec![],
-                    vec![pill_button(
-                        theme,
-                        "ts-save-settings-btn",
-                        s.tailscale_save_settings,
-                        true,
-                        false,
-                        |st: &mut HacAppState| {
-                            let enabled = st.settings.tailscale.as_ref().is_some_and(|t| t.enabled);
-                            let cfg = build_tailscale_config_from_ui(st, enabled);
-                            st.settings.tailscale = Some(cfg.clone());
-                            st.dispatch(AppCommand::TailscaleLogin { config: cfg });
-                        },
-                    )],
-                ),
             ],
         );
 
-        content = content.child(settings_card.key("ts-settings-card"));
+        let save_bar = prism_toolbar(
+            vec![],
+            vec![prism_pill_button(
+                theme,
+                "ts-save-settings-btn",
+                s.tailscale_save_settings,
+                Some(HacGlyph::Check),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Md,
+                false,
+                |st: &mut HacAppState| {
+                    let enabled = st.settings.tailscale.as_ref().is_some_and(|t| t.enabled);
+                    let cfg = build_tailscale_config_from_ui(st, enabled);
+                    st.settings.tailscale = Some(cfg.clone());
+                    st.dispatch(AppCommand::TailscaleLogin { config: cfg });
+                },
+            )],
+        );
+
+        content = content
+            .child(form_card.key("ts-settings-card"))
+            .child(toggles_card)
+            .child(save_bar);
     }
 
     content
@@ -630,27 +738,32 @@ pub fn view_cloud_sync(
     let restore_desc = format!("{} -> {}", s.cloud_sync_title, s.confirm);
     let confirm_lbl = s.confirm.to_owned();
 
-    let header = page_header(
+    let header = service_detail_header(
         theme,
+        HacGlyph::Cloud,
         s.cloud_sync_title,
         Some(&last_sync_display),
         vec![
-            pill_button(
+            prism_pill_button(
                 theme,
                 "sync-test",
                 s.cloud_sync_test_btn,
-                false,
+                Some(HacGlyph::Bolt),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
                 busy || !provider_active,
                 |st: &mut HacAppState| {
                     save_cloud_sync_settings(st);
                     st.dispatch(AppCommand::CloudSyncTest);
                 },
             ),
-            pill_button(
+            prism_pill_button(
                 theme,
                 "sync-inspect",
                 s.refresh,
-                false,
+                Some(HacGlyph::Sync),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
                 busy || !provider_active,
                 |st: &mut HacAppState| {
                     save_cloud_sync_settings(st);
@@ -660,26 +773,29 @@ pub fn view_cloud_sync(
         ],
     );
 
-    let sync_actions_bar = action_bar(
-        theme,
+    let sync_actions_bar = prism_toolbar(
         vec![],
         vec![
-            pill_button(
+            prism_pill_button(
                 theme,
                 "sync-upload",
                 s.cloud_sync_upload,
-                true,
+                Some(HacGlyph::ArrowUp),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Sm,
                 busy || !provider_active,
                 |st: &mut HacAppState| {
                     save_cloud_sync_settings(st);
                     st.dispatch(AppCommand::CloudSyncUpload);
                 },
             ),
-            pill_button(
+            prism_pill_button(
                 theme,
                 "sync-download",
                 s.cloud_sync_download,
-                false,
+                Some(HacGlyph::Download),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
                 busy || !provider_active,
                 move |st: &mut HacAppState| {
                     save_cloud_sync_settings(st);
@@ -695,13 +811,17 @@ pub fn view_cloud_sync(
         ],
     );
 
-    let provider_seg = segmented_control(
+    let provider_seg = prism_segmented_control(
         theme,
         "sync-provider-seg",
-        &[s.off_label, s.cloud_sync_webdav, s.cloud_sync_gist],
+        &[
+            SegmentOption::new(s.off_label),
+            SegmentOption::new(s.cloud_sync_webdav),
+            SegmentOption::new(s.cloud_sync_gist),
+        ],
         provider_idx,
-        false,
-        |st: &mut HacAppState, idx, _| {
+        true,
+        |st: &mut HacAppState, idx| {
             st.settings.sync_provider = match idx {
                 1 => "WEBDAV".to_string(),
                 2 => "GIST".to_string(),
@@ -718,8 +838,9 @@ pub fn view_cloud_sync(
     let provider_card = prism_card(
         theme,
         vec![
-            section_title(
+            section_header_icon(
                 theme,
+                Some(HacGlyph::Cloud),
                 s.cloud_sync_provider,
                 Some(status_badge(
                     theme,
@@ -754,7 +875,7 @@ pub fn view_cloud_sync(
     let mut page = col()
         .key("page-cloud-sync")
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .child(header)
         .child(provider_card);
 
@@ -763,6 +884,7 @@ pub fn view_cloud_sync(
         let pass_row = row()
             .w_full()
             .gap(8.0)
+            .center_y()
             .child(
                 col()
                     .grow(1.0)
@@ -784,15 +906,16 @@ pub fn view_cloud_sync(
                         |st: &mut HacAppState| &mut st.tools.sync_pass_edit,
                     )),
             )
-            .child(col().pt(20.0).child(pill_button(
+            .child(col().pt(20.0).child(prism_top_icon_button(
                 theme,
                 "sync-pass-reveal",
                 if state.tools.sync_pass_revealed {
-                    "Hide"
+                    HacGlyph::EyeOff
                 } else {
-                    "Show"
+                    HacGlyph::Eye
                 },
-                false,
+                "Toggle Password Visibility",
+                state.tools.sync_pass_revealed,
                 false,
                 |st: &mut HacAppState| {
                     st.tools.sync_pass_revealed = !st.tools.sync_pass_revealed;
@@ -802,6 +925,7 @@ pub fn view_cloud_sync(
         let enc_row = row()
             .w_full()
             .gap(8.0)
+            .center_y()
             .child(
                 col()
                     .grow(1.0)
@@ -817,15 +941,16 @@ pub fn view_cloud_sync(
                         |st: &mut HacAppState| &mut st.tools.sync_enc_pass_edit,
                     )),
             )
-            .child(col().pt(20.0).child(pill_button(
+            .child(col().pt(20.0).child(prism_top_icon_button(
                 theme,
                 "sync-enc-reveal",
                 if state.tools.sync_enc_revealed {
-                    "Hide"
+                    HacGlyph::EyeOff
                 } else {
-                    "Show"
+                    HacGlyph::Eye
                 },
-                false,
+                "Toggle Encryption Key Visibility",
+                state.tools.sync_enc_revealed,
                 false,
                 |st: &mut HacAppState| {
                     st.tools.sync_enc_revealed = !st.tools.sync_enc_revealed;
@@ -833,8 +958,9 @@ pub fn view_cloud_sync(
             )));
 
         let mut form_fields = vec![
-            section_title(
+            section_header_icon(
                 theme,
+                Some(HacGlyph::Key),
                 if is_gist {
                     s.cloud_sync_gist
                 } else {
@@ -877,20 +1003,21 @@ pub fn view_cloud_sync(
         form_fields.push(enc_row);
         form_fields.push(labeled_text_input(
             theme,
-            &TextFieldSpec::new("sync-file-input", "Backup Filename")
+            &TextFieldSpec::new("sync-file-input", s.cloud_backup_filename)
                 .placeholder("hacbox-backup.json")
                 .mono(),
             &state.tools.sync_file_edit,
             |st: &mut HacAppState| &mut st.tools.sync_file_edit,
         ));
-        form_fields.push(action_bar(
-            theme,
+        form_fields.push(prism_toolbar(
             vec![],
-            vec![pill_button(
+            vec![prism_pill_button(
                 theme,
                 "sync-save-btn",
                 s.save,
-                true,
+                Some(HacGlyph::Check),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Md,
                 busy,
                 |st: &mut HacAppState| save_cloud_sync_settings(st),
             )],
@@ -900,63 +1027,67 @@ pub fn view_cloud_sync(
     }
 
     if let Some(meta) = &state.cloud_remote_meta {
-        let meta_card = prism_card(
-            theme,
-            vec![
-                section_title(
-                    theme,
-                    "Remote Snapshot",
-                    Some(status_badge(
+        let meta_card = col()
+            .w_full()
+            .child(prism_group_label(theme, s.cloud_remote_snapshot))
+            .child(prism_card(
+                theme,
+                vec![
+                    section_header_icon(
                         theme,
-                        if meta.exists {
-                            s.cloud_sync_status_ok
-                        } else {
-                            s.cloud_sync_never
-                        },
-                        if meta.exists {
-                            StatusTone::Success
-                        } else {
-                            StatusTone::Neutral
-                        },
-                    )),
-                ),
-                key_value_row(
-                    theme,
-                    "Updated",
-                    format_timestamp_datetime(meta.updated_at_ms),
-                    true,
-                    None,
-                ),
-                key_value_row(
-                    theme,
-                    "Device / Platform",
-                    format!("{} ({})", meta.device_name, meta.platform),
-                    false,
-                    None,
-                ),
-                key_value_row(
-                    theme,
-                    "Contents",
-                    format!(
-                        "{} groups · {} nodes · {} rules ({})",
-                        meta.group_count,
-                        meta.profile_count,
-                        meta.rule_count,
-                        format_bytes(meta.size_bytes.max(0) as u64)
+                        Some(HacGlyph::Cloud),
+                        s.cloud_remote_snapshot,
+                        Some(status_badge(
+                            theme,
+                            if meta.exists {
+                                s.cloud_sync_status_ok
+                            } else {
+                                s.cloud_sync_never
+                            },
+                            if meta.exists {
+                                StatusTone::Success
+                            } else {
+                                StatusTone::Neutral
+                            },
+                        )),
                     ),
-                    false,
-                    Some(status_badge(
+                    key_value_row(
                         theme,
-                        if meta.encrypted { "Encrypted" } else { "Plain" },
-                        if meta.encrypted {
-                            StatusTone::Success
-                        } else {
-                            StatusTone::Warning
-                        },
-                    )),
-                ),
-            ],
-        );
+                        "Updated",
+                        format_timestamp_datetime(meta.updated_at_ms),
+                        true,
+                        None,
+                    ),
+                    key_value_row(
+                        theme,
+                        "Device / Platform",
+                        format!("{} ({})", meta.device_name, meta.platform),
+                        false,
+                        None,
+                    ),
+                    key_value_row(
+                        theme,
+                        "Contents",
+                        format!(
+                            "{} groups · {} nodes · {} rules ({})",
+                            meta.group_count,
+                            meta.profile_count,
+                            meta.rule_count,
+                            format_bytes(meta.size_bytes.max(0) as u64)
+                        ),
+                        false,
+                        Some(status_badge(
+                            theme,
+                            if meta.encrypted { "Encrypted" } else { "Plain" },
+                            if meta.encrypted {
+                                StatusTone::Success
+                            } else {
+                                StatusTone::Warning
+                            },
+                        )),
+                    ),
+                ],
+            ));
         page = page.child(meta_card.key("sync-meta-card"));
     }
 

@@ -2,9 +2,9 @@
 //!
 //! All 8 accent palettes match HacBox Android (`Theme.kt` `HacBoxPalettes`) and legacy
 //! desktop `palettes.ts` 1:1, combined with Light, Carbon Dark, and OLED Pure Black surface
-//! ladders from `tokens.css`.
+//! ladders, radii, typography scale, and soft CPU shadows from `tokens.css`.
 
-use rune::Color;
+use rune::{Color, Shadow, TextStyle};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed, StateColors};
 
 /// The 8 official HacBox accent seed palettes (1:1 parity with Android `HacBoxPalettes`).
@@ -50,6 +50,15 @@ impl PaletteSpec {
         } else {
             self.tertiary_light_rgb
         })
+    }
+
+    /// Primary accent hex string (`"#RRGGBB"`) for the requested brightness.
+    pub fn primary_hex(&self, dark: bool) -> &'static str {
+        if dark {
+            self.primary_dark_hex
+        } else {
+            self.primary_light_hex
+        }
     }
 
     /// Relative sRGB luminance check matching `palettes.ts` (`luminance > 0.56` -> dark ink).
@@ -268,20 +277,40 @@ impl ResolvedAppearance {
     }
 }
 
-/// Corner radii aligned with HacBox's clean OpenCode-grade minimalist Prism hierarchy.
+/// Corner radii aligned 1:1 with HacBox Electron Prism (`tokens.css` + `PrismKit.tsx`).
+///
+/// Pair cards, grouped containers, and controls with `.continuous_corners()` for Apple-style
+/// continuous squircle curvature (100% pure CPU under `CpuFirst::Only`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HacRadii {
+    /// Standard Prism card corner radius (`20pt`, matches Electron 20–24px cards).
     pub card: f32,
+    /// Large grouped / dashboard panel radius (`24pt`, matches `.hb-card` / `PrismGroupedCard`).
+    pub card_lg: f32,
+    /// Hero / landmark / dialog sheet corner radius (`26pt`).
+    pub card_hero: f32,
+    /// Proxy node card / popover menu radius (`18pt`).
+    pub node: f32,
+    /// Inner surface block / text field / segmented control radius (`14pt`).
+    pub block: f32,
+    /// Panel / nested container radius (`14pt`).
     pub panel: f32,
+    /// Interactive control / button / nav item radius (`10pt`).
     pub control: f32,
+    /// Compact tag / protocol / latency badge radius (`7pt`).
     pub badge: f32,
+    /// Full capsule / pill radius (`999pt`).
     pub pill: f32,
 }
 
 impl Default for HacRadii {
     fn default() -> Self {
         Self {
-            card: 18.0,
+            card: 20.0,
+            card_lg: 24.0,
+            card_hero: 26.0,
+            node: 18.0,
+            block: 14.0,
             panel: 14.0,
             control: 10.0,
             badge: 7.0,
@@ -290,7 +319,245 @@ impl Default for HacRadii {
     }
 }
 
-/// Semantic color and surface tokens for HacBox Desktop UI.
+/// Pure-CPU box shadow elevation tokens (`Kind::Shadow`, zero `NeedsGpu` triggers).
+#[derive(Clone, Copy, Debug)]
+pub struct HacShadows {
+    /// Primary popover / modal / toast elevation shadow (`--hb-popover-shadow`).
+    pub popover: Shadow,
+    /// Subtle secondary ambient layer for light-mode popovers.
+    pub popover_ambient: Shadow,
+    /// Segmented control active pill lift shadow.
+    pub segment_thumb: Shadow,
+    /// Switch circular thumb shadow.
+    pub switch_thumb: Shadow,
+}
+
+impl HacShadows {
+    pub fn build(appearance: ResolvedAppearance) -> Self {
+        match appearance {
+            ResolvedAppearance::Light => Self {
+                popover: Shadow {
+                    x: 0.0,
+                    y: 10.0,
+                    blur: 28.0,
+                    spread: 0.0,
+                    color: Color::srgb(0x0F172A).alpha(0.11),
+                    inset: false,
+                },
+                popover_ambient: Shadow {
+                    x: 0.0,
+                    y: 2.0,
+                    blur: 6.0,
+                    spread: 0.0,
+                    color: Color::srgb(0x0F172A).alpha(0.05),
+                    inset: false,
+                },
+                segment_thumb: Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: Color::srgb(0x0F172A).alpha(0.07),
+                    inset: false,
+                },
+                switch_thumb: Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 2.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.14),
+                    inset: false,
+                },
+            },
+            ResolvedAppearance::Dark => Self {
+                popover: Shadow {
+                    x: 0.0,
+                    y: 14.0,
+                    blur: 36.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.48),
+                    inset: false,
+                },
+                popover_ambient: Shadow {
+                    x: 0.0,
+                    y: 2.0,
+                    blur: 8.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.28),
+                    inset: false,
+                },
+                segment_thumb: Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.30),
+                    inset: false,
+                },
+                switch_thumb: Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 2.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.24),
+                    inset: false,
+                },
+            },
+            ResolvedAppearance::Oled => Self {
+                popover: Shadow {
+                    x: 0.0,
+                    y: 16.0,
+                    blur: 42.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.62),
+                    inset: false,
+                },
+                popover_ambient: Shadow {
+                    x: 0.0,
+                    y: 2.0,
+                    blur: 8.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.36),
+                    inset: false,
+                },
+                segment_thumb: Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.36),
+                    inset: false,
+                },
+                switch_thumb: Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 2.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.28),
+                    inset: false,
+                },
+            },
+        }
+    }
+
+    /// Subtle luminous outer glow for the active Hero Connect Orb/Capsule (pure CPU `Kind::Shadow`).
+    pub fn accent_glow(primary: Color, dark: bool) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 4.0,
+            blur: 18.0,
+            spread: 0.0,
+            color: primary.alpha(if dark { 0.34 } else { 0.26 }),
+            inset: false,
+        }
+    }
+}
+
+/// Complete Electron Prism typography scale (`TitleBar`, `Sidebar`, `PrismKit`, `Dashboard`).
+#[derive(Clone, Copy, Debug)]
+pub struct HacTypography {
+    /// Focus sanctuary elapsed timer (`32pt`, bold 700, monospace tabular numerals).
+    pub hero_timer: TextStyle,
+    /// Landmark hero active node title (`22pt`, bold 700, tight tracking `-0.3`).
+    pub hero_title: TextStyle,
+    /// Page header title (`20pt`, bold 700, tight tracking `-0.3`).
+    pub page_title: TextStyle,
+    /// Dialog & modal title (`16.5pt`, semibold 600, tracking `-0.2`).
+    pub dialog_title: TextStyle,
+    /// Card headline / sidebar brand (`16pt`, bold 700, tracking `-0.2`).
+    pub card_title: TextStyle,
+    /// Section heading (`13.5pt`, semibold 600).
+    pub section_title: TextStyle,
+    /// Setting row title (`14pt`, regular 400).
+    pub row_title: TextStyle,
+    /// Selected / emphasized setting row title (`14pt`, semibold 600).
+    pub row_title_medium: TextStyle,
+    /// Standard body / button / field text (`13pt`, regular 400).
+    pub body: TextStyle,
+    /// Emphasized body / button text (`13pt`, semibold 600).
+    pub body_medium: TextStyle,
+    /// Sidebar destination label idle (`13.5pt`, medium 500).
+    pub nav: TextStyle,
+    /// Sidebar destination label active (`13.5pt`, semibold 600).
+    pub nav_active: TextStyle,
+    /// Secondary caption / row subtitle (`12pt`, regular 400).
+    pub caption: TextStyle,
+    /// Group header / field label (`12pt`, medium 500).
+    pub caption_medium: TextStyle,
+    /// Micro status / sublabel (`11pt`, medium 500).
+    pub micro: TextStyle,
+    /// Compact pill / protocol tag (`10.5pt`, semibold 600).
+    pub badge: TextStyle,
+    /// Hero KPI metric readout (`24pt`, bold 700, monospace tabular).
+    pub kpi_hero: TextStyle,
+    /// Standard KPI metric readout (`18pt`, semibold 600, monospace tabular).
+    pub kpi: TextStyle,
+    /// Standard monospace readout (`12.5pt`, medium 500, tabular numerals).
+    pub mono: TextStyle,
+    /// Compact monospace readout (`11pt`, semibold 600 — latency pills, sidebar speeds).
+    pub mono_sm: TextStyle,
+}
+
+impl Default for HacTypography {
+    fn default() -> Self {
+        Self {
+            hero_timer: TextStyle::new(32.0, 700.0)
+                .mono()
+                .features("'tnum' 1")
+                .lh(38.0)
+                .tracking(-0.5),
+            hero_title: TextStyle::new(22.0, 700.0).lh(28.0).tracking(-0.3),
+            page_title: TextStyle::new(20.0, 700.0).lh(26.0).tracking(-0.3),
+            dialog_title: TextStyle::new(16.5, 600.0).lh(22.0).tracking(-0.2),
+            card_title: TextStyle::new(16.0, 700.0).lh(22.0).tracking(-0.2),
+            section_title: TextStyle::new(13.5, 600.0).lh(18.0),
+            row_title: TextStyle::new(14.0, 400.0).lh(20.0),
+            row_title_medium: TextStyle::new(14.0, 600.0).lh(20.0),
+            body: TextStyle::new(13.0, 400.0).lh(19.0),
+            body_medium: TextStyle::new(13.0, 600.0).lh(19.0),
+            nav: TextStyle::new(13.5, 500.0).lh(18.0),
+            nav_active: TextStyle::new(13.5, 600.0).lh(18.0),
+            caption: TextStyle::new(12.0, 400.0).lh(17.0),
+            caption_medium: TextStyle::new(12.0, 500.0).lh(17.0),
+            micro: TextStyle::new(11.0, 500.0).lh(15.0),
+            badge: TextStyle::new(10.5, 600.0).lh(14.0),
+            kpi_hero: TextStyle::new(24.0, 700.0)
+                .mono()
+                .features("'tnum' 1")
+                .lh(30.0)
+                .tracking(-0.4),
+            kpi: TextStyle::new(18.0, 600.0)
+                .mono()
+                .features("'tnum' 1")
+                .lh(24.0)
+                .tracking(-0.2),
+            mono: TextStyle::new(12.5, 500.0)
+                .mono()
+                .features("'tnum' 1")
+                .lh(18.0),
+            mono_sm: TextStyle::new(11.0, 600.0)
+                .mono()
+                .features("'tnum' 1")
+                .lh(15.0),
+        }
+    }
+}
+
+/// Converts a linear [`rune::Color`] to 8-bit sRGB `(r, g, b)`.
+pub fn color_to_srgb_u8(color: Color) -> (u8, u8, u8) {
+    let r = (rune::color::srgb_encode(color.r).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rune::color::srgb_encode(color.g).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rune::color::srgb_encode(color.b).clamp(0.0, 1.0) * 255.0).round() as u8;
+    (r, g, b)
+}
+
+/// Formats a [`rune::Color`] as `#RRGGBB` sRGB hex (for dynamic SVG assets).
+pub fn color_to_hex(color: Color) -> String {
+    let (r, g, b) = color_to_srgb_u8(color);
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Semantic color and surface tokens for HacBox Desktop UI (1:1 match with `tokens.css`).
 #[derive(Clone, Copy, Debug)]
 pub struct HacTokens {
     // Surface ladder
@@ -334,6 +601,7 @@ pub struct HacTokens {
     pub blue_soft: Color,
 
     pub radii: HacRadii,
+    pub shadows: HacShadows,
 }
 
 impl HacTokens {
@@ -343,6 +611,7 @@ impl HacTokens {
         let primary = spec.primary(dark);
         let on_primary = spec.on_primary(dark);
         let tertiary = spec.tertiary(dark);
+        let shadows = HacShadows::build(appearance);
 
         match appearance {
             ResolvedAppearance::Light => {
@@ -359,21 +628,21 @@ impl HacTokens {
                     block: Color::srgb(0xF2F3F7),
                     inset: Color::srgb(0xE7E9F0),
                     popover: Color::WHITE.alpha(0.97),
-                    scrim: Color::BLACK.alpha(0.32),
-                    card_border: Color::srgb(0x1C1C1E).alpha(0.065),
-                    divider: Color::srgb(0x1C1C1E).alpha(0.075),
-                    popover_border: Color::srgb(0x1C1C1E).alpha(0.10),
-                    hover: Color::srgb(0x1C1C1E).alpha(0.045),
-                    pressed: Color::srgb(0x1C1C1E).alpha(0.08),
+                    scrim: Color::BLACK.alpha(0.38),
+                    card_border: Color::srgb(0x1C1C1E).alpha(0.055),
+                    divider: Color::srgb(0x1C1C1E).alpha(0.065),
+                    popover_border: Color::srgb(0x1C1C1E).alpha(0.09),
+                    hover: Color::srgb(0x1C1C1E).alpha(0.055),
+                    pressed: Color::srgb(0x1C1C1E).alpha(0.09),
                     text: Color::srgb(0x1C1C1E),
                     text_muted: Color::srgb(0x6E6E73),
-                    text_faint: Color::srgb(0x8E8E95),
+                    text_faint: Color::srgb(0x98989F),
                     primary,
                     on_primary,
-                    primary_soft: primary.alpha(0.12),
-                    primary_border: primary.alpha(0.26),
+                    primary_soft: primary.alpha(0.11),
+                    primary_border: primary.alpha(0.24),
                     tertiary,
-                    chart_direct: primary.mix(Color::WHITE, 0.50),
+                    chart_direct: primary.mix(Color::WHITE, 0.54),
                     green,
                     green_soft: green.alpha(0.13),
                     red,
@@ -383,6 +652,7 @@ impl HacTokens {
                     blue,
                     blue_soft: blue.alpha(0.13),
                     radii: HacRadii::default(),
+                    shadows,
                 }
             }
             ResolvedAppearance::Dark => {
@@ -395,24 +665,24 @@ impl HacTokens {
                 Self {
                     page,
                     sidebar: Color::srgb(0x111113),
-                    sidebar_well: Color::WHITE.alpha(0.05),
+                    sidebar_well: Color::WHITE.alpha(0.048),
                     card: Color::srgb(0x1C1C1E),
                     block,
                     inset: Color::srgb(0x333336),
                     popover: Color::srgb(0x222226).alpha(0.97),
-                    scrim: Color::BLACK.alpha(0.46),
-                    card_border: Color::WHITE.alpha(0.065),
-                    divider: Color::WHITE.alpha(0.075),
-                    popover_border: Color::WHITE.alpha(0.11),
-                    hover: Color::WHITE.alpha(0.06),
+                    scrim: Color::BLACK.alpha(0.48),
+                    card_border: Color::WHITE.alpha(0.055),
+                    divider: Color::WHITE.alpha(0.065),
+                    popover_border: Color::WHITE.alpha(0.10),
+                    hover: Color::WHITE.alpha(0.065),
                     pressed: Color::WHITE.alpha(0.10),
                     text: Color::srgb(0xEBEBEB),
                     text_muted: Color::srgb(0x8E8E93),
                     text_faint: Color::srgb(0x636366),
                     primary,
                     on_primary,
-                    primary_soft: primary.alpha(0.16),
-                    primary_border: primary.alpha(0.32),
+                    primary_soft: primary.alpha(0.13),
+                    primary_border: primary.alpha(0.28),
                     tertiary,
                     chart_direct: primary.mix(block, 0.46),
                     green,
@@ -424,6 +694,7 @@ impl HacTokens {
                     blue,
                     blue_soft: blue.alpha(0.16),
                     radii: HacRadii::default(),
+                    shadows,
                 }
             }
             ResolvedAppearance::Oled => {
@@ -437,23 +708,23 @@ impl HacTokens {
                     page,
                     sidebar: Color::srgb(0x080809),
                     sidebar_well: Color::WHITE.alpha(0.055),
-                    card: Color::srgb(0x161618),
+                    card: Color::srgb(0x1A1A1A),
                     block,
-                    inset: Color::srgb(0x303032),
+                    inset: Color::srgb(0x333333),
                     popover: Color::srgb(0x18181A).alpha(0.98),
                     scrim: Color::BLACK.alpha(0.58),
-                    card_border: Color::WHITE.alpha(0.085),
-                    divider: Color::WHITE.alpha(0.085),
-                    popover_border: Color::WHITE.alpha(0.12),
-                    hover: Color::WHITE.alpha(0.07),
+                    card_border: Color::WHITE.alpha(0.08),
+                    divider: Color::WHITE.alpha(0.075),
+                    popover_border: Color::WHITE.alpha(0.11),
+                    hover: Color::WHITE.alpha(0.08),
                     pressed: Color::WHITE.alpha(0.12),
-                    text: Color::srgb(0xF0F0F2),
+                    text: Color::srgb(0xEBEBEB),
                     text_muted: Color::srgb(0x8E8E93),
                     text_faint: Color::srgb(0x636366),
                     primary,
                     on_primary,
-                    primary_soft: primary.alpha(0.17),
-                    primary_border: primary.alpha(0.34),
+                    primary_soft: primary.alpha(0.14),
+                    primary_border: primary.alpha(0.30),
                     tertiary,
                     chart_direct: primary.mix(block, 0.46),
                     green,
@@ -465,19 +736,22 @@ impl HacTokens {
                     blue,
                     blue_soft: blue.alpha(0.16),
                     radii: HacRadii::default(),
+                    shadows,
                 }
             }
         }
     }
 }
 
-/// Complete resolved HacBox theme pairing a calibrated `rune_kit::Kit` with [`HacTokens`].
+/// Complete resolved HacBox theme pairing a calibrated `rune_kit::Kit`, [`HacTokens`],
+/// and [`HacTypography`].
 #[derive(Clone, Debug)]
 pub struct HacTheme {
     pub appearance: ResolvedAppearance,
     pub palette: PaletteId,
     pub kit: Kit,
     pub tokens: HacTokens,
+    pub ty: HacTypography,
 }
 
 impl HacTheme {
@@ -501,6 +775,7 @@ impl HacTheme {
     /// Builds a calibrated `Kit` + `HacTokens` for a concrete [`ResolvedAppearance`] and [`PaletteId`].
     pub fn from_resolved(appearance: ResolvedAppearance, palette: PaletteId) -> Self {
         let tokens = HacTokens::build(appearance, palette);
+        let ty = HacTypography::default();
         let mut kit = Kit::from_palette_focus(
             PaletteSeed {
                 bg: tokens.page,
@@ -510,7 +785,7 @@ impl HacTheme {
             PaletteFocus::Accent,
         );
 
-        // Calibrate `rune-kit` surfaces & status tokens to match HacBox's exact surface ladder.
+        // Calibrate `rune-kit` surfaces, radii & status tokens to match HacBox's exact surface ladder.
         kit.c.page = tokens.page;
         kit.c.bg_base = tokens.card;
         kit.c.bg_deep = tokens.sidebar;
@@ -561,6 +836,7 @@ impl HacTheme {
             palette,
             kit,
             tokens,
+            ty,
         }
     }
 

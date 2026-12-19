@@ -1,5 +1,5 @@
-//! Form, editor, filter, modal, alert, and tabular primitives built on `rune` and `rune-kit`
-//! for HacBox Desktop's 13 full screens and modal editors.
+//! Form, editor, search pill, toolbar, modal sheet, alert, and tabular primitives built on
+//! `rune` and `rune-kit` for HacBox Desktop's screens and modal editors.
 
 use rune::{Color, Cursor, El, IntoPressHandler, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
@@ -7,6 +7,7 @@ use rune_kit::{
     TextInput,
 };
 
+use crate::icons::{HacGlyph, hac_icon};
 use crate::theme::HacTheme;
 
 /// Semantic tone for [`inline_alert_banner`].
@@ -118,7 +119,7 @@ fn build_labeled_input<S: 'static>(
         .on_edit(on_edit);
 
     if spec.mono {
-        input = input.text_style(theme.kit.ty.mono);
+        input = input.text_style(theme.ty.mono);
     }
     if secure {
         input = input.secure().revealed(revealed);
@@ -130,11 +131,11 @@ fn build_labeled_input<S: 'static>(
         input = input.disabled(true);
     }
 
-    let mut field = col().key(spec.key).w_full().gap(5.0);
+    let mut field = col().key(spec.key).w_full().gap(6.0);
     if !spec.label.trim().is_empty() {
         field = field.child(
             text(spec.label.to_owned())
-                .font(theme.kit.ty.small_medium)
+                .font(theme.ty.caption_medium)
                 .color(if invalid { t.red } else { t.text_muted })
                 .single_line(),
         );
@@ -144,7 +145,7 @@ fn build_labeled_input<S: 'static>(
     if let Some(err) = spec.error.filter(|s| !s.trim().is_empty()) {
         field = field.child(
             text(err.to_owned())
-                .font(theme.kit.ty.small)
+                .font(theme.ty.caption)
                 .color(t.red)
                 .wrap()
                 .w_full(),
@@ -152,7 +153,7 @@ fn build_labeled_input<S: 'static>(
     } else if let Some(hint) = spec.hint.filter(|s| !s.trim().is_empty()) {
         field = field.child(
             text(hint.to_owned())
-                .font(theme.kit.ty.small)
+                .font(theme.ty.caption)
                 .color(t.text_faint)
                 .wrap()
                 .w_full(),
@@ -186,11 +187,11 @@ pub fn labeled_textarea<S: 'static>(
         .on_edit(on_edit)
         .build(&theme.kit);
 
-    let mut field = col().key(key).w_full().gap(5.0);
+    let mut field = col().key(key).w_full().gap(6.0);
     if !label.trim().is_empty() {
         field = field.child(
             text(label)
-                .font(theme.kit.ty.small_medium)
+                .font(theme.ty.caption_medium)
                 .color(t.text_muted)
                 .single_line(),
         );
@@ -199,7 +200,7 @@ pub fn labeled_textarea<S: 'static>(
     if let Some(h) = hint.filter(|s| !s.trim().is_empty()) {
         field = field.child(
             text(h.to_owned())
-                .font(theme.kit.ty.small)
+                .font(theme.ty.caption)
                 .color(t.text_faint)
                 .wrap()
                 .w_full(),
@@ -254,8 +255,8 @@ pub fn filter_chip<M>(
         .a11y_selected(active)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .px(11.0)
-        .py(5.0)
+        .px(12.0)
+        .py(5.5)
         .gap(6.0)
         .center_y()
         .radius(t.radii.pill)
@@ -266,9 +267,9 @@ pub fn filter_chip<M>(
         .child(
             text(label_str)
                 .font(if active {
-                    theme.kit.ty.small_medium
+                    theme.ty.caption_medium
                 } else {
-                    theme.kit.ty.small
+                    theme.ty.caption
                 })
                 .color(fg)
                 .single_line(),
@@ -277,7 +278,7 @@ pub fn filter_chip<M>(
     if let Some(n) = count {
         chip = chip.child(
             text(n.to_string())
-                .font(theme.kit.ty.mono)
+                .font(theme.ty.mono_sm)
                 .color(if active { t.primary } else { t.text_faint })
                 .single_line(),
         );
@@ -295,7 +296,21 @@ pub fn chip_row(chips: Vec<El>) -> El {
         .children(chips)
 }
 
-/// Prism search bar backed by `rune_kit::TextInput` with built-in clear button.
+/// Responsive Electron `PrismToolbar` action / filter strip.
+pub fn prism_toolbar(left: Vec<El>, right: Vec<El>) -> El {
+    let mut bar = row().w_full().center_y().flex_wrap().gap(10.0);
+    if !left.is_empty() {
+        bar = bar.child(row().center_y().flex_wrap().gap(8.0).children(left));
+    }
+    bar = bar.child(spacer());
+    if !right.is_empty() {
+        bar = bar.child(row().center_y().flex_wrap().gap(8.0).children(right));
+    }
+    bar
+}
+
+/// Prism search bar backed by `rune_kit::TextInput` with crisp vector [`HacGlyph::Search`] SVG
+/// icon (zero Unicode glyphs) and built-in clear button.
 pub fn search_bar<S: 'static>(
     theme: &HacTheme,
     key: impl Into<String>,
@@ -305,10 +320,7 @@ pub fn search_bar<S: 'static>(
 ) -> El {
     let key = key.into();
     let ph = placeholder.into();
-    let leading = text("⌕")
-        .font(theme.kit.ty.ui)
-        .color(theme.tokens.text_faint)
-        .single_line();
+    let leading = hac_icon(HacGlyph::Search, 15.0, theme.tokens.text_muted, false);
 
     TextInput::new(edit)
         .label(ph.clone())
@@ -322,6 +334,48 @@ pub fn search_bar<S: 'static>(
         .key(key)
 }
 
+/// Apple Spotlight / Electron `PrismSearchBar` (`38pt` tall, `16pt` continuous-corner pill
+/// surface with crisp vector [`HacGlyph::Search`] icon and optional block/card background).
+pub fn search_pill<S: 'static>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    placeholder: impl Into<String>,
+    surface_block: bool,
+    edit: &TextEdit,
+    on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+) -> El {
+    let t = &theme.tokens;
+    let key = key.into();
+    let ph = placeholder.into();
+    let leading = hac_icon(HacGlyph::Search, 16.0, t.text_muted, false);
+
+    let input = TextInput::new(edit)
+        .label(ph.clone())
+        .placeholder(ph)
+        .leading(leading)
+        .width(None)
+        .large()
+        .clear_button()
+        .on_edit(on_edit)
+        .build(&theme.kit)
+        .key(key);
+
+    el().w_full()
+        .min_h(38.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(if surface_block { t.block } else { t.card })
+        .border(
+            1.0,
+            if surface_block {
+                t.divider
+            } else {
+                t.card_border
+            },
+        )
+        .child(input)
+}
+
 /// Clean horizontal key-value inspector row (optional monospace value + trailing action).
 pub fn key_value_row(
     theme: &HacTheme,
@@ -331,33 +385,28 @@ pub fn key_value_row(
     trailing: Option<El>,
 ) -> El {
     let t = &theme.tokens;
-    let value_font = if mono {
-        theme.kit.ty.mono
-    } else {
-        theme.kit.ty.ui
-    };
+    let value_font = if mono { theme.ty.mono } else { theme.ty.body };
 
-    let mut right = row().center_y().gap(8.0).child(
-        text(value.into())
-            .font(value_font)
-            .color(t.text)
-            .single_line(),
-    );
+    let mut right = row()
+        .center_y()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(text(value.into()).font(value_font).color(t.text).truncate());
     if let Some(tail) = trailing {
         right = right.child(tail);
     }
 
     row()
         .w_full()
-        .min_h(34.0)
-        .px(10.0)
+        .min_h(36.0)
+        .px(12.0)
         .py(6.0)
         .gap(12.0)
         .center_y()
         .justify_between()
         .child(
             text(label.into())
-                .font(theme.kit.ty.small_medium)
+                .font(theme.ty.caption_medium)
                 .color(t.text_muted)
                 .single_line(),
         )
@@ -393,6 +442,7 @@ pub fn collapsible_section<S: 'static>(
 
     el().w_full()
         .radius(t.radii.panel)
+        .continuous_corners()
         .border(1.0, t.card_border)
         .child(section.build(&theme.kit))
 }
@@ -445,6 +495,146 @@ pub fn modal_dialog_frame<S: 'static>(
     }
 
     dialog.build(&theme.kit, layer);
+}
+
+/// Configuration for [`modal_sheet`] (1:1 Electron `PrismDialog` with `26pt` continuous corners,
+/// crisp circular Close button, generous padding, and pure-CPU scrim/shadow).
+pub struct ModalSheetSpec<'a> {
+    pub key: &'a str,
+    pub title: &'a str,
+    pub subtitle: Option<&'a str>,
+    pub width: f32,
+    pub max_height: Option<f32>,
+    pub open: bool,
+}
+
+impl<'a> ModalSheetSpec<'a> {
+    pub const fn new(key: &'a str, title: &'a str, open: bool) -> Self {
+        Self {
+            key,
+            title,
+            subtitle: None,
+            width: 512.0,
+            max_height: None,
+            open,
+        }
+    }
+
+    pub const fn subtitle(mut self, subtitle: &'a str) -> Self {
+        self.subtitle = Some(subtitle);
+        self
+    }
+
+    pub const fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub const fn max_height(mut self, max_height: f32) -> Self {
+        self.max_height = Some(max_height);
+        self
+    }
+}
+
+/// Renders an Electron-grade Prism modal sheet overlay into `layer` (scrim `rgba(0,0,0,0.38)`
+/// without `backdrop_blur` so `CpuFirst::Only` never escalates to GPU, `26pt` continuous-corner
+/// card, `16.5pt` header + `32×32` circular Close button with `HacGlyph::Close`, body & footer).
+pub fn modal_sheet<S: 'static>(
+    theme: &HacTheme,
+    spec: &ModalSheetSpec<'_>,
+    body: Vec<El>,
+    footer: Vec<El>,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+    layer: &mut Vec<El>,
+) {
+    if !spec.open {
+        return;
+    }
+    let t = &theme.tokens;
+    let sheet_w = spec.width.clamp(320.0, 960.0);
+
+    let mut title_block = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(spec.title.to_owned())
+            .font(theme.ty.dialog_title)
+            .color(t.text)
+            .truncate(),
+    );
+    if let Some(sub) = spec.subtitle.filter(|s| !s.trim().is_empty()) {
+        title_block = title_block.child(
+            text(sub.to_owned())
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .truncate(),
+        );
+    }
+
+    let close_cb = on_close.clone();
+    let close_btn = el()
+        .key(format!("{}-close", spec.key))
+        .role("button")
+        .label("Close")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(32.0, 32.0)
+        .radius(16.0)
+        .fill(t.block)
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .center()
+        .on_press(close_cb)
+        .child(hac_icon(HacGlyph::Close, 14.0, t.text_muted, false));
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(title_block)
+        .child(close_btn);
+
+    let mut sheet = col()
+        .key(format!("{}-sheet", spec.key))
+        .role("dialog")
+        .label(spec.title.to_owned())
+        .w(sheet_w)
+        .padding(24.0)
+        .gap(16.0)
+        .radius(t.radii.card_hero)
+        .continuous_corners()
+        .fill(t.card)
+        .border(1.0, t.popover_border)
+        .box_shadow(t.shadows.popover)
+        .box_shadow(t.shadows.popover_ambient)
+        .hit()
+        .child(header)
+        .child(col().w_full().gap(12.0).children(body));
+
+    if let Some(mh) = spec.max_height.filter(|h| *h > 120.0) {
+        sheet = sheet.max_h(mh);
+    }
+
+    if !footer.is_empty() {
+        sheet = sheet.child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .justify_end()
+                .center_y()
+                .gap(8.0)
+                .children(footer),
+        );
+    }
+
+    let backdrop = el()
+        .key(format!("{}-backdrop", spec.key))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(t.scrim)
+        .center()
+        .padding(20.0)
+        .on_press(on_close)
+        .child(sheet);
+
+    layer.push(backdrop);
 }
 
 /// Inline alert banner (`Info`, `Warning`, `Danger`, `Success`) backed by `rune_kit::Callout`.
@@ -527,7 +717,7 @@ pub fn table_header_row(theme: &HacTheme, columns: &[TableColumnSpec<'_>]) -> El
         .fill(t.block);
 
     for col_spec in columns {
-        let mut cell = row().center_y().min_w(0.0);
+        let mut cell = row().center_y().min_w(0.0).clip_rounded(0.0);
         if let Some(w) = col_spec.width {
             cell = cell.w(w);
         } else {
@@ -538,9 +728,9 @@ pub fn table_header_row(theme: &HacTheme, columns: &[TableColumnSpec<'_>]) -> El
         }
         cell = cell.child(
             text(col_spec.label.to_owned())
-                .font(theme.kit.ty.small_medium)
+                .font(theme.ty.caption_medium)
                 .color(t.text_muted)
-                .single_line(),
+                .truncate(),
         );
         r = r.child(cell);
     }
@@ -588,7 +778,7 @@ pub fn table_data_row<M>(
     }
 
     for (idx, cell_el) in cells.into_iter().enumerate() {
-        let mut slot = row().center_y().min_w(0.0);
+        let mut slot = row().center_y().min_w(0.0).clip_rounded(0.0);
         if let Some(col_spec) = columns.get(idx) {
             if let Some(w) = col_spec.width {
                 slot = slot.w(w);
@@ -634,7 +824,7 @@ pub fn table_data_row_static(
         .fill(fill);
 
     for (idx, cell_el) in cells.into_iter().enumerate() {
-        let mut slot = row().center_y().min_w(0.0);
+        let mut slot = row().center_y().min_w(0.0).clip_rounded(0.0);
         if let Some(col_spec) = columns.get(idx) {
             if let Some(w) = col_spec.width {
                 slot = slot.w(w);

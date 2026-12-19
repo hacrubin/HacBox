@@ -12,7 +12,10 @@ use hacbox_core_client::{
     TrafficStatsResponse, compare_log_entries,
 };
 use hacbox_platform::PlatformKind;
-use hacbox_ui::{DashboardStyleKind, HacTheme, Locale, ToastTone, UiStrings, strings};
+use hacbox_ui::{
+    DashboardStyleKind, HacTheme, Locale, PRISM_SIDEBAR_FOLD_BREAKPOINT, PrimaryNavItem,
+    SidebarMode, ToastTone, UiStrings, strings,
+};
 use hacbox_updater::DesktopUpdateState;
 use rune::{TextEdit, Tx};
 use rune_kit::SelectState;
@@ -160,6 +163,39 @@ impl NavPage {
             Self::CloudSync => s.nav_cloud_sync,
             Self::Settings => s.nav_settings,
             Self::Updates => s.nav_updates,
+        }
+    }
+
+    /// True when this page belongs inside the Tools `PrismSplitWorkspace` master-detail hub.
+    pub const fn is_tool_hub_member(self) -> bool {
+        matches!(
+            self,
+            Self::Routing
+                | Self::AppProxy
+                | Self::TrafficStats
+                | Self::Connections
+                | Self::Logs
+                | Self::Tailscale
+                | Self::CloudSync
+                | Self::Updates
+        )
+    }
+
+    /// Maps every deep-link `NavPage` to its 4+1 primary Electron sidebar destination.
+    pub const fn primary_nav(self) -> PrimaryNavItem {
+        match self {
+            Self::Dashboard => PrimaryNavItem::Dashboard,
+            Self::Proxies | Self::PolicyGroups => PrimaryNavItem::Proxies,
+            Self::Profiles => PrimaryNavItem::Profiles,
+            Self::Settings => PrimaryNavItem::Settings,
+            Self::Routing
+            | Self::AppProxy
+            | Self::TrafficStats
+            | Self::Connections
+            | Self::Logs
+            | Self::Tailscale
+            | Self::CloudSync
+            | Self::Updates => PrimaryNavItem::Tools,
         }
     }
 }
@@ -675,7 +711,11 @@ pub struct HacAppState {
 
     // Navigation & shell layout
     pub page: NavPage,
+    pub sidebar_mode: SidebarMode,
     pub sidebar_collapsed: bool,
+    pub tools_narrow_pushed: bool,
+    pub last_tool_page: NavPage,
+    pub proxies_subtab: usize,
     pub dashboard_style: DashboardStyle,
     pub modal: ActiveModal,
     pub toasts: ToastQueue,
@@ -793,7 +833,11 @@ impl HacAppState {
             app_version: app_version.clone(),
             data_dir,
             page: NavPage::Dashboard,
+            sidebar_mode: SidebarMode::Expanded,
             sidebar_collapsed: false,
+            tools_narrow_pushed: false,
+            last_tool_page: NavPage::TrafficStats,
+            proxies_subtab: 0,
             dashboard_style: DashboardStyle::Landmark,
             modal: ActiveModal::None,
             toasts: ToastQueue::default(),
@@ -870,7 +914,66 @@ impl HacAppState {
         let _ = self.bus.send(cmd);
     }
 
+    pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
+        self.sidebar_mode = mode;
+        self.sidebar_collapsed = mode != SidebarMode::Expanded;
+    }
+
+    pub fn cycle_sidebar_mode(&mut self) {
+        self.set_sidebar_mode(self.sidebar_mode.cycle());
+    }
+
+    pub fn effective_sidebar_mode(&self, viewport_w: f32) -> SidebarMode {
+        if self.sidebar_mode == SidebarMode::Expanded
+            && viewport_w > 0.0
+            && viewport_w < PRISM_SIDEBAR_FOLD_BREAKPOINT
+        {
+            SidebarMode::Collapsed
+        } else {
+            self.sidebar_mode
+        }
+    }
+
+    pub fn stage_width(&self, viewport_w: f32) -> f32 {
+        (viewport_w - self.effective_sidebar_mode(viewport_w).width()).max(320.0)
+    }
+
+    pub fn navigate_primary(&mut self, item: PrimaryNavItem) {
+        match item {
+            PrimaryNavItem::Dashboard => self.navigate(NavPage::Dashboard),
+            PrimaryNavItem::Proxies => {
+                if self.page == NavPage::PolicyGroups {
+                    self.proxies_subtab = 0;
+                    self.navigate(NavPage::Proxies);
+                } else if self.proxies_subtab == 1 {
+                    self.navigate(NavPage::PolicyGroups);
+                } else {
+                    self.navigate(NavPage::Proxies);
+                }
+            }
+            PrimaryNavItem::Profiles => self.navigate(NavPage::Profiles),
+            PrimaryNavItem::Tools => {
+                let target = if self.last_tool_page.is_tool_hub_member() {
+                    self.last_tool_page
+                } else {
+                    NavPage::TrafficStats
+                };
+                self.navigate(target);
+                self.tools_narrow_pushed = false;
+            }
+            PrimaryNavItem::Settings => self.navigate(NavPage::Settings),
+        }
+    }
+
     pub fn navigate(&mut self, next: NavPage) {
+        if next.is_tool_hub_member() {
+            self.last_tool_page = next;
+            self.tools_narrow_pushed = true;
+        } else if next == NavPage::Proxies {
+            self.proxies_subtab = 0;
+        } else if next == NavPage::PolicyGroups {
+            self.proxies_subtab = 1;
+        }
         if self.page == next {
             return;
         }

@@ -23,48 +23,88 @@ pub use profiles::view_profiles;
 pub use proxies::view_proxies;
 pub use routing::view_routing;
 
-use hacbox_ui::HacTheme;
-use rune::{El, IntoPressHandler};
-use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize};
+use hacbox_ui::{HacGlyph, HacTheme, hac_icon};
+use rune::{Color, Cursor, El, IntoPressHandler, el, row, text};
 
-/// Compact action button used inside dense cards, tables, and inline alert banners.
-fn compact_button<M>(
+/// Compact circular SVG icon button (`28 × 28pt`) for inline card/row actions
+/// (zero Unicode/ASCII fake glyphs, `CpuFirst::Only` safe).
+pub(super) fn micro_icon_button<M>(
     theme: &HacTheme,
     key: impl Into<String>,
+    glyph: HacGlyph,
     label: impl Into<String>,
-    variant: ButtonVariant,
+    danger: bool,
     disabled: bool,
     on_press: impl IntoPressHandler<M>,
 ) -> El {
-    let mut btn = Button::new(label)
-        .control_size(ControlSize::Small)
-        .disabled(disabled)
-        .on_press(on_press);
-    if matches!(variant, ButtonVariant::Contrast) {
-        let skin = ButtonSkin::for_variant(&theme.kit, ButtonVariant::Contrast)
-            .fill(theme.tokens.primary)
-            .ink(theme.tokens.on_primary)
-            .icon(theme.tokens.on_primary);
-        btn = btn.skin(skin);
+    let t = &theme.tokens;
+    let fg = if danger { t.red } else { t.text_muted };
+    let hover = if danger { t.red_soft } else { t.hover };
+
+    let mut btn = el()
+        .key(key.into())
+        .role("button")
+        .label(label.into())
+        .size(28.0, 28.0)
+        .radius(14.0)
+        .fill(Color::TRANSPARENT)
+        .center()
+        .child(hac_icon(glyph, 14.5, fg, false));
+
+    if disabled {
+        btn = btn.disabled(true).opacity(0.35);
     } else {
-        btn = btn.variant(variant);
+        btn = btn
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(hover)
+            .press_fill(t.pressed)
+            .on_press(on_press);
     }
-    btn.build(&theme.kit).key(key.into())
+    btn
 }
 
-/// Low-emphasis ghost link button for secondary inline navigation.
-fn ghost_button<M>(
+/// Sleek embedded page subheader (`17pt` Bold title + optional subtitle + trailing controls)
+/// tailored for both standalone stage views and the Tools Split Workspace Detail Stage.
+pub(super) fn embedded_subheader(
     theme: &HacTheme,
-    key: impl Into<String>,
-    label: impl Into<String>,
-    on_press: impl IntoPressHandler<M>,
+    title: impl Into<String>,
+    subtitle: Option<&str>,
+    actions: Vec<El>,
 ) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(on_press)
-        .build(&theme.kit)
-        .key(key.into())
+    let t = &theme.tokens;
+    let mut left = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .gap(10.0)
+        .child(
+            text(title.into())
+                .font(theme.ty.section_title)
+                .color(t.text)
+                .single_line(),
+        );
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        left = left.child(
+            text(sub.to_string())
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .single_line(),
+        );
+    }
+
+    let mut bar = row()
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(left);
+    if !actions.is_empty() {
+        bar = bar.child(row().center_y().flex_wrap().gap(8.0).children(actions));
+    }
+    bar
 }
 
 #[cfg(test)]
@@ -487,5 +527,52 @@ mod tests {
             cmd,
             AppCommand::SaveRoutingRule(ref rule) if rule.id == 1 && rule.order_index == 1
         ));
+    }
+
+    #[test]
+    fn core_pages_pass_cpu_first_only_png_gate_in_light_and_dark() {
+        for is_dark in [false, true] {
+            let (mut st, _rx) = make_state_with_bus();
+            seed_rich_state(&mut st);
+
+            let mut rt = Runtime::new(st, view_shell, (1280.0, 800.0), Env::new(is_dark, 1.0));
+
+            for style in DashboardStyle::ALL {
+                rt.update(|s, _| {
+                    s.page = NavPage::Dashboard;
+                    s.dashboard_style = style;
+                });
+                rt.frame(0.0);
+                rt.frame(0.05);
+                let png = rt
+                    .capture_subtree_pixels("root")
+                    .unwrap_or_else(|e| {
+                        panic!("Dashboard {style:?} failed CpuFirst::Only PNG gate (dark={is_dark}): {e}")
+                    })
+                    .to_png()
+                    .expect("encode PNG");
+                assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+
+            for page in [
+                NavPage::Proxies,
+                NavPage::PolicyGroups,
+                NavPage::Profiles,
+                NavPage::Routing,
+                NavPage::AppProxy,
+            ] {
+                rt.update(|s, _| s.page = page);
+                rt.frame(0.0);
+                rt.frame(0.05);
+                let png = rt
+                    .capture_subtree_pixels("root")
+                    .unwrap_or_else(|e| {
+                        panic!("Page {page:?} failed CpuFirst::Only PNG gate (dark={is_dark}): {e}")
+                    })
+                    .to_png()
+                    .expect("encode PNG");
+                assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+        }
     }
 }

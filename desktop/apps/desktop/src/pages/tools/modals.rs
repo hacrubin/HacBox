@@ -2,14 +2,15 @@
 
 use hacbox_core_client::{PolicyGroup, ProxyConfig, ProxyProfile, RoutingRule, RuleSetEntry};
 use hacbox_ui::{
-    AlertTone, HacTheme, StatusTone, TextFieldSpec, ToastTone, UiStrings, action_bar, chip_row,
-    collapsible_section, confirm_dialog_shell, empty_state, filter_chip, format_bytes,
-    format_timestamp_datetime, hairline_divider, inline_alert_banner, key_value_row,
-    labeled_password_input, labeled_text_input, labeled_textarea, modal_dialog_frame, pill_button,
-    prism_card, progress_bar, protocol_color_badge, section_title, segmented_control,
+    AlertTone, HacGlyph, HacTheme, ModalSheetSpec, PrismButtonSize, PrismButtonVariant,
+    SegmentOption, StatusTone, TextFieldSpec, ToastTone, UiStrings, action_bar, chip_row,
+    collapsible_section, empty_state, filter_chip, format_bytes, format_timestamp_datetime,
+    hac_icon, hairline_divider, inline_alert_banner, key_value_row, labeled_password_input,
+    labeled_text_input, labeled_textarea, modal_sheet, pill_button, prism_card, prism_pill_button,
+    prism_segmented_control, progress_bar, protocol_color_badge, section_title, segmented_control,
     setting_toggle_row, status_badge,
 };
-use rune::{Cx, El, ScrollSpec, Tx, col, row, text};
+use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, row, text};
 
 use crate::app_state::{
     ActiveModal, ChainEditorDraft, HacAppState, ImportDraft, NavPage, NodeEditorDraft,
@@ -29,6 +30,43 @@ const NODE_PROTOCOLS: [&str; 10] = [
     "SOCKS5",
     "HTTP",
 ];
+
+#[allow(clippy::too_many_arguments)]
+fn prism_modal_sheet(
+    theme: &HacTheme,
+    key: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    width: f32,
+    max_height: Option<f32>,
+    body: Vec<El>,
+    footer: Vec<El>,
+    layer: &mut Vec<El>,
+) {
+    let mut spec = ModalSheetSpec::new(key, title, true).width(width);
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        spec = spec.subtitle(sub);
+    }
+    let body_cap = max_height
+        .map(|h| (h - 148.0).clamp(200.0, 560.0))
+        .unwrap_or(500.0);
+    let scroll_body = col()
+        .key(format!("{key}-body-scroll"))
+        .w_full()
+        .max_h(body_cap)
+        .gap(12.0)
+        .scroll(ScrollSpec::default())
+        .children(body);
+
+    modal_sheet(
+        theme,
+        &spec,
+        vec![scroll_body],
+        footer,
+        |st: &mut HacAppState| st.close_modal(),
+        layer,
+    );
+}
 
 /// Renders the currently active modal into `layer` (overlays above the main layout).
 pub fn view_active_modal(
@@ -56,20 +94,52 @@ pub fn view_active_modal(
         ActiveModal::ModeGuide => view_mode_guide_modal(state, theme, s, layer),
         ActiveModal::Confirm(cfg) => {
             let cmd = cfg.on_confirm.clone();
-            confirm_dialog_shell(
+            let spec = ModalSheetSpec::new("modal-confirm", &cfg.title, true).width(400.0);
+            let body = vec![
+                text(cfg.description.clone())
+                    .font(theme.ty.body)
+                    .color(theme.tokens.text_muted)
+                    .wrap()
+                    .w_full(),
+            ];
+            let footer = vec![
+                prism_pill_button(
+                    theme,
+                    "modal-confirm-cancel",
+                    s.cancel,
+                    None,
+                    PrismButtonVariant::Ghost,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| st.close_modal(),
+                ),
+                prism_pill_button(
+                    theme,
+                    "modal-confirm-confirm",
+                    cfg.confirm_label.clone(),
+                    Some(if cfg.destructive {
+                        HacGlyph::Delete
+                    } else {
+                        HacGlyph::Check
+                    }),
+                    if cfg.destructive {
+                        PrismButtonVariant::Danger
+                    } else {
+                        PrismButtonVariant::Primary
+                    },
+                    PrismButtonSize::Md,
+                    false,
+                    move |st: &mut HacAppState| {
+                        st.close_modal();
+                        st.dispatch(cmd.clone());
+                    },
+                ),
+            ];
+            modal_sheet(
                 theme,
-                "modal-confirm",
-                cfg.title.clone(),
-                cfg.description.clone(),
-                cfg.confirm_label.clone(),
-                s.cancel,
-                cfg.destructive,
-                true,
-                None,
-                move |st: &mut HacAppState| {
-                    st.close_modal();
-                    st.dispatch(cmd.clone());
-                },
+                &spec,
+                body,
+                footer,
                 |st: &mut HacAppState| st.close_modal(),
                 layer,
             );
@@ -397,17 +467,15 @@ fn view_node_editor_modal(
         },
     ));
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-node-editor",
         title,
         None,
         600.0,
         Some(640.0),
-        true,
         body,
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -641,17 +709,15 @@ fn view_chain_editor_modal(
         ),
     ];
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-chain-editor",
         s.chain_editor_title,
         None,
         580.0,
         Some(560.0),
-        true,
         body,
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -877,17 +943,15 @@ fn view_import_modal(
         ),
     ];
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-import-dialog",
         s.import_dialog_title,
         None,
         580.0,
         None,
-        true,
         body,
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -1022,17 +1086,15 @@ fn view_overrides_modal(
         ),
     ];
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-overrides-editor",
         s.overrides_editor_title,
         Some(s.overrides_editor_hint),
         680.0,
         Some(640.0),
-        true,
         body,
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -1189,20 +1251,34 @@ fn view_policy_group_modal(
             .iter()
             .enumerate()
             .map(|(idx, m)| {
-                filter_chip(
-                    theme,
-                    format!("modal-pg-member-rm-{idx}"),
-                    format!("{m} ×"),
-                    None,
-                    true,
-                    move |st: &mut HacAppState| {
+                row()
+                    .key(format!("modal-pg-member-rm-{idx}"))
+                    .role("button")
+                    .label(m.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(theme.tokens.radii.pill)
+                    .fill(theme.tokens.primary_soft)
+                    .border(1.0, theme.tokens.primary_border)
+                    .hover_fill(theme.tokens.primary.alpha(0.18))
+                    .on_press(move |st: &mut HacAppState| {
                         if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal
                             && idx < d.member_refs.len()
                         {
                             d.member_refs.remove(idx);
                         }
-                    },
-                )
+                    })
+                    .child(
+                        text(m.clone())
+                            .font(theme.ty.caption_medium)
+                            .color(theme.tokens.primary)
+                            .single_line(),
+                    )
+                    .child(hac_icon(HacGlyph::Close, 11.0, theme.tokens.primary, false))
             })
             .collect(),
     );
@@ -1319,17 +1395,15 @@ fn view_policy_group_modal(
         },
     ));
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-policy-group-editor",
         title,
         None,
         580.0,
         Some(600.0),
-        true,
         body,
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -1562,17 +1636,15 @@ fn view_routing_rule_modal(
         },
     ));
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-routing-rule-editor",
         title,
         None,
         620.0,
         Some(640.0),
-        true,
         body,
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -1851,17 +1923,15 @@ fn view_rule_sets_modal(
         ),
     ];
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-rule-sets-dialog",
         s.rule_sets_manager_title,
         None,
         640.0,
         Some(580.0),
-        true,
         vec![tab_seg, tab_body],
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -1986,17 +2056,15 @@ fn view_onboarding_modal(
         ));
     }
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-onboarding",
         s.onboarding_title,
         None,
         520.0,
         None,
-        true,
         vec![progress, step_card],
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -2079,17 +2147,15 @@ fn view_startup_update_modal(
         ),
     ];
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-startup-update",
         s.startup_update_title,
         None,
         520.0,
         None,
-        true,
         body,
         footer,
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }
@@ -2101,13 +2167,16 @@ fn view_mode_guide_modal(
     layer: &mut Vec<El>,
 ) {
     let tab = state.modal_edits.mode_guide_tab.min(1);
-    let tab_seg = segmented_control(
+    let tab_seg = prism_segmented_control(
         theme,
         "modal-mode-guide-tab",
-        &[s.outbound_mode, s.dashboard_intake_label],
+        &[
+            SegmentOption::with_glyph(s.outbound_mode, HacGlyph::Route),
+            SegmentOption::with_glyph(s.dashboard_intake_label, HacGlyph::Bolt),
+        ],
         tab,
         true,
-        |st: &mut HacAppState, idx, _| st.modal_edits.mode_guide_tab = idx.min(1),
+        |st: &mut HacAppState, idx| st.modal_edits.mode_guide_tab = idx.min(1),
     );
 
     let cards = if tab == 0 {
@@ -2229,24 +2298,24 @@ fn view_mode_guide_modal(
     let mut body = vec![tab_seg];
     body.extend(cards);
 
-    modal_dialog_frame(
+    prism_modal_sheet(
         theme,
         "modal-mode-guide",
         s.mode_guide_title,
         None,
         560.0,
         None,
-        true,
         body,
-        vec![pill_button(
+        vec![prism_pill_button(
             theme,
             "modal-mode-guide-done",
             s.done,
-            true,
+            Some(HacGlyph::Check),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
             false,
             |st: &mut HacAppState| st.close_modal(),
         )],
-        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }

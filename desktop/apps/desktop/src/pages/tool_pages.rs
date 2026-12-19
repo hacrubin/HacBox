@@ -3,6 +3,8 @@
 //!
 //! All function signatures are stable contracts wired into `pages::view_active_page` and `main.rs`.
 
+#[path = "tools/hub.rs"]
+mod hub;
 #[path = "tools/modals.rs"]
 mod modals;
 #[path = "tools/services.rs"]
@@ -12,6 +14,7 @@ mod settings;
 #[path = "tools/telemetry.rs"]
 mod telemetry;
 
+pub use hub::view_tools_workspace;
 pub use modals::view_active_modal;
 pub use services::{view_cloud_sync, view_tailscale};
 pub use settings::{view_settings, view_updates};

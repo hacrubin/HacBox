@@ -1,19 +1,21 @@
-//! Policy Groups screen: configured & runtime policy groups (`Selector`, `URLTest`,
-//! `Fallback`, `LoadBalance`), interactive member selection pills with live latency readouts,
-//! group URL-test triggers, CRUD modals, and default template seeding.
+//! Policy Groups screen: 1:1 Electron `PolicyGroupsPanel` rebuild with `prism_grouped_card`
+//! containers, typed SVG glyphs, multi-color country flags on inferred member nodes,
+//! selectable squircle member chips with tabular latency readouts, group URL-test triggers,
+//! CRUD modals, and default template seeding.
 
 use std::collections::{BTreeMap, HashSet};
 
 use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup};
 use hacbox_ui::{
-    HacTheme, StatusTone, UiStrings, chip_row, empty_state, format_latency_ms, hairline_divider,
-    latency_colors, page_header, pill_button, prism_card, status_badge, status_dot,
+    HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, SegmentOption, StatusTone, UiStrings,
+    chip_row, country_flag_svg, empty_state, format_latency_ms, hac_icon, hairline_divider_inset,
+    infer_country_code_from_node_name, latency_colors, prism_grouped_card, prism_pill_button,
+    prism_segmented_control, prism_toolbar, prism_top_icon_button, status_dot, tiny_tag_pill,
 };
 use rune::{Cursor, Cx, El, col, row, text};
-use rune_kit::ButtonVariant;
 
-use super::compact_button;
-use crate::app_state::{ConfirmDialogState, HacAppState, PolicyGroupDraft};
+use super::micro_icon_button;
+use crate::app_state::{ConfirmDialogState, HacAppState, NavPage, PolicyGroupDraft};
 use crate::commands::AppCommand;
 
 fn group_type_label<'a>(group_type: &'a str, s: &'static UiStrings) -> &'a str {
@@ -36,7 +38,7 @@ fn group_type_tone(group_type: &str) -> StatusTone {
     }
 }
 
-struct MemberPillSpec<'a> {
+struct MemberChipSpec<'a> {
     group_tag: &'a str,
     member_tag: &'a str,
     sub_group_id: i64,
@@ -45,46 +47,56 @@ struct MemberPillSpec<'a> {
     delay_ms: Option<i64>,
 }
 
-fn member_pill(theme: &HacTheme, s: &'static UiStrings, spec: &MemberPillSpec<'_>) -> El {
+fn member_chip(theme: &HacTheme, s: &'static UiStrings, spec: &MemberChipSpec<'_>) -> El {
     let t = &theme.tokens;
     let active = spec.active;
     let fg = if active { t.primary } else { t.text };
-    let bg = if active { t.primary_soft } else { t.block };
+    let bg = if active {
+        rune_kit::over(t.primary.alpha(0.11), t.card)
+    } else {
+        t.block
+    };
     let border = if active {
         t.primary_border
     } else {
         t.card_border
     };
 
-    let mut pill = row()
+    let mut chip = row()
         .key(format!("pg-member-{}-{}", spec.group_tag, spec.member_tag))
-        .px(10.0)
-        .py(6.0)
-        .gap(6.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(7.0)
         .center_y()
-        .radius(t.radii.control)
+        .radius(14.0)
+        .continuous_corners()
         .fill(bg)
-        .border(if active { 1.3 } else { 1.0 }, border)
+        .border(if active { 1.35 } else { 1.0 }, border)
         .child(status_dot(
             if active { t.primary } else { t.text_faint },
             6.0,
-        ))
-        .child(
-            text(spec.member_tag.to_string())
-                .font(if active {
-                    theme.kit.ty.small_medium
-                } else {
-                    theme.kit.ty.small
-                })
-                .color(fg)
-                .single_line(),
-        );
+        ));
+
+    if let Some(cc) = infer_country_code_from_node_name(spec.member_tag) {
+        chip = chip.child(country_flag_svg(theme, cc, 20.0, 13.0));
+    }
+
+    chip = chip.child(
+        text(spec.member_tag.to_string())
+            .font(if active {
+                theme.ty.body_medium
+            } else {
+                theme.ty.body
+            })
+            .color(fg)
+            .single_line(),
+    );
 
     if let Some(ms) = spec.delay_ms {
         let (lat_fg, _) = latency_colors(t, ms);
-        pill = pill.child(
+        chip = chip.child(
             text(format_latency_ms(ms, s.timeout))
-                .font(theme.kit.ty.mono)
+                .font(theme.ty.mono_sm)
                 .color(lat_fg)
                 .single_line(),
         );
@@ -94,12 +106,14 @@ fn member_pill(theme: &HacTheme, s: &'static UiStrings, spec: &MemberPillSpec<'_
         let g_tag = spec.group_tag.to_string();
         let m_tag = spec.member_tag.to_string();
         let sub_group_id = spec.sub_group_id;
-        pill = pill
+        chip = chip
             .role("button")
+            .label(spec.member_tag.to_string())
             .a11y_selected(active)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .hover_fill(if active { t.primary_soft } else { t.hover })
+            .hover_fill(if active { bg } else { t.hover })
+            .press_fill(t.pressed)
             .on_press(move |st: &mut HacAppState| {
                 st.dispatch(AppCommand::SelectGroupMember {
                     group_tag: g_tag.clone(),
@@ -109,7 +123,7 @@ fn member_pill(theme: &HacTheme, s: &'static UiStrings, spec: &MemberPillSpec<'_
             });
     }
 
-    pill
+    chip
 }
 
 fn build_policy_group_card(
@@ -146,6 +160,8 @@ fn build_policy_group_card(
     });
     let sub_group_id = cfg.and_then(|g| g.origin_group_id).unwrap_or(0);
     let testing = state.testing_groups.contains(tag);
+    let tone = group_type_tone(group_type);
+    let tone_accent = tone.accent_color(theme);
 
     let mut header_left = row()
         .grow(1.0)
@@ -154,41 +170,55 @@ fn build_policy_group_card(
         .center_y()
         .flex_wrap()
         .gap(8.0)
+        .child(status_dot(tone_accent, 7.0))
         .child(
             text(tag.to_string())
-                .font(theme.kit.ty.body_medium)
+                .font(theme.ty.row_title_medium)
                 .color(t.text)
                 .single_line(),
         )
-        .child(status_badge(
+        .child(tiny_tag_pill(
             theme,
             group_type_label(group_type, s),
-            group_type_tone(group_type),
+            Some(tone_accent),
         ));
 
     if !resolved.is_empty() {
-        header_left = header_left.child(status_badge(
-            theme,
-            format!("→ {resolved}"),
-            StatusTone::Neutral,
-        ));
+        header_left = header_left.child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .px(8.0)
+                .py(3.0)
+                .radius(t.radii.badge)
+                .fill(t.block)
+                .child(hac_icon(HacGlyph::ChevronRight, 11.0, t.text_faint, false))
+                .child(
+                    text(resolved.to_string())
+                        .font(theme.ty.caption_medium)
+                        .color(t.text_muted)
+                        .single_line(),
+                ),
+        );
     }
     if let Some(rt) = runtime
         && rt.delay_ms > 0
     {
-        header_left = header_left.child(status_badge(
+        let (lat_fg, _) = latency_colors(t, rt.delay_ms);
+        header_left = header_left.child(tiny_tag_pill(
             theme,
             format_latency_ms(rt.delay_ms, s.timeout),
-            StatusTone::Success,
+            Some(lat_fg),
         ));
     }
 
     let tag_for_test = tag.to_string();
-    let mut actions = row().center_y().gap(6.0).child(compact_button(
+    let mut actions = row().center_y().gap(4.0).child(micro_icon_button(
         theme,
         format!("pg-test-{tag}"),
+        HacGlyph::Bolt,
         if testing { s.testing } else { s.test_latency },
-        ButtonVariant::Neutral,
+        false,
         testing,
         move |st: &mut HacAppState| {
             st.testing_groups.insert(tag_for_test.clone());
@@ -216,21 +246,23 @@ fn build_policy_group_card(
         let pg_tag = pg.tag.clone();
 
         actions = actions
-            .child(compact_button(
+            .child(micro_icon_button(
                 theme,
                 format!("pg-edit-{pg_id}"),
+                HacGlyph::Edit,
                 s.edit,
-                ButtonVariant::Ghost,
+                false,
                 false,
                 move |st: &mut HacAppState| {
                     st.open_policy_group_editor(draft.clone());
                 },
             ))
-            .child(compact_button(
+            .child(micro_icon_button(
                 theme,
                 format!("pg-del-{pg_id}"),
+                HacGlyph::Delete,
                 s.delete,
-                ButtonVariant::GhostMuted,
+                true,
                 false,
                 move |st: &mut HacAppState| {
                     st.open_confirm(ConfirmDialogState {
@@ -263,7 +295,7 @@ fn build_policy_group_card(
             s.policy_group_empty.to_string()
         };
         text(hint)
-            .font(theme.kit.ty.small)
+            .font(theme.ty.caption)
             .color(t.text_muted)
             .single_line()
     } else {
@@ -272,10 +304,10 @@ fn build_policy_group_card(
             .map(|m| {
                 let is_sel = !selected.is_empty() && m == selected;
                 let ms = delays.and_then(|map| map.get(m).copied());
-                member_pill(
+                member_chip(
                     theme,
                     s,
-                    &MemberPillSpec {
+                    &MemberChipSpec {
                         group_tag: tag,
                         member_tag: m,
                         sub_group_id,
@@ -289,18 +321,21 @@ fn build_policy_group_card(
         chip_row(pills)
     };
 
-    prism_card(
+    prism_grouped_card(
         theme,
+        false,
         vec![
             row()
                 .w_full()
+                .px(18.0)
+                .py(14.0)
                 .center_y()
                 .justify_between()
                 .gap(10.0)
                 .child(header_left)
                 .child(actions),
-            hairline_divider(theme),
-            members_el,
+            hairline_divider_inset(theme, 18.0, 18.0),
+            col().w_full().px(18.0).py(14.0).child(members_el),
         ],
     )
 }
@@ -312,6 +347,7 @@ pub fn view_policy_groups(
     _cx: &mut Cx<HacAppState>,
     _layer: &mut Vec<El>,
 ) -> El {
+    let t = &theme.tokens;
     let runtime_by_tag: BTreeMap<&str, &OutboundGroupSnapshot> = state
         .runtime_groups
         .iter()
@@ -330,26 +366,74 @@ pub fn view_policy_groups(
         cards.push(build_policy_group_card(state, theme, s, Some(pg), rt));
     }
 
-    // Include runtime-only groups (e.g. imported from Clash/sing-box full subscriptions).
+    // Include runtime-only groups (e.g. imported from Clash/sing-box full subscriptions)
     for rg in &state.runtime_groups {
         if !seen_tags.contains(rg.tag.as_str()) {
             cards.push(build_policy_group_card(state, theme, s, None, Some(rg)));
         }
     }
 
-    let subtitle = s.groups_summary(cards.len(), state.profiles.len());
+    let summary = s.groups_summary(cards.len(), state.profiles.len());
     let lang_for_defaults = state.settings.language.clone();
 
-    let header = page_header(
+    let subtab_switch = prism_segmented_control(
         theme,
-        s.policy_groups_title,
-        Some(&subtitle),
+        "pg-subtab-seg",
+        &[
+            SegmentOption::with_glyph(s.nav_proxies, HacGlyph::Proxies),
+            SegmentOption::with_glyph(s.nav_policy_groups, HacGlyph::RuleSets),
+        ],
+        1,
+        false,
+        |st: &mut HacAppState, idx: usize| {
+            st.proxies_subtab = idx;
+            st.navigate(if idx == 1 {
+                NavPage::PolicyGroups
+            } else {
+                NavPage::Proxies
+            });
+        },
+    );
+
+    let toolbar = prism_toolbar(
         vec![
-            pill_button(
+            subtab_switch,
+            text(summary)
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .single_line(),
+        ],
+        vec![
+            prism_top_icon_button(
+                theme,
+                "pg-refresh",
+                HacGlyph::Sync,
+                s.refresh,
+                false,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::RefreshPolicyGroups),
+            ),
+            prism_pill_button(
+                theme,
+                "pg-apply-defaults",
+                s.policy_group_auto_best,
+                Some(HacGlyph::Bolt),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
+                false,
+                move |st: &mut HacAppState| {
+                    st.dispatch(AppCommand::ApplyDefaultPolicyGroups {
+                        language: lang_for_defaults.clone(),
+                    });
+                },
+            ),
+            prism_pill_button(
                 theme,
                 "pg-add-group",
                 s.policy_group_add,
-                true,
+                Some(HacGlyph::Add),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Sm,
                 false,
                 |st: &mut HacAppState| {
                     st.open_policy_group_editor(PolicyGroupDraft {
@@ -362,26 +446,6 @@ pub fn view_policy_groups(
                     });
                 },
             ),
-            pill_button(
-                theme,
-                "pg-apply-defaults",
-                s.policy_group_auto_best,
-                false,
-                false,
-                move |st: &mut HacAppState| {
-                    st.dispatch(AppCommand::ApplyDefaultPolicyGroups {
-                        language: lang_for_defaults.clone(),
-                    });
-                },
-            ),
-            compact_button(
-                theme,
-                "pg-refresh",
-                s.refresh,
-                ButtonVariant::Ghost,
-                false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::RefreshPolicyGroups),
-            ),
         ],
     );
 
@@ -391,11 +455,13 @@ pub fn view_policy_groups(
             theme,
             s.policy_groups_title,
             s.policy_group_empty,
-            Some(pill_button(
+            Some(prism_pill_button(
                 theme,
                 "pg-empty-apply-defaults",
                 s.policy_group_auto_best,
-                true,
+                Some(HacGlyph::Bolt),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Md,
                 false,
                 move |st: &mut HacAppState| {
                     st.dispatch(AppCommand::ApplyDefaultPolicyGroups {
@@ -405,8 +471,8 @@ pub fn view_policy_groups(
             )),
         )
     } else {
-        col().w_full().gap(12.0).children(cards)
+        col().w_full().gap(14.0).children(cards)
     };
 
-    col().w_full().gap(14.0).child(header).child(body)
+    col().w_full().gap(14.0).child(toolbar).child(body)
 }
