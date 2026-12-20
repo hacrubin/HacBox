@@ -25,9 +25,7 @@ use rune_kit::{
 use crate::flags::country_flag_svg;
 use crate::format::{format_country_code, format_latency_ms, latency_colors, protocol_short_tag};
 use crate::icons::{HacGlyph, hac_icon};
-use crate::theme::{
-    HacShadows, HacTheme, PaletteId, ResolvedAppearance, ThemeAppearance, color_to_hex,
-};
+use crate::theme::{HacTheme, PaletteId, ResolvedAppearance, ThemeAppearance, color_to_hex};
 
 /// Semantic visual tone for badges, pills, and indicators.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -158,13 +156,12 @@ pub fn prism_card_clickable<M>(
     children: Vec<El>,
 ) -> El {
     let t = &theme.tokens;
-    let fill = if selected { t.primary_soft } else { t.card };
-    let border = if selected {
-        t.primary_border
+    let fill = if selected {
+        rune_kit::over(t.primary.alpha(0.08), t.card)
     } else {
-        t.card_border
+        t.card
     };
-    col()
+    let mut card = col()
         .key(key.into())
         .role("button")
         .focusable(true)
@@ -175,10 +172,13 @@ pub fn prism_card_clickable<M>(
         .radius(t.radii.node)
         .continuous_corners()
         .fill(fill)
-        .border(if selected { 1.4 } else { 1.0 }, border)
-        .hover_fill(if selected { t.primary_soft } else { t.hover })
+        .hover_fill(if selected { fill } else { t.hover })
         .on_press(on_press)
-        .children(children)
+        .children(children);
+    if !selected {
+        card = card.border(1.0, t.card_border);
+    }
+    card
 }
 
 /// Grouped preference / list container (`radius: 24`, continuous corners, zero inner gap so
@@ -699,12 +699,10 @@ pub fn prism_switch_row<M>(
     }
 }
 
-/// 1:1 Electron/Android `HeroPowerCapsule` (`64 × 39pt` pill):
-/// - Running: luminous `conic_gradient` ring border around tinted inner capsule + filled `Stop` icon
-/// - Transitioning: soft primary ring + `Sync` vector icon
+/// 1:1 Electron/Android `HeroPowerCapsule` (`64 × 39pt` borderless pill):
+/// - Running: soft borderless primary tint (`0.14` light / `0.22` dark) + filled `Stop` icon
+/// - Transitioning: soft borderless primary tint + `Sync` vector icon
 /// - Stopped: vibrant solid primary capsule + filled `Play` icon
-///
-/// 100% pure CPU under `CpuFirst::Only` (uses `Kind::Radial` conic gradient + `Kind::Shadow`).
 pub fn hero_power_capsule<M>(
     theme: &HacTheme,
     key: impl Into<String>,
@@ -719,15 +717,7 @@ pub fn hero_power_capsule<M>(
 
     if is_running {
         let p = t.primary;
-        let inner_bg = rune_kit::over(p.alpha(0.13), t.card);
-        let inner = el()
-            .w_full()
-            .h_full()
-            .radius(t.radii.pill)
-            .fill(inner_bg)
-            .center()
-            .child(hac_icon(HacGlyph::Stop, 16.0, p, true));
-
+        let fill_bg = p.alpha(if theme.is_dark() { 0.22 } else { 0.14 });
         return el()
             .key(key_str)
             .role("button")
@@ -735,24 +725,12 @@ pub fn hero_power_capsule<M>(
             .focusable(true)
             .cursor(Cursor::Pointer)
             .size(64.0, 39.0)
-            .padding(2.0)
             .radius(t.radii.pill)
-            .conic_gradient(
-                [0.5, 0.5],
-                0.7,
-                [
-                    (0.0, p.alpha(0.18)),
-                    (0.50, p.alpha(0.22)),
-                    (0.72, p.alpha(0.55)),
-                    (0.86, p.alpha(0.98)),
-                    (0.95, p.alpha(0.32)),
-                    (1.0, p.alpha(0.18)),
-                ],
-            )
-            .box_shadow(HacShadows::accent_glow(p, theme.is_dark()))
-            .hover_brightness(1.06)
+            .fill(fill_bg)
+            .hover_brightness(if theme.is_dark() { 1.08 } else { 0.96 })
             .on_press(on_press)
-            .child(inner);
+            .center()
+            .child(hac_icon(HacGlyph::Stop, 15.0, p, true));
     }
 
     if is_transitioning {
@@ -763,8 +741,7 @@ pub fn hero_power_capsule<M>(
             .disabled(true)
             .size(64.0, 39.0)
             .radius(t.radii.pill)
-            .fill(t.primary.alpha(0.14))
-            .border(1.5, t.primary.alpha(0.28))
+            .fill(t.primary.alpha(if theme.is_dark() { 0.20 } else { 0.14 }))
             .center()
             .child(hac_icon(HacGlyph::Sync, 16.0, t.primary, false));
     }
@@ -953,11 +930,6 @@ pub fn prism_top_icon_button<M>(
 ) -> El {
     let t = &theme.tokens;
     let bg = if active { t.primary_soft } else { t.card };
-    let border = if active {
-        t.primary.alpha(0.22)
-    } else {
-        t.card_border
-    };
     let fg = if active { t.primary } else { t.text_muted };
 
     let mut btn = el()
@@ -968,9 +940,11 @@ pub fn prism_top_icon_button<M>(
         .size(34.0, 34.0)
         .radius(17.0)
         .fill(bg)
-        .border(1.0, border)
         .center()
         .child(hac_icon(glyph, 16.0, fg, active));
+    if !active {
+        btn = btn.border(1.0, t.card_border);
+    }
 
     if disabled {
         btn = btn.disabled(true).opacity(0.45);
@@ -1223,7 +1197,7 @@ pub fn tool_hub_card<M>(
         false,
     ));
 
-    row()
+    let mut card = row()
         .key(key.into())
         .role("button")
         .label(title_str)
@@ -1237,19 +1211,15 @@ pub fn tool_hub_card<M>(
         .radius(t.radii.card)
         .continuous_corners()
         .fill(if selected { t.primary_soft } else { t.card })
-        .border(
-            if selected { 1.4 } else { 1.0 },
-            if selected {
-                t.primary_border
-            } else {
-                t.card_border
-            },
-        )
         .hover_fill(if selected { t.primary_soft } else { t.hover })
         .on_press(on_press)
         .child(icon_well)
         .child(copy)
-        .child(tail)
+        .child(tail);
+    if !selected {
+        card = card.border(1.0, t.card_border);
+    }
+    card
 }
 
 /// 1:1 Electron/Android `ProfileTrafficBar`: solid quota ratio bar OR Silk-Aurora horizontal

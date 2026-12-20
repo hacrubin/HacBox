@@ -1736,11 +1736,6 @@ pub struct RegionHeaderSpec<'a> {
 pub fn region_header_card(theme: &HacTheme, spec: &RegionHeaderSpec<'_>, trailing: Vec<El>) -> El {
     let t = &theme.tokens;
     let meta = region_landmark_meta(spec.country_code);
-    let accent_border = if spec.connected {
-        t.primary_border
-    } else {
-        t.card_border
-    };
 
     let sky_top = t.primary.alpha(if spec.connected {
         if theme.is_dark() { 0.20 } else { 0.14 }
@@ -1807,7 +1802,7 @@ pub fn region_header_card(theme: &HacTheme, spec: &RegionHeaderSpec<'_>, trailin
         .continuous_corners()
         .clip_rounded(t.radii.card_hero)
         .fill(t.card)
-        .border(if spec.connected { 1.3 } else { 1.0 }, accent_border)
+        .border(1.0, t.card_border)
         .child(el().w_full().gradient(sky_top, sky_bottom).child(banner))
         .child(content)
 }

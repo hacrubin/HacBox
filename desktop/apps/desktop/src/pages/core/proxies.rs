@@ -251,16 +251,12 @@ fn build_node_card(
         format!("{}:{}", profile.config.server, profile.config.server_port)
     };
 
-    // Exact Electron sRGB selected tint: `color-mix(in srgb, primary 11%, card)`
+    // Subtle borderless-style Prism selection tint (`color-mix(in srgb, primary 9%, card)`)
+    // with calm neutral card hairline (zero colored border).
     let fill = if selected {
-        rune_kit::over(t.primary.alpha(0.11), t.card)
+        rune_kit::over(t.primary.alpha(0.09), t.card)
     } else {
         t.card
-    };
-    let border = if selected {
-        t.primary_border
-    } else {
-        t.card_border
     };
 
     // Clickable upper identity region (keeps `node-select-{pid}` test key)
@@ -414,7 +410,7 @@ fn build_node_card(
         .radius(t.radii.node)
         .continuous_corners()
         .fill(fill)
-        .border(if selected { 1.4 } else { 1.0 }, border)
+        .border(1.0, t.card_border)
         .child(select_region)
         .child(footer)
 }
@@ -504,6 +500,7 @@ pub fn view_proxies(
         .appearance(SelectAppearance::Field)
         .control_size(ControlSize::Regular)
         .width(142.0)
+        .label(s.sort_default)
         .current(Some(current_sort))
         .open_state(
             &state.select_states.proxy_sort_mode,

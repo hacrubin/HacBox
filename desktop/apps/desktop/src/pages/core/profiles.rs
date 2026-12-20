@@ -45,14 +45,9 @@ fn build_profile_card(
     let is_sub = is_subscription(group);
 
     let card_fill = if active {
-        rune_kit::over(t.primary.alpha(0.08), t.card)
+        rune_kit::over(t.primary.alpha(0.07), t.card)
     } else {
         t.card
-    };
-    let card_border = if active {
-        t.primary_border
-    } else {
-        t.card_border
     };
 
     let icon_well = el()
@@ -260,7 +255,7 @@ fn build_profile_card(
         .radius(t.radii.card_lg)
         .continuous_corners()
         .fill(card_fill)
-        .border(if active { 1.4 } else { 1.0 }, card_border)
+        .border(1.0, t.card_border)
         .child(header);
 
     if is_sub {

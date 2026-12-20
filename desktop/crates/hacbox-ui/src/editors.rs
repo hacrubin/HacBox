@@ -239,11 +239,6 @@ pub fn filter_chip<M>(
     let label_str = label.into();
     let fg = if active { t.primary } else { t.text_muted };
     let bg = if active { t.primary_soft } else { t.block };
-    let border = if active {
-        t.primary_border
-    } else {
-        t.card_border
-    };
 
     let mut chip = row()
         .key(key.into())
@@ -258,7 +253,6 @@ pub fn filter_chip<M>(
         .center_y()
         .radius(t.radii.pill)
         .fill(bg)
-        .border(1.0, border)
         .hover_fill(if active { t.primary_soft } else { t.hover })
         .on_press(on_press)
         .child(

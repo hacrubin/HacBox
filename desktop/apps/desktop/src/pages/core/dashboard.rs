@@ -23,8 +23,8 @@ use hacbox_ui::{
     hairline_divider_inset, hero_connect_orb, hero_power_capsule,
     infer_country_code_from_node_name, inline_alert_banner, latency_colors, latency_pill, mask_ip,
     panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_segmented_control,
-    prism_switch, protocol_color_badge, protocol_short_tag, pulsing_status_dot,
-    throughput_line_chart_static, tiny_tag_pill,
+    prism_switch, protocol_color_badge, protocol_short_tag, protocol_tag, pulsing_status_dot,
+    section_header_icon, throughput_line_chart_static, tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -39,10 +39,22 @@ fn status_dot_and_label(
 ) -> (Color, &'static str) {
     let t = &theme.tokens;
     match state.status.state {
-        CoreState::Running => (t.green, s.status_connected),
-        CoreState::Starting => (t.primary, s.status_connecting),
+        CoreState::Running => (t.primary, s.status_connected),
+        CoreState::Starting => (t.amber, s.status_connecting),
         CoreState::Stopping => (t.amber, s.status_disconnecting),
         CoreState::Stopped => (t.text_faint, s.status_disconnected),
+    }
+}
+
+fn format_compact_duration(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
     }
 }
 
@@ -78,31 +90,18 @@ fn resolved_country_code(state: &HacAppState) -> String {
     "WORLD".to_string()
 }
 
-fn active_group_name(state: &HacAppState) -> Option<&str> {
-    let gid = state
-        .active_profile()
-        .map(|p| p.group_id)
-        .filter(|&id| id > 0)
-        .unwrap_or(state.settings.selected_group_id);
-    state
-        .groups
-        .iter()
-        .find(|g| g.id == gid)
-        .map(|g| g.name.as_str())
-}
-
 fn intake_summary_label(state: &HacAppState, s: &'static UiStrings) -> String {
     if is_direct_mode(state) {
         return s.mode_direct.to_string();
     }
     let mut parts = Vec::new();
+    if state.settings.system_proxy_enabled {
+        parts.push(s.system_proxy);
+    }
     if state.settings.tun_enabled {
         parts.push("TUN");
     } else if state.platform == PlatformKind::Windows && state.settings.win_bridge_enabled {
         parts.push(s.win_bridge_mode);
-    }
-    if state.settings.system_proxy_enabled {
-        parts.push(s.system_proxy);
     }
     if parts.is_empty() {
         let port = effective_mixed_port(state);
@@ -318,7 +317,7 @@ fn landmark_connect_pill(
             if theme.is_dark() {
                 Color::WHITE.alpha(0.10)
             } else {
-                t.primary.alpha(0.18)
+                t.card_border
             },
         )
     } else {
@@ -378,17 +377,25 @@ fn quality_meta(
         return None;
     }
     let (label, color) = match q.as_str() {
-        "clean" | "good" | "low" => (
+        "clean" | "low" => (
             match locale {
-                ResolvedLocale::En => "Clean",
-                ResolvedLocale::ZhTw => "純淨度 良好",
-                ResolvedLocale::ZhCn => "纯净度 良好",
+                ResolvedLocale::En => "Purity Clean",
+                ResolvedLocale::ZhTw => "純淨度 極佳",
+                ResolvedLocale::ZhCn => "纯净度 极佳",
             },
             t.green,
         ),
+        "good" => (
+            match locale {
+                ResolvedLocale::En => "Purity Good",
+                ResolvedLocale::ZhTw => "純淨度 良好",
+                ResolvedLocale::ZhCn => "纯净度 良好",
+            },
+            t.primary,
+        ),
         "moderate" | "medium" | "fair" => (
             match locale {
-                ResolvedLocale::En => "Moderate",
+                ResolvedLocale::En => "Purity Fair",
                 ResolvedLocale::ZhTw => "純淨度 一般",
                 ResolvedLocale::ZhCn => "纯净度 一般",
             },
@@ -396,7 +403,7 @@ fn quality_meta(
         ),
         "risky" | "high" | "poor" => (
             match locale {
-                ResolvedLocale::En => "Risky",
+                ResolvedLocale::En => "Purity Risky",
                 ResolvedLocale::ZhTw => "純淨度 較差",
                 ResolvedLocale::ZhCn => "纯净度 较差",
             },
@@ -405,6 +412,231 @@ fn quality_meta(
         _ => (info.quality.as_str(), t.text_muted),
     };
     Some((label.to_string(), color))
+}
+
+fn ip_type_label(info: &EgressIpInfo, locale: ResolvedLocale) -> Option<String> {
+    let raw = info.ip_type.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let label = match raw.to_ascii_lowercase().as_str() {
+        "datacenter" | "hosting" => match locale {
+            ResolvedLocale::En => "Datacenter",
+            ResolvedLocale::ZhTw => "機房 IP",
+            ResolvedLocale::ZhCn => "机房 IP",
+        },
+        "residential" | "isp" => match locale {
+            ResolvedLocale::En => "Residential",
+            ResolvedLocale::ZhTw => "住宅 IP",
+            ResolvedLocale::ZhCn => "住宅 IP",
+        },
+        "mobile" => match locale {
+            ResolvedLocale::En => "Mobile",
+            ResolvedLocale::ZhTw => "行動 IP",
+            ResolvedLocale::ZhCn => "移动 IP",
+        },
+        "business" | "corporate" => match locale {
+            ResolvedLocale::En => "Business",
+            ResolvedLocale::ZhTw => "商寬 IP",
+            ResolvedLocale::ZhCn => "商宽 IP",
+        },
+        _ => raw,
+    };
+    Some(label.to_string())
+}
+
+/// 1:1 Electron Classic Seamless Egress IP Zone (`DashboardPage.tsx` lines 650-740):
+/// - Row 1: `[36×24 flag]` + IP + `[代理出口]` (borderless soft-blue pill),
+///   sub-tags `[机房 IP]` (neutral `t.block`) + `[纯净度 良好]` (soft-blue pill),
+///   circular `t.block` refresh button on right.
+/// - Row 2: dedicated full-width `组织 <org>` row with far-right `ChevronDown` toggling drawer.
+fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
+    let t = &theme.tokens;
+    let outbound_tag = if is_direct_mode(state) {
+        "direct".to_string()
+    } else {
+        "proxy".to_string()
+    };
+
+    let refresh_btn = el()
+        .key("dash-egress-refresh")
+        .role("button")
+        .label(s.refresh)
+        .focusable(!state.egress_loading)
+        .disabled(state.egress_loading)
+        .cursor(Cursor::Pointer)
+        .size(28.0, 28.0)
+        .radius(14.0)
+        .fill(t.block)
+        .hover_fill(t.hover)
+        .center()
+        .on_press(move |st: &mut HacAppState| {
+            st.dispatch(AppCommand::InspectEgress {
+                outbound_tag: outbound_tag.clone(),
+            });
+        })
+        .child(hac_icon(HacGlyph::Sync, 14.0, t.text_muted, false));
+
+    let Some(ref info) = state.egress_ip else {
+        return row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(10.0)
+            .child(
+                row()
+                    .center_y()
+                    .gap(10.0)
+                    .child(hac_icon(HacGlyph::Proxies, 18.0, t.text_faint, false))
+                    .child(
+                        text(if state.egress_loading {
+                            s.egress_detecting
+                        } else {
+                            s.egress_tap_to_retry
+                        })
+                        .font(theme.ty.body)
+                        .color(t.text_muted)
+                        .truncate(),
+                    ),
+            )
+            .child(refresh_btn);
+    };
+
+    let shown_ip = if state.dashboard_ip_revealed {
+        info.ip.clone()
+    } else {
+        mask_ip(&info.ip)
+    };
+    let route_pill = tiny_tag_pill(
+        theme,
+        if info.is_direct {
+            s.egress_direct
+        } else {
+            s.egress_proxy
+        },
+        (!info.is_direct).then_some(t.primary),
+    );
+
+    let mut sub_tags = row().center_y().flex_wrap().gap(6.0);
+    let mut has_sub_tags = false;
+    if let Some(type_lbl) = ip_type_label(info, s.locale) {
+        sub_tags = sub_tags.child(tiny_tag_pill(theme, type_lbl, None));
+        has_sub_tags = true;
+    }
+    if let Some((q_lbl, q_color)) = quality_meta(info, theme, s.locale) {
+        sub_tags = sub_tags.child(tiny_tag_pill(theme, q_lbl, Some(q_color)));
+        has_sub_tags = true;
+    }
+
+    let mut ip_stack = col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(
+        row()
+            .key("dash-egress-reveal")
+            .role("button")
+            .label(s.egress_ip)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .center_y()
+            .gap(8.0)
+            .min_w(0.0)
+            .on_press(|st: &mut HacAppState| {
+                st.dashboard_ip_revealed = !st.dashboard_ip_revealed;
+            })
+            .child(
+                text(shown_ip)
+                    .font(theme.ty.card_title)
+                    .color(t.text)
+                    .truncate(),
+            )
+            .child(route_pill),
+    );
+    if has_sub_tags {
+        ip_stack = ip_stack.child(sub_tags);
+    }
+
+    let top_row = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(12.0)
+                .child(country_flag_svg(theme, &info.country_code, 36.0, 24.0))
+                .child(ip_stack),
+        )
+        .child(refresh_btn);
+
+    let org_prefix = match s.locale {
+        ResolvedLocale::En => "Org",
+        ResolvedLocale::ZhTw => "組織",
+        ResolvedLocale::ZhCn => "组织",
+    };
+    let org_summary = if !info.org.trim().is_empty() {
+        info.org.trim().to_string()
+    } else if !info.asn.trim().is_empty() {
+        info.asn.trim().to_string()
+    } else {
+        match (info.country.trim(), info.city.trim()) {
+            ("", "") => String::new(),
+            (c, "") => c.to_string(),
+            ("", ci) => ci.to_string(),
+            (c, ci) => format!("{c}, {ci}"),
+        }
+    };
+
+    let mut zone = col().w_full().gap(10.0).child(top_row);
+    if !org_summary.is_empty() {
+        let expand_glyph = if state.dashboard_egress_expanded {
+            HacGlyph::ArrowUp
+        } else {
+            HacGlyph::ChevronDown
+        };
+        zone = zone.child(
+            row()
+                .key("dash-egress-expand")
+                .role("button")
+                .label(org_summary.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .py(2.0)
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .on_press(|st: &mut HacAppState| {
+                    st.dashboard_egress_expanded = !st.dashboard_egress_expanded;
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(org_prefix)
+                                .font(theme.ty.micro)
+                                .color(t.text_faint)
+                                .single_line(),
+                        )
+                        .child(
+                            text(org_summary)
+                                .font(theme.ty.caption_medium)
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                )
+                .child(hac_icon(expand_glyph, 13.0, t.text_faint, false)),
+        );
+    }
+    if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
+        zone = zone.child(drawer);
+    }
+    zone
 }
 
 /// 1:1 Electron `InlineEgressControl`: flag + clickable masked/revealed IP + quality/route pill
@@ -733,30 +965,37 @@ fn intake_control_row<M1, M2>(
     let t = &theme.tokens;
     let active_tint = checked && !disabled;
 
-    let row_bg = if active_tint {
-        rune_kit::over(t.primary.alpha(0.08), t.card)
-    } else if standalone_card {
+    // 1:1 Electron IntakeSwitchTile & DesktopIntakeControlRow:
+    // - Classic standalone cards: pure neutral `t.card` + `t.card_border` + dark `t.text`
+    //   (NEVER blue fill, NEVER blue border, NEVER blue title — ONLY icon well + Switch accent!)
+    // - Embedded rows (Landmark/Focus/Compact): borderless `t.block` OFF / ultra-soft
+    //   borderless `over(primary 6%, card)` ON, dark `t.text`, ZERO colored border.
+    let row_bg = if standalone_card {
         t.card
+    } else if active_tint {
+        rune_kit::over(t.primary.alpha(0.06), t.card)
     } else {
         t.block
     };
     let well_bg = if active_tint {
-        t.primary.alpha(0.14)
+        t.primary.alpha(0.13)
     } else if standalone_card {
         t.block
     } else {
         t.card
     };
+    let well_sz = if standalone_card { 32.0 } else { 28.0 };
+    let well_rad = if standalone_card { 10.0 } else { 9.0 };
 
     let icon_well = el()
-        .size(28.0, 28.0)
-        .radius(9.0)
+        .size(well_sz, well_sz)
+        .radius(well_rad)
         .continuous_corners()
         .fill(well_bg)
         .center()
         .child(hac_icon(
             glyph,
-            15.0,
+            if standalone_card { 16.0 } else { 15.0 },
             if active_tint { t.primary } else { t.text_muted },
             active_tint,
         ))
@@ -770,18 +1009,12 @@ fn intake_control_row<M1, M2>(
         .gap(7.0)
         .child(
             text(title)
-                .font(if active_tint {
+                .font(if standalone_card || active_tint {
                     theme.ty.body_medium
                 } else {
                     theme.ty.body
                 })
-                .color(if disabled {
-                    t.text_faint
-                } else if active_tint {
-                    t.primary
-                } else {
-                    t.text
-                })
+                .color(if disabled { t.text_faint } else { t.text })
                 .truncate(),
         );
     if let Some((tag, tone)) = badge {
@@ -806,16 +1039,7 @@ fn intake_control_row<M1, M2>(
             .on_press(handler)
             .child(icon_well)
             .child(label_row)
-            .child(hac_icon(
-                HacGlyph::ChevronRight,
-                13.0,
-                if active_tint {
-                    t.primary.alpha(0.70)
-                } else {
-                    t.text_faint
-                },
-                false,
-            ))
+            .child(hac_icon(HacGlyph::ChevronRight, 13.0, t.text_faint, false))
     } else {
         row()
             .grow(1.0)
@@ -829,12 +1053,12 @@ fn intake_control_row<M1, M2>(
 
     let mut container = row()
         .w_full()
-        .px(if standalone_card { 14.0 } else { 12.0 })
+        .px(if standalone_card { 15.0 } else { 12.0 })
         .py(if standalone_card { 11.0 } else { 9.0 })
         .gap(10.0)
         .center_y()
         .justify_between()
-        .radius(if standalone_card { 18.0 } else { 14.0 })
+        .radius(if standalone_card { 22.0 } else { 14.0 })
         .continuous_corners()
         .fill(row_bg)
         .child(leading)
@@ -842,14 +1066,11 @@ fn intake_control_row<M1, M2>(
             theme, switch_key, title, checked, disabled, on_toggle,
         ));
     if standalone_card {
-        container = container.grow(1.0).shrink().min_w(205.0).border(
-            1.0,
-            if active_tint {
-                t.primary.alpha(0.22)
-            } else {
-                t.card_border
-            },
-        );
+        container = container
+            .grow(1.0)
+            .shrink()
+            .min_w(205.0)
+            .border(1.0, t.card_border);
     }
     container
 }
@@ -1275,6 +1496,10 @@ fn build_throughput_and_footer_card(
     prism_grouped_card(theme, false, vec![inner])
 }
 
+/// 1:1 Electron Classic active node row (`DashboardPage.tsx` lines 855-920):
+/// Integrated flat directly on the white/dark card (NO heavy `#F2F3F7` wrapper box),
+/// `36×36` soft-blue globe icon well, bold name, neutral gray `t.block` protocol tag,
+/// muted `server:port` host, plain semantic green/amber/red latency + `>` chevron.
 fn build_active_node_selector_card(
     state: &HacAppState,
     theme: &HacTheme,
@@ -1289,21 +1514,19 @@ fn build_active_node_selector_card(
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
-            .px(14.0)
-            .py(11.0)
+            .px(4.0)
+            .py(6.0)
             .gap(10.0)
             .center_y()
             .justify_between()
-            .radius(14.0)
-            .continuous_corners()
-            .fill(t.block)
+            .radius(12.0)
             .hover_fill(t.hover)
             .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
             .child(
                 row()
                     .center_y()
                     .gap(8.0)
-                    .child(tiny_tag_pill(theme, s.mode_direct, Some(t.green)))
+                    .child(hac_icon(HacGlyph::Route, 15.0, t.text_faint, false))
                     .child(
                         text(s.direct_mode_active_hint)
                             .font(theme.ty.caption)
@@ -1311,7 +1534,7 @@ fn build_active_node_selector_card(
                             .truncate(),
                     ),
             )
-            .child(hac_icon(HacGlyph::ChevronRight, 15.0, t.text_faint, false));
+            .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
     }
 
     let Some(profile) = state.active_profile() else {
@@ -1322,27 +1545,29 @@ fn build_active_node_selector_card(
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
-            .px(14.0)
-            .py(11.0)
+            .px(4.0)
+            .py(6.0)
             .gap(10.0)
             .center_y()
             .justify_between()
-            .radius(14.0)
-            .continuous_corners()
-            .fill(t.block)
+            .radius(12.0)
             .hover_fill(t.hover)
             .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
             .child(
-                col()
+                row()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
-                    .gap(2.0)
+                    .center_y()
+                    .gap(12.0)
                     .child(
-                        text(s.no_node_selected)
-                            .font(theme.ty.row_title_medium)
-                            .color(t.text)
-                            .truncate(),
+                        el().size(36.0, 36.0)
+                            .radius(11.0)
+                            .continuous_corners()
+                            .fill(t.block)
+                            .center()
+                            .child(hac_icon(HacGlyph::Proxies, 17.0, t.text_muted, false))
+                            .a11y_hidden(),
                     )
                     .child(
                         text(s.no_node_selected_hint)
@@ -1351,24 +1576,41 @@ fn build_active_node_selector_card(
                             .truncate(),
                     ),
             )
-            .child(hac_icon(HacGlyph::ChevronRight, 15.0, t.text_faint, false));
+            .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
     };
 
     let pid = profile.id;
-    let cc = infer_country_code_from_node_name(&profile.name).unwrap_or("--");
-    let group_label = active_group_name(state).unwrap_or("");
     let testing = state.testing_profile_ids.contains(&pid);
+    let host_text = if profile.protocol.trim().eq_ignore_ascii_case("CHAIN") {
+        let hops = profile
+            .config
+            .chain_hops
+            .as_ref()
+            .map(|h| h.len())
+            .unwrap_or(0);
+        match s.locale {
+            ResolvedLocale::En => format!("{hops} hops"),
+            _ => format!("{hops} 跳"),
+        }
+    } else {
+        format!("{}:{}", profile.config.server, profile.config.server_port)
+    };
+    let (lat_label, lat_color) = if testing {
+        ("…".to_string(), t.text_faint)
+    } else {
+        let (fg, _) = latency_colors(t, profile.latency_ms);
+        (format_latency_ms(profile.latency_ms, s.timeout), fg)
+    };
 
     row()
         .w_full()
-        .px(14.0)
-        .py(10.0)
+        .px(4.0)
+        .py(4.0)
         .gap(10.0)
         .center_y()
         .justify_between()
-        .radius(14.0)
-        .continuous_corners()
-        .fill(t.block)
+        .radius(12.0)
+        .hover_fill(t.hover)
         .child(
             row()
                 .key("dash-switch-node")
@@ -1380,15 +1622,23 @@ fn build_active_node_selector_card(
                 .shrink()
                 .min_w(0.0)
                 .center_y()
-                .gap(10.0)
+                .gap(12.0)
                 .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
-                .child(country_flag_svg(theme, cc, 28.0, 19.0))
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(11.0)
+                        .continuous_corners()
+                        .fill(t.primary.alpha(0.11))
+                        .center()
+                        .child(hac_icon(HacGlyph::Proxies, 18.0, t.primary, false))
+                        .a11y_hidden(),
+                )
                 .child(
                     col()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .gap(2.0)
+                        .gap(3.0)
                         .child(
                             text(profile.name.clone())
                                 .font(theme.ty.row_title_medium)
@@ -1399,19 +1649,13 @@ fn build_active_node_selector_card(
                             row()
                                 .center_y()
                                 .gap(6.0)
-                                .child(protocol_color_badge(theme, &profile.protocol))
+                                .min_w(0.0)
+                                .child(protocol_tag(theme, &profile.protocol))
                                 .child(
-                                    text(if group_label.is_empty() {
-                                        format!(
-                                            "{}:{}",
-                                            profile.config.server, profile.config.server_port
-                                        )
-                                    } else {
-                                        group_label.to_string()
-                                    })
-                                    .font(theme.ty.micro)
-                                    .color(t.text_muted)
-                                    .truncate(),
+                                    text(host_text)
+                                        .font(theme.ty.mono_sm)
+                                        .color(t.text_muted)
+                                        .truncate(),
                                 ),
                         ),
                 ),
@@ -1419,19 +1663,29 @@ fn build_active_node_selector_card(
         .child(
             row()
                 .center_y()
-                .gap(6.0)
-                .child(latency_pill(
-                    theme,
-                    format!("dash-active-ping-{pid}"),
-                    profile.latency_ms,
-                    testing,
-                    s.timeout,
-                    Some(move |st: &mut HacAppState| {
-                        st.testing_profile_ids.insert(pid);
-                        st.dispatch(AppCommand::TestNode(pid));
-                    }),
-                ))
-                .child(hac_icon(HacGlyph::ChevronRight, 15.0, t.text_faint, false)),
+                .gap(4.0)
+                .child(
+                    el().key(format!("dash-active-ping-{pid}"))
+                        .role("button")
+                        .label(lat_label.clone())
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(4.0)
+                        .radius(8.0)
+                        .hover_fill(t.hover)
+                        .on_press(move |st: &mut HacAppState| {
+                            st.testing_profile_ids.insert(pid);
+                            st.dispatch(AppCommand::TestNode(pid));
+                        })
+                        .child(
+                            text(lat_label)
+                                .font(theme.ty.mono_sm)
+                                .color(lat_color)
+                                .single_line(),
+                        ),
+                )
+                .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false)),
         )
 }
 
@@ -1732,16 +1986,40 @@ fn build_classic_bento_layout(
     let running = state.is_running();
     let busy = is_transitioning(state);
     let (dot_color, status_text) = status_dot_and_label(state, theme, s);
-    let duration_str = if running {
-        format_duration_ms(elapsed_connected_ms(state))
+    let duration_str = format_compact_duration(elapsed_connected_ms(state));
+    let mode_label = match outbound_mode_index(&state.settings.outbound_mode) {
+        1 => s.mode_global,
+        2 => s.mode_direct,
+        _ => s.mode_rule,
+    };
+    let status_chip_text = if is_direct_mode(state) {
+        mode_label.to_string()
     } else {
-        "00:00:00".to_string()
+        intake_summary_label(state, s)
     };
 
-    let mut hero_left_col = col()
+    let mut sub_meta_row =
+        row()
+            .pl(24.0)
+            .center_y()
+            .gap(8.0)
+            .child(tiny_tag_pill(theme, status_chip_text, None));
+    if running {
+        sub_meta_row = sub_meta_row.child(
+            text(duration_str)
+                .font(theme.ty.mono_sm)
+                .color(t.text_muted)
+                .single_line(),
+        );
+    }
+
+    // Top-Left Hero Card (zero horizontal divider cutting the card in half, 1:1 Electron Classic)
+    let hero_left_col = col()
         .w_full()
+        .h_full()
         .padding(20.0)
-        .gap(14.0)
+        .gap(16.0)
+        .justify_between()
         .child(
             row()
                 .w_full()
@@ -1753,7 +2031,7 @@ fn build_classic_bento_layout(
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .gap(4.0)
+                        .gap(6.0)
                         .child(
                             row()
                                 .center_y()
@@ -1766,16 +2044,7 @@ fn build_classic_bento_layout(
                                         .truncate(),
                                 ),
                         )
-                        .child(
-                            text(if running {
-                                format!("{} {duration_str}", s.dashboard_duration_label)
-                            } else {
-                                s.tap_to_connect.to_string()
-                            })
-                            .font(theme.ty.mono)
-                            .color(t.text_muted)
-                            .single_line(),
-                        ),
+                        .child(sub_meta_row),
                 )
                 .child(hero_power_capsule(
                     theme,
@@ -1790,14 +2059,9 @@ fn build_classic_bento_layout(
                     |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
                 )),
         )
-        .child(hairline_divider(theme))
-        .child(build_inline_egress(state, theme, s, false));
-    if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
-        hero_left_col = hero_left_col.child(drawer);
-    }
+        .child(build_classic_egress_zone(state, theme, s));
 
-    let hero_left =
-        prism_grouped_card(theme, false, vec![hero_left_col.h_full().justify_between()]).h_full();
+    let hero_left = prism_grouped_card(theme, false, vec![hero_left_col]).h_full();
 
     let mode_idx = outbound_mode_index(&state.settings.outbound_mode);
     let mode_opts = [
@@ -1813,26 +2077,31 @@ fn build_classic_bento_layout(
                 .w_full()
                 .h_full()
                 .padding(20.0)
-                .gap(12.0)
+                .gap(14.0)
                 .justify_between()
                 .child(
-                    text(s.outbound_mode)
-                        .font(theme.ty.row_title_medium)
-                        .color(t.text)
-                        .truncate(),
+                    col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(section_header_icon(
+                            theme,
+                            Some(HacGlyph::Tune),
+                            s.outbound_mode,
+                            None,
+                        ))
+                        .child(prism_segmented_control(
+                            theme,
+                            "dash-outbound-mode-seg",
+                            &mode_opts,
+                            mode_idx,
+                            true,
+                            |st: &mut HacAppState, idx: usize| {
+                                st.dispatch(AppCommand::SetOutboundMode(
+                                    outbound_mode_code(idx).to_string(),
+                                ));
+                            },
+                        )),
                 )
-                .child(prism_segmented_control(
-                    theme,
-                    "dash-outbound-mode-seg",
-                    &mode_opts,
-                    mode_idx,
-                    true,
-                    |st: &mut HacAppState, idx: usize| {
-                        st.dispatch(AppCommand::SetOutboundMode(
-                            outbound_mode_code(idx).to_string(),
-                        ));
-                    },
-                ))
                 .child(build_active_node_selector_card(state, theme, s)),
         ],
     )
@@ -1849,18 +2118,18 @@ fn build_classic_bento_layout(
         col().w_full().gap(16.0).child(hero_left).child(hero_right)
     };
 
-    // Middle: 3-column horizontal standalone intake cards (1:1 Image 3, no double box)
+    // Middle: 3-column pure white/dark neutral-border intake cards (1:1 Electron Classic)
     let intake_strip = row()
         .w_full()
         .flex_wrap()
-        .gap(12.0)
+        .gap(14.0)
         .children(build_intake_rows_styled(state, theme, s, true));
 
-    // Full-width spline chart card (footer metrics stand alone as 4 cards below per Image 3)
+    // Full-width spline chart card
     let chart_card =
-        build_throughput_and_footer_card(state, theme, s, "dashboard-classic-chart", 118.0, false);
+        build_throughput_and_footer_card(state, theme, s, "dashboard-classic-chart", 124.0, false);
 
-    // Bottom: 4 standalone KPI cards matching Image 3
+    // Bottom: 4 quiet 2-line minimal MetricTile cards (zero noisy 3rd sub-label lines!)
     let total_session = state
         .stats
         .downlink_total
@@ -1869,7 +2138,7 @@ fn build_classic_bento_layout(
     let mem_value = if running && state.stats.memory_bytes > 0 {
         format_bytes(state.stats.memory_bytes as u64)
     } else {
-        s.core_idle.to_string()
+        "--".to_string()
     };
     let port = effective_mixed_port(state);
 
@@ -1877,8 +2146,17 @@ fn build_classic_bento_layout(
                     glyph: HacGlyph,
                     label: &str,
                     value: String,
-                    sub: String,
+                    inline_tag: Option<&str>,
                     on_press: Option<fn(&mut HacAppState)>| {
+        let mut val_row = row()
+            .center_y()
+            .gap(7.0)
+            .min_w(0.0)
+            .child(text(value).font(theme.ty.kpi).color(t.text).truncate());
+        if let Some(tg) = inline_tag {
+            val_row = val_row.child(tiny_tag_pill(theme, tg, Some(t.primary)));
+        }
+
         let mut card = col()
             .key(key)
             .grow(1.0)
@@ -1886,8 +2164,8 @@ fn build_classic_bento_layout(
             .min_w(160.0)
             .px(16.0)
             .py(14.0)
-            .gap(6.0)
-            .radius(20.0)
+            .gap(10.0)
+            .radius(22.0)
             .continuous_corners()
             .fill(t.card)
             .border(1.0, t.card_border)
@@ -1896,11 +2174,12 @@ fn build_classic_bento_layout(
                     .w_full()
                     .center_y()
                     .justify_between()
+                    .gap(6.0)
                     .child(
                         row()
                             .center_y()
                             .gap(6.0)
-                            .child(hac_icon(glyph, 14.0, t.text_muted, false))
+                            .child(hac_icon(glyph, 15.0, t.text_muted, false))
                             .child(
                                 text(label)
                                     .font(theme.ty.caption_medium)
@@ -1914,13 +2193,7 @@ fn build_classic_bento_layout(
                         el().size(0.0, 0.0)
                     }),
             )
-            .child(text(value).font(theme.ty.kpi).color(t.text).truncate())
-            .child(
-                text(sub)
-                    .font(theme.ty.micro)
-                    .color(t.text_faint)
-                    .truncate(),
-            );
+            .child(val_row);
         if let Some(cb) = on_press {
             card = card
                 .role("button")
@@ -1936,17 +2209,13 @@ fn build_classic_bento_layout(
     let kpi_row = row()
         .w_full()
         .flex_wrap()
-        .gap(12.0)
+        .gap(14.0)
         .child(kpi_card(
             "dash-classic-kpi-traffic",
             HacGlyph::Traffic,
             s.session_traffic,
             format_bytes(total_session),
-            format!(
-                "↓ {} · ↑ {}",
-                format_bytes(state.stats.downlink_total.max(0) as u64),
-                format_bytes(state.stats.uplink_total.max(0) as u64),
-            ),
+            None,
             Some(|st: &mut HacAppState| st.navigate(NavPage::TrafficStats)),
         ))
         .child(kpi_card(
@@ -1954,7 +2223,7 @@ fn build_classic_bento_layout(
             HacGlyph::Connections,
             s.active_connections,
             state.stats.active_connections.max(0).to_string(),
-            s.tap_to_inspect.to_string(),
+            None,
             Some(|st: &mut HacAppState| st.navigate(NavPage::Connections)),
         ))
         .child(kpi_card(
@@ -1962,7 +2231,7 @@ fn build_classic_bento_layout(
             HacGlyph::Memory,
             s.core_memory,
             mem_value,
-            s.nav_tools.to_string(),
+            None,
             None,
         ))
         .child(kpi_card(
@@ -1970,11 +2239,7 @@ fn build_classic_bento_layout(
             HacGlyph::LocalProxy,
             s.local_proxy,
             format!(":{port}"),
-            if state.settings.allow_lan {
-                s.lan_exposed.to_string()
-            } else {
-                s.local_only.to_string()
-            },
+            state.settings.allow_lan.then_some("LAN"),
             Some(|st: &mut HacAppState| st.navigate(NavPage::Settings)),
         ));
 

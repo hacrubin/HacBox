@@ -1265,7 +1265,6 @@ fn view_policy_group_modal(
                     .center_y()
                     .radius(theme.tokens.radii.pill)
                     .fill(theme.tokens.primary_soft)
-                    .border(1.0, theme.tokens.primary_border)
                     .hover_fill(theme.tokens.primary.alpha(0.18))
                     .on_press(move |st: &mut HacAppState| {
                         if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal

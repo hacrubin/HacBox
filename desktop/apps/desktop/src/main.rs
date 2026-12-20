@@ -1532,7 +1532,10 @@ mod tests {
             city: "Tokyo".into(),
             org: "Equinix Japan".into(),
             asn: "AS15169".into(),
+            ip_type: "hosting".into(),
+            quality: "good".into(),
             is_proxy_or_vpn: true,
+            source: "ipapi.is".into(),
             ..Default::default()
         });
         for i in 0..48 {

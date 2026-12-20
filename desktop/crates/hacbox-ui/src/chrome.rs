@@ -308,9 +308,9 @@ pub fn prism_sidebar<S: 'static>(
     let intake_color = match st.intake_tone {
         StatusTone::Danger => t.red,
         StatusTone::Warning => t.amber,
-        StatusTone::Success => t.green,
-        StatusTone::Accent | StatusTone::Info => t.primary,
-        StatusTone::Neutral => t.text_faint,
+        StatusTone::Success | StatusTone::Accent | StatusTone::Info | StatusTone::Neutral => {
+            t.text_faint
+        }
     };
 
     let play_stop_glyph = if st.is_running {

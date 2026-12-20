@@ -52,14 +52,9 @@ fn member_chip(theme: &HacTheme, s: &'static UiStrings, spec: &MemberChipSpec<'_
     let active = spec.active;
     let fg = if active { t.primary } else { t.text };
     let bg = if active {
-        rune_kit::over(t.primary.alpha(0.11), t.card)
+        rune_kit::over(t.primary.alpha(0.11), t.block)
     } else {
         t.block
-    };
-    let border = if active {
-        t.primary_border
-    } else {
-        t.card_border
     };
 
     let mut chip = row()
@@ -71,7 +66,6 @@ fn member_chip(theme: &HacTheme, s: &'static UiStrings, spec: &MemberChipSpec<'_
         .radius(14.0)
         .continuous_corners()
         .fill(bg)
-        .border(if active { 1.35 } else { 1.0 }, border)
         .child(status_dot(
             if active { t.primary } else { t.text_faint },
             6.0,

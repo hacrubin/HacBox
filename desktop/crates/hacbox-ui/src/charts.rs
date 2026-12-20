@@ -123,20 +123,20 @@ pub fn prism_traffic_spline_chart(
                     .stroke_path(&stroke_p, sw, LineCap::Round, stroke_c);
             };
 
-        // Upload behind, download crisp primary curve on top
+        // Upload behind, download crisp primary curve on top (delicate sleek Electron curve)
         draw_series(
             &upload_bps,
-            gray.alpha(0.62),
-            gray.alpha(0.16),
-            gray.alpha(0.01),
-            1.8,
+            gray.alpha(0.50),
+            gray.alpha(0.06),
+            gray.alpha(0.0),
+            1.5,
         );
         draw_series(
             &download_bps,
-            primary.alpha(0.96),
-            primary.alpha(0.26),
-            primary.alpha(0.01),
-            2.3,
+            primary.alpha(0.92),
+            primary.alpha(0.14),
+            primary.alpha(0.0),
+            2.0,
         );
         shape
     })
