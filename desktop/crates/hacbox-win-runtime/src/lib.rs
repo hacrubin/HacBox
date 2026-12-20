@@ -1,10 +1,15 @@
 pub mod bypass;
+pub mod heap;
 pub mod lightweight;
 pub mod session_end;
 pub mod sysproxy;
 pub mod updater_plan;
 
 pub use bypass::{extract_direct_bypass_arg, resolve_active_scoped_rules};
+pub use heap::{
+    WinHeapOpGuard, compact_process_heap, is_heap_op_running, optimize_and_compact_if_idle,
+    optimize_if_idle, optimize_windows_heaps, try_acquire_heap_op,
+};
 pub use lightweight::{
     DesktopShellCoordinator, LIGHTWEIGHT_MAX_RETRY_DELAY_MS, LIGHTWEIGHT_RETRY_DELAY_MS,
     LightweightAction, LightweightController, LightweightMode, LightweightResult,

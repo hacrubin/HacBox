@@ -1238,12 +1238,18 @@ pub fn prism_segmented_control_glass<S: 'static>(
     )
 }
 
-/// Pure-CPU continuous rotating circular ring spinner matching Electron `QuietLatencySpan`
-/// (Image 1 — `[洛杉矶] Hy2` latency probe indicator).
+/// Adaptive continuous rotating circular ring spinner matching Electron `QuietLatencySpan`
+/// (latency probe / async loading indicator).
 ///
 /// Renders via Rune's `DirectTurn::Shape` fast path (pure leaf `canvas(Shape)` with no fill,
 /// border, shadow, icon, or `clip_rounded` ancestor) -> **0 offscreen layers, 0 `NeedsGpu`**.
-pub fn prism_ring_spinner(theme: &HacTheme, key: impl Into<String>, size: f32) -> El {
+/// Runs at `60fps` when `is_gpu` is `true` and `30fps` on CPU to minimize software redraw load.
+pub fn prism_ring_spinner_paced(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    size: f32,
+    is_gpu: bool,
+) -> El {
     let side = size.max(10.0);
     let half = side * 0.5;
     let stroke_w = (side * 0.135).clamp(1.75, 2.5);
@@ -1254,7 +1260,8 @@ pub fn prism_ring_spinner(theme: &HacTheme, key: impl Into<String>, size: f32) -
     let arc_path = Path::arc([half, half], r, -FRAC_PI_2, -FRAC_PI_2 + 2.1);
     let track = Shape::new().stroke_path(&track_path, stroke_w, LineCap::Round, color.alpha(0.20));
     let arc = Shape::new().stroke_path(&arc_path, stroke_w, LineCap::Round, color);
-    let spin = LoopSpec::rotation(0.85).fps(30.0).essential(true);
+    let fps = if is_gpu { 60.0 } else { 30.0 };
+    let spin = LoopSpec::rotation(0.85).fps(fps).essential(true);
 
     el().key(key.into())
         .role("progressbar")
@@ -1273,6 +1280,11 @@ pub fn prism_ring_spinner(theme: &HacTheme, key: impl Into<String>, size: f32) -
                 .pin(Some(0.0), None, None, Some(0.0))
                 .looping(spin),
         )
+}
+
+/// Pure-CPU (`30fps`, `0 NeedsGpu`) continuous rotating circular ring spinner.
+pub fn prism_ring_spinner(theme: &HacTheme, key: impl Into<String>, size: f32) -> El {
+    prism_ring_spinner_paced(theme, key, size, false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

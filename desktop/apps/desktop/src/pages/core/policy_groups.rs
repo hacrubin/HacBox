@@ -12,7 +12,7 @@ use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup, ProxyProfile};
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
     empty_state, format_latency_ms, hac_icon, hairline_divider_inset, latency_colors,
-    prism_pill_button, prism_popover_menu, prism_ring_spinner, prism_sticky_page,
+    prism_pill_button, prism_popover_menu, prism_ring_spinner_paced, prism_sticky_page_for,
     protocol_short_tag, status_dot,
 };
 use rune::{Color, Cursor, Cx, El, col, el, row, text};
@@ -101,6 +101,7 @@ fn build_candidate_card(
     delay_ms: Option<i64>,
     kind: CandidateKind<'_>,
     strip_emojis: bool,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     let bg = if active {
@@ -262,7 +263,12 @@ fn build_candidate_card(
 
     let right_indicator = if is_testing {
         let spin_id = profile_id.unwrap_or(0);
-        prism_ring_spinner(theme, format!("pg-spin-{group_tag}-{spin_id}"), 14.0)
+        prism_ring_spinner_paced(
+            theme,
+            format!("pg-spin-{group_tag}-{spin_id}"),
+            14.0,
+            is_gpu,
+        )
     } else {
         text(right_text)
             .font(theme.ty.mono_sm)
@@ -317,6 +323,7 @@ fn build_policy_group_card(
     profiles_by_name: &HashMap<&str, &ProxyProfile>,
     profiles_by_id: &HashMap<i64, &ProxyProfile>,
     all_group_tags: &HashSet<&str>,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     let strip_emojis = state.settings.strip_group_emojis.unwrap_or(true);
@@ -593,6 +600,7 @@ fn build_policy_group_card(
                         ms,
                         kind,
                         strip_emojis,
+                        is_gpu,
                     )
                 })
                 .collect();
@@ -859,6 +867,7 @@ pub fn view_policy_groups(
         );
     }
 
+    let is_gpu = cx.renderer_kind().is_gpu();
     let fallback_first =
         !state.policy_groups_initialized && state.expanded_policy_groups.is_empty();
     let mut cards: Vec<El> = Vec::with_capacity(ordered.len());
@@ -884,13 +893,15 @@ pub fn view_policy_groups(
             &profiles_by_name,
             &profiles_by_id,
             &all_group_tags,
+            is_gpu,
         ));
     }
 
-    prism_sticky_page(
+    prism_sticky_page_for(
         None,
         None,
         "policy-groups-scroll",
         col().w_full().gap(14.0).children(cards),
+        is_gpu,
     )
 }

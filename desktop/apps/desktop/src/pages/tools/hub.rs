@@ -10,7 +10,7 @@ use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, PrismSettingRowSpec, ResolvedLocale,
     UiStrings, hairline_divider_inset, prism_grouped_card, prism_setting_row,
-    prism_split_workspace, prism_top_scroll_fade,
+    prism_split_workspace, prism_top_scroll_fade_for,
 };
 use rune::{Cx, El, ScrollSpec, col, el};
 
@@ -195,6 +195,7 @@ fn build_master_rail(
     theme: &HacTheme,
     s: &'static UiStrings,
     is_split: bool,
+    is_gpu: bool,
 ) -> El {
     let active = if state.page.is_tool_hub_member() {
         state.page
@@ -425,7 +426,7 @@ fn build_master_rail(
         .pb(24.0)
         .gap(16.0)
         .scroll(ScrollSpec::default())
-        .scroll_fade(prism_top_scroll_fade())
+        .scroll_fade(prism_top_scroll_fade_for(is_gpu))
         .child(build_grouped_with_smart_dividers(theme, is_split, group1))
         .child(build_grouped_with_smart_dividers(theme, is_split, group2))
         .child(build_grouped_with_smart_dividers(theme, is_split, group3))
@@ -485,7 +486,7 @@ pub fn view_tools_workspace(
         return render_tool_detail(active, state, theme, s, cx, layer);
     }
 
-    let master = build_master_rail(state, theme, s, is_split);
+    let master = build_master_rail(state, theme, s, is_split, cx.renderer_kind().is_gpu());
     let detail = if is_split {
         render_tool_detail(active, state, theme, s, cx, layer)
     } else {

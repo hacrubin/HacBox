@@ -4,13 +4,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_os = "linux", feature = "linux-mimalloc"))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod app_state;
 pub mod commands;
+pub mod memory_reclaim;
 pub mod pages;
+pub mod renderer;
 pub mod runtime;
 pub mod tray;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
+use std::time::Duration;
 
 use hacbox_core_client::{CoreState, SystemProxyCheck};
 use hacbox_platform::PlatformKind;
@@ -20,11 +28,11 @@ use hacbox_ui::{
     PrismTitleBarSpec, ProxyHealthBadge, ResolvedLocale, SidebarMode, SidebarStatusSnapshot,
     StatusTone, ToastTone, UiStrings, format_speed, prism_help_look, prism_pill_button,
     prism_popover_menu, prism_sidebar, prism_title_bar, prism_top_icon_button,
-    prism_top_scroll_fade, prism_window_shell, status_badge, toast_banner,
+    prism_top_scroll_fade_for, prism_window_shell, status_badge, toast_banner,
 };
 use rune::{
-    App, AppSpec, CloseResponse, ColorScheme, CpuFirst, Cx, El, Key, KeyEvent, PowerEvent,
-    ScrollSpec, Titlebar, Tx, col, row,
+    App, AppSpec, CloseResponse, ColorScheme, Cx, El, GpuBackend, Key, KeyEvent, PowerEvent,
+    RenderTier, RendererKind, ResizeSync, ScrollSpec, Titlebar, Tx, col, row,
 };
 use rune_kit::{ToastRegion, root};
 
@@ -47,6 +55,7 @@ pub fn resolved_app_version() -> &'static str {
 }
 
 static RUNTIME_CTRL: OnceLock<Arc<RuntimeController>> = OnceLock::new();
+static LAST_VIEW_IS_GPU: AtomicBool = AtomicBool::new(false);
 
 fn proxy_health_badge(state: &HacAppState) -> ProxyHealthBadge {
     if state.status.system_proxy_waiting.unwrap_or(false) {
@@ -669,6 +678,7 @@ fn view_toasts(state: &HacAppState, theme: &HacTheme, layer: &mut Vec<El>) {
 
 /// Root Rune view function rendering the Frameless 4+1 Prism Shell + Active Page + Modals + Toasts.
 pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+    LAST_VIEW_IS_GPU.store(cx.renderer_kind().is_gpu(), Ordering::Relaxed);
     let theme = state.theme(cx.system_dark());
     cx.help_look(prism_help_look(&theme));
     let s = state.strings();
@@ -714,7 +724,7 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
             .h_full()
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .scroll_fade(prism_top_scroll_fade())
+            .scroll_fade(prism_top_scroll_fade_for(cx.renderer_kind().is_gpu()))
             .child(
                 row()
                     .w_full()
@@ -792,7 +802,36 @@ fn map_color_scheme(theme_mode: &str) -> ColorScheme {
     }
 }
 
+fn on_fast_exit_last() {
+    renderer::disarm_gpu_probe_on_quit();
+    if let Some(ctrl) = RUNTIME_CTRL.get() {
+        ctrl.shutdown_sync();
+    }
+    rune::release_instance();
+}
+
+fn on_app_rest(_st: &mut HacAppState, _tx: &mut Tx) -> bool {
+    memory_reclaim::on_rest()
+}
+
+fn on_app_active_trim(_st: &mut HacAppState, _tx: &mut Tx) -> bool {
+    memory_reclaim::on_active_trim();
+    false
+}
+
 fn main() {
+    // OpenCode Windows handoff hygiene: shed PCA compat layers and leave install folder before
+    // spawning any child processes or relaunches.
+    #[cfg(windows)]
+    {
+        rune::handoff::shed_pca_compat_layers();
+        rune::handoff::leave_install_folder();
+    }
+
+    // Linux glibc arena cap + shared worker idle hook before worker threads start.
+    memory_reclaim::init_startup();
+    rune::task::on_idle(memory_reclaim::on_worker_idle);
+
     let launch = LaunchOptions::from_env();
 
     // Enforce single instance for normal launches; skip when `--data-dir` isolates a test run.
@@ -801,6 +840,23 @@ fn main() {
     }
 
     let services = resolve_runtime_services(&launch);
+    // Resolve launch renderer (RUNE_CPU_FIRST > --renderer > 1-byte `renderer-boot` + crash-safe
+    // `renderer-gpu-probe`) BEFORE GPU prewarm and `App::new`.
+    renderer::init(&services.paths.data_dir, launch.renderer_override, true);
+
+    // Linux: warms fontconfig collection + common fallback families on a background thread before
+    // frame 1 (no-op on Windows and macOS; Windows keeps frame 1 strictly GPU-free for fast start).
+    rune::text::prewarm_system_fonts();
+
+    // macOS seam: overlap Metal device/metallib prewarm with startup unless CPU-only mode.
+    #[cfg(target_os = "macos")]
+    if renderer::effective_launch_renderer() != renderer::RendererMode::Cpu {
+        rune::prewarm_gpu();
+    }
+
+    // Ensure clean proxy/core teardown and GPU probe disarm on Rune's fast-exit path.
+    rune::fast_exit(on_fast_exit_last);
+
     let data_dir_str = services.paths.data_dir.to_string_lossy().into_owned();
     let (cmd_tx, cmd_rx) = mpsc::channel::<AppCommand>();
     let bus = CommandBus::new(cmd_tx);
@@ -816,14 +872,25 @@ fn main() {
 
     let mut app = App::new(spec)
         .with_state(init_state)
-        .cpu_first(CpuFirst::Only)
+        .cpu_first(renderer::launch_cpu_first())
+        .gpu_backend(GpuBackend::Metal)
+        .prewarm_effects(renderer::launch_prewarm_effects())
+        .ambient_fps(60.0)
+        .reveal_fps(30.0)
+        .unfocused_fps(30.0)
+        .resize_sync(ResizeSync::On)
+        .trim_c_heap_at_rest(true)
+        .virtual_row_cold_budget(4 << 20, 2048)
         .titlebar(
             Titlebar::new(PRISM_TITLEBAR_HEIGHT)
                 .controls(false)
                 .own_frame(true),
         )
         .keep_running()
+        .release_gpu_when_minimized(Duration::from_secs(30))
         .release_gpu_when_closed()
+        .on_rest(on_app_rest)
+        .on_active_trim(on_app_active_trim)
         .on_close_request(|st: &mut HacAppState, tx: &mut Tx| {
             flush_ui_side_effects(st, tx);
             if st.settings.close_to_tray && !st.linux_tray_host_missing {
@@ -866,7 +933,7 @@ fn main() {
             // Note: on Windows `on_quit` can run during WM_QUERYENDSESSION where another app
             // might still abort shutdown; destructive WinINet clear is handled by
             // `Win32SessionEndWatcher` on confirmed `WM_ENDSESSION` (`wParam != 0`) or explicit
-            // `AppCommand::QuitApp`.
+            // `AppCommand::QuitApp` / `on_fast_exit_last`.
             let _ = st;
         });
 
@@ -875,15 +942,37 @@ fn main() {
     }
 
     let handle = app.handle();
+    let frame_handle = handle.clone();
+    let app = app.on_frame_drawn(move |rt| {
+        let tier = rt.render_tier();
+        let active = match tier {
+            Some(RenderTier::HardwareGpu | RenderTier::SoftwareGpu) => RendererKind::Gpu,
+            Some(RenderTier::SoftwareCpu) => RendererKind::Cpu,
+            _ => {
+                if LAST_VIEW_IS_GPU.load(Ordering::Relaxed) {
+                    RendererKind::Gpu
+                } else {
+                    RendererKind::Cpu
+                }
+            }
+        };
+        renderer::confirm_renderer_frame(active, tier);
+        memory_reclaim::poll_post_boot();
+        if rt.state.active_renderer != active || rt.state.render_tier != tier {
+            frame_handle.update(move |st, _| {
+                st.sync_renderer_telemetry(active, tier);
+            });
+        }
+    });
+
     handle.set_color_scheme(map_color_scheme("SYSTEM"));
     let ctrl = RuntimeController::start(handle, bus, cmd_rx, services, launch);
     let _ = RUNTIME_CTRL.set(Arc::clone(&ctrl));
 
     app.run();
 
-    // Ensure clean teardown when event loop exits normally.
-    ctrl.shutdown_sync();
-    rune::release_instance();
+    // Fallback teardown if Rune exits via orderly/error path instead of `fast_exit`.
+    on_fast_exit_last();
 }
 
 #[cfg(test)]
@@ -3050,5 +3139,111 @@ mod tests {
             cmds.iter()
                 .any(|c| matches!(c, AppCommand::TestAllNodes(_)))
         );
+    }
+
+    #[test]
+    fn launch_options_parses_renderer_override() {
+        let gpu = LaunchOptions::parse_args(["hacbox", "--renderer", "gpu"]);
+        assert_eq!(gpu.renderer_override, Some(renderer::RendererMode::Gpu));
+
+        let cpu = LaunchOptions::parse_args(["hacbox", "--renderer=CPU"]);
+        assert_eq!(cpu.renderer_override, Some(renderer::RendererMode::Cpu));
+
+        let last_wins =
+            LaunchOptions::parse_args(["hacbox", "--renderer", "cpu", "--renderer=auto"]);
+        assert_eq!(
+            last_wins.renderer_override,
+            Some(renderer::RendererMode::Auto)
+        );
+
+        let ignored = LaunchOptions::parse_args(["hacbox", "--renderer", "vulkan"]);
+        assert_eq!(ignored.renderer_override, None);
+    }
+
+    #[test]
+    fn launch_options_relaunch_after_overrides_start_minimized() {
+        let normal_autostart =
+            LaunchOptions::parse_args_with_relaunch(["--start-minimized"], false);
+        assert!(normal_autostart.start_minimized);
+        assert!(!normal_autostart.force_show);
+
+        let relaunched_min = LaunchOptions::parse_args_with_relaunch(["--start-minimized"], true);
+        assert!(relaunched_min.start_minimized);
+        assert!(relaunched_min.force_show);
+
+        let relaunched_silent = LaunchOptions::parse_args_with_relaunch(["--silent"], true);
+        assert!(relaunched_silent.start_minimized);
+        assert!(relaunched_silent.force_show);
+    }
+
+    #[test]
+    fn headless_settings_renderer_engine_controls_and_relaunch() {
+        let (tx, rx) = mpsc::channel();
+        let mut st = build_qa_showcase_state();
+        st.bus = CommandBus::new(tx);
+        st.saved_renderer = renderer::RendererMode::Auto;
+        st.launch_renderer = renderer::RendererMode::Auto;
+        st.renderer_override = None;
+        st.renderer_recovered_notice = false;
+        st.open_standalone_settings();
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 1200.0), Env::new(false, 1.0));
+        // Explicitly exercise CPU Frame 1 / CPU-only renderer path (0 NeedsGpu).
+        rt.set_renderer_kind(RendererKind::Cpu);
+        rt.set_render_tier(Some(RenderTier::SoftwareCpu));
+        rt.frame(0.0);
+
+        assert!(rt.find("settings-renderer-row").is_some());
+        assert!(rt.find("settings-renderer-seg").is_some());
+        assert!(rt.find("settings-renderer-restart").is_none());
+        assert!(
+            rt.capture_subtree_pixels("kit-root").is_ok(),
+            "Settings renderer controls must stay 0 NeedsGpu on CPU frames"
+        );
+
+        // Also exercise hardware GPU handover telemetry path.
+        rt.set_renderer_kind(RendererKind::Gpu);
+        rt.set_render_tier(Some(RenderTier::HardwareGpu));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-renderer-row").is_some());
+        rt.set_renderer_kind(RendererKind::Cpu);
+        rt.frame(1.0 / 60.0);
+
+        // Selecting GPU saves preference and reveals the Restart Now CTA.
+        click_key(&mut rt, "settings-renderer-seg-1");
+        assert_eq!(rt.state.saved_renderer, renderer::RendererMode::Gpu);
+        // Settle Rune's mount/layout spring before clicking the newly revealed restart bar.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("settings-renderer-restart").is_some());
+
+        // Clicking Restart Now dispatches AppCommand::RelaunchApp.
+        click_key(&mut rt, "settings-renderer-restart");
+        let cmds = drain_commands(&rx);
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::RelaunchApp)));
+
+        // External CLI/env override suppresses the restart prompt while preserving status.
+        rt.update(|s, _| {
+            s.renderer_override = Some(renderer::RendererOverride::Flag(
+                renderer::RendererMode::Cpu,
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-renderer-restart").is_none());
+
+        // Crash recovery notice renders cleanly and clears when user switches away from GPU.
+        rt.update(|s, _| {
+            s.renderer_override = None;
+            s.renderer_recovered_notice = true;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-renderer-recovered").is_some());
+        assert!(rt.capture_subtree_pixels("kit-root").is_ok());
+
+        click_key(&mut rt, "settings-renderer-seg-2");
+        assert_eq!(rt.state.saved_renderer, renderer::RendererMode::Cpu);
+        assert!(!rt.state.renderer_recovered_notice);
+        assert!(rt.find("settings-renderer-recovered").is_none());
     }
 }

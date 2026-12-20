@@ -2642,8 +2642,12 @@ fn build_updates_backdrop_assets(theme: &HacTheme) -> Option<UpdatesBackdropAsse
 
 /// Renders the full-bleed pinned atmospheric Plush-Glass backdrop for the Updates page with
 /// 3 independently drifting sculptural squircles driven by renderer-owned translate-only
-/// `LoopSpec::sequence` loops (`24fps`, `0 NeedsGpu`, 0 view rebuilds, auto-pauses under OS Reduce Motion).
-pub fn updates_atmospheric_backdrop(theme: &HacTheme) -> El {
+/// `LoopSpec::sequence` loops (0 view rebuilds, auto-pauses under OS Reduce Motion):
+/// - When `is_gpu` is `true` (active hardware GPU), runs at `60fps` with real hardware Gaussian
+///   blur (`El::blur(26.0)`) on the drifting atmospheric Plush-Glass squircles.
+/// - When `is_gpu` is `false` (CPU Frame 1 or CPU-only mode), runs at `24fps` with zero blur
+///   passes (`0 NeedsGpu`).
+pub fn updates_atmospheric_backdrop_for(theme: &HacTheme, is_gpu: bool) -> El {
     let key = (theme.appearance, theme.palette);
     let assets = {
         let mut cache = UPDATES_BACKDROP_ASSETS
@@ -2676,9 +2680,34 @@ pub fn updates_atmospheric_backdrop(theme: &HacTheme) -> El {
             .a11y_hidden();
     };
 
-    let loop1 = LoopSpec::sequence(Sequence::new(B1_FLOAT_BEATS).repeating().fps(24.0));
-    let loop2 = LoopSpec::sequence(Sequence::new(B2_FLOAT_BEATS).repeating().fps(24.0));
-    let loop3 = LoopSpec::sequence(Sequence::new(B3_FLOAT_BEATS).repeating().fps(24.0));
+    let fps = if is_gpu { 60.0 } else { 24.0 };
+    let loop1 = LoopSpec::sequence(Sequence::new(B1_FLOAT_BEATS).repeating().fps(fps));
+    let loop2 = LoopSpec::sequence(Sequence::new(B2_FLOAT_BEATS).repeating().fps(fps));
+    let loop3 = LoopSpec::sequence(Sequence::new(B3_FLOAT_BEATS).repeating().fps(fps));
+
+    let mut b1 = el()
+        .key("updates-backdrop-b1")
+        .size(340.0, 340.0)
+        .pin(Some(-56.0), None, None, Some(-126.0))
+        .pixels_fit(&a.block1, SurfaceFit::Fit)
+        .looping(loop1);
+    let mut b2 = el()
+        .key("updates-backdrop-b2")
+        .size(390.0, 390.0)
+        .pin(Some(78.0), Some(-120.0), None, None)
+        .pixels_fit(&a.block2, SurfaceFit::Fit)
+        .looping(loop2);
+    let mut b3 = el()
+        .key("updates-backdrop-b3")
+        .size(356.0, 356.0)
+        .pin(None, None, Some(-78.0), Some(-80.0))
+        .pixels_fit(&a.block3, SurfaceFit::Fit)
+        .looping(loop3);
+    if is_gpu {
+        b1 = b1.blur(26.0);
+        b2 = b2.blur(26.0);
+        b3 = b3.blur(26.0);
+    }
 
     el().key("updates-backdrop-root")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -2689,27 +2718,14 @@ pub fn updates_atmospheric_backdrop(theme: &HacTheme) -> El {
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .pixels_fit(&a.wash, SurfaceFit::Fill),
         )
-        .child(
-            el().key("updates-backdrop-b1")
-                .size(340.0, 340.0)
-                .pin(Some(-56.0), None, None, Some(-126.0))
-                .pixels_fit(&a.block1, SurfaceFit::Fit)
-                .looping(loop1),
-        )
-        .child(
-            el().key("updates-backdrop-b2")
-                .size(390.0, 390.0)
-                .pin(Some(78.0), Some(-120.0), None, None)
-                .pixels_fit(&a.block2, SurfaceFit::Fit)
-                .looping(loop2),
-        )
-        .child(
-            el().key("updates-backdrop-b3")
-                .size(356.0, 356.0)
-                .pin(None, None, Some(-78.0), Some(-80.0))
-                .pixels_fit(&a.block3, SurfaceFit::Fit)
-                .looping(loop3),
-        )
+        .child(b1)
+        .child(b2)
+        .child(b3)
+}
+
+/// Pure-CPU (`24fps`, `0 NeedsGpu`) atmospheric Plush-Glass backdrop for the Updates page.
+pub fn updates_atmospheric_backdrop(theme: &HacTheme) -> El {
+    updates_atmospheric_backdrop_for(theme, false)
 }
 
 /// Builds the 124×124 sculptural dual-squircle Plush-Glass emblem SVG (`HacBoxBouncyAssemblyEmblem`

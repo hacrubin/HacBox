@@ -17,28 +17,45 @@ use hacbox_ui::{
     PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem, SidebarMode, ToastTone, UiStrings, strings,
 };
 use hacbox_updater::DesktopUpdateState;
-use rune::{TextEdit, Tx};
+use rune::{RenderTier, RendererKind, TextEdit, Tx};
 use rune_kit::SelectState;
 
 use crate::commands::{AppCommand, CommandBus};
+use crate::renderer::{RendererMode, RendererOverride};
 
 pub const TRAFFIC_HISTORY_CAPACITY: usize = 60;
 pub const MAX_TOASTS: usize = 4;
 
-/// CLI flags parsed once at startup (`--silent`/`--start-minimized`, `--show`, `--data-dir <path>`).
+/// CLI flags parsed once at startup (`--silent`/`--start-minimized`, `--show`, `--data-dir <path>`,
+/// `--renderer auto|gpu|cpu`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
     pub start_minimized: bool,
     pub force_show: bool,
     pub data_dir_override: Option<PathBuf>,
+    pub renderer_override: Option<RendererMode>,
 }
 
 impl LaunchOptions {
     pub fn from_env() -> Self {
-        Self::parse_args(std::env::args().skip(1))
+        let relaunch_after_present =
+            std::env::var_os("RUNE_RELAUNCH_AFTER").is_some_and(|v| !v.is_empty());
+        Self::parse_args_with_relaunch(std::env::args().skip(1), relaunch_after_present)
     }
 
     pub fn parse_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::parse_args_with_relaunch(args, false)
+    }
+
+    /// Parses CLI launch arguments and forces the main window visible when Rune relaunched the
+    /// process via `AppHandle::relaunch()` (`RUNE_RELAUNCH_AFTER=<old_pid>`), so an in-app
+    /// restart triggered after an autostart (`--start-minimized` / `--silent`) session never
+    /// vanishes back into the system tray.
+    pub fn parse_args_with_relaunch<I, S>(args: I, relaunch_after_present: bool) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -58,15 +75,29 @@ impl LaunchOptions {
                         }
                     }
                 }
+                "--renderer" => {
+                    if let Some(val) = iter.next()
+                        && let Some(mode) = RendererMode::parse_flag(val.as_ref())
+                    {
+                        opts.renderer_override = Some(mode);
+                    }
+                }
                 _ => {
                     if let Some(rest) = a.strip_prefix("--data-dir=") {
                         let p = rest.trim();
                         if !p.is_empty() {
                             opts.data_dir_override = Some(PathBuf::from(p));
                         }
+                    } else if let Some(rest) = a.strip_prefix("--renderer=")
+                        && let Some(mode) = RendererMode::parse_flag(rest)
+                    {
+                        opts.renderer_override = Some(mode);
                     }
                 }
             }
+        }
+        if relaunch_after_present {
+            opts.force_show = true;
         }
         opts
     }
@@ -1233,6 +1264,14 @@ pub struct HacAppState {
     pub window_visible: bool,
     pub select_states: SelectStates,
 
+    // Rendering engine live telemetry & preference (OpenCode hybrid CPU-first -> native GPU)
+    pub active_renderer: RendererKind,
+    pub render_tier: Option<RenderTier>,
+    pub saved_renderer: RendererMode,
+    pub launch_renderer: RendererMode,
+    pub renderer_override: Option<RendererOverride>,
+    pub renderer_recovered_notice: bool,
+
     // Core daemon snapshot + monotonic revision guard
     pub snapshot_guard: SnapshotVersionGuard,
     pub core_connected: bool,
@@ -1375,6 +1414,12 @@ impl HacAppState {
             toasts: ToastQueue::default(),
             window_visible: initial_window_visible,
             select_states: SelectStates::default(),
+            active_renderer: RendererKind::Cpu,
+            render_tier: None,
+            saved_renderer: crate::renderer::saved_renderer(),
+            launch_renderer: crate::renderer::launch_renderer(),
+            renderer_override: crate::renderer::renderer_override(),
+            renderer_recovered_notice: crate::renderer::recovered_notice(),
             snapshot_guard: SnapshotVersionGuard::new(),
             core_connected: false,
             core_mode: CoreTransportMode::Stdio,
@@ -1454,6 +1499,29 @@ impl HacAppState {
 
     pub fn dispatch(&self, cmd: AppCommand) {
         let _ = self.bus.send(cmd);
+    }
+
+    /// Updates live renderer backend/tier telemetry; returns `true` only when changed.
+    pub fn sync_renderer_telemetry(
+        &mut self,
+        active: RendererKind,
+        tier: Option<RenderTier>,
+    ) -> bool {
+        if self.active_renderer == active && self.render_tier == tier {
+            return false;
+        }
+        self.active_renderer = active;
+        self.render_tier = tier;
+        true
+    }
+
+    /// Saves the preferred rendering engine mode to the 1-byte `renderer-boot` marker for restart.
+    pub fn set_renderer_mode(&mut self, mode: RendererMode) {
+        self.saved_renderer = mode;
+        let _ = crate::renderer::save_renderer_preference(mode);
+        if mode != RendererMode::Gpu {
+            self.renderer_recovered_notice = false;
+        }
     }
 
     pub fn is_popover_open(&self, key: &str) -> bool {

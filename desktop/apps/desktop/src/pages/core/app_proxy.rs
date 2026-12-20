@@ -28,7 +28,7 @@ use hacbox_ui::{
     app_bundle_icon, app_icon_tile, empty_state, filter_chip, hac_icon, hairline_divider,
     hairline_divider_inset, inline_alert_banner, prism_checkbox, prism_group_label,
     prism_grouped_card, prism_pill_button, prism_segmented_control, prism_select,
-    prism_sticky_page, prism_switch, prism_switch_row, prism_toolbar, prism_top_icon_button,
+    prism_sticky_page_for, prism_switch, prism_switch_row, prism_toolbar, prism_top_icon_button,
     search_pill, status_dot, tiny_tag_pill,
 };
 use rune::{Cursor, Cx, El, FileDialogOptions, GrowthSpec, Tx, col, el, row, text};
@@ -1898,7 +1898,13 @@ pub fn view_app_proxy(
         .child(control_card)
         .child(body_stack);
 
-    prism_sticky_page(Some(header), None, "app-proxy-page-scroll", scroll_body)
+    prism_sticky_page_for(
+        Some(header),
+        None,
+        "app-proxy-page-scroll",
+        scroll_body,
+        cx.renderer_kind().is_gpu(),
+    )
 }
 
 #[cfg(test)]

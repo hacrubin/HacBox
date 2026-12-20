@@ -8,16 +8,38 @@ mod routing_policy_modals;
 #[path = "modals/settings_tools_modals.rs"]
 mod settings_tools_modals;
 
+use std::cell::Cell;
+
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, DashboardStyleKind, HacGlyph, HacTheme, ModalSheetSpec, PrismButtonSize,
     PrismButtonVariant, ResolvedLocale, UiStrings, dashboard_style_card, hac_icon,
-    inline_alert_banner, modal_sheet, prism_modal_scroll_fade, prism_pill_button, tiny_tag_pill,
+    inline_alert_banner, modal_sheet, prism_modal_scroll_fade_for, prism_pill_button,
+    tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text};
 
 use crate::app_state::{ActiveModal, DashboardStyle, HacAppState, NavPage, OnboardingPreset};
 use crate::commands::AppCommand;
+
+thread_local! {
+    static MODAL_IS_GPU: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ModalGpuScope(bool);
+
+impl ModalGpuScope {
+    fn enter(is_gpu: bool) -> Self {
+        let prev = MODAL_IS_GPU.with(|cell| cell.replace(is_gpu));
+        Self(prev)
+    }
+}
+
+impl Drop for ModalGpuScope {
+    fn drop(&mut self) {
+        MODAL_IS_GPU.with(|cell| cell.set(self.0));
+    }
+}
 
 /// Shared modal sheet builder ensuring inner `prism_select` / popover layers pushed before
 /// calling `prism_modal_sheet` always paint **above** the modal dialog overlay.
@@ -40,6 +62,7 @@ pub(super) fn prism_modal_sheet(
     let body_cap = max_height
         .map(|h| (h - 136.0).clamp(240.0, 620.0))
         .unwrap_or(560.0);
+    let is_gpu = MODAL_IS_GPU.with(Cell::get);
     let scroll_body = col()
         .key(format!("{key}-body-scroll"))
         .w_full()
@@ -48,7 +71,7 @@ pub(super) fn prism_modal_sheet(
         .pb(6.0)
         .gap(12.0)
         .scroll(ScrollSpec::default())
-        .scroll_fade(prism_modal_scroll_fade())
+        .scroll_fade(prism_modal_scroll_fade_for(is_gpu))
         .children(body);
 
     let popovers_len = layer.len();
@@ -70,13 +93,14 @@ pub fn view_active_modal(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
-    _cx: &mut Cx<HacAppState>,
+    cx: &mut Cx<HacAppState>,
     layer: &mut Vec<El>,
 ) {
     if matches!(state.modal, ActiveModal::None) {
         return;
     }
 
+    let _gpu_scope = ModalGpuScope::enter(cx.renderer_kind().is_gpu());
     let mut modal_layer: Vec<El> = Vec::new();
     match &state.modal {
         ActiveModal::None => {}

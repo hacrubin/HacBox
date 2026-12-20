@@ -18,12 +18,14 @@ use hacbox_ui::{
     hairline_divider_inset, inline_alert_banner, prism_card, prism_embedded_header,
     prism_group_label, prism_grouped_card, prism_inset_subcard_rows, prism_pill_button,
     prism_segmented_control, prism_segmented_control_glass, prism_segmented_control_inset,
-    prism_setting_row, prism_setting_row_static, prism_sticky_page, prism_switch_row,
-    prism_switch_row_detached, prism_top_icon_button, prism_top_scroll_fade, progress_bar,
-    status_badge, theme_mode_preview_tile, updates_atmospheric_backdrop,
+    prism_setting_row, prism_setting_row_static, prism_sticky_page_for, prism_switch_row,
+    prism_switch_row_detached, prism_top_icon_button, prism_top_scroll_fade_for, progress_bar,
+    status_badge, theme_mode_preview_tile, updates_atmospheric_backdrop_for,
 };
 use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase};
-use rune::{Color, Cx, El, ScrollSpec, Shadow, Span, Tx, col, el, rich, row, text};
+use rune::{
+    Color, Cx, El, RenderTier, RendererKind, ScrollSpec, Shadow, Span, Tx, col, el, rich, row, text,
+};
 
 use crate::app_state::{
     ControllerEditorDraft, ControllerEditorKind, HacAppState, NavPage, SettingsTextEditorDraft,
@@ -31,6 +33,7 @@ use crate::app_state::{
 };
 use crate::commands::AppCommand;
 use crate::pages::tool_pages::show_embedded_detail_header;
+use crate::renderer::{RendererMode, RendererOverride};
 
 /// Generates a 32-character lowercase hexadecimal secret seeded from OS CSPRNG
 /// (`std::collections::hash_map::RandomState` uses `BCryptGenRandom` / `getrandom` / `getentropy`)
@@ -375,6 +378,7 @@ pub fn view_settings(
     cx: &mut Cx<HacAppState>,
     _layer: &mut Vec<El>,
 ) -> El {
+    let is_gpu = cx.renderer_kind().is_gpu();
     let vp_w = cx.window_width();
     let stage_w = state.stage_width(vp_w);
     let detail_w = state.detail_pane_width(vp_w);
@@ -418,27 +422,137 @@ pub fn view_settings(
         )),
     );
 
-    let appearance_opts_card = prism_grouped_card(
+    let effective_kind = if is_gpu {
+        RendererKind::Gpu
+    } else {
+        state.active_renderer
+    };
+    let effective_tier = cx.render_tier().or(state.render_tier);
+    let effective_launch = state
+        .renderer_override
+        .map(RendererOverride::mode)
+        .unwrap_or(state.launch_renderer);
+    let renderer_status = match (effective_kind, effective_tier) {
+        (_, Some(RenderTier::HardwareGpu)) => s.renderer_status_hardware_gpu,
+        (_, Some(RenderTier::SoftwareGpu)) => s.renderer_status_software_gpu,
+        (_, Some(RenderTier::SoftwareCpu)) => s.renderer_status_cpu,
+        (kind, _) if kind.is_gpu() => s.renderer_status_hardware_gpu,
+        _ => match effective_launch {
+            RendererMode::Cpu => s.renderer_status_cpu,
+            RendererMode::Auto | RendererMode::Gpu => s.renderer_status_probing,
+        },
+    };
+    let renderer_subtitle = match state.renderer_override {
+        Some(RendererOverride::Env(_)) => {
+            format!("{renderer_status} · {}", s.renderer_override_env)
+        }
+        Some(RendererOverride::Flag(_)) => {
+            format!("{renderer_status} · {}", s.renderer_override_cli)
+        }
+        None => renderer_status.to_string(),
+    };
+    let renderer_row = prism_setting_row_static(
         theme,
-        false,
-        vec![
-            prism_switch_row(
-                theme,
-                "settings-oled-toggle",
-                Some(HacGlyph::Tune),
-                s.pure_black,
-                None,
-                state.settings.pure_black_dark,
-                false,
-                |st: &mut HacAppState| {
-                    st.settings.pure_black_dark = !st.settings.pure_black_dark;
-                    save_single_field(st, "pureBlackDark", false);
-                },
-            ),
-            hairline_divider_inset(theme, 52.0, 18.0),
-            lang_row,
-        ],
-    );
+        &PrismSettingRowSpec::new("settings-renderer-row", s.renderer_engine_label)
+            .subtitle(&renderer_subtitle)
+            .glyph(HacGlyph::Monitor)
+            .show_chevron(false),
+        Some(prism_segmented_control(
+            theme,
+            "settings-renderer-seg",
+            &[
+                SegmentOption::new(s.renderer_mode_auto),
+                SegmentOption::new(s.renderer_mode_gpu),
+                SegmentOption::new(s.renderer_mode_cpu),
+            ],
+            state.saved_renderer.index(),
+            false,
+            |st: &mut HacAppState, idx| {
+                st.set_renderer_mode(RendererMode::from_index(idx));
+            },
+        )),
+    )
+    .help(s.renderer_engine_desc);
+
+    let mut appearance_opts_rows = vec![
+        prism_switch_row(
+            theme,
+            "settings-oled-toggle",
+            Some(HacGlyph::Tune),
+            s.pure_black,
+            None,
+            state.settings.pure_black_dark,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.pure_black_dark = !st.settings.pure_black_dark;
+                save_single_field(st, "pureBlackDark", false);
+            },
+        ),
+        hairline_divider_inset(theme, 52.0, 18.0),
+        lang_row,
+        hairline_divider_inset(theme, 52.0, 18.0),
+        renderer_row,
+    ];
+    if state.renderer_recovered_notice {
+        appearance_opts_rows.push(
+            el().key("settings-renderer-recovered-wrap")
+                .w_full()
+                .px(18.0)
+                .pb(12.0)
+                .child(
+                    inline_alert_banner(
+                        theme,
+                        AlertTone::Warning,
+                        None,
+                        s.renderer_recovered_notice,
+                        None,
+                    )
+                    .key("settings-renderer-recovered"),
+                ),
+        );
+    }
+    if state.renderer_override.is_none() && state.saved_renderer != state.launch_renderer {
+        let t = &theme.tokens;
+        appearance_opts_rows.push(
+            el().key("settings-renderer-restart-wrap")
+                .w_full()
+                .px(18.0)
+                .pb(12.0)
+                .child(
+                    row()
+                        .key("settings-renderer-restart-bar")
+                        .w_full()
+                        .px(14.0)
+                        .py(10.0)
+                        .gap(12.0)
+                        .center_y()
+                        .radius(14.0)
+                        .continuous_corners()
+                        .fill(t.block)
+                        .child(
+                            text(s.renderer_restart_to_apply)
+                                .font(theme.ty.caption)
+                                .color(t.text_muted)
+                                .wrap()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(prism_pill_button(
+                            theme,
+                            "settings-renderer-restart",
+                            s.renderer_restart_btn,
+                            Some(HacGlyph::Sync),
+                            PrismButtonVariant::Primary,
+                            PrismButtonSize::Sm,
+                            false,
+                            |st: &mut HacAppState| st.dispatch(AppCommand::RelaunchApp),
+                        )),
+                ),
+        );
+    }
+
+    let appearance_opts_card = prism_grouped_card(theme, false, appearance_opts_rows);
 
     let appearance_group = col()
         .key("settings-sec-appearance")
@@ -1501,7 +1615,13 @@ pub fn view_settings(
             .w_full()
             .h_full()
             .min_h(0.0)
-            .child(prism_sticky_page(hdr, None, "settings-detail-scroll", body))
+            .child(prism_sticky_page_for(
+                hdr,
+                None,
+                "settings-detail-scroll",
+                body,
+                is_gpu,
+            ))
     }
 }
 
@@ -1691,6 +1811,7 @@ pub fn view_updates(
     cx: &mut Cx<HacAppState>,
     _layer: &mut Vec<El>,
 ) -> El {
+    let is_gpu = cx.renderer_kind().is_gpu();
     let stage_w = state.stage_width(cx.window_width());
     let show_embed_hdr = show_embedded_detail_header(state, stage_w);
     let upd = &state.update_state;
@@ -2240,7 +2361,7 @@ pub fn view_updates(
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .scroll_fade(prism_top_scroll_fade())
+                .scroll_fade(prism_top_scroll_fade_for(is_gpu))
                 .child(col().w_full().pt(4.0).pb(28.0).child(tab_body)),
         );
 
@@ -2253,7 +2374,7 @@ pub fn view_updates(
         .continuous_corners()
         .clip_rounded(24.0)
         .fill(t.page)
-        .child(updates_atmospheric_backdrop(theme))
+        .child(updates_atmospheric_backdrop_for(theme, is_gpu))
         .child(fg)
 }
 
@@ -2266,6 +2387,7 @@ pub fn view_singbox_dashboard(
     cx: &mut Cx<HacAppState>,
     _layer: &mut Vec<El>,
 ) -> El {
+    let is_gpu = cx.renderer_kind().is_gpu();
     let stage_w = state.stage_width(cx.window_width());
     let show_embed_hdr = show_embedded_detail_header(state, stage_w);
     let t = &theme.tokens;
@@ -2459,10 +2581,11 @@ pub fn view_singbox_dashboard(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(prism_sticky_page(
+        .child(prism_sticky_page_for(
             hdr,
             None,
             "singbox-dash-scroll",
             card_body,
+            is_gpu,
         ))
 }

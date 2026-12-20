@@ -2418,7 +2418,13 @@ impl RuntimeController {
             AppCommand::HideToTray => {
                 self.app_handle.close();
             }
+            AppCommand::RelaunchApp => {
+                crate::renderer::disarm_gpu_probe_on_quit();
+                self.shutdown_sync();
+                self.app_handle.relaunch();
+            }
             AppCommand::QuitApp => {
+                crate::renderer::disarm_gpu_probe_on_quit();
                 self.shutdown_sync();
                 self.app_handle.quit();
             }
@@ -2844,9 +2850,13 @@ impl RuntimeController {
         }
     }
 
-    /// Idempotent synchronous shutdown invoked on `QuitApp`, `App::on_quit`, and
-    /// Win32 `WM_ENDSESSION` (`wParam != 0`).
+    /// Idempotent synchronous shutdown invoked on `QuitApp`, `RelaunchApp`, `App::on_quit`,
+    /// `on_fast_exit_last`, and Win32 `WM_ENDSESSION` (`wParam != 0`).
     pub fn shutdown_sync(&self) {
+        // Always disarm any pending `renderer-gpu-probe` marker before OS shutdown/logoff or
+        // orderly exit (including headless `--start-minimized` sessions where `on_frame_drawn`
+        // never ran) so next boot never triggers false GPU crash recovery.
+        crate::renderer::disarm_gpu_probe_on_quit();
         if self.shutdown_started.swap(true, Ordering::AcqRel) {
             return;
         }

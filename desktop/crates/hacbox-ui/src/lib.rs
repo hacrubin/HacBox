@@ -28,9 +28,9 @@ pub use chrome::{
     PRISM_SIDEBAR_COLLAPSED_WIDTH, PRISM_SIDEBAR_EXPANDED_WIDTH, PRISM_SIDEBAR_FOLD_BREAKPOINT,
     PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem, PrismSidebarSpec,
     PrismTitleBarSpec, SidebarMode, SidebarStatusSnapshot, prism_embedded_header,
-    prism_modal_scroll_fade, prism_sidebar, prism_split_detail_width, prism_split_workspace,
-    prism_sticky_page, prism_title_bar, prism_top_scroll_fade, prism_window_shell,
-    tools_back_header,
+    prism_modal_scroll_fade, prism_modal_scroll_fade_for, prism_sidebar, prism_split_detail_width,
+    prism_split_workspace, prism_sticky_page, prism_sticky_page_for, prism_title_bar,
+    prism_top_scroll_fade, prism_top_scroll_fade_for, prism_window_shell, tools_back_header,
 };
 pub use editors::{
     AlertTone, ModalSheetSpec, PrismMenuItem, PrismSelectOption, TableColumnSpec, TextFieldSpec,
@@ -62,7 +62,7 @@ pub use landmarks::{
     hacbox_emblem_hero_interactive, hacbox_emblem_hero_svg, infer_country_code_from_node_name,
     landmark_skyline_art, panoramic_landmark_art, panoramic_landmark_svg, protocol_badge_colors,
     protocol_color_badge, region_header_card, region_landmark_meta, updates_atmospheric_backdrop,
-    updates_atmospheric_backdrop_svg,
+    updates_atmospheric_backdrop_for, updates_atmospheric_backdrop_svg,
 };
 pub use qr::{
     QrDecodeError, decode_qr_first_from_bytes, decode_qr_first_from_rgba,
@@ -80,13 +80,13 @@ pub use widgets::{
     hairline_divider, hairline_divider_inset, hero_connect_orb, hero_power_capsule, latency_pill,
     latency_pill_static, metric_tile, page_header, pill_button, prism_card, prism_card_clickable,
     prism_card_padded, prism_checkbox, prism_group_label, prism_grouped_card, prism_inset_subcard,
-    prism_inset_subcard_rows, prism_pill_button, prism_ring_spinner, prism_segmented_control,
-    prism_segmented_control_glass, prism_segmented_control_inset, prism_setting_row,
-    prism_setting_row_static, prism_switch, prism_switch_row, prism_switch_row_detached,
-    prism_top_icon_button, profile_traffic_bar, progress_bar, protocol_tag, pulsing_status_dot,
-    section_header_icon, section_title, setting_select_row, setting_toggle_row, settings_group,
-    sidebar_nav_item, status_badge, status_dot, theme_mode_preview_tile, tiny_tag_pill,
-    toast_banner, tool_hub_card,
+    prism_inset_subcard_rows, prism_pill_button, prism_ring_spinner, prism_ring_spinner_paced,
+    prism_segmented_control, prism_segmented_control_glass, prism_segmented_control_inset,
+    prism_setting_row, prism_setting_row_static, prism_switch, prism_switch_row,
+    prism_switch_row_detached, prism_top_icon_button, profile_traffic_bar, progress_bar,
+    protocol_tag, pulsing_status_dot, section_header_icon, section_title, setting_select_row,
+    setting_toggle_row, settings_group, sidebar_nav_item, status_badge, status_dot,
+    theme_mode_preview_tile, tiny_tag_pill, toast_banner, tool_hub_card,
 };
 
 #[cfg(test)]
@@ -2082,5 +2082,84 @@ mod tests {
             .to_png()
             .expect("PNG encode");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn gpu_adaptive_helpers_keep_cpu_path_zero_needs_gpu_and_build_gpu_path_cleanly() {
+        for loc in [&ZH_CN, &ZH_TW, &EN] {
+            for s in [
+                loc.renderer_engine_label,
+                loc.renderer_engine_desc,
+                loc.renderer_mode_auto,
+                loc.renderer_mode_gpu,
+                loc.renderer_mode_cpu,
+                loc.renderer_status_hardware_gpu,
+                loc.renderer_status_software_gpu,
+                loc.renderer_status_cpu,
+                loc.renderer_status_probing,
+                loc.renderer_override_env,
+                loc.renderer_override_cli,
+                loc.renderer_restart_to_apply,
+                loc.renderer_restart_btn,
+                loc.renderer_recovered_notice,
+            ] {
+                assert!(
+                    !s.trim().is_empty(),
+                    "renderer i18n field must not be empty"
+                );
+            }
+        }
+
+        fn adaptive_view(is_gpu: &bool, _cx: &mut Cx<bool>) -> El {
+            let gpu = *is_gpu;
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+            let page = prism_sticky_page_for(
+                Some(prism_embedded_header(&theme, "Renderer", None, Vec::new())),
+                None,
+                "adaptive-scroll",
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(prism_ring_spinner_paced(&theme, "adaptive-spin", 16.0, gpu))
+                    .child(
+                        rune::el()
+                            .key("adaptive-modal-scroll")
+                            .w_full()
+                            .h(120.0)
+                            .scroll(rune::ScrollSpec::default())
+                            .scroll_fade(prism_modal_scroll_fade_for(gpu))
+                            .child(rune::el().w_full().h(320.0)),
+                    ),
+                gpu,
+            );
+            let root_stage = rune::el()
+                .key("adaptive-root")
+                .w_full()
+                .h_full()
+                .fill(theme.tokens.page)
+                .child(updates_atmospheric_backdrop_for(&theme, gpu))
+                .child(page);
+            root(root_stage, Vec::new())
+        }
+
+        // CPU path (is_gpu = false): MUST render cleanly under strict CpuFirst::Only (0 NeedsGpu).
+        let mut cpu_rt = Runtime::new(false, adaptive_view, (820.0, 560.0), Env::new(true, 1.0));
+        cpu_rt.frame(0.0);
+        let cpu_png = cpu_rt
+            .capture_subtree_pixels("adaptive-root")
+            .expect("is_gpu=false adaptive helpers must stay 0 NeedsGpu")
+            .to_png()
+            .expect("CPU PNG encode");
+        assert!(cpu_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // GPU path (is_gpu = true): builds and lays out cleanly with blur + 60fps enabled.
+        let mut gpu_rt = Runtime::new(true, adaptive_view, (820.0, 560.0), Env::new(true, 1.0));
+        gpu_rt.frame(0.0);
+        assert!(
+            gpu_rt
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("updates-backdrop-b1"))
+        );
     }
 }

@@ -102,12 +102,21 @@ fn scan_windows_kits_bin(bin_root: &Path, sdk_arch: &str) -> Option<PathBuf> {
 
 fn embed_windows_resources() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Reserve 8 MiB main-thread stack matching macOS/Linux (committed lazily on demand).
+        println!("cargo:rustc-link-arg-bin=hacbox-desktop=/STACK:8388608");
+    }
     let icon_path = manifest_dir
         .join("..")
         .join("..")
         .join("build")
         .join("icon.ico");
+    let app_manifest_path = manifest_dir
+        .join("assets")
+        .join("windows")
+        .join("app.manifest");
     println!("cargo:rerun-if-changed={}", icon_path.display());
+    println!("cargo:rerun-if-changed={}", app_manifest_path.display());
 
     let Some(rc_bin) = find_windows_rc() else {
         println!(
@@ -135,6 +144,15 @@ fn embed_windows_resources() {
             .trim_start_matches(r"\\?\")
             .replace('\\', "\\\\");
         rc_src.push_str(&format!("1 ICON \"{icon_str}\"\n"));
+    }
+    if app_manifest_path.is_file() {
+        let abs_manifest = fs::canonicalize(&app_manifest_path).unwrap_or(app_manifest_path);
+        let manifest_str = abs_manifest
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "\\\\");
+        // Resource ID 1, type 24 (`RT_MANIFEST`): embeds SegmentHeap + PerMonitorV2 manifest.
+        rc_src.push_str(&format!("1 24 \"{manifest_str}\"\n"));
     }
 
     let safe_ver = version_str.replace('"', "");

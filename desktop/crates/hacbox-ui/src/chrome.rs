@@ -942,26 +942,47 @@ pub fn prism_split_workspace(stage_width: f32, master: El, detail: El) -> El {
         )
 }
 
+/// Adaptive top-only scroll feather:
+/// - When `is_gpu` is `true` (active hardware GPU), adds progressive Gaussian edge blur
+///   (`ScrollFade::blur(8.0)`, zero allocation at `scrollTop == 0`, skips blur under OS
+///   Reduced Transparency).
+/// - When `is_gpu` is `false` (CPU Frame 1 or CPU-only mode), stays 100% pure-CPU alpha
+///   feather (`0 NeedsGpu`).
+pub fn prism_top_scroll_fade_for(is_gpu: bool) -> ScrollFade {
+    let base = ScrollFade::feather(24.0);
+    let styled = if is_gpu { base.blur(8.0) } else { base };
+    styled.with_end(ScrollFade::strength(0.0))
+}
+
 /// Pure-CPU progressive top-only scroll feather (`CpuFirst::Only`, 0 `NeedsGpu`).
 /// Zero fade (`0px`) at `scrollTop == 0`, ramping linearly with scroll distance up to `24pt`.
 pub fn prism_top_scroll_fade() -> ScrollFade {
-    ScrollFade::feather(24.0).with_end(ScrollFade::strength(0.0))
+    prism_top_scroll_fade_for(false)
+}
+
+/// Adaptive top+bottom scroll feather for scrollable modal dialog bodies:
+/// - When `is_gpu` is `true`, adds subtle progressive Gaussian blur (`sigma = 5.0`).
+/// - When `is_gpu` is `false`, stays 100% pure-CPU alpha feather (`0 NeedsGpu`).
+pub fn prism_modal_scroll_fade_for(is_gpu: bool) -> ScrollFade {
+    let base = ScrollFade::feather(14.0);
+    if is_gpu { base.blur(5.0) } else { base }
 }
 
 /// Pure-CPU subtle top+bottom scroll feather for scrollable modal dialog bodies
 /// (`CpuFirst::Only`, 0 `NeedsGpu`). Zero washout at `scrollTop == 0`.
 pub fn prism_modal_scroll_fade() -> ScrollFade {
-    ScrollFade::feather(14.0)
+    prism_modal_scroll_fade_for(false)
 }
 
-/// Pins optional `header` and `toolbar` strictly ABOVE a pure-CPU `.scroll_fade(...)`
-/// viewport (`CpuFirst::Only`, 0 `NeedsGpu`) so titles/controls NEVER shrink or overlap
-/// scrolled cards.
-pub fn prism_sticky_page(
+/// Pins optional `header` and `toolbar` strictly ABOVE a `.scroll_fade(...)` viewport so
+/// titles/controls NEVER shrink or overlap scrolled cards. Uses [`prism_top_scroll_fade_for`]
+/// so hardware GPU sessions get progressive scroll blur while CPU frames stay `0 NeedsGpu`.
+pub fn prism_sticky_page_for(
     header: Option<El>,
     toolbar: Option<El>,
     scroll_key: impl Into<String>,
     body: El,
+    is_gpu: bool,
 ) -> El {
     let mut root = col().w_full().h_full().min_h(0.0).gap(8.0);
     if let Some(hdr) = header {
@@ -979,9 +1000,21 @@ pub fn prism_sticky_page(
             .shrink()
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .scroll_fade(prism_top_scroll_fade())
+            .scroll_fade(prism_top_scroll_fade_for(is_gpu))
             .child(col().w_full().pt(4.0).pb(24.0).child(body)),
     )
+}
+
+/// Pins optional `header` and `toolbar` strictly ABOVE a pure-CPU `.scroll_fade(...)`
+/// viewport (`CpuFirst::Only`, 0 `NeedsGpu`) so titles/controls NEVER shrink or overlap
+/// scrolled cards.
+pub fn prism_sticky_page(
+    header: Option<El>,
+    toolbar: Option<El>,
+    scroll_key: impl Into<String>,
+    body: El,
+) -> El {
+    prism_sticky_page_for(header, toolbar, scroll_key, body, false)
 }
 
 /// Full-window Electron Prism root shell combining the left `--hb-sidebar` column and right

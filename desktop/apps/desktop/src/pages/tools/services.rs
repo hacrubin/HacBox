@@ -14,8 +14,8 @@ use hacbox_ui::{
     inline_alert_banner, labeled_password_input, labeled_text_input, prism_card,
     prism_embedded_header, prism_group_label, prism_grouped_card, prism_pill_button,
     prism_segmented_control, prism_select, prism_setting_row, prism_setting_row_static,
-    prism_sticky_page, prism_switch_row, prism_toolbar, prism_top_icon_button, pulsing_status_dot,
-    status_badge, status_dot, tiny_tag_pill,
+    prism_sticky_page_for, prism_switch_row, prism_toolbar, prism_top_icon_button,
+    pulsing_status_dot, status_badge, status_dot, tiny_tag_pill,
 };
 use rune::{Cx, El, Tx, col, el, row, text};
 
@@ -931,7 +931,13 @@ pub fn view_tailscale(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(prism_sticky_page(Some(hdr), None, "tailscale-scroll", body))
+        .child(prism_sticky_page_for(
+            Some(hdr),
+            None,
+            "tailscale-scroll",
+            body,
+            cx.renderer_kind().is_gpu(),
+        ))
 }
 
 pub fn view_cloud_sync(
@@ -1173,10 +1179,11 @@ pub fn view_cloud_sync(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(prism_sticky_page(
+        .child(prism_sticky_page_for(
             Some(hdr),
             None,
             "cloud-sync-scroll",
             sync_body,
+            cx.renderer_kind().is_gpu(),
         ))
 }

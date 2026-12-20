@@ -19,8 +19,8 @@ use hacbox_core_client::ProxyProfile;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     PrismSelectOption, ResolvedLocale, UiStrings, empty_state, hac_icon, prism_pill_button,
-    prism_popover_menu, prism_ring_spinner, prism_select, prism_toolbar, prism_top_scroll_fade,
-    protocol_short_tag, search_pill, status_dot,
+    prism_popover_menu, prism_ring_spinner_paced, prism_select, prism_toolbar,
+    prism_top_scroll_fade_for, protocol_short_tag, search_pill, status_dot,
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text};
 
@@ -231,6 +231,7 @@ fn build_node_card(
     s: &'static UiStrings,
     cell_w: f32,
     cell_h: f32,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     let pid = profile.id;
@@ -350,10 +351,10 @@ fn build_node_card(
         None
     };
 
-    // Row 2: plain muted gray protocol label on left | pure-CPU ring spinner or semantic latency
+    // Row 2: plain muted gray protocol label on left | GPU-paced ring spinner or semantic latency
     let (lat_text, lat_color) = node_latency_display(theme, profile.latency_ms, testing, s.timeout);
     let latency_content = if testing {
-        prism_ring_spinner(theme, format!("node-spin-{pid}"), 15.0)
+        prism_ring_spinner_paced(theme, format!("node-spin-{pid}"), 15.0, is_gpu)
     } else {
         text(lat_text.clone())
             .font(theme.ty.mono_sm)
@@ -691,6 +692,7 @@ pub fn view_proxies(
         let keys_rc = Rc::clone(&visible_rc);
         let build_rc = Rc::clone(&visible_rc);
         let theme_owned = theme.clone();
+        let is_gpu = cx.renderer_kind().is_gpu();
 
         col()
             .key("proxies-virtual-viewport")
@@ -702,7 +704,7 @@ pub fn view_proxies(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .scroll_fade(prism_top_scroll_fade())
+            .scroll_fade(prism_top_scroll_fade_for(is_gpu))
             .child(
                 col()
                     .key("proxies-virtual-grid")
@@ -734,6 +736,7 @@ pub fn view_proxies(
                                 s,
                                 cell_w,
                                 cell_h,
+                                is_gpu,
                             )
                         },
                     )

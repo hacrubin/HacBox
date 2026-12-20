@@ -17,8 +17,8 @@ use hacbox_ui::{
     UiStrings, app_icon_tile, empty_state, format_bytes, format_timestamp_hms, hac_icon,
     hairline_divider, hairline_divider_inset, prism_card, prism_embedded_header, prism_group_label,
     prism_grouped_card, prism_pill_button, prism_popover_menu, prism_segmented_control,
-    prism_sticky_page, prism_toolbar, prism_top_icon_button, search_pill, status_badge, status_dot,
-    tiny_tag_pill, traffic_split_bar_minimal, traffic_stacked_bar_chart,
+    prism_sticky_page_for, prism_toolbar, prism_top_icon_button, search_pill, status_badge,
+    status_dot, tiny_tag_pill, traffic_split_bar_minimal, traffic_stacked_bar_chart,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -853,11 +853,12 @@ pub fn view_traffic_stats(
         .max_w(920.0)
         .h_full()
         .min_h(0.0)
-        .child(prism_sticky_page(
+        .child(prism_sticky_page_for(
             Some(hdr),
             Some(range_bar),
             "traffic-stats-scroll",
             scroll_body,
+            cx.renderer_kind().is_gpu(),
         ))
 }
 
@@ -1134,11 +1135,12 @@ pub fn view_connections(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(prism_sticky_page(
+        .child(prism_sticky_page_for(
             Some(hdr),
             Some(toolbar),
             "connections-scroll",
             list_el,
+            cx.renderer_kind().is_gpu(),
         ))
 }
 
@@ -1350,10 +1352,11 @@ pub fn view_logs(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(prism_sticky_page(
+        .child(prism_sticky_page_for(
             Some(hdr),
             Some(toolbar),
             "logs-scroll",
             list_card,
+            cx.renderer_kind().is_gpu(),
         ))
 }

@@ -15,8 +15,9 @@ use hacbox_core_client::RoutingRule;
 use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, Placement, PrismButtonSize,
     PrismButtonVariant, PrismSelectOption, StatusTone, UiStrings, empty_state, hac_icon,
-    hairline_divider_inset, prism_grouped_card, prism_pill_button, prism_select, prism_sticky_page,
-    prism_switch, prism_top_icon_button, prism_top_scroll_fade, tiny_tag_pill,
+    hairline_divider_inset, prism_grouped_card, prism_pill_button, prism_select,
+    prism_sticky_page_for, prism_switch, prism_top_icon_button, prism_top_scroll_fade_for,
+    tiny_tag_pill,
 };
 use rune::{Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
 
@@ -389,6 +390,7 @@ pub fn view_routing(
     cx: &mut Cx<HacAppState>,
     layer: &mut Vec<El>,
 ) -> El {
+    let is_gpu = cx.renderer_kind().is_gpu();
     let t = &theme.tokens;
     let active_pid = active_routing_profile_id(state);
     let policy_mode = state.settings.policy_groups_enabled.unwrap_or(false);
@@ -674,7 +676,7 @@ pub fn view_routing(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .scroll_fade(prism_top_scroll_fade())
+            .scroll_fade(prism_top_scroll_fade_for(is_gpu))
             .child(
                 col()
                     .key("routing-virtual-rows")
@@ -756,10 +758,11 @@ pub fn view_routing(
         }
     };
 
-    prism_sticky_page(
+    prism_sticky_page_for(
         Some(header),
         Some(profile_card),
         "routing-rules-scroll",
         body,
+        is_gpu,
     )
 }

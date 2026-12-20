@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["tls"]
+default = ["tls", "linux-mimalloc"]
 tls = ["hacbox-updater/tls"]
+linux-mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 hacbox-core-client = { path = "../../crates/hacbox-core-client" }
@@ -15,8 +16,20 @@ hacbox-platform = { path = "../../crates/hacbox-platform" }
 hacbox-ui = { path = "../../crates/hacbox-ui" }
 hacbox-updater = { path = "../../crates/hacbox-updater", default-features = false }
 hacbox-win-runtime = { path = "../../crates/hacbox-win-runtime" }
+procwatch = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }
 rune-shell = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune = { workspace = true, features = ["windows-media"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1", default-features = false, optional = true }
+rune = { workspace = true, features = ["dbus", "x11", "gles"] }
+rune-shell = { workspace = true, features = ["dbus", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune = { workspace = true, features = ["metal-backend", "macos-standard-menus"] }

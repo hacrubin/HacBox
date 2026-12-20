@@ -237,6 +237,7 @@ pub enum AppCommand {
     WindowVisibilityChanged(bool),
     ShowMainWindow,
     HideToTray,
+    RelaunchApp,
     QuitApp,
 }
 
