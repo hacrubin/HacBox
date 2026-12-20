@@ -19,8 +19,8 @@ use hacbox_ui::{
     PrimaryNavItem, PrismButtonSize, PrismButtonVariant, PrismMenuItem, PrismSidebarSpec,
     PrismTitleBarSpec, ProxyHealthBadge, ResolvedLocale, SidebarMode, SidebarStatusSnapshot,
     StatusTone, ToastTone, UiStrings, format_speed, prism_help_look, prism_pill_button,
-    prism_popover_menu, prism_sidebar, prism_title_bar, prism_top_icon_button, prism_window_shell,
-    status_badge, toast_banner,
+    prism_popover_menu, prism_sidebar, prism_title_bar, prism_top_icon_button,
+    prism_top_scroll_fade, prism_window_shell, status_badge, toast_banner,
 };
 use rune::{
     App, AppSpec, CloseResponse, ColorScheme, CpuFirst, Cx, El, Key, KeyEvent, PowerEvent,
@@ -189,10 +189,7 @@ fn view_titlebar(
         state.page.label(s)
     };
 
-    let subtitle_owned = match state.page {
-        NavPage::Profiles if !state.groups.is_empty() => Some(format!("{}", state.groups.len())),
-        _ => None,
-    };
+    let subtitle_owned: Option<String> = None;
 
     let mut actions: Vec<El> = Vec::new();
     if let Some(proxy_msg) = s.system_proxy_badge(proxy_health_badge(state)) {
@@ -265,7 +262,7 @@ fn view_titlebar(
                 st.open_qr_import(active_group_id.max(0));
             },
         ));
-        // 2. Clipboard Import (opens 3-in-1 Import sheet on Paste Import tab)
+        // 2. Direct Clipboard Import (reads clipboard immediately without opening ImportDialog)
         actions.push(prism_top_icon_button(
             theme,
             "titlebar-proxies-import-uri",
@@ -273,12 +270,8 @@ fn view_titlebar(
             s.import_clipboard,
             false,
             false,
-            move |st: &mut HacAppState| {
-                st.open_import_dialog(ImportDraft {
-                    group_id: active_group_id.max(0),
-                    initial_tab: Some(1),
-                    ..Default::default()
-                });
+            move |st: &mut HacAppState, tx: &mut Tx| {
+                st.import_clipboard_text_direct(tx, active_group_id.max(0));
             },
         ));
         // 3. Add Node / New Policy Group
@@ -608,11 +601,8 @@ fn view_titlebar(
             s.import_clipboard,
             false,
             false,
-            |st: &mut HacAppState| {
-                st.open_import_dialog(ImportDraft {
-                    initial_tab: Some(1),
-                    ..Default::default()
-                });
+            |st: &mut HacAppState, tx: &mut Tx| {
+                st.import_clipboard_text_direct(tx, 0);
             },
         ));
         actions.push(prism_pill_button(
@@ -703,10 +693,12 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
 
     let sidebar = view_sidebar(state, &theme, s, eff_mode);
 
-    let is_split_shell_page = state.page.is_tool_hub_member()
-        && !(state.page == NavPage::Settings && state.settings_standalone);
-    let page_content = if is_split_shell_page {
-        // Tools split workspace owns its own independent master + detail scroll regions.
+    let is_bounded_viewport_page = (state.page.is_tool_hub_member()
+        && !(state.page == NavPage::Settings && state.settings_standalone))
+        || matches!(state.page, NavPage::Proxies | NavPage::PolicyGroups);
+    let page_content = if is_bounded_viewport_page {
+        // Tools split workspace, Proxies (pinned toolbar + virtual viewport), and PolicyGroups
+        // own their own pinned headers + fading scroll viewports.
         row()
             .w_full()
             .h_full()
@@ -730,6 +722,7 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
             .h_full()
             .min_h(0.0)
             .scroll(ScrollSpec::default())
+            .scroll_fade(prism_top_scroll_fade())
             .child(
                 row()
                     .w_full()
@@ -1601,11 +1594,15 @@ mod tests {
         click_key(&mut rt, "modal-startup-upd-skip");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (10) QrImport, RoutingProfilesManager, PerAppManualRule, QuickRoute, SettingsTextEditor,
-        //      ControllerEditor, ConfigPreview, BackupImport, TrafficFilter
+        // (10) QrImport (incl. Camera tab -> StartQrCameraScan & close -> StopQrCameraScan),
+        //      RoutingProfilesManager, PerAppManualRule, QuickRoute, ConfigPreview, TrafficFilter
         rt.update(|st, _| st.open_qr_import(1));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("modal-qr-pick-file").is_some());
+        click_key(&mut rt, "modal-qr-tab-seg-1");
+        assert!(rt.find("modal-qr-camera-viewport").is_some());
+        rt.update(|st, _| st.close_modal());
+        rt.frame(1.0 / 60.0);
         rt.update(|st, _| st.open_routing_profiles_manager());
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "modal-rp-close");
@@ -1702,6 +1699,14 @@ mod tests {
             AppCommand::SaveSettings { fields, .. } if fields.iter().any(|f| f == "dashboardStyle")
         )));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::ReloadCore)));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::StartQrCameraScan { group_id: 1 }))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::StopQrCameraScan))
+        );
     }
 
     #[test]
@@ -2250,7 +2255,7 @@ mod tests {
             latest_version: "0.3.1".into(),
             sing_box_version: "1.14.6".into(),
             published_at: "2026-12-20T00:00:00Z".into(),
-            release_notes: "- Pure-Rust Rune Prism UI 1:1 visual parity\n- 13.7x lower RAM".into(),
+            release_notes: "## 更新内容\n- 升级核心至 `sing-box 1.14.6` 并优化内存占用\n- 新增 **纯 CPU 摄像头二维码扫描** 与 `PrismTextField` 全局圆角输入组件".into(),
             html_url: "https://github.com/hacrubin/HacBox/releases/tag/v0.3.1".into(),
             ..Default::default()
         });
@@ -2302,6 +2307,8 @@ mod tests {
             ImportDialog,
             ProxiesMoreMenu,
             QrImport,
+            QrCamera,
+            NodeEditor,
             ChainEditor,
             OverridesEditor,
             RuleSets,
@@ -2524,9 +2531,23 @@ mod tests {
                     OverlayShot::None,
                 ),
                 (
+                    "tools-updates-light.png",
+                    false,
+                    NavPage::Updates,
+                    None,
+                    OverlayShot::None,
+                ),
+                (
                     "tools-updates-dark.png",
                     true,
                     NavPage::Updates,
+                    None,
+                    OverlayShot::None,
+                ),
+                (
+                    "tools-winbridge-dark.png",
+                    true,
+                    NavPage::WinBridge,
                     None,
                     OverlayShot::None,
                 ),
@@ -2536,6 +2557,20 @@ mod tests {
                     NavPage::Proxies,
                     None,
                     OverlayShot::QrImport,
+                ),
+                (
+                    "modal-qr-camera-light.png",
+                    false,
+                    NavPage::Proxies,
+                    None,
+                    OverlayShot::QrCamera,
+                ),
+                (
+                    "modal-node-editor-dark.png",
+                    true,
+                    NavPage::Proxies,
+                    None,
+                    OverlayShot::NodeEditor,
                 ),
                 (
                     "modal-chain-light.png",
@@ -2622,6 +2657,24 @@ mod tests {
                 OverlayShot::QrImport => {
                     st.open_qr_import(1);
                 }
+                OverlayShot::QrCamera => {
+                    st.open_qr_import(1);
+                    if let ActiveModal::QrImport(ref mut d) = st.modal {
+                        d.tab = 1;
+                        d.camera_phase = app_state::QrCameraPhase::Opening;
+                    }
+                }
+                OverlayShot::NodeEditor => {
+                    st.open_node_editor(NodeEditorDraft {
+                        group_id: 1,
+                        name: "[香港] IEPL 01".into(),
+                        protocol: "VLESS".into(),
+                        server: "hk.example.com".into(),
+                        server_port: "443".into(),
+                        flow: "xtls-rprx-vision".into(),
+                        ..Default::default()
+                    });
+                }
                 OverlayShot::ChainEditor => {
                     st.open_chain_editor(ChainEditorDraft {
                         group_id: 1,
@@ -2659,7 +2712,8 @@ mod tests {
             }
         }
 
-        // Also verify narrow 740×800 pushed Tools detail (no duplicate header!)
+        // Also verify narrow 740×800 pushed Tools detail, fullscreen 1600×900 Landmark Dark,
+        // and single-card Profiles Dark width parity (Point 4 & Point 8!)
         if let Some(ref d) = dump_dir {
             let mut narrow_st = build_qa_showcase_state();
             narrow_st.settings.theme_mode = "LIGHT".into();
@@ -2667,6 +2721,25 @@ mod tests {
             narrow_st.tools_narrow_pushed = true;
             let out = d.join("tools-narrow-pushed-light.png");
             let _ = capture_shell_png(narrow_st, false, (740.0, 800.0), Some(&out));
+
+            let mut wide_st = build_qa_showcase_state();
+            wide_st.settings.theme_mode = "DARK".into();
+            wide_st.dashboard_style = DashboardStyle::Landmark;
+            wide_st.navigate(NavPage::Dashboard);
+            let out = d.join("dashboard-landmark-wide-dark.png");
+            let _ = capture_shell_png(wide_st, true, (1600.0, 900.0), Some(&out));
+
+            let mut single_prof = build_qa_showcase_state();
+            single_prof.settings.theme_mode = "DARK".into();
+            single_prof.groups.truncate(1);
+            if let Some(g) = single_prof.groups.first_mut() {
+                g.total_bytes = 0;
+                g.upload_bytes = 0;
+                g.download_bytes = 0;
+            }
+            single_prof.navigate(NavPage::Profiles);
+            let out = d.join("profiles-single-dark.png");
+            let _ = capture_shell_png(single_prof, true, (1600.0, 900.0), Some(&out));
         }
 
         // Regression guard: modal & popover overlays MUST visibly render in `kit-root` captures!
@@ -2771,6 +2844,12 @@ mod tests {
                 "expected Profiles TitleBar control '{key}' to be laid out"
             );
         }
+        // Point 6A: Profiles TitleBar Clipboard button reads clipboard directly (NEVER opens ImportDialog)
+        click_key(&mut rt, "titlebar-profiles-import-paste");
+        assert!(
+            matches!(rt.state.modal, ActiveModal::None),
+            "Clipboard import button must import directly without opening ImportDialog"
+        );
         assert_eq!(rt.state.sidebar_mode, SidebarMode::Expanded);
         rt.key(KeyEvent::from(Key::Command('b')));
         rt.frame(1.0 / 60.0);

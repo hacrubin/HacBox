@@ -18,8 +18,10 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 # Pinned to anomalyco/opencode v2.6.4 verified rev.
 # Lean feature set: enables pure-vector `svg` + `icons` (pure-Rust `rune-svg` for HacGlyph,
-# country flags, panoramic landmarks, and brand emblems) plus `native-file-dialog` (Win32
-# IFileDialog / Linux XDG Portal FileChooser / macOS NSOpenPanel) while omitting `svg-raster`,
+# country flags, panoramic landmarks, and brand emblems), `native-file-dialog` (Win32
+# IFileDialog / Linux XDG Portal FileChooser / macOS NSOpenPanel), and `media` + `windows-media`
+# (pure-CPU `Camera` `ByteFrame` readback for live QR scanning on Windows Media Foundation and
+# Linux GStreamer; `windows-media` is a no-op off Windows) while omitting `svg-raster`,
 # `layer-effects` (effects shader blobs), `ico`, and `rune-json`.
 # Keeps `cpu-boot` (`CpuFirst::Only`), `desktop-shell` (tray, single-instance, power events),
 # a11y, virtual-list, and Wayland/X11.
@@ -32,6 +34,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a
     "embedded-fonts",
     "full-runtime",
     "icons",
+    "media",
     "native-file-dialog",
     "partial-damage",
     "png",
@@ -41,6 +44,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a
     "text-full",
     "text-selection",
     "virtual-list",
+    "windows-media",
     "x11",
 ] }
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false }

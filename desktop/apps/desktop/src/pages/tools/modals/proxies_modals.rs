@@ -17,13 +17,13 @@ use hacbox_ui::{
     prism_switch_row, prism_top_icon_button, protocol_short_tag, search_pill, status_dot,
     tiny_tag_pill,
 };
-use rune::{Cursor, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, FileDialogOptions, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
 use serde_json::Value;
 
 use super::prism_modal_sheet;
 use crate::app_state::{
     ActiveModal, ChainEditorDraft, GroupEditorDraft, HacAppState, ImportDraft, NodeEditorDraft,
-    QrImportDraft,
+    QrCameraPhase, QrImportDraft,
 };
 use crate::commands::AppCommand;
 
@@ -63,6 +63,7 @@ const INTERVAL_PRESETS: [(i64, &str); 6] = [
 ];
 
 pub(super) fn view_qr_import_modal(
+    state: &HacAppState,
     draft: &QrImportDraft,
     theme: &HacTheme,
     s: &'static UiStrings,
@@ -72,6 +73,7 @@ pub(super) fn view_qr_import_modal(
     let group_id = draft.group_id;
     let is_en = s.locale == ResolvedLocale::En;
     let busy = draft.stage.is_some();
+    let active_tab = draft.tab.min(1);
 
     let stage_text = draft.stage.as_deref().map(|st| match st {
         "reading" => {
@@ -97,72 +99,200 @@ pub(super) fn view_qr_import_modal(
         }
     });
 
-    let dropzone = col()
-        .key("modal-qr-pick-file")
-        .role("button")
-        .label(s.qr_dropzone_title)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .px(20.0)
-        .py(26.0)
-        .gap(10.0)
-        .items_center()
-        .radius(20.0)
-        .continuous_corners()
-        .fill(t.block)
-        .border(1.0, t.card_border)
-        .hover_fill(t.hover)
-        .press_fill(t.pressed)
-        .on_press(move |_st: &mut HacAppState, tx: &mut Tx| {
-            let opts =
-                FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]);
-            tx.open_file(opts, move |st: &mut HacAppState, res, _| {
-                if let Ok(Some(path)) = res {
-                    if let ActiveModal::QrImport(ref mut d) = st.modal {
-                        d.error = None;
-                        d.stage = Some("decoding".to_string());
-                    }
-                    st.dispatch(AppCommand::ImportQrImageFile { path, group_id });
+    let tab_bar = prism_segmented_control(
+        theme,
+        "modal-qr-tab-seg",
+        &[
+            SegmentOption::new(s.qr_tab_image),
+            SegmentOption::new(s.qr_tab_camera),
+        ],
+        active_tab,
+        true,
+        move |st: &mut HacAppState, idx| {
+            let next_tab = idx.min(1);
+            let prev_tab = match &st.modal {
+                ActiveModal::QrImport(d) => d.tab,
+                _ => 0,
+            };
+            if let ActiveModal::QrImport(ref mut d) = st.modal {
+                d.tab = next_tab;
+                d.error = None;
+                if next_tab == 0 {
+                    d.camera_phase = QrCameraPhase::Idle;
+                    d.camera_error = None;
                 }
-            });
-        })
-        .child(
-            el().size(48.0, 48.0)
-                .radius(15.0)
-                .continuous_corners()
-                .fill(t.primary_soft)
-                .center()
-                .child(hac_icon(HacGlyph::QrCode, 24.0, t.primary, true)),
-        )
-        .child(
-            text(stage_text.unwrap_or(s.qr_dropzone_title))
-                .font(theme.ty.row_title_medium)
-                .color(t.text),
-        )
-        .child(
-            text(s.qr_dropzone_sub)
-                .font(theme.ty.caption)
-                .color(t.text_muted)
-                .wrap(),
+            }
+            if next_tab == 1 && prev_tab != 1 {
+                st.dispatch(AppCommand::StartQrCameraScan { group_id });
+            } else if next_tab == 0 && prev_tab == 1 {
+                st.qr_camera_preview = None;
+                st.dispatch(AppCommand::StopQrCameraScan);
+            }
+        },
+    );
+
+    let mut body: Vec<El> = vec![tab_bar];
+
+    if active_tab == 0 {
+        let dropzone = col()
+            .key("modal-qr-pick-file")
+            .role("button")
+            .label(s.qr_dropzone_title)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .px(20.0)
+            .py(24.0)
+            .gap(10.0)
+            .items_center()
+            .radius(20.0)
+            .continuous_corners()
+            .fill(t.block)
+            .border(1.0, t.card_border)
+            .hover_fill(t.hover)
+            .press_fill(t.pressed)
+            .on_press(move |_st: &mut HacAppState, tx: &mut Tx| {
+                let opts = FileDialogOptions::new()
+                    .filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]);
+                tx.open_file(opts, move |st: &mut HacAppState, res, _| {
+                    if let Ok(Some(path)) = res {
+                        if let ActiveModal::QrImport(ref mut d) = st.modal {
+                            d.error = None;
+                            d.stage = Some("decoding".to_string());
+                        }
+                        st.dispatch(AppCommand::ImportQrImageFile { path, group_id });
+                    }
+                });
+            })
+            .child(
+                el().size(48.0, 48.0)
+                    .radius(15.0)
+                    .continuous_corners()
+                    .fill(t.primary_soft)
+                    .center()
+                    .child(hac_icon(HacGlyph::QrCode, 24.0, t.primary, true)),
+            )
+            .child(
+                text(stage_text.unwrap_or(s.qr_dropzone_title))
+                    .font(theme.ty.row_title_medium)
+                    .color(t.text),
+            )
+            .child(
+                text(s.qr_dropzone_sub)
+                    .font(theme.ty.caption)
+                    .color(t.text_muted)
+                    .wrap(),
+            );
+
+        body.push(dropzone);
+        body.push(
+            prism_pill_button(
+                theme,
+                "modal-qr-read-clipboard",
+                s.qr_read_clipboard_btn,
+                Some(HacGlyph::Clipboard),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Lg,
+                busy,
+                move |st: &mut HacAppState, tx: &mut Tx| {
+                    st.read_qr_clipboard(tx, group_id);
+                },
+            )
+            .w_full(),
+        );
+    } else {
+        let retry_btn = prism_pill_button(
+            theme,
+            "modal-qr-camera-retry",
+            s.qr_camera_retry,
+            Some(HacGlyph::Sync),
+            PrismButtonVariant::Secondary,
+            PrismButtonSize::Sm,
+            false,
+            move |st: &mut HacAppState| {
+                st.dispatch(AppCommand::StartQrCameraScan { group_id });
+            },
         );
 
-    let mut body = vec![
-        dropzone,
-        prism_pill_button(
-            theme,
-            "modal-qr-read-clipboard",
-            s.qr_read_clipboard_btn,
-            Some(HacGlyph::Clipboard),
-            PrismButtonVariant::Primary,
-            PrismButtonSize::Lg,
-            busy,
-            move |st: &mut HacAppState, tx: &mut Tx| {
-                st.read_qr_clipboard(tx, group_id);
-            },
-        )
-        .w_full(),
-    ];
+        let viewport_inner = if let Some(ref px) = state.qr_camera_preview
+            && draft.camera_phase == QrCameraPhase::Streaming
+        {
+            el().w_full()
+                .h_full()
+                .child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .pixels_fit(px, SurfaceFit::Fill),
+                )
+                .child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .center()
+                        .child(
+                            el().size(144.0, 144.0)
+                                .radius(18.0)
+                                .continuous_corners()
+                                .border(2.0, Color::WHITE.alpha(0.88)),
+                        ),
+                )
+        } else {
+            let (msg, show_retry) = match draft.camera_phase {
+                QrCameraPhase::Opening => (s.qr_camera_opening.to_string(), false),
+                QrCameraPhase::PermissionDenied => {
+                    (s.qr_camera_permission_denied.to_string(), true)
+                }
+                QrCameraPhase::Unavailable => (s.qr_camera_unavailable.to_string(), false),
+                QrCameraPhase::Error => (
+                    draft
+                        .camera_error
+                        .clone()
+                        .unwrap_or_else(|| s.qr_camera_unavailable.to_string()),
+                    true,
+                ),
+                QrCameraPhase::Idle | QrCameraPhase::Streaming => {
+                    (stage_text.unwrap_or(s.qr_camera_opening).to_string(), false)
+                }
+            };
+            let mut center_col = col()
+                .w_full()
+                .h_full()
+                .px(20.0)
+                .gap(10.0)
+                .center()
+                .child(
+                    el().size(44.0, 44.0)
+                        .radius(14.0)
+                        .continuous_corners()
+                        .fill(t.primary_soft)
+                        .center()
+                        .child(hac_icon(HacGlyph::QrCode, 22.0, t.primary, true)),
+                )
+                .child(text(msg).font(theme.ty.caption).color(t.text_muted).wrap());
+            if show_retry {
+                center_col = center_col.child(retry_btn);
+            }
+            center_col
+        };
+
+        let viewport = el()
+            .key("modal-qr-camera-viewport")
+            .w_full()
+            .h(224.0)
+            .radius(18.0)
+            .continuous_corners()
+            .clip_rounded(18.0)
+            .fill(t.block)
+            .border(1.0, t.card_border)
+            .child(viewport_inner);
+
+        body.push(viewport);
+        body.push(
+            row().w_full().justify_center().child(
+                text(s.qr_camera_hint)
+                    .font(theme.ty.caption)
+                    .color(t.text_muted)
+                    .wrap(),
+            ),
+        );
+    }
 
     if let Some(err) = draft.error.as_deref().filter(|e| !e.trim().is_empty()) {
         body.push(inline_alert_banner(
@@ -179,8 +309,8 @@ pub(super) fn view_qr_import_modal(
         "modal-qr-import",
         s.import_qr_code,
         None,
-        396.0,
-        Some(440.0),
+        412.0,
+        Some(480.0),
         body,
         vec![],
         layer,
@@ -231,7 +361,7 @@ pub(super) fn view_node_editor_modal(
     let top_row = row()
         .w_full()
         .gap(12.0)
-        .items_end()
+        .items_start()
         .child(
             col()
                 .grow(1.3)
@@ -254,7 +384,8 @@ pub(super) fn view_node_editor_modal(
                 .child(
                     text(s.node_protocol_label)
                         .font(theme.ty.caption_medium)
-                        .color(t.text_muted),
+                        .color(t.text_muted)
+                        .pl(4.0),
                 )
                 .child(prism_select(
                     theme,
@@ -383,7 +514,7 @@ pub(super) fn view_node_editor_modal(
                     row()
                         .w_full()
                         .gap(10.0)
-                        .items_end()
+                        .items_start()
                         .child(
                             col()
                                 .grow(1.0)
@@ -393,7 +524,8 @@ pub(super) fn view_node_editor_modal(
                                 .child(
                                     text(s.node_flow_label)
                                         .font(theme.ty.caption_medium)
-                                        .color(t.text_muted),
+                                        .color(t.text_muted)
+                                        .pl(4.0),
                                 )
                                 .child(prism_select(
                                     theme,
@@ -465,7 +597,7 @@ pub(super) fn view_node_editor_modal(
                     row()
                         .w_full()
                         .gap(10.0)
-                        .items_end()
+                        .items_start()
                         .child(
                             col()
                                 .grow(1.0)
@@ -475,7 +607,8 @@ pub(super) fn view_node_editor_modal(
                                 .child(
                                     text(s.node_cipher_label)
                                         .font(theme.ty.caption_medium)
-                                        .color(t.text_muted),
+                                        .color(t.text_muted)
+                                        .pl(4.0),
                                 )
                                 .child(prism_select(
                                     theme,
@@ -525,7 +658,7 @@ pub(super) fn view_node_editor_modal(
                     row()
                         .w_full()
                         .gap(10.0)
-                        .items_end()
+                        .items_start()
                         .child(
                             col()
                                 .grow(1.2)
@@ -549,7 +682,8 @@ pub(super) fn view_node_editor_modal(
                                 .child(
                                     text(if is_en { "Plugin" } else { "插件" })
                                         .font(theme.ty.caption_medium)
-                                        .color(t.text_muted),
+                                        .color(t.text_muted)
+                                        .pl(4.0),
                                 )
                                 .child(prism_select(
                                     theme,
@@ -633,7 +767,7 @@ pub(super) fn view_node_editor_modal(
                     row()
                         .w_full()
                         .gap(10.0)
-                        .items_end()
+                        .items_start()
                         .child(
                             col()
                                 .grow(1.0)
@@ -643,7 +777,8 @@ pub(super) fn view_node_editor_modal(
                                 .child(
                                     text(s.node_obfs_type)
                                         .font(theme.ty.caption_medium)
-                                        .color(t.text_muted),
+                                        .color(t.text_muted)
+                                        .pl(4.0),
                                 )
                                 .child(prism_select(
                                     theme,

@@ -789,4 +789,189 @@ mod tests {
             ActiveModal::PerAppManualRule(ref d) if d.scope == "tun"
         ));
     }
+
+    #[test]
+    fn eight_point_core_pages_parity_gates() {
+        let (mut st, _rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        st.settings.language = "ZH_CN".to_string();
+        st.settings.per_app_enabled = true;
+        // Point 1: CLI sync card + normal card in same category (`dev_tools`)
+        st.app_bundles = vec![
+            AppBundleInfo {
+                id: "git".to_string(),
+                name: "Git".to_string(),
+                category: "dev_tools".to_string(),
+                installed: true,
+                enabled: false,
+                process_hints: vec!["git.exe".to_string()],
+                supports_sync: true,
+                sync_active: true,
+                sync_target: Some("http://127.0.0.1:7890".to_string()),
+                ..Default::default()
+            },
+            AppBundleInfo {
+                id: "docker".to_string(),
+                name: "Docker".to_string(),
+                category: "dev_tools".to_string(),
+                installed: true,
+                enabled: false,
+                process_hints: vec!["docker.exe".to_string()],
+                supports_sync: false,
+                sync_active: false,
+                sync_target: None,
+                ..Default::default()
+            },
+        ];
+        // Point 7: Node name containing region word ("新加坡") must render verbatim with ZERO "SG" prefix.
+        st.profiles = vec![ProxyProfile {
+            id: 42,
+            group_id: 10,
+            name: "[新加坡] SS-01".to_string(),
+            protocol: "SHADOWSOCKS".to_string(),
+            config: ProxyConfig {
+                server: "sg1.example.com".to_string(),
+                server_port: 8388,
+                ..Default::default()
+            },
+            latency_ms: 58,
+            ..Default::default()
+        }];
+        st.settings.selected_profile_id = 42;
+        st.status.active_profile_id = 42;
+        st.policy_groups = vec![PolicyGroup {
+            id: 1,
+            tag: "Proxy".to_string(),
+            group_type: "selector".to_string(),
+            selected: "[新加坡] SS-01".to_string(),
+            member_refs: vec!["[新加坡] SS-01".to_string()],
+            ..Default::default()
+        }];
+        st.runtime_groups = vec![OutboundGroupSnapshot {
+            tag: "Proxy".to_string(),
+            group_type: "selector".to_string(),
+            selected: "[新加坡] SS-01".to_string(),
+            resolved: "[新加坡] SS-01".to_string(),
+            delay_ms: 58,
+            selectable: true,
+            all: vec!["[新加坡] SS-01".to_string()],
+            ..Default::default()
+        }];
+        // Point 8: Single unlimited subscription group must stay 1/3 width and never leak URL.
+        st.groups = vec![ProxyGroup {
+            id: 10,
+            name: "Main Sub".to_string(),
+            group_type: "SUBSCRIPTION".to_string(),
+            subscription_url: Some("https://secret-sub.example.com/token".to_string()),
+            upload_bytes: 0,
+            download_bytes: 0,
+            total_bytes: 0,
+            expire_ms: 0,
+            last_updated_ms: 0,
+            ..Default::default()
+        }];
+
+        let mut rt = Runtime::new(st, view_shell, (1600.0, 900.0), Env::new(true, 1.0));
+
+        // 1. Point 1: Uniform single-row height & no raw sync_target text on card face.
+        rt.update(|s, _| {
+            s.platform = PlatformKind::Windows;
+            s.page = NavPage::WinBridge;
+            s.app_proxy_tab = 0;
+        });
+        rt.frame(0.0);
+        let elems = rt.elements();
+        let git_rect = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("bundle-card-git"))
+            .expect("bundle-card-git")
+            .rect;
+        let docker_rect = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("bundle-card-docker"))
+            .expect("bundle-card-docker")
+            .rect;
+        assert!(
+            (git_rect[3] - docker_rect[3]).abs() <= 1.0,
+            "CLI sync card ({}) and normal card ({}) must have identical single-row height",
+            git_rect[3],
+            docker_rect[3]
+        );
+        assert!(
+            !elems
+                .iter()
+                .filter_map(|e| e.text.as_deref())
+                .any(|t| t.contains("http://127.0.0.1:7890")),
+            "sync_target URL must live only in hover tooltip, never on card face"
+        );
+        assert!(rt.find("bundle-sync-git").is_some());
+
+        // 2. Point 4: Fullscreen 1600x900 Landmark hero passes CpuFirst::Only PNG gate.
+        rt.update(|s, _| {
+            s.page = NavPage::Dashboard;
+            s.dashboard_style = DashboardStyle::Landmark;
+        });
+        rt.frame(0.0);
+        let dash_png = rt
+            .capture_subtree_pixels("kit-root")
+            .expect("1600x900 Landmark hero must pass CpuFirst::Only PNG gate")
+            .to_png()
+            .expect("encode PNG");
+        assert!(dash_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 3. Point 7: Both Proxies (Node Mode) & Policy Groups render verbatim node name with ZERO "SG" prefix.
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(false);
+            s.page = NavPage::Proxies;
+        });
+        rt.frame(0.0);
+        let node_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(node_texts.iter().any(|t| t == "[新加坡] SS-01"));
+        assert!(
+            !node_texts.iter().any(|t| t == "SG"),
+            "fabricated SG prefix must not appear on Proxies node cards"
+        );
+
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(true);
+            s.page = NavPage::Proxies;
+        });
+        rt.frame(0.0);
+        let pg_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(pg_texts.iter().any(|t| t == "[新加坡] SS-01"));
+        assert!(
+            !pg_texts.iter().any(|t| t == "SG"),
+            "fabricated SG prefix must not appear on Policy Groups cards"
+        );
+
+        // 4. Point 8: Profiles 1-card grid stays 1/3 width at 1600x900, shows `已用 0 B` + `不限流量`, never leaks URL.
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(false);
+            s.page = NavPage::Profiles;
+        });
+        rt.frame(0.0);
+        let prof_elems = rt.elements();
+        let card_rect = prof_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("profile-card-10"))
+            .expect("profile-card-10")
+            .rect;
+        assert!(
+            card_rect[2] > 300.0 && card_rect[2] < 540.0,
+            "single profile card at 1600x900 must stay ~1/3 width (got {:.1}pt)",
+            card_rect[2]
+        );
+        let prof_texts: Vec<&str> = prof_elems
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert!(prof_texts.contains(&"已用 0 B"));
+        assert!(prof_texts.contains(&"不限流量"));
+        assert!(
+            !prof_texts
+                .iter()
+                .any(|t| t.contains("secret-sub.example.com")),
+            "raw subscription_url must never render on profile card face"
+        );
+    }
 }

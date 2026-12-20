@@ -27,8 +27,9 @@ pub use charts::{
 pub use chrome::{
     PRISM_SIDEBAR_COLLAPSED_WIDTH, PRISM_SIDEBAR_EXPANDED_WIDTH, PRISM_SIDEBAR_FOLD_BREAKPOINT,
     PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem, PrismSidebarSpec,
-    PrismTitleBarSpec, SidebarMode, SidebarStatusSnapshot, prism_embedded_header, prism_sidebar,
-    prism_split_detail_width, prism_split_workspace, prism_title_bar, prism_window_shell,
+    PrismTitleBarSpec, SidebarMode, SidebarStatusSnapshot, prism_embedded_header,
+    prism_modal_scroll_fade, prism_sidebar, prism_split_detail_width, prism_split_workspace,
+    prism_sticky_page, prism_title_bar, prism_top_scroll_fade, prism_window_shell,
     tools_back_header,
 };
 pub use editors::{
@@ -57,13 +58,15 @@ pub use icons::{
 pub use landmarks::{
     DashboardStyleKind, LandmarkSilhouette, RegionHeaderSpec, RegionLandmarkMeta,
     SUPPORTED_LANDMARK_CODES, dashboard_style_card, dashboard_style_preview,
-    dashboard_style_preview_svg, infer_country_code_from_node_name, landmark_skyline_art,
-    panoramic_landmark_art, panoramic_landmark_svg, protocol_badge_colors, protocol_color_badge,
-    region_header_card, region_landmark_meta,
+    dashboard_style_preview_svg, hacbox_art_wordmark, hacbox_emblem_hero, hacbox_emblem_hero_svg,
+    infer_country_code_from_node_name, landmark_skyline_art, panoramic_landmark_art,
+    panoramic_landmark_svg, protocol_badge_colors, protocol_color_badge, region_header_card,
+    region_landmark_meta, updates_atmospheric_backdrop, updates_atmospheric_backdrop_svg,
 };
 pub use qr::{
-    QrDecodeError, decode_qr_first_from_bytes, decode_qr_first_from_rgba, decode_qr_image_bytes,
-    decode_qr_luma, decode_qr_rgba,
+    QrDecodeError, decode_qr_first_from_bytes, decode_qr_first_from_rgba,
+    decode_qr_from_video_frame, decode_qr_image_bytes, decode_qr_luma, decode_qr_rgba,
+    video_frame_to_preview_and_luma,
 };
 pub use rune_kit::Placement;
 pub use theme::{
@@ -77,11 +80,12 @@ pub use widgets::{
     latency_pill_static, metric_tile, page_header, pill_button, prism_card, prism_card_clickable,
     prism_card_padded, prism_checkbox, prism_group_label, prism_grouped_card, prism_inset_subcard,
     prism_inset_subcard_rows, prism_pill_button, prism_segmented_control,
-    prism_segmented_control_inset, prism_setting_row, prism_setting_row_static, prism_switch,
-    prism_switch_row, prism_switch_row_detached, prism_top_icon_button, profile_traffic_bar,
-    progress_bar, protocol_tag, pulsing_status_dot, section_header_icon, section_title,
-    setting_select_row, setting_toggle_row, settings_group, sidebar_nav_item, status_badge,
-    status_dot, theme_mode_preview_tile, tiny_tag_pill, toast_banner, tool_hub_card,
+    prism_segmented_control_glass, prism_segmented_control_inset, prism_setting_row,
+    prism_setting_row_static, prism_switch, prism_switch_row, prism_switch_row_detached,
+    prism_top_icon_button, profile_traffic_bar, progress_bar, protocol_tag, pulsing_status_dot,
+    section_header_icon, section_title, setting_select_row, setting_toggle_row, settings_group,
+    sidebar_nav_item, status_badge, status_dot, theme_mode_preview_tile, tiny_tag_pill,
+    toast_banner, tool_hub_card,
 };
 
 #[cfg(test)]
@@ -1698,5 +1702,197 @@ mod tests {
         rt.pointer_up(bx, by);
         rt.frame(0.05);
         assert_eq!(rt.state.selected_bucket, Some(2));
+    }
+
+    #[test]
+    fn eight_point_infra_passes_cpu_first_only_and_video_frame_qr_decode() {
+        use rune::native_surface::{ByteFrame, ColorInfo, Format};
+        use rune::{TextEdit, VideoFrame, el, row};
+
+        #[derive(Default)]
+        struct EightPtDemo {
+            tab: usize,
+            input: TextEdit,
+            area: TextEdit,
+            select_open: bool,
+        }
+
+        let theme_dark = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+        let theme_light = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+
+        // 1. Widescreen 2100x200 panoramic landmark SVG (aspect 10.5) & Updates Plush-Glass SVG checks.
+        let jp_svg = panoramic_landmark_svg(&theme_dark, "JP", true);
+        assert!(jp_svg.contains(r#"viewBox="-840 -20 2100 200""#));
+        let upd_svg_dark = updates_atmospheric_backdrop_svg(&theme_dark);
+        let upd_svg_light = updates_atmospheric_backdrop_svg(&theme_light);
+        assert!(upd_svg_dark.contains("rotate(-14"));
+        assert!(upd_svg_light.contains("rotate(18"));
+        let emb_svg = hacbox_emblem_hero_svg(&theme_dark);
+        assert!(emb_svg.contains(r#"viewBox="0 0 124 124""#));
+
+        // 2. Pure-CPU VideoFrame -> preview Pixels + QR luma decode (BGRA + NV12).
+        let qr =
+            QrCode::new(b"vless://11111111-2222-3333-4444-555555555555@example.com:443#CamTest")
+                .expect("qr");
+        let quiet = 4usize;
+        let scale = 6usize;
+        let side = (qr.width() + quiet * 2) * scale;
+        let even_side = side + (side % 2);
+        let mut bgra = vec![255u8; even_side * even_side * 4];
+        let mut nv12_y = vec![235u8; even_side * even_side];
+        for y in 0..qr.width() {
+            for x in 0..qr.width() {
+                if qr[(x, y)] == QrColor::Dark {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = (x + quiet) * scale + sx;
+                            let py = (y + quiet) * scale + sy;
+                            let idx = (py * even_side + px) * 4;
+                            bgra[idx] = 0;
+                            bgra[idx + 1] = 0;
+                            bgra[idx + 2] = 0;
+                            bgra[idx + 3] = 255;
+                            nv12_y[py * even_side + px] = 16;
+                        }
+                    }
+                }
+            }
+        }
+        let vf_bgra = VideoFrame::from_bytes(
+            ByteFrame::new(
+                even_side as u32,
+                even_side as u32,
+                Format::Bgra,
+                ColorInfo::default(),
+                [bgra, Vec::new()],
+            ),
+            1,
+        )
+        .expect("bgra frame");
+        let decoded_bgra = decode_qr_from_video_frame(&vf_bgra).expect("decode BGRA camera frame");
+        assert!(decoded_bgra.starts_with("vless://11111111-"));
+
+        let nv12_uv = vec![128u8; (even_side * even_side) / 2];
+        let vf_nv12 = VideoFrame::from_bytes(
+            ByteFrame::new(
+                even_side as u32,
+                even_side as u32,
+                Format::Nv12Video,
+                ColorInfo::default(),
+                [nv12_y, nv12_uv],
+            ),
+            2,
+        )
+        .expect("nv12 frame");
+        let (prev_px, lw, lh, luma) =
+            video_frame_to_preview_and_luma(&vf_nv12, 240).expect("nv12 preview+luma");
+        assert!(prev_px.size().0 <= 240 && lw == even_side as u32 && lh == even_side as u32);
+        let decoded_nv12 = decode_qr_luma(lw, lh, &luma).expect("decode NV12 camera luma");
+        assert_eq!(decoded_nv12[0], decoded_bgra);
+
+        // 3. Full CpuFirst::Only headless PNG gate covering sticky scroll_fade, glass tabs,
+        //    atmospheric backdrop, 124pt emblem, two-tone wordmark, filled 40pt inputs & select.
+        let view = |s: &EightPtDemo, _cx: &mut Cx<EightPtDemo>| -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let tabs = prism_segmented_control_glass(
+                &theme,
+                "ep-glass-tabs",
+                &[
+                    SegmentOption::new("软件更新"),
+                    SegmentOption::new("内核与规则"),
+                ],
+                s.tab,
+                true,
+                |st: &mut EightPtDemo, i| st.tab = i,
+            );
+            let inp = labeled_text_input(
+                &theme,
+                &TextFieldSpec::new("ep-name", "节点名称").placeholder("Name"),
+                &s.input,
+                |st: &mut EightPtDemo| &mut st.input,
+            );
+            let sel_opts = [
+                PrismSelectOption::new("vless", "VLESS"),
+                PrismSelectOption::new("ss", "Shadowsocks"),
+            ];
+            let sel = prism_select(
+                &theme,
+                "ep-proto",
+                "代理协议",
+                &sel_opts,
+                "vless",
+                s.select_open,
+                false,
+                Placement::BottomStart,
+                |st: &mut EightPtDemo| st.select_open = !st.select_open,
+                |st: &mut EightPtDemo, _| st.select_open = false,
+                |st: &mut EightPtDemo| st.select_open = false,
+                &mut layer,
+            );
+            let area = labeled_textarea(
+                &theme,
+                "ep-notes",
+                "备注",
+                "Notes",
+                None,
+                3,
+                &s.area,
+                |st: &mut EightPtDemo| &mut st.area,
+            );
+            let body = col()
+                .w_full()
+                .gap(14.0)
+                .items_center()
+                .child(hacbox_emblem_hero(&theme, 124.0))
+                .child(hacbox_art_wordmark(&theme, "0.3", Some("v0.4.0")))
+                .child(panoramic_landmark_art(&theme, "CN", true, 174.0))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_start()
+                        .child(el().grow(1.0).child(inp))
+                        .child(el().grow(1.0).child(sel)),
+                )
+                .child(area);
+            let sticky = prism_sticky_page(
+                Some(prism_embedded_header(
+                    &theme,
+                    "软件与内核更新",
+                    None,
+                    Vec::new(),
+                )),
+                Some(tabs),
+                "ep-scroll",
+                body,
+            );
+            let stage = col()
+                .key("ep-root")
+                .w_full()
+                .h_full()
+                .radius(24.0)
+                .continuous_corners()
+                .clip_rounded(24.0)
+                .fill(theme.tokens.page)
+                .child(updates_atmospheric_backdrop(&theme))
+                .child(col().w_full().h_full().padding(18.0).child(sticky));
+            root(stage, layer)
+        };
+
+        let mut rt = Runtime::new(
+            EightPtDemo::default(),
+            view,
+            (960.0, 720.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let png = rt
+            .capture_subtree_pixels("ep-root")
+            .expect("8-point infra must pass CpuFirst::Only PNG gate with zero NeedsGpu")
+            .to_png()
+            .expect("PNG encode");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

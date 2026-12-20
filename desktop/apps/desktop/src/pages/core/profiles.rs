@@ -31,16 +31,6 @@ fn is_subscription(g: &ProxyGroup) -> bool {
             .is_some_and(|u| !u.trim().is_empty())
 }
 
-fn truncate_url(url: &str, max_chars: usize) -> String {
-    let trimmed = url.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{prefix}…")
-    }
-}
-
 fn bound_routing_profile_name<'a>(state: &'a HacAppState, group: &ProxyGroup) -> Option<&'a str> {
     let pid = group
         .routing_profile_id
@@ -282,56 +272,46 @@ fn build_profile_card(
             0.0
         };
 
-        let usage_line = if has_quota {
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(format!(
-                        "{}: {} / {}",
+        // 1:1 Electron `ProfilesPage.tsx:441-467`:
+        // Row 1: left = `已用 X / Y` (quota) or `已用 X` (unlimited);
+        //        right = `剩余 Z` (red >= 90%) or `不限流量` (primary when active).
+        // NEVER leak raw `subscription_url` on the card face.
+        let usage_line = row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(if has_quota {
+                    format!(
+                        "{} {} / {}",
                         s.used_label,
                         format_bytes(used),
                         format_bytes(total)
-                    ))
-                    .font(theme.ty.mono_sm)
-                    .color(t.text_muted)
-                    .single_line(),
-                )
-                .child(
-                    text(format!(
-                        "{}: {}",
-                        s.remaining_label,
-                        format_bytes(remaining)
-                    ))
-                    .font(theme.ty.mono_sm)
-                    .color(t.text)
-                    .single_line(),
-                )
-        } else {
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(s.unlimited_traffic)
-                        .font(theme.ty.caption_medium)
-                        .color(if active { t.primary } else { t.text_muted })
-                        .single_line(),
-                )
-                .child(
-                    text(if let Some(ref url) = group.subscription_url {
-                        truncate_url(url, 34)
-                    } else {
-                        String::new()
-                    })
-                    .font(theme.ty.mono_sm)
-                    .color(t.text_faint)
-                    .truncate(),
-                )
-        };
+                    )
+                } else {
+                    format!("{} {}", s.used_label, format_bytes(used))
+                })
+                .font(theme.ty.mono)
+                .color(t.text)
+                .truncate(),
+            )
+            .child(
+                text(if has_quota {
+                    format!("{} {}", s.remaining_label, format_bytes(remaining))
+                } else {
+                    s.unlimited_traffic.to_string()
+                })
+                .font(theme.ty.mono_sm)
+                .color(if has_quota {
+                    if ratio >= 0.90 { t.red } else { t.text_muted }
+                } else if active {
+                    t.primary
+                } else {
+                    t.text_muted
+                })
+                .single_line(),
+            );
 
         let expire_text = if group.expire_ms > 0 {
             format!(
@@ -340,19 +320,9 @@ fn build_profile_card(
                 format_timestamp_date(group.expire_ms)
             )
         } else {
-            format!("{}{}", s.expire_prefix, s.never_expire)
+            s.never_expire.to_string()
         };
-        let updated_text = if group.last_updated_ms > 0 {
-            format!(
-                "{}{}",
-                s.updated_prefix,
-                format_timestamp_datetime(group.last_updated_ms)
-            )
-        } else {
-            format!("{}--", s.updated_prefix)
-        };
-
-        let meta_footer = row()
+        let mut meta_footer = row()
             .w_full()
             .flex_wrap()
             .center_y()
@@ -361,15 +331,21 @@ fn build_profile_card(
             .child(
                 text(expire_text)
                     .font(theme.ty.micro)
-                    .color(t.text_muted)
-                    .single_line(),
-            )
-            .child(
-                text(updated_text)
-                    .font(theme.ty.micro)
                     .color(t.text_faint)
                     .single_line(),
             );
+        if group.last_updated_ms > 0 {
+            meta_footer = meta_footer.child(
+                text(format!(
+                    "{}{}",
+                    s.updated_prefix,
+                    format_timestamp_datetime(group.last_updated_ms)
+                ))
+                .font(theme.ty.micro)
+                .color(t.text_faint)
+                .single_line(),
+            );
+        }
 
         card = card.child(
             col()
@@ -567,14 +543,19 @@ pub fn view_profiles(
         );
     }
 
+    // 1:1 Electron `<PrismFluidGrid minItemWidth={350} maxCols={3} gap={16}>`:
+    // column count depends strictly on available width — NEVER clamped to `groups.len()`,
+    // so a single subscription card stays cleanly 1/3 (or 1/2) width with flex spacers!
     let stage_w = state.stage_width(cx.window_width());
-    let cols = if stage_w >= 1100.0 && groups.len() >= 3 {
-        3
-    } else if stage_w >= 720.0 && groups.len() > 1 {
-        2
+    let gutter = if stage_w >= 1100.0 {
+        28.0
+    } else if stage_w >= 720.0 {
+        24.0
     } else {
-        1
+        16.0
     };
+    let avail_w = (stage_w - gutter * 2.0).clamp(320.0, 1600.0);
+    let cols = (((avail_w + 16.0) / 366.0).floor() as usize).clamp(1, 3);
 
     let cards: Vec<El> = groups
         .into_iter()
@@ -586,13 +567,13 @@ pub fn view_profiles(
         .collect();
 
     if cols == 1 {
-        return col().w_full().gap(14.0).children(cards);
+        return col().w_full().gap(16.0).children(cards);
     }
 
     let mut rows = Vec::new();
     let mut iter = cards.into_iter();
     loop {
-        let mut r = row().w_full().gap(14.0).items_start();
+        let mut r = row().w_full().gap(16.0).items_start();
         let mut pushed = 0usize;
         for _ in 0..cols {
             if let Some(card) = iter.next() {
@@ -608,5 +589,5 @@ pub fn view_profiles(
         rows.push(r);
     }
 
-    col().w_full().gap(14.0).children(rows)
+    col().w_full().gap(16.0).children(rows)
 }

@@ -6,7 +6,9 @@
 //! `CpuFirst::Only`: zero native white titlebar chrome, native OS drag (`El::window_drag()`),
 //! double-click maximize, Aero Snap / Linux CSD edges, and crisp rounded vector caption controls.
 
-use rune::{Color, Cursor, El, IntoPressHandler, Tx, col, el, row, spacer, text};
+use rune::{
+    Color, Cursor, El, IntoPressHandler, ScrollFade, ScrollSpec, Tx, col, el, row, spacer, text,
+};
 
 use crate::i18n::UiStrings;
 use crate::icons::{HacGlyph, hac_icon, hacbox_app_icon};
@@ -935,6 +937,49 @@ pub fn prism_split_workspace(stage_width: f32, master: El, detail: El) -> El {
                 .min_h(0.0)
                 .child(detail),
         )
+}
+
+/// Pure-CPU progressive top-only scroll dissolve (`CpuFirst::Only`, 0 `NeedsGpu`).
+/// Stays crisp at `scrollTop == 0` and smoothly feathers scrolled content over 22pt.
+pub fn prism_top_scroll_fade() -> ScrollFade {
+    ScrollFade::strength(22.0)
+        .full_at(16.0)
+        .with_end(ScrollFade::strength(0.0))
+}
+
+/// Pure-CPU subtle top+bottom scroll dissolve for scrollable modal dialog bodies
+/// (`CpuFirst::Only`, 0 `NeedsGpu`).
+pub fn prism_modal_scroll_fade() -> ScrollFade {
+    ScrollFade::strength(14.0).full_at(10.0)
+}
+
+/// Pins optional `header` and `toolbar` strictly ABOVE a pure-CPU `.scroll_fade(...)`
+/// viewport (`CpuFirst::Only`, 0 `NeedsGpu`) so titles/controls remain stationary while
+/// scrolled cards dissolve smoothly under the header edge.
+pub fn prism_sticky_page(
+    header: Option<El>,
+    toolbar: Option<El>,
+    scroll_key: impl Into<String>,
+    body: El,
+) -> El {
+    let mut root = col().w_full().h_full().min_h(0.0).gap(12.0);
+    if let Some(hdr) = header {
+        root = root.child(hdr);
+    }
+    if let Some(tb) = toolbar {
+        root = root.child(tb);
+    }
+    root.child(
+        col()
+            .key(scroll_key.into())
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_fade(prism_top_scroll_fade())
+            .child(col().w_full().pb(24.0).child(body)),
+    )
 }
 
 /// Full-window Electron Prism root shell combining the left `--hb-sidebar` column and right

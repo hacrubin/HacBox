@@ -32,7 +32,7 @@ use hacbox_win_runtime::{UserSessionSysProxy, Win32SessionEndWatcher};
 use rune::AppHandle;
 use serde_json::Value;
 
-use crate::app_state::{HacAppState, LaunchOptions, NavPage};
+use crate::app_state::{ActiveModal, HacAppState, LaunchOptions, NavPage, QrCameraPhase};
 use crate::commands::{AppCommand, CommandBus};
 use crate::tray::TrayController;
 
@@ -87,6 +87,8 @@ pub struct RuntimeController {
     procs_seq: AtomicU64,
     bundles_seq: AtomicU64,
     syncing_tools: Arc<Mutex<std::collections::HashSet<String>>>,
+    qr_camera_gen: AtomicU64,
+    qr_camera_stop: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl RuntimeController {
@@ -215,6 +217,8 @@ impl RuntimeController {
             procs_seq: AtomicU64::new(0),
             bundles_seq: AtomicU64::new(0),
             syncing_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            qr_camera_gen: AtomicU64::new(0),
+            qr_camera_stop: Mutex::new(None),
         });
 
         // Start dedicated Win32 WM_QUERYENDSESSION / WM_ENDSESSION watcher (non-destructive query,
@@ -858,6 +862,12 @@ impl RuntimeController {
                     });
                 }
             },
+            AppCommand::StartQrCameraScan { group_id } => {
+                self.start_qr_camera_scan(group_id);
+            }
+            AppCommand::StopQrCameraScan => {
+                self.stop_qr_camera_scan();
+            }
             AppCommand::AddSubscription {
                 url,
                 name,
@@ -1820,12 +1830,171 @@ impl RuntimeController {
         });
     }
 
+    fn stop_qr_camera_scan(&self) {
+        self.qr_camera_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.qr_camera_stop.lock()
+            && let Some(flag) = guard.take()
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn start_qr_camera_scan(self: &Arc<Self>, group_id: i64) {
+        self.stop_qr_camera_scan();
+        let session = self.qr_camera_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.qr_camera_stop.lock() {
+            *guard = Some(Arc::clone(&stop));
+        }
+
+        self.app_handle.update(move |st, _| {
+            st.qr_camera_preview = None;
+            if let ActiveModal::QrImport(ref mut d) = st.modal {
+                d.camera_session = session;
+                d.camera_phase = QrCameraPhase::Opening;
+                d.camera_error = None;
+            }
+        });
+
+        let this = Arc::clone(self);
+        thread::Builder::new()
+            .name("hacbox-qr-camera".into())
+            .spawn(move || {
+                this.run_qr_camera_worker(group_id, session, stop);
+            })
+            .ok();
+    }
+
+    fn run_qr_camera_worker(self: &Arc<Self>, group_id: i64, session: u64, stop: Arc<AtomicBool>) {
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (group_id, stop);
+            self.app_handle.update(move |st, _| {
+                if let ActiveModal::QrImport(ref mut d) = st.modal
+                    && d.camera_session == session
+                {
+                    d.camera_phase = QrCameraPhase::Unavailable;
+                }
+            });
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            if rune::Camera::devices().is_empty() {
+                self.app_handle.update(move |st, _| {
+                    if let ActiveModal::QrImport(ref mut d) = st.modal
+                        && d.camera_session == session
+                    {
+                        d.camera_phase = QrCameraPhase::Unavailable;
+                    }
+                });
+                return;
+            }
+
+            let camera =
+                match rune::Camera::start(rune::CameraConfig::new().size(1280, 720).fps(15)) {
+                    Ok(cam) => cam,
+                    Err(err) => {
+                        let (phase, msg) = match err {
+                            rune::CameraError::PermissionDenied(m) => {
+                                (QrCameraPhase::PermissionDenied, Some(m))
+                            }
+                            rune::CameraError::DeviceNotFound(m)
+                            | rune::CameraError::Unsupported(m) => {
+                                (QrCameraPhase::Unavailable, Some(m))
+                            }
+                            other => (QrCameraPhase::Error, Some(other.to_string())),
+                        };
+                        self.app_handle.update(move |st, _| {
+                            if let ActiveModal::QrImport(ref mut d) = st.modal
+                                && d.camera_session == session
+                            {
+                                d.camera_phase = phase;
+                                d.camera_error = msg;
+                            }
+                        });
+                        return;
+                    }
+                };
+
+            let mut tick: u32 = 0;
+            while !stop.load(Ordering::Acquire)
+                && !self.shutdown_started.load(Ordering::Acquire)
+                && self.qr_camera_gen.load(Ordering::Acquire) == session
+            {
+                thread::sleep(Duration::from_millis(100));
+                if stop.load(Ordering::Acquire)
+                    || self.qr_camera_gen.load(Ordering::Acquire) != session
+                {
+                    break;
+                }
+
+                if let Some(frame) = camera.surface().latest_video_frame()
+                    && let Some((preview, lw, lh, luma)) =
+                        hacbox_ui::video_frame_to_preview_and_luma(&frame, 420)
+                {
+                    self.app_handle.update(move |st, _| {
+                        if let ActiveModal::QrImport(ref mut d) = st.modal
+                            && d.camera_session == session
+                            && d.tab == 1
+                        {
+                            d.camera_phase = QrCameraPhase::Streaming;
+                            d.camera_error = None;
+                            st.qr_camera_preview = Some(preview);
+                        }
+                    });
+
+                    tick = tick.wrapping_add(1);
+                    if tick.is_multiple_of(2)
+                        && let Ok(decoded) = hacbox_ui::decode_qr_luma(lw, lh, &luma)
+                        && let Some(first) = decoded
+                            .into_iter()
+                            .map(|s| s.trim().to_string())
+                            .find(|s| !s.is_empty())
+                    {
+                        camera.stop();
+                        stop.store(true, Ordering::Release);
+                        self.app_handle.update(move |st, _| {
+                            st.qr_camera_preview = None;
+                            if let ActiveModal::QrImport(ref mut d) = st.modal
+                                && d.camera_session == session
+                            {
+                                d.camera_phase = QrCameraPhase::Idle;
+                                d.stage = Some("importing".to_string());
+                            }
+                        });
+                        let _ = self.bus.send(AppCommand::ImportLinks {
+                            text: first,
+                            group_id,
+                            group_name: String::new(),
+                        });
+                        return;
+                    }
+                } else if camera.is_stopped() {
+                    let err_msg = camera.last_error().map(|e| e.to_string());
+                    self.app_handle.update(move |st, _| {
+                        if let ActiveModal::QrImport(ref mut d) = st.modal
+                            && d.camera_session == session
+                        {
+                            d.camera_phase = QrCameraPhase::Error;
+                            d.camera_error = err_msg;
+                        }
+                    });
+                    break;
+                }
+            }
+
+            camera.stop();
+        }
+    }
+
     /// Idempotent synchronous shutdown invoked on `QuitApp`, `App::on_quit`, and
     /// Win32 `WM_ENDSESSION` (`wParam != 0`).
     pub fn shutdown_sync(&self) {
         if self.shutdown_started.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.stop_qr_camera_scan();
         let detached = self.detached_for_core_mode.load(Ordering::Acquire);
         #[cfg(target_os = "windows")]
         {

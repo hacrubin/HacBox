@@ -12,7 +12,7 @@ use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, DashboardStyleKind, HacGlyph, HacTheme, ModalSheetSpec, PrismButtonSize,
     PrismButtonVariant, ResolvedLocale, UiStrings, dashboard_style_card, hac_icon,
-    inline_alert_banner, modal_sheet, prism_pill_button, tiny_tag_pill,
+    inline_alert_banner, modal_sheet, prism_modal_scroll_fade, prism_pill_button, tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text};
 
@@ -44,8 +44,11 @@ pub(super) fn prism_modal_sheet(
         .key(format!("{key}-body-scroll"))
         .w_full()
         .max_h(body_cap)
+        .pt(2.0)
+        .pb(4.0)
         .gap(12.0)
         .scroll(ScrollSpec::default())
+        .scroll_fade(prism_modal_scroll_fade())
         .children(body);
 
     let popovers_len = layer.len();
@@ -78,7 +81,7 @@ pub fn view_active_modal(
     match &state.modal {
         ActiveModal::None => {}
         ActiveModal::QrImport(draft) => {
-            proxies_modals::view_qr_import_modal(draft, theme, s, &mut modal_layer);
+            proxies_modals::view_qr_import_modal(state, draft, theme, s, &mut modal_layer);
         }
         ActiveModal::NodeEditor(draft) => {
             proxies_modals::view_node_editor_modal(state, draft, theme, s, &mut modal_layer);

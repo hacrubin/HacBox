@@ -18,11 +18,11 @@ use std::rc::Rc;
 use hacbox_core_client::ProxyProfile;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
-    PrismSelectOption, ResolvedLocale, UiStrings, empty_state, hac_icon,
-    infer_country_code_from_node_name, prism_pill_button, prism_popover_menu, prism_select,
-    prism_toolbar, protocol_short_tag, search_pill, status_dot,
+    PrismSelectOption, ResolvedLocale, UiStrings, empty_state, hac_icon, prism_pill_button,
+    prism_popover_menu, prism_select, prism_toolbar, prism_top_scroll_fade, protocol_short_tag,
+    search_pill, status_dot,
 };
-use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, spacer, text};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text};
 
 use crate::app_state::{
     ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, NodeEditorDraft,
@@ -61,76 +61,6 @@ fn latency_sort_rank(ms: i64) -> (u8, i64) {
     } else {
         (2, i64::MAX)
     }
-}
-
-/// Decodes any pair of Unicode Regional Indicator flag characters (`🇦🇷` -> `"AR"`, `🇮🇳` -> `"IN"`)
-/// directly into an ISO-3166 2-letter uppercase country code.
-fn extract_flag_emoji_code(raw: &str) -> Option<String> {
-    let mut chars = raw.chars().peekable();
-    while let Some(a) = chars.next() {
-        if ('\u{1F1E6}'..='\u{1F1FF}').contains(&a)
-            && let Some(&b) = chars.peek()
-            && ('\u{1F1E6}'..='\u{1F1FF}').contains(&b)
-        {
-            let _ = chars.next();
-            let c1 = (b'A' + (a as u32 - 0x1F1E6) as u8) as char;
-            let c2 = (b'A' + (b as u32 - 0x1F1E6) as u8) as char;
-            return Some(format!("{c1}{c2}"));
-        }
-    }
-    None
-}
-
-/// Detects a leading explicit 2-letter uppercase ISO country prefix (`"AR 阿根廷 01"`, `"IN 印度"`),
-/// skipping common non-country tokens (`"SS"`, `"WG"`, `"IP"`, `"V2"`, `"IE"`).
-fn leading_ascii_country_code(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 4 {
-        return None;
-    }
-    if bytes[0].is_ascii_uppercase()
-        && bytes[1].is_ascii_uppercase()
-        && matches!(bytes[2], b' ' | b'-' | b'_' | b'|')
-    {
-        let code = &trimmed[..2];
-        if matches!(code, "SS" | "WG" | "IP" | "V2" | "IE" | "TT" | "OC") {
-            return None;
-        }
-        return Some(code.to_string());
-    }
-    None
-}
-
-/// Strips raw Unicode regional-indicator flag codepoints (`U+1F1E6..=U+1F1FF`) and avoids
-/// duplicating a leading `"CC "` country prefix when we already display the muted 2-letter code.
-fn split_region_code_and_name(raw_name: &str) -> (Option<String>, String) {
-    let cc = extract_flag_emoji_code(raw_name)
-        .or_else(|| leading_ascii_country_code(raw_name))
-        .or_else(|| infer_country_code_from_node_name(raw_name).map(str::to_string));
-    let cleaned: String = raw_name
-        .chars()
-        .filter(|&c| !('\u{1F1E6}'..='\u{1F1FF}').contains(&c))
-        .collect();
-    let mut trimmed = cleaned.trim();
-    if let Some(ref code) = cc
-        && let Some(rest) = trimmed.strip_prefix(code.as_str())
-        && rest
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_whitespace() || ch == '-' || ch == '_' || ch == '|')
-    {
-        let stripped = rest.trim_start_matches([' ', '-', '_', '|']);
-        if !stripped.is_empty() {
-            trimmed = stripped;
-        }
-    }
-    let display = if trimmed.is_empty() {
-        raw_name.trim().to_string()
-    } else {
-        trimmed.to_string()
-    };
-    (cc, display)
 }
 
 /// Computes filtered & sorted `(profile_id, original_index)` pairs without cloning `ProxyProfile`s.
@@ -312,7 +242,14 @@ fn build_node_card(
     let selected = !is_direct && pid == active_id;
     let testing = state.testing_profile_ids.contains(&pid);
     let is_chain = profile.protocol.trim().eq_ignore_ascii_case("CHAIN");
-    let (region_code, display_name) = split_region_code_and_name(&profile.name);
+    let display_name = {
+        let trimmed = profile.name.trim();
+        if trimmed.is_empty() {
+            profile.name.clone()
+        } else {
+            trimmed.to_string()
+        }
+    };
 
     let fill = if selected {
         rune_kit::over(t.primary.alpha(0.11), t.card)
@@ -320,7 +257,7 @@ fn build_node_card(
         t.card
     };
 
-    // Row 1: optional selected dot + muted 2-letter region code + node name | `•••` popover button
+    // Row 1: optional selected dot + verbatim node name | `•••` popover button (1:1 Electron)
     let mut title_left = row()
         .key(format!("node-select-{pid}"))
         .role("button")
@@ -339,18 +276,6 @@ fn build_node_card(
 
     if selected {
         title_left = title_left.child(status_dot(t.primary, 6.0));
-    }
-    if let Some(cc) = region_code {
-        title_left = title_left.child(
-            text(cc)
-                .font(theme.ty.badge)
-                .color(if selected {
-                    t.primary.alpha(0.75)
-                } else {
-                    t.text_muted
-                })
-                .single_line(),
-        );
     }
     title_left = title_left.child(
         text(display_name)
@@ -728,7 +653,7 @@ pub fn view_proxies(
         )
     } else {
         // 1:1 Electron 4-column fluid grid (`minItemWidth: 205`, default 4 cols at 1280px)
-        let (win_w, win_h) = cx.window_size();
+        let win_w = cx.window_width();
         let avail_w = (state.stage_width(win_w) - 56.0).max(240.0);
         let gap = 12.0_f32;
         let preferred_cols = state.effective_proxy_grid_columns();
@@ -738,7 +663,6 @@ pub fn view_proxies(
             .floor()
             .max(200.0);
         let cell_h = if cols == 1 { 98.0 } else { 82.0 };
-        let viewport_h = (win_h - 150.0).clamp(360.0, 980.0);
 
         let active_id = if state.status.active_profile_id > 0 {
             state.status.active_profile_id
@@ -764,14 +688,18 @@ pub fn view_proxies(
         col()
             .key("proxies-virtual-viewport")
             .w_full()
-            .h(viewport_h)
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_fade(prism_top_scroll_fade())
             .child(
                 col()
                     .key("proxies-virtual-grid")
                     .w_full()
+                    .pb(24.0)
                     .gap(gap)
                     .virtual_grid_cols(cols)
                     .virtual_grid(
@@ -806,8 +734,9 @@ pub fn view_proxies(
 
     col()
         .w_full()
+        .h_full()
+        .min_h(0.0)
         .gap(14.0)
         .child(toolbar)
         .child(body)
-        .child(spacer())
 }

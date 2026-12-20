@@ -1185,7 +1185,15 @@ pub fn prism_segmented_control<S: 'static>(
     full_width: bool,
     on_select: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
-    build_prism_segmented_control(theme, key, options, selected, full_width, false, on_select)
+    build_prism_segmented_control(
+        theme,
+        key,
+        options,
+        selected,
+        full_width,
+        SegmentSurface::Standard,
+        on_select,
+    )
 }
 
 /// Variant of [`prism_segmented_control`] using `--hb-inset` as its track fill so it maintains
@@ -1198,7 +1206,43 @@ pub fn prism_segmented_control_inset<S: 'static>(
     full_width: bool,
     on_select: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
-    build_prism_segmented_control(theme, key, options, selected, full_width, true, on_select)
+    build_prism_segmented_control(
+        theme,
+        key,
+        options,
+        selected,
+        full_width,
+        SegmentSurface::Inset,
+        on_select,
+    )
+}
+
+/// Frosted pill-shaped glass segmented switcher matching Electron `PrismSegmentedControl`
+/// `variant="glass"` (used over atmospheric backdrops such as `软件与内核更新`).
+pub fn prism_segmented_control_glass<S: 'static>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    options: &[SegmentOption<'_>],
+    selected: usize,
+    full_width: bool,
+    on_select: impl Fn(&mut S, usize) + Clone + 'static,
+) -> El {
+    build_prism_segmented_control(
+        theme,
+        key,
+        options,
+        selected,
+        full_width,
+        SegmentSurface::Glass,
+        on_select,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentSurface {
+    Standard,
+    Inset,
+    Glass,
 }
 
 fn build_prism_segmented_control<S: 'static>(
@@ -1207,36 +1251,78 @@ fn build_prism_segmented_control<S: 'static>(
     options: &[SegmentOption<'_>],
     selected: usize,
     full_width: bool,
-    inset_track: bool,
+    surface: SegmentSurface,
     on_select: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
     let t = &theme.tokens;
     let key_str = key.into();
     let n = options.len().max(1);
     let sel = selected.min(n - 1);
+    let is_glass = surface == SegmentSurface::Glass;
+
+    let thumb_radius = if is_glass { t.radii.pill } else { 12.0 };
+    let thumb_fill = if is_glass {
+        if theme.is_dark() {
+            Color::srgb(0x2C2C30)
+        } else {
+            Color::WHITE
+        }
+    } else {
+        t.card
+    };
+    let thumb_border = if is_glass {
+        if theme.is_dark() {
+            Color::WHITE.alpha(0.14)
+        } else {
+            Color::WHITE.alpha(0.88)
+        }
+    } else {
+        t.card_border
+    };
 
     let thumb = el()
         .key(format!("{key_str}-thumb"))
         .grid_cell(sel)
         .w_full()
         .h(32.0)
-        .radius(12.0)
+        .radius(thumb_radius)
         .continuous_corners()
-        .fill(t.card)
-        .border(1.0, t.card_border)
+        .fill(thumb_fill)
+        .border(1.0, thumb_border)
         .box_shadow(t.shadows.segment_thumb)
         .motion(Spring::new(0.26, 0.08))
         .a11y_hidden();
+
+    let track_fill = match surface {
+        SegmentSurface::Standard => t.block,
+        SegmentSurface::Inset => t.inset,
+        SegmentSurface::Glass => {
+            if theme.is_dark() {
+                Color::WHITE.alpha(0.08)
+            } else {
+                Color::WHITE.alpha(0.58)
+            }
+        }
+    };
 
     let mut track = row()
         .key(key_str.clone())
         .role("radiogroup")
         .equal_columns(n)
-        .padding(3.0)
-        .radius(15.0)
+        .padding(if is_glass { 4.0 } else { 3.0 })
+        .radius(if is_glass { t.radii.pill } else { 15.0 })
         .continuous_corners()
-        .fill(if inset_track { t.inset } else { t.block })
+        .fill(track_fill)
         .child(thumb);
+
+    if is_glass {
+        let glass_rim = if theme.is_dark() {
+            Color::WHITE.alpha(0.12)
+        } else {
+            Color::WHITE.alpha(0.78)
+        };
+        track = track.border(1.0, glass_rim);
+    }
 
     if full_width {
         track = track.w_full();
@@ -1257,10 +1343,10 @@ fn build_prism_segmented_control<S: 'static>(
             .cursor(Cursor::Pointer)
             .w_full()
             .h(32.0)
-            .px(10.0)
+            .px(12.0)
             .gap(6.0)
             .center()
-            .radius(12.0)
+            .radius(thumb_radius)
             .continuous_corners()
             .fill(Color::TRANSPARENT)
             .on_press(move |s: &mut S| cb(s, idx));
@@ -1270,7 +1356,11 @@ fn build_prism_segmented_control<S: 'static>(
         }
 
         if !active {
-            seg = seg.hover_fill(t.hover);
+            seg = seg.hover_fill(if is_glass {
+                Color::WHITE.alpha(if theme.is_dark() { 0.06 } else { 0.35 })
+            } else {
+                t.hover
+            });
         }
 
         if let Some(g) = opt.glyph {

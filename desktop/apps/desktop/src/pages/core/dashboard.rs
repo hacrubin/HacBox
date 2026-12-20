@@ -1721,12 +1721,14 @@ fn build_landmark_layout(
             .unwrap_or_else(|| "--".to_string())
     };
 
-    let (sky_top, sky_bot) = match (theme.is_dark(), running) {
+    let (sky_top_tint, sky_bot_tint) = match (theme.is_dark(), running) {
         (true, true) => (t.primary.alpha(0.20), t.primary.alpha(0.08)),
         (true, false) => (t.primary.alpha(0.09), t.primary.alpha(0.03)),
         (false, true) => (t.primary.alpha(0.14), t.primary.alpha(0.05)),
         (false, false) => (t.primary.alpha(0.06), t.primary.alpha(0.02)),
     };
+    let sky_top = rune_kit::over(sky_top_tint, t.card);
+    let sky_bot = rune_kit::over(sky_bot_tint, t.card);
 
     let mut status_sub = row().center_y().gap(10.0).child(
         row()
@@ -1923,28 +1925,36 @@ fn build_landmark_layout(
         .px(22.0)
         .py(13.0)
         .gap(12.0)
+        .corners([22.0, 22.0, 0.0, 0.0])
+        .continuous_corners()
         .fill(t.card)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.divider)
         .child(dock_top);
     if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
         dock_section = dock_section.child(drawer);
     }
+
+    // Continuous full-bleed sky stage behind `hero_header` + ultra-wide panoramic landmark art
+    // (`2100×200`, aspect 10.5 -> zero vertical zoom or spire/sun cropping at fullscreen)
+    // overlapping 28pt cleanly behind the top-rounded `rounded-t-[22px]` telemetry dock.
+    let scenic_and_dock = col()
+        .w_full()
+        .pt(146.0)
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(174.0)
+                .child(panoramic_landmark_art(theme, &cc, running, 174.0)),
+        )
+        .child(dock_section);
 
     let hero_card = col()
         .w_full()
         .radius(t.radii.card_hero)
         .continuous_corners()
         .clip_rounded(t.radii.card_hero)
-        .fill(t.card)
+        .gradient(sky_top, sky_bot)
         .border(1.0, t.card_border)
-        .child(
-            col()
-                .w_full()
-                .gradient(sky_top, sky_bot)
-                .child(hero_header)
-                .child(panoramic_landmark_art(theme, &cc, running, 146.0)),
-        )
-        .child(dock_section);
+        .child(hero_header)
+        .child(scenic_and_dock);
 
     let left_traffic =
         build_throughput_and_footer_card(state, theme, s, "dashboard-landmark-chart", 134.0, true);

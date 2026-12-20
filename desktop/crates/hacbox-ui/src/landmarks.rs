@@ -11,8 +11,8 @@ use std::sync::{LazyLock, Mutex};
 
 use rune::tok::type_;
 use rune::{
-    Align, Color, Cursor, El, IntoPressHandler, Pixels, SurfaceFit, SvgRasterOptions, col, el, row,
-    svg_rgba_with_options, text,
+    Align, Color, Cursor, El, IntoPressHandler, Pixels, SurfaceFit, SvgRasterOptions, TextStyle,
+    col, el, row, svg_rgba_with_options, text,
 };
 
 use crate::flags::country_flag_svg;
@@ -628,14 +628,21 @@ const CLOUDS_B: &str = concat!(
 );
 
 const FLANK_CLOUDS: &str = concat!(
+    "M-690,42h42a4.5,4.5 0 0 0 0,-9h-7a6.5,6.5 0 0 0 -13,-3a5.5,5.5 0 0 0 -11,3h-11a4.5,4.5 0 0 0 0,9z ",
+    "M-496,30h38a4,4 0 0 0 0,-8h-7a6,6 0 0 0 -12,-3a5,5 0 0 0 -10,3h-9a4,4 0 0 0 0,8z ",
     "M-235,38h44a4.5,4.5 0 0 0 0,-9h-8a7,7 0 0 0 -14,-3a6,6 0 0 0 -12,3h-10a4.5,4.5 0 0 0 0,9z ",
     "M-92,50h34a4,4 0 0 0 0,-8h-6a6,6 0 0 0 -11,-3a5,5 0 0 0 -9,3h-8a4,4 0 0 0 0,8z ",
     "M488,36h38a4,4 0 0 0 0,-8h-7a6,6 0 0 0 -12,-3a5,5 0 0 0 -10,3h-9a4,4 0 0 0 0,8z ",
-    "M636,48h46a4.5,4.5 0 0 0 0,-9h-8a7,7 0 0 0 -14,-3a6,6 0 0 0 -12,3h-12a4.5,4.5 0 0 0 0,9z"
+    "M636,48h46a4.5,4.5 0 0 0 0,-9h-8a7,7 0 0 0 -14,-3a6,6 0 0 0 -12,3h-12a4.5,4.5 0 0 0 0,9z ",
+    "M892,32h40a4,4 0 0 0 0,-8h-7a6,6 0 0 0 -13,-3a5,5 0 0 0 -10,3h-10a4,4 0 0 0 0,8z ",
+    "M1084,44h44a4.5,4.5 0 0 0 0,-9h-8a7,7 0 0 0 -14,-3a5.5,5.5 0 0 0 -11,3h-11a4.5,4.5 0 0 0 0,9z"
 );
 
 const FLANK_MID_LEFT: &str = concat!(
-    "M-420,180 L-420,144 L-382,144 L-382,134 L-354,134 L-354,142 L-326,142 L-326,128 L-298,128 ",
+    "M-840,180 L-840,146 L-796,146 L-796,136 L-764,136 L-764,144 L-728,144 L-728,132 L-694,132 ",
+    "L-694,142 L-656,142 L-656,130 L-622,130 L-622,140 L-582,140 L-582,128 L-548,128 L-548,138 ",
+    "L-510,138 L-510,132 L-476,132 L-476,142 L-446,142 L-446,136 L-420,136 L-420,144 L-382,144 ",
+    "L-382,134 L-354,134 L-354,142 L-326,142 L-326,128 L-298,128 ",
     "L-298,138 L-266,138 L-266,124 L-240,124 L-240,136 L-204,136 L-204,122 L-176,122 L-176,134 ",
     "L-142,134 L-142,126 L-114,126 L-114,138 L-84,138 L-84,124 L-58,124 L-58,136 L-30,136 L-30,128 ",
     "L1,128 L1,180 Z"
@@ -644,22 +651,30 @@ const FLANK_MID_LEFT: &str = concat!(
 const FLANK_MID_RIGHT: &str = concat!(
     "M419,180 L419,128 L448,128 L448,136 L474,136 L474,122 L502,122 L502,136 L534,136 ",
     "L534,126 L562,126 L562,138 L596,138 L596,124 L624,124 L624,136 L658,136 L658,128 L688,128 ",
-    "L688,140 L722,140 L722,132 L754,132 L754,142 L788,142 L788,136 L840,136 L840,180 Z"
+    "L688,140 L722,140 L722,132 L754,132 L754,142 L788,142 L788,136 L840,136 L840,142 L878,142 ",
+    "L878,132 L914,132 L914,140 L954,140 L954,128 L990,128 L990,138 L1030,138 L1030,132 ",
+    "L1068,132 L1068,142 L1110,142 L1110,134 L1150,134 L1150,144 L1196,144 L1196,138 L1260,138 L1260,180 Z"
 );
 
 const FLANK_FRONT: &str = concat!(
-    "M-420,152 H840 V180 H-420 Z ",
+    "M-840,152 H1260 V180 H-840 Z ",
+    "M-752,154 V144 H-724 V154 Z M-640,154 V142 H-610 V154 Z M-536,154 V140 H-506 V154 Z M-452,154 V144 H-424 V154 Z ",
     "M-346,154 V142 H-318 V154 Z M-258,154 V138 H-230 V154 Z M-188,154 V140 H-156 V154 Z ",
     "M-110,154 V136 H-80 V154 Z M-54,154 V142 H-22 V154 Z ",
     "M444,154 V140 H474 V154 Z M496,154 V136 H528 V154 Z M576,154 V140 H608 V154 Z ",
-    "M654,154 V138 H684 V154 Z M736,154 V142 H766 V154 Z"
+    "M654,154 V138 H684 V154 Z M736,154 V142 H766 V154 Z ",
+    "M856,154 V142 H888 V154 Z M962,154 V140 H992 V154 Z M1064,154 V142 H1096 V154 Z M1168,154 V144 H1198 V154 Z"
 );
 
 const FLANK_WIN_GRIDS: &[WindowGridSpec] = &[
+    (-636.0, 144.0, 3, 2, 3.0, 2.0, 2.5, 2.5),
+    (-532.0, 143.0, 3, 2, 3.0, 2.0, 2.5, 2.5),
     (-254.0, 142.0, 3, 2, 3.0, 2.0, 2.5, 2.5),
     (-106.0, 140.0, 3, 2, 3.0, 2.0, 2.5, 2.5),
     (500.0, 140.0, 3, 2, 3.0, 2.0, 2.5, 2.5),
     (658.0, 142.0, 3, 2, 3.0, 2.0, 2.5, 2.5),
+    (966.0, 143.0, 3, 2, 3.0, 2.0, 2.5, 2.5),
+    (1068.0, 144.0, 3, 2, 3.0, 2.0, 2.5, 2.5),
 ];
 
 const IT_ARCH_XS_LONG: &[f32] = &[
@@ -1490,8 +1505,9 @@ fn append_arch_rows(out: &mut String, rows: &[ArchRowSpec]) {
     }
 }
 
-/// Builds the full widescreen panoramic SVG (`viewBox="-420 0 1260 180"`) matching
-/// `CountryLandmarkArt.tsx` 1:1.
+/// Builds the ultra-wide panoramic SVG (`viewBox="-840 -20 2100 200"`, aspect `10.5`) matching
+/// `CountryLandmarkArt.tsx` 1:1 while guaranteeing zero vertical zoom or spire/sun cropping up to
+/// fullscreen widescreen (`1600pt+` card width) and zero top-edge glow seam.
 pub fn panoramic_landmark_svg(theme: &HacTheme, country_code: &str, connected: bool) -> String {
     let scene = panoramic_scene(country_code);
     let is_dark = theme.is_dark();
@@ -1523,19 +1539,19 @@ pub fn panoramic_landmark_svg(theme: &HacTheme, country_code: &str, connected: b
     let lfy = scene.left_far_y;
     let rfy = scene.right_far_y;
     let flank_far_left = format!(
-        "M-420,180 L-420,136 Q-325,118 -230,128 Q-145,112 -64,{:.1} Q-28,{:.1} 1,{:.1} L1,180 Z",
+        "M-840,180 L-840,140 Q-720,122 -595,132 Q-500,118 -420,136 Q-325,118 -230,128 Q-145,112 -64,{:.1} Q-28,{:.1} 1,{:.1} L1,180 Z",
         lfy + 5.0,
         lfy + 1.5,
         lfy
     );
     let flank_far_right = format!(
-        "M419,180 L419,{:.1} Q454,{:.1} 494,{:.1} Q578,114 666,126 Q754,116 840,134 L840,180 Z",
+        "M419,180 L419,{:.1} Q454,{:.1} 494,{:.1} Q578,114 666,126 Q754,116 840,134 Q950,118 1060,130 Q1165,120 1260,138 L1260,180 Z",
         rfy,
         rfy + 1.5,
         rfy + 5.0
     );
 
-    let mut flank_windows = String::with_capacity(512);
+    let mut flank_windows = String::with_capacity(768);
     append_win_grids(&mut flank_windows, FLANK_WIN_GRIDS);
 
     let mut detail = String::with_capacity(scene.detail_static.len() + 512);
@@ -1543,16 +1559,16 @@ pub fn panoramic_landmark_svg(theme: &HacTheme, country_code: &str, connected: b
     append_win_grids(&mut detail, scene.win_grids);
     append_arch_rows(&mut detail, scene.arch_rows);
 
-    let mut svg = String::with_capacity(8192);
+    let mut svg = String::with_capacity(10240);
     let _ = write!(
         svg,
         concat!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1260" height="180" viewBox="-420 0 1260 180">"#,
-            r#"<defs><radialGradient id="glow" cx="50%" cy="46%" r="44%">"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2100" height="200" viewBox="-840 -20 2100 200">"#,
+            r#"<defs><radialGradient id="glow" cx="50%" cy="64%" r="34%">"#,
             r#"<stop offset="0%" stop-color="rgba({pr},{pg},{pb},{glow_alpha:.3})"/>"#,
             r#"<stop offset="100%" stop-color="rgba({pr},{pg},{pb},0)"/>"#,
             r#"</radialGradient></defs>"#,
-            r#"<rect x="-420" y="0" width="1260" height="180" fill="url(#glow)"/>"#,
+            r#"<rect x="-840" y="-20" width="2100" height="200" fill="url(#glow)"/>"#,
         ),
         pr = pr,
         pg = pg,
@@ -1563,12 +1579,15 @@ pub fn panoramic_landmark_svg(theme: &HacTheme, country_code: &str, connected: b
     if is_dark {
         svg.push_str(concat!(
             r#"<g fill="rgba(255,255,255,0.28)">"#,
-            r#"<circle cx="-310" cy="24" r="1.0"/><circle cx="-186" cy="18" r="1.2"/>"#,
-            r#"<circle cx="-74" cy="28" r="0.9"/><circle cx="52" cy="20" r="1.2"/>"#,
-            r#"<circle cx="112" cy="14" r="0.9"/><circle cx="198" cy="22" r="1.1"/>"#,
-            r#"<circle cx="264" cy="16" r="0.9"/><circle cx="382" cy="24" r="1.2"/>"#,
-            r#"<circle cx="496" cy="18" r="1.0"/><circle cx="622" cy="26" r="1.1"/>"#,
-            r#"<circle cx="748" cy="20" r="0.9"/></g>"#
+            r#"<circle cx="-742" cy="18" r="1.0"/><circle cx="-612" cy="10" r="1.1"/>"#,
+            r#"<circle cx="-468" cy="22" r="0.9"/><circle cx="-310" cy="16" r="1.0"/>"#,
+            r#"<circle cx="-186" cy="12" r="1.2"/><circle cx="-74" cy="22" r="0.9"/>"#,
+            r#"<circle cx="52" cy="16" r="1.2"/><circle cx="112" cy="8" r="0.9"/>"#,
+            r#"<circle cx="198" cy="16" r="1.1"/><circle cx="264" cy="10" r="0.9"/>"#,
+            r#"<circle cx="382" cy="18" r="1.2"/><circle cx="496" cy="12" r="1.0"/>"#,
+            r#"<circle cx="622" cy="20" r="1.1"/><circle cx="748" cy="14" r="0.9"/>"#,
+            r#"<circle cx="886" cy="18" r="1.0"/><circle cx="1024" cy="10" r="1.1"/>"#,
+            r#"<circle cx="1166" cy="20" r="0.9"/></g>"#
         ));
     }
 
@@ -1678,7 +1697,7 @@ pub fn panoramic_landmark_art(
             Some(existing.clone())
         } else {
             let svg = panoramic_landmark_svg(theme, scene.key, connected);
-            let decoded = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(1260))
+            let decoded = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(2100))
                 .ok()
                 .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
             if let Some(ref p) = decoded {
@@ -2173,4 +2192,478 @@ pub fn protocol_color_badge(theme: &HacTheme, protocol: &str) -> El {
                 .color(fg)
                 .single_line(),
         )
+}
+
+// ============================================================================
+// Updates Page Atmospheric Plush-Glass Backdrop, Emblem & Art Wordmark
+// (1:1 Pure-CPU Port of UpdatePage.tsx — Zero NeedsGpu, Zero Idle CPU!)
+// ============================================================================
+
+fn rgb_to_hsl(rgb: (u8, u8, u8)) -> (f32, f32, f32) {
+    let r = f32::from(rgb.0) / 255.0;
+    let g = f32::from(rgb.1) / 255.0;
+    let b = f32::from(rgb.2) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d.abs() < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - r).abs() < 1e-6 {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) * 60.0
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / d + 2.0) * 60.0
+    } else {
+        ((r - g) / d + 4.0) * 60.0
+    };
+    h = h.rem_euclid(360.0);
+    (h, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r, g, b) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    (
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn derive_analogous_rgb(
+    base: (u8, u8, u8),
+    hue_shift_deg: f32,
+    lightness_delta: f32,
+    sat_scale: f32,
+) -> (u8, u8, u8) {
+    let (h, s, l) = rgb_to_hsl(base);
+    if s < 0.08 {
+        return hsl_to_rgb(h, s, (l + lightness_delta).clamp(0.08, 0.94));
+    }
+    let nh = (h + hue_shift_deg).rem_euclid(360.0);
+    let ns = (s * sat_scale).clamp(0.18, 0.96);
+    let nl = (l + lightness_delta).clamp(0.16, 0.88);
+    hsl_to_rgb(nh, ns, nl)
+}
+
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let lerp = |u: u8, v: u8| {
+        (f32::from(u) + (f32::from(v) - f32::from(u)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2))
+}
+
+/// Builds the pure-SVG atmospheric wash + 3 rotated sculptural `PlushGlassVolumeBlock` squircles
+/// for the Updates page (`viewBox="0 0 960 640"`, 1:1 port of `FullScreenPlushGlassBackdrop`).
+pub fn updates_atmospheric_backdrop_svg(theme: &HacTheme) -> String {
+    let is_dark = theme.is_dark();
+    let p = color_to_srgb_u8(theme.tokens.primary);
+    let ab = derive_analogous_rgb(p, 20.0, if is_dark { 0.11 } else { 0.07 }, 1.04);
+    let ad = derive_analogous_rgb(p, -18.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
+
+    let (w0, w1, w2) = if is_dark {
+        (0.18_f32, 0.08_f32, 0.045_f32)
+    } else {
+        (0.12_f32, 0.055_f32, 0.028_f32)
+    };
+    let (b1_tl, b1_br, b1_rim) = if is_dark {
+        (0.30_f32, 0.10_f32, 0.24_f32)
+    } else {
+        (0.24_f32, 0.08_f32, 0.82_f32)
+    };
+    let (b2_tl, b2_br, b2_rim) = if is_dark {
+        (0.34_f32, 0.12_f32, 0.22_f32)
+    } else {
+        (0.26_f32, 0.09_f32, 0.80_f32)
+    };
+    let (b3_tl, b3_br, b3_rim) = if is_dark {
+        (0.26_f32, 0.09_f32, 0.20_f32)
+    } else {
+        (0.20_f32, 0.07_f32, 0.78_f32)
+    };
+
+    let mut svg = String::with_capacity(4096);
+    let _ = write!(
+        svg,
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640" fill="none">"#,
+            r#"<defs>"#,
+            r#"<linearGradient id="wash" x1="0" y1="0" x2="0" y2="640" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{w0:.3}"/>"#,
+            r#"<stop offset="42%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{w1:.3}"/>"#,
+            r#"<stop offset="78%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="{w2:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="0"/>"#,
+            r#"</linearGradient>"#,
+            // Block 1 (264x264, r=74, -14deg)
+            r#"<linearGradient id="b1b" x1="0" y1="0" x2="264" y2="264" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{b1_tl:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{b1_br:.3}"/>"#,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="b1g" x1="0" y1="0" x2="264" y2="264" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{b1_gloss:.3}"/>"##,
+            r##"<stop offset="42%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="b1r" x1="0" y1="0" x2="264" y2="264" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{b1_rim:.3}"/>"##,
+            r##"<stop offset="48%" stop-color="#FFFFFF" stop-opacity="{b1_rim_mid:.3}"/>"##,
+            r##"<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            // Block 2 (296x296, r=88, +18deg)
+            r#"<linearGradient id="b2b" x1="0" y1="0" x2="296" y2="296" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{b2_tl:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="{b2_br:.3}"/>"#,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="b2g" x1="0" y1="0" x2="296" y2="296" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{b2_gloss:.3}"/>"##,
+            r##"<stop offset="42%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="b2r" x1="0" y1="0" x2="296" y2="296" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{b2_rim:.3}"/>"##,
+            r##"<stop offset="48%" stop-color="#FFFFFF" stop-opacity="{b2_rim_mid:.3}"/>"##,
+            r##"<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            // Block 3 (252x252, r=72, +24deg)
+            r#"<linearGradient id="b3b" x1="0" y1="0" x2="252" y2="252" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{b3_tl:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{b3_br:.3}"/>"#,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="b3g" x1="0" y1="0" x2="252" y2="252" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{b3_gloss:.3}"/>"##,
+            r##"<stop offset="42%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="b3r" x1="0" y1="0" x2="252" y2="252" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{b3_rim:.3}"/>"##,
+            r##"<stop offset="48%" stop-color="#FFFFFF" stop-opacity="{b3_rim_mid:.3}"/>"##,
+            r##"<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"</defs>"#,
+            r#"<rect x="0" y="0" width="960" height="640" fill="url(#wash)"/>"#,
+            // Block 1 top-left (-14deg)
+            r#"<g transform="translate(-88, -18) rotate(-14 132 132)">"#,
+            r#"<rect x="0.75" y="0.75" width="262.5" height="262.5" rx="74" fill="url(#b1b)"/>"#,
+            r#"<rect x="0.75" y="0.75" width="262.5" height="262.5" rx="74" fill="url(#b1g)"/>"#,
+            r#"<rect x="0.75" y="0.75" width="262.5" height="262.5" rx="74" stroke="url(#b1r)" stroke-width="1.25"/>"#,
+            r#"</g>"#,
+            // Block 2 right-mid (+18deg)
+            r#"<g transform="translate(658, 126) rotate(18 148 148)">"#,
+            r#"<rect x="0.75" y="0.75" width="294.5" height="294.5" rx="88" fill="url(#b2b)"/>"#,
+            r#"<rect x="0.75" y="0.75" width="294.5" height="294.5" rx="88" fill="url(#b2g)"/>"#,
+            r#"<rect x="0.75" y="0.75" width="294.5" height="294.5" rx="88" stroke="url(#b2r)" stroke-width="1.25"/>"#,
+            r#"</g>"#,
+            // Block 3 bottom-left (+24deg)
+            r#"<g transform="translate(-28, 392) rotate(24 126 126)">"#,
+            r#"<rect x="0.75" y="0.75" width="250.5" height="250.5" rx="72" fill="url(#b3b)"/>"#,
+            r#"<rect x="0.75" y="0.75" width="250.5" height="250.5" rx="72" fill="url(#b3g)"/>"#,
+            r#"<rect x="0.75" y="0.75" width="250.5" height="250.5" rx="72" stroke="url(#b3r)" stroke-width="1.25"/>"#,
+            r#"</g>"#,
+            r#"</svg>"#,
+        ),
+        pr = p.0,
+        pg = p.1,
+        pb = p.2,
+        abr = ab.0,
+        abg = ab.1,
+        abb = ab.2,
+        adr = ad.0,
+        adg = ad.1,
+        adb = ad.2,
+        w0 = w0,
+        w1 = w1,
+        w2 = w2,
+        b1_tl = b1_tl,
+        b1_br = b1_br,
+        b1_rim = b1_rim,
+        b1_gloss = b1_rim * 0.42,
+        b1_rim_mid = b1_rim * 0.16,
+        b2_tl = b2_tl,
+        b2_br = b2_br,
+        b2_rim = b2_rim,
+        b2_gloss = b2_rim * 0.42,
+        b2_rim_mid = b2_rim * 0.16,
+        b3_tl = b3_tl,
+        b3_br = b3_br,
+        b3_rim = b3_rim,
+        b3_gloss = b3_rim * 0.42,
+        b3_rim_mid = b3_rim * 0.16,
+    );
+    svg
+}
+
+const MAX_UPDATES_ART_CACHE: usize = 8;
+
+static UPDATES_BACKDROP_CACHE: LazyLock<Mutex<HashMap<(ResolvedAppearance, PaletteId), Pixels>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static UPDATES_EMBLEM_CACHE: LazyLock<Mutex<HashMap<(ResolvedAppearance, PaletteId), Pixels>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Renders the full-bleed pinned atmospheric Plush-Glass backdrop for the Updates page
+/// (pre-rasterized once per `(appearance, palette)` into a bounded CPU `Pixels` cache:
+/// 0 `NeedsGpu`, 0% idle CPU).
+pub fn updates_atmospheric_backdrop(theme: &HacTheme) -> El {
+    let key = (theme.appearance, theme.palette);
+    let pixels = {
+        let mut cache = UPDATES_BACKDROP_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(&key) {
+            Some(existing.clone())
+        } else {
+            let svg = updates_atmospheric_backdrop_svg(theme);
+            let decoded = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(960))
+                .ok()
+                .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
+            if let Some(ref px) = decoded {
+                if cache.len() >= MAX_UPDATES_ART_CACHE {
+                    cache.clear();
+                }
+                cache.insert(key, px.clone());
+            }
+            decoded
+        }
+    };
+
+    let bg = el()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .a11y_hidden();
+    if let Some(px) = pixels {
+        bg.pixels_fit(&px, SurfaceFit::Fill)
+            .surface_anchor(Align::Center, Align::Start)
+    } else {
+        bg.gradient(
+            theme
+                .tokens
+                .primary
+                .alpha(if theme.is_dark() { 0.17 } else { 0.12 }),
+            theme.tokens.page,
+        )
+    }
+}
+
+/// Builds the 124×124 sculptural dual-squircle Plush-Glass emblem SVG (`HacBoxBouncyAssemblyEmblem`
+/// 1:1 port: luminous ambient pedestal + back-right primary cube + front-left frosted glass square).
+pub fn hacbox_emblem_hero_svg(theme: &HacTheme) -> String {
+    let is_dark = theme.is_dark();
+    let p = color_to_srgb_u8(theme.tokens.primary);
+    let ab = derive_analogous_rgb(p, 20.0, if is_dark { 0.11 } else { 0.07 }, 1.04);
+    let ad = derive_analogous_rgb(p, -18.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
+    let cube_top = lerp_rgb(ab, (255, 255, 255), if is_dark { 0.22 } else { 0.28 });
+    let cube_bot = lerp_rgb(ad, (0, 0, 0), if is_dark { 0.14 } else { 0.18 });
+
+    let (ped0, ped1) = if is_dark {
+        (0.32_f32, 0.10_f32)
+    } else {
+        (0.18_f32, 0.06_f32)
+    };
+    let (front_tl, front_br, rim_a, sh_a) = if is_dark {
+        (
+            "rgba(138,142,154,0.62)",
+            "rgba(74,78,88,0.50)",
+            0.46_f32,
+            0.34_f32,
+        )
+    } else {
+        (
+            "rgba(255,255,255,0.86)",
+            "rgba(255,255,255,0.64)",
+            0.94_f32,
+            0.16_f32,
+        )
+    };
+
+    let mut svg = String::with_capacity(2048);
+    let _ = write!(
+        svg,
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="124" height="124" viewBox="0 0 124 124" fill="none">"#,
+            r#"<defs>"#,
+            r#"<radialGradient id="ped" cx="50%" cy="50%" r="50%">"#,
+            r#"<stop offset="0%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{ped0:.3}"/>"#,
+            r#"<stop offset="56%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{ped1:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="0"/>"#,
+            r#"</radialGradient>"#,
+            r#"<linearGradient id="cube" x1="39" y1="19" x2="105" y2="85" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="rgb({ctr},{ctg},{ctb})"/>"#,
+            r#"<stop offset="55%" stop-color="rgb({pr},{pg},{pb})"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({cbr},{cbg},{cbb})"/>"#,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="glass" x1="22" y1="42" x2="80" y2="100" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="{front_tl}"/>"#,
+            r#"<stop offset="100%" stop-color="{front_br}"/>"#,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="sheen" x1="22" y1="42" x2="66" y2="86" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>"##,
+            r##"<stop offset="55%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"</defs>"#,
+            // Luminous ambient cushion
+            r#"<circle cx="62" cy="62" r="58" fill="url(#ped)"/>"#,
+            // Soft shadow under back-right primary cube
+            r#"<rect x="40" y="27" width="66" height="66" rx="19" fill="rgb({pr},{pg},{pb})" fill-opacity="{sh_a:.3}"/>"#,
+            // Back-right primary squircle (66x66 rx=18)
+            r#"<rect x="39" y="19" width="66" height="66" rx="18" fill="url(#cube)"/>"#,
+            r##"<rect x="39.75" y="19.75" width="64.5" height="64.5" rx="17.25" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="1.2"/>"##,
+            // Soft drop shadow under front-left frosted glass squircle
+            r##"<rect x="23" y="47" width="58" height="58" rx="16" fill="#0F172A" fill-opacity="0.14"/>"##,
+            // Front-left frosted glass squircle (58x58 rx=16)
+            r#"<rect x="22" y="42" width="58" height="58" rx="16" fill="url(#glass)"/>"#,
+            r#"<rect x="22" y="42" width="58" height="58" rx="16" fill="url(#sheen)"/>"#,
+            r##"<rect x="22.75" y="42.75" width="56.5" height="56.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="{rim_a:.3}" stroke-width="1.5"/>"##,
+            r#"</svg>"#,
+        ),
+        pr = p.0,
+        pg = p.1,
+        pb = p.2,
+        abr = ab.0,
+        abg = ab.1,
+        abb = ab.2,
+        ctr = cube_top.0,
+        ctg = cube_top.1,
+        ctb = cube_top.2,
+        cbr = cube_bot.0,
+        cbg = cube_bot.1,
+        cbb = cube_bot.2,
+        ped0 = ped0,
+        ped1 = ped1,
+        front_tl = front_tl,
+        front_br = front_br,
+        rim_a = rim_a,
+        sh_a = sh_a,
+    );
+    svg
+}
+
+/// Renders the floating 124×124 sculptural Plush-Glass HacBox hero emblem (`HacBoxBouncyAssemblyEmblem`
+/// 1:1 port), rasterized at 2x HiDPI (`248px`) into a bounded CPU `Pixels` cache (`CpuFirst::Only`).
+pub fn hacbox_emblem_hero(theme: &HacTheme, size: f32) -> El {
+    let side = size.max(48.0);
+    let key = (theme.appearance, theme.palette);
+    let pixels = {
+        let mut cache = UPDATES_EMBLEM_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(&key) {
+            Some(existing.clone())
+        } else {
+            let svg = hacbox_emblem_hero_svg(theme);
+            let decoded = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(248))
+                .ok()
+                .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
+            if let Some(ref px) = decoded {
+                if cache.len() >= MAX_UPDATES_ART_CACHE {
+                    cache.clear();
+                }
+                cache.insert(key, px.clone());
+            }
+            decoded
+        }
+    };
+
+    if let Some(px) = pixels {
+        el().size(side, side)
+            .pixels_fit(&px, SurfaceFit::Fill)
+            .a11y_hidden()
+    } else {
+        crate::icons::hacbox_app_icon(theme, side)
+    }
+}
+
+/// Renders the two-tone `HacBox` art wordmark + frosted squircle `major.minor` version badge +
+/// optional `NEW vX.Y.Z` accent pill (1:1 port of `HacBoxArtWordmark` in `UpdatePage.tsx`).
+pub fn hacbox_art_wordmark(
+    theme: &HacTheme,
+    major_minor: &str,
+    new_version_badge: Option<&str>,
+) -> El {
+    let t = &theme.tokens;
+    let is_dark = theme.is_dark();
+
+    let badge_bg = if is_dark {
+        Color::WHITE.alpha(0.12)
+    } else {
+        Color::WHITE.alpha(0.76)
+    };
+    let badge_rim = if is_dark {
+        Color::WHITE.alpha(0.24)
+    } else {
+        Color::WHITE.alpha(0.94)
+    };
+    let wordmark_font = TextStyle::new(33.0, 800.0).lh(38.0).tracking(-1.0);
+    let badge_font = TextStyle::new(14.0, 700.0)
+        .mono()
+        .features("'tnum' 1")
+        .lh(18.0);
+
+    let mut line = row()
+        .center_y()
+        .justify_center()
+        .flex_wrap()
+        .gap(8.0)
+        .child(
+            row()
+                .center_y()
+                .gap(0.0)
+                .child(text("Hac").font(wordmark_font).color(t.text).single_line())
+                .child(
+                    text("Box")
+                        .font(wordmark_font)
+                        .color(t.primary)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().h(28.0)
+                .px(10.0)
+                .center()
+                .radius(10.0)
+                .continuous_corners()
+                .fill(badge_bg)
+                .border(1.0, badge_rim)
+                .child(
+                    text(major_minor.to_owned())
+                        .font(badge_font)
+                        .color(t.primary)
+                        .single_line(),
+                ),
+        );
+
+    if let Some(new_ver) = new_version_badge.filter(|v| !v.trim().is_empty()) {
+        line = line.child(
+            el().h(24.0)
+                .px(10.0)
+                .center()
+                .radius(t.radii.pill)
+                .fill(t.primary.alpha(if is_dark { 0.24 } else { 0.14 }))
+                .child(
+                    text(format!("NEW {new_ver}"))
+                        .font(theme.ty.badge)
+                        .color(t.primary)
+                        .single_line(),
+                ),
+        );
+    }
+
+    line
 }

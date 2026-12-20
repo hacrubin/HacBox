@@ -56,6 +56,10 @@ pub enum AppCommand {
         path: PathBuf,
         group_id: i64,
     },
+    StartQrCameraScan {
+        group_id: i64,
+    },
+    StopQrCameraScan,
     AddSubscription {
         url: String,
         name: String,

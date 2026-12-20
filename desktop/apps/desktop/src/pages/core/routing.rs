@@ -15,8 +15,8 @@ use hacbox_core_client::RoutingRule;
 use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, Placement, PrismButtonSize,
     PrismButtonVariant, PrismSelectOption, StatusTone, UiStrings, empty_state, hac_icon,
-    hairline_divider_inset, prism_grouped_card, prism_pill_button, prism_select, prism_switch,
-    prism_top_icon_button, tiny_tag_pill,
+    hairline_divider_inset, prism_grouped_card, prism_pill_button, prism_select, prism_sticky_page,
+    prism_switch, prism_top_icon_button, prism_top_scroll_fade, tiny_tag_pill,
 };
 use rune::{Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
 
@@ -664,19 +664,22 @@ pub fn view_routing(
         let keys_rc = Rc::clone(&rules_rc);
         let build_rc = Rc::clone(&rules_rc);
         let theme_owned = theme.clone();
-        let viewport_h = (cx.window_height() - 260.0).clamp(320.0, 900.0);
 
         let list = col()
             .key("routing-virtual-viewport")
             .w_full()
-            .h(viewport_h)
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_fade(prism_top_scroll_fade())
             .child(
                 col()
                     .key("routing-virtual-rows")
                     .w_full()
+                    .pb(20.0)
                     .growth(GrowthSpec::default())
                     .virtual_rows(
                         count,
@@ -703,7 +706,20 @@ pub fn view_routing(
                         },
                     ),
             );
-        prism_grouped_card(theme, false, vec![list])
+        return col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .gap(12.0)
+            .child(header)
+            .child(profile_card)
+            .child(
+                col().w_full().grow(1.0).shrink().min_h(0.0).pb(16.0).child(
+                    prism_grouped_card(theme, false, vec![list])
+                        .h_full()
+                        .min_h(0.0),
+                ),
+            );
     } else {
         let two_cols = detail_w >= 840.0 && filtered_rules.len() > 1;
         let cards: Vec<El> = (0..filtered_rules.len())
@@ -740,10 +756,10 @@ pub fn view_routing(
         }
     };
 
-    col()
-        .w_full()
-        .gap(14.0)
-        .child(header)
-        .child(profile_card)
-        .child(body)
+    prism_sticky_page(
+        Some(header),
+        Some(profile_card),
+        "routing-rules-scroll",
+        body,
+    )
 }

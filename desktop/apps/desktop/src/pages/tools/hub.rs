@@ -10,7 +10,7 @@ use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, PrismSettingRowSpec, ResolvedLocale,
     UiStrings, hairline_divider_inset, prism_grouped_card, prism_setting_row,
-    prism_split_workspace,
+    prism_split_workspace, prism_top_scroll_fade,
 };
 use rune::{Cx, El, ScrollSpec, col, el};
 
@@ -425,6 +425,7 @@ fn build_master_rail(
         .pb(24.0)
         .gap(16.0)
         .scroll(ScrollSpec::default())
+        .scroll_fade(prism_top_scroll_fade())
         .child(build_grouped_with_smart_dividers(theme, is_split, group1))
         .child(build_grouped_with_smart_dividers(theme, is_split, group2))
         .child(build_grouped_with_smart_dividers(theme, is_split, group3))
@@ -459,8 +460,6 @@ fn render_tool_detail(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .pb(28.0)
-        .scroll(ScrollSpec::default())
         .child(inner)
 }
 

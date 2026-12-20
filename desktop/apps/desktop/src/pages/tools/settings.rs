@@ -14,15 +14,16 @@ use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PaletteId, PrismButtonSize, PrismButtonVariant,
     PrismSettingRowSpec, ResolvedLocale, SegmentOption, StatusTone, ThemeAppearance, ToastTone,
     UiStrings, color_swatch_button, format_bytes, format_speed, format_timestamp_datetime,
-    hac_icon, hacbox_app_icon, hairline_divider, hairline_divider_inset, inline_alert_banner,
-    prism_card, prism_embedded_header, prism_group_label, prism_grouped_card,
+    hac_icon, hacbox_art_wordmark, hacbox_emblem_hero, hairline_divider, hairline_divider_inset,
+    inline_alert_banner, prism_card, prism_embedded_header, prism_group_label, prism_grouped_card,
     prism_inset_subcard_rows, prism_pill_button, prism_segmented_control,
-    prism_segmented_control_inset, prism_setting_row, prism_setting_row_static, prism_switch_row,
-    prism_switch_row_detached, prism_top_icon_button, progress_bar, status_badge,
-    theme_mode_preview_tile,
+    prism_segmented_control_glass, prism_segmented_control_inset, prism_setting_row,
+    prism_setting_row_static, prism_sticky_page, prism_switch_row, prism_switch_row_detached,
+    prism_top_icon_button, prism_top_scroll_fade, progress_bar, status_badge,
+    theme_mode_preview_tile, updates_atmospheric_backdrop,
 };
 use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase};
-use rune::{Cx, El, Tx, col, el, row, text};
+use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app_state::{
     ControllerEditorDraft, ControllerEditorKind, HacAppState, NavPage, SettingsTextEditorDraft,
@@ -1487,18 +1488,120 @@ pub fn view_settings(
             .child(about_group)
     };
 
-    let mut page = col().key("page-settings").w_full().gap(14.0);
-    if show_embed_hdr {
-        page = page.child(prism_embedded_header(theme, s.nav_settings, None, vec![]));
+    if state.settings_standalone {
+        col().key("page-settings").w_full().gap(14.0).child(body)
+    } else {
+        let hdr = if show_embed_hdr {
+            Some(prism_embedded_header(theme, s.nav_settings, None, vec![]))
+        } else {
+            None
+        };
+        col()
+            .key("page-settings")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(prism_sticky_page(hdr, None, "settings-detail-scroll", body))
     }
-    page.child(body)
+}
+
+/// Renders inline Markdown spans (`code` pill chips + **bold** emphasis) matching Electron
+/// `UpdatePage.tsx`'s `ReleaseNotesMarkdown`.
+fn render_markdown_inline_line(theme: &HacTheme, raw: &str, base_color: Color) -> El {
+    let t = &theme.tokens;
+    let mut items: Vec<El> = Vec::new();
+    let mut rest = raw;
+
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+        if let Some(ci) = next_code
+            && next_bold.is_none_or(|b| ci < b)
+        {
+            if ci > 0 {
+                items.push(
+                    text(rest[..ci].to_owned())
+                        .font(theme.ty.caption)
+                        .color(base_color),
+                );
+            }
+            let after = &rest[ci + 1..];
+            if let Some(end) = after.find('`') {
+                let code_str = &after[..end];
+                if !code_str.is_empty() {
+                    items.push(
+                        el().px(6.0).py(1.5).radius(6.0).fill(t.block).child(
+                            text(code_str.to_owned())
+                                .font(theme.ty.mono_sm)
+                                .color(t.primary)
+                                .single_line(),
+                        ),
+                    );
+                }
+                rest = &after[end + 1..];
+            } else {
+                items.push(
+                    text(rest[ci..].to_owned())
+                        .font(theme.ty.caption)
+                        .color(base_color),
+                );
+                break;
+            }
+        } else if let Some(bi) = next_bold {
+            if bi > 0 {
+                items.push(
+                    text(rest[..bi].to_owned())
+                        .font(theme.ty.caption)
+                        .color(base_color),
+                );
+            }
+            let after = &rest[bi + 2..];
+            if let Some(end) = after.find("**") {
+                let bold_str = &after[..end];
+                if !bold_str.is_empty() {
+                    items.push(
+                        text(bold_str.to_owned())
+                            .font(theme.ty.caption_medium)
+                            .color(t.text),
+                    );
+                }
+                rest = &after[end + 2..];
+            } else {
+                items.push(
+                    text(rest[bi..].to_owned())
+                        .font(theme.ty.caption)
+                        .color(base_color),
+                );
+                break;
+            }
+        } else {
+            items.push(
+                text(rest.to_owned())
+                    .font(theme.ty.caption)
+                    .color(base_color)
+                    .wrap(),
+            );
+            break;
+        }
+    }
+
+    if items.len() == 1 {
+        items.into_iter().next().unwrap()
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .flex_wrap()
+            .gap(4.0)
+            .children(items)
+    }
 }
 
 /// Renders lightweight formatted Markdown release notes (headings, primary bullet dots,
-/// bold/code cleanup; strips redundant leading `## 更新内容` / `## What's New`).
+/// inline `` `code` `` mono pills, and `**bold**` spans; strips redundant leading `## 更新内容`).
 fn render_markdown_release_notes(theme: &HacTheme, raw: &str) -> El {
     let t = &theme.tokens;
-    let mut lines_col = col().w_full().gap(6.0);
+    let mut lines_col = col().w_full().gap(8.0);
     let mut first_heading_checked = false;
 
     for raw_line in raw.lines() {
@@ -1516,6 +1619,7 @@ fn render_markdown_release_notes(theme: &HacTheme, raw: &str) -> El {
                 first_heading_checked = true;
                 let lower = h_clean.to_ascii_lowercase();
                 if lower.contains("更新内容")
+                    || lower.contains("更新说明")
                     || lower.contains("what's new")
                     || lower.contains("changelog")
                 {
@@ -1537,35 +1641,59 @@ fn render_markdown_release_notes(theme: &HacTheme, raw: &str) -> El {
             .or_else(|| line.strip_prefix("* "))
             .or_else(|| line.strip_prefix("• "))
         {
-            let clean = item.trim().replace("**", "").replace('`', "");
-            lines_col = lines_col.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_start()
-                    .child(el().mt(6.0).size(5.0, 5.0).radius(2.5).fill(t.primary))
-                    .child(
-                        text(clean)
-                            .font(theme.ty.caption)
-                            .color(t.text_muted)
-                            .wrap()
-                            .grow(1.0)
-                            .shrink(),
-                    ),
-            );
+            lines_col =
+                lines_col.child(
+                    row()
+                        .w_full()
+                        .gap(9.0)
+                        .items_start()
+                        .child(el().mt(7.0).size(5.0, 5.0).radius(2.5).fill(t.primary))
+                        .child(el().grow(1.0).shrink().min_w(0.0).child(
+                            render_markdown_inline_line(theme, item.trim(), t.text_muted),
+                        )),
+                );
         } else {
-            let clean = line.replace("**", "").replace('`', "");
-            lines_col = lines_col.child(
-                text(clean)
-                    .font(theme.ty.caption)
-                    .color(t.text_muted)
-                    .wrap()
-                    .w_full(),
-            );
+            lines_col = lines_col.child(render_markdown_inline_line(theme, line, t.text_muted));
         }
     }
 
     lines_col
+}
+
+/// Frosted elevated glass card used over the Updates atmospheric backdrop (1:1 Electron Image 3).
+fn updates_frosted_card(theme: &HacTheme, children: Vec<El>) -> El {
+    let t = &theme.tokens;
+    let is_dark = theme.is_dark();
+    let fill = if is_dark {
+        Color::srgb(0x1C1C20).alpha(0.78)
+    } else {
+        Color::WHITE.alpha(0.76)
+    };
+    let rim = if is_dark {
+        Color::WHITE.alpha(0.10)
+    } else {
+        Color::WHITE.alpha(0.86)
+    };
+    col()
+        .w_full()
+        .padding(20.0)
+        .gap(14.0)
+        .radius(26.0)
+        .continuous_corners()
+        .fill(fill)
+        .border(1.0, rim)
+        .box_shadow(t.shadows.popover_ambient)
+        .children(children)
+}
+
+fn extract_major_minor(version: &str) -> String {
+    let base = version.trim().trim_start_matches(['v', 'V']);
+    let core = base.split('-').next().unwrap_or(base);
+    let mut parts = core.split('.');
+    match (parts.next(), parts.next()) {
+        (Some(maj), Some(min)) if !maj.is_empty() && !min.is_empty() => format!("{maj}.{min}"),
+        _ => core.to_string(),
+    }
 }
 
 pub fn view_updates(
@@ -1629,23 +1757,28 @@ pub fn view_updates(
     let tabs_bar = row()
         .w_full()
         .justify_center()
-        .child(col().w_full().max_w(460.0).child(prism_segmented_control(
-            theme,
-            "updates-tab-seg",
-            &[
-                SegmentOption::new(s.updates_tab_app),
-                SegmentOption::new(s.updates_tab_core),
-            ],
-            tab_idx,
-            true,
-            |st: &mut HacAppState, idx| {
-                st.update_tab = if idx == 1 {
-                    UpdateTab::Core
-                } else {
-                    UpdateTab::App
-                };
-            },
-        )));
+        .child(
+            col()
+                .w_full()
+                .max_w(460.0)
+                .child(prism_segmented_control_glass(
+                    theme,
+                    "updates-tab-seg",
+                    &[
+                        SegmentOption::new(s.updates_tab_app),
+                        SegmentOption::new(s.updates_tab_core),
+                    ],
+                    tab_idx,
+                    true,
+                    |st: &mut HacAppState, idx| {
+                        st.update_tab = if idx == 1 {
+                            UpdateTab::Core
+                        } else {
+                            UpdateTab::App
+                        };
+                    },
+                )),
+        );
 
     let tab_body = if state.update_tab == UpdateTab::Core {
         let sb_ver = if state.status.sing_box_version.trim().is_empty() {
@@ -1657,7 +1790,7 @@ pub fn view_updates(
         let ready_count = state.rule_sets.entries.iter().filter(|e| e.ready).count();
         let total_count = state.rule_sets.entries.len();
 
-        let core_card = prism_card(
+        let core_card = updates_frosted_card(
             theme,
             vec![
                 row()
@@ -1706,7 +1839,7 @@ pub fn view_updates(
         } else {
             s.rule_sets_manager_title.to_string()
         };
-        let rules_card = prism_card(
+        let rules_card = updates_frosted_card(
             theme,
             vec![
                 row()
@@ -1748,7 +1881,7 @@ pub fn view_updates(
             ],
         );
 
-        row().w_full().justify_center().child(
+        row().w_full().justify_center().pt(12.0).child(
             col()
                 .w_full()
                 .max_w(520.0)
@@ -1804,49 +1937,55 @@ pub fn view_updates(
             )
         };
 
-        let mut version_pills = row().center_y().gap(8.0).child(status_badge(
-            theme,
-            format!("v{}", state.app_version),
-            StatusTone::Neutral,
-        ));
-        if upd.has_update
-            && let Some(rel) = &upd.release
-        {
-            version_pills = version_pills.child(status_badge(
-                theme,
-                format!("NEW v{}", rel.latest_version),
-                StatusTone::Accent,
-            ));
-        }
+        let major_minor = extract_major_minor(&state.app_version);
+        let new_ver_badge = if upd.has_update {
+            upd.release
+                .as_ref()
+                .map(|r| format!("v{}", r.latest_version))
+        } else {
+            None
+        };
 
-        let mut hero_children: Vec<El> = vec![
-            col()
-                .w_full()
-                .items_center()
-                .gap(10.0)
-                .pt(8.0)
-                .pb(4.0)
-                .child(hacbox_app_icon(theme, 72.0))
-                .child(text("HacBox").font(theme.ty.hero_title).color(t.text))
-                .child(version_pills)
-                .child(
-                    text(phase_headline)
-                        .font(theme.ty.section_title)
-                        .color(t.text),
-                )
-                .child(text(subline).font(theme.ty.mono_sm).color(t.text_muted)),
-        ];
+        // Open floating hero directly over the atmospheric Plush-Glass backdrop (NO enclosing dark box!)
+        let mut floating_hero = col()
+            .key("updates-floating-hero")
+            .w_full()
+            .items_center()
+            .gap(12.0)
+            .pt(14.0)
+            .pb(6.0)
+            .child(hacbox_emblem_hero(theme, 124.0))
+            .child(hacbox_art_wordmark(
+                theme,
+                &major_minor,
+                new_ver_badge.as_deref(),
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .items_center()
+                    .gap(4.0)
+                    .pt(2.0)
+                    .child(
+                        text(phase_headline)
+                            .font(theme.ty.section_title)
+                            .color(t.text),
+                    )
+                    .child(text(subline).font(theme.ty.mono_sm).color(t.text_muted)),
+            );
 
         if let Some(err) = upd.error.as_deref().filter(|e| !e.trim().is_empty()) {
-            hero_children.push(
-                inline_alert_banner(
-                    theme,
-                    AlertTone::Danger,
-                    Some(s.updates_error_title),
-                    err,
-                    None,
-                )
-                .key("updates-error-banner"),
+            floating_hero = floating_hero.child(
+                col().w_full().max_w(460.0).child(
+                    inline_alert_banner(
+                        theme,
+                        AlertTone::Danger,
+                        Some(s.updates_error_title),
+                        err,
+                        None,
+                    )
+                    .key("updates-error-banner"),
+                ),
             );
         }
 
@@ -1870,7 +2009,9 @@ pub fn view_updates(
             };
             let mut transfer_col = col()
                 .w_full()
+                .max_w(360.0)
                 .gap(6.0)
+                .pt(2.0)
                 .child(progress_bar(theme, ratio, true))
                 .child(
                     row()
@@ -1902,10 +2043,10 @@ pub fn view_updates(
                         ),
                 );
             }
-            hero_children.push(transfer_col);
+            floating_hero = floating_hero.child(transfer_col);
         }
 
-        // Primary 46pt CTA + quiet secondary link
+        // Centered 360pt floating Pill CTA
         let primary_cta = if downloading {
             prism_pill_button(
                 theme,
@@ -1976,10 +2117,11 @@ pub fn view_updates(
             )
             .w_full()
         };
-        hero_children.push(primary_cta);
+
+        floating_hero = floating_hero.child(col().w_full().max_w(360.0).pt(4.0).child(primary_cta));
 
         if downloading || paused {
-            hero_children.push(row().w_full().justify_center().child(prism_pill_button(
+            floating_hero = floating_hero.child(prism_pill_button(
                 theme,
                 "updates-cancel-btn",
                 s.cancel,
@@ -1988,9 +2130,9 @@ pub fn view_updates(
                 PrismButtonSize::Sm,
                 false,
                 |st: &mut HacAppState| st.dispatch(AppCommand::CancelUpdate),
-            )));
+            ));
         } else if ready {
-            hero_children.push(row().w_full().justify_center().child(prism_pill_button(
+            floating_hero = floating_hero.child(prism_pill_button(
                 theme,
                 "updates-cancel-btn",
                 s.updates_clear_cache_btn,
@@ -1999,12 +2141,12 @@ pub fn view_updates(
                 PrismButtonSize::Sm,
                 false,
                 |st: &mut HacAppState| st.dispatch(AppCommand::CancelUpdate),
-            )));
+            ));
         } else if upd.has_update
             && let Some(rel) = &upd.release
         {
             let ver = rel.latest_version.clone();
-            hero_children.push(row().w_full().justify_center().child(prism_pill_button(
+            floating_hero = floating_hero.child(prism_pill_button(
                 theme,
                 "updates-skip-version",
                 s.update_skip_version,
@@ -2016,20 +2158,16 @@ pub fn view_updates(
                     st.dispatch(AppCommand::DismissUpdateVersion(ver.clone()));
                     st.push_toast(ToastTone::Info, format!("{} v{ver}", s.update_skip_version));
                 },
-            )));
+            ));
         }
 
-        let mut col_inner = col()
-            .w_full()
-            .max_w(520.0)
-            .gap(16.0)
-            .child(prism_card(theme, hero_children).key("updates-hero-card"));
+        let mut col_inner = col().w_full().max_w(520.0).gap(18.0).child(floating_hero);
 
         if let Some(rel) = &upd.release
             && !rel.release_notes.trim().is_empty()
         {
             col_inner = col_inner.child(
-                prism_card(
+                updates_frosted_card(
                     theme,
                     vec![
                         row()
@@ -2057,25 +2195,49 @@ pub fn view_updates(
         row().w_full().justify_center().child(col_inner)
     };
 
-    let mut page = col().key("page-updates").w_full().gap(16.0);
-    if show_embed_hdr {
-        page = page.child(prism_embedded_header(
-            theme,
-            s.updates_title,
-            None,
-            hdr_actions,
-        ));
+    let top_hdr = if show_embed_hdr {
+        prism_embedded_header(theme, s.updates_title, None, hdr_actions)
     } else {
-        page = page.child(
-            row()
+        row()
+            .w_full()
+            .justify_end()
+            .center_y()
+            .gap(8.0)
+            .children(hdr_actions)
+    };
+
+    let fg = col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .px(20.0)
+        .pt(14.0)
+        .gap(12.0)
+        .child(top_hdr)
+        .child(tabs_bar)
+        .child(
+            col()
+                .key("updates-body-scroll")
                 .w_full()
-                .justify_end()
-                .center_y()
-                .gap(8.0)
-                .children(hdr_actions),
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .scroll_fade(prism_top_scroll_fade())
+                .child(col().w_full().pb(28.0).child(tab_body)),
         );
-    }
-    page.child(tabs_bar).child(tab_body)
+
+    col()
+        .key("page-updates")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .radius(24.0)
+        .continuous_corners()
+        .clip_rounded(24.0)
+        .fill(t.page)
+        .child(updates_atmospheric_backdrop(theme))
+        .child(fg)
 }
 
 /// Zero-WebView native sing-box Dashboard status & browser launcher card
@@ -2259,21 +2421,31 @@ pub fn view_singbox_dashboard(
         vec![]
     };
 
-    let mut page = col().key("page-singbox-dashboard").w_full().gap(16.0);
-    if show_embed_hdr {
-        page = page.child(prism_embedded_header(
+    let hdr = if show_embed_hdr {
+        Some(prism_embedded_header(
             theme,
             s.nav_singbox_dashboard,
             None,
             hdr_actions,
-        ));
-    }
-    page.child(
-        row().w_full().justify_center().pt(12.0).child(
-            col()
-                .w_full()
-                .max_w(440.0)
-                .child(prism_card(theme, card_children)),
-        ),
-    )
+        ))
+    } else {
+        None
+    };
+    let card_body = row().w_full().justify_center().pt(12.0).child(
+        col()
+            .w_full()
+            .max_w(440.0)
+            .child(prism_card(theme, card_children)),
+    );
+    col()
+        .key("page-singbox-dashboard")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(prism_sticky_page(
+            hdr,
+            None,
+            "singbox-dash-scroll",
+            card_body,
+        ))
 }

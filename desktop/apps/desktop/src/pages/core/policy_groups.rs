@@ -11,9 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup, ProxyProfile};
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
-    empty_state, format_latency_ms, hac_icon, hairline_divider_inset,
-    infer_country_code_from_node_name, latency_colors, prism_pill_button, prism_popover_menu,
-    protocol_short_tag, status_dot,
+    empty_state, format_latency_ms, hac_icon, hairline_divider_inset, latency_colors,
+    prism_pill_button, prism_popover_menu, prism_sticky_page, protocol_short_tag, status_dot,
 };
 use rune::{Color, Cursor, Cx, El, col, el, row, text};
 
@@ -47,70 +46,6 @@ fn display_group_name(raw: &str, strip: bool) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-fn extract_flag_emoji_code(raw: &str) -> Option<String> {
-    let mut chars = raw.chars().peekable();
-    while let Some(a) = chars.next() {
-        if ('\u{1F1E6}'..='\u{1F1FF}').contains(&a)
-            && let Some(&b) = chars.peek()
-            && ('\u{1F1E6}'..='\u{1F1FF}').contains(&b)
-        {
-            let _ = chars.next();
-            let c1 = (b'A' + (a as u32 - 0x1F1E6) as u8) as char;
-            let c2 = (b'A' + (b as u32 - 0x1F1E6) as u8) as char;
-            return Some(format!("{c1}{c2}"));
-        }
-    }
-    None
-}
-
-fn leading_ascii_country_code(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 4 {
-        return None;
-    }
-    if bytes[0].is_ascii_uppercase()
-        && bytes[1].is_ascii_uppercase()
-        && matches!(bytes[2], b' ' | b'-' | b'_' | b'|')
-    {
-        let code = &trimmed[..2];
-        if matches!(code, "SS" | "WG" | "IP" | "V2" | "IE" | "TT" | "OC") {
-            return None;
-        }
-        return Some(code.to_string());
-    }
-    None
-}
-
-fn split_region_code_and_name(raw_name: &str) -> (Option<String>, String) {
-    let cc = extract_flag_emoji_code(raw_name)
-        .or_else(|| leading_ascii_country_code(raw_name))
-        .or_else(|| infer_country_code_from_node_name(raw_name).map(str::to_string));
-    let cleaned: String = raw_name
-        .chars()
-        .filter(|&c| !('\u{1F1E6}'..='\u{1F1FF}').contains(&c))
-        .collect();
-    let mut trimmed = cleaned.trim();
-    if let Some(ref code) = cc
-        && let Some(rest) = trimmed.strip_prefix(code.as_str())
-        && rest
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_whitespace() || ch == '-' || ch == '_' || ch == '|')
-    {
-        let stripped = rest.trim_start_matches([' ', '-', '_', '|']);
-        if !stripped.is_empty() {
-            trimmed = stripped;
-        }
-    }
-    let display = if trimmed.is_empty() {
-        raw_name.trim().to_string()
-    } else {
-        trimmed.to_string()
-    };
-    (cc, display)
 }
 
 enum CandidateKind<'a> {
@@ -174,9 +109,8 @@ fn build_candidate_card(
     };
     let fg = if active { t.primary } else { t.text };
 
-    let (region_code, title_text, proto_label, right_text, right_color, profile_id) = match kind {
+    let (title_text, proto_label, right_text, right_color, profile_id) = match kind {
         CandidateKind::Direct => (
-            None,
             s.outbound_direct.to_string(),
             s.outbound_direct.to_string(),
             s.pg_member_direct.to_string(),
@@ -184,7 +118,6 @@ fn build_candidate_card(
             None,
         ),
         CandidateKind::Block => (
-            None,
             s.outbound_block.to_string(),
             s.outbound_block.to_string(),
             s.pg_member_block.to_string(),
@@ -200,7 +133,6 @@ fn build_candidate_card(
                 None => (String::new(), t.text_faint),
             };
             (
-                None,
                 display_group_name(gtag, strip_emojis),
                 s.pg_member_group.to_string(),
                 lat_str,
@@ -209,7 +141,12 @@ fn build_candidate_card(
             )
         }
         CandidateKind::Profile(p) => {
-            let (cc, clean) = split_region_code_and_name(&p.name);
+            let verbatim = p.name.trim();
+            let display = if verbatim.is_empty() {
+                p.name.clone()
+            } else {
+                verbatim.to_string()
+            };
             let effective_ms = delay_ms.unwrap_or(p.latency_ms);
             let is_testing = state.testing_profile_ids.contains(&p.id);
             let (lat_str, lat_c) = if is_testing {
@@ -221,8 +158,7 @@ fn build_candidate_card(
                 (String::new(), t.text_faint)
             };
             (
-                cc,
-                clean,
+                display,
                 protocol_short_tag(&p.protocol).to_string(),
                 lat_str,
                 lat_c,
@@ -230,7 +166,12 @@ fn build_candidate_card(
             )
         }
         CandidateKind::Raw => {
-            let (cc, clean) = split_region_code_and_name(member_tag);
+            let verbatim = member_tag.trim();
+            let display = if verbatim.is_empty() {
+                member_tag.to_string()
+            } else {
+                verbatim.to_string()
+            };
             let (lat_str, lat_c) = match delay_ms {
                 Some(ms) => {
                     let (c, _) = latency_colors(t, ms);
@@ -238,7 +179,7 @@ fn build_candidate_card(
                 }
                 None => (String::new(), t.text_faint),
             };
-            (cc, clean, String::new(), lat_str, lat_c, None)
+            (display, String::new(), lat_str, lat_c, None)
         }
     };
 
@@ -299,18 +240,6 @@ fn build_candidate_card(
     let mut row_top_inner = row().w_full().center_y().gap(5.0);
     if active {
         row_top_inner = row_top_inner.child(status_dot(t.primary, 5.0));
-    }
-    if let Some(code) = region_code {
-        row_top_inner = row_top_inner.child(
-            text(code)
-                .font(theme.ty.badge)
-                .color(if active {
-                    t.primary.alpha(0.75)
-                } else {
-                    t.text_muted
-                })
-                .single_line(),
-        );
     }
     row_top_inner = row_top_inner.child(
         text(title_text)
@@ -940,5 +869,10 @@ pub fn view_policy_groups(
         ));
     }
 
-    col().w_full().gap(14.0).children(cards)
+    prism_sticky_page(
+        None,
+        None,
+        "policy-groups-scroll",
+        col().w_full().gap(14.0).children(cards),
+    )
 }

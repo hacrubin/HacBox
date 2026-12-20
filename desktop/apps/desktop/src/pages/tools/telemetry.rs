@@ -17,8 +17,8 @@ use hacbox_ui::{
     UiStrings, empty_state, format_bytes, format_timestamp_hms, hac_icon, hairline_divider,
     hairline_divider_inset, prism_card, prism_embedded_header, prism_group_label,
     prism_grouped_card, prism_pill_button, prism_popover_menu, prism_segmented_control,
-    prism_toolbar, prism_top_icon_button, search_pill, status_badge, status_dot, tiny_tag_pill,
-    traffic_split_bar, traffic_stacked_bar_chart,
+    prism_sticky_page, prism_toolbar, prism_top_icon_button, search_pill, status_badge, status_dot,
+    tiny_tag_pill, traffic_split_bar, traffic_stacked_bar_chart,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -750,24 +750,29 @@ pub fn view_traffic_stats(
 
     let rank_card = prism_card(theme, vec![rank_tabs, rank_list]);
 
-    let mut page = col()
+    let hdr = if show_embed_hdr {
+        prism_embedded_header(theme, s.traffic_stats_title, None, vec![more_btn])
+    } else {
+        row().w_full().justify_end().child(more_btn)
+    };
+    let scroll_body = col()
+        .w_full()
+        .gap(16.0)
+        .child(overview_card)
+        .child(col().w_full().gap(4.0).child(rank_header).child(rank_card));
+
+    col()
         .key("page-traffic-stats")
         .w_full()
         .max_w(920.0)
-        .gap(16.0);
-    if show_embed_hdr {
-        page = page.child(prism_embedded_header(
-            theme,
-            s.traffic_stats_title,
-            None,
-            vec![more_btn],
-        ));
-    } else {
-        page = page.child(row().w_full().justify_end().child(more_btn));
-    }
-    page.child(range_bar)
-        .child(overview_card)
-        .child(col().w_full().gap(4.0).child(rank_header).child(rank_card))
+        .h_full()
+        .min_h(0.0)
+        .child(prism_sticky_page(
+            Some(hdr),
+            Some(range_bar),
+            "traffic-stats-scroll",
+            scroll_body,
+        ))
 }
 
 pub fn view_connections(
@@ -1028,18 +1033,27 @@ pub fn view_connections(
     };
 
     let sub_str = format!("{}", filtered.len());
-    let mut page = col().key("page-connections").w_full().gap(14.0);
-    if show_embed_hdr {
-        page = page.child(prism_embedded_header(
+    let hdr = if show_embed_hdr {
+        prism_embedded_header(
             theme,
             s.nav_connections,
             Some(sub_str.as_str()),
             vec![close_all_btn],
-        ));
+        )
     } else {
-        page = page.child(row().w_full().justify_end().child(close_all_btn));
-    }
-    page.child(toolbar).child(list_el)
+        row().w_full().justify_end().child(close_all_btn)
+    };
+    col()
+        .key("page-connections")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(prism_sticky_page(
+            Some(hdr),
+            Some(toolbar),
+            "connections-scroll",
+            list_el,
+        ))
 }
 
 fn log_level_meta(level: i32, theme: &HacTheme) -> (&'static str, Option<Color>) {
@@ -1235,23 +1249,25 @@ pub fn view_logs(
     };
 
     let count_sub = format!("{}", source.len());
-    let mut page = col().key("page-logs").w_full().gap(14.0);
-    if show_embed_hdr {
-        page = page.child(prism_embedded_header(
-            theme,
-            s.nav_logs,
-            Some(count_sub.as_str()),
-            actions,
-        ));
+    let hdr = if show_embed_hdr {
+        prism_embedded_header(theme, s.nav_logs, Some(count_sub.as_str()), actions)
     } else {
-        page = page.child(
-            row()
-                .w_full()
-                .justify_end()
-                .center_y()
-                .gap(8.0)
-                .children(actions),
-        );
-    }
-    page.child(toolbar).child(list_card)
+        row()
+            .w_full()
+            .justify_end()
+            .center_y()
+            .gap(8.0)
+            .children(actions)
+    };
+    col()
+        .key("page-logs")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(prism_sticky_page(
+            Some(hdr),
+            Some(toolbar),
+            "logs-scroll",
+            list_card,
+        ))
 }

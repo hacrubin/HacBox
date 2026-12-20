@@ -445,11 +445,27 @@ pub struct ImportDraft {
     pub initial_tab: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QrCameraPhase {
+    #[default]
+    Idle,
+    Opening,
+    Streaming,
+    Unavailable,
+    PermissionDenied,
+    Error,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct QrImportDraft {
     pub group_id: i64,
+    /// `0` = Image / Clipboard, `1` = Live Camera Scan
+    pub tab: usize,
     pub stage: Option<String>,
     pub error: Option<String>,
+    pub camera_phase: QrCameraPhase,
+    pub camera_error: Option<String>,
+    pub camera_session: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1287,6 +1303,8 @@ pub struct HacAppState {
     // Tool pages & modal `TextEdit` / tab UI models
     pub tools: ToolUiState,
     pub modal_edits: ModalEdits,
+    /// Live CPU-decoded camera preview frame for `ActiveModal::QrImport` (`0` `NeedsGpu`).
+    pub qr_camera_preview: Option<rune::Pixels>,
 
     // Pending UI-thread `Tx` side-effects flushed in view/update callbacks
     pub pending_clipboard_copy: Option<String>,
@@ -1409,6 +1427,7 @@ impl HacAppState {
             dashboard_egress_expanded: false,
             tools: ToolUiState::default(),
             modal_edits: ModalEdits::default(),
+            qr_camera_preview: None,
             pending_clipboard_copy: None,
             pending_open_url: None,
             pending_qr_clipboard_group_id: None,
@@ -2263,10 +2282,15 @@ impl HacAppState {
 
     pub fn open_qr_import(&mut self, group_id: i64) {
         self.close_popover();
+        self.qr_camera_preview = None;
         self.modal = ActiveModal::QrImport(QrImportDraft {
             group_id,
+            tab: 0,
             stage: None,
             error: None,
+            camera_phase: QrCameraPhase::Idle,
+            camera_error: None,
+            camera_session: 0,
         });
     }
 
@@ -2453,6 +2477,12 @@ impl HacAppState {
     }
 
     pub fn close_modal(&mut self) {
+        if let ActiveModal::QrImport(ref d) = self.modal
+            && (d.tab == 1 || d.camera_phase != QrCameraPhase::Idle)
+        {
+            self.dispatch(AppCommand::StopQrCameraScan);
+        }
+        self.qr_camera_preview = None;
         self.close_popover();
         self.modal = ActiveModal::None;
     }
@@ -2461,6 +2491,30 @@ impl HacAppState {
     pub fn copy_text_with_toast(&mut self, tx: &mut Tx, text: impl Into<String>) {
         tx.copy(text.into());
         self.push_toast(ToastTone::Success, self.strings().copied);
+    }
+
+    /// Directly reads the system clipboard via Rune's `Tx` and immediately imports URI/links
+    /// (or a clipboard QR image) without opening `ImportDialog`, matching Electron `ProxiesPage`
+    /// & `ProfilesPage` TitleBar Clipboard actions (1:1 Point 6A).
+    pub fn import_clipboard_text_direct(&mut self, tx: &mut Tx, group_id: i64) {
+        self.close_popover();
+        tx.read_clipboard(move |st: &mut HacAppState, content, _| {
+            let trimmed = content.text().trim();
+            if !trimmed.is_empty() {
+                st.dispatch(AppCommand::ImportLinks {
+                    text: trimmed.to_string(),
+                    group_id,
+                    group_name: String::new(),
+                });
+            } else if let Some(img) = content.image() {
+                st.dispatch(AppCommand::ImportQrImageBytes {
+                    png_bytes: img.png().to_vec(),
+                    group_id,
+                });
+            } else {
+                st.push_toast(ToastTone::Info, st.strings().clipboard_empty);
+            }
+        });
     }
 
     /// Reads clipboard via Rune's `Tx` and dispatches QR image decode or text link import.

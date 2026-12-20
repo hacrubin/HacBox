@@ -14,8 +14,8 @@ use hacbox_ui::{
     inline_alert_banner, labeled_password_input, labeled_text_input, prism_card,
     prism_embedded_header, prism_group_label, prism_grouped_card, prism_pill_button,
     prism_segmented_control, prism_select, prism_setting_row, prism_setting_row_static,
-    prism_switch_row, prism_toolbar, prism_top_icon_button, pulsing_status_dot, status_badge,
-    status_dot, tiny_tag_pill,
+    prism_sticky_page, prism_switch_row, prism_toolbar, prism_top_icon_button, pulsing_status_dot,
+    status_badge, status_dot, tiny_tag_pill,
 };
 use rune::{Cx, El, Tx, col, el, row, text};
 
@@ -921,18 +921,17 @@ pub fn view_tailscale(
             .child(prism_toolbar(left_footer, vec![save_btn]))
     };
 
-    let mut page = col().key("page-tailscale").w_full().gap(16.0);
-    if show_embed_hdr {
-        page = page.child(prism_embedded_header(
-            theme,
-            s.tailscale_title,
-            None,
-            vec![tab_seg],
-        ));
+    let hdr = if show_embed_hdr {
+        prism_embedded_header(theme, s.tailscale_title, None, vec![tab_seg])
     } else {
-        page = page.child(row().w_full().justify_end().child(tab_seg));
-    }
-    page.child(body)
+        row().w_full().justify_end().child(tab_seg)
+    };
+    col()
+        .key("page-tailscale")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(prism_sticky_page(Some(hdr), None, "tailscale-scroll", body))
 }
 
 pub fn view_cloud_sync(
@@ -1156,25 +1155,28 @@ pub fn view_cloud_sync(
 
     let card2 = prism_grouped_card(theme, false, card2_rows);
 
-    let mut page = col().key("page-cloud-sync").w_full().gap(16.0);
-    if show_embed_hdr {
-        page = page.child(prism_embedded_header(
-            theme,
-            s.cloud_sync_title,
-            None,
-            vec![refresh_btn],
-        ));
+    let hdr = if show_embed_hdr {
+        prism_embedded_header(theme, s.cloud_sync_title, None, vec![refresh_btn])
     } else {
-        page = page.child(row().w_full().justify_end().child(refresh_btn));
-    }
-    page.child(
-        row().w_full().justify_center().child(
-            col()
-                .w_full()
-                .max_w(560.0)
-                .gap(16.0)
-                .child(card1)
-                .child(card2),
-        ),
-    )
+        row().w_full().justify_end().child(refresh_btn)
+    };
+    let sync_body = row().w_full().justify_center().child(
+        col()
+            .w_full()
+            .max_w(560.0)
+            .gap(16.0)
+            .child(card1)
+            .child(card2),
+    );
+    col()
+        .key("page-cloud-sync")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(prism_sticky_page(
+            Some(hdr),
+            None,
+            "cloud-sync-scroll",
+            sync_body,
+        ))
 }

@@ -25,8 +25,9 @@ use hacbox_ui::{
     PrismButtonVariant, PrismSelectOption, SegmentOption, StatusTone, ToastTone, UiStrings,
     app_brand_icon, empty_state, filter_chip, hac_icon, hairline_divider_inset,
     inline_alert_banner, prism_checkbox, prism_group_label, prism_grouped_card, prism_pill_button,
-    prism_segmented_control, prism_select, prism_switch, prism_switch_row, prism_toolbar,
-    prism_top_icon_button, search_pill, status_dot, tiny_tag_pill,
+    prism_segmented_control, prism_select, prism_sticky_page, prism_switch, prism_switch_row,
+    prism_toolbar, prism_top_icon_button, prism_top_scroll_fade, search_pill, status_dot,
+    tiny_tag_pill,
 };
 use rune::{Cursor, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
 
@@ -523,24 +524,37 @@ fn category_display_label(bucket: &str, s: &'static UiStrings) -> &'static str {
 
 fn build_bundle_tooltip(b: &AppBundleInfo, s: &'static UiStrings) -> String {
     let mut lines = Vec::new();
-    let status = if b.installed {
-        format!("{} · {}", b.name, s.installed_badge)
+    let header = if b.installed {
+        format!("{} · ● {}", b.name, s.installed_badge)
     } else {
         b.name.clone()
     };
-    lines.push(status);
+    lines.push(header);
     if !b.process_hints.is_empty() {
-        lines.push(b.process_hints.join(", "));
+        lines.push(format!(
+            "{}: {}",
+            s.bundle_processes_label,
+            b.process_hints.join(", ")
+        ));
     }
-    for path in b.detected_paths.iter().take(2) {
-        if !path.trim().is_empty() {
-            lines.push(path.clone());
-        }
+    let paths: Vec<&str> = b
+        .detected_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .take(2)
+        .collect();
+    if !paths.is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            s.bundle_install_dir_label,
+            paths.join("\n")
+        ));
     }
     if let Some(ref target) = b.sync_target
         && !target.trim().is_empty()
     {
-        lines.push(format!("{}: {target}", s.sync_config_active));
+        lines.push(format!("{}: {target}", s.bundle_synced_proxy_label));
     }
     lines.join("\n")
 }
@@ -645,7 +659,7 @@ fn build_bundles_tab(
             let toggle_id_cb = bid.clone();
             let toggle_id_card = bid.clone();
 
-            let mut title_row = row().center_y().gap(6.0).child(
+            let mut title_row = row().w_full().min_w(0.0).center_y().gap(6.0).child(
                 text(b.name.clone())
                     .font(theme.ty.body_medium)
                     .color(if enabled { t.primary } else { t.text })
@@ -661,11 +675,80 @@ fn build_bundles_tab(
                 b.process_hints.join(", ")
             };
 
-            let top = row()
+            let mut right_controls = row().center_y().gap(8.0);
+            if b.supports_sync {
+                let sync_id = bid.clone();
+                let sync_scope = scope.clone();
+                let pill_label = if syncing {
+                    "…"
+                } else if sync_active {
+                    s.sync_config_active
+                } else {
+                    s.sync_config_btn
+                };
+                let mut sync_btn = row()
+                    .key(format!("bundle-sync-{bid}"))
+                    .role("button")
+                    .label(pill_label)
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(t.radii.pill)
+                    .fill(if sync_active { t.green_soft } else { t.block });
+
+                if sync_active && !syncing {
+                    sync_btn = sync_btn.child(hac_icon(HacGlyph::Check, 11.0, t.green, false));
+                }
+                sync_btn = sync_btn.child(
+                    text(pill_label)
+                        .font(theme.ty.badge)
+                        .color(if sync_active { t.green } else { t.text_muted })
+                        .single_line(),
+                );
+
+                if syncing {
+                    sync_btn = sync_btn.disabled(true).opacity(0.55);
+                } else {
+                    sync_btn = sync_btn
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .hover_brightness(if sync_active { 0.92 } else { 0.96 })
+                        .press_fill(t.pressed)
+                        .on_press(move |st: &mut HacAppState| {
+                            if !st.syncing_tools.contains(&sync_id) {
+                                st.begin_tool_sync(&sync_id);
+                                st.dispatch(AppCommand::SyncLocalTool {
+                                    id: sync_id.clone(),
+                                    enable: !sync_active,
+                                    scope: sync_scope.clone(),
+                                });
+                            }
+                        });
+                }
+                right_controls = right_controls.child(sync_btn);
+            }
+            right_controls = right_controls.child(prism_checkbox(
+                theme,
+                format!("bundle-chk-{bid}"),
+                b.name.clone(),
+                enabled,
+                false,
+                move |st: &mut HacAppState| toggle_bundle(st, win_bridge, &toggle_id_cb),
+            ));
+
+            let mut card = row()
+                .key(format!("bundle-card-{bid}"))
                 .w_full()
+                .min_h(64.0)
+                .padding(14.0)
+                .gap(12.0)
                 .center_y()
                 .justify_between()
-                .gap(10.0)
+                .radius(20.0)
+                .continuous_corners()
+                .fill(card_fill)
+                .hover_fill(if enabled { card_fill } else { t.hover })
                 .help(tip)
                 .child(
                     row()
@@ -678,11 +761,11 @@ fn build_bundles_tab(
                         .shrink()
                         .min_w(0.0)
                         .center_y()
-                        .gap(10.0)
+                        .gap(12.0)
                         .on_press(move |st: &mut HacAppState| {
                             toggle_bundle(st, win_bridge, &toggle_id_card);
                         })
-                        .child(app_brand_icon(&b.id, 32.0))
+                        .child(app_brand_icon(&b.id, 36.0))
                         .child(
                             col()
                                 .grow(1.0)
@@ -698,80 +781,10 @@ fn build_bundles_tab(
                                 ),
                         ),
                 )
-                .child(prism_checkbox(
-                    theme,
-                    format!("bundle-chk-{bid}"),
-                    b.name.clone(),
-                    enabled,
-                    false,
-                    move |st: &mut HacAppState| toggle_bundle(st, win_bridge, &toggle_id_cb),
-                ));
-
-            let mut card = col()
-                .key(format!("bundle-card-{bid}"))
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .gap(10.0)
-                .radius(18.0)
-                .continuous_corners()
-                .fill(card_fill)
-                .hover_fill(if enabled { card_fill } else { t.hover })
-                .child(top);
+                .child(right_controls);
 
             if !enabled {
                 card = card.border(1.0, t.card_border);
-            }
-
-            if b.supports_sync {
-                let sync_id = bid.clone();
-                let sync_scope = scope.clone();
-                let target_label = b.sync_target.as_deref().unwrap_or("");
-                let mut footer = row().w_full().center_y().justify_between().gap(8.0);
-                if !target_label.is_empty() {
-                    footer = footer.child(
-                        text(target_label.to_string())
-                            .font(theme.ty.micro)
-                            .color(t.text_faint)
-                            .truncate()
-                            .grow(1.0)
-                            .shrink(),
-                    );
-                }
-                footer = footer.child(prism_pill_button(
-                    theme,
-                    format!("bundle-sync-{bid}"),
-                    if syncing {
-                        "…"
-                    } else if sync_active {
-                        s.sync_config_active
-                    } else {
-                        s.sync_config_btn
-                    },
-                    Some(if sync_active {
-                        HacGlyph::Check
-                    } else {
-                        HacGlyph::Sync
-                    }),
-                    if sync_active {
-                        PrismButtonVariant::Primary
-                    } else {
-                        PrismButtonVariant::Ghost
-                    },
-                    PrismButtonSize::Sm,
-                    syncing,
-                    move |st: &mut HacAppState| {
-                        if !st.syncing_tools.contains(&sync_id) {
-                            st.begin_tool_sync(&sync_id);
-                            st.dispatch(AppCommand::SyncLocalTool {
-                                id: sync_id.clone(),
-                                enable: !sync_active,
-                                scope: sync_scope.clone(),
-                            });
-                        }
-                    },
-                ));
-                card = card.child(footer);
             }
 
             cards.push(card);
@@ -880,6 +893,7 @@ fn build_installed_apps_tab(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_fade(prism_top_scroll_fade())
                 .child(
                     col()
                         .key("apps-installed-virtual-rows")
@@ -1064,6 +1078,7 @@ fn build_running_processes_tab(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_fade(prism_top_scroll_fade())
                 .child(
                     col()
                         .key("apps-procs-virtual-rows")
@@ -1709,10 +1724,11 @@ pub fn view_app_proxy(
         body_stack = body_stack.opacity(0.48);
     }
 
-    col()
+    let scroll_body = col()
         .w_full()
         .gap(14.0)
-        .child(header)
         .child(control_card)
-        .child(body_stack)
+        .child(body_stack);
+
+    prism_sticky_page(Some(header), None, "app-proxy-page-scroll", scroll_body)
 }

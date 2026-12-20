@@ -170,3 +170,144 @@ fn run_rqrr(
         Ok(results)
     }
 }
+
+/// Converts a CPU-backed [`rune::VideoFrame`] (from [`rune::NativeSurface::latest_video_frame`],
+/// e.g. Windows Media Foundation or Linux GStreamer `Camera` under `CpuFirst::Only`) into:
+/// - a downscaled RGBA [`rune::Pixels`] preview (width capped at `max_preview_w.max(64)`)
+/// - an 8-bit greyscale luma plane `(luma_w, luma_h, luma)` ready for [`decode_qr_luma`].
+///
+/// Returns `None` for GPU-backed frames (`as_strided_bytes()` is `None`) or unsupported 10/16-bit
+/// HDR pixel formats. 100% pure CPU, zero `NeedsGpu`.
+pub fn video_frame_to_preview_and_luma(
+    frame: &rune::VideoFrame,
+    max_preview_w: u32,
+) -> Option<(rune::Pixels, u32, u32, Vec<u8>)> {
+    use rune::native_surface::Format;
+
+    let view = frame.as_strided_bytes()?;
+    let bf = view.frame;
+    let src_w = bf.width as usize;
+    let src_h = bf.height as usize;
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let stride = view.stride_bytes;
+    let p0 = &bf.planes[0];
+    let p1 = &bf.planes[1];
+
+    let max_prev = max_preview_w.max(64) as usize;
+    let prev_step = src_w.div_ceil(max_prev).max(1);
+    let prev_w = src_w.div_ceil(prev_step);
+    let prev_h = src_h.div_ceil(prev_step);
+    let mut prev_rgba = vec![255u8; prev_w.checked_mul(prev_h)?.checked_mul(4)?];
+
+    // Cap QR luma decode width at 960px for crisp sub-20ms scanning even on 1080p/4K webcams.
+    let luma_step = src_w.div_ceil(960).max(1);
+    let luma_w = src_w.div_ceil(luma_step);
+    let luma_h = src_h.div_ceil(luma_step);
+    let mut luma = vec![0u8; luma_w.checked_mul(luma_h)?];
+
+    match bf.format {
+        Format::Bgra | Format::Bgrx | Format::Rgbx => {
+            let is_rgb = matches!(bf.format, Format::Rgbx);
+            let min_row = src_w.checked_mul(4)?;
+            if stride < min_row
+                || p0.len() < (src_h - 1).checked_mul(stride)?.checked_add(min_row)?
+            {
+                return None;
+            }
+            for (dy, py) in (0..src_h).step_by(prev_step).enumerate() {
+                let row_off = py * stride;
+                for (dx, px) in (0..src_w).step_by(prev_step).enumerate() {
+                    let i = row_off + px * 4;
+                    let dst = (dy * prev_w + dx) * 4;
+                    if is_rgb {
+                        prev_rgba[dst] = p0[i];
+                        prev_rgba[dst + 1] = p0[i + 1];
+                        prev_rgba[dst + 2] = p0[i + 2];
+                    } else {
+                        prev_rgba[dst] = p0[i + 2];
+                        prev_rgba[dst + 1] = p0[i + 1];
+                        prev_rgba[dst + 2] = p0[i];
+                    }
+                    prev_rgba[dst + 3] = 255;
+                }
+            }
+            for (dy, py) in (0..src_h).step_by(luma_step).enumerate() {
+                let row_off = py * stride;
+                for (dx, px) in (0..src_w).step_by(luma_step).enumerate() {
+                    let i = row_off + px * 4;
+                    let (r, g, b) = if is_rgb {
+                        (u32::from(p0[i]), u32::from(p0[i + 1]), u32::from(p0[i + 2]))
+                    } else {
+                        (u32::from(p0[i + 2]), u32::from(p0[i + 1]), u32::from(p0[i]))
+                    };
+                    luma[dy * luma_w + dx] = ((54 * r + 183 * g + 19 * b) >> 8).min(255) as u8;
+                }
+            }
+        }
+        Format::Nv12Video | Format::Nv12Full => {
+            let full_range = matches!(bf.format, Format::Nv12Full);
+            if stride < src_w || p0.len() < (src_h - 1).checked_mul(stride)?.checked_add(src_w)? {
+                return None;
+            }
+            let uv_stride = src_w;
+            let has_uv = p1.len() >= (src_h / 2).saturating_mul(uv_stride);
+            for (dy, py) in (0..src_h).step_by(prev_step).enumerate() {
+                let y_row = py * stride;
+                let uv_row = (py / 2) * uv_stride;
+                for (dx, px) in (0..src_w).step_by(prev_step).enumerate() {
+                    let y_raw = i32::from(p0[y_row + px]);
+                    let (cb, cr) = if has_uv {
+                        let uv_idx = uv_row + (px & !1);
+                        if uv_idx + 1 < p1.len() {
+                            (i32::from(p1[uv_idx]) - 128, i32::from(p1[uv_idx + 1]) - 128)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    let (r, g, b) = if full_range {
+                        let r = y_raw + ((359 * cr) >> 8);
+                        let g = y_raw - ((88 * cb + 183 * cr) >> 8);
+                        let b = y_raw + ((454 * cb) >> 8);
+                        (r, g, b)
+                    } else {
+                        let c = (y_raw - 16).max(0) * 298;
+                        let r = (c + 409 * cr + 128) >> 8;
+                        let g = (c - 100 * cb - 208 * cr + 128) >> 8;
+                        let b = (c + 516 * cb + 128) >> 8;
+                        (r, g, b)
+                    };
+                    let dst = (dy * prev_w + dx) * 4;
+                    prev_rgba[dst] = r.clamp(0, 255) as u8;
+                    prev_rgba[dst + 1] = g.clamp(0, 255) as u8;
+                    prev_rgba[dst + 2] = b.clamp(0, 255) as u8;
+                    prev_rgba[dst + 3] = 255;
+                }
+            }
+            for (dy, py) in (0..src_h).step_by(luma_step).enumerate() {
+                let y_row = py * stride;
+                for (dx, px) in (0..src_w).step_by(luma_step).enumerate() {
+                    luma[dy * luma_w + dx] = p0[y_row + px];
+                }
+            }
+        }
+        _ => return None,
+    }
+
+    let pixels = rune::Pixels::from_rgba(prev_w as u32, prev_h as u32, prev_rgba);
+    Some((pixels, luma_w as u32, luma_h as u32, luma))
+}
+
+/// Decodes the first QR payload directly from a CPU-backed [`rune::VideoFrame`].
+pub fn decode_qr_from_video_frame(frame: &rune::VideoFrame) -> Result<String, QrDecodeError> {
+    let (_, w, h, luma) = video_frame_to_preview_and_luma(frame, 128).ok_or_else(|| {
+        QrDecodeError::InvalidImage("camera frame has no readable CPU pixel planes".to_owned())
+    })?;
+    decode_qr_luma(w, h, &luma)?
+        .into_iter()
+        .next()
+        .ok_or(QrDecodeError::NoQrFound)
+}

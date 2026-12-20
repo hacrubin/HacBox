@@ -36,6 +36,9 @@ pub struct TextFieldSpec<'a> {
     pub mono: bool,
     pub disabled: bool,
     pub clear_button: bool,
+    /// Use `--hb-card` fill + hairline `--hb-divider` resting border when mounted inside a
+    /// `--hb-block` container (`false` = default `--hb-block` filled surface inside cards/modals).
+    pub surface_card: bool,
 }
 
 impl<'a> TextFieldSpec<'a> {
@@ -49,6 +52,7 @@ impl<'a> TextFieldSpec<'a> {
             mono: false,
             disabled: false,
             clear_button: false,
+            surface_card: false,
         }
     }
 
@@ -79,6 +83,11 @@ impl<'a> TextFieldSpec<'a> {
 
     pub fn clear_button(mut self) -> Self {
         self.clear_button = true;
+        self
+    }
+
+    pub fn surface_card(mut self, surface_card: bool) -> Self {
+        self.surface_card = surface_card;
         self
     }
 }
@@ -115,12 +124,14 @@ fn build_labeled_input<S: 'static>(
 ) -> El {
     let t = &theme.tokens;
     let invalid = spec.error.is_some_and(|e| !e.trim().is_empty());
+    let focused = edit.focused && !spec.disabled;
 
     let mut input = TextInput::new(edit)
         .label(spec.label)
         .placeholder(spec.placeholder)
+        .plain()
+        .height(38.0)
         .width(None)
-        .large()
         .invalid(invalid)
         .on_edit(on_edit);
 
@@ -137,32 +148,70 @@ fn build_labeled_input<S: 'static>(
         input = input.disabled(true);
     }
 
+    let bg = if spec.surface_card { t.card } else { t.block };
+    let border_color = if invalid {
+        t.red
+    } else if focused {
+        t.primary
+    } else if spec.surface_card {
+        t.divider
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let mut shell = row()
+        .w_full()
+        .h(40.0)
+        .pl(12.0)
+        .pr(if spec.clear_button { 6.0 } else { 12.0 })
+        .center_y()
+        .radius(14.0)
+        .continuous_corners()
+        .fill(bg)
+        .border(1.3, border_color)
+        .child(
+            el().grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(input.build(&theme.kit)),
+        );
+
+    if spec.disabled {
+        shell = shell.opacity(0.6);
+    }
+
     let mut field = col().key(spec.key).w_full().gap(6.0);
     if !spec.label.trim().is_empty() {
         field = field.child(
-            text(spec.label.to_owned())
-                .font(theme.ty.caption_medium)
-                .color(if invalid { t.red } else { t.text_muted })
-                .single_line(),
+            el().w_full().pl(4.0).child(
+                text(spec.label.to_owned())
+                    .font(theme.ty.caption_medium)
+                    .color(if invalid { t.red } else { t.text_muted })
+                    .single_line(),
+            ),
         );
     }
-    field = field.child(input.build(&theme.kit));
+    field = field.child(shell);
 
     if let Some(err) = spec.error.filter(|s| !s.trim().is_empty()) {
         field = field.child(
-            text(err.to_owned())
-                .font(theme.ty.caption)
-                .color(t.red)
-                .wrap()
-                .w_full(),
+            el().w_full().pl(4.0).child(
+                text(err.to_owned())
+                    .font(theme.ty.caption)
+                    .color(t.red)
+                    .wrap()
+                    .w_full(),
+            ),
         );
     } else if let Some(hint) = spec.hint.filter(|s| !s.trim().is_empty()) {
         field = field.child(
-            text(hint.to_owned())
-                .font(theme.ty.caption)
-                .color(t.text_faint)
-                .wrap()
-                .w_full(),
+            el().w_full().pl(4.0).child(
+                text(hint.to_owned())
+                    .font(theme.ty.caption)
+                    .color(t.text_faint)
+                    .wrap()
+                    .w_full(),
+            ),
         );
     }
     field
@@ -183,33 +232,56 @@ pub fn labeled_textarea<S: 'static>(
     let key = key.into();
     let label = label.into();
     let t = &theme.tokens;
+    let focused = edit.focused;
 
     let area = TextArea::new(edit)
         .label(label.clone())
         .placeholder(placeholder)
+        .plain()
         .width(None)
         .rows(rows.max(2))
         .return_inserts_newline(true)
         .on_edit(on_edit)
         .build(&theme.kit);
 
+    let shell = el()
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .radius(14.0)
+        .continuous_corners()
+        .fill(t.block)
+        .border(
+            1.3,
+            if focused {
+                t.primary
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(area);
+
     let mut field = col().key(key).w_full().gap(6.0);
     if !label.trim().is_empty() {
         field = field.child(
-            text(label)
-                .font(theme.ty.caption_medium)
-                .color(t.text_muted)
-                .single_line(),
+            el().w_full().pl(4.0).child(
+                text(label)
+                    .font(theme.ty.caption_medium)
+                    .color(t.text_muted)
+                    .single_line(),
+            ),
         );
     }
-    field = field.child(area);
+    field = field.child(shell);
     if let Some(h) = hint.filter(|s| !s.trim().is_empty()) {
         field = field.child(
-            text(h.to_owned())
-                .font(theme.ty.caption)
-                .color(t.text_faint)
-                .wrap()
-                .w_full(),
+            el().w_full().pl(4.0).child(
+                text(h.to_owned())
+                    .font(theme.ty.caption)
+                    .color(t.text_faint)
+                    .wrap()
+                    .w_full(),
+            ),
         );
     }
     field
@@ -309,8 +381,8 @@ pub fn prism_toolbar(left: Vec<El>, right: Vec<El>) -> El {
     bar
 }
 
-/// Prism search bar backed by `rune_kit::TextInput` with crisp vector [`HacGlyph::Search`] SVG
-/// icon (zero Unicode glyphs) and built-in clear button.
+/// Prism filled rounded search bar (`40pt` `r:14` `t.block` shell with borderless `.plain()`
+/// `TextInput`, crisp vector [`HacGlyph::Search`] SVG icon, and built-in clear button).
 pub fn search_bar<S: 'static>(
     theme: &HacTheme,
     key: impl Into<String>,
@@ -318,20 +390,41 @@ pub fn search_bar<S: 'static>(
     edit: &TextEdit,
     on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
 ) -> El {
+    let t = &theme.tokens;
     let key = key.into();
     let ph = placeholder.into();
-    let leading = hac_icon(HacGlyph::Search, 15.0, theme.tokens.text_muted, false);
+    let leading = hac_icon(HacGlyph::Search, 15.0, t.text_muted, false);
 
-    TextInput::new(edit)
+    let input = TextInput::new(edit)
         .label(ph.clone())
         .placeholder(ph)
         .leading(leading)
+        .plain()
+        .height(38.0)
         .width(None)
-        .large()
         .clear_button()
         .on_edit(on_edit)
         .build(&theme.kit)
-        .key(key)
+        .key(key);
+
+    row()
+        .w_full()
+        .h(40.0)
+        .pl(6.0)
+        .pr(6.0)
+        .center_y()
+        .radius(14.0)
+        .continuous_corners()
+        .fill(t.block)
+        .border(
+            1.3,
+            if edit.focused {
+                t.primary
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(el().grow(1.0).shrink().min_w(0.0).child(input))
 }
 
 /// Apple Spotlight / Electron `PrismSearchBar` (`36pt` tall smooth capsule pill with crisp
@@ -1143,7 +1236,8 @@ impl PrismSelectOption {
 
 /// Unified Electron/Apple Prism dropdown select trigger + anchored floating popover menu:
 /// - `pill = true` (toolbars, e.g. `按名称排序 ⌄`): `h(36.0)` pure pill `t.card` trigger
-/// - `pill = false` (Settings / Routing fields): `h(38.0)` `14pt` rounded `t.block` field trigger
+/// - `pill = false` (Settings / Routing / Modal fields): `h(40.0)` `14pt` continuous-corner
+///   `t.block` trigger matching [`labeled_text_input`] pixel-for-pixel.
 ///
 /// 100% pure CPU under `CpuFirst::Only`, zero colored borders.
 #[allow(clippy::too_many_arguments)]
@@ -1182,7 +1276,6 @@ pub fn prism_select<S: 'static>(
         .center_y()
         .justify_between()
         .gap(8.0)
-        .border(1.0, t.card_border)
         .hover_fill(t.hover)
         .press_fill(t.pressed)
         .on_press(on_toggle)
@@ -1199,15 +1292,21 @@ pub fn prism_select<S: 'static>(
         .child(hac_icon(HacGlyph::ChevronDown, 13.0, chevron_color, false));
 
     trigger = if pill {
-        trigger.h(36.0).px(14.0).radius(t.radii.pill).fill(t.card)
+        trigger
+            .h(36.0)
+            .px(14.0)
+            .radius(t.radii.pill)
+            .fill(t.card)
+            .border(1.0, t.card_border)
     } else {
         trigger
-            .h(38.0)
+            .h(40.0)
             .min_w(148.0)
-            .px(13.0)
+            .px(14.0)
             .radius(14.0)
             .continuous_corners()
             .fill(t.block)
+            .border(1.3, if open { t.primary } else { Color::TRANSPARENT })
     };
 
     if open {
