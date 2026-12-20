@@ -1,6 +1,7 @@
 //! Unified off-thread command enum bridging Rune UI handlers and tray actions
 //! to `hacbox-core-client`, `hacbox-updater`, and OS runtimes.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use hacbox_core_client::{
@@ -49,6 +50,10 @@ pub enum AppCommand {
     },
     ImportQrImageBytes {
         png_bytes: Vec<u8>,
+        group_id: i64,
+    },
+    ImportQrImageFile {
+        path: PathBuf,
         group_id: i64,
     },
     AddSubscription {

@@ -427,9 +427,9 @@ impl RuntimeController {
             }
             CoreEvent::Log(entry) | CoreEvent::StderrLog(entry) => {
                 self.app_handle.update(move |st, _| {
-                    if !st.tools.log_paused {
-                        st.logs.push(entry);
-                    }
+                    // Always append to live buffer; when paused, UI reads `frozen_logs`
+                    // so resuming immediately catches up with zero dropped lines.
+                    st.logs.push(entry);
                 });
             }
             CoreEvent::UrlTestResult(payload) => {
@@ -663,24 +663,41 @@ impl RuntimeController {
                         } else {
                             resp.config_json.clone()
                         };
+                        let valid = resp.valid;
+                        let warnings = resp.warnings;
                         let err_opt = (!resp.error.trim().is_empty()).then(|| resp.error.clone());
-                        self.app_handle.update(move |st, _| {
-                            if let crate::app_state::ActiveModal::OverridesEditor(ref mut d) =
-                                st.modal
-                            {
+                        self.app_handle.update(move |st, _| match st.modal {
+                            crate::app_state::ActiveModal::OverridesEditor(ref mut d) => {
                                 d.preview_output = (!pretty.is_empty()).then_some(pretty);
+                                d.preview_valid = valid;
+                                d.preview_warnings = warnings;
                                 d.check_error = err_opt;
+                                d.preview_open = true;
                             }
+                            crate::app_state::ActiveModal::ConfigPreview(ref mut d) => {
+                                d.json = pretty;
+                                d.valid = valid;
+                                d.warnings = warnings;
+                                d.error = err_opt;
+                                d.loading = false;
+                            }
+                            _ => {}
                         });
                     }
                     Err(e) => {
                         let err = e.to_string();
-                        self.app_handle.update(move |st, _| {
-                            if let crate::app_state::ActiveModal::OverridesEditor(ref mut d) =
-                                st.modal
-                            {
+                        self.app_handle.update(move |st, _| match st.modal {
+                            crate::app_state::ActiveModal::OverridesEditor(ref mut d) => {
                                 d.check_error = Some(err);
+                                d.preview_valid = false;
+                                d.preview_open = true;
                             }
+                            crate::app_state::ActiveModal::ConfigPreview(ref mut d) => {
+                                d.error = Some(err);
+                                d.valid = false;
+                                d.loading = false;
+                            }
+                            _ => {}
                         });
                     }
                 }
@@ -764,8 +781,23 @@ impl RuntimeController {
                     if let Ok(snap) = self.core.get_state() {
                         self.publish_snapshot(snap);
                     }
+                    self.app_handle.update(|st, _| {
+                        if matches!(st.modal, crate::app_state::ActiveModal::QrImport(_)) {
+                            st.close_modal();
+                        }
+                    });
                 }
-                Err(e) => self.toast(ToastTone::Error, e.to_string()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.app_handle.update(move |st, _| {
+                        if let crate::app_state::ActiveModal::QrImport(ref mut d) = st.modal {
+                            d.stage = None;
+                            d.error = Some(msg);
+                        } else {
+                            st.push_toast(ToastTone::Error, msg);
+                        }
+                    });
+                }
             },
             AppCommand::ImportQrImageBytes {
                 png_bytes,
@@ -777,10 +809,54 @@ impl RuntimeController {
                         if let Ok(snap) = self.core.get_state() {
                             self.publish_snapshot(snap);
                         }
+                        self.app_handle.update(|st, _| {
+                            if matches!(st.modal, crate::app_state::ActiveModal::QrImport(_)) {
+                                st.close_modal();
+                            }
+                        });
                     }
-                    Err(e) => self.toast(ToastTone::Error, e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.app_handle.update(move |st, _| {
+                            if let crate::app_state::ActiveModal::QrImport(ref mut d) = st.modal {
+                                d.stage = None;
+                                d.error = Some(msg);
+                            } else {
+                                st.push_toast(ToastTone::Error, msg);
+                            }
+                        });
+                    }
                 },
-                Err(e) => self.toast(ToastTone::Warning, format!("QR decode failed: {e}")),
+                Err(e) => {
+                    let msg = format!("QR decode failed: {e}");
+                    self.app_handle.update(move |st, _| {
+                        if let crate::app_state::ActiveModal::QrImport(ref mut d) = st.modal {
+                            d.stage = None;
+                            d.error = Some(msg);
+                        } else {
+                            st.push_toast(ToastTone::Warning, msg);
+                        }
+                    });
+                }
+            },
+            AppCommand::ImportQrImageFile { path, group_id } => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let _ = self.bus.send(AppCommand::ImportQrImageBytes {
+                        png_bytes: bytes,
+                        group_id,
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("Failed to read image: {e}");
+                    self.app_handle.update(move |st, _| {
+                        if let crate::app_state::ActiveModal::QrImport(ref mut d) = st.modal {
+                            d.stage = None;
+                            d.error = Some(msg);
+                        } else {
+                            st.push_toast(ToastTone::Error, msg);
+                        }
+                    });
+                }
             },
             AppCommand::AddSubscription {
                 url,
@@ -1125,19 +1201,35 @@ impl RuntimeController {
                 };
                 settings.per_app_enabled = enabled;
                 settings.per_app_bypass_mode = bypass_mode;
-                settings.per_app_entries = entries;
-                settings.tun_app_bundles = bundles;
-                match self.core.settings_update(
-                    &settings,
-                    Some(&[
+                settings.per_app_entries = entries.clone();
+                settings.tun_app_bundles = bundles.clone();
+                let fields: &[&str] = if bypass_mode {
+                    settings.per_app_bypass_entries = Some(entries);
+                    settings.tun_bypass_bundles = Some(bundles);
+                    &[
                         "perAppEnabled",
                         "perAppBypassMode",
+                        "perAppBypassEntries",
+                        "tunBypassBundles",
                         "perAppEntries",
                         "tunAppBundles",
-                    ]),
-                    None,
-                    true,
-                ) {
+                    ]
+                } else {
+                    settings.per_app_proxy_entries = Some(entries);
+                    settings.tun_proxy_bundles = Some(bundles);
+                    &[
+                        "perAppEnabled",
+                        "perAppBypassMode",
+                        "perAppProxyEntries",
+                        "tunProxyBundles",
+                        "perAppEntries",
+                        "tunAppBundles",
+                    ]
+                };
+                match self
+                    .core
+                    .settings_update(&settings, Some(fields), None, true)
+                {
                     Ok(snap) => self.publish_snapshot(snap),
                     Err(e) => self.toast(ToastTone::Error, e.to_string()),
                 }
@@ -1315,9 +1407,20 @@ impl RuntimeController {
                         Ok(meta) => {
                             this.app_handle.update(move |st, _| {
                                 st.cloud_remote_meta = Some(meta);
+                                if st.tools.sync_pending_restore_prompt {
+                                    st.tools.sync_pending_restore_prompt = false;
+                                    st.open_cloud_sync_editor(
+                                        crate::app_state::CloudSyncEditorKind::RestoreConfirm,
+                                    );
+                                }
                             });
                         }
-                        Err(e) => this.toast(ToastTone::Error, e.to_string()),
+                        Err(e) => {
+                            this.app_handle.update(|st, _| {
+                                st.tools.sync_pending_restore_prompt = false;
+                            });
+                            this.toast(ToastTone::Error, e.to_string());
+                        }
                     }
                 });
             }
@@ -1369,8 +1472,29 @@ impl RuntimeController {
                     .core
                     .settings_update(&settings, fields_opt, None, reload_if_running)
                 {
-                    Ok(snap) => self.publish_snapshot(snap),
-                    Err(e) => self.toast(ToastTone::Error, e.to_string()),
+                    Ok(snap) => {
+                        self.publish_snapshot(snap);
+                        self.app_handle.update(|st, _| {
+                            if matches!(
+                                st.modal,
+                                crate::app_state::ActiveModal::ControllerEditor(_)
+                            ) {
+                                st.close_modal();
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        let raw = e.to_string();
+                        self.app_handle.update(move |st, _| {
+                            if let crate::app_state::ActiveModal::ControllerEditor(ref mut d) =
+                                st.modal
+                            {
+                                d.error = Some(raw);
+                            } else {
+                                st.push_toast(ToastTone::Error, raw);
+                            }
+                        });
+                    }
                 }
             }
             AppCommand::SetOutboundMode(mode) => {

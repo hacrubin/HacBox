@@ -181,11 +181,11 @@ pub fn prism_sidebar<S: 'static>(
     // 1. Brand header + collapse control (draggable window band).
     let collapse_tip = match (spec.strings.locale, folded) {
         (crate::i18n::ResolvedLocale::En, false) => "Collapse Sidebar",
-        (crate::i18n::ResolvedLocale::En, true) => "Expand Sidebar",
+        (crate::i18n::ResolvedLocale::En, true) => "Hide Sidebar",
         (crate::i18n::ResolvedLocale::ZhTw, false) => "收起側欄",
-        (crate::i18n::ResolvedLocale::ZhTw, true) => "展開側欄",
+        (crate::i18n::ResolvedLocale::ZhTw, true) => "隱藏側欄",
         (crate::i18n::ResolvedLocale::ZhCn, false) => "收起侧栏",
-        (crate::i18n::ResolvedLocale::ZhCn, true) => "展开侧栏",
+        (crate::i18n::ResolvedLocale::ZhCn, true) => "隐藏侧栏",
     };
     let collapse_btn = el()
         .key("sidebar-collapse-btn")
@@ -846,26 +846,95 @@ pub fn tools_back_header<M>(
     hdr
 }
 
+/// Computes the effective horizontal width available to the active Detail Stage inside
+/// [`prism_split_workspace`] (or full stage width minus horizontal gutters when narrow).
+pub fn prism_split_detail_width(stage_width: f32, gutter_x: f32) -> f32 {
+    let inner = (stage_width.min(1600.0) - 2.0 * gutter_x).max(320.0);
+    if stage_width >= PRISM_TOOLS_SPLIT_BREAKPOINT {
+        let master_w = if stage_width >= 1220.0 { 310.0 } else { 286.0 };
+        (inner - master_w - 22.0).max(320.0)
+    } else {
+        inner
+    }
+}
+
+/// Pure-typography embedded detail stage header matching Electron `PrismLayout.tsx:222-242`
+/// (`17pt` bold title + optional muted baseline subtitle + trailing actions; zero tinted icon box).
+pub fn prism_embedded_header(
+    theme: &HacTheme,
+    title: impl Into<String>,
+    subtitle: Option<&str>,
+    actions: Vec<El>,
+) -> El {
+    let t = &theme.tokens;
+    let mut left = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .gap(10.0)
+        .child(
+            text(title.into())
+                .font(theme.ty.dialog_title)
+                .color(t.text)
+                .single_line(),
+        );
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        left = left.child(
+            text(sub.to_owned())
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .single_line()
+                .shrink(),
+        );
+    }
+
+    let mut hdr = row()
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .pb(4.0)
+        .child(left);
+    if !actions.is_empty() {
+        hdr = hdr.child(row().center_y().flex_wrap().gap(8.0).children(actions));
+    }
+    hdr
+}
+
 /// Adaptive Master-Detail workspace matching Electron `PrismSplitWorkspace` (`ToolsPage.tsx`):
 /// - When `stage_width >= PRISM_TOOLS_SPLIT_BREAKPOINT` (`820pt`): side-by-side Master Rail
 ///   (`286pt`, or `310pt` on `>= 1220pt` wide stages) + live embedded Detail stage.
 /// - When narrow: centered single-column Master Hub (`max_w: 576pt`).
 pub fn prism_split_workspace(stage_width: f32, master: El, detail: El) -> El {
     if stage_width < PRISM_TOOLS_SPLIT_BREAKPOINT {
-        return row()
-            .w_full()
-            .h_full()
-            .justify_center()
-            .child(col().w_full().max_w(576.0).h_full().child(master));
+        return row().w_full().h_full().min_h(0.0).justify_center().child(
+            col()
+                .w_full()
+                .max_w(576.0)
+                .h_full()
+                .min_h(0.0)
+                .child(master),
+        );
     }
 
     let master_w = if stage_width >= 1220.0 { 310.0 } else { 286.0 };
     row()
         .w_full()
         .h_full()
+        .min_h(0.0)
         .gap(22.0)
-        .child(col().w(master_w).h_full().child(master))
-        .child(col().grow(1.0).shrink().min_w(0.0).h_full().child(detail))
+        .child(col().w(master_w).h_full().min_h(0.0).child(master))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .child(detail),
+        )
 }
 
 /// Full-window Electron Prism root shell combining the left `--hb-sidebar` column and right

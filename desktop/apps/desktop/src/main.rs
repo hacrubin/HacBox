@@ -30,7 +30,7 @@ use rune_kit::{ToastRegion, root};
 
 use crate::app_state::{
     ActiveModal, ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, LaunchOptions,
-    NavPage, NodeEditorDraft, PolicyGroupDraft,
+    NavPage, NodeEditorDraft, OverridesDraft, PolicyGroupDraft,
 };
 use crate::commands::{AppCommand, CommandBus};
 use crate::runtime::{RuntimeController, resolve_runtime_services};
@@ -156,11 +156,12 @@ fn view_sidebar(
         },
     };
 
+    let eff_folded = mode.is_collapsed();
     prism_sidebar(
         theme,
         &spec,
         |st: &mut HacAppState, item: PrimaryNavItem| st.navigate_primary(item),
-        |st: &mut HacAppState| st.cycle_sidebar_mode(),
+        move |st: &mut HacAppState| st.cycle_sidebar_mode_effective(eff_folded),
         |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
     )
 }
@@ -174,9 +175,11 @@ fn view_titlebar(
     stage_w: f32,
     layer: &mut Vec<El>,
 ) -> El {
-    let is_tool = state.page.is_tool_hub_member();
+    let is_standalone_settings = state.page == NavPage::Settings && state.settings_standalone;
+    let is_tool = state.page.is_tool_hub_member() && !is_standalone_settings;
     let is_split_tools = stage_w >= PRISM_TOOLS_SPLIT_BREAKPOINT;
-    let show_back = is_tool && !is_split_tools && state.tools_narrow_pushed;
+    let show_back =
+        is_standalone_settings || (is_tool && !is_split_tools && state.tools_narrow_pushed);
 
     let title_str = if is_tool && !show_back {
         s.nav_tools
@@ -232,7 +235,7 @@ fn view_titlebar(
             s.nav_settings,
             false,
             false,
-            |st: &mut HacAppState| st.navigate(NavPage::Settings),
+            |st: &mut HacAppState| st.open_standalone_settings(),
         ));
     } else if matches!(state.page, NavPage::Proxies | NavPage::PolicyGroups) {
         let is_policy_mode = state.page == NavPage::PolicyGroups
@@ -250,7 +253,7 @@ fn view_titlebar(
         let is_en = s.locale == ResolvedLocale::En;
         let is_tw = s.locale == ResolvedLocale::ZhTw;
 
-        // 1. QR Code Import
+        // 1. QR Code Import (opens 1:1 Electron QR Import sheet)
         actions.push(prism_top_icon_button(
             theme,
             "titlebar-proxies-import-qr",
@@ -258,12 +261,11 @@ fn view_titlebar(
             s.import_qr_code,
             false,
             false,
-            move |st: &mut HacAppState, tx: &mut Tx| {
-                st.close_popover();
-                st.read_qr_clipboard(tx, active_group_id.max(0));
+            move |st: &mut HacAppState| {
+                st.open_qr_import(active_group_id.max(0));
             },
         ));
-        // 2. Clipboard Import
+        // 2. Clipboard Import (opens 3-in-1 Import sheet on Paste Import tab)
         actions.push(prism_top_icon_button(
             theme,
             "titlebar-proxies-import-uri",
@@ -274,6 +276,7 @@ fn view_titlebar(
             move |st: &mut HacAppState| {
                 st.open_import_dialog(ImportDraft {
                     group_id: active_group_id.max(0),
+                    initial_tab: Some(1),
                     ..Default::default()
                 });
             },
@@ -557,6 +560,76 @@ fn view_titlebar(
                 },
             ));
         }
+    } else if state.page == NavPage::Profiles {
+        let has_subs = state
+            .groups
+            .iter()
+            .any(|g| g.group_type.eq_ignore_ascii_case("SUBSCRIPTION"));
+        let is_policy_mode = state.settings.policy_groups_enabled.unwrap_or(false);
+
+        if has_subs {
+            actions.push(prism_top_icon_button(
+                theme,
+                "titlebar-profiles-refresh-all",
+                HacGlyph::Sync,
+                s.refresh_all_subs,
+                false,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::UpdateAllSubscriptions),
+            ));
+        }
+        if is_policy_mode {
+            actions.push(prism_top_icon_button(
+                theme,
+                "titlebar-profiles-overrides",
+                HacGlyph::Tune,
+                s.profile_overrides_btn,
+                false,
+                false,
+                |st: &mut HacAppState| {
+                    let raw = st.settings.override_json.clone().unwrap_or_default();
+                    st.open_overrides_editor(OverridesDraft::from_raw_json(&raw));
+                },
+            ));
+        }
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-profiles-import-qr",
+            HacGlyph::QrCode,
+            s.import_qr_code,
+            false,
+            false,
+            |st: &mut HacAppState| st.open_qr_import(0),
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-profiles-import-paste",
+            HacGlyph::Clipboard,
+            s.import_clipboard,
+            false,
+            false,
+            |st: &mut HacAppState| {
+                st.open_import_dialog(ImportDraft {
+                    initial_tab: Some(1),
+                    ..Default::default()
+                });
+            },
+        ));
+        actions.push(prism_pill_button(
+            theme,
+            "titlebar-profiles-add-sub",
+            s.add_subscription,
+            Some(HacGlyph::Add),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Sm,
+            false,
+            |st: &mut HacAppState| {
+                st.open_import_dialog(ImportDraft {
+                    initial_tab: Some(0),
+                    ..Default::default()
+                });
+            },
+        ));
     }
 
     let mut spec = PrismTitleBarSpec::new(title_str)
@@ -574,7 +647,13 @@ fn view_titlebar(
         &spec,
         actions,
         Some(|st: &mut HacAppState| st.set_sidebar_mode(SidebarMode::Expanded)),
-        Some(|st: &mut HacAppState| st.tools_narrow_pushed = false),
+        Some(|st: &mut HacAppState| {
+            if st.page == NavPage::Settings && st.settings_standalone {
+                st.go_back_from_standalone();
+            } else {
+                st.tools_narrow_pushed = false;
+            }
+        }),
         Some(|st: &mut HacAppState, tx: &mut Tx| {
             flush_ui_side_effects(st, tx);
             if st.settings.close_to_tray && !st.linux_tray_host_missing {
@@ -624,7 +703,9 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
 
     let sidebar = view_sidebar(state, &theme, s, eff_mode);
 
-    let page_content = if state.page.is_tool_hub_member() {
+    let is_split_shell_page = state.page.is_tool_hub_member()
+        && !(state.page == NavPage::Settings && state.settings_standalone);
+    let page_content = if is_split_shell_page {
         // Tools split workspace owns its own independent master + detail scroll regions.
         row()
             .w_full()
@@ -662,9 +743,22 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
     };
 
     let shell = prism_window_shell(&theme, sidebar, titlebar, page_content);
-    root(shell, layer).on_key_preview(|st: &mut HacAppState, ev: &KeyEvent, tx: &mut Tx| {
+    let eff_folded_for_key = eff_mode.is_collapsed();
+    root(shell, layer).on_key_preview(move |st: &mut HacAppState, ev: &KeyEvent, tx: &mut Tx| {
         if ev.key == Key::Escape && !tx.key_repeat() && st.active_popover.is_some() {
             st.close_popover();
+            return true;
+        }
+        if ev.is_command('b') && !tx.key_repeat() {
+            st.cycle_sidebar_mode_effective(eff_folded_for_key);
+            return true;
+        }
+        if ev.is_command('v')
+            && !tx.key_repeat()
+            && let ActiveModal::QrImport(ref d) = st.modal
+        {
+            let gid = d.group_id;
+            st.read_qr_clipboard(tx, gid);
             return true;
         }
         false
@@ -860,7 +954,7 @@ mod tests {
             rt.find(NavPage::Settings.key()).is_none(),
             "4-item Electron sidebar must not show bottom nav-settings"
         );
-        // Click Dashboard TitleBar Settings button to navigate to Settings
+        // Click Dashboard TitleBar Settings button -> standalone full-stage Settings w/ Back button
         let (x, y) = rt
             .find("titlebar-settings-btn")
             .expect("Dashboard titlebar settings button should be laid out");
@@ -868,8 +962,18 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.page, NavPage::Settings);
+        assert!(rt.state.settings_standalone);
 
-        // Render every single page cleanly without panics
+        let (bx, by) = rt
+            .find("titlebar-back-btn")
+            .expect("standalone Settings should render titlebar back button");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.page, NavPage::Dashboard);
+        assert!(!rt.state.settings_standalone);
+
+        // Render every single page (all 15 NavPage variants) cleanly without panics
         for page in NavPage::ALL {
             rt.update(|st, _| st.navigate(page));
             rt.frame(1.0 / 60.0);
@@ -1114,6 +1218,7 @@ mod tests {
             },
         ]);
 
+        st.status.state = CoreState::Running;
         st.settings.tailscale = Some(TailscaleConfig {
             enabled: true,
             hostname: Some("hacbox-win".into()),
@@ -1123,7 +1228,7 @@ mod tests {
             running: true,
             endpoint_active: true,
             backend_state: "Running".into(),
-            auth_url: Some("https://login.tailscale.com/a/test123".into()),
+            auth_url: None,
             network_name: Some("example.ts.net".into()),
             magic_dns_suffix: Some("tail1234.ts.net".into()),
             self_peer: Some(TailscalePeerStatus {
@@ -1154,6 +1259,7 @@ mod tests {
         );
 
         st.settings.sync_provider = "WEBDAV".into();
+        st.settings.webdav_url = "https://dav.example.com/HacBox".into();
         st.cloud_remote_meta = Some(CloudRemoteMeta {
             exists: true,
             encrypted: true,
@@ -1173,14 +1279,15 @@ mod tests {
         };
         let mut rt = Runtime::new(st, view_shell, (1280.0, 960.0), env);
 
-        // 1. Traffic Analytics: render all 4 dimension tabs + trigger reset confirm
+        // 1. Traffic Analytics: render 3 dimension tabs + ••• filter menu reset confirm
         rt.update(|st, _| st.navigate(NavPage::TrafficStats));
         rt.frame(0.0);
-        for tab in 0..4 {
+        for tab in 0..3 {
             rt.update(|st, _| st.tools.traffic_tab = tab);
             rt.frame(1.0 / 60.0);
         }
-        click_key(&mut rt, "traffic-reset-btn");
+        click_key(&mut rt, "traffic-more-btn");
+        click_key(&mut rt, "traffic-more-reset");
         assert!(matches!(rt.state.modal, app_state::ActiveModal::Confirm(_)));
         click_key(&mut rt, "modal-confirm-confirm");
         assert!(matches!(rt.state.modal, app_state::ActiveModal::None));
@@ -1192,13 +1299,13 @@ mod tests {
             }
         )));
 
-        // 2. Connections: filter chips + close single + close all
+        // 2. Connections: segmented filter + close single + close all
         rt.update(|st, _| st.navigate(NavPage::Connections));
         rt.frame(1.0 / 60.0);
-        click_key(&mut rt, "conn-filter-proxy");
+        click_key(&mut rt, "conn-filter-seg-1");
         assert_eq!(rt.state.tools.conn_outbound_filter, 1);
         click_key(&mut rt, "conn-close-0");
-        click_key(&mut rt, "conn-filter-all");
+        click_key(&mut rt, "conn-filter-seg-0");
         assert_eq!(rt.state.tools.conn_outbound_filter, 0);
         click_key(&mut rt, "conn-close-all");
         let cmds = drain_commands(&rx);
@@ -1211,27 +1318,35 @@ mod tests {
                 .any(|c| matches!(c, AppCommand::CloseAllConnections))
         );
 
-        // 3. Logs: level filter chips + pause toggle + clear
+        // 3. Logs: level segmented filter + non-destructive pause toggle + clear
         rt.update(|st, _| st.navigate(NavPage::Logs));
         rt.frame(1.0 / 60.0);
-        click_key(&mut rt, "logs-level-error");
+        click_key(&mut rt, "logs-level-seg-3");
         assert_eq!(rt.state.log_level_filter, Some(2));
-        click_key(&mut rt, "logs-level-warn");
+        click_key(&mut rt, "logs-level-seg-2");
         assert_eq!(rt.state.log_level_filter, Some(3));
-        click_key(&mut rt, "logs-level-all");
+        click_key(&mut rt, "logs-level-seg-0");
         assert_eq!(rt.state.log_level_filter, None);
         click_key(&mut rt, "logs-pause-toggle");
         assert!(rt.state.tools.log_paused);
+        assert_eq!(rt.state.tools.frozen_logs.len(), 4);
         click_key(&mut rt, "logs-clear");
         assert!(rt.state.logs.entries().is_empty());
         let cmds = drain_commands(&rx);
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::ClearLogs)));
 
-        // 4. Tailscale: ping peer + set exit node + settings tab save
+        // 4. Tailscale: Level-3 peer detail ping + prism_select exit node + settings tab save
         rt.update(|st, _| st.navigate(NavPage::Tailscale));
         rt.frame(1.0 / 60.0);
-        click_key(&mut rt, "ts-peer-ping-0");
-        click_key(&mut rt, "ts-peer-exit-0");
+        click_key(&mut rt, "ts-peer-online-0");
+        assert!(matches!(
+            rt.state.modal,
+            app_state::ActiveModal::TailscalePeerDetail(_)
+        ));
+        click_key(&mut rt, "modal-ts-peer-ping-row");
+        click_key(&mut rt, "modal-ts-peer-close");
+        click_key(&mut rt, "ts-exit-node-select");
+        click_key(&mut rt, "ts-exit-node-select-opt-1");
         rt.update(|st, _| st.tools.ts_tab = 1);
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "ts-save-settings-btn");
@@ -1245,16 +1360,25 @@ mod tests {
         )));
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, AppCommand::TailscaleLogin { .. }))
+                .any(|c| matches!(c, AppCommand::SaveSettings { fields, .. } if fields.iter().any(|f| f == "tailscale")))
         );
 
-        // 5. Cloud Sync: test + download confirm safety guard
+        // 5. Cloud Sync: Level-3 WebDAV test + RestoreConfirm modal safety guard
         rt.update(|st, _| st.navigate(NavPage::CloudSync));
         rt.frame(1.0 / 60.0);
-        click_key(&mut rt, "sync-test");
+        click_key(&mut rt, "sync-configure-btn");
+        assert!(matches!(
+            rt.state.modal,
+            app_state::ActiveModal::CloudSyncEditor(app_state::CloudSyncEditorKind::WebDav)
+        ));
+        click_key(&mut rt, "modal-sync-test");
+        click_key(&mut rt, "modal-sync-cancel");
         click_key(&mut rt, "sync-download");
-        assert!(matches!(rt.state.modal, app_state::ActiveModal::Confirm(_)));
-        click_key(&mut rt, "modal-confirm-confirm");
+        assert!(matches!(
+            rt.state.modal,
+            app_state::ActiveModal::CloudSyncEditor(app_state::CloudSyncEditorKind::RestoreConfirm)
+        ));
+        click_key(&mut rt, "modal-sync-rc-confirm");
         let cmds = drain_commands(&rx);
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::CloudSyncTest)));
         assert!(
@@ -1330,15 +1454,13 @@ mod tests {
         };
         let mut rt = Runtime::new(st, view_shell, (1280.0, 1200.0), env);
 
-        // 1. Settings interactions (Appearance: OLED + palette + dashboard style; 3 OS privilege layouts)
-        rt.update(|st, _| st.navigate(NavPage::Settings));
+        // 1. Settings interactions (Appearance: OLED + palette; 3 OS privilege layouts)
+        rt.update(|st, _| st.open_standalone_settings());
         rt.frame(0.0);
         click_key(&mut rt, "settings-oled-toggle");
         assert!(rt.state.settings.pure_black_dark);
         click_key(&mut rt, "settings-palette-3");
         assert_eq!(rt.state.settings.seed_color_index, 3);
-        click_key(&mut rt, "settings-dash-style-classic");
-        assert_eq!(rt.state.dashboard_style, DashboardStyle::Classic);
 
         for plat in [
             PlatformKind::Windows,
@@ -1354,7 +1476,7 @@ mod tests {
                 .any(|c| matches!(c, AppCommand::SaveSettings { .. }))
         );
 
-        // 2. Updates: render Ready, Downloading, Paused, Failed phases & trigger ApplyUpdate
+        // 2. Updates: render Ready, Downloading, Paused, Failed phases + Core tab & trigger ApplyUpdate
         rt.update(|st, _| st.navigate(NavPage::Updates));
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "updates-install-btn");
@@ -1369,13 +1491,15 @@ mod tests {
             st.update_state.error = Some("checksum mismatch".into());
         });
         rt.frame(1.0 / 60.0);
+        rt.update(|st, _| st.open_updates_tab(app_state::UpdateTab::Core));
+        rt.frame(1.0 / 60.0);
         let cmds = drain_commands(&rx);
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::ApplyUpdate)));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::PauseUpdate)));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::DownloadUpdate)));
 
-        // 3. Exercise ALL 11 ActiveModal variants in headless Runtime
-        // (1) NodeEditor
+        // 3. Exercise Wave B2 ActiveModal variants in headless Runtime (incl. prism_select z-order)
+        // (1) NodeEditor + prism_select protocol picker (index 5 = HYSTERIA2)
         rt.update(|st, _| {
             st.open_node_editor(NodeEditorDraft {
                 name: "HK-01".into(),
@@ -1386,7 +1510,8 @@ mod tests {
             });
         });
         rt.frame(1.0 / 60.0);
-        click_key(&mut rt, "modal-node-proto-HYSTERIA2");
+        click_key(&mut rt, "modal-node-proto-select");
+        click_key(&mut rt, "modal-node-proto-select-opt-5");
         click_key(&mut rt, "modal-node-save");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
@@ -1402,11 +1527,12 @@ mod tests {
         click_key(&mut rt, "modal-chain-save");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (3) ImportDialog
+        // (3) ImportDialog (Paste Import tab)
         rt.update(|st, _| {
             st.open_import_dialog(ImportDraft {
                 text: "vless://uuid@example.com:443#Demo".into(),
                 group_id: 1,
+                initial_tab: Some(1),
                 ..Default::default()
             });
         });
@@ -1414,16 +1540,15 @@ mod tests {
         click_key(&mut rt, "modal-import-submit");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (4) OverridesEditor
+        // (4) OverridesEditor (structured summary + preview sub-view + save)
         rt.update(|st, _| {
-            st.open_overrides_editor(OverridesDraft {
-                override_json: "{\"log\":{\"level\":\"warn\"}}".into(),
-                preview_output: Some("{\"inbounds\":[]}".into()),
-                check_error: None,
-            });
+            st.open_overrides_editor(OverridesDraft::from_raw_json(
+                "{\"enabled\":true,\"prependRules\":[\"DOMAIN-SUFFIX,example.com,PROXY\"]}",
+            ));
         });
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "modal-overrides-preview-btn");
+        click_key(&mut rt, "modal-overrides-preview-back");
         click_key(&mut rt, "modal-overrides-save");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
@@ -1454,37 +1579,58 @@ mod tests {
         click_key(&mut rt, "modal-rule-save");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (7) RuleSetsDialog
+        // (7) RuleSetsDialog (unified 672pt sheet)
         rt.update(|st, _| st.open_rule_sets_dialog());
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "modal-rs-update-all");
-        rt.update(|st, _| st.modal_edits.ruleset_tab = 1);
-        rt.frame(1.0 / 60.0);
-        rt.update(|st, _| st.modal_edits.ruleset_tab = 2);
-        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-rs-toggle-add");
         click_key(&mut rt, "modal-rs-close");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (8) Onboarding
-        rt.update(|st, _| {
-            st.modal = ActiveModal::Onboarding;
-            st.sync_modal_edits_from_active();
-        });
+        // (8) 2-Step Onboarding
+        rt.update(|st, _| st.open_onboarding());
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "onboarding-next");
         assert_eq!(rt.state.modal_edits.onboarding_step, 1);
-        click_key(&mut rt, "onboarding-next");
-        assert_eq!(rt.state.modal_edits.onboarding_step, 2);
         click_key(&mut rt, "onboarding-finish");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (9) StartupUpdate
+        // (9) StartupUpdate (396pt centered sheet)
         rt.update(|st, _| st.modal = ActiveModal::StartupUpdate);
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "modal-startup-upd-skip");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (10) StylePicker (Image 2 2x2 wireframe modal)
+        // (10) QrImport, RoutingProfilesManager, PerAppManualRule, QuickRoute, SettingsTextEditor,
+        //      ControllerEditor, ConfigPreview, BackupImport, TrafficFilter
+        rt.update(|st, _| st.open_qr_import(1));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("modal-qr-pick-file").is_some());
+        rt.update(|st, _| st.open_routing_profiles_manager());
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-rp-close");
+        rt.update(|st, _| st.open_per_app_manual_rule("tun"));
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-per-app-cancel");
+        rt.update(|st, _| {
+            st.open_quick_route(app_state::QuickRouteDraft {
+                process_name: "git.exe".into(),
+                domain_suffix: "github.com".into(),
+                mode_by_domain: false,
+                outbound: "PROXY".into(),
+                profile_id: "default".into(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-quick-route-save");
+        rt.update(|st, _| st.open_config_preview());
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-config-preview-close");
+        rt.update(|st, _| st.open_traffic_filter());
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-tf-apply");
+
+        // (11) StylePicker (Image 2 2x2 wireframe modal)
         rt.update(|st, _| st.modal = ActiveModal::StylePicker);
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "modal-style-picker-focus");
@@ -2155,7 +2301,13 @@ mod tests {
             ModeGuide,
             ImportDialog,
             ProxiesMoreMenu,
-            SettingsIpv6Select,
+            QrImport,
+            ChainEditor,
+            OverridesEditor,
+            RuleSets,
+            Onboarding,
+            StartupUpdate,
+            StandaloneSettings,
         }
 
         let dump_dir = std::env::var_os("HACBOX_DUMP_SHOTS_DIR").map(std::path::PathBuf::from);
@@ -2238,18 +2390,18 @@ mod tests {
                 false,
                 NavPage::Settings,
                 None,
-                OverlayShot::None,
+                OverlayShot::StandaloneSettings,
             ),
             (
                 "settings-dark.png",
                 true,
                 NavPage::Settings,
                 None,
-                OverlayShot::None,
+                OverlayShot::StandaloneSettings,
             ),
         ];
 
-        // When HACBOX_DUMP_SHOTS_DIR is set (visual QA), render ALL 4 Dashboard styles in Light & Dark + full suite!
+        // When HACBOX_DUMP_SHOTS_DIR is set (visual QA), render ALL 4 Dashboard styles + Tools Split + Wave B2 modals!
         if dump_dir.is_some() {
             shots.extend([
                 (
@@ -2302,11 +2454,11 @@ mod tests {
                     OverlayShot::None,
                 ),
                 (
-                    "settings-select-light.png",
+                    "tools-settings-split-light.png",
                     false,
                     NavPage::Settings,
                     None,
-                    OverlayShot::SettingsIpv6Select,
+                    OverlayShot::None,
                 ),
                 (
                     "profiles-light.png",
@@ -2378,6 +2530,48 @@ mod tests {
                     None,
                     OverlayShot::None,
                 ),
+                (
+                    "modal-qr-import-light.png",
+                    false,
+                    NavPage::Proxies,
+                    None,
+                    OverlayShot::QrImport,
+                ),
+                (
+                    "modal-chain-light.png",
+                    false,
+                    NavPage::Proxies,
+                    None,
+                    OverlayShot::ChainEditor,
+                ),
+                (
+                    "modal-overrides-light.png",
+                    false,
+                    NavPage::Routing,
+                    None,
+                    OverlayShot::OverridesEditor,
+                ),
+                (
+                    "modal-rulesets-light.png",
+                    false,
+                    NavPage::Routing,
+                    None,
+                    OverlayShot::RuleSets,
+                ),
+                (
+                    "modal-onboarding-light.png",
+                    false,
+                    NavPage::Dashboard,
+                    Some(DashboardStyle::Landmark),
+                    OverlayShot::Onboarding,
+                ),
+                (
+                    "modal-startup-update-light.png",
+                    false,
+                    NavPage::Dashboard,
+                    Some(DashboardStyle::Landmark),
+                    OverlayShot::StartupUpdate,
+                ),
             ]);
         }
 
@@ -2399,13 +2593,17 @@ mod tests {
             if page == NavPage::PolicyGroups {
                 st.settings.policy_groups_enabled = Some(true);
             }
-            st.navigate(page);
+            if matches!(overlay_shot, OverlayShot::StandaloneSettings) {
+                st.open_standalone_settings();
+            } else {
+                st.navigate(page);
+            }
             if let Some(style) = dash_style {
                 st.dashboard_style = style;
                 st.settings.dashboard_style = style.as_code().to_string();
             }
             match overlay_shot {
-                OverlayShot::None => {}
+                OverlayShot::None | OverlayShot::StandaloneSettings => {}
                 OverlayShot::StylePicker => {
                     st.open_style_picker();
                 }
@@ -2421,8 +2619,30 @@ mod tests {
                 OverlayShot::ProxiesMoreMenu => {
                     st.active_popover = Some("titlebar-proxies-more".into());
                 }
-                OverlayShot::SettingsIpv6Select => {
-                    st.active_popover = Some("settings-ipv6-select".into());
+                OverlayShot::QrImport => {
+                    st.open_qr_import(1);
+                }
+                OverlayShot::ChainEditor => {
+                    st.open_chain_editor(ChainEditorDraft {
+                        group_id: 1,
+                        name: "HK → JP".into(),
+                        hops: vec!["node:1".into(), "node:2".into()],
+                        ..Default::default()
+                    });
+                }
+                OverlayShot::OverridesEditor => {
+                    st.open_overrides_editor(OverridesDraft::from_raw_json(
+                        "{\"enabled\":true,\"prependRules\":[\"DOMAIN-SUFFIX,openai.com,PROXY\"]}",
+                    ));
+                }
+                OverlayShot::RuleSets => {
+                    st.open_rule_sets_dialog();
+                }
+                OverlayShot::Onboarding => {
+                    st.open_onboarding();
+                }
+                OverlayShot::StartupUpdate => {
+                    st.modal = ActiveModal::StartupUpdate;
                 }
             }
             let out = dump_dir.as_ref().map(|d| d.join(file));
@@ -2437,6 +2657,16 @@ mod tests {
                 "proxies-menu-light.png" => proxies_menu_light_png = Some(png),
                 _ => {}
             }
+        }
+
+        // Also verify narrow 740×800 pushed Tools detail (no duplicate header!)
+        if let Some(ref d) = dump_dir {
+            let mut narrow_st = build_qa_showcase_state();
+            narrow_st.settings.theme_mode = "LIGHT".into();
+            narrow_st.navigate(NavPage::Connections);
+            narrow_st.tools_narrow_pushed = true;
+            let out = d.join("tools-narrow-pushed-light.png");
+            let _ = capture_shell_png(narrow_st, false, (740.0, 800.0), Some(&out));
         }
 
         // Regression guard: modal & popover overlays MUST visibly render in `kit-root` captures!
@@ -2517,21 +2747,34 @@ mod tests {
         assert!(rt.state.active_popover.is_none());
 
         // 4. Settings: Proxy Mode segmented control switches to Policy Mode (seeding default template)
-        //    and unified `prism_select` updates IPv6 mode cleanly.
-        rt.update(|s, _| s.navigate(NavPage::Settings));
+        //    and localized IPv6 segmented control updates IPv6 mode cleanly.
+        rt.update(|s, _| s.open_standalone_settings());
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "settings-proxy-mode-seg-1");
         assert_eq!(rt.state.settings.policy_groups_enabled, Some(true));
 
-        click_key(&mut rt, "settings-ipv6-select");
-        assert_eq!(
-            rt.state.active_popover.as_deref(),
-            Some("settings-ipv6-select")
-        );
-        rt.frame(1.0 / 60.0);
-        click_key(&mut rt, "settings-ipv6-select-opt-2");
+        click_key(&mut rt, "settings-ipv6-seg-2");
         assert_eq!(rt.state.settings.ipv6_mode, "PREFER");
-        assert!(rt.state.active_popover.is_none());
+
+        // 5. Profiles TitleBar exposes 5 actions in Policy Mode with subscriptions + Ctrl/Cmd+B toggles sidebar
+        rt.update(|s, _| s.navigate(NavPage::Profiles));
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "titlebar-profiles-refresh-all",
+            "titlebar-profiles-overrides",
+            "titlebar-profiles-import-qr",
+            "titlebar-profiles-import-paste",
+            "titlebar-profiles-add-sub",
+        ] {
+            assert!(
+                rt.find(key).is_some(),
+                "expected Profiles TitleBar control '{key}' to be laid out"
+            );
+        }
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Expanded);
+        rt.key(KeyEvent::from(Key::Command('b')));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Collapsed);
 
         let cmds = drain_commands(&rx);
         assert!(cmds.iter().any(|c| matches!(

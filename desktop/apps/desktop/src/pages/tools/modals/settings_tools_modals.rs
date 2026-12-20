@@ -1,0 +1,1919 @@
+//! Level-3 Settings & Tools modals (1:1 Electron Prism rebuild):
+//! - `SettingsTextEditor` (7 validated numeric/URL targets)
+//! - `ControllerEditor` (Clash API Host/Port/Secret/Panel + sing-box API Port/Secret + Go error parsing)
+//! - `ConfigPreview`, `BackupImport`, `LinuxManualPrivilege`
+//! - `CloudSyncEditor` (WebDAV w/ 坚果云/Nextcloud/Alist presets, Passphrase, Filename, RestoreConfirm)
+//! - `TailscalePeerDetail` (copyable fields + live Ping test)
+//! - `TrafficFilter` (presets + KB/MB/GB threshold)
+
+use hacbox_ui::{
+    AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, PrismSettingRowSpec,
+    ResolvedLocale, SegmentOption, TextFieldSpec, UiStrings, chip_row, filter_chip,
+    format_timestamp_datetime, hairline_divider_inset, inline_alert_banner, labeled_password_input,
+    labeled_text_input, labeled_textarea, prism_grouped_card, prism_pill_button,
+    prism_segmented_control, prism_setting_row, prism_setting_row_static, prism_top_icon_button,
+    tiny_tag_pill,
+};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
+
+use super::super::settings::generate_controller_secret_32;
+use super::prism_modal_sheet;
+use crate::app_state::{
+    ActiveModal, CloudSyncEditorKind, ConfigPreviewDraft, ControllerEditorDraft,
+    ControllerEditorKind, HacAppState, SettingsTextEditorDraft, SettingsTextTarget,
+};
+use crate::commands::AppCommand;
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+fn is_valid_controller_secret(secret: &str) -> bool {
+    let len = secret.len();
+    if !(8..=128).contains(&len) {
+        return false;
+    }
+    secret.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+fn format_controller_backend_error(raw: &str, locale: ResolvedLocale) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("controller_port_busy:") {
+        let mut parts = rest.splitn(2, ':');
+        let kind = parts.next().unwrap_or("API");
+        let port = parts.next().unwrap_or("");
+        return match locale {
+            ResolvedLocale::En => {
+                format!("Port {port} ({kind}) is already in use by another process.")
+            }
+            ResolvedLocale::ZhTw => {
+                format!("連接埠 {port}（{kind}）已被其他程式佔用，請更換連接埠。")
+            }
+            ResolvedLocale::ZhCn => format!("端口 {port}（{kind}）已被其他程序占用，请更换端口。"),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("controller_host_unavailable:") {
+        let mut parts = rest.splitn(2, ':');
+        let kind = parts.next().unwrap_or("API");
+        let host = parts.next().unwrap_or("");
+        return match locale {
+            ResolvedLocale::En => {
+                format!("Listen host {host} ({kind}) is unavailable on this machine.")
+            }
+            ResolvedLocale::ZhTw => {
+                format!("監聽位址 {host}（{kind}）無法在本機綁定，請檢查網卡位址。")
+            }
+            ResolvedLocale::ZhCn => {
+                format!("监听地址 {host}（{kind}）无法在本机绑定，请检查网卡地址。")
+            }
+        };
+    }
+    trimmed.to_string()
+}
+
+fn format_host_port_addr(host: &str, port: &str) -> String {
+    let h = if host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        host.trim()
+    };
+    let p = port.trim();
+    if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]:{p}")
+    } else {
+        format!("{h}:{p}")
+    }
+}
+
+fn validate_panel_url(
+    raw: &str,
+    clash_host: &str,
+    clash_port: u16,
+    locale: ResolvedLocale,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let is_https = trimmed.starts_with("https://");
+    let is_http = trimmed.starts_with("http://");
+    if !is_https && !is_http {
+        return Err(if locale == ResolvedLocale::En {
+            "Panel URL must start with https:// (or http:// for localhost).".to_string()
+        } else {
+            "面板地址必须以 https:// 开头（本地地址支持 http://）。".to_string()
+        });
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(if locale == ResolvedLocale::En {
+            "Invalid panel URL.".to_string()
+        } else {
+            "面板地址格式无效。".to_string()
+        });
+    }
+    let (host_part, port_part) = if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(idx) = rest.find(']') {
+            let h = &rest[..idx];
+            let p = rest[idx + 1..].strip_prefix(':');
+            (h, p)
+        } else {
+            (authority, None)
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if is_http && !is_loopback_host(host_part) {
+        return Err(if locale == ResolvedLocale::En {
+            "Non-loopback panel URLs must use https://.".to_string()
+        } else {
+            "非本机面板地址必须使用 https:// 协议。".to_string()
+        });
+    }
+    let url_port: u16 = port_part
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(if is_https { 443 } else { 80 });
+    let norm_clash_host = if clash_host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        clash_host.trim()
+    };
+    if url_port == clash_port
+        && (host_part.eq_ignore_ascii_case(norm_clash_host)
+            || (is_loopback_host(host_part) && is_loopback_host(norm_clash_host)))
+    {
+        return Err(if locale == ResolvedLocale::En {
+            "Panel URL cannot point to the Clash API address itself.".to_string()
+        } else {
+            "面板地址不能指向 Clash API 自身端口。".to_string()
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 1. SettingsTextEditor (448pt validated single-field editor)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_settings_text_editor_modal(
+    state: &HacAppState,
+    draft: &SettingsTextEditorDraft,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let mut spec = TextFieldSpec::new("modal-settings-text-input", &draft.title)
+        .placeholder(&draft.placeholder);
+    if draft.mono {
+        spec = spec.mono();
+    }
+
+    let mut body: Vec<El> = vec![labeled_text_input(
+        theme,
+        &spec,
+        &state.modal_edits.settings_modal_value,
+        |st: &mut HacAppState| &mut st.modal_edits.settings_modal_value,
+    )];
+
+    if let Some(err) = draft.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Danger,
+            None,
+            err,
+            None,
+        ));
+    }
+
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "modal-settings-text-cancel",
+            s.cancel,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+        prism_pill_button(
+            theme,
+            "modal-settings-text-save",
+            s.save,
+            Some(HacGlyph::Check),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| {
+                let ActiveModal::SettingsTextEditor(ref d) = st.modal else {
+                    return;
+                };
+                let target = d.target;
+                let raw = st.modal_edits.settings_modal_value.text.trim().to_string();
+                let is_en = st.strings().locale == ResolvedLocale::En;
+
+                let err_msg: Option<String> = match target {
+                    SettingsTextTarget::MixedPort => match raw.parse::<u16>() {
+                        Ok(p) if p >= 1024 => {
+                            let clash_p = st.settings.external_controller.port;
+                            let native_p = st.settings.external_controller.native.port;
+                            if st.settings.external_controller.enabled && p == clash_p {
+                                Some(if is_en {
+                                    format!("Conflicts with Clash API port {clash_p}.")
+                                } else {
+                                    format!("与 Clash API 端口 {clash_p} 冲突。")
+                                })
+                            } else if st.settings.external_controller.native.enabled
+                                && p == native_p
+                            {
+                                Some(if is_en {
+                                    format!("Conflicts with sing-box API port {native_p}.")
+                                } else {
+                                    format!("与 sing-box API 端口 {native_p} 冲突。")
+                                })
+                            } else {
+                                st.settings.mixed_port = p;
+                                st.dispatch(AppCommand::SaveSettings {
+                                    settings: Box::new(st.settings.clone()),
+                                    fields: vec!["mixedPort".into()],
+                                    reload_if_running: true,
+                                });
+                                None
+                            }
+                        }
+                        _ => Some(if is_en {
+                            "Port must be between 1024 and 65535.".to_string()
+                        } else {
+                            "端口必须在 1024 到 65535 之间。".to_string()
+                        }),
+                    },
+                    SettingsTextTarget::TunMtu => match raw.parse::<u32>() {
+                        Ok(m) if (1280..=9000).contains(&m) => {
+                            st.settings.tun_mtu = m;
+                            st.dispatch(AppCommand::SaveSettings {
+                                settings: Box::new(st.settings.clone()),
+                                fields: vec!["tunMtu".into()],
+                                reload_if_running: true,
+                            });
+                            None
+                        }
+                        _ => Some(if is_en {
+                            "MTU must be between 1280 and 9000.".to_string()
+                        } else {
+                            "TUN MTU 必须在 1280 到 9000 之间。".to_string()
+                        }),
+                    },
+                    SettingsTextTarget::LightweightDelay => match raw.parse::<i64>() {
+                        Ok(sec) if (1..=3600).contains(&sec) => {
+                            st.settings.lightweight_delay_sec = Some(sec);
+                            st.dispatch(AppCommand::SaveSettings {
+                                settings: Box::new(st.settings.clone()),
+                                fields: vec!["lightweightDelaySec".into()],
+                                reload_if_running: false,
+                            });
+                            None
+                        }
+                        _ => Some(if is_en {
+                            "Delay must be between 1 and 3600 seconds.".to_string()
+                        } else {
+                            "延迟时间必须在 1 到 3600 秒之间。".to_string()
+                        }),
+                    },
+                    SettingsTextTarget::RemoteDns => {
+                        if raw.is_empty() {
+                            Some(if is_en {
+                                "Remote DNS address cannot be empty.".to_string()
+                            } else {
+                                "远程 DNS 地址不能为空。".to_string()
+                            })
+                        } else {
+                            st.settings.remote_dns = raw;
+                            st.dispatch(AppCommand::SaveSettings {
+                                settings: Box::new(st.settings.clone()),
+                                fields: vec!["remoteDns".into()],
+                                reload_if_running: true,
+                            });
+                            None
+                        }
+                    }
+                    SettingsTextTarget::DirectDns => {
+                        if raw.is_empty() {
+                            Some(if is_en {
+                                "Direct DNS address cannot be empty.".to_string()
+                            } else {
+                                "直连 DNS 地址不能为空。".to_string()
+                            })
+                        } else {
+                            st.settings.direct_dns = raw;
+                            st.dispatch(AppCommand::SaveSettings {
+                                settings: Box::new(st.settings.clone()),
+                                fields: vec!["directDns".into()],
+                                reload_if_running: true,
+                            });
+                            None
+                        }
+                    }
+                    SettingsTextTarget::UrlTestUrl => {
+                        if !(raw.starts_with("https://") || raw.starts_with("http://")) {
+                            Some(if is_en {
+                                "URL must start with https:// or http://.".to_string()
+                            } else {
+                                "测速地址必须以 https:// 或 http:// 开头。".to_string()
+                            })
+                        } else {
+                            st.settings.url_test_url = raw;
+                            st.dispatch(AppCommand::SaveSettings {
+                                settings: Box::new(st.settings.clone()),
+                                fields: vec!["urlTestUrl".into()],
+                                reload_if_running: false,
+                            });
+                            None
+                        }
+                    }
+                    SettingsTextTarget::UrlTestConcurrency => match raw.parse::<u32>() {
+                        Ok(c) if (1..=32).contains(&c) => {
+                            st.settings.url_test_concurrency = c;
+                            st.dispatch(AppCommand::SaveSettings {
+                                settings: Box::new(st.settings.clone()),
+                                fields: vec!["urlTestConcurrency".into()],
+                                reload_if_running: false,
+                            });
+                            None
+                        }
+                        _ => Some(if is_en {
+                            "Concurrency must be between 1 and 32.".to_string()
+                        } else {
+                            "测速并发数必须在 1 到 32 之间。".to_string()
+                        }),
+                    },
+                };
+
+                if let Some(err) = err_msg {
+                    if let ActiveModal::SettingsTextEditor(ref mut d) = st.modal {
+                        d.error = Some(err);
+                    }
+                } else {
+                    st.close_modal();
+                }
+            },
+        ),
+    ];
+
+    prism_modal_sheet(
+        theme,
+        "modal-settings-text",
+        &draft.title,
+        None,
+        448.0,
+        Some(380.0),
+        body,
+        footer,
+        layer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. ControllerEditor (448pt Clash API + sing-box API Level-3 Modals)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_controller_editor_modal(
+    state: &HacAppState,
+    draft: &ControllerEditorDraft,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let is_en = s.locale == ResolvedLocale::En;
+    let kind = draft.kind;
+    let title = match kind {
+        ControllerEditorKind::ClashPort => s.controller_address,
+        ControllerEditorKind::ClashSecret | ControllerEditorKind::NativeSecret => {
+            s.controller_secret
+        }
+        ControllerEditorKind::ClashPanel => s.settings_clash_panel_url,
+        ControllerEditorKind::NativePort => s.controller_port,
+    };
+
+    let mut body: Vec<El> = Vec::new();
+    let mut footer: Vec<El> = vec![prism_pill_button(
+        theme,
+        "modal-ctrl-cancel",
+        s.cancel,
+        None,
+        PrismButtonVariant::Ghost,
+        PrismButtonSize::Md,
+        false,
+        |st: &mut HacAppState| st.close_modal(),
+    )];
+
+    match kind {
+        ControllerEditorKind::ClashPort => {
+            let cur_host = state.modal_edits.ctrl_modal_host.text.trim();
+            body.push(labeled_text_input(
+                theme,
+                &TextFieldSpec::new("modal-ctrl-host", if is_en { "Host" } else { "监听主机" })
+                    .placeholder("127.0.0.1")
+                    .mono(),
+                &state.modal_edits.ctrl_modal_host,
+                |st: &mut HacAppState| &mut st.modal_edits.ctrl_modal_host,
+            ));
+            body.push(chip_row(
+                ["127.0.0.1", "0.0.0.0", "::1"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, h)| {
+                        let host_val = *h;
+                        filter_chip(
+                            theme,
+                            format!("modal-ctrl-host-preset-{i}"),
+                            host_val,
+                            None,
+                            cur_host == host_val,
+                            move |st: &mut HacAppState| {
+                                st.modal_edits.ctrl_modal_host.replace_text(host_val);
+                            },
+                        )
+                    })
+                    .collect(),
+            ));
+            if !is_loopback_host(cur_host) {
+                body.push(inline_alert_banner(
+                    theme,
+                    AlertTone::Warning,
+                    None,
+                    if is_en {
+                        "Listening on a non-loopback address exposes the Clash API on your LAN. Ensure a strong secret is set."
+                    } else {
+                        "监听非本机地址会将 Clash API 暴露到局域网，请务必设置强密钥。"
+                    },
+                    None,
+                ));
+            }
+            body.push(labeled_text_input(
+                theme,
+                &TextFieldSpec::new("modal-ctrl-port", s.controller_port)
+                    .placeholder("9090")
+                    .mono(),
+                &state.modal_edits.ctrl_modal_port,
+                |st: &mut HacAppState| &mut st.modal_edits.ctrl_modal_port,
+            ));
+
+            let addr_copy = format_host_port_addr(
+                &state.modal_edits.ctrl_modal_host.text,
+                &state.modal_edits.ctrl_modal_port.text,
+            );
+            footer.push(prism_pill_button(
+                theme,
+                "modal-ctrl-copy-addr",
+                if is_en { "Copy" } else { "复制" },
+                Some(HacGlyph::Copy),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Md,
+                false,
+                move |st: &mut HacAppState, tx: &mut Tx| {
+                    st.copy_text_with_toast(tx, addr_copy.clone());
+                },
+            ));
+        }
+
+        ControllerEditorKind::NativePort => {
+            body.push(labeled_text_input(
+                theme,
+                &TextFieldSpec::new("modal-ctrl-port", s.controller_port)
+                    .placeholder("9091")
+                    .mono(),
+                &state.modal_edits.ctrl_modal_port,
+                |st: &mut HacAppState| &mut st.modal_edits.ctrl_modal_port,
+            ));
+            let addr_copy = format!(
+                "127.0.0.1:{}",
+                state.modal_edits.ctrl_modal_port.text.trim()
+            );
+            footer.push(prism_pill_button(
+                theme,
+                "modal-ctrl-copy-addr",
+                if is_en { "Copy" } else { "复制" },
+                Some(HacGlyph::Copy),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Md,
+                false,
+                move |st: &mut HacAppState, tx: &mut Tx| {
+                    st.copy_text_with_toast(tx, addr_copy.clone());
+                },
+            ));
+        }
+
+        ControllerEditorKind::ClashSecret | ControllerEditorKind::NativeSecret => {
+            let ph = if is_en {
+                "8-128 printable ASCII characters"
+            } else {
+                "8-128 位可见 ASCII 字符"
+            };
+            body.push(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_end()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .child(labeled_password_input(
+                                theme,
+                                &TextFieldSpec::new("modal-ctrl-secret", s.controller_secret)
+                                    .placeholder(ph)
+                                    .mono(),
+                                &state.modal_edits.ctrl_modal_secret,
+                                draft.secret_revealed,
+                                |st: &mut HacAppState| &mut st.modal_edits.ctrl_modal_secret,
+                            )),
+                    )
+                    .child(prism_top_icon_button(
+                        theme,
+                        "modal-ctrl-secret-reveal",
+                        if draft.secret_revealed {
+                            HacGlyph::EyeOff
+                        } else {
+                            HacGlyph::Eye
+                        },
+                        if is_en {
+                            "Toggle visibility"
+                        } else {
+                            "显示/隐藏"
+                        },
+                        false,
+                        false,
+                        |st: &mut HacAppState| {
+                            if let ActiveModal::ControllerEditor(ref mut d) = st.modal {
+                                d.secret_revealed = !d.secret_revealed;
+                            }
+                        },
+                    )),
+            );
+            let secret_copy = state.modal_edits.ctrl_modal_secret.text.clone();
+            body.push(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(prism_pill_button(
+                        theme,
+                        "modal-ctrl-gen-secret",
+                        if is_en {
+                            "Generate Random"
+                        } else {
+                            "随机生成"
+                        },
+                        Some(HacGlyph::Key),
+                        PrismButtonVariant::Secondary,
+                        PrismButtonSize::Sm,
+                        false,
+                        |st: &mut HacAppState| {
+                            let generated = generate_controller_secret_32();
+                            st.modal_edits.ctrl_modal_secret.replace_text(generated);
+                            if let ActiveModal::ControllerEditor(ref mut d) = st.modal {
+                                d.error = None;
+                            }
+                        },
+                    ))
+                    .child(prism_pill_button(
+                        theme,
+                        "modal-ctrl-copy-secret",
+                        if is_en { "Copy" } else { "复制" },
+                        Some(HacGlyph::Copy),
+                        PrismButtonVariant::Ghost,
+                        PrismButtonSize::Sm,
+                        secret_copy.trim().is_empty(),
+                        move |st: &mut HacAppState, tx: &mut Tx| {
+                            st.copy_text_with_toast(tx, secret_copy.clone());
+                        },
+                    )),
+            );
+        }
+
+        ControllerEditorKind::ClashPanel => {
+            let cur_panel = state.modal_edits.ctrl_modal_panel_url.text.trim();
+            body.push(labeled_text_input(
+                theme,
+                &TextFieldSpec::new("modal-ctrl-panel-url", s.settings_clash_panel_url)
+                    .placeholder("https://d.metacubex.one")
+                    .mono(),
+                &state.modal_edits.ctrl_modal_panel_url,
+                |st: &mut HacAppState| &mut st.modal_edits.ctrl_modal_panel_url,
+            ));
+            body.push(chip_row(vec![
+                filter_chip(
+                    theme,
+                    "modal-ctrl-panel-metacubexd",
+                    "MetaCubeXD",
+                    None,
+                    cur_panel == "https://d.metacubex.one",
+                    |st: &mut HacAppState| {
+                        st.modal_edits
+                            .ctrl_modal_panel_url
+                            .replace_text("https://d.metacubex.one");
+                    },
+                ),
+                filter_chip(
+                    theme,
+                    "modal-ctrl-panel-none",
+                    if is_en { "Disabled" } else { "不使用" },
+                    None,
+                    cur_panel.is_empty(),
+                    |st: &mut HacAppState| {
+                        st.modal_edits.ctrl_modal_panel_url.clear();
+                    },
+                ),
+            ]));
+            let open_url = cur_panel.to_string();
+            if !open_url.is_empty() {
+                footer.push(prism_pill_button(
+                    theme,
+                    "modal-ctrl-open-panel",
+                    if is_en { "Open" } else { "打开" },
+                    Some(HacGlyph::Link),
+                    PrismButtonVariant::Secondary,
+                    PrismButtonSize::Md,
+                    false,
+                    move |st: &mut HacAppState, tx: &mut Tx| {
+                        st.open_url_via_tx(tx, open_url.clone());
+                    },
+                ));
+            }
+        }
+    }
+
+    if let Some(raw_err) = draft.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        let formatted = format_controller_backend_error(raw_err, s.locale);
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Danger,
+            None,
+            formatted,
+            None,
+        ));
+    }
+
+    footer.push(prism_pill_button(
+        theme,
+        "modal-ctrl-save",
+        s.save,
+        Some(HacGlyph::Check),
+        PrismButtonVariant::Primary,
+        PrismButtonSize::Md,
+        false,
+        move |st: &mut HacAppState| {
+            let locale = st.strings().locale;
+            let is_en = locale == ResolvedLocale::En;
+            let mixed_p = if st.settings.mixed_port > 0 {
+                st.settings.mixed_port
+            } else {
+                2080
+            };
+
+            let validation_err: Option<String> = match kind {
+                ControllerEditorKind::ClashPort => {
+                    let host = st.modal_edits.ctrl_modal_host.text.trim().to_string();
+                    let final_host = if host.is_empty() {
+                        "127.0.0.1".to_string()
+                    } else {
+                        host
+                    };
+                    match st.modal_edits.ctrl_modal_port.text.trim().parse::<u16>() {
+                        Ok(p) if p >= 1024 => {
+                            if p == mixed_p {
+                                Some(if is_en {
+                                    format!("Conflicts with Mixed Port {mixed_p}.")
+                                } else {
+                                    format!("与混合代理端口 {mixed_p} 冲突。")
+                                })
+                            } else if st.settings.external_controller.native.enabled
+                                && p == st.settings.external_controller.native.port
+                            {
+                                Some(if is_en {
+                                    "Conflicts with sing-box API port.".to_string()
+                                } else {
+                                    "与 sing-box API 端口冲突。".to_string()
+                                })
+                            } else {
+                                st.settings.external_controller.host = Some(final_host);
+                                st.settings.external_controller.port = p;
+                                None
+                            }
+                        }
+                        _ => Some(if is_en {
+                            "Port must be between 1024 and 65535.".to_string()
+                        } else {
+                            "端口必须在 1024 到 65535 之间。".to_string()
+                        }),
+                    }
+                }
+                ControllerEditorKind::NativePort => {
+                    match st.modal_edits.ctrl_modal_port.text.trim().parse::<u16>() {
+                        Ok(p) if p >= 1024 => {
+                            if p == mixed_p {
+                                Some(if is_en {
+                                    format!("Conflicts with Mixed Port {mixed_p}.")
+                                } else {
+                                    format!("与混合代理端口 {mixed_p} 冲突。")
+                                })
+                            } else if st.settings.external_controller.enabled
+                                && p == st.settings.external_controller.port
+                            {
+                                Some(if is_en {
+                                    "Conflicts with Clash API port.".to_string()
+                                } else {
+                                    "与 Clash API 端口冲突。".to_string()
+                                })
+                            } else {
+                                st.settings.external_controller.native.port = p;
+                                None
+                            }
+                        }
+                        _ => Some(if is_en {
+                            "Port must be between 1024 and 65535.".to_string()
+                        } else {
+                            "端口必须在 1024 到 65535 之间。".to_string()
+                        }),
+                    }
+                }
+                ControllerEditorKind::ClashSecret => {
+                    let secret = st.modal_edits.ctrl_modal_secret.text.trim().to_string();
+                    if !is_valid_controller_secret(&secret) {
+                        Some(if is_en {
+                            "Secret must be 8-128 printable ASCII characters (no spaces)."
+                                .to_string()
+                        } else {
+                            "密钥须为 8-128 位不含空格的可见 ASCII 字符。".to_string()
+                        })
+                    } else {
+                        st.settings.external_controller.secret = secret;
+                        None
+                    }
+                }
+                ControllerEditorKind::NativeSecret => {
+                    let secret = st.modal_edits.ctrl_modal_secret.text.trim().to_string();
+                    if !is_valid_controller_secret(&secret) {
+                        Some(if is_en {
+                            "Secret must be 8-128 printable ASCII characters (no spaces)."
+                                .to_string()
+                        } else {
+                            "密钥须为 8-128 位不含空格的可见 ASCII 字符。".to_string()
+                        })
+                    } else {
+                        st.settings.external_controller.native.secret = secret;
+                        None
+                    }
+                }
+                ControllerEditorKind::ClashPanel => {
+                    let url = st.modal_edits.ctrl_modal_panel_url.text.trim().to_string();
+                    let clash_h = st
+                        .settings
+                        .external_controller
+                        .host
+                        .as_deref()
+                        .unwrap_or("127.0.0.1");
+                    let clash_p = st.settings.external_controller.port;
+                    match validate_panel_url(&url, clash_h, clash_p, locale) {
+                        Ok(()) => {
+                            st.settings.external_controller.panel_url = url;
+                            None
+                        }
+                        Err(e) => Some(e),
+                    }
+                }
+            };
+
+            if let Some(err) = validation_err {
+                if let ActiveModal::ControllerEditor(ref mut d) = st.modal {
+                    d.error = Some(err);
+                }
+                return;
+            }
+            if let ActiveModal::ControllerEditor(ref mut d) = st.modal {
+                d.error = None;
+            }
+            // Note: runtime.rs closes ControllerEditor on successful SaveSettings, or
+            // populates `d.error` inline if Go returns controller_port_busy / host_unavailable.
+            // In disconnected unit tests (no runtime), close cleanly if dispatch returns false.
+            let sent = st.bus.send(AppCommand::SaveSettings {
+                settings: Box::new(st.settings.clone()),
+                fields: vec!["externalController".into()],
+                reload_if_running: kind != ControllerEditorKind::ClashPanel,
+            });
+            if !sent {
+                st.close_modal();
+            }
+        },
+    ));
+
+    prism_modal_sheet(
+        theme,
+        "modal-controller-editor",
+        title,
+        None,
+        448.0,
+        Some(460.0),
+        body,
+        footer,
+        layer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. ConfigPreview (672pt Read-Only sing-box Config JSON + Warnings)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_config_preview_modal(
+    draft: &ConfigPreviewDraft,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let t = &theme.tokens;
+    let is_en = s.locale == ResolvedLocale::En;
+    let loading_str = if is_en { "Loading..." } else { "加载中..." };
+    let copy_str = if is_en { "Copy" } else { "复制" };
+    let mut body: Vec<El> = Vec::new();
+
+    if draft.loading {
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Info,
+            None,
+            loading_str,
+            None,
+        ));
+    } else if let Some(err) = draft.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Danger,
+            None,
+            err,
+            None,
+        ));
+    } else if draft.valid {
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Success,
+            None,
+            s.overrides_valid_banner,
+            None,
+        ));
+    }
+
+    if !draft.warnings.is_empty() {
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Warning,
+            Some(s.overrides_warnings_title),
+            draft.warnings.join("\n"),
+            None,
+        ));
+    }
+
+    let json_text = if draft.json.trim().is_empty() {
+        loading_str.to_string()
+    } else {
+        draft.json.clone()
+    };
+    body.push(
+        col()
+            .key("modal-config-preview-scroll")
+            .w_full()
+            .max_h(380.0)
+            .padding(14.0)
+            .radius(14.0)
+            .continuous_corners()
+            .fill(t.block)
+            .border(1.0, t.card_border)
+            .scroll(ScrollSpec::default())
+            .child(
+                text(json_text)
+                    .font(theme.ty.mono_sm)
+                    .color(t.text)
+                    .wrap()
+                    .w_full(),
+            ),
+    );
+
+    let copy_val = draft.json.clone();
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "modal-config-preview-copy",
+            copy_str,
+            Some(HacGlyph::Copy),
+            PrismButtonVariant::Secondary,
+            PrismButtonSize::Md,
+            copy_val.trim().is_empty(),
+            move |st: &mut HacAppState, tx: &mut Tx| {
+                st.copy_text_with_toast(tx, copy_val.clone());
+            },
+        ),
+        prism_pill_button(
+            theme,
+            "modal-config-preview-close",
+            s.close,
+            None,
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+    ];
+
+    prism_modal_sheet(
+        theme,
+        "modal-config-preview",
+        s.preview_config_btn,
+        None,
+        672.0,
+        Some(640.0),
+        body,
+        footer,
+        layer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. BackupImport (512pt JSON Restore Modal)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_backup_import_modal(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let body = vec![labeled_textarea(
+        theme,
+        "modal-backup-import-json",
+        s.import_backup_btn,
+        "{\"version\": 1, \"groups\": [...], ...}",
+        None,
+        8,
+        &state.tools.backup_import_edit,
+        |st: &mut HacAppState| &mut st.tools.backup_import_edit,
+    )];
+
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "modal-backup-import-cancel",
+            s.cancel,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+        prism_pill_button(
+            theme,
+            "modal-backup-import-submit",
+            s.confirm,
+            Some(HacGlyph::Check),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            state.tools.backup_import_edit.text.trim().is_empty(),
+            |st: &mut HacAppState| {
+                let json = st.tools.backup_import_edit.text.trim().to_string();
+                if !json.is_empty() {
+                    st.dispatch(AppCommand::ImportBackup { json });
+                    st.close_modal();
+                }
+            },
+        ),
+    ];
+
+    prism_modal_sheet(
+        theme,
+        "modal-backup-import",
+        s.import_backup_btn,
+        None,
+        512.0,
+        Some(480.0),
+        body,
+        footer,
+        layer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. LinuxManualPrivilege (480pt Copyable Manual Elevation Command)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_linux_manual_privilege_modal(
+    command: &str,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let t = &theme.tokens;
+    let is_en = s.locale == ResolvedLocale::En;
+    let cmd_owned = command.to_string();
+    let body = vec![
+        text(if is_en {
+            "Run the following command in a terminal to grant TUN capability:"
+        } else {
+            "请在终端中执行以下命令以授予核心 TUN 网络权限："
+        })
+        .font(theme.ty.body)
+        .color(t.text_muted)
+        .wrap()
+        .w_full(),
+        el().w_full()
+            .padding(14.0)
+            .radius(14.0)
+            .continuous_corners()
+            .fill(t.block)
+            .border(1.0, t.card_border)
+            .child(
+                text(cmd_owned.clone())
+                    .font(theme.ty.mono_sm)
+                    .color(t.text)
+                    .wrap()
+                    .w_full(),
+            ),
+    ];
+
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "modal-linux-priv-copy",
+            if is_en { "Copy" } else { "复制" },
+            Some(HacGlyph::Copy),
+            PrismButtonVariant::Secondary,
+            PrismButtonSize::Md,
+            false,
+            move |st: &mut HacAppState, tx: &mut Tx| {
+                st.copy_text_with_toast(tx, cmd_owned.clone());
+            },
+        ),
+        prism_pill_button(
+            theme,
+            "modal-linux-priv-close",
+            s.close,
+            None,
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+    ];
+
+    prism_modal_sheet(
+        theme,
+        "modal-linux-manual-priv",
+        s.settings_privilege_service,
+        None,
+        480.0,
+        Some(380.0),
+        body,
+        footer,
+        layer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. CloudSyncEditor (WebDAV Presets / Passphrase / Filename / RestoreConfirm)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_cloud_sync_editor_modal(
+    state: &HacAppState,
+    kind: CloudSyncEditorKind,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let t = &theme.tokens;
+    let is_en = s.locale == ResolvedLocale::En;
+
+    match kind {
+        CloudSyncEditorKind::WebDav => {
+            let cur_url = state.tools.sync_url_edit.text.trim();
+            let presets = chip_row(vec![
+                filter_chip(
+                    theme,
+                    "modal-sync-preset-jgy",
+                    s.cloud_sync_preset_jianguoyun,
+                    None,
+                    cur_url.contains("jianguoyun.com"),
+                    |st: &mut HacAppState| {
+                        st.tools
+                            .sync_url_edit
+                            .replace_text("https://dav.jianguoyun.com/dav/HacBox");
+                    },
+                ),
+                filter_chip(
+                    theme,
+                    "modal-sync-preset-nextcloud",
+                    s.cloud_sync_preset_nextcloud,
+                    None,
+                    cur_url.contains("/remote.php/dav"),
+                    |st: &mut HacAppState| {
+                        st.tools.sync_url_edit.replace_text(
+                            "https://cloud.example.com/remote.php/dav/files/user/HacBox",
+                        );
+                    },
+                ),
+                filter_chip(
+                    theme,
+                    "modal-sync-preset-alist",
+                    s.cloud_sync_preset_alist,
+                    None,
+                    cur_url.ends_with("/dav/HacBox") && !cur_url.contains("jianguoyun.com"),
+                    |st: &mut HacAppState| {
+                        st.tools
+                            .sync_url_edit
+                            .replace_text("https://alist.example.com/dav/HacBox");
+                    },
+                ),
+            ]);
+
+            let body = vec![
+                presets,
+                labeled_text_input(
+                    theme,
+                    &TextFieldSpec::new("modal-sync-url", s.cloud_sync_webdav_url)
+                        .placeholder("https://dav.jianguoyun.com/dav/HacBox")
+                        .mono(),
+                    &state.tools.sync_url_edit,
+                    |st: &mut HacAppState| &mut st.tools.sync_url_edit,
+                ),
+                labeled_text_input(
+                    theme,
+                    &TextFieldSpec::new("modal-sync-user", s.cloud_sync_webdav_user)
+                        .placeholder("user@example.com"),
+                    &state.tools.sync_user_edit,
+                    |st: &mut HacAppState| &mut st.tools.sync_user_edit,
+                ),
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_end()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .child(labeled_password_input(
+                                theme,
+                                &TextFieldSpec::new("modal-sync-pass", s.cloud_sync_webdav_pass)
+                                    .placeholder("••••••••"),
+                                &state.tools.sync_pass_edit,
+                                state.tools.sync_pass_revealed,
+                                |st: &mut HacAppState| &mut st.tools.sync_pass_edit,
+                            )),
+                    )
+                    .child(prism_top_icon_button(
+                        theme,
+                        "modal-sync-pass-reveal",
+                        if state.tools.sync_pass_revealed {
+                            HacGlyph::EyeOff
+                        } else {
+                            HacGlyph::Eye
+                        },
+                        if is_en {
+                            "Toggle visibility"
+                        } else {
+                            "显示/隐藏"
+                        },
+                        false,
+                        false,
+                        |st: &mut HacAppState| {
+                            st.tools.sync_pass_revealed = !st.tools.sync_pass_revealed;
+                        },
+                    )),
+            ];
+
+            let footer = vec![
+                prism_pill_button(
+                    theme,
+                    "modal-sync-cancel",
+                    s.cancel,
+                    None,
+                    PrismButtonVariant::Ghost,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| st.close_modal(),
+                ),
+                prism_pill_button(
+                    theme,
+                    "modal-sync-test",
+                    s.cloud_sync_test_btn,
+                    Some(HacGlyph::Bolt),
+                    PrismButtonVariant::Secondary,
+                    PrismButtonSize::Md,
+                    state.cloud_sync_busy,
+                    |st: &mut HacAppState| {
+                        st.settings.sync_provider = "WEBDAV".to_string();
+                        st.settings.webdav_url = st.tools.sync_url_edit.text.trim().to_string();
+                        st.settings.webdav_username =
+                            st.tools.sync_user_edit.text.trim().to_string();
+                        st.settings.webdav_password = st.tools.sync_pass_edit.text.clone();
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings: Box::new(st.settings.clone()),
+                            fields: vec![
+                                "syncProvider".into(),
+                                "webdavUrl".into(),
+                                "webdavUsername".into(),
+                                "webdavPassword".into(),
+                            ],
+                            reload_if_running: false,
+                        });
+                        st.dispatch(AppCommand::CloudSyncTest);
+                    },
+                ),
+                prism_pill_button(
+                    theme,
+                    "modal-sync-save",
+                    s.save,
+                    Some(HacGlyph::Check),
+                    PrismButtonVariant::Primary,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| {
+                        st.settings.sync_provider = "WEBDAV".to_string();
+                        st.settings.webdav_url = st.tools.sync_url_edit.text.trim().to_string();
+                        st.settings.webdav_username =
+                            st.tools.sync_user_edit.text.trim().to_string();
+                        st.settings.webdav_password = st.tools.sync_pass_edit.text.clone();
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings: Box::new(st.settings.clone()),
+                            fields: vec![
+                                "syncProvider".into(),
+                                "webdavUrl".into(),
+                                "webdavUsername".into(),
+                                "webdavPassword".into(),
+                            ],
+                            reload_if_running: false,
+                        });
+                        st.close_modal();
+                    },
+                ),
+            ];
+
+            prism_modal_sheet(
+                theme,
+                "modal-cloud-sync-webdav",
+                "WebDAV",
+                None,
+                460.0,
+                Some(500.0),
+                body,
+                footer,
+                layer,
+            );
+        }
+
+        CloudSyncEditorKind::Passphrase => {
+            let ph = if is_en {
+                "Leave empty for plaintext JSON backup"
+            } else {
+                "留空则明文保存，填写后将使用 AES-GCM 端到端加密"
+            };
+            let body = vec![
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_end()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .child(labeled_password_input(
+                                theme,
+                                &TextFieldSpec::new(
+                                    "modal-sync-enc-pass",
+                                    s.cloud_sync_encryption_label,
+                                )
+                                .placeholder(ph),
+                                &state.tools.sync_enc_pass_edit,
+                                state.tools.sync_enc_revealed,
+                                |st: &mut HacAppState| &mut st.tools.sync_enc_pass_edit,
+                            )),
+                    )
+                    .child(prism_top_icon_button(
+                        theme,
+                        "modal-sync-enc-reveal",
+                        if state.tools.sync_enc_revealed {
+                            HacGlyph::EyeOff
+                        } else {
+                            HacGlyph::Eye
+                        },
+                        if is_en {
+                            "Toggle visibility"
+                        } else {
+                            "显示/隐藏"
+                        },
+                        false,
+                        false,
+                        |st: &mut HacAppState| {
+                            st.tools.sync_enc_revealed = !st.tools.sync_enc_revealed;
+                        },
+                    )),
+            ];
+            let footer = vec![
+                prism_pill_button(
+                    theme,
+                    "modal-sync-pass-cancel",
+                    s.cancel,
+                    None,
+                    PrismButtonVariant::Ghost,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| st.close_modal(),
+                ),
+                prism_pill_button(
+                    theme,
+                    "modal-sync-pass-save",
+                    s.save,
+                    Some(HacGlyph::Check),
+                    PrismButtonVariant::Primary,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| {
+                        st.settings.sync_encryption_password =
+                            st.tools.sync_enc_pass_edit.text.clone();
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings: Box::new(st.settings.clone()),
+                            fields: vec!["syncEncryptionPassword".into()],
+                            reload_if_running: false,
+                        });
+                        st.close_modal();
+                    },
+                ),
+            ];
+            prism_modal_sheet(
+                theme,
+                "modal-cloud-sync-pass",
+                s.cloud_sync_encryption_label,
+                None,
+                448.0,
+                Some(360.0),
+                body,
+                footer,
+                layer,
+            );
+        }
+
+        CloudSyncEditorKind::FileName => {
+            let body = vec![labeled_text_input(
+                theme,
+                &TextFieldSpec::new("modal-sync-filename", s.cloud_backup_filename)
+                    .placeholder("hacbox-sync-v1.json")
+                    .mono(),
+                &state.tools.sync_file_edit,
+                |st: &mut HacAppState| &mut st.tools.sync_file_edit,
+            )];
+            let footer = vec![
+                prism_pill_button(
+                    theme,
+                    "modal-sync-file-cancel",
+                    s.cancel,
+                    None,
+                    PrismButtonVariant::Ghost,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| st.close_modal(),
+                ),
+                prism_pill_button(
+                    theme,
+                    "modal-sync-file-save",
+                    s.save,
+                    Some(HacGlyph::Check),
+                    PrismButtonVariant::Primary,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| {
+                        let name = st.tools.sync_file_edit.text.trim();
+                        st.settings.sync_file_name = if name.is_empty() {
+                            "hacbox-sync-v1.json".to_string()
+                        } else {
+                            name.to_string()
+                        };
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings: Box::new(st.settings.clone()),
+                            fields: vec!["syncFileName".into()],
+                            reload_if_running: false,
+                        });
+                        st.close_modal();
+                    },
+                ),
+            ];
+            prism_modal_sheet(
+                theme,
+                "modal-cloud-sync-file",
+                s.cloud_backup_filename,
+                None,
+                448.0,
+                Some(340.0),
+                body,
+                footer,
+                layer,
+            );
+        }
+
+        CloudSyncEditorKind::RestoreConfirm => {
+            let mut body: Vec<El> = Vec::new();
+            let can_restore = state.cloud_remote_meta.as_ref().is_some_and(|m| m.exists);
+            if let Some(meta) = state.cloud_remote_meta.as_ref().filter(|m| m.exists) {
+                let device = if meta.device_name.trim().is_empty() {
+                    "--"
+                } else {
+                    meta.device_name.trim()
+                };
+                let time_str = if meta.updated_at_ms > 0 {
+                    format_timestamp_datetime(meta.updated_at_ms)
+                } else {
+                    "--".to_string()
+                };
+                let counts = if is_en {
+                    format!("{} groups, {} nodes", meta.group_count, meta.profile_count)
+                } else {
+                    format!("{} 分组，{} 节点", meta.group_count, meta.profile_count)
+                };
+                body.push(prism_grouped_card(
+                    theme,
+                    false,
+                    vec![
+                        prism_setting_row_static(
+                            theme,
+                            &PrismSettingRowSpec::new(
+                                "modal-sync-rc-dev",
+                                if is_en {
+                                    "Source Device"
+                                } else {
+                                    "备份设备"
+                                },
+                            )
+                            .value_text(device)
+                            .show_chevron(false),
+                            None,
+                        ),
+                        hairline_divider_inset(theme, 18.0, 18.0),
+                        prism_setting_row_static(
+                            theme,
+                            &PrismSettingRowSpec::new(
+                                "modal-sync-rc-time",
+                                if is_en { "Updated" } else { "更新时间" },
+                            )
+                            .value_text(&time_str)
+                            .show_chevron(false),
+                            None,
+                        ),
+                        hairline_divider_inset(theme, 18.0, 18.0),
+                        prism_setting_row_static(
+                            theme,
+                            &PrismSettingRowSpec::new(
+                                "modal-sync-rc-counts",
+                                s.cloud_remote_snapshot,
+                            )
+                            .show_chevron(false),
+                            Some(
+                                row()
+                                    .center_y()
+                                    .gap(8.0)
+                                    .child(
+                                        text(counts)
+                                            .font(theme.ty.caption)
+                                            .color(t.text_muted)
+                                            .single_line(),
+                                    )
+                                    .child(tiny_tag_pill(
+                                        theme,
+                                        if meta.encrypted {
+                                            s.cloud_sync_encrypted_tag
+                                        } else {
+                                            s.cloud_sync_plain_tag
+                                        },
+                                        if meta.encrypted { Some(t.green) } else { None },
+                                    )),
+                            ),
+                        ),
+                    ],
+                ));
+                body.push(inline_alert_banner(
+                    theme,
+                    AlertTone::Warning,
+                    None,
+                    if is_en {
+                        "Restoring from cloud will overwrite your local subscriptions, nodes, and routing rules."
+                    } else {
+                        "从云端恢复将覆盖本地的订阅、节点与分流规则配置。"
+                    },
+                    None,
+                ));
+            } else {
+                body.push(inline_alert_banner(
+                    theme,
+                    AlertTone::Info,
+                    None,
+                    s.cloud_sync_no_backup,
+                    None,
+                ));
+            }
+
+            let footer = vec![
+                prism_pill_button(
+                    theme,
+                    "modal-sync-rc-cancel",
+                    s.cancel,
+                    None,
+                    PrismButtonVariant::Ghost,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| st.close_modal(),
+                ),
+                prism_pill_button(
+                    theme,
+                    "modal-sync-rc-confirm",
+                    s.cloud_sync_download,
+                    Some(HacGlyph::Download),
+                    PrismButtonVariant::Danger,
+                    PrismButtonSize::Md,
+                    !can_restore || state.cloud_sync_busy,
+                    |st: &mut HacAppState| {
+                        st.dispatch(AppCommand::CloudSyncDownload);
+                        st.close_modal();
+                    },
+                ),
+            ];
+            prism_modal_sheet(
+                theme,
+                "modal-cloud-sync-restore",
+                s.cloud_sync_restore_confirm_title,
+                None,
+                448.0,
+                Some(440.0),
+                body,
+                footer,
+                layer,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. TailscalePeerDetail (448pt Copyable Peer Info + Live Ping Test)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_tailscale_peer_detail_modal(
+    state: &HacAppState,
+    stable_id: &str,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let t = &theme.tokens;
+    let is_en = s.locale == ResolvedLocale::En;
+    let peer = state
+        .tailscale_status
+        .peers
+        .iter()
+        .find(|p| p.stable_id == stable_id);
+
+    let Some(peer) = peer else {
+        prism_modal_sheet(
+            theme,
+            "modal-ts-peer-detail",
+            s.tailscale_title,
+            None,
+            448.0,
+            Some(300.0),
+            vec![
+                text(s.tailscale_no_peers)
+                    .font(theme.ty.body)
+                    .color(t.text_muted),
+            ],
+            vec![prism_pill_button(
+                theme,
+                "modal-ts-peer-close",
+                s.close,
+                None,
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Md,
+                false,
+                |st: &mut HacAppState| st.close_modal(),
+            )],
+            layer,
+        );
+        return;
+    };
+
+    let ipv4 = peer
+        .tailscale_ips
+        .iter()
+        .find(|ip| !ip.contains(':'))
+        .cloned()
+        .unwrap_or_default();
+    let ipv6 = peer
+        .tailscale_ips
+        .iter()
+        .find(|ip| ip.contains(':'))
+        .cloned()
+        .unwrap_or_default();
+    let primary_ip = peer.tailscale_ips.first().cloned().unwrap_or_default();
+
+    let copy_row = |key: &str, label: &str, val: String| -> El {
+        let copy_val = val.clone();
+        prism_setting_row(
+            theme,
+            &PrismSettingRowSpec::new(key, label)
+                .value_text(&val)
+                .show_chevron(false),
+            None,
+            move |st: &mut HacAppState, tx: &mut Tx| {
+                if !copy_val.is_empty() && copy_val != "--" {
+                    st.copy_text_with_toast(tx, copy_val.clone());
+                }
+            },
+        )
+    };
+
+    let mut rows: Vec<El> = vec![copy_row(
+        "modal-ts-peer-host",
+        if is_en { "Host Name" } else { "设备名称" },
+        peer.host_name.clone(),
+    )];
+
+    if peer.exit_node || peer.exit_node_option {
+        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
+        rows.push(prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("modal-ts-peer-exit-status", s.tailscale_exit_node_label)
+                .show_chevron(false),
+            Some(tiny_tag_pill(
+                theme,
+                if peer.exit_node {
+                    s.ts_current_exit
+                } else {
+                    s.ts_optional_exit
+                },
+                if peer.exit_node {
+                    Some(t.primary)
+                } else {
+                    None
+                },
+            )),
+        ));
+    }
+
+    if !ipv4.is_empty() {
+        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
+        rows.push(copy_row("modal-ts-peer-ipv4", "IPv4", ipv4));
+    }
+    if !ipv6.is_empty() {
+        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
+        rows.push(copy_row("modal-ts-peer-ipv6", "IPv6", ipv6));
+    }
+    if !peer.dns_name.trim().is_empty() {
+        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
+        rows.push(copy_row(
+            "modal-ts-peer-dns",
+            "MagicDNS",
+            peer.dns_name.trim_end_matches('.').to_string(),
+        ));
+    }
+    if let Some(os) = peer.os.as_deref().filter(|o| !o.trim().is_empty()) {
+        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
+        rows.push(prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("modal-ts-peer-os", "OS")
+                .value_text(os)
+                .show_chevron(false),
+            None,
+        ));
+    }
+    if let Some(last_seen) = peer.last_seen.filter(|&ts| ts > 0) {
+        let ts_str = format_timestamp_datetime(last_seen);
+        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
+        rows.push(prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new(
+                "modal-ts-peer-last-seen",
+                if is_en { "Last Seen" } else { "最近在线" },
+            )
+            .value_text(&ts_str)
+            .show_chevron(false),
+            None,
+        ));
+    }
+    if let Some(expiry) = peer.key_expiry.filter(|&ts| ts > 0) {
+        let exp_str = format_timestamp_datetime(expiry);
+        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
+        rows.push(prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new(
+                "modal-ts-peer-key-exp",
+                if is_en { "Key Expiry" } else { "密钥到期" },
+            )
+            .value_text(&exp_str)
+            .show_chevron(false),
+            None,
+        ));
+    }
+
+    // Ping test row
+    let ping_res = state.tailscale_pings.get(&primary_ip);
+    let ping_val = if let Some(res) = ping_res {
+        if let Some(err) = res.error.as_deref().filter(|e| !e.trim().is_empty()) {
+            err.to_string()
+        } else if res.is_direct {
+            format!("{} {:.0} ms", s.ts_peer_direct, res.latency_ms)
+        } else {
+            let derp = res.derp_region_code.as_deref().unwrap_or("DERP");
+            format!("{} {derp} {:.0} ms", s.ts_peer_relay, res.latency_ms)
+        }
+    } else if is_en {
+        "Click to test".to_string()
+    } else {
+        "点击测速".to_string()
+    };
+    let ping_ip = primary_ip.clone();
+    rows.push(hairline_divider_inset(theme, 18.0, 18.0));
+    rows.push(prism_setting_row(
+        theme,
+        &PrismSettingRowSpec::new("modal-ts-peer-ping-row", s.tailscale_ping_btn)
+            .glyph(HacGlyph::Bolt)
+            .value_text(&ping_val)
+            .show_chevron(true),
+        None,
+        move |st: &mut HacAppState| {
+            if !ping_ip.is_empty() {
+                st.dispatch(AppCommand::TailscalePing {
+                    peer_ip: ping_ip.clone(),
+                    timeout_ms: 4000,
+                });
+            }
+        },
+    ));
+
+    let body = vec![prism_grouped_card(theme, false, rows)];
+    let footer = vec![prism_pill_button(
+        theme,
+        "modal-ts-peer-close",
+        s.close,
+        None,
+        PrismButtonVariant::Primary,
+        PrismButtonSize::Md,
+        false,
+        |st: &mut HacAppState| st.close_modal(),
+    )];
+
+    prism_modal_sheet(
+        theme,
+        "modal-ts-peer-detail",
+        &peer.host_name,
+        None,
+        448.0,
+        Some(540.0),
+        body,
+        footer,
+        layer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. TrafficFilter (420pt Minimum Byte Threshold Modal)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_traffic_filter_modal(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let presets: [(u64, &str, usize, &str); 5] = [
+        (0, s.traffic_filter_unlimited, 1, "0"),
+        (100 * 1024, "100 KB", 0, "100"),
+        (1024 * 1024, "1 MB", 1, "1"),
+        (10 * 1024 * 1024, "10 MB", 1, "10"),
+        (100 * 1024 * 1024, "100 MB", 1, "100"),
+    ];
+
+    let preset_chips = chip_row(
+        presets
+            .iter()
+            .enumerate()
+            .map(|(idx, (bytes, label, unit, edit_str))| {
+                let b = *bytes;
+                let u = *unit;
+                let es = *edit_str;
+                filter_chip(
+                    theme,
+                    format!("modal-tf-preset-{idx}"),
+                    *label,
+                    None,
+                    state.tools.traffic_min_bytes == b,
+                    move |st: &mut HacAppState| {
+                        st.tools.traffic_min_bytes = b;
+                        st.tools.traffic_threshold_unit = u;
+                        st.tools.traffic_threshold_edit.replace_text(es);
+                    },
+                )
+            })
+            .collect(),
+    );
+
+    let body = vec![
+        preset_chips,
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_end()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(labeled_text_input(
+                        theme,
+                        &TextFieldSpec::new("modal-tf-value", s.traffic_filter_min_label)
+                            .placeholder("0")
+                            .mono(),
+                        &state.tools.traffic_threshold_edit,
+                        |st: &mut HacAppState| &mut st.tools.traffic_threshold_edit,
+                    )),
+            )
+            .child(prism_segmented_control(
+                theme,
+                "modal-tf-unit-seg",
+                &[
+                    SegmentOption::new("KB"),
+                    SegmentOption::new("MB"),
+                    SegmentOption::new("GB"),
+                ],
+                state.tools.traffic_threshold_unit.min(2),
+                false,
+                |st: &mut HacAppState, idx| {
+                    st.tools.traffic_threshold_unit = idx;
+                },
+            )),
+    ];
+
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "modal-tf-cancel",
+            s.cancel,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+        prism_pill_button(
+            theme,
+            "modal-tf-apply",
+            s.confirm,
+            Some(HacGlyph::Check),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| {
+                let val = st
+                    .tools
+                    .traffic_threshold_edit
+                    .text
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let mult: f64 = match st.tools.traffic_threshold_unit {
+                    0 => 1024.0,
+                    2 => 1024.0 * 1024.0 * 1024.0,
+                    _ => 1024.0 * 1024.0,
+                };
+                st.tools.traffic_min_bytes = (val * mult) as u64;
+                st.close_modal();
+            },
+        ),
+    ];
+
+    prism_modal_sheet(
+        theme,
+        "modal-traffic-filter",
+        s.traffic_filter_min_label,
+        None,
+        420.0,
+        Some(360.0),
+        body,
+        footer,
+        layer,
+    );
+}

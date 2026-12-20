@@ -1,21 +1,27 @@
-//! Routing screen: 1:1 Electron Prism rebuild tailored for the Tools Split Workspace Detail Stage
-//! (`embedded_subheader`, routing profile `prism_grouped_card`, Apple-style grouped rule rows with
-//! `prism_switch`, semantic outbound pills, SVG priority/edit/delete buttons, Rule Sets manager,
-//! and O(visible) virtualization when >60 rules). Zero Unicode fake icons.
+//! Routing screen: 1:1 Electron `RoutingPage.tsx` rebuild featuring:
+//! - Pure-typography embedded header (suppressing duplicate title when narrow pushed)
+//! - Policy-Mode `配置覆写` button, `规则集管理`, `更新规则集`, conditional `恢复默认` (hidden
+//!   when active routing profile is owned by a full subscription), and primary `+ 新建规则`
+//! - Routing Profile card (`radius: 22`) with `当前订阅绑定` soft-primary pill, unified
+//!   `prism_select` switcher, and circular `Tune` button opening `ManageRoutingProfiles` modal
+//! - Responsive 2-column fluid `radius: 22` rule cards (`>= 840pt` detail pane) with lossless
+//!   `RoutingRuleDraft::from_rule`, `process_path_regexes` summary, Tailscale/`[CHAIN]`/PolicyGroup
+//!   outbound display, `prism_switch`, priority arrows, edit & delete, plus O(visible) virtualization >60.
 
 use std::borrow::Cow;
 use std::rc::Rc;
 
 use hacbox_core_client::RoutingRule;
 use hacbox_ui::{
-    HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismSelectOption,
-    StatusTone, UiStrings, empty_state, hac_icon, hairline_divider_inset, prism_grouped_card,
-    prism_pill_button, prism_select, prism_switch, prism_top_icon_button, tiny_tag_pill,
+    HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, Placement, PrismButtonSize,
+    PrismButtonVariant, PrismSelectOption, StatusTone, UiStrings, empty_state, hac_icon,
+    hairline_divider_inset, prism_grouped_card, prism_pill_button, prism_select, prism_switch,
+    prism_top_icon_button, tiny_tag_pill,
 };
 use rune::{Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
 
 use super::{embedded_subheader, micro_icon_button};
-use crate::app_state::{ConfirmDialogState, HacAppState, RoutingRuleDraft};
+use crate::app_state::{ConfirmDialogState, HacAppState, OverridesDraft, RoutingRuleDraft};
 use crate::commands::AppCommand;
 
 fn active_routing_profile_id(state: &HacAppState) -> String {
@@ -29,12 +35,26 @@ fn active_routing_profile_id(state: &HacAppState) -> String {
         .to_string()
 }
 
-fn outbound_display<'a>(outbound: &'a str, s: &'static UiStrings) -> (&'a str, StatusTone) {
-    match outbound.trim().to_ascii_uppercase().as_str() {
-        "DIRECT" => (s.outbound_direct, StatusTone::Success),
-        "PROXY" => (s.outbound_proxy, StatusTone::Accent),
-        "BLOCK" | "REJECT" => (s.outbound_block, StatusTone::Danger),
-        _ => (outbound, StatusTone::Info),
+fn outbound_display(
+    state: &HacAppState,
+    outbound: &str,
+    s: &'static UiStrings,
+) -> (String, StatusTone) {
+    let trimmed = outbound.trim();
+    match trimmed.to_ascii_uppercase().as_str() {
+        "DIRECT" => (s.outbound_direct.to_string(), StatusTone::Success),
+        "PROXY" => (s.outbound_proxy.to_string(), StatusTone::Accent),
+        "BLOCK" | "REJECT" => (s.outbound_block.to_string(), StatusTone::Danger),
+        "TAILSCALE" => ("Tailscale".to_string(), StatusTone::Info),
+        _ => {
+            if let Some(id_str) = trimmed.strip_prefix("node:")
+                && let Ok(pid) = id_str.parse::<i64>()
+                && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
+            {
+                return (format!("[CHAIN] {}", p.name), StatusTone::Accent);
+            }
+            (trimmed.to_string(), StatusTone::Info)
+        }
     }
 }
 
@@ -69,32 +89,15 @@ fn summarize_rule_matchers(r: &RoutingRule) -> String {
     push_part("port", &r.ports);
     push_part("proc", &r.process_names);
     push_part("path", &r.process_paths);
+    push_part("regex", &r.process_path_regexes);
     if !r.network.trim().is_empty() {
-        parts.push(format!("net: {}", r.network.trim()));
+        parts.push(format!("net: {}", r.network.trim().to_ascii_uppercase()));
     }
 
     if parts.is_empty() {
         "*".to_string()
     } else {
         parts.join(" · ")
-    }
-}
-
-fn rule_to_draft(r: &RoutingRule) -> RoutingRuleDraft {
-    RoutingRuleDraft {
-        id: r.id,
-        name: r.name.clone(),
-        enabled: r.enabled,
-        outbound: r.outbound.clone(),
-        domains: r.domains.clone(),
-        domain_suffixes: r.domain_suffixes.clone(),
-        domain_keywords: r.domain_keywords.clone(),
-        ip_cidrs: r.ip_cidrs.clone(),
-        rule_sets: r.rule_sets.clone(),
-        ports: r.ports.clone(),
-        process_names: r.process_names.clone(),
-        process_paths: r.process_paths.clone(),
-        profile_id: r.profile_id.clone().unwrap_or_default(),
     }
 }
 
@@ -119,7 +122,8 @@ fn dispatch_swap_rules(
     }
 }
 
-fn build_rule_row(
+fn build_rule_card(
+    state: &HacAppState,
     rules: &[RoutingRule],
     idx: usize,
     theme: &HacTheme,
@@ -131,7 +135,7 @@ fn build_rule_row(
     let enabled = rule.enabled;
     let display_name = s.preset_rule_name(&rule.name).to_string();
     let matcher_summary = summarize_rule_matchers(rule);
-    let (out_label, out_tone) = outbound_display(&rule.outbound, s);
+    let (out_label, out_tone) = outbound_display(state, &rule.outbound, s);
 
     let toggle = prism_switch(
         theme,
@@ -151,49 +155,39 @@ fn build_rule_row(
     let next_rule = rules.get(idx + 1).cloned();
     let cur_for_up = rule.clone();
     let cur_for_down = rule.clone();
-    let draft_for_edit = rule_to_draft(rule);
+    let draft_for_edit = RoutingRuleDraft::from_rule(rule);
     let del_desc = display_name.clone();
 
-    let copy = col()
+    let header_left = row()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .gap(3.0)
+        .center_y()
+        .gap(8.0)
         .child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(display_name)
-                        .font(if enabled {
-                            theme.ty.row_title_medium
-                        } else {
-                            theme.ty.row_title
-                        })
-                        .color(if enabled { t.text } else { t.text_faint })
-                        .single_line(),
-                )
-                .child(tiny_tag_pill(
-                    theme,
-                    out_label,
-                    Some(out_tone.accent_color(theme)),
-                )),
+            text(display_name)
+                .font(if enabled {
+                    theme.ty.row_title_medium
+                } else {
+                    theme.ty.row_title
+                })
+                .color(if enabled { t.text } else { t.text_faint })
+                .truncate(),
         )
-        .child(
-            text(matcher_summary)
-                .font(theme.ty.mono_sm)
-                .color(if enabled { t.text_muted } else { t.text_faint })
-                .single_line(),
-        );
+        .child(tiny_tag_pill(
+            theme,
+            out_label,
+            Some(out_tone.accent_color(theme)),
+        ));
 
     let actions = row()
         .center_y()
-        .gap(2.0)
+        .gap(4.0)
         .child(micro_icon_button(
             theme,
             format!("rule-up-{rid}"),
             HacGlyph::ArrowUp,
-            s.back,
+            s.chain_move_up,
             false,
             prev_rule.is_none(),
             move |st: &mut HacAppState| {
@@ -206,7 +200,7 @@ fn build_rule_row(
             theme,
             format!("rule-down-{rid}"),
             HacGlyph::ArrowDown,
-            s.sort_default,
+            s.chain_move_down,
             false,
             next_rule.is_none(),
             move |st: &mut HacAppState| {
@@ -242,7 +236,72 @@ fn build_rule_row(
                     on_confirm: AppCommand::DeleteRoutingRule(rid),
                 });
             },
-        ));
+        ))
+        .child(el().pl(2.0).child(toggle));
+
+    let mut card = col()
+        .key(format!("routing-rule-card-{rid}"))
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(8.0)
+        .radius(22.0)
+        .continuous_corners()
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(header_left)
+                .child(actions),
+        )
+        .child(
+            text(matcher_summary)
+                .font(theme.ty.mono_sm)
+                .color(if enabled { t.text_muted } else { t.text_faint })
+                .truncate(),
+        );
+
+    if !enabled {
+        card = card.opacity(0.62);
+    }
+    card
+}
+
+fn build_virtual_rule_row(
+    state: &HacAppState,
+    rules: &[RoutingRule],
+    idx: usize,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+) -> El {
+    let t = &theme.tokens;
+    let rule = &rules[idx];
+    let rid = rule.id;
+    let enabled = rule.enabled;
+    let display_name = s.preset_rule_name(&rule.name).to_string();
+    let matcher_summary = summarize_rule_matchers(rule);
+    let (out_label, out_tone) = outbound_display(state, &rule.outbound, s);
+
+    let toggle = prism_switch(
+        theme,
+        format!("rule-toggle-{rid}"),
+        display_name.clone(),
+        enabled,
+        false,
+        move |st: &mut HacAppState| {
+            st.dispatch(AppCommand::ToggleRoutingRule {
+                rule_id: rid,
+                enabled: !enabled,
+            });
+        },
+    );
+
+    let draft_for_edit = RoutingRuleDraft::from_rule(rule);
+    let del_desc = display_name.clone();
 
     row()
         .key(format!("routing-rule-row-{rid}"))
@@ -255,8 +314,72 @@ fn build_rule_row(
         .justify_between()
         .hover_fill(t.hover)
         .child(toggle)
-        .child(copy)
-        .child(actions)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(display_name)
+                                .font(if enabled {
+                                    theme.ty.row_title_medium
+                                } else {
+                                    theme.ty.row_title
+                                })
+                                .color(if enabled { t.text } else { t.text_faint })
+                                .truncate(),
+                        )
+                        .child(tiny_tag_pill(
+                            theme,
+                            out_label,
+                            Some(out_tone.accent_color(theme)),
+                        )),
+                )
+                .child(
+                    text(matcher_summary)
+                        .font(theme.ty.mono_sm)
+                        .color(if enabled { t.text_muted } else { t.text_faint })
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(2.0)
+                .child(micro_icon_button(
+                    theme,
+                    format!("rule-edit-{rid}"),
+                    HacGlyph::Edit,
+                    s.edit,
+                    false,
+                    false,
+                    move |st: &mut HacAppState| {
+                        st.open_routing_rule_editor(draft_for_edit.clone());
+                    },
+                ))
+                .child(micro_icon_button(
+                    theme,
+                    format!("rule-del-{rid}"),
+                    HacGlyph::Delete,
+                    s.delete,
+                    true,
+                    false,
+                    move |st: &mut HacAppState| {
+                        st.open_confirm(ConfirmDialogState {
+                            title: s.delete.to_string(),
+                            description: del_desc.clone(),
+                            confirm_label: s.delete.to_string(),
+                            destructive: true,
+                            on_confirm: AppCommand::DeleteRoutingRule(rid),
+                        });
+                    },
+                )),
+        )
 }
 
 pub fn view_routing(
@@ -268,6 +391,21 @@ pub fn view_routing(
 ) -> El {
     let t = &theme.tokens;
     let active_pid = active_routing_profile_id(state);
+    let policy_mode = state.settings.policy_groups_enabled.unwrap_or(false);
+
+    let active_rp_is_sub_owned = state
+        .routing_profiles
+        .iter()
+        .find(|p| p.id == active_pid)
+        .and_then(|p| p.origin_group_id)
+        .is_some_and(|gid| gid > 0);
+
+    let is_bound_to_active_sub = state
+        .groups
+        .iter()
+        .find(|g| g.id == state.settings.selected_group_id)
+        .and_then(|g| g.routing_profile_id.as_deref())
+        .is_some_and(|rp_id| rp_id.trim() == active_pid);
 
     let mut filtered_rules: Vec<RoutingRule> = state
         .rules
@@ -302,70 +440,109 @@ pub fn view_routing(
     let pid_for_add = active_pid.clone();
     let pid_for_reset = active_pid.clone();
 
-    let header = embedded_subheader(
+    let mut header_actions = Vec::new();
+    if policy_mode {
+        header_actions.push(prism_pill_button(
+            theme,
+            "routing-open-overrides",
+            s.profile_overrides_btn,
+            Some(HacGlyph::Tune),
+            PrismButtonVariant::Secondary,
+            PrismButtonSize::Sm,
+            false,
+            |st: &mut HacAppState| {
+                let raw = st.settings.override_json.clone().unwrap_or_default();
+                st.open_overrides_editor(OverridesDraft::from_raw_json(&raw));
+            },
+        ));
+    }
+    header_actions.push(prism_pill_button(
         theme,
-        s.rules_title,
-        Some(&subtitle),
-        vec![
-            prism_pill_button(
-                theme,
-                "routing-open-rulesets",
-                rulesets_btn_label,
-                Some(HacGlyph::RuleSets),
-                PrismButtonVariant::Secondary,
-                PrismButtonSize::Sm,
-                false,
-                |st: &mut HacAppState| st.open_rule_sets_dialog(),
-            ),
-            prism_top_icon_button(
-                theme,
-                "routing-update-rulesets",
-                HacGlyph::Sync,
-                s.update_rulesets,
-                false,
-                false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::UpdateAllRuleSets),
-            ),
-            prism_top_icon_button(
-                theme,
-                "routing-reset-defaults",
-                HacGlyph::Reset,
-                s.reset_defaults,
-                false,
-                false,
-                move |st: &mut HacAppState| {
-                    st.open_confirm(ConfirmDialogState {
-                        title: s.reset_defaults.to_string(),
-                        description: s.rules_title.to_string(),
-                        confirm_label: s.confirm.to_string(),
-                        destructive: true,
-                        on_confirm: AppCommand::ResetDefaultRules {
-                            profile_id: pid_for_reset.clone(),
-                        },
-                    });
-                },
-            ),
-            prism_pill_button(
-                theme,
-                "routing-add-rule",
-                s.add_rule,
-                Some(HacGlyph::Add),
-                PrismButtonVariant::Primary,
-                PrismButtonSize::Sm,
-                false,
-                move |st: &mut HacAppState| {
-                    st.open_routing_rule_editor(RoutingRuleDraft {
-                        enabled: true,
-                        outbound: "PROXY".to_string(),
-                        profile_id: pid_for_add.clone(),
-                        ..Default::default()
-                    });
-                },
-            ),
-        ],
-    );
+        "routing-open-rulesets",
+        rulesets_btn_label,
+        Some(HacGlyph::RuleSets),
+        PrismButtonVariant::Secondary,
+        PrismButtonSize::Sm,
+        false,
+        |st: &mut HacAppState| st.open_rule_sets_dialog(),
+    ));
+    header_actions.push(prism_top_icon_button(
+        theme,
+        "routing-update-rulesets",
+        HacGlyph::Sync,
+        s.update_rulesets,
+        false,
+        false,
+        |st: &mut HacAppState| st.dispatch(AppCommand::UpdateAllRuleSets),
+    ));
+    if !active_rp_is_sub_owned {
+        header_actions.push(prism_top_icon_button(
+            theme,
+            "routing-reset-defaults",
+            HacGlyph::Reset,
+            s.reset_defaults,
+            false,
+            false,
+            move |st: &mut HacAppState| {
+                st.open_confirm(ConfirmDialogState {
+                    title: s.reset_defaults.to_string(),
+                    description: s.rules_title.to_string(),
+                    confirm_label: s.confirm.to_string(),
+                    destructive: true,
+                    on_confirm: AppCommand::ResetDefaultRules {
+                        profile_id: pid_for_reset.clone(),
+                    },
+                });
+            },
+        ));
+    }
+    header_actions.push(prism_pill_button(
+        theme,
+        "routing-add-rule",
+        s.add_rule,
+        Some(HacGlyph::Add),
+        PrismButtonVariant::Primary,
+        PrismButtonSize::Sm,
+        false,
+        move |st: &mut HacAppState| {
+            st.open_routing_rule_editor(RoutingRuleDraft {
+                enabled: true,
+                outbound: "PROXY".to_string(),
+                profile_id: pid_for_add.clone(),
+                ..Default::default()
+            });
+        },
+    ));
 
-    // Routing profile selector card (1:1 Electron `RoutingPage` card w/ unified `prism_select`)
+    let vp_w = cx.window_width();
+    let is_narrow_pushed =
+        state.stage_width(vp_w) < PRISM_TOOLS_SPLIT_BREAKPOINT && state.tools_narrow_pushed;
+
+    let header = if is_narrow_pushed {
+        row()
+            .w_full()
+            .flex_wrap()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(subtitle.clone())
+                    .font(theme.ty.caption)
+                    .color(t.text_muted)
+                    .single_line(),
+            )
+            .child(
+                row()
+                    .center_y()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .children(header_actions),
+            )
+    } else {
+        embedded_subheader(theme, s.rules_title, Some(&subtitle), header_actions)
+    };
+
+    // Routing profile bar (`radius: 22`) with bound badge + `prism_select` + `Tune` Manage Profiles
     let mut profile_options: Vec<PrismSelectOption> = if state.routing_profiles.is_empty() {
         vec![PrismSelectOption::new("default", s.routing_profile_default)]
     } else {
@@ -390,7 +567,7 @@ pub fn view_routing(
         );
     }
 
-    let profile_select = el().w(210.0).child(prism_select(
+    let profile_select = el().w(200.0).child(prism_select(
         theme,
         "routing-profile-select",
         s.routing_profile_label,
@@ -407,61 +584,79 @@ pub fn view_routing(
         layer,
     ));
 
-    let profile_card = prism_grouped_card(
+    let manage_profiles_btn = prism_top_icon_button(
         theme,
+        "routing-manage-profiles",
+        HacGlyph::Tune,
+        s.routing_manage_profiles,
         false,
-        vec![
-            row()
-                .w_full()
-                .flex_wrap()
-                .px(18.0)
-                .py(12.0)
-                .center_y()
-                .justify_between()
-                .gap(10.0)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(10.0)
-                        .child(
-                            el().size(30.0, 30.0)
-                                .radius(9.0)
-                                .continuous_corners()
-                                .fill(t.primary_soft)
-                                .center()
-                                .child(hac_icon(HacGlyph::Route, 16.0, t.primary, false)),
-                        )
-                        .child(
-                            text(s.routing_profile_label)
-                                .font(theme.ty.row_title_medium)
-                                .color(t.text)
-                                .single_line(),
-                        ),
-                )
-                .child(profile_select),
-        ],
+        false,
+        |st: &mut HacAppState| st.open_routing_profiles_manager(),
     );
 
+    let mut profile_left = row()
+        .center_y()
+        .flex_wrap()
+        .gap(8.0)
+        .child(hac_icon(HacGlyph::Route, 17.0, t.primary, false))
+        .child(
+            text(s.routing_profile_label)
+                .font(theme.ty.row_title_medium)
+                .color(t.text)
+                .single_line(),
+        );
+    if is_bound_to_active_sub {
+        profile_left = profile_left.child(tiny_tag_pill(
+            theme,
+            s.routing_bound_sub_badge,
+            Some(t.primary),
+        ));
+    }
+
+    let profile_card = row()
+        .w_full()
+        .flex_wrap()
+        .px(18.0)
+        .py(12.0)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .radius(22.0)
+        .continuous_corners()
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(profile_left)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(profile_select)
+                .child(manage_profiles_btn),
+        );
+
+    let detail_w = state.detail_pane_width(vp_w);
     let body = if filtered_rules.is_empty() {
         let pid_empty = active_pid;
         empty_state(
             theme,
             s.rules_title,
             &subtitle,
-            Some(prism_pill_button(
-                theme,
-                "routing-empty-reset",
-                s.reset_defaults,
-                Some(HacGlyph::Reset),
-                PrismButtonVariant::Primary,
-                PrismButtonSize::Md,
-                false,
-                move |st: &mut HacAppState| {
-                    st.dispatch(AppCommand::ResetDefaultRules {
-                        profile_id: pid_empty.clone(),
-                    });
-                },
-            )),
+            (!active_rp_is_sub_owned).then(|| {
+                prism_pill_button(
+                    theme,
+                    "routing-empty-reset",
+                    s.reset_defaults,
+                    Some(HacGlyph::Reset),
+                    PrismButtonVariant::Primary,
+                    PrismButtonSize::Md,
+                    false,
+                    move |st: &mut HacAppState| {
+                        st.dispatch(AppCommand::ResetDefaultRules {
+                            profile_id: pid_empty.clone(),
+                        });
+                    },
+                )
+            }),
         )
     } else if filtered_rules.len() > 60 {
         let count = filtered_rules.len();
@@ -490,11 +685,17 @@ pub fn view_routing(
                             let id = keys_rc.get(i).map(|r| r.id).unwrap_or(i as i64);
                             Cow::Owned(format!("vrule-{id}"))
                         },
-                        move |_st: &HacAppState, i: usize| {
+                        move |st: &HacAppState, i: usize| {
                             if i < build_rc.len() {
                                 col()
                                     .w_full()
-                                    .child(build_rule_row(&build_rc, i, &theme_owned, s))
+                                    .child(build_virtual_rule_row(
+                                        st,
+                                        &build_rc,
+                                        i,
+                                        &theme_owned,
+                                        s,
+                                    ))
                                     .child(hairline_divider_inset(&theme_owned, 16.0, 16.0))
                             } else {
                                 el().h(58.0)
@@ -504,14 +705,39 @@ pub fn view_routing(
             );
         prism_grouped_card(theme, false, vec![list])
     } else {
-        let mut children = Vec::with_capacity(filtered_rules.len() * 2);
-        for idx in 0..filtered_rules.len() {
-            if idx > 0 {
-                children.push(hairline_divider_inset(theme, 16.0, 16.0));
+        let two_cols = detail_w >= 840.0 && filtered_rules.len() > 1;
+        let cards: Vec<El> = (0..filtered_rules.len())
+            .map(|idx| build_rule_card(state, &filtered_rules, idx, theme, s))
+            .collect();
+
+        if two_cols {
+            let mut rows = Vec::new();
+            let mut iter = cards.into_iter();
+            while let Some(first) = iter.next() {
+                if let Some(second) = iter.next() {
+                    rows.push(
+                        row()
+                            .w_full()
+                            .gap(12.0)
+                            .items_start()
+                            .child(el().grow(1.0).shrink().min_w(0.0).child(first))
+                            .child(el().grow(1.0).shrink().min_w(0.0).child(second)),
+                    );
+                } else {
+                    rows.push(
+                        row()
+                            .w_full()
+                            .gap(12.0)
+                            .items_start()
+                            .child(el().grow(1.0).shrink().min_w(0.0).child(first))
+                            .child(el().grow(1.0).shrink().min_w(0.0)),
+                    );
+                }
             }
-            children.push(build_rule_row(&filtered_rules, idx, theme, s));
+            col().w_full().gap(12.0).children(rows)
+        } else {
+            col().w_full().gap(12.0).children(cards)
         }
-        prism_grouped_card(theme, false, children)
     };
 
     col()

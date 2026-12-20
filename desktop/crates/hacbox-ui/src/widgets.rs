@@ -198,6 +198,79 @@ pub fn prism_grouped_card(theme: &HacTheme, padded: bool, children: Vec<El>) -> 
     card.children(children)
 }
 
+/// Level-2 borderless inset subcard nestled inside a [`prism_grouped_card`] beneath a detached
+/// toggle row (1:1 Electron `SettingsPage.tsx` & `ExternalController.tsx`: `t.block`, `radius: 16`,
+/// zero colored borders).
+pub fn prism_inset_subcard(theme: &HacTheme, children: Vec<El>) -> El {
+    let t = &theme.tokens;
+    el().w_full().px(12.0).pb(12.0).pt(2.0).child(
+        col()
+            .w_full()
+            .radius(16.0)
+            .continuous_corners()
+            .clip_rounded(16.0)
+            .fill(t.block)
+            .children(children),
+    )
+}
+
+/// Convenience Level-2 [`prism_inset_subcard`] that automatically interleaves `18pt`-indented
+/// hairline dividers between rows.
+pub fn prism_inset_subcard_rows(theme: &HacTheme, rows: Vec<El>) -> El {
+    let mut interleaved = Vec::with_capacity(rows.len().saturating_mul(2));
+    for (idx, row_el) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            interleaved.push(hairline_divider_inset(theme, 18.0, 18.0));
+        }
+        interleaved.push(row_el);
+    }
+    prism_inset_subcard(theme, interleaved)
+}
+
+/// Borderless Apple/Electron `PrismCheckbox` (`20 × 20pt`, continuous `6pt` squircle, primary fill
+/// + crisp white `HacGlyph::Check` when checked; zero colored borders on tinted surfaces).
+pub fn prism_checkbox<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    checked: bool,
+    disabled: bool,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let t = &theme.tokens;
+    let mut box_el = el()
+        .key(key.into())
+        .role("checkbox")
+        .label(label.into())
+        .checked(checked)
+        .size(20.0, 20.0)
+        .radius(6.5)
+        .continuous_corners()
+        .center();
+
+    if checked {
+        box_el = box_el
+            .fill(if disabled {
+                t.primary.alpha(0.45)
+            } else {
+                t.primary
+            })
+            .child(hac_icon(HacGlyph::Check, 12.0, t.on_primary, false));
+    } else {
+        box_el = box_el.fill(t.card).border(1.4, t.text_faint.alpha(0.45));
+    }
+
+    if disabled {
+        box_el.disabled(true).opacity(0.5)
+    } else {
+        box_el
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_brightness(if checked { 0.92 } else { 0.97 })
+            .on_press(on_press)
+    }
+}
+
 /// Muted group label positioned above a [`prism_grouped_card`] (`PrismGroupLabel`).
 pub fn prism_group_label(theme: &HacTheme, label: impl Into<String>) -> El {
     el().w_full().px(14.0).pt(4.0).pb(6.0).child(
@@ -405,6 +478,7 @@ pub struct PrismSettingRowSpec<'a> {
     pub show_chevron: bool,
     pub selected: bool,
     pub inset: bool,
+    pub detached: bool,
     pub destructive: bool,
 }
 
@@ -419,6 +493,7 @@ impl<'a> PrismSettingRowSpec<'a> {
             show_chevron: true,
             selected: false,
             inset: false,
+            detached: false,
             destructive: false,
         }
     }
@@ -453,6 +528,12 @@ impl<'a> PrismSettingRowSpec<'a> {
         self
     }
 
+    /// Detached compact header geometry used above an open Level-2 [`prism_inset_subcard`].
+    pub const fn detached(mut self, detached: bool) -> Self {
+        self.detached = detached;
+        self
+    }
+
     pub const fn destructive(mut self, destructive: bool) -> Self {
         self.destructive = destructive;
         self
@@ -467,7 +548,9 @@ fn build_setting_row_shell(
 ) -> El {
     let t = &theme.tokens;
     let has_sub = spec.subtitle.is_some_and(|s| !s.trim().is_empty());
-    let (min_h, px, py, radius) = if spec.inset {
+    let (min_h, px, py, radius) = if spec.detached {
+        (46.0, 12.0, 8.0, 14.0)
+    } else if spec.inset {
         (44.0, 13.0, 8.0, 16.0)
     } else {
         (if has_sub { 58.0 } else { 54.0 }, 18.0, 10.0, 0.0)
@@ -583,7 +666,7 @@ pub fn prism_setting_row<M>(
     } else {
         Color::srgb(0x1C1C1E).alpha(0.028)
     };
-    build_setting_row_shell(theme, spec, true, trailing)
+    let row_el = build_setting_row_shell(theme, spec, true, trailing)
         .role("button")
         .label(spec.title.to_owned())
         .a11y_selected(spec.selected)
@@ -591,7 +674,12 @@ pub fn prism_setting_row<M>(
         .cursor(Cursor::Pointer)
         .hover_fill(hover)
         .press_fill(t.pressed)
-        .on_press(on_press)
+        .on_press(on_press);
+    if spec.detached {
+        el().w_full().px(6.0).py(4.0).child(row_el)
+    } else {
+        row_el
+    }
 }
 
 /// Non-interactive `PrismSettingRow` (for rows whose trailing control owns interaction, or info rows).
@@ -600,7 +688,12 @@ pub fn prism_setting_row_static(
     spec: &PrismSettingRowSpec<'_>,
     trailing: Option<El>,
 ) -> El {
-    build_setting_row_shell(theme, spec, false, trailing)
+    let row_el = build_setting_row_shell(theme, spec, false, trailing);
+    if spec.detached {
+        el().w_full().px(6.0).py(4.0).child(row_el)
+    } else {
+        row_el
+    }
 }
 
 /// Authentic Electron/Apple `PrismSwitch` (`48 × 28pt` capsule track, `22 × 22pt` elevated white
@@ -673,6 +766,24 @@ pub fn prism_switch_row<M>(
     disabled: bool,
     on_toggle: impl IntoPressHandler<M> + Clone,
 ) -> El {
+    prism_switch_row_detached(
+        theme, key, glyph, title, subtitle, checked, disabled, false, on_toggle,
+    )
+}
+
+/// Full Electron `PrismSwitchRow` with explicit `detached` geometry for Level-2 inset headers.
+#[allow(clippy::too_many_arguments)]
+pub fn prism_switch_row_detached<M>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    glyph: Option<HacGlyph>,
+    title: impl Into<String>,
+    subtitle: Option<&str>,
+    checked: bool,
+    disabled: bool,
+    detached: bool,
+    on_toggle: impl IntoPressHandler<M> + Clone,
+) -> El {
     let key_str = key.into();
     let title_str = title.into();
     let switch = prism_switch(
@@ -683,7 +794,9 @@ pub fn prism_switch_row<M>(
         disabled,
         on_toggle.clone(),
     );
-    let mut spec = PrismSettingRowSpec::new(&key_str, &title_str).show_chevron(false);
+    let mut spec = PrismSettingRowSpec::new(&key_str, &title_str)
+        .show_chevron(false)
+        .detached(detached);
     if let Some(g) = glyph {
         spec = spec.glyph(g);
     }
@@ -1030,23 +1143,34 @@ pub fn prism_pill_button<M>(
     }
 }
 
-/// Option descriptor for [`prism_segmented_control`].
+/// Option descriptor for [`prism_segmented_control`] and [`prism_segmented_control_inset`].
 #[derive(Clone, Copy, Debug)]
 pub struct SegmentOption<'a> {
     pub label: &'a str,
     pub glyph: Option<HacGlyph>,
+    pub tooltip: Option<&'a str>,
 }
 
 impl<'a> SegmentOption<'a> {
     pub const fn new(label: &'a str) -> Self {
-        Self { label, glyph: None }
+        Self {
+            label,
+            glyph: None,
+            tooltip: None,
+        }
     }
 
     pub const fn with_glyph(label: &'a str, glyph: HacGlyph) -> Self {
         Self {
             label,
             glyph: Some(glyph),
+            tooltip: None,
         }
+    }
+
+    pub const fn with_tooltip(mut self, tooltip: &'a str) -> Self {
+        self.tooltip = Some(tooltip);
+        self
     }
 }
 
@@ -1059,6 +1183,31 @@ pub fn prism_segmented_control<S: 'static>(
     options: &[SegmentOption<'_>],
     selected: usize,
     full_width: bool,
+    on_select: impl Fn(&mut S, usize) + Clone + 'static,
+) -> El {
+    build_prism_segmented_control(theme, key, options, selected, full_width, false, on_select)
+}
+
+/// Variant of [`prism_segmented_control`] using `--hb-inset` as its track fill so it maintains
+/// crisp surface contrast when placed inside a `--hb-block` Level-2 [`prism_inset_subcard`].
+pub fn prism_segmented_control_inset<S: 'static>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    options: &[SegmentOption<'_>],
+    selected: usize,
+    full_width: bool,
+    on_select: impl Fn(&mut S, usize) + Clone + 'static,
+) -> El {
+    build_prism_segmented_control(theme, key, options, selected, full_width, true, on_select)
+}
+
+fn build_prism_segmented_control<S: 'static>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    options: &[SegmentOption<'_>],
+    selected: usize,
+    full_width: bool,
+    inset_track: bool,
     on_select: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
     let t = &theme.tokens;
@@ -1086,7 +1235,7 @@ pub fn prism_segmented_control<S: 'static>(
         .padding(3.0)
         .radius(15.0)
         .continuous_corners()
-        .fill(t.block)
+        .fill(if inset_track { t.inset } else { t.block })
         .child(thumb);
 
     if full_width {
@@ -1115,6 +1264,10 @@ pub fn prism_segmented_control<S: 'static>(
             .continuous_corners()
             .fill(Color::TRANSPARENT)
             .on_press(move |s: &mut S| cb(s, idx));
+
+        if let Some(tip) = opt.tooltip.filter(|s| !s.trim().is_empty()) {
+            seg = seg.help(tip.to_owned());
+        }
 
         if !active {
             seg = seg.hover_fill(t.hover);

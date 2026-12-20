@@ -4,7 +4,9 @@
 //!   hairlines, smooth Bezier curves + vertical linear gradient fills, 100% `CpuFirst::Only` safe).
 //! - Byte-formatted `BarChart` wrappers for daily/app/domain/node traffic rankings.
 
-use rune::{Color, El, LineCap, Path, Shape, ShapeGradient, canvas_with, col, el, row, text};
+use rune::{
+    Color, Cursor, El, LineCap, Path, Shape, ShapeGradient, canvas_with, col, el, row, text,
+};
 use rune_kit::BarChart;
 
 use crate::format::{format_bytes, format_bytes_f64};
@@ -298,4 +300,175 @@ pub fn traffic_split_bar(
         );
 
     col().w_full().gap(6.0).child(bar).child(meta)
+}
+
+/// One stacked bucket entry for [`traffic_stacked_bar_chart`] (`TrafficStatsPage`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficStackedBarEntry {
+    pub label: String,
+    pub proxy_bytes: u64,
+    pub direct_bytes: u64,
+    pub show_axis_label: bool,
+}
+
+impl TrafficStackedBarEntry {
+    pub fn new(
+        label: impl Into<String>,
+        proxy_bytes: u64,
+        direct_bytes: u64,
+        show_axis_label: bool,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            proxy_bytes,
+            direct_bytes,
+            show_axis_label,
+        }
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.proxy_bytes.saturating_add(self.direct_bytes)
+    }
+}
+
+/// Configuration for [`traffic_stacked_bar_chart`].
+pub struct TrafficStackedBarChartSpec<'a> {
+    pub key: &'a str,
+    pub entries: &'a [TrafficStackedBarEntry],
+    pub show_proxy: bool,
+    pub show_direct: bool,
+    pub selected: Option<usize>,
+    pub height: f32,
+}
+
+/// 1:1 Electron `TrafficStatsPage` stacked Proxy + Direct rounded capsule bar chart
+/// (`100% CpuFirst::Only` pure layout capsules, clickable bucket inspection, zero GPU shaders).
+pub fn traffic_stacked_bar_chart<S: 'static>(
+    theme: &HacTheme,
+    spec: &TrafficStackedBarChartSpec<'_>,
+    on_select: impl Fn(&mut S, Option<usize>) + Clone + 'static,
+) -> El {
+    let t = &theme.tokens;
+    let bar_area_h = spec.height.max(88.0);
+    let max_total = spec
+        .entries
+        .iter()
+        .map(|e| {
+            let p = if spec.show_proxy { e.proxy_bytes } else { 0 };
+            let d = if spec.show_direct { e.direct_bytes } else { 0 };
+            p.saturating_add(d)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(1);
+
+    let bar_gap = if spec.entries.len() > 20 { 4.0 } else { 8.0 };
+    let bar_max_w = if spec.entries.len() > 20 {
+        12.0
+    } else if spec.entries.len() > 10 {
+        18.0
+    } else {
+        28.0
+    };
+
+    let mut cols_row = row().key(spec.key).w_full().gap(bar_gap).items_end();
+
+    for (idx, entry) in spec.entries.iter().enumerate() {
+        let p_bytes = if spec.show_proxy {
+            entry.proxy_bytes
+        } else {
+            0
+        };
+        let d_bytes = if spec.show_direct {
+            entry.direct_bytes
+        } else {
+            0
+        };
+        let total = p_bytes.saturating_add(d_bytes);
+        let is_selected = spec.selected == Some(idx);
+        let dimmed = spec.selected.is_some() && !is_selected;
+        let cb = on_select.clone();
+
+        let capsule = if total == 0 {
+            el().w_full()
+                .max_w(bar_max_w)
+                .h(3.0)
+                .radius(1.5)
+                .fill(t.inset)
+        } else {
+            let total_h =
+                ((total as f64 / max_total as f64) as f32 * bar_area_h).clamp(6.0, bar_area_h);
+            let proxy_h = if p_bytes > 0 {
+                let raw = (p_bytes as f64 / total as f64) as f32 * total_h;
+                if d_bytes > 0 {
+                    raw.clamp(3.0, (total_h - 3.0).max(3.0))
+                } else {
+                    total_h
+                }
+            } else {
+                0.0
+            };
+            let direct_h = (total_h - proxy_h).max(0.0);
+
+            let mut stack = col()
+                .w_full()
+                .max_w(bar_max_w)
+                .h(total_h)
+                .radius(5.0)
+                .continuous_corners()
+                .clip_rounded(5.0);
+            if direct_h > 0.5 {
+                stack = stack.child(el().w_full().h(direct_h).fill(t.chart_direct));
+            }
+            if proxy_h > 0.5 {
+                stack = stack.child(el().w_full().h(proxy_h).fill(t.primary));
+            }
+            stack
+        };
+
+        let axis_label = if entry.show_axis_label {
+            entry.label.as_str()
+        } else {
+            ""
+        };
+
+        let tip = format!("{} · {}", entry.label, format_bytes(total));
+        let mut bucket = col()
+            .key(format!("{}-b-{idx}", spec.key))
+            .role("button")
+            .label(tip.clone())
+            .help(tip)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .items_center()
+            .gap(6.0)
+            .on_press(move |st: &mut S| {
+                let next = if is_selected { None } else { Some(idx) };
+                cb(st, next);
+            })
+            .child(
+                col()
+                    .w_full()
+                    .h(bar_area_h)
+                    .justify_end()
+                    .items_center()
+                    .child(capsule),
+            )
+            .child(
+                text(axis_label.to_owned())
+                    .font(theme.ty.micro)
+                    .color(if is_selected { t.primary } else { t.text_faint })
+                    .single_line(),
+            );
+
+        if dimmed {
+            bucket = bucket.opacity(0.42);
+        }
+        cols_row = cols_row.child(bucket);
+    }
+
+    cols_row
 }

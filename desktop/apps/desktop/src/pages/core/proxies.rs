@@ -22,7 +22,7 @@ use hacbox_ui::{
     infer_country_code_from_node_name, prism_pill_button, prism_popover_menu, prism_select,
     prism_toolbar, protocol_short_tag, search_pill, status_dot,
 };
-use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, spacer, text};
 
 use crate::app_state::{
     ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, NodeEditorDraft,
@@ -541,6 +541,7 @@ fn mount_open_node_menu(
                             .chain_hops
                             .clone()
                             .unwrap_or_default(),
+                        ..Default::default()
                     });
                 } else {
                     st.open_node_editor(NodeEditorDraft::from_profile(&profile_for_edit));
@@ -702,8 +703,8 @@ pub fn view_proxies(
                         PrismButtonVariant::Secondary,
                         PrismButtonSize::Md,
                         false,
-                        move |st: &mut HacAppState, tx: &mut Tx| {
-                            st.read_qr_clipboard(tx, filter_gid.max(0));
+                        move |st: &mut HacAppState| {
+                            st.open_qr_import(filter_gid.max(0));
                         },
                     ))
                     .child(prism_pill_button(

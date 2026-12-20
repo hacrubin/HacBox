@@ -18,8 +18,9 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 # Pinned to anomalyco/opencode v2.6.4 verified rev.
 # Lean feature set: enables pure-vector `svg` + `icons` (pure-Rust `rune-svg` for HacGlyph,
-# country flags, panoramic landmarks, and brand emblems) while omitting `svg-raster`,
-# `layer-effects` (effects shader blobs), `ico`, `rune-json`, and `native-file-dialog`.
+# country flags, panoramic landmarks, and brand emblems) plus `native-file-dialog` (Win32
+# IFileDialog / Linux XDG Portal FileChooser / macOS NSOpenPanel) while omitting `svg-raster`,
+# `layer-effects` (effects shader blobs), `ico`, and `rune-json`.
 # Keeps `cpu-boot` (`CpuFirst::Only`), `desktop-shell` (tray, single-instance, power events),
 # a11y, virtual-list, and Wayland/X11.
 rune = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false, features = [
@@ -31,6 +32,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a
     "embedded-fonts",
     "full-runtime",
     "icons",
+    "native-file-dialog",
     "partial-damage",
     "png",
     "retained-paint",
@@ -51,6 +53,7 @@ rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b4360
 rune-shell = { git = "https://github.com/anomalyco/rune", rev = "9f48d24b43601ea3a2c1a6e107019176f3429b4e", default-features = false, features = [
     "dbus",
     "desktop-shell",
+    "native-file-dialog",
     "png",
     "text-edit",
     "x11",

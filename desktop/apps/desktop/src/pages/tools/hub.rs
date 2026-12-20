@@ -1,23 +1,148 @@
-//! Electron 1:1 `ToolsPage` `PrismSplitWorkspace` master-detail hub.
-//!
-//! Renders the 3-group Master Rail (`Monitoring & Insights`, `Network & Rules`, `System & Sync`)
-//! alongside a live embedded Detail Stage on wide viewports (`>= 820pt`), or a centered Master
-//! Hub with narrow push-in navigation on compact viewports (`< 820pt`).
+//! Electron 1:1 `ToolsPage` adaptive master-detail workspace ("灵动布局"):
+//! - Wide (`stage_width >= 820pt`): fixed `286/310pt` left Master Rail (3 clean `PrismGroupedCard`
+//!   groups with ZERO invented section header labels) + right live embedded Detail Stage.
+//! - Narrow (`stage_width < 820pt`): centered `max_w: 576pt` Master Hub when `tools_narrow_pushed`
+//!   is false, or full-width Detail Stage pushed with outer TitleBar `←` Back (and zero duplicate
+//!   inner headers) when `tools_narrow_pushed` is true.
 
+use hacbox_core_client::{CoreState, WinBridgeState, resolve_win_bridge_runtime_state};
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
-    HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, PrismSettingRowSpec, UiStrings, format_bytes,
-    hairline_divider_inset, prism_group_label, prism_grouped_card, prism_setting_row,
-    prism_setting_row_static, prism_split_workspace,
+    HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, PrismSettingRowSpec, ResolvedLocale,
+    UiStrings, hairline_divider_inset, prism_grouped_card, prism_setting_row,
+    prism_split_workspace,
 };
 use rune::{Cx, El, ScrollSpec, col, el};
 
-use crate::app_state::{HacAppState, NavPage};
+use crate::app_state::{HacAppState, NavPage, UpdateTab};
 use crate::commands::AppCommand;
 use crate::pages::core_pages;
 use crate::pages::tool_pages::{
-    view_cloud_sync, view_connections, view_logs, view_tailscale, view_traffic_stats, view_updates,
+    view_cloud_sync, view_connections, view_logs, view_settings, view_singbox_dashboard,
+    view_tailscale, view_traffic_stats, view_updates,
 };
+
+/// Returns `true` when the active Tools detail view should render its own embedded `17pt`
+/// pure-typography header (split mode `>= 820pt`). When narrow-pushed (`< 820pt`), the outer
+/// TitleBar renders `←` + page title so subpages suppress duplicate inner titles.
+pub fn show_embedded_detail_header(state: &HacAppState, stage_width: f32) -> bool {
+    if state.page == NavPage::Settings && state.settings_standalone {
+        return false;
+    }
+    stage_width >= PRISM_TOOLS_SPLIT_BREAKPOINT
+}
+
+fn format_tailscale_summary(state: &HacAppState, s: &'static UiStrings) -> &'static str {
+    let ts_enabled = state
+        .settings
+        .tailscale
+        .as_ref()
+        .is_some_and(|cfg| cfg.enabled);
+    if !ts_enabled {
+        return s.tailscale_off;
+    }
+    if state.status.state != CoreState::Running {
+        return s.tailscale_idle;
+    }
+    let st = &state.tailscale_status;
+    if !st.endpoint_active {
+        return match s.locale {
+            ResolvedLocale::En => "Not loaded",
+            ResolvedLocale::ZhTw => "設定未載入",
+            ResolvedLocale::ZhCn => "配置未加载",
+        };
+    }
+    if st.error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+        return s.tailscale_failed;
+    }
+    let bs = st.backend_state.trim().to_ascii_lowercase();
+    if bs == "running" || (st.running && st.auth_url.as_deref().unwrap_or("").is_empty()) {
+        s.tailscale_connected
+    } else if bs.contains("needslogin") || st.auth_url.as_deref().is_some_and(|u| !u.is_empty()) {
+        s.tailscale_needs_login
+    } else if bs.contains("needsmachineauth") || bs.contains("approval") {
+        s.tailscale_needs_approval
+    } else {
+        s.tailscale_connecting
+    }
+}
+
+fn format_winbridge_summary(state: &HacAppState, s: &'static UiStrings) -> String {
+    let count = state
+        .settings
+        .win_bridge_entries
+        .iter()
+        .filter(|e| e.enabled)
+        .count()
+        + state.settings.win_bridge_bundles.len();
+    if !state.settings.win_bridge_enabled {
+        return if count > 0 {
+            match s.locale {
+                ResolvedLocale::En => format!("{count} selected"),
+                ResolvedLocale::ZhTw => format!("已選 {count} 個"),
+                ResolvedLocale::ZhCn => format!("已选 {count} 个"),
+            }
+        } else {
+            s.off_label.to_string()
+        };
+    }
+    match resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings)) {
+        WinBridgeState::WaitingNetwork => s.win_bridge_waiting_tag.to_string(),
+        WinBridgeState::Recovering => s.win_bridge_recovering_tag.to_string(),
+        WinBridgeState::Failed => s.win_bridge_failed_tag.to_string(),
+        WinBridgeState::Standby => s.win_bridge_standby_tag.to_string(),
+        WinBridgeState::Active | WinBridgeState::Off => match s.locale {
+            ResolvedLocale::En => format!("Proxy {count}"),
+            ResolvedLocale::ZhTw => format!("代理 {count}"),
+            ResolvedLocale::ZhCn => format!("代理 {count}"),
+        },
+    }
+}
+
+fn format_tun_per_app_summary(state: &HacAppState, s: &'static UiStrings) -> String {
+    if !state.settings.per_app_enabled {
+        return s.off_label.to_string();
+    }
+    let count = state
+        .active_tun_entries()
+        .iter()
+        .filter(|e| e.enabled)
+        .count()
+        + state.active_tun_bundles().len();
+    if state.settings.per_app_bypass_mode {
+        match s.locale {
+            ResolvedLocale::En => format!("Bypass {count}"),
+            ResolvedLocale::ZhTw => format!("繞過 {count}"),
+            ResolvedLocale::ZhCn => format!("绕过 {count}"),
+        }
+    } else {
+        match s.locale {
+            ResolvedLocale::En => format!("Proxy {count}"),
+            ResolvedLocale::ZhTw => format!("僅代理 {count}"),
+            ResolvedLocale::ZhCn => format!("仅代理 {count}"),
+        }
+    }
+}
+
+fn format_singbox_dash_summary(state: &HacAppState, s: &'static UiStrings) -> &'static str {
+    if state.status.state != CoreState::Running {
+        return match s.locale {
+            ResolvedLocale::En => "Stopped",
+            ResolvedLocale::ZhTw => "未啟動",
+            ResolvedLocale::ZhCn => "未启动",
+        };
+    }
+    let configured_port = state.settings.external_controller.native.port;
+    let active_port = state.status.active_native_port.unwrap_or(0);
+    if state.status.native_dashboard_ready == Some(true)
+        && active_port >= 1024
+        && (configured_port == 0 || active_port == configured_port)
+    {
+        s.sb_dash_connected_tag
+    } else {
+        s.sb_dash_degraded_tag
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn tool_rail_row(
@@ -39,6 +164,7 @@ fn tool_rail_row(
         spec = spec.value_text(v);
     }
     prism_setting_row(theme, &spec, None, move |st: &mut HacAppState| {
+        st.settings_standalone = false;
         st.navigate(target);
         st.tools_narrow_pushed = true;
     })
@@ -57,7 +183,7 @@ fn build_grouped_with_smart_dividers(
             children.push(hairline_divider_inset(
                 theme,
                 if is_split { 46.0 } else { 52.0 },
-                if is_split { 12.0 } else { 18.0 },
+                if is_split { 12.0 } else { 0.0 },
             ));
         }
     }
@@ -75,26 +201,12 @@ fn build_master_rail(
     } else {
         state.last_tool_page
     };
-    let is_zh = !matches!(s.locale, hacbox_ui::ResolvedLocale::En);
 
-    // Group 1: Monitoring & Insights
-    let traffic_val = if state.traffic_stats.total_bytes > 0 {
-        Some(format_bytes(state.traffic_stats.total_bytes.max(0) as u64))
-    } else {
-        None
-    };
-    let conn_val = if state.stats.active_connections > 0 {
-        Some(state.stats.active_connections.to_string())
-    } else {
-        None
-    };
-    let logs_val = if !state.logs.entries().is_empty() {
-        Some(state.logs.entries().len().to_string())
-    } else {
-        None
-    };
+    // Group 1: Traffic, Connections, Logs (+ conditional sing-box Dashboard when enabled)
+    let conn_val = state.stats.active_connections.max(0).to_string();
+    let logs_val = state.logs.entries().len().to_string();
 
-    let mut diag_rows: Vec<(bool, El)> = vec![
+    let mut group1: Vec<(bool, El)> = vec![
         (
             active == NavPage::TrafficStats,
             tool_rail_row(
@@ -102,7 +214,7 @@ fn build_master_rail(
                 "tools-rail-traffic",
                 HacGlyph::BarChart,
                 s.nav_traffic,
-                traffic_val.as_deref(),
+                None,
                 active == NavPage::TrafficStats,
                 is_split,
                 NavPage::TrafficStats,
@@ -115,7 +227,7 @@ fn build_master_rail(
                 "tools-rail-connections",
                 HacGlyph::Connections,
                 s.nav_connections,
-                conn_val.as_deref(),
+                Some(conn_val.as_str()),
                 active == NavPage::Connections,
                 is_split,
                 NavPage::Connections,
@@ -128,7 +240,7 @@ fn build_master_rail(
                 "tools-rail-logs",
                 HacGlyph::Logs,
                 s.nav_logs,
-                logs_val.as_deref(),
+                Some(logs_val.as_str()),
                 active == NavPage::Logs,
                 is_split,
                 NavPage::Logs,
@@ -136,62 +248,31 @@ fn build_master_rail(
         ),
     ];
 
-    if state.singbox_dashboard_url().is_some() {
-        let sb_spec = PrismSettingRowSpec::new("tools-rail-sb-dash", s.nav_singbox_dashboard)
-            .glyph(HacGlyph::Monitor)
-            .value_text(s.sb_dash_running_tag)
-            .inset(is_split)
-            .show_chevron(true);
-        diag_rows.push((
-            false,
-            prism_setting_row(theme, &sb_spec, None, |st: &mut HacAppState| {
-                st.dispatch(AppCommand::OpenSingBoxDashboard);
-            }),
+    let native_dash_enabled = state.settings.external_controller.native.enabled
+        && state.settings.external_controller.native.dashboard;
+    if native_dash_enabled {
+        let sb_val = format_singbox_dash_summary(state, s);
+        group1.push((
+            active == NavPage::SingBoxDashboard,
+            tool_rail_row(
+                theme,
+                "tools-rail-sb-dash",
+                HacGlyph::Monitor,
+                s.nav_singbox_dashboard,
+                Some(sb_val),
+                active == NavPage::SingBoxDashboard,
+                is_split,
+                NavPage::SingBoxDashboard,
+            ),
         ));
     }
 
-    // Group 2: Network & Rules
-    let enabled_rules = state.rules.iter().filter(|r| r.enabled).count();
-    let rules_val = if enabled_rules > 0 {
-        Some(enabled_rules.to_string())
-    } else {
-        None
-    };
-    let app_proxy_title = if state.platform == PlatformKind::Windows {
-        s.nav_win_bridge
-    } else {
-        s.nav_app_proxy
-    };
-    let app_proxy_glyph = if state.platform == PlatformKind::Windows {
-        HacGlyph::Bolt
-    } else {
-        HacGlyph::Apps
-    };
-    let app_proxy_val = if state.platform == PlatformKind::Windows {
-        if state.settings.win_bridge_enabled {
-            Some("ON".to_string())
-        } else {
-            Some(s.off_label.to_string())
-        }
-    } else if state.settings.per_app_enabled {
-        Some("ON".to_string())
-    } else {
-        Some(s.off_label.to_string())
-    };
-    let ts_val = if state.tailscale_status.running {
-        Some(s.status_connected.to_string())
-    } else if state
-        .settings
-        .tailscale
-        .as_ref()
-        .is_some_and(|cfg| cfg.enabled)
-    {
-        Some(s.status_disconnected.to_string())
-    } else {
-        Some(s.off_label.to_string())
-    };
+    // Group 2: Routing, Tailscale, [Win] WinBridge, TUN Per-App, Settings
+    let enabled_rules = state.rules.iter().filter(|r| r.enabled).count().to_string();
+    let ts_val = format_tailscale_summary(state, s);
+    let tun_val = format_tun_per_app_summary(state, s);
 
-    let cfg_rows: Vec<(bool, El)> = vec![
+    let mut group2: Vec<(bool, El)> = vec![
         (
             active == NavPage::Routing,
             tool_rail_row(
@@ -199,23 +280,10 @@ fn build_master_rail(
                 "tools-rail-routing",
                 HacGlyph::Route,
                 s.nav_routing,
-                rules_val.as_deref(),
+                Some(enabled_rules.as_str()),
                 active == NavPage::Routing,
                 is_split,
                 NavPage::Routing,
-            ),
-        ),
-        (
-            active == NavPage::AppProxy,
-            tool_rail_row(
-                theme,
-                "tools-rail-app-proxy",
-                app_proxy_glyph,
-                app_proxy_title,
-                app_proxy_val.as_deref(),
-                active == NavPage::AppProxy,
-                is_split,
-                NavPage::AppProxy,
             ),
         ),
         (
@@ -225,34 +293,64 @@ fn build_master_rail(
                 "tools-rail-tailscale",
                 HacGlyph::Tailscale,
                 s.nav_tailscale,
-                ts_val.as_deref(),
+                Some(ts_val),
                 active == NavPage::Tailscale,
                 is_split,
                 NavPage::Tailscale,
             ),
         ),
-        (
-            false,
-            tool_rail_row(
-                theme,
-                "tools-rail-settings",
-                HacGlyph::Settings,
-                s.nav_settings,
-                None,
-                false,
-                is_split,
-                NavPage::Settings,
-            ),
-        ),
     ];
 
-    // Group 3: System & Sync
-    let sync_val = if state.settings.sync_provider.is_empty()
-        || state.settings.sync_provider.eq_ignore_ascii_case("NONE")
-    {
-        s.off_label.to_string()
+    if state.platform == PlatformKind::Windows {
+        let wb_val = format_winbridge_summary(state, s);
+        group2.push((
+            active == NavPage::WinBridge,
+            tool_rail_row(
+                theme,
+                "tools-rail-win-bridge",
+                HacGlyph::Bolt,
+                s.nav_win_bridge,
+                Some(wb_val.as_str()),
+                active == NavPage::WinBridge,
+                is_split,
+                NavPage::WinBridge,
+            ),
+        ));
+    }
+
+    group2.push((
+        active == NavPage::AppProxy,
+        tool_rail_row(
+            theme,
+            "tools-rail-app-proxy",
+            HacGlyph::Apps,
+            s.tun_app_proxy_title,
+            Some(tun_val.as_str()),
+            active == NavPage::AppProxy,
+            is_split,
+            NavPage::AppProxy,
+        ),
+    ));
+
+    group2.push((
+        active == NavPage::Settings,
+        tool_rail_row(
+            theme,
+            "tools-rail-settings",
+            HacGlyph::Settings,
+            s.nav_settings,
+            None,
+            active == NavPage::Settings,
+            is_split,
+            NavPage::Settings,
+        ),
+    ));
+
+    // Group 3: Cloud Sync, HacBox Desktop Updates (App tab), Core (Updates Core tab), Open Data Dir
+    let sync_val = if !state.settings.webdav_url.trim().is_empty() {
+        "WebDAV"
     } else {
-        state.settings.sync_provider.clone()
+        s.off_label
     };
     let upd_val = if state.update_state.has_update {
         state
@@ -264,8 +362,43 @@ fn build_master_rail(
     } else {
         format!("v{}", state.app_version)
     };
+    let app_upd_selected = active == NavPage::Updates && state.update_tab == UpdateTab::App;
+    let core_upd_selected = active == NavPage::Updates && state.update_tab == UpdateTab::Core;
 
-    let mut sys_rows: Vec<(bool, El)> = vec![
+    let app_upd_spec = PrismSettingRowSpec::new("tools-rail-updates", "HacBox Desktop")
+        .glyph(HacGlyph::Update)
+        .value_text(&upd_val)
+        .selected(app_upd_selected)
+        .inset(is_split)
+        .show_chevron(!is_split);
+    let app_upd_row = prism_setting_row(theme, &app_upd_spec, None, |st: &mut HacAppState| {
+        st.open_updates_tab(UpdateTab::App);
+    });
+
+    let sb_ver = if state.status.sing_box_version.trim().is_empty() {
+        "sing-box".to_string()
+    } else {
+        format!("sing-box {}", state.status.sing_box_version)
+    };
+    let core_spec = PrismSettingRowSpec::new("tools-rail-core-ver", s.settings_core_label)
+        .glyph(HacGlyph::Memory)
+        .value_text(&sb_ver)
+        .selected(core_upd_selected)
+        .inset(is_split)
+        .show_chevron(!is_split);
+    let core_row = prism_setting_row(theme, &core_spec, None, |st: &mut HacAppState| {
+        st.open_updates_tab(UpdateTab::Core);
+    });
+
+    let dir_spec = PrismSettingRowSpec::new("tools-rail-data-dir", s.open_data_dir)
+        .glyph(HacGlyph::Folder)
+        .inset(is_split)
+        .show_chevron(true);
+    let dir_row = prism_setting_row(theme, &dir_spec, None, |st: &mut HacAppState| {
+        st.dispatch(AppCommand::OpenDataDir);
+    });
+
+    let group3: Vec<(bool, El)> = vec![
         (
             active == NavPage::CloudSync,
             tool_rail_row(
@@ -273,70 +406,16 @@ fn build_master_rail(
                 "tools-rail-cloud-sync",
                 HacGlyph::Cloud,
                 s.nav_cloud_sync,
-                Some(sync_val.as_str()),
+                Some(sync_val),
                 active == NavPage::CloudSync,
                 is_split,
                 NavPage::CloudSync,
             ),
         ),
-        (
-            active == NavPage::Updates,
-            tool_rail_row(
-                theme,
-                "tools-rail-updates",
-                HacGlyph::Update,
-                s.nav_updates,
-                Some(upd_val.as_str()),
-                active == NavPage::Updates,
-                is_split,
-                NavPage::Updates,
-            ),
-        ),
+        (app_upd_selected, app_upd_row),
+        (core_upd_selected, core_row),
+        (false, dir_row),
     ];
-
-    if !state.status.sing_box_version.trim().is_empty() {
-        let sb_ver = format!("sing-box {}", state.status.sing_box_version);
-        let core_spec = PrismSettingRowSpec::new(
-            "tools-rail-core-ver",
-            if is_zh {
-                "内置内核"
-            } else {
-                "Built-in Core"
-            },
-        )
-        .glyph(HacGlyph::Memory)
-        .value_text(&sb_ver)
-        .inset(is_split)
-        .show_chevron(false);
-        sys_rows.push((false, prism_setting_row_static(theme, &core_spec, None)));
-    }
-
-    let dir_spec = PrismSettingRowSpec::new("tools-rail-data-dir", s.open_data_dir)
-        .glyph(HacGlyph::Folder)
-        .inset(is_split)
-        .show_chevron(true);
-    sys_rows.push((
-        false,
-        prism_setting_row(theme, &dir_spec, None, |st: &mut HacAppState| {
-            st.dispatch(AppCommand::OpenDataDir);
-        }),
-    ));
-
-    let diag_label = if is_zh {
-        "诊断与洞察"
-    } else {
-        "Monitoring & Insights"
-    };
-    let net_label = if is_zh {
-        "网络与规则"
-    } else {
-        "Network & Rules"
-    };
-    let sys_label = if is_zh {
-        "系统与同步"
-    } else {
-        "System & Sync"
-    };
 
     col()
         .key("tools-master-rail")
@@ -344,28 +423,11 @@ fn build_master_rail(
         .h_full()
         .min_h(0.0)
         .pb(24.0)
-        .gap(14.0)
+        .gap(16.0)
         .scroll(ScrollSpec::default())
-        .child(
-            col()
-                .w_full()
-                .child(prism_group_label(theme, diag_label))
-                .child(build_grouped_with_smart_dividers(
-                    theme, is_split, diag_rows,
-                )),
-        )
-        .child(
-            col()
-                .w_full()
-                .child(prism_group_label(theme, net_label))
-                .child(build_grouped_with_smart_dividers(theme, is_split, cfg_rows)),
-        )
-        .child(
-            col()
-                .w_full()
-                .child(prism_group_label(theme, sys_label))
-                .child(build_grouped_with_smart_dividers(theme, is_split, sys_rows)),
-        )
+        .child(build_grouped_with_smart_dividers(theme, is_split, group1))
+        .child(build_grouped_with_smart_dividers(theme, is_split, group2))
+        .child(build_grouped_with_smart_dividers(theme, is_split, group3))
 }
 
 fn render_tool_detail(
@@ -378,14 +440,18 @@ fn render_tool_detail(
 ) -> El {
     let inner = match page {
         NavPage::Routing => core_pages::view_routing(state, theme, s, cx, layer),
-        NavPage::AppProxy => core_pages::view_app_proxy(state, theme, s, cx, layer),
+        NavPage::WinBridge | NavPage::AppProxy => {
+            core_pages::view_app_proxy(state, theme, s, cx, layer)
+        }
         NavPage::TrafficStats => view_traffic_stats(state, theme, s, cx, layer),
         NavPage::Connections => view_connections(state, theme, s, cx, layer),
         NavPage::Logs => view_logs(state, theme, s, cx, layer),
+        NavPage::SingBoxDashboard => view_singbox_dashboard(state, theme, s, cx, layer),
         NavPage::Tailscale => view_tailscale(state, theme, s, cx, layer),
         NavPage::CloudSync => view_cloud_sync(state, theme, s, cx, layer),
+        NavPage::Settings => view_settings(state, theme, s, cx, layer),
         NavPage::Updates => view_updates(state, theme, s, cx, layer),
-        _ => view_traffic_stats(state, theme, s, cx, layer),
+        _ => view_connections(state, theme, s, cx, layer),
     };
 
     col()
@@ -398,8 +464,9 @@ fn render_tool_detail(
         .child(inner)
 }
 
-/// Renders the adaptive Electron `ToolsPage` (`PrismSplitWorkspace` on wide viewports `>= 820pt`,
-/// centered Master Hub + push-in Detail Stage on compact viewports `< 820pt`).
+/// Renders the adaptive Electron `ToolsPage` ("灵动布局"):
+/// `PrismSplitWorkspace` on wide viewports (`>= 820pt`), or centered Master Hub + push-in
+/// Detail Stage on compact viewports (`< 820pt`).
 pub fn view_tools_workspace(
     state: &HacAppState,
     theme: &HacTheme,

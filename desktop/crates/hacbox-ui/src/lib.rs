@@ -19,15 +19,17 @@ pub mod theme;
 pub mod widgets;
 
 pub use charts::{
-    ThroughputChartSpec, TrafficBarChartSpec, TrafficBarEntry, prism_traffic_spline_chart,
-    throughput_line_chart, throughput_line_chart_static, traffic_bar_chart,
-    traffic_bar_chart_static, traffic_split_bar,
+    ThroughputChartSpec, TrafficBarChartSpec, TrafficBarEntry, TrafficStackedBarChartSpec,
+    TrafficStackedBarEntry, prism_traffic_spline_chart, throughput_line_chart,
+    throughput_line_chart_static, traffic_bar_chart, traffic_bar_chart_static, traffic_split_bar,
+    traffic_stacked_bar_chart,
 };
 pub use chrome::{
     PRISM_SIDEBAR_COLLAPSED_WIDTH, PRISM_SIDEBAR_EXPANDED_WIDTH, PRISM_SIDEBAR_FOLD_BREAKPOINT,
     PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem, PrismSidebarSpec,
-    PrismTitleBarSpec, SidebarMode, SidebarStatusSnapshot, prism_sidebar, prism_split_workspace,
-    prism_title_bar, prism_window_shell, tools_back_header,
+    PrismTitleBarSpec, SidebarMode, SidebarStatusSnapshot, prism_embedded_header, prism_sidebar,
+    prism_split_detail_width, prism_split_workspace, prism_title_bar, prism_window_shell,
+    tools_back_header,
 };
 pub use editors::{
     AlertTone, ModalSheetSpec, PrismMenuItem, PrismSelectOption, TableColumnSpec, TextFieldSpec,
@@ -73,12 +75,13 @@ pub use widgets::{
     action_bar, color_swatch_button, confirm_dialog_shell, empty_state, flag_badge,
     hairline_divider, hairline_divider_inset, hero_connect_orb, hero_power_capsule, latency_pill,
     latency_pill_static, metric_tile, page_header, pill_button, prism_card, prism_card_clickable,
-    prism_card_padded, prism_group_label, prism_grouped_card, prism_pill_button,
-    prism_segmented_control, prism_setting_row, prism_setting_row_static, prism_switch,
-    prism_switch_row, prism_top_icon_button, profile_traffic_bar, progress_bar, protocol_tag,
-    pulsing_status_dot, section_header_icon, section_title, setting_select_row, setting_toggle_row,
-    settings_group, sidebar_nav_item, status_badge, status_dot, theme_mode_preview_tile,
-    tiny_tag_pill, toast_banner, tool_hub_card,
+    prism_card_padded, prism_checkbox, prism_group_label, prism_grouped_card, prism_inset_subcard,
+    prism_inset_subcard_rows, prism_pill_button, prism_segmented_control,
+    prism_segmented_control_inset, prism_setting_row, prism_setting_row_static, prism_switch,
+    prism_switch_row, prism_switch_row_detached, prism_top_icon_button, profile_traffic_bar,
+    progress_bar, protocol_tag, pulsing_status_dot, section_header_icon, section_title,
+    setting_select_row, setting_toggle_row, settings_group, sidebar_nav_item, status_badge,
+    status_dot, theme_mode_preview_tile, tiny_tag_pill, toast_banner, tool_hub_card,
 };
 
 #[cfg(test)]
@@ -1562,5 +1565,138 @@ mod tests {
         rt.frame(0.05);
         assert_eq!(rt.state.deleted, 1);
         assert!(rt.state.open.is_none());
+    }
+
+    #[test]
+    fn wave_b_inset_subcard_checkbox_and_stacked_chart_pass_cpu_first_only_gate() {
+        #[derive(Default)]
+        struct WaveBDemo {
+            detached_on: bool,
+            seg_idx: usize,
+            checked: bool,
+            selected_bucket: Option<usize>,
+        }
+
+        let view = |s: &WaveBDemo, cx: &mut Cx<WaveBDemo>| -> El {
+            let theme = HacTheme::from_resolved(
+                if cx.system_dark() {
+                    ResolvedAppearance::Dark
+                } else {
+                    ResolvedAppearance::Light
+                },
+                PaletteId::Blue,
+            );
+            cx.help_look(prism_help_look(&theme));
+            let hdr = prism_embedded_header(&theme, "Settings", Some("1:1"), vec![]);
+            let sw = prism_switch_row_detached(
+                &theme,
+                "wb-detached-sw",
+                Some(HacGlyph::Tune),
+                "Auto Lightweight",
+                None,
+                s.detached_on,
+                false,
+                s.detached_on,
+                |st: &mut WaveBDemo| st.detached_on = !st.detached_on,
+            );
+            let opts = [
+                SegmentOption::new("Keep Tray").with_tooltip("Release GPU"),
+                SegmentOption::new("Core Only").with_tooltip("Exit UI"),
+            ];
+            let inset_seg = prism_segmented_control_inset(
+                &theme,
+                "wb-inset-seg",
+                &opts,
+                s.seg_idx,
+                false,
+                |st: &mut WaveBDemo, idx| st.seg_idx = idx,
+            );
+            let chk = prism_checkbox(
+                &theme,
+                "wb-chk",
+                "Enable Git",
+                s.checked,
+                false,
+                |st: &mut WaveBDemo| st.checked = !st.checked,
+            );
+            let entries = [
+                TrafficStackedBarEntry::new("00", 1024, 512, true),
+                TrafficStackedBarEntry::new("06", 0, 0, true),
+                TrafficStackedBarEntry::new("12", 4096, 2048, true),
+            ];
+            let chart = traffic_stacked_bar_chart(
+                &theme,
+                &TrafficStackedBarChartSpec {
+                    key: "wb-stacked",
+                    entries: &entries,
+                    show_proxy: true,
+                    show_direct: true,
+                    selected: s.selected_bucket,
+                    height: 118.0,
+                },
+                |st: &mut WaveBDemo, idx| st.selected_bucket = idx,
+            );
+            let mut card_children = vec![sw];
+            if s.detached_on {
+                card_children.push(prism_inset_subcard_rows(
+                    &theme,
+                    vec![
+                        prism_setting_row_static(
+                            &theme,
+                            &PrismSettingRowSpec::new("wb-mode-row", "Mode").show_chevron(false),
+                            Some(inset_seg),
+                        ),
+                        prism_setting_row_static(
+                            &theme,
+                            &PrismSettingRowSpec::new("wb-chk-row", "Git").show_chevron(false),
+                            Some(chk),
+                        ),
+                    ],
+                ));
+            }
+            let body = col()
+                .key("wb-root")
+                .w_full()
+                .h_full()
+                .padding(20.0)
+                .gap(14.0)
+                .fill(theme.tokens.page)
+                .child(hdr)
+                .child(prism_grouped_card(&theme, false, card_children))
+                .child(prism_card(&theme, vec![chart]));
+            root(body, Vec::new())
+        };
+
+        assert!((prism_split_detail_width(1074.0, 24.0) - 718.0).abs() < 1.0);
+
+        let mut rt = Runtime::new(
+            WaveBDemo {
+                detached_on: true,
+                ..Default::default()
+            },
+            view,
+            (800.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let png = rt
+            .capture_subtree_pixels("wb-root")
+            .expect("Wave B UI primitives must pass CpuFirst::Only PNG gate")
+            .to_png()
+            .expect("PNG encode");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let (cx_x, cx_y) = rt.find("wb-chk").expect("checkbox");
+        rt.pointer_down(cx_x, cx_y);
+        rt.pointer_up(cx_x, cx_y);
+        rt.frame(0.05);
+        assert!(rt.state.checked);
+
+        let (bx, by) = rt.find("wb-stacked-b-2").expect("stacked bucket 2");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.05);
+        assert_eq!(rt.state.selected_bucket, Some(2));
     }
 }

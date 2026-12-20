@@ -20,6 +20,10 @@ pub fn view_active_page(
     layer: &mut Vec<El>,
     stage_width: f32,
 ) -> El {
+    // Standalone Settings (pushed from Dashboard gear) renders full-stage outside the Tools Split.
+    if state.page == NavPage::Settings && state.settings_standalone {
+        return tool_pages::view_settings(state, theme, s, cx, layer);
+    }
     if state.page.is_tool_hub_member() {
         return tool_pages::view_tools_workspace(state, theme, s, cx, layer, stage_width);
     }
@@ -28,7 +32,6 @@ pub fn view_active_page(
         NavPage::Proxies => core_pages::view_proxies(state, theme, s, cx, layer),
         NavPage::PolicyGroups => core_pages::view_policy_groups(state, theme, s, cx, layer),
         NavPage::Profiles => core_pages::view_profiles(state, theme, s, cx, layer),
-        NavPage::Settings => tool_pages::view_settings(state, theme, s, cx, layer),
         _ => tool_pages::view_tools_workspace(state, theme, s, cx, layer, stage_width),
     }
 }

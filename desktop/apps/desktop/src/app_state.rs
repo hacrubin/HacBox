@@ -6,15 +6,15 @@ use std::path::PathBuf;
 use hacbox_core_client::{
     ActiveConnection, AppBundleInfo, AppSettings, CloudRemoteMeta, CoreLogEntry, CoreState,
     CoreStatsSnapshot, CoreStatus, CoreTransportMode, EgressIpInfo, InstalledAppInfo,
-    MAX_RECENT_LOGS, OutboundGroupSnapshot, PolicyGroup, PrivilegeStatus, ProxyGroup, ProxyProfile,
-    RoutingProfile, RoutingRule, RuleSetsListResponse, RunningProcessInfo, SnapshotVersionGuard,
-    StateSnapshot, SystemProxyCheck, TailscalePingResult, TailscaleStatusSnapshot,
-    TrafficStatsResponse, compare_log_entries,
+    MAX_RECENT_LOGS, OutboundGroupSnapshot, OverrideConfig, PerAppEntry, PolicyGroup,
+    PrivilegeStatus, ProxyGroup, ProxyProfile, RoutingProfile, RoutingRule, RuleSetsListResponse,
+    RunningProcessInfo, SnapshotVersionGuard, StateSnapshot, SystemProxyCheck, TailscalePingResult,
+    TailscaleStatusSnapshot, TrafficStatsResponse, compare_log_entries,
 };
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
-    DashboardStyleKind, HacTheme, Locale, PRISM_SIDEBAR_FOLD_BREAKPOINT, PrimaryNavItem,
-    SidebarMode, ToastTone, UiStrings, strings,
+    DashboardStyleKind, HacTheme, Locale, PRISM_SIDEBAR_FOLD_BREAKPOINT,
+    PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem, SidebarMode, ToastTone, UiStrings, strings,
 };
 use hacbox_updater::DesktopUpdateState;
 use rune::{TextEdit, Tx};
@@ -76,7 +76,7 @@ impl LaunchOptions {
     }
 }
 
-/// Primary sidebar navigation pages (all 13 HacBox Desktop screens).
+/// Primary sidebar navigation pages (all 15 HacBox Desktop screens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NavPage {
     #[default]
@@ -85,10 +85,12 @@ pub enum NavPage {
     PolicyGroups,
     Profiles,
     Routing,
+    WinBridge,
     AppProxy,
     TrafficStats,
     Connections,
     Logs,
+    SingBoxDashboard,
     Tailscale,
     CloudSync,
     Settings,
@@ -96,16 +98,18 @@ pub enum NavPage {
 }
 
 impl NavPage {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Dashboard,
         Self::Proxies,
         Self::PolicyGroups,
         Self::Profiles,
         Self::Routing,
+        Self::WinBridge,
         Self::AppProxy,
         Self::TrafficStats,
         Self::Connections,
         Self::Logs,
+        Self::SingBoxDashboard,
         Self::Tailscale,
         Self::CloudSync,
         Self::Settings,
@@ -119,10 +123,12 @@ impl NavPage {
             Self::PolicyGroups => "nav-policy-groups",
             Self::Profiles => "nav-profiles",
             Self::Routing => "nav-routing",
+            Self::WinBridge => "nav-win-bridge",
             Self::AppProxy => "nav-app-proxy",
             Self::TrafficStats => "nav-traffic-stats",
             Self::Connections => "nav-connections",
             Self::Logs => "nav-logs",
+            Self::SingBoxDashboard => "nav-singbox-dashboard",
             Self::Tailscale => "nav-tailscale",
             Self::CloudSync => "nav-cloud-sync",
             Self::Settings => "nav-settings",
@@ -137,10 +143,12 @@ impl NavPage {
             Self::PolicyGroups => "PG",
             Self::Profiles => "SB",
             Self::Routing => "RT",
+            Self::WinBridge => "WB",
             Self::AppProxy => "AP",
             Self::TrafficStats => "TR",
             Self::Connections => "CN",
             Self::Logs => "LG",
+            Self::SingBoxDashboard => "SD",
             Self::Tailscale => "TS",
             Self::CloudSync => "CS",
             Self::Settings => "ST",
@@ -155,10 +163,12 @@ impl NavPage {
             Self::PolicyGroups => s.nav_policy_groups,
             Self::Profiles => s.nav_profiles,
             Self::Routing => s.nav_routing,
-            Self::AppProxy => s.nav_app_proxy,
+            Self::WinBridge => s.nav_win_bridge,
+            Self::AppProxy => s.tun_app_proxy_title,
             Self::TrafficStats => s.nav_traffic,
             Self::Connections => s.nav_connections,
             Self::Logs => s.nav_logs,
+            Self::SingBoxDashboard => s.nav_singbox_dashboard,
             Self::Tailscale => s.nav_tailscale,
             Self::CloudSync => s.nav_cloud_sync,
             Self::Settings => s.nav_settings,
@@ -171,33 +181,57 @@ impl NavPage {
         matches!(
             self,
             Self::Routing
+                | Self::WinBridge
                 | Self::AppProxy
                 | Self::TrafficStats
                 | Self::Connections
                 | Self::Logs
+                | Self::SingBoxDashboard
                 | Self::Tailscale
                 | Self::CloudSync
+                | Self::Settings
                 | Self::Updates
         )
     }
 
-    /// Maps every deep-link `NavPage` to its 4+1 primary Electron sidebar destination.
+    /// Maps every deep-link `NavPage` to its 4 primary Electron sidebar destinations.
+    /// Per Electron `Sidebar.tsx:100-102`, ALL tool sub-pages (including standalone Settings)
+    /// highlight `Tools` so the sidebar never loses its active tab indicator.
     pub const fn primary_nav(self) -> PrimaryNavItem {
         match self {
             Self::Dashboard => PrimaryNavItem::Dashboard,
             Self::Proxies | Self::PolicyGroups => PrimaryNavItem::Proxies,
             Self::Profiles => PrimaryNavItem::Profiles,
-            Self::Settings => PrimaryNavItem::Settings,
             Self::Routing
+            | Self::WinBridge
             | Self::AppProxy
             | Self::TrafficStats
             | Self::Connections
             | Self::Logs
+            | Self::SingBoxDashboard
             | Self::Tailscale
             | Self::CloudSync
+            | Self::Settings
             | Self::Updates => PrimaryNavItem::Tools,
         }
     }
+}
+
+/// Active tab inside `UpdatesPage` (`软件更新` | `内核与规则`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UpdateTab {
+    #[default]
+    App,
+    Core,
+}
+
+/// Starter setup preset selectable in Step 2 of the 2-step `OnboardingDialog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OnboardingPreset {
+    #[default]
+    SysAndBridge,
+    SysOnly,
+    TunOnly,
 }
 
 /// HacBox's 4 Dashboard visual styles (parity with `DashboardStylesDesktop.tsx`).
@@ -275,10 +309,50 @@ pub struct NodeEditorDraft {
     pub sni: String,
     pub allow_insecure: bool,
     pub raw_sing_box_json: String,
+    // Extended 23-protocol, Reality/ECH/uTLS, Transport, Multiplex & Upstream fields
+    pub alpn: String,
+    pub reality_enabled: bool,
+    pub reality_public_key: String,
+    pub reality_short_id: String,
+    pub detour_ref: String,
+    pub flow: String,
+    pub security: String,
+    pub utls_fingerprint: String,
+    pub ech_enabled: bool,
+    pub mux_enabled: bool,
+    pub mux_protocol: String,
+    pub mux_padding: bool,
+    pub obfs_type: String,
+    pub congestion_control: String,
+    pub udp_relay_mode: String,
+    pub zero_rtt_handshake: bool,
+    pub ss_plugin: String,
+    pub xhttp_mode: String,
+    pub wg_amnezia_open: bool,
+    pub tls_open: bool,
+    pub mux_open: bool,
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn extra_str(extra: &BTreeMap<String, serde_json::Value>, key: &str) -> String {
+    extra
+        .get(key)
+        .and_then(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default()
+}
+
+fn extra_bool(extra: &BTreeMap<String, serde_json::Value>, key: &str) -> bool {
+    extra.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 impl NodeEditorDraft {
     pub fn from_profile(p: &ProxyProfile) -> Self {
+        let extra = p.config.extra.clone();
         Self {
             id: p.id,
             group_id: p.group_id,
@@ -299,6 +373,49 @@ impl NodeEditorDraft {
             sni: p.config.sni.clone().unwrap_or_default(),
             allow_insecure: p.config.allow_insecure.unwrap_or(false),
             raw_sing_box_json: p.config.raw_sing_box_json.clone().unwrap_or_default(),
+            alpn: p
+                .config
+                .alpn
+                .as_ref()
+                .map(|v| v.join(", "))
+                .unwrap_or_default(),
+            reality_enabled: p.config.reality_enabled.unwrap_or(false),
+            reality_public_key: p.config.reality_public_key.clone().unwrap_or_default(),
+            reality_short_id: p.config.reality_short_id.clone().unwrap_or_default(),
+            detour_ref: p.config.detour_ref.clone().unwrap_or_default(),
+            flow: extra_str(&extra, "flow"),
+            security: {
+                let s = extra_str(&extra, "security");
+                if s.is_empty() { "auto".into() } else { s }
+            },
+            utls_fingerprint: extra_str(&extra, "utlsFingerprint"),
+            ech_enabled: extra_bool(&extra, "echEnabled"),
+            mux_enabled: extra_bool(&extra, "muxEnabled"),
+            mux_protocol: {
+                let m = extra_str(&extra, "muxProtocol");
+                if m.is_empty() { "h2mux".into() } else { m }
+            },
+            mux_padding: extra_bool(&extra, "muxPadding"),
+            obfs_type: extra_str(&extra, "obfsType"),
+            congestion_control: {
+                let c = extra_str(&extra, "congestionControl");
+                if c.is_empty() { "bbr".into() } else { c }
+            },
+            udp_relay_mode: {
+                let u = extra_str(&extra, "udpRelayMode");
+                if u.is_empty() { "native".into() } else { u }
+            },
+            zero_rtt_handshake: extra_bool(&extra, "zeroRttHandshake"),
+            ss_plugin: extra_str(&extra, "plugin"),
+            xhttp_mode: {
+                let x = extra_str(&extra, "xhttpMode");
+                if x.is_empty() { "auto".into() } else { x }
+            },
+            wg_amnezia_open: false,
+            tls_open: p.config.tls_enabled.unwrap_or(false)
+                || p.config.reality_enabled.unwrap_or(false),
+            mux_open: extra_bool(&extra, "muxEnabled"),
+            extra,
         }
     }
 }
@@ -309,6 +426,9 @@ pub struct ChainEditorDraft {
     pub group_id: i64,
     pub name: String,
     pub hops: Vec<String>,
+    pub picking_hop_index: Option<usize>,
+    pub hop_picker_scope: i64,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -321,6 +441,74 @@ pub struct ImportDraft {
     pub user_agent: String,
     pub auto_update: bool,
     pub auto_update_interval_hr: i64,
+    /// Explicit starting tab: `0` = Subscription URL, `1` = Paste Import, `2` = Local Group.
+    pub initial_tab: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QrImportDraft {
+    pub group_id: i64,
+    pub stage: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GroupEditorDraft {
+    pub id: i64,
+    pub name: String,
+    pub group_type: String,
+    pub subscription_url: String,
+    pub import_mode: String,
+    pub auto_update: bool,
+    pub auto_update_interval_hr: i64,
+    pub user_agent: String,
+    pub user_agent_preset: String,
+    pub routing_profile_id: String,
+}
+
+impl GroupEditorDraft {
+    pub fn from_group(g: &ProxyGroup) -> Self {
+        let ua = g.user_agent.clone().unwrap_or_default();
+        let ua_preset = match ua.trim() {
+            "" => "default".to_string(),
+            "clash-verge/v2.0.0" | "clash-verge" => "clash-verge".to_string(),
+            "sing-box" => "sing-box".to_string(),
+            "v2rayN/7.0" | "v2rayN" => "v2rayN".to_string(),
+            _ => "custom".to_string(),
+        };
+        let import_mode = match g.import_mode.as_deref().map(str::trim) {
+            Some(m) if m.eq_ignore_ascii_case("full") => "full".to_string(),
+            _ => "nodes".to_string(),
+        };
+        Self {
+            id: g.id,
+            name: g.name.clone(),
+            group_type: g.group_type.clone(),
+            subscription_url: g.subscription_url.clone().unwrap_or_default(),
+            import_mode,
+            auto_update: g.auto_update,
+            auto_update_interval_hr: if g.auto_update_interval_hr > 0 {
+                g.auto_update_interval_hr
+            } else {
+                24
+            },
+            user_agent: ua,
+            user_agent_preset: ua_preset,
+            routing_profile_id: g.routing_profile_id.clone().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverrideSection {
+    #[default]
+    Summary,
+    AppendNodes,
+    PrependRules,
+    AppendRules,
+    Hosts,
+    Dns,
+    JsonPatch,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -328,6 +516,35 @@ pub struct OverridesDraft {
     pub override_json: String,
     pub preview_output: Option<String>,
     pub check_error: Option<String>,
+    pub config: OverrideConfig,
+    pub section: OverrideSection,
+    pub preview_open: bool,
+    pub preview_valid: bool,
+    pub preview_warnings: Vec<String>,
+    pub hosts_rows: Vec<(String, String)>,
+    pub append_node_target: String,
+    pub append_node_refs: Vec<String>,
+}
+
+impl OverridesDraft {
+    pub fn from_raw_json(raw: &str) -> Self {
+        let config = serde_json::from_str::<OverrideConfig>(raw).unwrap_or_default();
+        let hosts_rows = config
+            .hosts
+            .as_ref()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.join(", ")))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            override_json: raw.to_string(),
+            config,
+            hosts_rows,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -342,6 +559,60 @@ pub struct PolicyGroupDraft {
     pub interval_sec: i64,
     pub tolerance_ms: i64,
     pub member_refs: Vec<String>,
+    /// `"current_sub"` | `"sub"` | `"all"` | `"manual"`
+    pub node_source: String,
+    pub source_group_ids: Vec<i64>,
+    pub idle_timeout_sec: i64,
+    pub interrupt_exist_connections: bool,
+    pub filter_info_nodes: bool,
+    pub bound_rule_ids: Vec<i64>,
+    pub advanced_open: bool,
+    /// `0` = Main form, `1` = Select Nodes sub-modal, `2` = Bind Rules sub-modal
+    pub sub_view: u8,
+    pub origin_group_id: Option<i64>,
+}
+
+impl PolicyGroupDraft {
+    pub fn from_policy_group(pg: &PolicyGroup, rules: &[RoutingRule]) -> Self {
+        let node_source = if !pg.include_all_nodes {
+            "manual".to_string()
+        } else if pg.source_group_ids.contains(&-1) {
+            "all".to_string()
+        } else if !pg.source_group_ids.is_empty() {
+            "sub".to_string()
+        } else {
+            "current_sub".to_string()
+        };
+        let bound_rule_ids = rules
+            .iter()
+            .filter(|r| r.outbound == pg.tag)
+            .map(|r| r.id)
+            .collect();
+        let filter_info_nodes = pg.exclude_regex.contains("剩余流量")
+            || pg.exclude_regex.contains("到期")
+            || pg.exclude_regex.contains("官网");
+        Self {
+            id: pg.id,
+            tag: pg.tag.clone(),
+            group_type: pg.group_type.clone(),
+            include_all_nodes: pg.include_all_nodes,
+            include_regex: pg.include_regex.clone(),
+            exclude_regex: pg.exclude_regex.clone(),
+            url: pg.url.clone(),
+            interval_sec: pg.interval_sec,
+            tolerance_ms: pg.tolerance_ms,
+            member_refs: pg.member_refs.clone(),
+            node_source,
+            source_group_ids: pg.source_group_ids.clone(),
+            idle_timeout_sec: pg.idle_timeout_sec,
+            interrupt_exist_connections: pg.interrupt_exist_connections,
+            filter_info_nodes,
+            bound_rule_ids,
+            advanced_open: false,
+            sub_view: 0,
+            origin_group_id: pg.origin_group_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -350,6 +621,7 @@ pub struct RoutingRuleDraft {
     pub name: String,
     pub enabled: bool,
     pub outbound: String,
+    pub network: String,
     pub domains: String,
     pub domain_suffixes: String,
     pub domain_keywords: String,
@@ -358,7 +630,123 @@ pub struct RoutingRuleDraft {
     pub ports: String,
     pub process_names: String,
     pub process_paths: String,
+    pub process_path_regexes: String,
     pub profile_id: String,
+    pub app_picker_open: bool,
+    pub app_picker_tab: usize,
+}
+
+impl RoutingRuleDraft {
+    pub fn from_rule(r: &RoutingRule) -> Self {
+        Self {
+            id: r.id,
+            name: r.name.clone(),
+            enabled: r.enabled,
+            outbound: r.outbound.clone(),
+            network: r.network.clone(),
+            domains: r.domains.clone(),
+            domain_suffixes: r.domain_suffixes.clone(),
+            domain_keywords: r.domain_keywords.clone(),
+            ip_cidrs: r.ip_cidrs.clone(),
+            rule_sets: r.rule_sets.clone(),
+            ports: r.ports.clone(),
+            process_names: r.process_names.clone(),
+            process_paths: r.process_paths.clone(),
+            process_path_regexes: r.process_path_regexes.clone(),
+            profile_id: r.profile_id.clone().unwrap_or_default(),
+            app_picker_open: false,
+            app_picker_tab: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RoutingProfileEditDraft {
+    pub id: String,
+    pub name: String,
+    pub default_outbound: String,
+    pub is_new: bool,
+    pub seed_default_rules: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RoutingProfilesManagerDraft {
+    pub editing: Option<RoutingProfileEditDraft>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PerAppManualRuleDraft {
+    pub scope: String,
+    pub name: String,
+    pub match_mode: String,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QuickRouteDraft {
+    pub process_name: String,
+    pub domain_suffix: String,
+    pub mode_by_domain: bool,
+    pub outbound: String,
+    pub profile_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTextTarget {
+    MixedPort,
+    TunMtu,
+    LightweightDelay,
+    RemoteDns,
+    DirectDns,
+    UrlTestUrl,
+    UrlTestConcurrency,
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsTextEditorDraft {
+    pub target: SettingsTextTarget,
+    pub title: String,
+    pub value: String,
+    pub placeholder: String,
+    pub mono: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerEditorKind {
+    ClashPort,
+    ClashSecret,
+    ClashPanel,
+    NativePort,
+    NativeSecret,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControllerEditorDraft {
+    pub kind: ControllerEditorKind,
+    pub host: String,
+    pub port: String,
+    pub secret: String,
+    pub panel_url: String,
+    pub secret_revealed: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigPreviewDraft {
+    pub json: String,
+    pub valid: bool,
+    pub warnings: Vec<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudSyncEditorKind {
+    WebDav,
+    Passphrase,
+    FileName,
+    RestoreConfirm,
 }
 
 #[derive(Debug, Clone)]
@@ -370,18 +758,34 @@ pub struct ConfirmDialogState {
     pub on_confirm: AppCommand,
 }
 
-/// Active modal dialog overlay state.
+/// Active modal dialog overlay state (singleton field on `HacAppState`).
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::large_enum_variant)]
 pub enum ActiveModal {
     #[default]
     None,
+    QrImport(QrImportDraft),
     NodeEditor(NodeEditorDraft),
     ChainEditor(ChainEditorDraft),
     ImportDialog(ImportDraft),
+    GroupEditor(GroupEditorDraft),
     OverridesEditor(OverridesDraft),
     PolicyGroupEditor(PolicyGroupDraft),
     RoutingRuleEditor(RoutingRuleDraft),
+    RoutingProfilesManager(RoutingProfilesManagerDraft),
     RuleSetsDialog,
+    PerAppManualRule(PerAppManualRuleDraft),
+    QuickRoute(QuickRouteDraft),
+    SettingsTextEditor(SettingsTextEditorDraft),
+    ControllerEditor(ControllerEditorDraft),
+    ConfigPreview(ConfigPreviewDraft),
+    BackupImport,
+    LinuxManualPrivilege {
+        command: String,
+    },
+    CloudSyncEditor(CloudSyncEditorKind),
+    TailscalePeerDetail(String),
+    TrafficFilter,
     Onboarding,
     StartupUpdate,
     StylePicker,
@@ -539,6 +943,12 @@ pub struct ToolUiState {
     // Traffic Analytics
     pub traffic_tab: usize,
     pub traffic_hovered: Option<usize>,
+    pub traffic_show_proxy: bool,
+    pub traffic_show_direct: bool,
+    pub traffic_min_bytes: u64,
+    pub traffic_expanded_key: Option<String>,
+    pub traffic_threshold_edit: TextEdit,
+    pub traffic_threshold_unit: usize,
 
     // Connections
     pub conn_search_edit: TextEdit,
@@ -547,6 +957,7 @@ pub struct ToolUiState {
     // Logs
     pub log_search_edit: TextEdit,
     pub log_paused: bool,
+    pub frozen_logs: Vec<CoreLogEntry>,
 
     // Tailscale
     pub ts_tab: usize,
@@ -558,6 +969,7 @@ pub struct ToolUiState {
     pub ts_accept_routes: bool,
     pub ts_exit_lan: bool,
     pub ts_detour_proxy: bool,
+    pub ts_dirty: bool,
     pub ts_edits_synced: bool,
 
     // Cloud Sync
@@ -569,6 +981,7 @@ pub struct ToolUiState {
     pub sync_enc_revealed: bool,
     pub sync_file_edit: TextEdit,
     pub sync_edits_synced: bool,
+    pub sync_pending_restore_prompt: bool,
 
     // Settings
     pub mixed_port_edit: TextEdit,
@@ -595,10 +1008,17 @@ impl Default for ToolUiState {
         Self {
             traffic_tab: 0,
             traffic_hovered: None,
+            traffic_show_proxy: true,
+            traffic_show_direct: true,
+            traffic_min_bytes: 0,
+            traffic_expanded_key: None,
+            traffic_threshold_edit: TextEdit::new("0"),
+            traffic_threshold_unit: 1, // MB
             conn_search_edit: TextEdit::default(),
             conn_outbound_filter: 0,
             log_search_edit: TextEdit::default(),
             log_paused: false,
+            frozen_logs: Vec::new(),
             ts_tab: 0,
             ts_hostname_edit: TextEdit::default(),
             ts_control_url_edit: TextEdit::default(),
@@ -608,6 +1028,7 @@ impl Default for ToolUiState {
             ts_accept_routes: false,
             ts_exit_lan: false,
             ts_detour_proxy: false,
+            ts_dirty: false,
             ts_edits_synced: false,
             sync_url_edit: TextEdit::default(),
             sync_user_edit: TextEdit::default(),
@@ -615,9 +1036,10 @@ impl Default for ToolUiState {
             sync_pass_revealed: false,
             sync_enc_pass_edit: TextEdit::default(),
             sync_enc_revealed: false,
-            sync_file_edit: TextEdit::new("hacbox-backup.json"),
+            sync_file_edit: TextEdit::new("hacbox-sync-v1.json"),
             sync_edits_synced: false,
-            mixed_port_edit: TextEdit::new("7890"),
+            sync_pending_restore_prompt: false,
+            mixed_port_edit: TextEdit::new("2080"),
             tun_mtu_edit: TextEdit::new("9000"),
             remote_dns_edit: TextEdit::default(),
             direct_dns_edit: TextEdit::default(),
@@ -625,7 +1047,7 @@ impl Default for ToolUiState {
             ctrl_port_edit: TextEdit::new("9090"),
             ctrl_secret_edit: TextEdit::default(),
             ctrl_secret_revealed: false,
-            lw_delay_edit: TextEdit::new("120"),
+            lw_delay_edit: TextEdit::new("60"),
             backup_import_edit: TextEdit::default(),
             show_backup_import: false,
             settings_edits_synced: false,
@@ -653,12 +1075,40 @@ pub struct ModalEdits {
     pub node_raw_json: TextEdit,
     pub node_auth_revealed: bool,
     pub node_advanced_open: bool,
+    pub node_alpn: TextEdit,
+    pub node_reality_pbk: TextEdit,
+    pub node_reality_sid: TextEdit,
+    pub node_ech_config: TextEdit,
+    pub node_ech_query_server: TextEdit,
+    pub node_vless_enc: TextEdit,
+    pub node_vmess_alter_id: TextEdit,
+    pub node_ws_host: TextEdit,
+    pub node_ws_path: TextEdit,
+    pub node_ws_early_data: TextEdit,
+    pub node_ws_early_header: TextEdit,
+    pub node_grpc_service: TextEdit,
+    pub node_xhttp_extra: TextEdit,
+    pub node_ss_plugin_opts: TextEdit,
+    pub node_hy2_up: TextEdit,
+    pub node_hy2_down: TextEdit,
+    pub node_hy2_obfs_pass: TextEdit,
+    pub node_hy2_ports: TextEdit,
+    pub node_hy2_hop: TextEdit,
+    pub node_wg_priv_key: TextEdit,
+    pub node_wg_peer_pub: TextEdit,
+    pub node_wg_psk: TextEdit,
+    pub node_wg_addrs: TextEdit,
+    pub node_wg_reserved: TextEdit,
+    pub node_wg_mtu: TextEdit,
+    pub node_mux_max_conns: TextEdit,
+    pub node_mux_min_streams: TextEdit,
 
     // ChainEditor
     pub chain_name: TextEdit,
     pub chain_hop_input: TextEdit,
+    pub chain_hop_search: TextEdit,
 
-    // ImportDialog
+    // ImportDialog & GroupEditor
     pub import_tab: usize,
     pub import_links: TextEdit,
     pub import_group_name: TextEdit,
@@ -666,9 +1116,20 @@ pub struct ModalEdits {
     pub import_sub_name: TextEdit,
     pub import_sub_ua: TextEdit,
     pub import_sub_interval: TextEdit,
+    pub group_edit_name: TextEdit,
+    pub group_edit_url: TextEdit,
+    pub group_edit_ua: TextEdit,
+    pub group_edit_interval: TextEdit,
 
     // OverridesEditor
     pub overrides_json: TextEdit,
+    pub overrides_prepend_rules: TextEdit,
+    pub overrides_append_rules: TextEdit,
+    pub overrides_direct_dns: TextEdit,
+    pub overrides_remote_dns: TextEdit,
+    pub overrides_merge_patch: TextEdit,
+    pub overrides_host_domain: TextEdit,
+    pub overrides_host_ips: TextEdit,
 
     // PolicyGroupEditor
     pub pg_tag: TextEdit,
@@ -677,9 +1138,11 @@ pub struct ModalEdits {
     pub pg_url: TextEdit,
     pub pg_interval: TextEdit,
     pub pg_tolerance: TextEdit,
+    pub pg_idle_timeout: TextEdit,
     pub pg_member_input: TextEdit,
+    pub pg_node_search: TextEdit,
 
-    // RoutingRuleEditor
+    // RoutingRuleEditor & RoutingProfilesManager
     pub rule_name: TextEdit,
     pub rule_domains: TextEdit,
     pub rule_suffixes: TextEdit,
@@ -689,15 +1152,34 @@ pub struct ModalEdits {
     pub rule_ports: TextEdit,
     pub rule_proc_names: TextEdit,
     pub rule_proc_paths: TextEdit,
+    pub rule_proc_regexes: TextEdit,
+    pub rule_app_search: TextEdit,
+    pub rp_edit_name: TextEdit,
 
     // RuleSetsDialog
     pub ruleset_tab: usize,
+    pub ruleset_add_open: bool,
+    pub ruleset_format: String,
+    pub ruleset_catalog_search: TextEdit,
     pub ruleset_tag: TextEdit,
     pub ruleset_name: TextEdit,
     pub ruleset_url: TextEdit,
+    pub ruleset_error: Option<String>,
+
+    // PerAppManualRule
+    pub per_app_name: TextEdit,
+    pub per_app_pattern: TextEdit,
+
+    // SettingsTextEditor & ControllerEditor
+    pub settings_modal_value: TextEdit,
+    pub ctrl_modal_host: TextEdit,
+    pub ctrl_modal_port: TextEdit,
+    pub ctrl_modal_secret: TextEdit,
+    pub ctrl_modal_panel_url: TextEdit,
 
     // Onboarding & ModeGuide
     pub onboarding_step: usize,
+    pub onboarding_preset: OnboardingPreset,
     pub mode_guide_tab: usize,
 }
 
@@ -716,6 +1198,11 @@ pub struct HacAppState {
     pub sidebar_collapsed: bool,
     pub tools_narrow_pushed: bool,
     pub last_tool_page: NavPage,
+    /// True when `NavPage::Settings` was pushed standalone (e.g. via Dashboard TitleBar gear)
+    /// so it renders full-stage with a `←` Back button instead of embedded inside Tools Split.
+    pub settings_standalone: bool,
+    pub return_page: NavPage,
+    pub update_tab: UpdateTab,
     pub proxies_subtab: usize,
     pub dashboard_style: DashboardStyle,
     pub modal: ActiveModal,
@@ -723,6 +1210,9 @@ pub struct HacAppState {
     pub active_popover: Option<String>,
     /// Preferred node grid column count (`0` = auto 4 cols at 1280px, `1..=4` = explicit).
     pub proxy_grid_columns: usize,
+    /// Collapsible Policy Group accordion state (first group auto-expanded on initial load).
+    pub expanded_policy_groups: HashSet<String>,
+    pub policy_groups_initialized: bool,
     pub toasts: ToastQueue,
     pub window_visible: bool,
     pub select_states: SelectStates,
@@ -824,11 +1314,12 @@ impl HacAppState {
     ) -> Self {
         let settings = AppSettings {
             outbound_mode: "RULE".into(),
-            mixed_port: 7890,
+            mixed_port: 2080,
             theme_mode: "SYSTEM".into(),
             language: "SYSTEM".into(),
             close_to_tray: true,
             auto_check_update: Some(true),
+            sync_file_name: "hacbox-sync-v1.json".into(),
             ..Default::default()
         };
         let initial_window_visible = !(launch.start_minimized && !launch.force_show);
@@ -842,12 +1333,17 @@ impl HacAppState {
             sidebar_mode: SidebarMode::Expanded,
             sidebar_collapsed: false,
             tools_narrow_pushed: false,
-            last_tool_page: NavPage::TrafficStats,
+            last_tool_page: NavPage::Connections,
+            settings_standalone: false,
+            return_page: NavPage::Dashboard,
+            update_tab: UpdateTab::App,
             proxies_subtab: 0,
             dashboard_style: DashboardStyle::Landmark,
             modal: ActiveModal::None,
             active_popover: None,
             proxy_grid_columns: 0,
+            expanded_policy_groups: HashSet::new(),
+            policy_groups_initialized: false,
             toasts: ToastQueue::default(),
             window_visible: initial_window_visible,
             select_states: SelectStates::default(),
@@ -969,7 +1465,19 @@ impl HacAppState {
     }
 
     pub fn cycle_sidebar_mode(&mut self) {
-        self.set_sidebar_mode(self.sidebar_mode.cycle());
+        self.cycle_sidebar_mode_effective(false);
+    }
+
+    /// Cycles sidebar mode respecting auto-folded narrow viewports (`< 780pt`):
+    /// `Hidden -> Expanded`, `Collapsed | effective_folded -> Hidden`, `Expanded -> Collapsed`.
+    pub fn cycle_sidebar_mode_effective(&mut self, effective_folded: bool) {
+        let next = match self.sidebar_mode {
+            SidebarMode::Hidden => SidebarMode::Expanded,
+            SidebarMode::Collapsed => SidebarMode::Hidden,
+            SidebarMode::Expanded if effective_folded => SidebarMode::Hidden,
+            SidebarMode::Expanded => SidebarMode::Collapsed,
+        };
+        self.set_sidebar_mode(next);
     }
 
     pub fn effective_sidebar_mode(&self, viewport_w: f32) -> SidebarMode {
@@ -987,8 +1495,61 @@ impl HacAppState {
         (viewport_w - self.effective_sidebar_mode(viewport_w).width()).max(320.0)
     }
 
+    /// Computes the actual inner pixel width available to the active detail pane
+    /// (subtracting outer gutter and the `286`/`310pt` Tools Master Rail + `22pt` gap when split).
+    pub fn detail_pane_width(&self, viewport_w: f32) -> f32 {
+        let stage_w = self.stage_width(viewport_w);
+        let gutter = if stage_w < 580.0 {
+            16.0
+        } else if stage_w >= 1160.0 {
+            28.0
+        } else {
+            24.0
+        };
+        let content_w = (stage_w.min(1600.0) - 2.0 * gutter).max(320.0);
+        if self.page.is_tool_hub_member()
+            && !(self.page == NavPage::Settings && self.settings_standalone)
+            && stage_w >= PRISM_TOOLS_SPLIT_BREAKPOINT
+        {
+            let master_w = if stage_w >= 1220.0 { 310.0 } else { 286.0 };
+            (content_w - master_w - 22.0).max(320.0)
+        } else {
+            content_w
+        }
+    }
+
+    /// Opens Settings as a full-stage standalone pushed screen (from Dashboard gear),
+    /// remembering the caller page for the TitleBar `←` Back button.
+    pub fn open_standalone_settings(&mut self) {
+        if self.page != NavPage::Settings {
+            self.return_page = self.page;
+        }
+        self.settings_standalone = true;
+        self.navigate(NavPage::Settings);
+    }
+
+    /// Exits standalone Settings back to `self.return_page`.
+    pub fn go_back_from_standalone(&mut self) {
+        self.settings_standalone = false;
+        let target = if self.return_page == NavPage::Settings {
+            NavPage::Dashboard
+        } else {
+            self.return_page
+        };
+        self.navigate(target);
+    }
+
+    /// Opens Updates directly on the requested tab (`App` or `Core`) inside Tools.
+    pub fn open_updates_tab(&mut self, tab: UpdateTab) {
+        self.update_tab = tab;
+        self.settings_standalone = false;
+        self.navigate(NavPage::Updates);
+        self.tools_narrow_pushed = true;
+    }
+
     pub fn navigate_primary(&mut self, item: PrimaryNavItem) {
         self.close_popover();
+        self.settings_standalone = false;
         match item {
             PrimaryNavItem::Dashboard => self.navigate(NavPage::Dashboard),
             PrimaryNavItem::Proxies => self.navigate(NavPage::Proxies),
@@ -997,7 +1558,7 @@ impl HacAppState {
                 let target = if self.last_tool_page.is_tool_hub_member() {
                     self.last_tool_page
                 } else {
-                    NavPage::TrafficStats
+                    NavPage::Connections
                 };
                 self.navigate(target);
                 self.tools_narrow_pushed = false;
@@ -1008,9 +1569,19 @@ impl HacAppState {
 
     pub fn navigate(&mut self, next: NavPage) {
         self.close_popover();
+        if next != NavPage::Settings {
+            self.settings_standalone = false;
+        }
         if next.is_tool_hub_member() {
-            self.last_tool_page = next;
-            self.tools_narrow_pushed = true;
+            if !(next == NavPage::Settings && self.settings_standalone) {
+                self.last_tool_page = next;
+                self.tools_narrow_pushed = true;
+            }
+            if next == NavPage::WinBridge {
+                self.app_proxy_scope = "win_bridge".into();
+            } else if next == NavPage::AppProxy {
+                self.app_proxy_scope = "tun".into();
+            }
         } else if next == NavPage::Proxies {
             self.proxies_subtab = 0;
         } else if next == NavPage::PolicyGroups {
@@ -1033,16 +1604,19 @@ impl HacAppState {
             }),
             NavPage::PolicyGroups => self.dispatch(AppCommand::RefreshPolicyGroups),
             NavPage::Tailscale => self.dispatch(AppCommand::RefreshTailscale),
-            NavPage::AppProxy => {
+            NavPage::WinBridge | NavPage::AppProxy => {
+                let scope = if next == NavPage::WinBridge {
+                    "win_bridge"
+                } else {
+                    "tun"
+                };
                 if self.installed_apps.is_empty() {
                     self.dispatch(AppCommand::RefreshInstalledApps { force: false });
                 }
-                if self.app_bundles.is_empty() {
-                    self.dispatch(AppCommand::RefreshAppBundles {
-                        force: false,
-                        scope: self.app_proxy_scope.clone(),
-                    });
-                }
+                self.dispatch(AppCommand::RefreshAppBundles {
+                    force: false,
+                    scope: scope.to_string(),
+                });
             }
             NavPage::Routing if self.rule_sets.entries.is_empty() => {
                 self.dispatch(AppCommand::RefreshRuleSets);
@@ -1052,6 +1626,38 @@ impl HacAppState {
         if was_logs && next != NavPage::Logs && self.log_stream_enabled {
             self.log_stream_enabled = false;
             self.dispatch(AppCommand::SetLogStream(false));
+        }
+    }
+
+    /// Returns the mode-scoped TUN per-app entries (`per_app_bypass_entries` when bypass mode,
+    /// `per_app_proxy_entries` when allowlist mode, falling back to legacy `per_app_entries`).
+    pub fn active_tun_entries(&self) -> &[PerAppEntry] {
+        if self.settings.per_app_bypass_mode {
+            if let Some(ref list) = self.settings.per_app_bypass_entries {
+                list.as_slice()
+            } else {
+                self.settings.per_app_entries.as_slice()
+            }
+        } else if let Some(ref list) = self.settings.per_app_proxy_entries {
+            list.as_slice()
+        } else {
+            self.settings.per_app_entries.as_slice()
+        }
+    }
+
+    /// Returns the mode-scoped TUN per-app bundles (`tun_bypass_bundles` when bypass mode,
+    /// `tun_proxy_bundles` when allowlist mode, falling back to legacy `tun_app_bundles`).
+    pub fn active_tun_bundles(&self) -> &[String] {
+        if self.settings.per_app_bypass_mode {
+            if let Some(ref list) = self.settings.tun_bypass_bundles {
+                list.as_slice()
+            } else {
+                self.settings.tun_app_bundles.as_slice()
+            }
+        } else if let Some(ref list) = self.settings.tun_proxy_bundles {
+            list.as_slice()
+        } else {
+            self.settings.tun_app_bundles.as_slice()
         }
     }
 
@@ -1158,6 +1764,16 @@ impl HacAppState {
         if let Some(rg) = snap.runtime_groups {
             self.runtime_groups = rg;
         }
+        if !self.policy_groups_initialized
+            && let Some(first_tag) = self
+                .runtime_groups
+                .first()
+                .map(|g| g.tag.clone())
+                .or_else(|| self.policy_groups.first().map(|g| g.tag.clone()))
+        {
+            self.expanded_policy_groups.insert(first_tag);
+            self.policy_groups_initialized = true;
+        }
         if let Some(ts) = snap.tailscale_status {
             self.tailscale_status = ts;
         }
@@ -1200,7 +1816,7 @@ impl HacAppState {
             let port = if self.settings.mixed_port > 0 {
                 self.settings.mixed_port
             } else {
-                7890
+                2080
             };
             self.tools.mixed_port_edit.replace_text(port.to_string());
             let mtu = if self.settings.tun_mtu > 0 {
@@ -1234,7 +1850,11 @@ impl HacAppState {
             self.tools
                 .ctrl_secret_edit
                 .replace_text(self.settings.external_controller.secret.clone());
-            let delay = self.settings.lightweight_delay_sec.unwrap_or(120).max(0);
+            let delay = self
+                .settings
+                .lightweight_delay_sec
+                .unwrap_or(60)
+                .clamp(1, 3600);
             self.tools.lw_delay_edit.replace_text(delay.to_string());
             self.tools.settings_edits_synced = true;
         }
@@ -1253,7 +1873,7 @@ impl HacAppState {
                 .sync_enc_pass_edit
                 .replace_text(self.settings.sync_encryption_password.clone());
             let file_name = if self.settings.sync_file_name.trim().is_empty() {
-                "hacbox-backup.json".to_string()
+                "hacbox-sync-v1.json".to_string()
             } else {
                 self.settings.sync_file_name.clone()
             };
@@ -1279,6 +1899,7 @@ impl HacAppState {
                 .detour_mode
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("PROXY"));
+            self.tools.ts_dirty = false;
             self.tools.ts_edits_synced = true;
         }
     }
@@ -1305,24 +1926,112 @@ impl HacAppState {
                 self.modal_edits.node_method.replace_text(d.method.clone());
                 self.modal_edits
                     .node_transport
-                    .replace_text(d.transport.clone());
+                    .replace_text(if d.transport.trim().is_empty() {
+                        "tcp".to_string()
+                    } else {
+                        d.transport.clone()
+                    });
                 self.modal_edits.node_sni.replace_text(d.sni.clone());
                 self.modal_edits
                     .node_raw_json
                     .replace_text(d.raw_sing_box_json.clone());
+                self.modal_edits.node_alpn.replace_text(d.alpn.clone());
+                self.modal_edits
+                    .node_reality_pbk
+                    .replace_text(d.reality_public_key.clone());
+                self.modal_edits
+                    .node_reality_sid
+                    .replace_text(d.reality_short_id.clone());
+                self.modal_edits
+                    .node_ech_config
+                    .replace_text(extra_str(&d.extra, "echConfig"));
+                self.modal_edits
+                    .node_ech_query_server
+                    .replace_text(extra_str(&d.extra, "echQueryServerName"));
+                self.modal_edits
+                    .node_vless_enc
+                    .replace_text(extra_str(&d.extra, "vlessEncryption"));
+                self.modal_edits
+                    .node_vmess_alter_id
+                    .replace_text(extra_str(&d.extra, "alterId"));
+                self.modal_edits
+                    .node_ws_host
+                    .replace_text(extra_str(&d.extra, "wsHost"));
+                self.modal_edits
+                    .node_ws_path
+                    .replace_text(extra_str(&d.extra, "wsPath"));
+                self.modal_edits
+                    .node_ws_early_data
+                    .replace_text(extra_str(&d.extra, "wsMaxEarlyData"));
+                self.modal_edits
+                    .node_ws_early_header
+                    .replace_text(extra_str(&d.extra, "wsEarlyDataHeaderName"));
+                self.modal_edits
+                    .node_grpc_service
+                    .replace_text(extra_str(&d.extra, "grpcServiceName"));
+                self.modal_edits
+                    .node_xhttp_extra
+                    .replace_text(extra_str(&d.extra, "xhttpExtra"));
+                self.modal_edits
+                    .node_ss_plugin_opts
+                    .replace_text(extra_str(&d.extra, "pluginOpts"));
+                self.modal_edits
+                    .node_hy2_up
+                    .replace_text(extra_str(&d.extra, "upMbps"));
+                self.modal_edits
+                    .node_hy2_down
+                    .replace_text(extra_str(&d.extra, "downMbps"));
+                self.modal_edits
+                    .node_hy2_obfs_pass
+                    .replace_text(extra_str(&d.extra, "obfsPassword"));
+                self.modal_edits
+                    .node_hy2_ports
+                    .replace_text(extra_str(&d.extra, "serverPorts"));
+                self.modal_edits
+                    .node_hy2_hop
+                    .replace_text(extra_str(&d.extra, "hopInterval"));
+                self.modal_edits
+                    .node_wg_priv_key
+                    .replace_text(extra_str(&d.extra, "privateKey"));
+                self.modal_edits
+                    .node_wg_peer_pub
+                    .replace_text(extra_str(&d.extra, "peerPublicKey"));
+                self.modal_edits
+                    .node_wg_psk
+                    .replace_text(extra_str(&d.extra, "preSharedKey"));
+                self.modal_edits
+                    .node_wg_addrs
+                    .replace_text(extra_str(&d.extra, "localAddress"));
+                self.modal_edits
+                    .node_wg_reserved
+                    .replace_text(extra_str(&d.extra, "reserved"));
+                self.modal_edits
+                    .node_wg_mtu
+                    .replace_text(extra_str(&d.extra, "mtu"));
+                self.modal_edits
+                    .node_mux_max_conns
+                    .replace_text(extra_str(&d.extra, "muxMaxConnections"));
+                self.modal_edits
+                    .node_mux_min_streams
+                    .replace_text(extra_str(&d.extra, "muxMinStreams"));
                 self.modal_edits.node_auth_revealed = false;
                 self.modal_edits.node_advanced_open = !d.raw_sing_box_json.trim().is_empty();
             }
             ActiveModal::ChainEditor(d) => {
                 self.modal_edits.chain_name.replace_text(d.name.clone());
                 self.modal_edits.chain_hop_input.clear();
+                self.modal_edits.chain_hop_search.clear();
             }
             ActiveModal::ImportDialog(d) => {
-                self.modal_edits.import_tab = if d.subscription_url.trim().is_empty() {
-                    0
-                } else {
-                    1
-                };
+                self.modal_edits.import_tab = d.initial_tab.unwrap_or_else(|| {
+                    if !d.subscription_url.trim().is_empty() {
+                        0
+                    } else if !d.text.trim().is_empty() {
+                        1
+                    } else {
+                        0
+                    }
+                });
                 self.modal_edits.import_links.replace_text(d.text.clone());
                 self.modal_edits
                     .import_group_name
@@ -1345,10 +2054,54 @@ impl HacAppState {
                     .import_sub_interval
                     .replace_text(iv.to_string());
             }
+            ActiveModal::GroupEditor(d) => {
+                self.modal_edits
+                    .group_edit_name
+                    .replace_text(d.name.clone());
+                self.modal_edits
+                    .group_edit_url
+                    .replace_text(d.subscription_url.clone());
+                self.modal_edits
+                    .group_edit_ua
+                    .replace_text(d.user_agent.clone());
+                let iv = if d.auto_update_interval_hr > 0 {
+                    d.auto_update_interval_hr
+                } else {
+                    24
+                };
+                self.modal_edits
+                    .group_edit_interval
+                    .replace_text(iv.to_string());
+            }
             ActiveModal::OverridesEditor(d) => {
                 self.modal_edits
                     .overrides_json
                     .replace_text(d.override_json.clone());
+                self.modal_edits.overrides_prepend_rules.replace_text(
+                    d.config
+                        .prepend_rules
+                        .as_ref()
+                        .map(|v| v.join("\n"))
+                        .unwrap_or_default(),
+                );
+                self.modal_edits.overrides_append_rules.replace_text(
+                    d.config
+                        .append_rules
+                        .as_ref()
+                        .map(|v| v.join("\n"))
+                        .unwrap_or_default(),
+                );
+                self.modal_edits
+                    .overrides_direct_dns
+                    .replace_text(d.config.direct_dns.clone().unwrap_or_default());
+                self.modal_edits
+                    .overrides_remote_dns
+                    .replace_text(d.config.remote_dns.clone().unwrap_or_default());
+                self.modal_edits
+                    .overrides_merge_patch
+                    .replace_text(d.config.json_merge_patch.clone().unwrap_or_default());
+                self.modal_edits.overrides_host_domain.clear();
+                self.modal_edits.overrides_host_ips.clear();
             }
             ActiveModal::PolicyGroupEditor(d) => {
                 self.modal_edits.pg_tag.replace_text(d.tag.clone());
@@ -1368,16 +2121,25 @@ impl HacAppState {
                 let iv = if d.interval_sec > 0 {
                     d.interval_sec
                 } else {
-                    300
+                    600
                 };
                 let tol = if d.tolerance_ms > 0 {
                     d.tolerance_ms
                 } else {
                     50
                 };
+                let idle = if d.idle_timeout_sec > 0 {
+                    d.idle_timeout_sec
+                } else {
+                    1800
+                };
                 self.modal_edits.pg_interval.replace_text(iv.to_string());
                 self.modal_edits.pg_tolerance.replace_text(tol.to_string());
+                self.modal_edits
+                    .pg_idle_timeout
+                    .replace_text(idle.to_string());
                 self.modal_edits.pg_member_input.clear();
+                self.modal_edits.pg_node_search.clear();
             }
             ActiveModal::RoutingRuleEditor(d) => {
                 self.modal_edits.rule_name.replace_text(d.name.clone());
@@ -1399,24 +2161,113 @@ impl HacAppState {
                 self.modal_edits
                     .rule_proc_paths
                     .replace_text(d.process_paths.clone());
+                self.modal_edits
+                    .rule_proc_regexes
+                    .replace_text(d.process_path_regexes.clone());
+                self.modal_edits.rule_app_search.clear();
+            }
+            ActiveModal::RoutingProfilesManager(d) => {
+                if let Some(ref edit) = d.editing {
+                    self.modal_edits
+                        .rp_edit_name
+                        .replace_text(edit.name.clone());
+                } else {
+                    self.modal_edits.rp_edit_name.clear();
+                }
             }
             ActiveModal::RuleSetsDialog => {
                 self.modal_edits.ruleset_tab = 0;
+                self.modal_edits.ruleset_add_open = false;
+                self.modal_edits.ruleset_format = "binary".to_string();
+                self.modal_edits.ruleset_catalog_search.clear();
                 self.modal_edits.ruleset_tag.clear();
                 self.modal_edits.ruleset_name.clear();
                 self.modal_edits.ruleset_url.clear();
+                self.modal_edits.ruleset_error = None;
+            }
+            ActiveModal::PerAppManualRule(d) => {
+                self.modal_edits.per_app_name.replace_text(d.name.clone());
+                self.modal_edits
+                    .per_app_pattern
+                    .replace_text(d.pattern.clone());
+            }
+            ActiveModal::SettingsTextEditor(d) => {
+                self.modal_edits
+                    .settings_modal_value
+                    .replace_text(d.value.clone());
+            }
+            ActiveModal::ControllerEditor(d) => {
+                self.modal_edits
+                    .ctrl_modal_host
+                    .replace_text(d.host.clone());
+                self.modal_edits
+                    .ctrl_modal_port
+                    .replace_text(d.port.clone());
+                self.modal_edits
+                    .ctrl_modal_secret
+                    .replace_text(d.secret.clone());
+                self.modal_edits
+                    .ctrl_modal_panel_url
+                    .replace_text(d.panel_url.clone());
+            }
+            ActiveModal::BackupImport => {
+                self.tools.backup_import_edit.clear();
+            }
+            ActiveModal::CloudSyncEditor(_) => {
+                self.sync_tool_edits_from_settings(true);
+            }
+            ActiveModal::TrafficFilter => {
+                let b = self.tools.traffic_min_bytes;
+                if b == 0 {
+                    self.tools.traffic_threshold_unit = 1;
+                    self.tools.traffic_threshold_edit.replace_text("0");
+                } else if b >= 1024 * 1024 * 1024 && b.is_multiple_of(1024 * 1024 * 1024) {
+                    self.tools.traffic_threshold_unit = 2;
+                    self.tools
+                        .traffic_threshold_edit
+                        .replace_text((b / (1024 * 1024 * 1024)).to_string());
+                } else if b >= 1024 * 1024 && b.is_multiple_of(1024 * 1024) {
+                    self.tools.traffic_threshold_unit = 1;
+                    self.tools
+                        .traffic_threshold_edit
+                        .replace_text((b / (1024 * 1024)).to_string());
+                } else {
+                    self.tools.traffic_threshold_unit = 0;
+                    self.tools
+                        .traffic_threshold_edit
+                        .replace_text((b / 1024).to_string());
+                }
             }
             ActiveModal::Onboarding => {
                 self.modal_edits.onboarding_step = 0;
+                self.modal_edits.onboarding_preset = if self.platform == PlatformKind::Windows {
+                    OnboardingPreset::SysAndBridge
+                } else {
+                    OnboardingPreset::SysOnly
+                };
             }
             ActiveModal::ModeGuide => {
                 self.modal_edits.mode_guide_tab = 0;
             }
             ActiveModal::None
+            | ActiveModal::QrImport(_)
+            | ActiveModal::QuickRoute(_)
+            | ActiveModal::ConfigPreview(_)
+            | ActiveModal::LinuxManualPrivilege { .. }
+            | ActiveModal::TailscalePeerDetail(_)
             | ActiveModal::StartupUpdate
             | ActiveModal::StylePicker
             | ActiveModal::Confirm(_) => {}
         }
+    }
+
+    pub fn open_qr_import(&mut self, group_id: i64) {
+        self.close_popover();
+        self.modal = ActiveModal::QrImport(QrImportDraft {
+            group_id,
+            stage: None,
+            error: None,
+        });
     }
 
     pub fn open_node_editor(&mut self, draft: NodeEditorDraft) {
@@ -1425,8 +2276,13 @@ impl HacAppState {
         self.sync_modal_edits_from_active();
     }
 
-    pub fn open_chain_editor(&mut self, draft: ChainEditorDraft) {
+    pub fn open_chain_editor(&mut self, mut draft: ChainEditorDraft) {
         self.close_popover();
+        if draft.hops.len() < 2 {
+            while draft.hops.len() < 2 {
+                draft.hops.push(String::new());
+            }
+        }
         self.modal = ActiveModal::ChainEditor(draft);
         self.sync_modal_edits_from_active();
     }
@@ -1437,14 +2293,48 @@ impl HacAppState {
         self.sync_modal_edits_from_active();
     }
 
-    pub fn open_overrides_editor(&mut self, draft: OverridesDraft) {
+    pub fn open_group_editor(&mut self, draft: GroupEditorDraft) {
         self.close_popover();
+        self.modal = ActiveModal::GroupEditor(draft);
+        self.sync_modal_edits_from_active();
+    }
+
+    pub fn open_overrides_editor(&mut self, mut draft: OverridesDraft) {
+        self.close_popover();
+        if draft.override_json.trim().is_empty() && !draft.config.enabled {
+            if let Some(raw) = self.settings.override_json.as_deref()
+                && !raw.trim().is_empty()
+            {
+                draft = OverridesDraft::from_raw_json(raw);
+            }
+        } else if !draft.override_json.trim().is_empty()
+            && !draft.config.enabled
+            && draft.hosts_rows.is_empty()
+            && draft.config.prepend_rules.is_none()
+            && draft.config.append_rules.is_none()
+            && draft.config.json_merge_patch.is_none()
+        {
+            let parsed = OverridesDraft::from_raw_json(&draft.override_json);
+            draft.config = parsed.config;
+            draft.hosts_rows = parsed.hosts_rows;
+        }
         self.modal = ActiveModal::OverridesEditor(draft);
         self.sync_modal_edits_from_active();
     }
 
-    pub fn open_policy_group_editor(&mut self, draft: PolicyGroupDraft) {
+    pub fn open_policy_group_editor(&mut self, mut draft: PolicyGroupDraft) {
         self.close_popover();
+        if draft.node_source.is_empty() {
+            draft.node_source = if !draft.include_all_nodes {
+                "manual".to_string()
+            } else if draft.source_group_ids.contains(&-1) {
+                "all".to_string()
+            } else if !draft.source_group_ids.is_empty() {
+                "sub".to_string()
+            } else {
+                "current_sub".to_string()
+            };
+        }
         self.modal = ActiveModal::PolicyGroupEditor(draft);
         self.sync_modal_edits_from_active();
     }
@@ -1455,11 +2345,95 @@ impl HacAppState {
         self.sync_modal_edits_from_active();
     }
 
+    pub fn open_routing_profiles_manager(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::RoutingProfilesManager(RoutingProfilesManagerDraft::default());
+        self.sync_modal_edits_from_active();
+    }
+
     pub fn open_rule_sets_dialog(&mut self) {
         self.close_popover();
         self.modal = ActiveModal::RuleSetsDialog;
         self.sync_modal_edits_from_active();
         self.dispatch(AppCommand::RefreshRuleSets);
+    }
+
+    pub fn open_per_app_manual_rule(&mut self, scope: impl Into<String>) {
+        self.close_popover();
+        let default_mode = if self.platform == PlatformKind::MacOS {
+            "bundle_prefix"
+        } else {
+            "process_name"
+        };
+        self.modal = ActiveModal::PerAppManualRule(PerAppManualRuleDraft {
+            scope: scope.into(),
+            name: String::new(),
+            match_mode: default_mode.to_string(),
+            pattern: String::new(),
+        });
+        self.sync_modal_edits_from_active();
+    }
+
+    pub fn open_quick_route(&mut self, draft: QuickRouteDraft) {
+        self.close_popover();
+        self.modal = ActiveModal::QuickRoute(draft);
+    }
+
+    pub fn open_settings_text_editor(&mut self, draft: SettingsTextEditorDraft) {
+        self.close_popover();
+        self.modal = ActiveModal::SettingsTextEditor(draft);
+        self.sync_modal_edits_from_active();
+    }
+
+    pub fn open_controller_editor(&mut self, draft: ControllerEditorDraft) {
+        self.close_popover();
+        self.modal = ActiveModal::ControllerEditor(draft);
+        self.sync_modal_edits_from_active();
+    }
+
+    pub fn open_config_preview(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::ConfigPreview(ConfigPreviewDraft {
+            loading: true,
+            ..Default::default()
+        });
+        self.dispatch(AppCommand::PreviewConfig {
+            override_json: None,
+        });
+    }
+
+    pub fn open_backup_import(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::BackupImport;
+        self.sync_modal_edits_from_active();
+    }
+
+    pub fn open_linux_manual_privilege(&mut self, command: String) {
+        self.close_popover();
+        self.modal = ActiveModal::LinuxManualPrivilege { command };
+    }
+
+    pub fn open_cloud_sync_editor(&mut self, kind: CloudSyncEditorKind) {
+        self.close_popover();
+        self.modal = ActiveModal::CloudSyncEditor(kind);
+        self.sync_modal_edits_from_active();
+    }
+
+    pub fn open_tailscale_peer_detail(&mut self, stable_id: String) {
+        self.close_popover();
+        self.modal = ActiveModal::TailscalePeerDetail(stable_id);
+    }
+
+    pub fn open_traffic_filter(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::TrafficFilter;
+        self.sync_modal_edits_from_active();
+    }
+
+    pub fn open_onboarding(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::Onboarding;
+        self.sync_modal_edits_from_active();
     }
 
     pub fn open_confirm(&mut self, confirm: ConfirmDialogState) {
@@ -1491,20 +2465,36 @@ impl HacAppState {
 
     /// Reads clipboard via Rune's `Tx` and dispatches QR image decode or text link import.
     pub fn read_qr_clipboard(&mut self, tx: &mut Tx, group_id: i64) {
+        if let ActiveModal::QrImport(ref mut d) = self.modal {
+            d.error = None;
+            d.stage = Some("reading".to_string());
+        }
         tx.read_clipboard(move |st: &mut HacAppState, content, _| {
             if let Some(img) = content.image() {
+                if let ActiveModal::QrImport(ref mut d) = st.modal {
+                    d.stage = Some("decoding".to_string());
+                }
                 st.dispatch(AppCommand::ImportQrImageBytes {
                     png_bytes: img.png().to_vec(),
                     group_id,
                 });
             } else if !content.text().trim().is_empty() {
+                if let ActiveModal::QrImport(ref mut d) = st.modal {
+                    d.stage = Some("importing".to_string());
+                }
                 st.dispatch(AppCommand::ImportLinks {
                     text: content.text().to_string(),
                     group_id,
                     group_name: String::new(),
                 });
             } else {
-                st.push_toast(ToastTone::Warning, st.strings().clipboard_empty);
+                let msg = st.strings().clipboard_empty.to_string();
+                if let ActiveModal::QrImport(ref mut d) = st.modal {
+                    d.stage = None;
+                    d.error = Some(msg);
+                } else {
+                    st.push_toast(ToastTone::Warning, msg);
+                }
             }
         });
     }

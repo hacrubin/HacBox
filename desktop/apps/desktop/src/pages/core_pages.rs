@@ -23,11 +23,11 @@ pub use profiles::view_profiles;
 pub use proxies::view_proxies;
 pub use routing::view_routing;
 
-use hacbox_ui::{HacGlyph, HacTheme, hac_icon};
-use rune::{Color, Cursor, El, IntoPressHandler, el, row, text};
+use hacbox_ui::{HacGlyph, HacTheme, hac_icon, prism_embedded_header};
+use rune::{Color, Cursor, El, IntoPressHandler, el};
 
-/// Compact circular SVG icon button (`28 × 28pt`) for inline card/row actions
-/// (zero Unicode/ASCII fake glyphs, `CpuFirst::Only` safe).
+/// Compact circular SVG icon button (`28 × 28pt`) with floating Prism hover tooltip
+/// for inline card/row actions (zero Unicode/ASCII fake glyphs, `CpuFirst::Only` safe).
 pub(super) fn micro_icon_button<M>(
     theme: &HacTheme,
     key: impl Into<String>,
@@ -38,13 +38,15 @@ pub(super) fn micro_icon_button<M>(
     on_press: impl IntoPressHandler<M>,
 ) -> El {
     let t = &theme.tokens;
+    let label_str = label.into();
     let fg = if danger { t.red } else { t.text_muted };
     let hover = if danger { t.red_soft } else { t.hover };
 
     let mut btn = el()
         .key(key.into())
         .role("button")
-        .label(label.into())
+        .label(label_str.clone())
+        .help(label_str)
         .size(28.0, 28.0)
         .radius(14.0)
         .fill(Color::TRANSPARENT)
@@ -64,47 +66,15 @@ pub(super) fn micro_icon_button<M>(
     btn
 }
 
-/// Sleek embedded page subheader (`17pt` Bold title + optional subtitle + trailing controls)
-/// tailored for both standalone stage views and the Tools Split Workspace Detail Stage.
+/// Sleek pure-typography embedded page subheader (`17pt` Bold title + optional subtitle +
+/// trailing controls; zero tinted icon square) matching Electron `PrismLayout.tsx:222-242`.
 pub(super) fn embedded_subheader(
     theme: &HacTheme,
     title: impl Into<String>,
     subtitle: Option<&str>,
     actions: Vec<El>,
 ) -> El {
-    let t = &theme.tokens;
-    let mut left = row()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .center_y()
-        .gap(10.0)
-        .child(
-            text(title.into())
-                .font(theme.ty.section_title)
-                .color(t.text)
-                .single_line(),
-        );
-    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
-        left = left.child(
-            text(sub.to_string())
-                .font(theme.ty.caption)
-                .color(t.text_muted)
-                .single_line(),
-        );
-    }
-
-    let mut bar = row()
-        .w_full()
-        .flex_wrap()
-        .center_y()
-        .justify_between()
-        .gap(10.0)
-        .child(left);
-    if !actions.is_empty() {
-        bar = bar.child(row().center_y().flex_wrap().gap(8.0).children(actions));
-    }
-    bar
+    prism_embedded_header(theme, title, subtitle, actions)
 }
 
 #[cfg(test)]
@@ -121,7 +91,9 @@ mod tests {
     use hacbox_updater::{DesktopReleaseInfo, DesktopUpdatePhase};
     use rune::{Env, Runtime};
 
-    use crate::app_state::{DashboardStyle, HacAppState, LaunchOptions, NavPage, TrafficTick};
+    use crate::app_state::{
+        ActiveModal, DashboardStyle, HacAppState, LaunchOptions, NavPage, TrafficTick,
+    };
     use crate::commands::{AppCommand, CommandBus};
     use crate::view_shell;
 
@@ -405,26 +377,32 @@ mod tests {
             rt.frame(0.0);
         }
 
-        // Windows shows WinBridge scope switcher when on AppProxy.
+        // Windows shows WinBridge controls on NavPage::WinBridge and TUN controls on NavPage::AppProxy.
         rt.update(|s, _| {
             s.platform = PlatformKind::Windows;
-            s.app_proxy_scope = "win_bridge".to_string();
+            s.page = NavPage::WinBridge;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("app-proxy-winbridge-master").is_some());
+        assert!(rt.find("app-proxy-tun-master").is_none());
+
+        rt.update(|s, _| {
+            s.platform = PlatformKind::Windows;
             s.page = NavPage::AppProxy;
         });
         rt.frame(0.0);
-        assert!(rt.find("app-proxy-win-scope").is_some());
-        assert!(rt.find("app-proxy-winbridge-master").is_some());
+        assert!(rt.find("app-proxy-winbridge-master").is_none());
+        assert!(rt.find("app-proxy-tun-master").is_some());
 
-        // Linux MUST hide Windows-only WinBridge controls cleanly.
+        // Linux MUST hide Windows-only WinBridge controls cleanly even if WinBridge page is forced.
         rt.update(|s, _| {
             s.platform = PlatformKind::Linux;
             s.app_proxy_scope = "win_bridge".to_string();
-            s.page = NavPage::AppProxy;
+            s.page = NavPage::WinBridge;
         });
         rt.frame(0.0);
-        assert!(rt.find("app-proxy-win-scope").is_none());
         assert!(rt.find("app-proxy-winbridge-master").is_none());
-        assert!(rt.find("app-proxy-linux-tun-master").is_some());
+        assert!(rt.find("app-proxy-tun-master").is_some());
 
         // macOS MUST also hide Windows-only WinBridge controls.
         rt.update(|s, _| {
@@ -432,8 +410,8 @@ mod tests {
             s.page = NavPage::AppProxy;
         });
         rt.frame(0.0);
-        assert!(rt.find("app-proxy-win-scope").is_none());
-        assert!(rt.find("app-proxy-mac-tun-master").is_some());
+        assert!(rt.find("app-proxy-winbridge-master").is_none());
+        assert!(rt.find("app-proxy-tun-master").is_some());
     }
 
     #[test]
@@ -594,6 +572,7 @@ mod tests {
                 NavPage::PolicyGroups,
                 NavPage::Profiles,
                 NavPage::Routing,
+                NavPage::WinBridge,
                 NavPage::AppProxy,
             ] {
                 rt.update(|s, _| s.page = page);
@@ -721,6 +700,93 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("node-select-1").is_none());
         assert!(rt.find("pg-subtab-seg").is_none());
-        assert!(rt.find("pg-add-group").is_some());
+        assert!(rt.find("titlebar-pg-add").is_some());
+        assert!(rt.find("pg-card-Proxy").is_some());
+    }
+
+    #[test]
+    fn wave_b1_profiles_policy_routing_and_app_proxy_interactions() {
+        let (mut st, _rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        st.settings.per_app_enabled = true;
+        st.rules[0].network = "tcp".to_string();
+        st.rules[0].process_path_regexes = ".*chrome.*".to_string();
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 800.0), Env::new(false, 1.0));
+
+        // 1. Profiles `•••` popover -> Edit opens dedicated GroupEditor (NOT ImportDialog).
+        rt.update(|s, _| s.page = NavPage::Profiles);
+        rt.frame(0.0);
+        let (mx, my) = rt.find("prof-more-10").expect("profile card more button");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.05);
+        let (ex, ey) = rt
+            .find("prof-menu-edit-10")
+            .expect("profile menu edit item");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.05);
+        assert!(matches!(rt.state.modal, ActiveModal::GroupEditor(ref d) if d.id == 10));
+        rt.update(|s, _| s.close_modal());
+
+        // 2. Policy Groups collapsible accordion + 4-col candidate menu.
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(true);
+            s.page = NavPage::Proxies;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("pg-cand-Proxy-🇯🇵 Tokyo-01").is_some());
+        assert!(rt.find("pg-cand-more-Proxy-1").is_some());
+        let (hx, hy) = rt.find("pg-hdr-Proxy").expect("policy group header");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.05);
+        assert!(rt.find("pg-cand-Proxy-🇯🇵 Tokyo-01").is_none());
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.05);
+        assert!(rt.find("pg-cand-Proxy-🇯🇵 Tokyo-01").is_some());
+
+        // 3. Routing Manage Profiles button + lossless rule editor draft.
+        rt.update(|s, _| s.page = NavPage::Routing);
+        rt.frame(0.0);
+        let (rx_x, rx_y) = rt
+            .find("routing-manage-profiles")
+            .expect("manage routing profiles button");
+        rt.pointer_down(rx_x, rx_y);
+        rt.pointer_up(rx_x, rx_y);
+        rt.frame(0.05);
+        assert!(matches!(
+            rt.state.modal,
+            ActiveModal::RoutingProfilesManager(_)
+        ));
+        rt.update(|s, _| s.close_modal());
+        rt.frame(0.0);
+
+        let (re_x, re_y) = rt.find("rule-edit-1").expect("rule edit button");
+        rt.pointer_down(re_x, re_y);
+        rt.pointer_up(re_x, re_y);
+        rt.frame(0.05);
+        assert!(matches!(
+            rt.state.modal,
+            ActiveModal::RoutingRuleEditor(ref d)
+            if d.id == 1 && d.network == "tcp" && d.process_path_regexes == ".*chrome.*"
+        ));
+        rt.update(|s, _| s.close_modal());
+
+        // 4. AppProxy manual rule button opens PerAppManualRule modal.
+        rt.update(|s, _| s.page = NavPage::AppProxy);
+        rt.frame(0.0);
+        let (am_x, am_y) = rt
+            .find("app-proxy-add-manual")
+            .expect("add manual app rule button");
+        rt.pointer_down(am_x, am_y);
+        rt.pointer_up(am_x, am_y);
+        rt.frame(0.05);
+        assert!(matches!(
+            rt.state.modal,
+            ActiveModal::PerAppManualRule(ref d) if d.scope == "tun"
+        ));
     }
 }

@@ -1,19 +1,27 @@
-//! Profiles & Subscriptions screen: 1:1 Electron `ProfilesPage` rebuild featuring squircle
-//! subscription cards with `40×40` tinted SVG badges, `ProfileTrafficBar` (quota bar + Silk-Aurora
-//! unlimited ribbon), active primary pill indicator, SVG icon controls, and 2-column fluid layout.
+//! Profiles & Subscriptions screen: 1:1 Electron `ProfilesPage.tsx` rebuild featuring:
+//! - TitleBar owns the 5 page actions (`Refresh All`, `Overrides` [Policy], `QR`, `Clipboard`,
+//!   `+ Add Subscription`) — zero redundant in-page toolbar
+//! - Responsive 1/2/3-column fluid grid (`minItemWidth: 350`, `radius: 24`)
+//! - Whole card clickable: inactive activates group; active jumps to `Proxies` viewing that group
+//! - Quiet borderless active tint (`over(primary 7%, card)` + neutral `card_border`, zero colored border)
+//! - Clean header actions: `✓ 当前` primary pill (if active) + circular `Sync` (if sub) +
+//!   `•••` `prism_popover_menu` (`查看节点`, `导入到此分组`, `扫码导入`, `编辑` -> dedicated lossless
+//!   `GroupEditor`, `复制订阅链接`, `配置覆写` [Policy], divider, red `删除`).
 
 use std::collections::HashMap;
 
 use hacbox_core_client::ProxyGroup;
 use hacbox_ui::{
-    HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, UiStrings, empty_state, format_bytes,
-    format_timestamp_date, format_timestamp_datetime, hac_icon, prism_pill_button, prism_toolbar,
-    prism_top_icon_button, profile_traffic_bar, tiny_tag_pill,
+    HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
+    empty_state, format_bytes, format_timestamp_date, format_timestamp_datetime, hac_icon,
+    prism_pill_button, prism_popover_menu, profile_traffic_bar, tiny_tag_pill,
 };
 use rune::{Cursor, Cx, El, Tx, col, el, row, text};
 
 use super::micro_icon_button;
-use crate::app_state::{ConfirmDialogState, HacAppState, ImportDraft, NavPage};
+use crate::app_state::{
+    ConfirmDialogState, GroupEditorDraft, HacAppState, ImportDraft, NavPage, OverridesDraft,
+};
 use crate::commands::AppCommand;
 
 fn is_subscription(g: &ProxyGroup) -> bool {
@@ -33,7 +41,22 @@ fn truncate_url(url: &str, max_chars: usize) -> String {
     }
 }
 
+fn bound_routing_profile_name<'a>(state: &'a HacAppState, group: &ProxyGroup) -> Option<&'a str> {
+    let pid = group
+        .routing_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    state
+        .routing_profiles
+        .iter()
+        .find(|rp| rp.id == pid)
+        .map(|rp| rp.name.as_str())
+        .filter(|n| !n.trim().is_empty())
+}
+
 fn build_profile_card(
+    state: &HacAppState,
     group: &ProxyGroup,
     node_count: usize,
     active: bool,
@@ -43,6 +66,8 @@ fn build_profile_card(
     let t = &theme.tokens;
     let gid = group.id;
     let is_sub = is_subscription(group);
+    let more_key = format!("prof-more-{gid}");
+    let more_open = state.is_popover_open(&more_key);
 
     let card_fill = if active {
         rune_kit::over(t.primary.alpha(0.07), t.card)
@@ -87,36 +112,44 @@ fn build_profile_card(
             },
             None,
         ));
-    if is_sub && group.auto_update {
-        let iv = group.auto_update_interval_hr.max(1);
+
+    if is_sub
+        && group
+            .import_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("full"))
+        && state.settings.policy_groups_enabled.unwrap_or(false)
+    {
         meta_pills = meta_pills.child(tiny_tag_pill(
             theme,
-            format!("{} {iv}h", s.auto_update_label),
+            s.profile_import_mode_full,
             Some(t.primary),
         ));
     }
 
-    let edit_draft = ImportDraft {
-        text: String::new(),
-        group_id: gid,
-        group_name: group.name.clone(),
-        subscription_url: group.subscription_url.clone().unwrap_or_default(),
-        import_mode: group
-            .import_mode
-            .clone()
-            .unwrap_or_else(|| "nodes".to_string()),
-        user_agent: group.user_agent.clone().unwrap_or_default(),
-        auto_update: group.auto_update,
-        auto_update_interval_hr: if group.auto_update_interval_hr > 0 {
-            group.auto_update_interval_hr
+    if is_sub && group.auto_update {
+        let iv = group.auto_update_interval_hr.max(1);
+        let iv_label = if iv >= 24 && iv % 24 == 0 {
+            format!("{}d", iv / 24)
         } else {
-            24
-        },
-    };
-    let group_toggle = group.clone();
-    let delete_name = group.name.clone();
+            format!("{iv}h")
+        };
+        meta_pills = meta_pills.child(tiny_tag_pill(
+            theme,
+            format!("{} {iv_label}", s.auto_update_label),
+            None,
+        ));
+    }
 
-    let mut right_actions = row().center_y().gap(4.0);
+    if let Some(rp_name) = bound_routing_profile_name(state, group) {
+        meta_pills = meta_pills.child(tiny_tag_pill(
+            theme,
+            format!("{}: {rp_name}", s.profile_bound_routing_badge),
+            Some(t.primary),
+        ));
+    }
+
+    let mut right_actions = row().center_y().gap(6.0);
     if active {
         right_actions = right_actions.child(
             row()
@@ -134,31 +167,8 @@ fn build_profile_card(
                         .single_line(),
                 ),
         );
-    } else {
-        right_actions = right_actions.child(prism_pill_button(
-            theme,
-            format!("prof-activate-{gid}"),
-            s.active_profile_badge,
-            None,
-            PrismButtonVariant::Secondary,
-            PrismButtonSize::Sm,
-            false,
-            move |st: &mut HacAppState| st.dispatch(AppCommand::ActivateGroup(gid)),
-        ));
     }
 
-    right_actions = right_actions.child(micro_icon_button(
-        theme,
-        format!("prof-view-nodes-{gid}"),
-        HacGlyph::Proxies,
-        s.nav_proxies,
-        false,
-        false,
-        move |st: &mut HacAppState| {
-            st.proxy_group_filter = gid;
-            st.navigate(NavPage::Proxies);
-        },
-    ));
     if is_sub {
         right_actions = right_actions.child(micro_icon_button(
             theme,
@@ -167,94 +177,94 @@ fn build_profile_card(
             s.refresh,
             false,
             false,
-            move |st: &mut HacAppState| st.dispatch(AppCommand::UpdateSubscription(gid)),
-        ));
-    }
-    if let Some(ref url) = group.subscription_url
-        && !url.trim().is_empty()
-    {
-        let url_copy = url.clone();
-        right_actions = right_actions.child(micro_icon_button(
-            theme,
-            format!("prof-copy-url-{gid}"),
-            HacGlyph::Copy,
-            s.copy_share_link,
-            false,
-            false,
-            move |st: &mut HacAppState, tx: &mut Tx| {
-                st.copy_text_with_toast(tx, url_copy.clone());
+            move |st: &mut HacAppState| {
+                st.close_popover();
+                st.dispatch(AppCommand::UpdateSubscription(gid));
             },
         ));
     }
-    right_actions = right_actions
-        .child(micro_icon_button(
-            theme,
-            format!("prof-edit-{gid}"),
-            HacGlyph::Edit,
-            s.edit,
+
+    let more_key_press = more_key.clone();
+    let more_btn = el()
+        .key(more_key)
+        .role("button")
+        .label(s.edit)
+        .help(s.edit)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(28.0, 28.0)
+        .radius(14.0)
+        .fill(if more_open {
+            t.primary_soft
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(if more_open { t.primary_soft } else { t.hover })
+        .press_fill(t.pressed)
+        .center()
+        .on_press(move |st: &mut HacAppState| st.toggle_popover(more_key_press.clone()))
+        .child(hac_icon(
+            HacGlyph::More,
+            15.0,
+            if more_open { t.primary } else { t.text_muted },
             false,
-            false,
-            move |st: &mut HacAppState| {
-                st.open_import_dialog(edit_draft.clone());
-                st.modal_edits.import_tab = if is_sub { 1 } else { 0 };
-            },
-        ))
-        .child(micro_icon_button(
-            theme,
-            format!("prof-del-{gid}"),
-            HacGlyph::Delete,
-            s.delete,
-            true,
-            false,
-            move |st: &mut HacAppState| {
-                st.open_confirm(ConfirmDialogState {
-                    title: s.delete.to_string(),
-                    description: delete_name.clone(),
-                    confirm_label: s.delete.to_string(),
-                    destructive: true,
-                    on_confirm: AppCommand::DeleteGroup(gid),
-                });
-            },
         ));
+    right_actions = right_actions.child(more_btn);
+
+    let title_trigger = row()
+        .key(format!("profile-card-select-{gid}"))
+        .role("button")
+        .label(group.name.clone())
+        .a11y_selected(active)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .gap(12.0)
+        .on_press(move |st: &mut HacAppState| {
+            st.close_popover();
+            if active {
+                st.proxy_group_filter = gid;
+                st.navigate(NavPage::Proxies);
+            } else {
+                st.dispatch(AppCommand::ActivateGroup(gid));
+            }
+        })
+        .child(icon_well)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(group.name.clone())
+                        .font(theme.ty.row_title_medium)
+                        .color(if active { t.primary } else { t.text })
+                        .truncate(),
+                )
+                .child(meta_pills),
+        );
 
     let header = row()
         .w_full()
-        .flex_wrap()
         .center_y()
         .justify_between()
-        .gap(12.0)
-        .child(
-            row()
-                .grow(1.0)
-                .shrink()
-                .min_w(180.0)
-                .center_y()
-                .gap(12.0)
-                .child(icon_well)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .child(
-                            text(group.name.clone())
-                                .font(theme.ty.row_title_medium)
-                                .color(if active { t.primary } else { t.text })
-                                .truncate(),
-                        )
-                        .child(meta_pills),
-                ),
-        )
+        .gap(10.0)
+        .child(title_trigger)
         .child(right_actions);
 
     let mut card = col()
+        .key(format!("profile-card-{gid}"))
         .w_full()
         .padding(20.0)
         .gap(14.0)
         .radius(t.radii.card_lg)
         .continuous_corners()
         .fill(card_fill)
+        .hover_fill(if active { card_fill } else { t.hover })
         .border(1.0, t.card_border)
         .child(header);
 
@@ -313,82 +323,34 @@ fn build_profile_card(
                 )
                 .child(
                     text(if let Some(ref url) = group.subscription_url {
-                        truncate_url(url, 38)
+                        truncate_url(url, 34)
                     } else {
                         String::new()
                     })
                     .font(theme.ty.mono_sm)
                     .color(t.text_faint)
-                    .single_line(),
+                    .truncate(),
                 )
         };
 
         let expire_text = if group.expire_ms > 0 {
             format!(
-                "{} {}",
+                "{}{}",
                 s.expire_prefix,
                 format_timestamp_date(group.expire_ms)
             )
         } else {
-            format!("{} {}", s.expire_prefix, s.never_expire)
+            format!("{}{}", s.expire_prefix, s.never_expire)
         };
         let updated_text = if group.last_updated_ms > 0 {
             format!(
-                "{} {}",
+                "{}{}",
                 s.updated_prefix,
                 format_timestamp_datetime(group.last_updated_ms)
             )
         } else {
-            format!("{} --", s.updated_prefix)
+            format!("{}--", s.updated_prefix)
         };
-
-        let auto_btn = row()
-            .key(format!("prof-toggle-autoupdate-{gid}"))
-            .role("switch")
-            .label(s.auto_update_label)
-            .checked(group.auto_update)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .px(9.0)
-            .py(3.5)
-            .gap(5.0)
-            .center_y()
-            .radius(t.radii.pill)
-            .fill(if group.auto_update {
-                t.primary_soft
-            } else {
-                t.block
-            })
-            .hover_fill(t.hover)
-            .on_press(move |st: &mut HacAppState| {
-                let mut updated = group_toggle.clone();
-                updated.auto_update = !updated.auto_update;
-                st.dispatch(AppCommand::SaveGroup(Box::new(updated)));
-            })
-            .child(hac_icon(
-                HacGlyph::Sync,
-                11.0,
-                if group.auto_update {
-                    t.primary
-                } else {
-                    t.text_muted
-                },
-                false,
-            ))
-            .child(
-                text(format!(
-                    "{}: {}",
-                    s.auto_update_label,
-                    if group.auto_update { "ON" } else { s.off_label }
-                ))
-                .font(theme.ty.badge)
-                .color(if group.auto_update {
-                    t.primary
-                } else {
-                    t.text_muted
-                })
-                .single_line(),
-            );
 
         let meta_footer = row()
             .w_full()
@@ -397,24 +359,17 @@ fn build_profile_card(
             .justify_between()
             .gap(10.0)
             .child(
-                row()
-                    .center_y()
-                    .flex_wrap()
-                    .gap(14.0)
-                    .child(
-                        text(expire_text)
-                            .font(theme.ty.micro)
-                            .color(t.text_muted)
-                            .single_line(),
-                    )
-                    .child(
-                        text(updated_text)
-                            .font(theme.ty.micro)
-                            .color(t.text_faint)
-                            .single_line(),
-                    ),
+                text(expire_text)
+                    .font(theme.ty.micro)
+                    .color(t.text_muted)
+                    .single_line(),
             )
-            .child(auto_btn);
+            .child(
+                text(updated_text)
+                    .font(theme.ty.micro)
+                    .color(t.text_faint)
+                    .single_line(),
+            );
 
         card = card.child(
             col()
@@ -429,98 +384,165 @@ fn build_profile_card(
     card
 }
 
+/// Mounts the open profile card `•••` popover menu cleanly into `layer`.
+fn mount_open_profile_menu(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let Some(open_key) = state.active_popover.as_deref() else {
+        return;
+    };
+    let Some(gid_str) = open_key.strip_prefix("prof-more-") else {
+        return;
+    };
+    let Ok(gid) = gid_str.parse::<i64>() else {
+        return;
+    };
+    let Some(group) = state.groups.iter().find(|g| g.id == gid) else {
+        return;
+    };
+
+    let group_for_edit = group.clone();
+    let delete_name = group.name.clone();
+    let sub_url = group
+        .subscription_url
+        .clone()
+        .filter(|u| !u.trim().is_empty());
+    let is_sub = is_subscription(group);
+    let policy_mode = state.settings.policy_groups_enabled.unwrap_or(false);
+
+    let mut items = vec![
+        PrismMenuItem::new(
+            format!("prof-menu-view-{gid}"),
+            s.profile_view_nodes,
+            move |st: &mut HacAppState| {
+                st.proxy_group_filter = gid;
+                st.navigate(NavPage::Proxies);
+            },
+        )
+        .glyph(HacGlyph::Proxies),
+        PrismMenuItem::new(
+            format!("prof-menu-import-{gid}"),
+            s.profile_import_into_group,
+            move |st: &mut HacAppState| {
+                st.open_import_dialog(ImportDraft {
+                    group_id: gid,
+                    initial_tab: Some(1),
+                    ..Default::default()
+                });
+            },
+        )
+        .glyph(HacGlyph::Clipboard),
+        PrismMenuItem::new(
+            format!("prof-menu-qr-{gid}"),
+            s.profile_scan_qr_into_group,
+            move |st: &mut HacAppState| {
+                st.open_qr_import(gid);
+            },
+        )
+        .glyph(HacGlyph::QrCode),
+        PrismMenuItem::new(
+            format!("prof-menu-edit-{gid}"),
+            s.edit,
+            move |st: &mut HacAppState| {
+                st.open_group_editor(GroupEditorDraft::from_group(&group_for_edit));
+            },
+        )
+        .glyph(HacGlyph::Edit)
+        .divider_before(true),
+    ];
+
+    if let Some(url_copy) = sub_url {
+        items.push(
+            PrismMenuItem::new_tx(
+                format!("prof-menu-copy-url-{gid}"),
+                s.copy_share_link,
+                move |st: &mut HacAppState, tx: &mut Tx| {
+                    st.copy_text_with_toast(tx, url_copy.clone());
+                },
+            )
+            .glyph(HacGlyph::Copy),
+        );
+    }
+
+    if is_sub {
+        items.push(
+            PrismMenuItem::new(
+                format!("prof-menu-refresh-{gid}"),
+                s.refresh,
+                move |st: &mut HacAppState| {
+                    st.dispatch(AppCommand::UpdateSubscription(gid));
+                },
+            )
+            .glyph(HacGlyph::Sync),
+        );
+    }
+
+    if policy_mode {
+        items.push(
+            PrismMenuItem::new(
+                format!("prof-menu-overrides-{gid}"),
+                s.profile_overrides_btn,
+                |st: &mut HacAppState| {
+                    let raw = st.settings.override_json.clone().unwrap_or_default();
+                    st.open_overrides_editor(OverridesDraft::from_raw_json(&raw));
+                },
+            )
+            .glyph(HacGlyph::Tune),
+        );
+    }
+
+    items.push(
+        PrismMenuItem::new(
+            format!("prof-menu-delete-{gid}"),
+            s.delete,
+            move |st: &mut HacAppState| {
+                st.open_confirm(ConfirmDialogState {
+                    title: s.delete.to_string(),
+                    description: delete_name.clone(),
+                    confirm_label: s.delete.to_string(),
+                    destructive: true,
+                    on_confirm: AppCommand::DeleteGroup(gid),
+                });
+            },
+        )
+        .glyph(HacGlyph::Delete)
+        .danger(true)
+        .divider_before(true),
+    );
+
+    prism_popover_menu(
+        theme,
+        open_key,
+        true,
+        Placement::BottomEnd,
+        items,
+        |st: &mut HacAppState| st.close_popover(),
+        layer,
+    );
+}
+
 pub fn view_profiles(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
     cx: &mut Cx<HacAppState>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
 ) -> El {
-    let t = &theme.tokens;
     let mut node_counts: HashMap<i64, usize> = HashMap::new();
     for p in &state.profiles {
         *node_counts.entry(p.group_id).or_insert(0) += 1;
     }
 
-    let has_subscriptions = state.groups.iter().any(is_subscription);
-    let summary = s.groups_summary(state.groups.len(), state.profiles.len());
-
-    let toolbar = prism_toolbar(
-        vec![
-            text(summary)
-                .font(theme.ty.caption)
-                .color(t.text_muted)
-                .single_line(),
-        ],
-        vec![
-            prism_top_icon_button(
-                theme,
-                "profiles-refresh-all",
-                HacGlyph::Sync,
-                s.refresh_all_subs,
-                false,
-                !has_subscriptions,
-                |st: &mut HacAppState| st.dispatch(AppCommand::UpdateAllSubscriptions),
-            ),
-            prism_top_icon_button(
-                theme,
-                "profiles-new-local",
-                HacGlyph::Folder,
-                s.new_local_group,
-                false,
-                false,
-                |st: &mut HacAppState| {
-                    st.open_import_dialog(ImportDraft::default());
-                    st.modal_edits.import_tab = 0;
-                },
-            ),
-            prism_top_icon_button(
-                theme,
-                "profiles-export-backup",
-                HacGlyph::Export,
-                s.export_backup_btn,
-                false,
-                false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::ExportBackup),
-            ),
-            prism_top_icon_button(
-                theme,
-                "profiles-import-backup",
-                HacGlyph::Download,
-                s.import_backup_btn,
-                false,
-                false,
-                |st: &mut HacAppState| {
-                    st.tools.show_backup_import = true;
-                    st.navigate(NavPage::Settings);
-                },
-            ),
-            prism_pill_button(
-                theme,
-                "profiles-add-sub",
-                s.add_subscription,
-                Some(HacGlyph::Add),
-                PrismButtonVariant::Primary,
-                PrismButtonSize::Sm,
-                false,
-                |st: &mut HacAppState| {
-                    st.open_import_dialog(ImportDraft {
-                        auto_update: true,
-                        auto_update_interval_hr: 24,
-                        import_mode: "nodes".to_string(),
-                        ..Default::default()
-                    });
-                    st.modal_edits.import_tab = 1;
-                },
-            ),
-        ],
-    );
+    mount_open_profile_menu(state, theme, s, layer);
 
     let mut groups: Vec<&ProxyGroup> = state.groups.iter().collect();
     groups.sort_by_key(|g| (g.order_index, g.id));
 
-    let body = if groups.is_empty() {
-        empty_state(
+    if groups.is_empty() {
+        return empty_state(
             theme,
             s.no_profiles_yet,
             s.no_profiles_hint,
@@ -537,51 +559,54 @@ pub fn view_profiles(
                         auto_update: true,
                         auto_update_interval_hr: 24,
                         import_mode: "nodes".to_string(),
+                        initial_tab: Some(0),
                         ..Default::default()
                     });
-                    st.modal_edits.import_tab = 1;
                 },
             )),
-        )
+        );
+    }
+
+    let stage_w = state.stage_width(cx.window_width());
+    let cols = if stage_w >= 1100.0 && groups.len() >= 3 {
+        3
+    } else if stage_w >= 720.0 && groups.len() > 1 {
+        2
     } else {
-        let two_cols = state.stage_width(cx.window_width()) >= 820.0 && groups.len() > 1;
-
-        let cards: Vec<El> = groups
-            .into_iter()
-            .map(|g| {
-                let count = node_counts.get(&g.id).copied().unwrap_or(0);
-                let active = g.id == state.settings.selected_group_id;
-                build_profile_card(g, count, active, theme, s)
-            })
-            .collect();
-
-        if two_cols {
-            let mut rows = Vec::new();
-            let mut iter = cards.into_iter();
-            while let Some(first) = iter.next() {
-                if let Some(second) = iter.next() {
-                    rows.push(
-                        row()
-                            .w_full()
-                            .gap(16.0)
-                            .child(el().grow(1.0).shrink().min_w(300.0).child(first))
-                            .child(el().grow(1.0).shrink().min_w(300.0).child(second)),
-                    );
-                } else {
-                    rows.push(
-                        row()
-                            .w_full()
-                            .gap(16.0)
-                            .child(el().grow(1.0).shrink().min_w(300.0).child(first))
-                            .child(el().grow(1.0).shrink().min_w(300.0)),
-                    );
-                }
-            }
-            col().w_full().gap(16.0).children(rows)
-        } else {
-            col().w_full().gap(14.0).children(cards)
-        }
+        1
     };
 
-    col().w_full().gap(14.0).child(toolbar).child(body)
+    let cards: Vec<El> = groups
+        .into_iter()
+        .map(|g| {
+            let count = node_counts.get(&g.id).copied().unwrap_or(0);
+            let active = g.id == state.settings.selected_group_id;
+            build_profile_card(state, g, count, active, theme, s)
+        })
+        .collect();
+
+    if cols == 1 {
+        return col().w_full().gap(14.0).children(cards);
+    }
+
+    let mut rows = Vec::new();
+    let mut iter = cards.into_iter();
+    loop {
+        let mut r = row().w_full().gap(14.0).items_start();
+        let mut pushed = 0usize;
+        for _ in 0..cols {
+            if let Some(card) = iter.next() {
+                r = r.child(el().grow(1.0).shrink().min_w(0.0).child(card));
+                pushed += 1;
+            } else if pushed > 0 {
+                r = r.child(el().grow(1.0).shrink().min_w(0.0));
+            }
+        }
+        if pushed == 0 {
+            break;
+        }
+        rows.push(r);
+    }
+
+    col().w_full().gap(14.0).children(rows)
 }
