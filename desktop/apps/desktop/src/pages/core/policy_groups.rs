@@ -7,15 +7,15 @@ use std::collections::{BTreeMap, HashSet};
 
 use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup};
 use hacbox_ui::{
-    HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, SegmentOption, StatusTone, UiStrings,
-    chip_row, country_flag_svg, empty_state, format_latency_ms, hac_icon, hairline_divider_inset,
+    HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, StatusTone, UiStrings, chip_row,
+    country_flag_svg, empty_state, format_latency_ms, hac_icon, hairline_divider_inset,
     infer_country_code_from_node_name, latency_colors, prism_grouped_card, prism_pill_button,
-    prism_segmented_control, prism_toolbar, prism_top_icon_button, status_dot, tiny_tag_pill,
+    prism_toolbar, prism_top_icon_button, status_dot, tiny_tag_pill,
 };
 use rune::{Cursor, Cx, El, col, row, text};
 
 use super::micro_icon_button;
-use crate::app_state::{ConfirmDialogState, HacAppState, NavPage, PolicyGroupDraft};
+use crate::app_state::{ConfirmDialogState, HacAppState, PolicyGroupDraft};
 use crate::commands::AppCommand;
 
 fn group_type_label<'a>(group_type: &'a str, s: &'static UiStrings) -> &'a str {
@@ -370,28 +370,8 @@ pub fn view_policy_groups(
     let summary = s.groups_summary(cards.len(), state.profiles.len());
     let lang_for_defaults = state.settings.language.clone();
 
-    let subtab_switch = prism_segmented_control(
-        theme,
-        "pg-subtab-seg",
-        &[
-            SegmentOption::with_glyph(s.nav_proxies, HacGlyph::Proxies),
-            SegmentOption::with_glyph(s.nav_policy_groups, HacGlyph::RuleSets),
-        ],
-        1,
-        false,
-        |st: &mut HacAppState, idx: usize| {
-            st.proxies_subtab = idx;
-            st.navigate(if idx == 1 {
-                NavPage::PolicyGroups
-            } else {
-                NavPage::Proxies
-            });
-        },
-    );
-
     let toolbar = prism_toolbar(
         vec![
-            subtab_switch,
             text(summary)
                 .font(theme.ty.caption)
                 .color(t.text_muted)

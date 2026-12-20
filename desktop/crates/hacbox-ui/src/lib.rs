@@ -30,11 +30,12 @@ pub use chrome::{
     prism_title_bar, prism_window_shell, tools_back_header,
 };
 pub use editors::{
-    AlertTone, ModalSheetSpec, TableColumnSpec, TextFieldSpec, chip_row, collapsible_section,
-    dialog_footer_row, filter_chip, inline_alert_banner, key_value_row, labeled_password_input,
-    labeled_text_input, labeled_textarea, modal_dialog_frame, modal_sheet, prism_toolbar,
-    search_bar, search_pill, segmented_control, table_data_row, table_data_row_static,
-    table_header_row,
+    AlertTone, ModalSheetSpec, PrismMenuItem, PrismSelectOption, TableColumnSpec, TextFieldSpec,
+    chip_row, collapsible_section, dialog_footer_row, filter_chip, inline_alert_banner,
+    key_value_row, labeled_password_input, labeled_text_input, labeled_textarea,
+    modal_dialog_frame, modal_sheet, prism_help_look, prism_popover_menu, prism_select,
+    prism_toolbar, search_bar, search_pill, segmented_control, table_data_row,
+    table_data_row_static, table_header_row,
 };
 pub use flags::{SUPPORTED_FLAG_CODES, country_flag_svg, flag_svg_markup, is_supported_flag};
 pub use format::{
@@ -62,6 +63,7 @@ pub use qr::{
     QrDecodeError, decode_qr_first_from_bytes, decode_qr_first_from_rgba, decode_qr_image_bytes,
     decode_qr_luma, decode_qr_rgba,
 };
+pub use rune_kit::Placement;
 pub use theme::{
     HACBOX_PALETTES, HacRadii, HacShadows, HacTheme, HacTokens, HacTypography, PaletteId,
     PaletteSpec, ResolvedAppearance, ThemeAppearance, color_to_hex, color_to_srgb_u8,
@@ -1436,5 +1438,129 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert_eq!(rt.state.close_clicks, 1);
         }
+    }
+
+    #[test]
+    fn prism_help_look_popover_menu_and_select_pass_cpu_first_only_gate() {
+        #[derive(Default)]
+        struct PopoverDemo {
+            open: Option<String>,
+            sort: String,
+            deleted: usize,
+        }
+
+        let view = |s: &PopoverDemo, cx: &mut Cx<PopoverDemo>| -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            cx.help_look(prism_help_look(&theme));
+            let mut layer = Vec::new();
+            let opts = [
+                PrismSelectOption::new("default", "默认排序"),
+                PrismSelectOption::new("latency", "按延迟排序"),
+                PrismSelectOption::new("name", "按名称排序"),
+            ];
+            let select = prism_select(
+                &theme,
+                "demo-sort",
+                "排序",
+                &opts,
+                if s.sort.is_empty() {
+                    "default"
+                } else {
+                    &s.sort
+                },
+                s.open.as_deref() == Some("demo-sort"),
+                true,
+                Placement::BottomEnd,
+                |st: &mut PopoverDemo| {
+                    st.open = if st.open.as_deref() == Some("demo-sort") {
+                        None
+                    } else {
+                        Some("demo-sort".to_string())
+                    };
+                },
+                |st: &mut PopoverDemo, val: &str| {
+                    st.sort = val.to_string();
+                },
+                |st: &mut PopoverDemo| st.open = None,
+                &mut layer,
+            );
+            let more_btn = prism_top_icon_button(
+                &theme,
+                "demo-more",
+                HacGlyph::More,
+                "更多操作",
+                s.open.as_deref() == Some("demo-more"),
+                false,
+                |st: &mut PopoverDemo| {
+                    st.open = if st.open.as_deref() == Some("demo-more") {
+                        None
+                    } else {
+                        Some("demo-more".to_string())
+                    };
+                },
+            );
+            prism_popover_menu(
+                &theme,
+                "demo-more",
+                s.open.as_deref() == Some("demo-more"),
+                Placement::BottomEnd,
+                vec![
+                    PrismMenuItem::new("demo-more-del", "删除", |st: &mut PopoverDemo| {
+                        st.deleted += 1;
+                    })
+                    .glyph(HacGlyph::Delete)
+                    .danger(true),
+                ],
+                |st: &mut PopoverDemo| st.open = None,
+                &mut layer,
+            );
+            let body = col()
+                .key("demo-root")
+                .w_full()
+                .h_full()
+                .padding(24.0)
+                .gap(12.0)
+                .fill(theme.tokens.page)
+                .child(select)
+                .child(more_btn);
+            root(body, layer)
+        };
+
+        let mut rt = Runtime::new(
+            PopoverDemo::default(),
+            view,
+            (640.0, 400.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("demo-sort").expect("select trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        assert_eq!(rt.state.open.as_deref(), Some("demo-sort"));
+        let png = rt
+            .capture_subtree_pixels("kit-root")
+            .expect("open prism_select must pass CpuFirst::Only")
+            .to_png()
+            .expect("PNG encode");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let (ox, oy) = rt.find("demo-sort-opt-2").expect("sort option 2");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.05);
+        assert_eq!(rt.state.sort, "name");
+        assert!(rt.state.open.is_none());
+
+        let (mx, my) = rt.find("demo-more").expect("more button");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.05);
+        let (dx, dy) = rt.find("demo-more-del").expect("delete menuitem");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.05);
+        assert_eq!(rt.state.deleted, 1);
+        assert!(rt.state.open.is_none());
     }
 }

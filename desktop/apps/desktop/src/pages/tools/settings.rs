@@ -7,19 +7,19 @@ use hacbox_linux_runtime::{
 };
 use hacbox_platform::{DesktopTarget, PlatformKind};
 use hacbox_ui::{
-    AlertTone, DashboardStyleKind, HacGlyph, HacTheme, PaletteId, PrismButtonSize,
-    PrismButtonVariant, PrismSettingRowSpec, SegmentOption, StatusTone, TextFieldSpec,
-    ThemeAppearance, ToastTone, UiStrings, chip_row, color_swatch_button, dashboard_style_card,
-    filter_chip, format_bytes, format_speed, format_timestamp_datetime, hac_icon, hairline_divider,
-    hairline_divider_inset, inline_alert_banner, key_value_row, labeled_password_input,
-    labeled_text_input, labeled_textarea, prism_card, prism_group_label, prism_grouped_card,
-    prism_pill_button, prism_segmented_control, prism_setting_row, prism_setting_row_static,
+    AlertTone, DashboardStyleKind, HacGlyph, HacTheme, PaletteId, Placement, PrismButtonSize,
+    PrismButtonVariant, PrismSelectOption, PrismSettingRowSpec, ResolvedLocale, SegmentOption,
+    StatusTone, TextFieldSpec, ThemeAppearance, ToastTone, UiStrings, chip_row,
+    color_swatch_button, dashboard_style_card, filter_chip, format_bytes, format_speed,
+    format_timestamp_datetime, hac_icon, hairline_divider, hairline_divider_inset,
+    inline_alert_banner, key_value_row, labeled_password_input, labeled_text_input,
+    labeled_textarea, prism_card, prism_group_label, prism_grouped_card, prism_pill_button,
+    prism_segmented_control, prism_select, prism_setting_row, prism_setting_row_static,
     prism_switch_row, prism_toolbar, prism_top_icon_button, progress_bar, section_header_icon,
-    setting_select_row, status_badge, theme_mode_preview_tile,
+    status_badge, theme_mode_preview_tile,
 };
 use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase};
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::SelectOption;
 
 use crate::app_state::{ActiveModal, DashboardStyle, HacAppState, OverridesDraft};
 use crate::commands::AppCommand;
@@ -462,6 +462,8 @@ pub fn view_settings(
 ) -> El {
     let stage_w = state.stage_width(cx.window_width());
     let two_col = stage_w >= 820.0;
+    let is_en = s.locale == ResolvedLocale::En;
+    let is_tw = s.locale == ResolvedLocale::ZhTw;
 
     // --- LEFT COLUMN: Appearance + System & Startup + Privilege + About ---
     let lang_idx = match state.settings.language.trim().to_ascii_uppercase().as_str() {
@@ -614,7 +616,56 @@ pub fn view_settings(
             el().size(0.0, 0.0)
         });
 
+    let policy_mode_idx = usize::from(state.settings.policy_groups_enabled.unwrap_or(false));
+    let proxy_mode_title = if is_en { "Proxy Mode" } else { "代理模式" };
+    let proxy_mode_nodes_label = if is_en {
+        "Nodes"
+    } else if is_tw {
+        "節點"
+    } else {
+        "节点"
+    };
+    let proxy_mode_policy_label = if is_en {
+        "Policy"
+    } else if is_tw {
+        "策略組"
+    } else {
+        "策略组"
+    };
+    let proxy_mode_row = prism_setting_row_static(
+        theme,
+        &PrismSettingRowSpec::new("settings-proxy-mode-row", proxy_mode_title)
+            .glyph(HacGlyph::Route)
+            .show_chevron(false),
+        Some(prism_segmented_control(
+            theme,
+            "settings-proxy-mode-seg",
+            &[
+                SegmentOption::new(proxy_mode_nodes_label),
+                SegmentOption::new(proxy_mode_policy_label),
+            ],
+            policy_mode_idx,
+            false,
+            |st: &mut HacAppState, idx| {
+                let enabled = idx == 1;
+                if enabled == st.settings.policy_groups_enabled.unwrap_or(false) {
+                    return;
+                }
+                st.settings.policy_groups_enabled = Some(enabled);
+                if enabled && st.policy_groups.is_empty() {
+                    st.dispatch(AppCommand::ApplyDefaultPolicyGroups {
+                        language: st.settings.language.clone(),
+                    });
+                } else {
+                    save_single_field(st, "policyGroupsEnabled", true);
+                }
+            },
+        )),
+    );
+
     let mut sys_rows = vec![
+        proxy_mode_row,
+        hairline_divider_inset(theme, 52.0, 18.0),
         prism_switch_row(
             theme,
             "settings-autostart-toggle",
@@ -945,10 +996,10 @@ pub fn view_settings(
 
     // --- RIGHT COLUMN: Core & Network + DNS + External Controller ---
     let ipv6_options = [
-        SelectOption::new("DISABLE", s.settings_ipv6_disable),
-        SelectOption::new("ENABLE", "Enable"),
-        SelectOption::new("PREFER", "Prefer"),
-        SelectOption::new("ONLY", "IPv6 Only"),
+        PrismSelectOption::new("DISABLE", s.settings_ipv6_disable),
+        PrismSelectOption::new("ENABLE", "Enable"),
+        PrismSelectOption::new("PREFER", "Prefer"),
+        PrismSelectOption::new("ONLY", "IPv6 Only"),
     ];
     let cur_ipv6 = if state.settings.ipv6_mode.is_empty() {
         "DISABLE"
@@ -957,9 +1008,9 @@ pub fn view_settings(
     };
 
     let tun_stack_options = [
-        SelectOption::new("system", s.settings_ipv6_system),
-        SelectOption::new("gvisor", "gVisor"),
-        SelectOption::new("mixed", "Mixed"),
+        PrismSelectOption::new("system", s.settings_ipv6_system),
+        PrismSelectOption::new("gvisor", "gVisor"),
+        PrismSelectOption::new("mixed", "Mixed"),
     ];
     let cur_stack = if state.settings.tun_stack.is_empty() {
         "system"
@@ -1058,38 +1109,54 @@ pub fn view_settings(
                 },
             ),
             hairline_divider_inset(theme, 52.0, 18.0),
-            setting_select_row(
+            prism_setting_row_static(
                 theme,
-                "settings-ipv6-select",
-                s.settings_ipv6_mode,
-                None,
-                &ipv6_options,
-                Some(cur_ipv6),
-                &state.select_states.ipv6_mode,
-                |st: &mut HacAppState| &mut st.select_states.ipv6_mode,
-                |st: &mut HacAppState, id, _| {
-                    st.settings.ipv6_mode = id.to_string();
-                    save_single_field(st, "ipv6Mode", true);
-                },
-                layer,
+                &PrismSettingRowSpec::new("settings-ipv6-row", s.settings_ipv6_mode)
+                    .glyph(HacGlyph::Link)
+                    .show_chevron(false),
+                Some(prism_select(
+                    theme,
+                    "settings-ipv6-select",
+                    s.settings_ipv6_mode,
+                    &ipv6_options,
+                    cur_ipv6,
+                    state.is_popover_open("settings-ipv6-select"),
+                    false,
+                    Placement::BottomEnd,
+                    |st: &mut HacAppState| st.toggle_popover("settings-ipv6-select"),
+                    |st: &mut HacAppState, val: &str| {
+                        st.settings.ipv6_mode = val.to_string();
+                        save_single_field(st, "ipv6Mode", true);
+                    },
+                    |st: &mut HacAppState| st.close_popover(),
+                    layer,
+                )),
             ),
-            hairline_divider_inset(theme, 18.0, 18.0),
-            setting_select_row(
+            hairline_divider_inset(theme, 52.0, 18.0),
+            prism_setting_row_static(
                 theme,
-                "settings-tun-stack-select",
-                s.tun_stack_label,
-                None,
-                &tun_stack_options,
-                Some(cur_stack),
-                &state.select_states.tun_stack,
-                |st: &mut HacAppState| &mut st.select_states.tun_stack,
-                |st: &mut HacAppState, id, _| {
-                    st.settings.tun_stack = id.to_string();
-                    save_single_field(st, "tunStack", true);
-                },
-                layer,
+                &PrismSettingRowSpec::new("settings-tun-stack-row", s.tun_stack_label)
+                    .glyph(HacGlyph::Memory)
+                    .show_chevron(false),
+                Some(prism_select(
+                    theme,
+                    "settings-tun-stack-select",
+                    s.tun_stack_label,
+                    &tun_stack_options,
+                    cur_stack,
+                    state.is_popover_open("settings-tun-stack-select"),
+                    false,
+                    Placement::BottomEnd,
+                    |st: &mut HacAppState| st.toggle_popover("settings-tun-stack-select"),
+                    |st: &mut HacAppState, val: &str| {
+                        st.settings.tun_stack = val.to_string();
+                        save_single_field(st, "tunStack", true);
+                    },
+                    |st: &mut HacAppState| st.close_popover(),
+                    layer,
+                )),
             ),
-            hairline_divider_inset(theme, 18.0, 18.0),
+            hairline_divider_inset(theme, 52.0, 18.0),
             prism_switch_row(
                 theme,
                 "settings-strict-route",
@@ -1322,7 +1389,13 @@ pub fn view_settings(
                                 } else {
                                     HacGlyph::Eye
                                 },
-                                "Toggle Secret Visibility",
+                                if is_en {
+                                    "Toggle Secret Visibility"
+                                } else if is_tw {
+                                    "顯示/隱藏密鑰"
+                                } else {
+                                    "显示/隐藏密钥"
+                                },
                                 state.tools.ctrl_secret_revealed,
                                 false,
                                 |st: &mut HacAppState| {

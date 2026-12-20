@@ -929,13 +929,15 @@ pub fn prism_top_icon_button<M>(
     on_press: impl IntoPressHandler<M>,
 ) -> El {
     let t = &theme.tokens;
+    let label_str = label.into();
     let bg = if active { t.primary_soft } else { t.card };
     let fg = if active { t.primary } else { t.text_muted };
 
     let mut btn = el()
         .key(key.into())
         .role("button")
-        .label(label.into())
+        .label(label_str.clone())
+        .help(label_str)
         .a11y_selected(active)
         .size(34.0, 34.0)
         .radius(17.0)

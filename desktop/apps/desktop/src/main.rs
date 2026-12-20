@@ -15,21 +15,22 @@ use std::sync::{Arc, OnceLock, mpsc};
 use hacbox_core_client::{CoreState, SystemProxyCheck};
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
-    HacGlyph, HacTheme, PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem,
-    PrismButtonSize, PrismButtonVariant, PrismSidebarSpec, PrismTitleBarSpec, ProxyHealthBadge,
-    SidebarMode, SidebarStatusSnapshot, StatusTone, ToastTone, UiStrings, format_speed,
-    prism_pill_button, prism_sidebar, prism_title_bar, prism_top_icon_button, prism_window_shell,
+    HacGlyph, HacTheme, PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, Placement,
+    PrimaryNavItem, PrismButtonSize, PrismButtonVariant, PrismMenuItem, PrismSidebarSpec,
+    PrismTitleBarSpec, ProxyHealthBadge, ResolvedLocale, SidebarMode, SidebarStatusSnapshot,
+    StatusTone, ToastTone, UiStrings, format_speed, prism_help_look, prism_pill_button,
+    prism_popover_menu, prism_sidebar, prism_title_bar, prism_top_icon_button, prism_window_shell,
     status_badge, toast_banner,
 };
 use rune::{
-    App, AppSpec, CloseResponse, ColorScheme, CpuFirst, Cx, El, PowerEvent, ScrollSpec, Titlebar,
-    Tx, col, row,
+    App, AppSpec, CloseResponse, ColorScheme, CpuFirst, Cx, El, Key, KeyEvent, PowerEvent,
+    ScrollSpec, Titlebar, Tx, col, row,
 };
 use rune_kit::{ToastRegion, root};
 
 use crate::app_state::{
     ActiveModal, ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, LaunchOptions,
-    NavPage, NodeEditorDraft, OverridesDraft, PolicyGroupDraft,
+    NavPage, NodeEditorDraft, PolicyGroupDraft,
 };
 use crate::commands::{AppCommand, CommandBus};
 use crate::runtime::{RuntimeController, resolve_runtime_services};
@@ -171,6 +172,7 @@ fn view_titlebar(
     cx: &Cx<HacAppState>,
     eff_mode: SidebarMode,
     stage_w: f32,
+    layer: &mut Vec<El>,
 ) -> El {
     let is_tool = state.page.is_tool_hub_member();
     let is_split_tools = stage_w >= PRISM_TOOLS_SPLIT_BREAKPOINT;
@@ -185,9 +187,6 @@ fn view_titlebar(
     };
 
     let subtitle_owned = match state.page {
-        NavPage::Proxies | NavPage::PolicyGroups if !state.profiles.is_empty() => {
-            Some(s.nodes_count(state.profiles.len()))
-        }
         NavPage::Profiles if !state.groups.is_empty() => Some(format!("{}", state.groups.len())),
         _ => None,
     };
@@ -212,7 +211,7 @@ fn view_titlebar(
             matches!(state.modal, ActiveModal::StylePicker),
             false,
             |st: &mut HacAppState| {
-                st.modal = ActiveModal::StylePicker;
+                st.open_style_picker();
             },
         ));
         actions.push(prism_top_icon_button(
@@ -223,8 +222,7 @@ fn view_titlebar(
             matches!(state.modal, ActiveModal::ModeGuide),
             false,
             |st: &mut HacAppState| {
-                st.modal = ActiveModal::ModeGuide;
-                st.sync_modal_edits_from_active();
+                st.open_mode_guide();
             },
         ));
         actions.push(prism_top_icon_button(
@@ -236,49 +234,23 @@ fn view_titlebar(
             false,
             |st: &mut HacAppState| st.navigate(NavPage::Settings),
         ));
-    } else if state.page == NavPage::Proxies {
-        let filter_gid = if state.proxy_group_filter > 0
-            && state
-                .groups
-                .iter()
-                .any(|g| g.id == state.proxy_group_filter)
-        {
-            state.proxy_group_filter
-        } else {
-            0
-        };
-        let active_group_id = if filter_gid > 0 {
-            filter_gid
-        } else if state.settings.selected_group_id > 0 {
-            state.settings.selected_group_id
-        } else {
-            state.groups.first().map(|g| g.id).unwrap_or(0)
-        };
-        let visible_count = if filter_gid > 0 {
+    } else if matches!(state.page, NavPage::Proxies | NavPage::PolicyGroups) {
+        let is_policy_mode = state.page == NavPage::PolicyGroups
+            || state.settings.policy_groups_enabled.unwrap_or(false);
+        let active_group_id = state.effective_proxy_group_id();
+        let visible_count = if active_group_id > 0 {
             state
                 .profiles
                 .iter()
-                .filter(|p| p.group_id == filter_gid)
+                .filter(|p| p.group_id == active_group_id)
                 .count()
         } else {
             state.profiles.len()
         };
-        let is_testing = !state.testing_profile_ids.is_empty();
+        let is_en = s.locale == ResolvedLocale::En;
+        let is_tw = s.locale == ResolvedLocale::ZhTw;
 
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-proxies-import-uri",
-            HacGlyph::Clipboard,
-            s.import_dialog_title,
-            false,
-            false,
-            move |st: &mut HacAppState| {
-                st.open_import_dialog(ImportDraft {
-                    group_id: filter_gid.max(0),
-                    ..Default::default()
-                });
-            },
-        ));
+        // 1. QR Code Import
         actions.push(prism_top_icon_button(
             theme,
             "titlebar-proxies-import-qr",
@@ -287,30 +259,73 @@ fn view_titlebar(
             false,
             false,
             move |st: &mut HacAppState, tx: &mut Tx| {
-                st.read_qr_clipboard(tx, filter_gid.max(0));
+                st.close_popover();
+                st.read_qr_clipboard(tx, active_group_id.max(0));
             },
         ));
+        // 2. Clipboard Import
         actions.push(prism_top_icon_button(
             theme,
-            "titlebar-proxies-add-node",
-            HacGlyph::Add,
-            s.add_node,
+            "titlebar-proxies-import-uri",
+            HacGlyph::Clipboard,
+            s.import_clipboard,
             false,
             false,
             move |st: &mut HacAppState| {
-                st.open_node_editor(NodeEditorDraft {
+                st.open_import_dialog(ImportDraft {
                     group_id: active_group_id.max(0),
-                    protocol: "VLESS".to_string(),
-                    server_port: "443".to_string(),
                     ..Default::default()
                 });
             },
         ));
+        // 3. Add Node / New Policy Group
+        if is_policy_mode {
+            actions.push(prism_top_icon_button(
+                theme,
+                "titlebar-pg-add",
+                HacGlyph::Add,
+                s.policy_group_add,
+                false,
+                false,
+                |st: &mut HacAppState| {
+                    st.open_policy_group_editor(PolicyGroupDraft {
+                        group_type: "selector".to_string(),
+                        include_all_nodes: true,
+                        ..Default::default()
+                    });
+                },
+            ));
+        } else {
+            actions.push(prism_top_icon_button(
+                theme,
+                "titlebar-proxies-add-node",
+                HacGlyph::Add,
+                s.add_node,
+                false,
+                false,
+                move |st: &mut HacAppState| {
+                    st.open_node_editor(NodeEditorDraft {
+                        group_id: active_group_id.max(0),
+                        protocol: "VLESS".to_string(),
+                        server_port: "443".to_string(),
+                        ..Default::default()
+                    });
+                },
+            ));
+        }
+        // 4. New Chain Proxy
+        let chain_tip = if is_en {
+            "New Chain Proxy"
+        } else if is_tw {
+            "新建鏈式代理"
+        } else {
+            "新建链式代理"
+        };
         actions.push(prism_top_icon_button(
             theme,
             "titlebar-proxies-add-chain",
             HacGlyph::Link,
-            s.chain_editor_title,
+            chain_tip,
             false,
             false,
             move |st: &mut HacAppState| {
@@ -320,70 +335,195 @@ fn view_titlebar(
                 });
             },
         ));
+        // 5. Dynamic Grid Columns Cycle (Node Mode only)
+        if !is_policy_mode {
+            let eff_cols = state.effective_proxy_grid_columns();
+            let next_cols = if eff_cols >= 4 { 1 } else { eff_cols + 1 };
+            let col_glyph = match eff_cols {
+                1 => HacGlyph::List,
+                2 => HacGlyph::Cols2,
+                3 => HacGlyph::Cols3,
+                _ => HacGlyph::Grid,
+            };
+            let col_tip = if is_en {
+                format!("Switch Columns ({eff_cols} → {next_cols})")
+            } else if is_tw {
+                format!("切換列數（{eff_cols} → {next_cols} 列）")
+            } else {
+                format!("切换列数（{eff_cols} → {next_cols} 列）")
+            };
+            actions.push(prism_top_icon_button(
+                theme,
+                "titlebar-proxies-grid-cols",
+                col_glyph,
+                col_tip,
+                false,
+                false,
+                |st: &mut HacAppState| {
+                    st.close_popover();
+                    st.cycle_proxy_grid_columns();
+                },
+            ));
+        }
+        // 6. More (`•••`) Popover Menu
+        let more_key = "titlebar-proxies-more";
+        let more_open = state.is_popover_open(more_key);
+        let more_tip = if is_en {
+            "More Actions"
+        } else {
+            "更多操作"
+        };
         actions.push(prism_top_icon_button(
             theme,
-            "titlebar-proxies-overrides",
-            HacGlyph::Tune,
-            s.overrides_editor_title,
+            more_key,
+            HacGlyph::More,
+            more_tip,
+            more_open,
             false,
-            false,
-            |st: &mut HacAppState| {
-                let raw = st.settings.override_json.clone().unwrap_or_default();
-                st.open_overrides_editor(OverridesDraft {
-                    override_json: raw,
-                    preview_output: None,
-                    check_error: None,
-                });
-            },
+            move |st: &mut HacAppState| st.toggle_popover(more_key),
         ));
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-proxies-batch-export",
-            HacGlyph::Export,
-            s.export_all_nodes,
-            false,
-            visible_count == 0,
-            move |st: &mut HacAppState| st.dispatch(AppCommand::BatchExportNodes(filter_gid)),
-        ));
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-proxies-dedup",
-            HacGlyph::Deduplicate,
-            s.deduplicate_nodes,
-            false,
-            visible_count < 2,
-            move |st: &mut HacAppState| {
-                st.open_confirm(ConfirmDialogState {
-                    title: s.deduplicate_nodes.to_string(),
-                    description: s.nodes_count(visible_count),
-                    confirm_label: s.confirm.to_string(),
-                    destructive: false,
-                    on_confirm: AppCommand::DeduplicateNodes(filter_gid),
-                });
-            },
-        ));
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-proxies-delete-timed-out",
-            HacGlyph::Delete,
-            s.delete_timed_out_nodes,
-            false,
-            visible_count == 0,
-            move |st: &mut HacAppState| {
-                st.open_confirm(ConfirmDialogState {
-                    title: s.delete_timed_out_nodes.to_string(),
-                    description: s.delete_timed_out_nodes.to_string(),
-                    confirm_label: s.delete.to_string(),
-                    destructive: true,
-                    on_confirm: AppCommand::DeleteTimedOut(filter_gid),
-                });
-            },
-        ));
+        if more_open {
+            let menu_items = if is_policy_mode {
+                let strip_emojis = state.settings.strip_group_emojis.unwrap_or(true);
+                let strip_label = if is_en {
+                    "Hide Leading Emoji"
+                } else if is_tw {
+                    "淨化組名 Emoji"
+                } else {
+                    "净化组名 Emoji"
+                };
+                let reset_label = if is_en {
+                    "Reset Preset"
+                } else if is_tw {
+                    "恢復預設範本"
+                } else {
+                    "恢复默认模板"
+                };
+                vec![
+                    PrismMenuItem::new(
+                        "proxies-more-add-node",
+                        s.add_node,
+                        move |st: &mut HacAppState| {
+                            st.open_node_editor(NodeEditorDraft {
+                                group_id: active_group_id.max(0),
+                                protocol: "VLESS".to_string(),
+                                server_port: "443".to_string(),
+                                ..Default::default()
+                            });
+                        },
+                    )
+                    .glyph(HacGlyph::Edit),
+                    PrismMenuItem::new(
+                        "proxies-more-strip-emoji",
+                        strip_label,
+                        move |st: &mut HacAppState| {
+                            st.settings.strip_group_emojis = Some(!strip_emojis);
+                            st.dispatch(AppCommand::SaveSettings {
+                                settings: Box::new(st.settings.clone()),
+                                fields: vec!["stripGroupEmojis".into()],
+                                reload_if_running: false,
+                            });
+                        },
+                    )
+                    .selected(strip_emojis),
+                    PrismMenuItem::new(
+                        "proxies-more-reset-preset",
+                        reset_label,
+                        |st: &mut HacAppState| {
+                            st.dispatch(AppCommand::ApplyDefaultPolicyGroups {
+                                language: st.settings.language.clone(),
+                            });
+                        },
+                    )
+                    .glyph(HacGlyph::Sync)
+                    .divider_before(true),
+                ]
+            } else {
+                vec![
+                    PrismMenuItem::new(
+                        "proxies-more-export",
+                        s.export_all_nodes,
+                        move |st: &mut HacAppState| {
+                            st.dispatch(AppCommand::BatchExportNodes(active_group_id));
+                        },
+                    )
+                    .glyph(HacGlyph::Export)
+                    .disabled(visible_count == 0),
+                    PrismMenuItem::new(
+                        "proxies-more-dedup",
+                        s.deduplicate_nodes,
+                        move |st: &mut HacAppState| {
+                            st.open_confirm(ConfirmDialogState {
+                                title: s.deduplicate_nodes.to_string(),
+                                description: s.nodes_count(visible_count),
+                                confirm_label: s.confirm.to_string(),
+                                destructive: false,
+                                on_confirm: AppCommand::DeduplicateNodes(active_group_id),
+                            });
+                        },
+                    )
+                    .glyph(HacGlyph::Deduplicate)
+                    .disabled(visible_count < 2),
+                    PrismMenuItem::new(
+                        "proxies-more-clear",
+                        s.clear_test_results,
+                        move |st: &mut HacAppState| {
+                            st.dispatch(AppCommand::ClearLatencies(active_group_id));
+                        },
+                    )
+                    .glyph(HacGlyph::Sync)
+                    .disabled(visible_count == 0),
+                    PrismMenuItem::new(
+                        "proxies-more-delete-timeout",
+                        s.delete_timed_out_nodes,
+                        move |st: &mut HacAppState| {
+                            st.open_confirm(ConfirmDialogState {
+                                title: s.delete_timed_out_nodes.to_string(),
+                                description: s.delete_timed_out_nodes.to_string(),
+                                confirm_label: s.delete.to_string(),
+                                destructive: true,
+                                on_confirm: AppCommand::DeleteTimedOut(active_group_id),
+                            });
+                        },
+                    )
+                    .glyph(HacGlyph::Delete)
+                    .danger(true)
+                    .divider_before(true)
+                    .disabled(visible_count == 0),
+                ]
+            };
+            prism_popover_menu(
+                theme,
+                more_key,
+                true,
+                Placement::BottomEnd,
+                menu_items,
+                |st: &mut HacAppState| st.close_popover(),
+                layer,
+            );
+        }
+
+        // 7. Primary Pill: `[⚡ 并发测速]`
+        let first_runtime_tag = if is_policy_mode && state.is_running() {
+            state.runtime_groups.first().map(|g| g.tag.clone())
+        } else {
+            None
+        };
+        let is_testing = if first_runtime_tag.is_some() {
+            !state.testing_groups.is_empty()
+        } else {
+            !state.testing_profile_ids.is_empty()
+        };
         if is_testing {
+            let testing_count = if first_runtime_tag.is_some() {
+                state.testing_groups.len()
+            } else {
+                state.testing_profile_ids.len()
+            };
             actions.push(prism_pill_button(
                 theme,
                 "titlebar-proxies-cancel-tests",
-                format!("{} ({})", s.cancel, state.testing_profile_ids.len()),
+                format!("{} ({})", s.cancel, testing_count),
                 Some(HacGlyph::Stop),
                 PrismButtonVariant::Danger,
                 PrismButtonSize::Sm,
@@ -391,6 +531,11 @@ fn view_titlebar(
                 |st: &mut HacAppState| st.dispatch(AppCommand::CancelUrlTests),
             ));
         } else {
+            let test_disabled = if first_runtime_tag.is_some() {
+                false
+            } else {
+                visible_count == 0
+            };
             actions.push(prism_pill_button(
                 theme,
                 "titlebar-proxies-test-all",
@@ -398,35 +543,20 @@ fn view_titlebar(
                 Some(HacGlyph::Bolt),
                 PrismButtonVariant::Primary,
                 PrismButtonSize::Sm,
-                visible_count == 0,
-                move |st: &mut HacAppState| st.dispatch(AppCommand::TestAllNodes(filter_gid)),
+                test_disabled,
+                move |st: &mut HacAppState| {
+                    st.close_popover();
+                    if let Some(ref tag) = first_runtime_tag {
+                        st.dispatch(AppCommand::TestPolicyGroup {
+                            group_tag: tag.clone(),
+                            timeout_ms: 5000,
+                        });
+                    } else {
+                        st.dispatch(AppCommand::TestAllNodes(active_group_id));
+                    }
+                },
             ));
         }
-    } else if state.page == NavPage::PolicyGroups {
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-pg-refresh",
-            HacGlyph::Sync,
-            s.refresh,
-            false,
-            false,
-            |st: &mut HacAppState| st.dispatch(AppCommand::RefreshPolicyGroups),
-        ));
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-pg-add",
-            HacGlyph::Add,
-            s.create,
-            false,
-            false,
-            |st: &mut HacAppState| {
-                st.open_policy_group_editor(PolicyGroupDraft {
-                    group_type: "selector".to_string(),
-                    include_all_nodes: true,
-                    ..Default::default()
-                });
-            },
-        ));
     }
 
     let mut spec = PrismTitleBarSpec::new(title_str)
@@ -479,6 +609,7 @@ fn view_toasts(state: &HacAppState, theme: &HacTheme, layer: &mut Vec<El>) {
 /// Root Rune view function rendering the Frameless 4+1 Prism Shell + Active Page + Modals + Toasts.
 pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
     let theme = state.theme(cx.system_dark());
+    cx.help_look(prism_help_look(&theme));
     let s = state.strings();
     let vp_w = cx.window_width();
     let eff_mode = state.effective_sidebar_mode(vp_w);
@@ -486,12 +617,12 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
     let gutter = responsive_gutter(stage_w);
     let mut layer = Vec::new();
 
+    let titlebar = view_titlebar(state, &theme, s, cx, eff_mode, stage_w, &mut layer);
     let page_el = pages::view_active_page(state, &theme, s, cx, &mut layer, stage_w);
     pages::tool_pages::view_active_modal(state, &theme, s, cx, &mut layer);
     view_toasts(state, &theme, &mut layer);
 
     let sidebar = view_sidebar(state, &theme, s, eff_mode);
-    let titlebar = view_titlebar(state, &theme, s, cx, eff_mode, stage_w);
 
     let page_content = if state.page.is_tool_hub_member() {
         // Tools split workspace owns its own independent master + detail scroll regions.
@@ -531,7 +662,13 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
     };
 
     let shell = prism_window_shell(&theme, sidebar, titlebar, page_content);
-    root(shell, layer)
+    root(shell, layer).on_key_preview(|st: &mut HacAppState, ev: &KeyEvent, tx: &mut Tx| {
+        if ev.key == Key::Escape && !tx.key_repeat() && st.active_popover.is_some() {
+            st.close_popover();
+            return true;
+        }
+        false
+    })
 }
 
 /// Flushes queued clipboard / external-URL / clipboard-QR `Tx` requests on the UI thread.
@@ -1487,9 +1624,10 @@ mod tests {
         st.settings.system_proxy_enabled = true;
         st.settings.tun_enabled = false;
         st.settings.mixed_port = 7890;
-        st.settings.selected_group_id = 1;
-        st.settings.selected_profile_id = 101;
-        st.settings.policy_groups_enabled = Some(true);
+        st.settings.selected_group_id = 2;
+        st.settings.selected_profile_id = 201;
+        st.settings.policy_groups_enabled = Some(false);
+        st.proxy_group_filter = 1;
         st.settings.sync_provider = "WEBDAV".into();
         st.settings.tailscale = Some(TailscaleConfig {
             enabled: true,
@@ -1502,7 +1640,7 @@ mod tests {
             .unwrap_or(1_700_005_058_000);
         st.status = CoreStatus {
             state: CoreState::Running,
-            active_profile_id: 101,
+            active_profile_id: 201,
             active_profile_name: "JP Tokyo IEPL 01".into(),
             connected_since_ms: now_ms.saturating_sub(5_058_000),
             system_proxy_active: true,
@@ -1562,99 +1700,195 @@ mod tests {
             },
             ProxyGroup {
                 id: 2,
-                name: "Self-Hosted Unlimited".into(),
-                group_type: "SUBSCRIPTION".into(),
-                subscription_url: Some("https://sub.example.com/self".into()),
+                name: "own".into(),
+                group_type: "LOCAL".into(),
                 auto_update: false,
                 total_bytes: 0,
                 ..Default::default()
             },
+            ProxyGroup {
+                id: 3,
+                name: "Self-Hosted Backup".into(),
+                group_type: "SUBSCRIPTION".into(),
+                subscription_url: Some("https://sub.example.com/backup".into()),
+                auto_update: false,
+                total_bytes: 500_000_000_000,
+                download_bytes: 62_000_000_000,
+                ..Default::default()
+            },
         ];
+        let mk_node =
+            |id: i64, group_id: i64, name: &str, proto: &str, host: &str, port: u16, ms: i64| {
+                ProxyProfile {
+                    id,
+                    group_id,
+                    name: name.into(),
+                    protocol: proto.into(),
+                    config: ProxyConfig {
+                        protocol: proto.into(),
+                        server: host.into(),
+                        server_port: port,
+                        ..Default::default()
+                    },
+                    latency_ms: ms,
+                    order_index: id,
+                    ..Default::default()
+                }
+            };
         st.profiles = vec![
-            ProxyProfile {
-                id: 101,
-                group_id: 1,
-                name: "JP Tokyo IEPL 01".into(),
-                protocol: "VLESS".into(),
-                config: ProxyConfig {
-                    protocol: "VLESS".into(),
-                    server: "jp01.example.com".into(),
-                    server_port: 443,
-                    ..Default::default()
-                },
-                latency_ms: 42,
-                ..Default::default()
-            },
-            ProxyProfile {
-                id: 102,
-                group_id: 1,
-                name: "HK Victoria BGP 02".into(),
-                protocol: "HYSTERIA2".into(),
-                config: ProxyConfig {
-                    protocol: "HYSTERIA2".into(),
-                    server: "hk02.example.com".into(),
-                    server_port: 8443,
-                    ..Default::default()
-                },
-                latency_ms: 28,
-                ..Default::default()
-            },
-            ProxyProfile {
-                id: 103,
-                group_id: 1,
-                name: "SG Marina Bay 03".into(),
-                protocol: "TROJAN".into(),
-                config: ProxyConfig {
-                    protocol: "TROJAN".into(),
-                    server: "sg03.example.com".into(),
-                    server_port: 443,
-                    ..Default::default()
-                },
-                latency_ms: 68,
-                ..Default::default()
-            },
-            ProxyProfile {
-                id: 104,
-                group_id: 1,
-                name: "US San Jose 04".into(),
-                protocol: "ANYTLS".into(),
-                config: ProxyConfig {
-                    protocol: "ANYTLS".into(),
-                    server: "us04.example.com".into(),
-                    server_port: 443,
-                    ..Default::default()
-                },
-                latency_ms: 148,
-                ..Default::default()
-            },
-            ProxyProfile {
-                id: 105,
-                group_id: 1,
-                name: "GB London Direct 05".into(),
-                protocol: "SHADOWSOCKS".into(),
-                config: ProxyConfig {
-                    protocol: "SHADOWSOCKS".into(),
-                    server: "gb05.example.com".into(),
-                    server_port: 8388,
-                    ..Default::default()
-                },
-                latency_ms: 235,
-                ..Default::default()
-            },
-            ProxyProfile {
-                id: 106,
-                group_id: 2,
-                name: "TW Taipei Home 06".into(),
-                protocol: "WIREGUARD".into(),
-                config: ProxyConfig {
-                    protocol: "WIREGUARD".into(),
-                    server: "tw06.example.com".into(),
-                    server_port: 51820,
-                    ..Default::default()
-                },
-                latency_ms: 54,
-                ..Default::default()
-            },
+            mk_node(
+                101,
+                1,
+                "AR 阿根廷 01",
+                "SHADOWSOCKS",
+                "ar01.example.com",
+                8388,
+                1083,
+            ),
+            mk_node(
+                102,
+                1,
+                "AU 澳大利亚 01",
+                "SHADOWSOCKS",
+                "au01.example.com",
+                8388,
+                368,
+            ),
+            mk_node(
+                103,
+                1,
+                "CA 加拿大 01",
+                "VLESS",
+                "ca01.example.com",
+                443,
+                214,
+            ),
+            mk_node(
+                104,
+                1,
+                "DE 法兰克福 01",
+                "VMESS",
+                "de01.example.com",
+                443,
+                392,
+            ),
+            mk_node(
+                105,
+                1,
+                "FR 巴黎高速 01",
+                "TROJAN",
+                "fr01.example.com",
+                443,
+                412,
+            ),
+            mk_node(
+                106,
+                1,
+                "GB 伦敦直连 01",
+                "SHADOWSOCKS",
+                "gb01.example.com",
+                8388,
+                235,
+            ),
+            mk_node(
+                107,
+                1,
+                "HK 香港 IEPL 01",
+                "HYSTERIA2",
+                "hk01.example.com",
+                8443,
+                28,
+            ),
+            mk_node(
+                108,
+                1,
+                "HK 香港 BGP 02",
+                "VLESS",
+                "hk02.example.com",
+                443,
+                42,
+            ),
+            mk_node(
+                109,
+                1,
+                "JP 东京 IEPL 01",
+                "VLESS",
+                "jp01.example.com",
+                443,
+                56,
+            ),
+            mk_node(
+                110,
+                1,
+                "KR 首尔直连 01",
+                "ANYTLS",
+                "kr01.example.com",
+                443,
+                84,
+            ),
+            mk_node(
+                111,
+                1,
+                "NL 阿姆斯特丹 01",
+                "VMESS",
+                "nl01.example.com",
+                443,
+                940,
+            ),
+            mk_node(
+                112,
+                1,
+                "SG 新加坡 01",
+                "TROJAN",
+                "sg01.example.com",
+                443,
+                68,
+            ),
+            mk_node(
+                113,
+                1,
+                "TW 台北原生 01",
+                "WIREGUARD",
+                "tw01.example.com",
+                51820,
+                -1,
+            ),
+            mk_node(
+                114,
+                1,
+                "US 圣何塞 01",
+                "VLESS",
+                "us01.example.com",
+                443,
+                148,
+            ),
+            mk_node(
+                201,
+                2,
+                "JP Tokyo IEPL 01",
+                "VLESS",
+                "own-jp.example.com",
+                443,
+                42,
+            ),
+            mk_node(
+                202,
+                2,
+                "HK Victoria Home 02",
+                "HYSTERIA2",
+                "own-hk.example.com",
+                8443,
+                24,
+            ),
+            mk_node(
+                301,
+                3,
+                "SG Backup Relay 01",
+                "TROJAN",
+                "bk-sg.example.com",
+                443,
+                79,
+            ),
         ];
         st.policy_groups = vec![PolicyGroup {
             id: 1,
@@ -1915,87 +2149,103 @@ mod tests {
         use crate::app_state::DashboardStyle;
 
         #[derive(Clone, Copy)]
-        enum ModalShot {
+        enum OverlayShot {
             None,
             StylePicker,
             ModeGuide,
             ImportDialog,
+            ProxiesMoreMenu,
+            SettingsIpv6Select,
         }
 
         let dump_dir = std::env::var_os("HACBOX_DUMP_SHOTS_DIR").map(std::path::PathBuf::from);
         let size = (1280.0, 800.0);
 
-        // Always verify core representative pages + Light/Dark modals as an automated CpuFirst::Only gate.
-        let mut shots: Vec<(&str, bool, NavPage, Option<DashboardStyle>, ModalShot)> = vec![
+        // Always verify core representative pages + Light/Dark modals + Popover menu as an automated CpuFirst::Only gate.
+        let mut shots: Vec<(&str, bool, NavPage, Option<DashboardStyle>, OverlayShot)> = vec![
             (
                 "dashboard-landmark-light.png",
                 false,
                 NavPage::Dashboard,
                 Some(DashboardStyle::Landmark),
-                ModalShot::None,
+                OverlayShot::None,
             ),
             (
                 "dashboard-landmark-dark.png",
                 true,
                 NavPage::Dashboard,
                 Some(DashboardStyle::Landmark),
-                ModalShot::None,
+                OverlayShot::None,
             ),
             (
                 "modal-style-picker-light.png",
                 false,
                 NavPage::Dashboard,
                 Some(DashboardStyle::Landmark),
-                ModalShot::StylePicker,
+                OverlayShot::StylePicker,
             ),
             (
                 "modal-mode-guide-light.png",
                 false,
                 NavPage::Dashboard,
                 Some(DashboardStyle::Landmark),
-                ModalShot::ModeGuide,
+                OverlayShot::ModeGuide,
             ),
             (
                 "modal-mode-guide-dark.png",
                 true,
                 NavPage::Dashboard,
                 Some(DashboardStyle::Landmark),
-                ModalShot::ModeGuide,
+                OverlayShot::ModeGuide,
             ),
             (
                 "modal-import-light.png",
                 false,
                 NavPage::Proxies,
                 None,
-                ModalShot::ImportDialog,
+                OverlayShot::ImportDialog,
+            ),
+            (
+                "proxies-light.png",
+                false,
+                NavPage::Proxies,
+                None,
+                OverlayShot::None,
+            ),
+            (
+                "proxies-menu-light.png",
+                false,
+                NavPage::Proxies,
+                None,
+                OverlayShot::ProxiesMoreMenu,
             ),
             (
                 "proxies-dark.png",
                 true,
                 NavPage::Proxies,
                 None,
-                ModalShot::None,
+                OverlayShot::None,
             ),
             (
                 "tools-traffic-dark.png",
                 true,
                 NavPage::TrafficStats,
                 None,
-                ModalShot::None,
+                OverlayShot::None,
             ),
             (
                 "settings-light.png",
                 false,
                 NavPage::Settings,
                 None,
-                ModalShot::None,
+                OverlayShot::None,
             ),
             (
                 "settings-dark.png",
                 true,
                 NavPage::Settings,
                 None,
-                ModalShot::None,
+                OverlayShot::None,
             ),
         ];
 
@@ -2007,126 +2257,126 @@ mod tests {
                     false,
                     NavPage::Dashboard,
                     Some(DashboardStyle::Classic),
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "dashboard-focus-light.png",
                     false,
                     NavPage::Dashboard,
                     Some(DashboardStyle::Focus),
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "dashboard-compact-light.png",
                     false,
                     NavPage::Dashboard,
                     Some(DashboardStyle::Compact),
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "dashboard-classic-dark.png",
                     true,
                     NavPage::Dashboard,
                     Some(DashboardStyle::Classic),
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "dashboard-focus-dark.png",
                     true,
                     NavPage::Dashboard,
                     Some(DashboardStyle::Focus),
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "dashboard-compact-dark.png",
                     true,
                     NavPage::Dashboard,
                     Some(DashboardStyle::Compact),
-                    ModalShot::None,
-                ),
-                (
-                    "proxies-light.png",
-                    false,
-                    NavPage::Proxies,
-                    None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "policy-groups-dark.png",
                     true,
                     NavPage::PolicyGroups,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
+                ),
+                (
+                    "settings-select-light.png",
+                    false,
+                    NavPage::Settings,
+                    None,
+                    OverlayShot::SettingsIpv6Select,
                 ),
                 (
                     "profiles-light.png",
                     false,
                     NavPage::Profiles,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "profiles-dark.png",
                     true,
                     NavPage::Profiles,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "tools-traffic-light.png",
                     false,
                     NavPage::TrafficStats,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "tools-routing-dark.png",
                     true,
                     NavPage::Routing,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "tools-app-proxy-dark.png",
                     true,
                     NavPage::AppProxy,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "tools-connections-dark.png",
                     true,
                     NavPage::Connections,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "tools-logs-dark.png",
                     true,
                     NavPage::Logs,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "tools-tailscale-dark.png",
                     true,
                     NavPage::Tailscale,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "tools-cloud-sync-dark.png",
                     true,
                     NavPage::CloudSync,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
                 (
                     "tools-updates-dark.png",
                     true,
                     NavPage::Updates,
                     None,
-                    ModalShot::None,
+                    OverlayShot::None,
                 ),
             ]);
         }
@@ -2136,33 +2386,43 @@ mod tests {
         let mut style_picker_light_png: Option<Vec<u8>> = None;
         let mut mode_guide_light_png: Option<Vec<u8>> = None;
         let mut modal_dark_png: Option<Vec<u8>> = None;
+        let mut proxies_light_png: Option<Vec<u8>> = None;
+        let mut proxies_menu_light_png: Option<Vec<u8>> = None;
 
-        for (file, is_dark, page, dash_style, modal_shot) in shots {
+        for (file, is_dark, page, dash_style, overlay_shot) in shots {
             let mut st = build_qa_showcase_state();
             st.settings.theme_mode = if is_dark {
                 "DARK".into()
             } else {
                 "LIGHT".into()
             };
+            if page == NavPage::PolicyGroups {
+                st.settings.policy_groups_enabled = Some(true);
+            }
             st.navigate(page);
             if let Some(style) = dash_style {
                 st.dashboard_style = style;
                 st.settings.dashboard_style = style.as_code().to_string();
             }
-            match modal_shot {
-                ModalShot::None => {}
-                ModalShot::StylePicker => {
-                    st.modal = ActiveModal::StylePicker;
+            match overlay_shot {
+                OverlayShot::None => {}
+                OverlayShot::StylePicker => {
+                    st.open_style_picker();
                 }
-                ModalShot::ModeGuide => {
-                    st.modal = ActiveModal::ModeGuide;
-                    st.sync_modal_edits_from_active();
+                OverlayShot::ModeGuide => {
+                    st.open_mode_guide();
                 }
-                ModalShot::ImportDialog => {
+                OverlayShot::ImportDialog => {
                     st.open_import_dialog(ImportDraft {
                         group_id: 1,
                         ..Default::default()
                     });
+                }
+                OverlayShot::ProxiesMoreMenu => {
+                    st.active_popover = Some("titlebar-proxies-more".into());
+                }
+                OverlayShot::SettingsIpv6Select => {
+                    st.active_popover = Some("settings-ipv6-select".into());
                 }
             }
             let out = dump_dir.as_ref().map(|d| d.join(file));
@@ -2173,11 +2433,13 @@ mod tests {
                 "modal-style-picker-light.png" => style_picker_light_png = Some(png),
                 "modal-mode-guide-light.png" => mode_guide_light_png = Some(png),
                 "modal-mode-guide-dark.png" => modal_dark_png = Some(png),
+                "proxies-light.png" => proxies_light_png = Some(png),
+                "proxies-menu-light.png" => proxies_menu_light_png = Some(png),
                 _ => {}
             }
         }
 
-        // Regression guard: modal overlays MUST visibly render in `kit-root` captures!
+        // Regression guard: modal & popover overlays MUST visibly render in `kit-root` captures!
         let base_light = dash_light_png.expect("dashboard-landmark-light.png captured");
         assert_ne!(
             base_light,
@@ -2195,5 +2457,98 @@ mod tests {
             base_dark, with_modal,
             "modal-mode-guide-dark.png must visibly differ from dashboard-landmark-dark.png"
         );
+        assert_ne!(
+            proxies_light_png.expect("proxies-light.png captured"),
+            proxies_menu_light_png.expect("proxies-menu-light.png captured"),
+            "proxies-menu-light.png must visibly differ from proxies-light.png"
+        );
+    }
+
+    #[test]
+    fn headless_proxies_titlebar_popovers_and_settings_proxy_mode_work() {
+        let (tx, rx) = mpsc::channel();
+        let mut st = build_qa_showcase_state();
+        st.bus = CommandBus::new(tx);
+        st.policy_groups.clear();
+        st.settings.policy_groups_enabled = Some(false);
+        st.navigate(NavPage::Proxies);
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 1400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        // 1. Proxies TitleBar exposes exact 6 circular icons + Test All pill in Node Mode
+        for key in [
+            "titlebar-proxies-import-qr",
+            "titlebar-proxies-import-uri",
+            "titlebar-proxies-add-node",
+            "titlebar-proxies-add-chain",
+            "titlebar-proxies-grid-cols",
+            "titlebar-proxies-more",
+            "titlebar-proxies-test-all",
+        ] {
+            assert!(
+                rt.find(key).is_some(),
+                "expected Proxies TitleBar control '{key}' to be laid out"
+            );
+        }
+
+        // 2. Column cycle button cycles 4 -> 1 -> 2 -> 3 -> 4 and persists proxyGridColumns
+        assert_eq!(rt.state.effective_proxy_grid_columns(), 4);
+        click_key(&mut rt, "titlebar-proxies-grid-cols");
+        assert_eq!(rt.state.proxy_grid_columns, 1);
+        click_key(&mut rt, "titlebar-proxies-grid-cols");
+        assert_eq!(rt.state.proxy_grid_columns, 2);
+
+        // 3. More popover menu opens, Escape dismisses it, and menu item dispatches & closes
+        click_key(&mut rt, "titlebar-proxies-more");
+        assert_eq!(
+            rt.state.active_popover.as_deref(),
+            Some("titlebar-proxies-more")
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("proxies-more-clear").is_some());
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_popover.is_none());
+
+        click_key(&mut rt, "titlebar-proxies-more");
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "proxies-more-clear");
+        assert!(rt.state.active_popover.is_none());
+
+        // 4. Settings: Proxy Mode segmented control switches to Policy Mode (seeding default template)
+        //    and unified `prism_select` updates IPv6 mode cleanly.
+        rt.update(|s, _| s.navigate(NavPage::Settings));
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "settings-proxy-mode-seg-1");
+        assert_eq!(rt.state.settings.policy_groups_enabled, Some(true));
+
+        click_key(&mut rt, "settings-ipv6-select");
+        assert_eq!(
+            rt.state.active_popover.as_deref(),
+            Some("settings-ipv6-select")
+        );
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "settings-ipv6-select-opt-2");
+        assert_eq!(rt.state.settings.ipv6_mode, "PREFER");
+        assert!(rt.state.active_popover.is_none());
+
+        let cmds = drain_commands(&rx);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SaveSettings { fields, .. } if fields.iter().any(|f| f == "proxyGridColumns")
+        )));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::ClearLatencies(1)))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::ApplyDefaultPolicyGroups { .. }))
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SaveSettings { fields, .. } if fields.iter().any(|f| f == "ipv6Mode")
+        )));
     }
 }

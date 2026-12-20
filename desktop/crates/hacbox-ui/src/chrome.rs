@@ -179,10 +179,19 @@ pub fn prism_sidebar<S: 'static>(
     };
 
     // 1. Brand header + collapse control (draggable window band).
+    let collapse_tip = match (spec.strings.locale, folded) {
+        (crate::i18n::ResolvedLocale::En, false) => "Collapse Sidebar",
+        (crate::i18n::ResolvedLocale::En, true) => "Expand Sidebar",
+        (crate::i18n::ResolvedLocale::ZhTw, false) => "收起側欄",
+        (crate::i18n::ResolvedLocale::ZhTw, true) => "展開側欄",
+        (crate::i18n::ResolvedLocale::ZhCn, false) => "收起侧栏",
+        (crate::i18n::ResolvedLocale::ZhCn, true) => "展开侧栏",
+    };
     let collapse_btn = el()
         .key("sidebar-collapse-btn")
         .role("button")
-        .label("Toggle Sidebar")
+        .label(collapse_tip)
+        .help(collapse_tip)
         .focusable(true)
         .cursor(Cursor::Pointer)
         .no_window_drag()
@@ -263,9 +272,10 @@ pub fn prism_sidebar<S: 'static>(
             .on_press(move |s: &mut S| cb(s, item));
 
         if folded {
-            btn = btn
-                .justify_center()
-                .child(hac_icon(item.glyph(), 18.0, fg, selected));
+            btn =
+                btn.help(label)
+                    .justify_center()
+                    .child(hac_icon(item.glyph(), 18.0, fg, selected));
         } else {
             btn = btn
                 .px(12.0)

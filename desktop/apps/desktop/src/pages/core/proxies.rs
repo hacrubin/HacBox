@@ -1,8 +1,13 @@
-//! Proxies screen: 1:1 Electron Prism rebuild with group filter pill strip, compact SVG icon
-//! toolbar (`PrismTopIconButton` + `PrismPillButton`), `SearchPill`, sort selector, and
-//! O(visible) virtualized node grid (`El::virtual_grid`) featuring real multi-color SVG
-//! country flags (`country_flag_svg`), squircle node cards, protocol tags, latency pills,
-//! and zero Unicode/ASCII fake icons.
+//! Proxies screen: 1:1 Electron `ProxiesPage.tsx` rebuild matching Images 1 & 3 pixel-for-pixel:
+//! - Mode strictly controlled by Settings (`policy_groups_enabled`): Node Mode OR Policy Group Mode
+//!   (no mixed switcher pills on ProxiesPage)
+//! - Clean group pill strip showing ONLY real subscription/local groups (no `"全部"` tab, no counts;
+//!   tiny primary dot `•` on the inactive group holding the active outbound node)
+//! - Right toolbar: pure capsule `search_pill` + pill `prism_select` sort dropdown
+//! - O(visible) 4-column `El::virtual_grid` of quiet 2-row cards:
+//!   Row 1: optional selected blue dot + muted 2-letter region code + node name + `•••` popover menu
+//!   Row 2: plain muted gray protocol label on left + plain semantic latency readout on right
+//!   (no colorful flags, no hostname clutter except 1-col list/CHAIN, no colored borders or pills).
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -12,17 +17,15 @@ use std::rc::Rc;
 
 use hacbox_core_client::ProxyProfile;
 use hacbox_ui::{
-    HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, SegmentOption, UiStrings,
-    country_flag_svg, empty_state, format_bytes, infer_country_code_from_node_name, latency_pill,
-    prism_pill_button, prism_segmented_control, prism_toolbar, prism_top_icon_button,
-    protocol_color_badge, search_pill, status_dot,
+    HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
+    PrismSelectOption, ResolvedLocale, UiStrings, empty_state, hac_icon,
+    infer_country_code_from_node_name, prism_pill_button, prism_popover_menu, prism_select,
+    prism_toolbar, protocol_short_tag, search_pill, status_dot,
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{ControlSize, Select, SelectAppearance, SelectOption};
 
-use super::micro_icon_button;
 use crate::app_state::{
-    ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, NavPage, NodeEditorDraft,
+    ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, NodeEditorDraft,
 };
 use crate::commands::AppCommand;
 
@@ -32,9 +35,9 @@ fn effective_sort_mode(state: &HacAppState) -> &str {
         .as_deref()
         .unwrap_or(state.settings.proxy_sort_mode.as_str())
         .trim();
-    if raw.eq_ignore_ascii_case("latency") {
+    if raw.eq_ignore_ascii_case("latency") || raw.eq_ignore_ascii_case("LATENCY_ASC") {
         "latency"
-    } else if raw.eq_ignore_ascii_case("name") {
+    } else if raw.eq_ignore_ascii_case("name") || raw.eq_ignore_ascii_case("NAME_ASC") {
         "name"
     } else {
         "default"
@@ -60,18 +63,78 @@ fn latency_sort_rank(ms: i64) -> (u8, i64) {
     }
 }
 
-fn effective_group_filter(state: &HacAppState) -> i64 {
-    let raw = state.proxy_group_filter;
-    if raw > 0 && !state.groups.is_empty() && !state.groups.iter().any(|g| g.id == raw) {
-        0
-    } else {
-        raw.max(0)
+/// Decodes any pair of Unicode Regional Indicator flag characters (`🇦🇷` -> `"AR"`, `🇮🇳` -> `"IN"`)
+/// directly into an ISO-3166 2-letter uppercase country code.
+fn extract_flag_emoji_code(raw: &str) -> Option<String> {
+    let mut chars = raw.chars().peekable();
+    while let Some(a) = chars.next() {
+        if ('\u{1F1E6}'..='\u{1F1FF}').contains(&a)
+            && let Some(&b) = chars.peek()
+            && ('\u{1F1E6}'..='\u{1F1FF}').contains(&b)
+        {
+            let _ = chars.next();
+            let c1 = (b'A' + (a as u32 - 0x1F1E6) as u8) as char;
+            let c2 = (b'A' + (b as u32 - 0x1F1E6) as u8) as char;
+            return Some(format!("{c1}{c2}"));
+        }
     }
+    None
+}
+
+/// Detects a leading explicit 2-letter uppercase ISO country prefix (`"AR 阿根廷 01"`, `"IN 印度"`),
+/// skipping common non-country tokens (`"SS"`, `"WG"`, `"IP"`, `"V2"`, `"IE"`).
+fn leading_ascii_country_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    if bytes[0].is_ascii_uppercase()
+        && bytes[1].is_ascii_uppercase()
+        && matches!(bytes[2], b' ' | b'-' | b'_' | b'|')
+    {
+        let code = &trimmed[..2];
+        if matches!(code, "SS" | "WG" | "IP" | "V2" | "IE" | "TT" | "OC") {
+            return None;
+        }
+        return Some(code.to_string());
+    }
+    None
+}
+
+/// Strips raw Unicode regional-indicator flag codepoints (`U+1F1E6..=U+1F1FF`) and avoids
+/// duplicating a leading `"CC "` country prefix when we already display the muted 2-letter code.
+fn split_region_code_and_name(raw_name: &str) -> (Option<String>, String) {
+    let cc = extract_flag_emoji_code(raw_name)
+        .or_else(|| leading_ascii_country_code(raw_name))
+        .or_else(|| infer_country_code_from_node_name(raw_name).map(str::to_string));
+    let cleaned: String = raw_name
+        .chars()
+        .filter(|&c| !('\u{1F1E6}'..='\u{1F1FF}').contains(&c))
+        .collect();
+    let mut trimmed = cleaned.trim();
+    if let Some(ref code) = cc
+        && let Some(rest) = trimmed.strip_prefix(code.as_str())
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || ch == '-' || ch == '_' || ch == '|')
+    {
+        let stripped = rest.trim_start_matches([' ', '-', '_', '|']);
+        if !stripped.is_empty() {
+            trimmed = stripped;
+        }
+    }
+    let display = if trimmed.is_empty() {
+        raw_name.trim().to_string()
+    } else {
+        trimmed.to_string()
+    };
+    (cc, display)
 }
 
 /// Computes filtered & sorted `(profile_id, original_index)` pairs without cloning `ProxyProfile`s.
-fn compute_visible_nodes(state: &HacAppState) -> Vec<(i64, usize)> {
-    let group_filter = effective_group_filter(state);
+fn compute_visible_nodes(state: &HacAppState, group_filter: i64) -> Vec<(i64, usize)> {
     let query = effective_search_query(state).to_lowercase();
     let sort_mode = effective_sort_mode(state);
 
@@ -154,7 +217,6 @@ fn group_filter_pill<M>(
     theme: &HacTheme,
     key: impl Into<String>,
     label: impl Into<String>,
-    count: Option<usize>,
     active: bool,
     live_dot: bool,
     on_press: impl rune::IntoPressHandler<M>,
@@ -163,11 +225,6 @@ fn group_filter_pill<M>(
     let label_str = label.into();
     let bg = if active { t.primary } else { t.card };
     let fg = if active { t.on_primary } else { t.text_muted };
-    let border = if active {
-        Color::TRANSPARENT
-    } else {
-        t.card_border
-    };
 
     let mut pill = row()
         .key(key.into())
@@ -176,25 +233,27 @@ fn group_filter_pill<M>(
         .a11y_selected(active)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .px(13.0)
-        .py(6.0)
+        .h(34.0)
+        .px(14.0)
         .gap(6.0)
         .center_y()
         .radius(t.radii.pill)
         .fill(bg)
-        .border(1.0, border)
         .on_press(on_press);
 
     if active {
         pill = pill.hover_brightness(0.92);
     } else {
-        pill = pill.hover_fill(t.hover).press_fill(t.pressed);
+        pill = pill
+            .border(1.0, t.divider)
+            .hover_fill(t.hover)
+            .press_fill(t.pressed);
     }
 
     if live_dot && !active {
         pill = pill.child(status_dot(t.primary, 6.0));
     }
-    pill = pill.child(
+    pill.child(
         text(label_str)
             .font(if active {
                 theme.ty.caption_medium
@@ -203,216 +262,327 @@ fn group_filter_pill<M>(
             })
             .color(fg)
             .single_line(),
-    );
-    if let Some(n) = count {
-        pill = pill.child(
-            text(n.to_string())
-                .font(theme.ty.mono_sm)
-                .color(if active {
-                    t.on_primary.alpha(0.82)
-                } else {
-                    t.text_faint
-                })
-                .single_line(),
-        );
-    }
-    pill
+    )
 }
 
+fn node_latency_display(
+    theme: &HacTheme,
+    latency_ms: i64,
+    testing: bool,
+    timeout_label: &str,
+) -> (String, Color) {
+    let t = &theme.tokens;
+    if testing {
+        return ("…".to_string(), t.text_faint);
+    }
+    if latency_ms > 0 {
+        let color = if latency_ms < 350 {
+            t.green
+        } else if latency_ms < 800 {
+            t.amber
+        } else {
+            t.red
+        };
+        (format!("{latency_ms}ms"), color)
+    } else if latency_ms == 0 {
+        (timeout_label.to_string(), t.text_faint)
+    } else {
+        ("--".to_string(), t.text_faint)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_node_card(
     state: &HacAppState,
     profile: &ProxyProfile,
     active_id: i64,
+    cols: usize,
     theme: &HacTheme,
     s: &'static UiStrings,
     cell_w: f32,
+    cell_h: f32,
 ) -> El {
     let t = &theme.tokens;
     let pid = profile.id;
-    let selected = pid == active_id;
+    let is_direct = state
+        .settings
+        .outbound_mode
+        .trim()
+        .eq_ignore_ascii_case("DIRECT");
+    let selected = !is_direct && pid == active_id;
     let testing = state.testing_profile_ids.contains(&pid);
-    let cc = infer_country_code_from_node_name(&profile.name).unwrap_or("--");
-    let total_bytes = profile
-        .tx_bytes
-        .max(0)
-        .saturating_add(profile.rx_bytes.max(0)) as u64;
     let is_chain = profile.protocol.trim().eq_ignore_ascii_case("CHAIN");
-    let server_label = if is_chain {
-        let hops = profile
-            .config
-            .chain_hops
-            .as_ref()
-            .map(|h| h.len())
-            .unwrap_or(0);
-        format!("Chain ({hops} hops)")
-    } else if profile.config.server.trim().is_empty() {
-        "--".to_string()
-    } else {
-        format!("{}:{}", profile.config.server, profile.config.server_port)
-    };
+    let (region_code, display_name) = split_region_code_and_name(&profile.name);
 
-    // Subtle borderless-style Prism selection tint (`color-mix(in srgb, primary 9%, card)`)
-    // with calm neutral card hairline (zero colored border).
     let fill = if selected {
-        rune_kit::over(t.primary.alpha(0.09), t.card)
+        rune_kit::over(t.primary.alpha(0.11), t.card)
     } else {
         t.card
     };
 
-    // Clickable upper identity region (keeps `node-select-{pid}` test key)
-    let mut name_row = row().w_full().center_y().gap(8.0);
-    if selected {
-        name_row = name_row.child(status_dot(t.primary, 6.0));
-    }
-    name_row = name_row
-        .child(country_flag_svg(theme, cc, 24.0, 16.0))
-        .child(
-            text(profile.name.clone())
-                .font(if selected {
-                    theme.ty.row_title_medium
-                } else {
-                    theme.ty.row_title
-                })
-                .color(if selected { t.primary } else { t.text })
-                .truncate()
-                .grow(1.0),
-        );
-
-    let select_region = col()
+    // Row 1: optional selected dot + muted 2-letter region code + node name | `•••` popover button
+    let mut title_left = row()
         .key(format!("node-select-{pid}"))
         .role("button")
         .label(profile.name.clone())
         .a11y_selected(selected)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .w_full()
-        .gap(5.0)
-        .radius(10.0)
-        .padding(4.0)
-        .hover_fill(if selected {
-            Color::TRANSPARENT
-        } else {
-            t.hover
-        })
-        .on_press(move |st: &mut HacAppState| {
-            st.dispatch(AppCommand::SelectNode(pid));
-        })
-        .child(name_row)
-        .child(
-            text(server_label)
-                .font(theme.ty.mono_sm)
-                .color(t.text_muted)
-                .truncate(),
-        );
-
-    let profile_for_edit = profile.clone();
-    let delete_name = profile.name.clone();
-
-    let mut left_meta = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .center_y()
         .gap(6.0)
-        .child(protocol_color_badge(theme, &profile.protocol))
-        .child(latency_pill(
-            theme,
-            format!("node-ping-{pid}"),
-            profile.latency_ms,
-            testing,
-            s.timeout,
-            Some(move |st: &mut HacAppState| {
-                st.testing_profile_ids.insert(pid);
-                st.dispatch(AppCommand::TestNode(pid));
-            }),
-        ));
-    if !selected && total_bytes > 0 {
-        left_meta = left_meta.child(
-            text(format_bytes(total_bytes))
-                .font(theme.ty.micro)
-                .color(t.text_faint)
+        .on_press(move |st: &mut HacAppState| {
+            st.dispatch(AppCommand::SelectNode(pid));
+        });
+
+    if selected {
+        title_left = title_left.child(status_dot(t.primary, 6.0));
+    }
+    if let Some(cc) = region_code {
+        title_left = title_left.child(
+            text(cc)
+                .font(theme.ty.badge)
+                .color(if selected {
+                    t.primary.alpha(0.75)
+                } else {
+                    t.text_muted
+                })
                 .single_line(),
         );
     }
+    title_left = title_left.child(
+        text(display_name)
+            .font(if selected {
+                theme.ty.row_title_medium
+            } else {
+                theme.ty.row_title
+            })
+            .color(if selected { t.primary } else { t.text })
+            .truncate()
+            .grow(1.0),
+    );
 
-    let footer = row()
+    let more_key = format!("node-more-{pid}");
+    let more_open = state.is_popover_open(&more_key);
+    let more_btn = el()
+        .key(more_key.clone())
+        .role("button")
+        .label(s.edit)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(24.0, 24.0)
+        .radius(12.0)
+        .fill(if more_open {
+            t.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .center()
+        .on_press(move |st: &mut HacAppState| {
+            st.toggle_popover(more_key.clone());
+        })
+        .child(hac_icon(HacGlyph::More, 14.0, t.text_muted, false));
+
+    let row_top = row()
+        .key("top")
         .w_full()
         .center_y()
         .justify_between()
         .gap(6.0)
-        .child(left_meta)
+        .child(title_left)
+        .child(more_btn);
+
+    // Optional detail line ONLY in 1-column list view or CHAIN nodes (1:1 Electron `ProxiesPage.tsx`)
+    let detail_line = if cols == 1 || is_chain {
+        let subtitle = if is_chain {
+            let hops = profile
+                .config
+                .chain_hops
+                .as_ref()
+                .map(|h| h.len())
+                .unwrap_or(0);
+            match s.locale {
+                ResolvedLocale::En => format!("{hops} hops"),
+                _ => format!("{hops} 跳"),
+            }
+        } else if profile.config.server.trim().is_empty() {
+            "--".to_string()
+        } else {
+            format!("{}:{}", profile.config.server, profile.config.server_port)
+        };
+        Some(
+            text(subtitle)
+                .key("detail")
+                .font(theme.ty.mono_sm)
+                .color(t.text_muted)
+                .truncate(),
+        )
+    } else {
+        None
+    };
+
+    // Row 2: plain muted gray protocol label on left | plain semantic latency text on right
+    let (lat_text, lat_color) = node_latency_display(theme, profile.latency_ms, testing, s.timeout);
+    let latency_btn = el()
+        .key(format!("node-ping-{pid}"))
+        .role("button")
+        .label(lat_text.clone())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(4.0)
+        .py(2.0)
+        .radius(6.0)
+        .hover_fill(t.hover)
+        .on_press(move |st: &mut HacAppState| {
+            st.testing_profile_ids.insert(pid);
+            st.dispatch(AppCommand::TestNode(pid));
+        })
         .child(
-            row()
-                .center_y()
-                .gap(2.0)
-                .child(micro_icon_button(
-                    theme,
-                    format!("node-edit-{pid}"),
-                    HacGlyph::Edit,
-                    s.edit,
-                    false,
-                    false,
-                    move |st: &mut HacAppState| {
-                        if profile_for_edit
-                            .protocol
-                            .trim()
-                            .eq_ignore_ascii_case("CHAIN")
-                        {
-                            st.open_chain_editor(ChainEditorDraft {
-                                id: profile_for_edit.id,
-                                group_id: profile_for_edit.group_id,
-                                name: profile_for_edit.name.clone(),
-                                hops: profile_for_edit
-                                    .config
-                                    .chain_hops
-                                    .clone()
-                                    .unwrap_or_default(),
-                            });
-                        } else {
-                            st.open_node_editor(NodeEditorDraft::from_profile(&profile_for_edit));
-                        }
-                    },
-                ))
-                .child(micro_icon_button(
-                    theme,
-                    format!("node-share-{pid}"),
-                    HacGlyph::Export,
-                    s.copy_share_link,
-                    false,
-                    false,
-                    move |st: &mut HacAppState| {
-                        st.dispatch(AppCommand::ExportSingleNode(pid));
-                    },
-                ))
-                .child(micro_icon_button(
-                    theme,
-                    format!("node-del-{pid}"),
-                    HacGlyph::Delete,
-                    s.delete,
-                    true,
-                    false,
-                    move |st: &mut HacAppState| {
-                        st.open_confirm(ConfirmDialogState {
-                            title: s.delete.to_string(),
-                            description: delete_name.clone(),
-                            confirm_label: s.delete.to_string(),
-                            destructive: true,
-                            on_confirm: AppCommand::DeleteNode(pid),
-                        });
-                    },
-                )),
+            text(lat_text)
+                .font(theme.ty.mono_sm)
+                .color(lat_color)
+                .single_line(),
         );
 
-    col()
+    let row_bottom = row()
+        .key("bottom")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(protocol_short_tag(&profile.protocol))
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .truncate(),
+        )
+        .child(latency_btn);
+
+    let mut card = col()
         .w(cell_w)
-        .h(108.0)
-        .px(14.0)
-        .py(11.0)
-        .gap(6.0)
+        .h(cell_h)
+        .px(16.0)
+        .py(12.0)
         .justify_between()
         .radius(t.radii.node)
         .continuous_corners()
         .fill(fill)
         .border(1.0, t.card_border)
-        .child(select_region)
-        .child(footer)
+        .child(row_top);
+
+    if let Some(detail) = detail_line {
+        card = card.child(detail);
+    }
+    card = card.child(row_bottom);
+
+    if is_direct {
+        card = card.opacity(0.68);
+    }
+    card
+}
+
+/// Mounts the open node card `•••` popover menu into `layer` (`O(1)` lookup outside `virtual_grid`).
+fn mount_open_node_menu(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let Some(open_key) = state.active_popover.as_deref() else {
+        return;
+    };
+    let Some(pid_str) = open_key.strip_prefix("node-more-") else {
+        return;
+    };
+    let Ok(pid) = pid_str.parse::<i64>() else {
+        return;
+    };
+    let Some(profile) = state.profiles.iter().find(|p| p.id == pid) else {
+        return;
+    };
+
+    let test_label = match s.locale {
+        ResolvedLocale::En => "Test Latency",
+        ResolvedLocale::ZhTw => "測試延遲",
+        ResolvedLocale::ZhCn => "测试延迟",
+    };
+
+    let profile_for_edit = profile.clone();
+    let delete_name = profile.name.clone();
+    let items = vec![
+        PrismMenuItem::new(
+            format!("node-menu-test-{pid}"),
+            test_label,
+            move |st: &mut HacAppState| {
+                st.testing_profile_ids.insert(pid);
+                st.dispatch(AppCommand::TestNode(pid));
+            },
+        )
+        .glyph(HacGlyph::Bolt),
+        PrismMenuItem::new(
+            format!("node-edit-{pid}"),
+            s.edit,
+            move |st: &mut HacAppState| {
+                if profile_for_edit
+                    .protocol
+                    .trim()
+                    .eq_ignore_ascii_case("CHAIN")
+                {
+                    st.open_chain_editor(ChainEditorDraft {
+                        id: profile_for_edit.id,
+                        group_id: profile_for_edit.group_id,
+                        name: profile_for_edit.name.clone(),
+                        hops: profile_for_edit
+                            .config
+                            .chain_hops
+                            .clone()
+                            .unwrap_or_default(),
+                    });
+                } else {
+                    st.open_node_editor(NodeEditorDraft::from_profile(&profile_for_edit));
+                }
+            },
+        )
+        .glyph(HacGlyph::Edit),
+        PrismMenuItem::new(
+            format!("node-share-{pid}"),
+            s.copy_share_link,
+            move |st: &mut HacAppState| {
+                st.dispatch(AppCommand::ExportSingleNode(pid));
+            },
+        )
+        .glyph(HacGlyph::Copy),
+        PrismMenuItem::new(
+            format!("node-del-{pid}"),
+            s.delete,
+            move |st: &mut HacAppState| {
+                st.open_confirm(ConfirmDialogState {
+                    title: s.delete.to_string(),
+                    description: delete_name.clone(),
+                    confirm_label: s.delete.to_string(),
+                    destructive: true,
+                    on_confirm: AppCommand::DeleteNode(pid),
+                });
+            },
+        )
+        .glyph(HacGlyph::Delete)
+        .danger(true)
+        .divider_before(true),
+    ];
+
+    prism_popover_menu(
+        theme,
+        open_key,
+        true,
+        Placement::BottomEnd,
+        items,
+        |st: &mut HacAppState| st.close_popover(),
+        layer,
+    );
 }
 
 pub fn view_proxies(
@@ -422,65 +592,30 @@ pub fn view_proxies(
     cx: &mut Cx<HacAppState>,
     layer: &mut Vec<El>,
 ) -> El {
-    let filter_gid = effective_group_filter(state);
-    let active_group_id = if filter_gid > 0 {
-        filter_gid
-    } else {
-        state.settings.selected_group_id
-    };
-    let visible = compute_visible_nodes(state);
-    let visible_count = visible.len();
-    let total_count = state.profiles.len();
-
-    // Group filter pill strip (Nodes/PolicyGroups switcher + All + each ProxyGroup)
-    let mut group_counts: HashMap<i64, usize> = HashMap::new();
-    for p in &state.profiles {
-        *group_counts.entry(p.group_id).or_insert(0) += 1;
+    // Mode split strictly controlled by Settings (`policy_groups_enabled`):
+    // NEVER mix a Node | Policy switcher bar into ProxiesPage.
+    if state.settings.policy_groups_enabled.unwrap_or(false) {
+        return super::policy_groups::view_policy_groups(state, theme, s, cx, layer);
     }
 
-    let subtab_switch = prism_segmented_control(
-        theme,
-        "proxies-subtab-seg",
-        &[
-            SegmentOption::with_glyph(s.nav_proxies, HacGlyph::Proxies),
-            SegmentOption::with_glyph(s.nav_policy_groups, HacGlyph::RuleSets),
-        ],
-        0,
-        false,
-        |st: &mut HacAppState, idx: usize| {
-            st.proxies_subtab = idx;
-            st.navigate(if idx == 1 {
-                NavPage::PolicyGroups
-            } else {
-                NavPage::Proxies
-            });
-        },
-    );
+    let filter_gid = state.effective_proxy_group_id();
+    let active_outbound_gid = state.active_outbound_group_id();
+    let visible = compute_visible_nodes(state, filter_gid);
+    let visible_count = visible.len();
 
-    let mut group_pills = Vec::with_capacity(state.groups.len() + 2);
-    group_pills.push(subtab_switch);
-    group_pills.push(group_filter_pill(
-        theme,
-        "proxies-group-all",
-        s.filter_all,
-        Some(total_count),
-        filter_gid == 0,
-        false,
-        |st: &mut HacAppState| {
-            st.proxy_group_filter = 0;
-        },
-    ));
+    // Left toolbar: ONLY real subscription/local group pills (NO "全部" tab, NO numeric counts!)
     let mut sorted_groups: Vec<_> = state.groups.iter().collect();
     sorted_groups.sort_by_key(|g| (g.order_index, g.id));
+    let show_live_dot = sorted_groups.len() > 1;
+
+    let mut group_pills = Vec::with_capacity(sorted_groups.len());
     for g in sorted_groups {
         let gid = g.id;
-        let count = group_counts.get(&gid).copied().unwrap_or(0);
-        let is_live = gid == state.settings.selected_group_id && state.is_running();
+        let is_live = show_live_dot && gid == active_outbound_gid;
         group_pills.push(group_filter_pill(
             theme,
             format!("proxies-group-{gid}"),
             g.name.clone(),
-            Some(count),
             filter_gid == gid,
             is_live,
             move |st: &mut HacAppState| {
@@ -489,24 +624,24 @@ pub fn view_proxies(
         ));
     }
 
-    // Search + Sort + Clear Latencies on right (compact utility actions live in TitleBar)
+    // Right toolbar: smooth white capsule search bar + unified pill `prism_select` sort dropdown
     let sort_options = [
-        SelectOption::new("default", s.sort_default),
-        SelectOption::new("latency", s.sort_latency),
-        SelectOption::new("name", s.sort_name),
+        PrismSelectOption::new("default", s.sort_default),
+        PrismSelectOption::new("latency", s.sort_latency),
+        PrismSelectOption::new("name", s.sort_name),
     ];
     let current_sort = effective_sort_mode(state);
-    let sort_select = Select::options("proxies-sort-select", sort_options)
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(142.0)
-        .label(s.sort_default)
-        .current(Some(current_sort))
-        .open_state(
-            &state.select_states.proxy_sort_mode,
-            |st: &mut HacAppState| &mut st.select_states.proxy_sort_mode,
-        )
-        .on_choose(|st: &mut HacAppState, id: &str, _| {
+    let sort_select = prism_select(
+        theme,
+        "proxies-sort-select",
+        s.sort_default,
+        &sort_options,
+        current_sort,
+        state.is_popover_open("proxies-sort-select"),
+        true,
+        Placement::BottomEnd,
+        |st: &mut HacAppState| st.toggle_popover("proxies-sort-select"),
+        |st: &mut HacAppState, id: &str| {
             st.proxy_sort_local = Some(id.to_string());
             st.settings.proxy_sort_mode = id.to_string();
             let next = st.settings.clone();
@@ -515,10 +650,12 @@ pub fn view_proxies(
                 fields: vec!["proxySortMode".to_string()],
                 reload_if_running: false,
             });
-        })
-        .build(&theme.kit, layer);
+        },
+        |st: &mut HacAppState| st.close_popover(),
+        layer,
+    );
 
-    let search = el().w(210.0).child(search_pill(
+    let search = el().w(220.0).child(search_pill(
         theme,
         "proxies-search-bar",
         s.search_placeholder,
@@ -527,22 +664,10 @@ pub fn view_proxies(
         |st: &mut HacAppState| &mut st.proxy_search_edit,
     ));
 
-    let toolbar = prism_toolbar(
-        group_pills,
-        vec![
-            search,
-            sort_select,
-            prism_top_icon_button(
-                theme,
-                "proxies-clear-latencies",
-                HacGlyph::Reset,
-                s.clear_test_results,
-                false,
-                visible_count == 0,
-                move |st: &mut HacAppState| st.dispatch(AppCommand::ClearLatencies(filter_gid)),
-            ),
-        ],
-    );
+    let toolbar = prism_toolbar(group_pills, vec![search, sort_select]);
+
+    // Mount open node card `•••` popover menu if active
+    mount_open_node_menu(state, theme, s, layer);
 
     let body = if visible_count == 0 {
         empty_state(
@@ -591,7 +716,7 @@ pub fn view_proxies(
                         false,
                         move |st: &mut HacAppState| {
                             st.open_node_editor(NodeEditorDraft {
-                                group_id: active_group_id.max(0),
+                                group_id: filter_gid.max(0),
                                 protocol: "VLESS".to_string(),
                                 server_port: "443".to_string(),
                                 ..Default::default()
@@ -601,19 +726,18 @@ pub fn view_proxies(
             ),
         )
     } else {
-        // Responsive column width & bounded scroll viewport for O(visible) `El::virtual_grid`
+        // 1:1 Electron 4-column fluid grid (`minItemWidth: 205`, default 4 cols at 1280px)
         let (win_w, win_h) = cx.window_size();
-        let avail_w = (state.stage_width(win_w) - 56.0).max(260.0);
+        let avail_w = (state.stage_width(win_w) - 56.0).max(240.0);
         let gap = 12.0_f32;
-        let cols = if state.settings.proxy_grid_columns > 0 {
-            (state.settings.proxy_grid_columns as usize).clamp(1, 5)
-        } else {
-            ((avail_w + gap) / 278.0).floor().clamp(1.0, 4.0) as usize
-        };
+        let preferred_cols = state.effective_proxy_grid_columns();
+        let max_fit = ((avail_w + gap) / (205.0 + gap)).floor().max(1.0) as usize;
+        let cols = preferred_cols.min(max_fit).max(1);
         let cell_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
             .floor()
-            .max(210.0);
-        let viewport_h = (win_h - 156.0).clamp(360.0, 980.0);
+            .max(200.0);
+        let cell_h = if cols == 1 { 98.0 } else { 82.0 };
+        let viewport_h = (win_h - 150.0).clamp(360.0, 980.0);
 
         let active_id = if state.status.active_profile_id > 0 {
             state.status.active_profile_id
@@ -624,6 +748,7 @@ pub fn view_proxies(
         let mut key_hasher = std::collections::hash_map::DefaultHasher::new();
         filter_gid.hash(&mut key_hasher);
         current_sort.hash(&mut key_hasher);
+        cols.hash(&mut key_hasher);
         visible_count.hash(&mut key_hasher);
         for &(id, _) in &visible {
             id.hash(&mut key_hasher);
@@ -650,19 +775,28 @@ pub fn view_proxies(
                     .virtual_grid_cols(cols)
                     .virtual_grid(
                         visible_count,
-                        (cell_w, 108.0),
+                        (cell_w, cell_h),
                         move |_st: &HacAppState, i: usize| {
                             let id = keys_rc.get(i).map(|&(pid, _)| pid).unwrap_or(i as i64);
                             Cow::Owned(format!("node-card-{id}"))
                         },
                         move |st: &HacAppState, i: usize| {
                             let Some(&(pid, hint_idx)) = build_rc.get(i) else {
-                                return el().size(cell_w, 108.0);
+                                return el().size(cell_w, cell_h);
                             };
                             let Some(profile) = find_profile(st, pid, hint_idx) else {
-                                return el().size(cell_w, 108.0);
+                                return el().size(cell_w, cell_h);
                             };
-                            build_node_card(st, profile, active_id, &theme_owned, s, cell_w)
+                            build_node_card(
+                                st,
+                                profile,
+                                active_id,
+                                cols,
+                                &theme_owned,
+                                s,
+                                cell_w,
+                                cell_h,
+                            )
                         },
                     )
                     .virtual_rows_version(keys_version),
@@ -671,7 +805,7 @@ pub fn view_proxies(
 
     col()
         .w_full()
-        .gap(12.0)
+        .gap(14.0)
         .child(toolbar)
         .child(body)
         .child(spacer())

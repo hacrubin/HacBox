@@ -1,11 +1,20 @@
 //! Form, editor, search pill, toolbar, modal sheet, alert, and tabular primitives built on
 //! `rune` and `rune-kit` for HacBox Desktop's screens and modal editors.
 
-use rune::{Color, Cursor, El, IntoPressHandler, TextEdit, Tx, col, el, row, spacer, text};
-use rune_kit::{Collapsible, ControlSize, Dialog, SegmentedControl, TextArea, TextInput};
+use std::rc::Rc;
+
+use rune::{
+    Color, Cursor, El, HelpLook, IntoPressHandler, Key, KeyEvent, Side, TextEdit, Tx, col, el, row,
+    spacer, text,
+};
+use rune_kit::{
+    Collapsible, ControlSize, Dialog, Placement, SegmentedControl, TextArea, TextInput, popover,
+    scrim,
+};
 
 use crate::icons::{HacGlyph, hac_icon};
 use crate::theme::HacTheme;
+use crate::widgets::hairline_divider;
 
 /// Semantic tone for [`inline_alert_banner`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -325,8 +334,8 @@ pub fn search_bar<S: 'static>(
         .key(key)
 }
 
-/// Apple Spotlight / Electron `PrismSearchBar` (`38pt` tall, `16pt` continuous-corner pill
-/// surface with crisp vector [`HacGlyph::Search`] icon and optional block/card background).
+/// Apple Spotlight / Electron `PrismSearchBar` (`36pt` tall smooth capsule pill with crisp
+/// vector [`HacGlyph::Search`] icon and borderless `.plain()` `TextInput` inside).
 pub fn search_pill<S: 'static>(
     theme: &HacTheme,
     key: impl Into<String>,
@@ -338,23 +347,27 @@ pub fn search_pill<S: 'static>(
     let t = &theme.tokens;
     let key = key.into();
     let ph = placeholder.into();
-    let leading = hac_icon(HacGlyph::Search, 16.0, t.text_muted, false);
+    let leading = hac_icon(HacGlyph::Search, 15.0, t.text_muted, false);
 
-    let input = TextInput::new(edit)
+    let mut input = TextInput::new(edit)
         .label(ph.clone())
         .placeholder(ph)
         .leading(leading)
+        .plain()
+        .height(34.0)
         .width(None)
-        .large()
-        .clear_button()
-        .on_edit(on_edit)
-        .build(&theme.kit)
-        .key(key);
+        .on_edit(on_edit);
+    if !edit.text.is_empty() {
+        input = input.clear_button();
+    }
+    let input = input.build(&theme.kit).key(key);
 
-    el().w_full()
-        .min_h(38.0)
-        .radius(16.0)
-        .continuous_corners()
+    row()
+        .w_full()
+        .h(36.0)
+        .px(6.0)
+        .center_y()
+        .radius(t.radii.pill)
         .fill(if surface_block { t.block } else { t.card })
         .border(
             1.0,
@@ -364,7 +377,7 @@ pub fn search_pill<S: 'static>(
                 t.card_border
             },
         )
-        .child(input)
+        .child(el().grow(1.0).shrink().min_w(0.0).child(input))
 }
 
 /// Clean horizontal key-value inspector row (optional monospace value + trailing action).
@@ -879,4 +892,343 @@ pub fn dialog_footer_row(leading: Option<El>, trailing: Vec<El>) -> El {
     }
     r.child(spacer())
         .child(row().center_y().gap(8.0).children(trailing))
+}
+
+// ============================================================================
+// Global Prism Floating Tooltip (`HelpLook`), Popover Menu & Pill/Field Select
+// (100% pure CPU under `CpuFirst::Only`, zero `NeedsGpu` primitives)
+// ============================================================================
+
+/// Authentic Electron/Apple floating pill hover tooltip look (`PrismTooltip`).
+///
+/// Configure once at the top of the root shell via `cx.help_look(prism_help_look(&theme))`,
+/// then attach `.help(tooltip_text)` to any icon button or interactive control.
+/// Uses `scale = 1.0` in `.fade(...)` so pure-CPU rendering never triggers `NeedsGpu::TurnedLayer`.
+pub fn prism_help_look(theme: &HacTheme) -> HelpLook {
+    let t = &theme.tokens;
+    let surface = rune_kit::over(t.popover, t.card);
+    HelpLook::system(theme.is_dark())
+        .fill(surface)
+        .ink(t.text)
+        .ring(1.0, t.popover_border)
+        .radius(12.0)
+        .padding(11.0, 6.0)
+        .font(theme.ty.caption_medium)
+        .gap(8.0)
+        .margin(10.0)
+        .delay(0.22)
+        .skip_delay(0.35)
+        .fade(0.14, 0.10, 1.0)
+        .side(Side::Bottom)
+        .arrow(0.0)
+        .shadows([t.shadows.popover, t.shadows.popover_ambient])
+}
+
+type MenuPressFn<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
+
+/// Action entry for [`prism_popover_menu`].
+pub struct PrismMenuItem<S: 'static> {
+    pub key: String,
+    pub label: String,
+    pub glyph: Option<HacGlyph>,
+    pub selected: bool,
+    pub danger: bool,
+    pub disabled: bool,
+    pub divider_before: bool,
+    on_press: MenuPressFn<S>,
+}
+
+impl<S: 'static> PrismMenuItem<S> {
+    /// Creates a menu item whose handler receives `&mut S`.
+    pub fn new(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        on_press: impl Fn(&mut S) + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            glyph: None,
+            selected: false,
+            danger: false,
+            disabled: false,
+            divider_before: false,
+            on_press: Rc::new(move |s, _| on_press(s)),
+        }
+    }
+
+    /// Creates a menu item whose handler also receives `&mut Tx` (e.g. clipboard write / toast).
+    pub fn new_tx(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        on_press: impl Fn(&mut S, &mut Tx) + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            glyph: None,
+            selected: false,
+            danger: false,
+            disabled: false,
+            divider_before: false,
+            on_press: Rc::new(on_press),
+        }
+    }
+
+    pub fn glyph(mut self, glyph: HacGlyph) -> Self {
+        self.glyph = Some(glyph);
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn divider_before(mut self, divider_before: bool) -> Self {
+        self.divider_before = divider_before;
+        self
+    }
+}
+
+/// Mounts an anchored floating Prism popover menu (`radius: 16`, `t.popover`, neutral
+/// `t.popover_border`, ambient shadows, checkmark on `selected`, red ink on `danger`,
+/// zero colored borders) into `layer` when `open` is `true`.
+///
+/// Clicking outside (transparent full-window scrim) or pressing `Escape` closes the menu;
+/// clicking any enabled item closes the menu and executes its handler atomically.
+pub fn prism_popover_menu<S: 'static>(
+    theme: &HacTheme,
+    anchor_key: &str,
+    open: bool,
+    placement: Placement,
+    items: Vec<PrismMenuItem<S>>,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+    layer: &mut Vec<El>,
+) {
+    if !open {
+        return;
+    }
+
+    let t = &theme.tokens;
+    let surface = rune_kit::over(t.popover, t.card);
+    let esc_close = on_close.clone();
+    let mut card = col()
+        .key(format!("{anchor_key}-menu"))
+        .role("menu")
+        .min_w(162.0)
+        .max_w(248.0)
+        .padding(5.0)
+        .gap(2.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(surface)
+        .border(1.0, t.popover_border)
+        .box_shadow(t.shadows.popover)
+        .box_shadow(t.shadows.popover_ambient)
+        .hit()
+        .on_key(move |s: &mut S, ev: &KeyEvent, _| {
+            if ev.key == Key::Escape {
+                esc_close(s);
+                return true;
+            }
+            false
+        });
+
+    for item in items {
+        if item.divider_before {
+            card = card.child(el().w_full().px(6.0).py(3.0).child(hairline_divider(theme)));
+        }
+        let fg = if item.disabled {
+            t.text_faint
+        } else if item.danger {
+            t.red
+        } else if item.selected {
+            t.primary
+        } else {
+            t.text
+        };
+        let icon_fg = if item.disabled {
+            t.text_faint
+        } else if item.danger {
+            t.red
+        } else if item.selected {
+            t.primary
+        } else {
+            t.text_muted
+        };
+
+        let mut left = row().grow(1.0).shrink().min_w(0.0).center_y().gap(9.0);
+        if let Some(g) = item.glyph {
+            left = left.child(hac_icon(g, 15.0, icon_fg, item.selected));
+        }
+        left = left.child(
+            text(item.label.clone())
+                .font(if item.selected {
+                    theme.ty.caption_medium
+                } else {
+                    theme.ty.caption
+                })
+                .color(fg)
+                .truncate(),
+        );
+
+        let mut row_el = row()
+            .key(item.key)
+            .role("menuitem")
+            .label(item.label)
+            .w_full()
+            .px(11.0)
+            .py(8.0)
+            .gap(10.0)
+            .center_y()
+            .justify_between()
+            .radius(11.0)
+            .continuous_corners()
+            .child(left);
+
+        if item.selected {
+            row_el = row_el.child(hac_icon(HacGlyph::Check, 13.0, t.primary, false));
+        }
+
+        if item.disabled {
+            row_el = row_el.disabled(true).opacity(0.45);
+        } else {
+            let close_cb = on_close.clone();
+            let action_cb = item.on_press;
+            row_el = row_el
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover_fill(if item.danger { t.red_soft } else { t.hover })
+                .press_fill(t.pressed)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    close_cb(s);
+                    action_cb(s, tx);
+                });
+        }
+        card = card.child(row_el);
+    }
+
+    layer.push(scrim(format!("{anchor_key}-scrim"), on_close));
+    layer.push(popover::anchored(
+        &theme.kit, card, anchor_key, placement, 6.0,
+    ));
+}
+
+/// Option entry for [`prism_select`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrismSelectOption {
+    pub value: String,
+    pub label: String,
+}
+
+impl PrismSelectOption {
+    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// Unified Electron/Apple Prism dropdown select trigger + anchored floating popover menu:
+/// - `pill = true` (toolbars, e.g. `按名称排序 ⌄`): `h(36.0)` pure pill `t.card` trigger
+/// - `pill = false` (Settings / Routing fields): `h(38.0)` `14pt` rounded `t.block` field trigger
+///
+/// 100% pure CPU under `CpuFirst::Only`, zero colored borders.
+#[allow(clippy::too_many_arguments)]
+pub fn prism_select<S: 'static>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    aria_label: impl Into<String>,
+    options: &[PrismSelectOption],
+    selected_value: &str,
+    open: bool,
+    pill: bool,
+    placement: Placement,
+    on_toggle: impl Fn(&mut S) + 'static,
+    on_pick: impl Fn(&mut S, &str) + Clone + 'static,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+    layer: &mut Vec<El>,
+) -> El {
+    let t = &theme.tokens;
+    let key_str = key.into();
+    let aria_str = aria_label.into();
+    let current_label = options
+        .iter()
+        .find(|o| o.value == selected_value)
+        .or_else(|| options.first())
+        .map(|o| o.label.as_str())
+        .unwrap_or("");
+
+    let chevron_color = if open { t.primary } else { t.text_muted };
+
+    let mut trigger = row()
+        .key(key_str.clone())
+        .role("combobox")
+        .label(aria_str)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .border(1.0, t.card_border)
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .on_press(on_toggle)
+        .child(
+            text(current_label.to_owned())
+                .font(if pill {
+                    theme.ty.caption_medium
+                } else {
+                    theme.ty.body
+                })
+                .color(t.text)
+                .truncate(),
+        )
+        .child(hac_icon(HacGlyph::ChevronDown, 13.0, chevron_color, false));
+
+    trigger = if pill {
+        trigger.h(36.0).px(14.0).radius(t.radii.pill).fill(t.card)
+    } else {
+        trigger
+            .h(38.0)
+            .min_w(148.0)
+            .px(13.0)
+            .radius(14.0)
+            .continuous_corners()
+            .fill(t.block)
+    };
+
+    if open {
+        let items: Vec<PrismMenuItem<S>> = options
+            .iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let val = opt.value.clone();
+                let pick = on_pick.clone();
+                PrismMenuItem::new(
+                    format!("{key_str}-opt-{idx}"),
+                    opt.label.clone(),
+                    move |s| {
+                        pick(s, &val);
+                    },
+                )
+                .selected(opt.value == selected_value)
+            })
+            .collect();
+        prism_popover_menu(theme, &key_str, true, placement, items, on_close, layer);
+    }
+
+    trigger
 }

@@ -610,4 +610,117 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn proxies_mode_split_no_all_tab_sort_dropdown_and_node_menu() {
+        let (mut st, rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        st.page = NavPage::Proxies;
+        st.settings.policy_groups_enabled = Some(false);
+        st.settings.language = "zh-CN".to_string();
+        st.groups.push(ProxyGroup {
+            id: 30,
+            name: "iKuuu_V2".to_string(),
+            group_type: "SUBSCRIPTION".to_string(),
+            order_index: 2,
+            ..Default::default()
+        });
+        for (idx, (name, proto, ms)) in [
+            ("🇦🇷 阿根廷A01", "SHADOWSOCKS", 450_i64),
+            ("🇦🇺 澳大利亚A01", "SHADOWSOCKS", 269),
+            ("🇨🇦 加拿大A01", "SHADOWSOCKS", 295),
+            ("🇭🇰 香港A02 | IEPL", "SHADOWSOCKS", 42),
+            ("🇫🇷 法国A01", "SHADOWSOCKS", 1083),
+            ("🇯🇵 免费-日本1-Ver.7", "VMESS", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            st.profiles.push(ProxyProfile {
+                id: 100 + idx as i64,
+                group_id: 10,
+                name: name.to_string(),
+                protocol: proto.to_string(),
+                config: ProxyConfig {
+                    server: format!("s{idx}.example.com"),
+                    server_port: 443,
+                    ..Default::default()
+                },
+                latency_ms: ms,
+                order_index: 10 + idx as i64,
+                ..Default::default()
+            });
+        }
+
+        let dump_dir =
+            std::env::var_os("HACBOX_DUMP_PROXIES_NODE_QA").map(std::path::PathBuf::from);
+        let maybe_dump = |rt: &mut Runtime<HacAppState>, filename: &str| {
+            let Some(ref dir) = dump_dir else {
+                return;
+            };
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            rt.frame(0.05);
+            let png = rt
+                .capture_subtree_pixels("kit-root")
+                .expect("capture_subtree_pixels(kit-root)")
+                .to_png()
+                .expect("encode PNG");
+            std::fs::create_dir_all(dir).expect("create dump dir");
+            std::fs::write(dir.join(filename), png).expect("write PNG");
+        };
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        maybe_dump(&mut rt, "node-mode-light.png");
+
+        // No mixed Node/Policy switcher and no "All" tab on ProxiesPage.
+        assert!(rt.find("proxies-subtab-seg").is_none());
+        assert!(rt.find("proxies-group-all").is_none());
+        assert!(rt.find("proxies-group-10").is_some());
+        assert!(rt.find("node-select-1").is_some());
+
+        // Unified pill sort dropdown opens and selects "name".
+        let (sx, sy) = rt.find("proxies-sort-select").expect("sort select trigger");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.05);
+        assert!(rt.find("proxies-sort-select-menu").is_some());
+        maybe_dump(&mut rt, "node-sort-open-light.png");
+        let (ox, oy) = rt.find("proxies-sort-select-opt-2").expect("sort by name");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.05);
+        assert!(rt.state.active_popover.is_none());
+        assert_eq!(rt.state.settings.proxy_sort_mode, "name");
+        let _ = rx.try_recv();
+
+        // Node card `•••` menu opens under CpuFirst::Only and triggers TestNode.
+        let (mx, my) = rt.find("node-more-1").expect("node card more button");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.05);
+        assert!(rt.find("node-more-1-menu").is_some());
+        maybe_dump(&mut rt, "node-menu-open-light.png");
+        let png = rt
+            .capture_subtree_pixels("kit-root")
+            .expect("open node card popover must pass CpuFirst::Only PNG gate")
+            .to_png()
+            .expect("encode PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let (tx_x, tx_y) = rt.find("node-menu-test-1").expect("node menu test latency");
+        rt.pointer_down(tx_x, tx_y);
+        rt.pointer_up(tx_x, tx_y);
+        rt.frame(0.05);
+        assert!(rt.state.active_popover.is_none());
+        let cmd = rx.try_recv().expect("expected TestNode command");
+        assert!(matches!(cmd, AppCommand::TestNode(1)));
+
+        // Switching Settings `policy_groups_enabled = true` renders Policy Groups on NavPage::Proxies.
+        rt.update(|s, _| s.settings.policy_groups_enabled = Some(true));
+        rt.frame(0.0);
+        assert!(rt.find("node-select-1").is_none());
+        assert!(rt.find("pg-subtab-seg").is_none());
+        assert!(rt.find("pg-add-group").is_some());
+    }
 }

@@ -719,6 +719,10 @@ pub struct HacAppState {
     pub proxies_subtab: usize,
     pub dashboard_style: DashboardStyle,
     pub modal: ActiveModal,
+    /// Single global open popover / dropdown menu key (`None` = all closed).
+    pub active_popover: Option<String>,
+    /// Preferred node grid column count (`0` = auto 4 cols at 1280px, `1..=4` = explicit).
+    pub proxy_grid_columns: usize,
     pub toasts: ToastQueue,
     pub window_visible: bool,
     pub select_states: SelectStates,
@@ -842,6 +846,8 @@ impl HacAppState {
             proxies_subtab: 0,
             dashboard_style: DashboardStyle::Landmark,
             modal: ActiveModal::None,
+            active_popover: None,
+            proxy_grid_columns: 0,
             toasts: ToastQueue::default(),
             window_visible: initial_window_visible,
             select_states: SelectStates::default(),
@@ -917,6 +923,46 @@ impl HacAppState {
         let _ = self.bus.send(cmd);
     }
 
+    pub fn is_popover_open(&self, key: &str) -> bool {
+        self.active_popover.as_deref() == Some(key)
+    }
+
+    pub fn toggle_popover(&mut self, key: impl Into<String>) {
+        let k = key.into();
+        if self.active_popover.as_deref() == Some(k.as_str()) {
+            self.active_popover = None;
+        } else {
+            self.active_popover = Some(k);
+        }
+    }
+
+    pub fn close_popover(&mut self) {
+        self.active_popover = None;
+    }
+
+    /// Effective preferred node grid columns (`1..=4`; `0` defaults to 4).
+    pub fn effective_proxy_grid_columns(&self) -> usize {
+        if self.proxy_grid_columns == 0 {
+            4
+        } else {
+            self.proxy_grid_columns.clamp(1, 4)
+        }
+    }
+
+    /// Cycles node grid columns `1 -> 2 -> 3 -> 4 -> 1` and persists `proxyGridColumns`.
+    pub fn cycle_proxy_grid_columns(&mut self) {
+        let cur = self.effective_proxy_grid_columns();
+        let next = if cur >= 4 { 1 } else { cur + 1 };
+        self.proxy_grid_columns = next;
+        self.settings.proxy_grid_columns = next as i32;
+        self.settings.extra.remove("proxyGridColumns");
+        self.dispatch(AppCommand::SaveSettings {
+            settings: Box::new(self.settings.clone()),
+            fields: vec!["proxyGridColumns".into()],
+            reload_if_running: false,
+        });
+    }
+
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
         self.sidebar_mode = mode;
         self.sidebar_collapsed = mode != SidebarMode::Expanded;
@@ -942,18 +988,10 @@ impl HacAppState {
     }
 
     pub fn navigate_primary(&mut self, item: PrimaryNavItem) {
+        self.close_popover();
         match item {
             PrimaryNavItem::Dashboard => self.navigate(NavPage::Dashboard),
-            PrimaryNavItem::Proxies => {
-                if self.page == NavPage::PolicyGroups {
-                    self.proxies_subtab = 0;
-                    self.navigate(NavPage::Proxies);
-                } else if self.proxies_subtab == 1 {
-                    self.navigate(NavPage::PolicyGroups);
-                } else {
-                    self.navigate(NavPage::Proxies);
-                }
-            }
+            PrimaryNavItem::Proxies => self.navigate(NavPage::Proxies),
             PrimaryNavItem::Profiles => self.navigate(NavPage::Profiles),
             PrimaryNavItem::Tools => {
                 let target = if self.last_tool_page.is_tool_hub_member() {
@@ -969,6 +1007,7 @@ impl HacAppState {
     }
 
     pub fn navigate(&mut self, next: NavPage) {
+        self.close_popover();
         if next.is_tool_hub_member() {
             self.last_tool_page = next;
             self.tools_narrow_pushed = true;
@@ -1050,6 +1089,40 @@ impl HacAppState {
         self.profiles.iter().find(|p| p.id == target_id)
     }
 
+    /// Resolves the subscription/local group owning the active outbound profile (for `• own` pill dot).
+    pub fn active_outbound_group_id(&self) -> i64 {
+        if let Some(p) = self.active_profile()
+            && self.groups.iter().any(|g| g.id == p.group_id)
+        {
+            return p.group_id;
+        }
+        if self.settings.selected_group_id > 0
+            && self
+                .groups
+                .iter()
+                .any(|g| g.id == self.settings.selected_group_id)
+        {
+            return self.settings.selected_group_id;
+        }
+        self.groups.first().map(|g| g.id).unwrap_or(0)
+    }
+
+    /// Resolves the currently viewed Proxies group tab (auto-falling back to active outbound group
+    /// or `groups[0]` when `proxy_group_filter` is `0` or stale — no synthetic "All" tab).
+    pub fn effective_proxy_group_id(&self) -> i64 {
+        if self.proxy_group_filter > 0
+            && self.groups.iter().any(|g| g.id == self.proxy_group_filter)
+        {
+            return self.proxy_group_filter;
+        }
+        let outbound_gid = self.active_outbound_group_id();
+        if outbound_gid > 0 {
+            outbound_gid
+        } else {
+            self.groups.first().map(|g| g.id).unwrap_or(0)
+        }
+    }
+
     /// Returns the strictly loopback-verified sing-box native dashboard URL when active,
     /// matching `#5` & `#19`'s zero-webview system-browser strategy.
     pub fn singbox_dashboard_url(&self) -> Option<String> {
@@ -1101,6 +1174,20 @@ impl HacAppState {
         {
             self.dashboard_style = DashboardStyle::from_code(style_str);
             self.settings.dashboard_style = self.dashboard_style.as_code().to_string();
+        }
+        if self.settings.proxy_grid_columns > 0 {
+            self.proxy_grid_columns = (self.settings.proxy_grid_columns as usize).clamp(1, 4);
+        } else if let Some(cols) = self
+            .settings
+            .extra
+            .get("proxyGridColumns")
+            .and_then(|v| v.as_u64())
+            .filter(|&c| (1..=4).contains(&c))
+        {
+            self.proxy_grid_columns = cols as usize;
+            self.settings.proxy_grid_columns = cols as i32;
+        } else {
+            self.proxy_grid_columns = 0;
         }
         self.sync_tool_edits_from_settings(false);
         true
@@ -1333,46 +1420,66 @@ impl HacAppState {
     }
 
     pub fn open_node_editor(&mut self, draft: NodeEditorDraft) {
+        self.close_popover();
         self.modal = ActiveModal::NodeEditor(draft);
         self.sync_modal_edits_from_active();
     }
 
     pub fn open_chain_editor(&mut self, draft: ChainEditorDraft) {
+        self.close_popover();
         self.modal = ActiveModal::ChainEditor(draft);
         self.sync_modal_edits_from_active();
     }
 
     pub fn open_import_dialog(&mut self, draft: ImportDraft) {
+        self.close_popover();
         self.modal = ActiveModal::ImportDialog(draft);
         self.sync_modal_edits_from_active();
     }
 
     pub fn open_overrides_editor(&mut self, draft: OverridesDraft) {
+        self.close_popover();
         self.modal = ActiveModal::OverridesEditor(draft);
         self.sync_modal_edits_from_active();
     }
 
     pub fn open_policy_group_editor(&mut self, draft: PolicyGroupDraft) {
+        self.close_popover();
         self.modal = ActiveModal::PolicyGroupEditor(draft);
         self.sync_modal_edits_from_active();
     }
 
     pub fn open_routing_rule_editor(&mut self, draft: RoutingRuleDraft) {
+        self.close_popover();
         self.modal = ActiveModal::RoutingRuleEditor(draft);
         self.sync_modal_edits_from_active();
     }
 
     pub fn open_rule_sets_dialog(&mut self) {
+        self.close_popover();
         self.modal = ActiveModal::RuleSetsDialog;
         self.sync_modal_edits_from_active();
         self.dispatch(AppCommand::RefreshRuleSets);
     }
 
     pub fn open_confirm(&mut self, confirm: ConfirmDialogState) {
+        self.close_popover();
         self.modal = ActiveModal::Confirm(confirm);
     }
 
+    pub fn open_style_picker(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::StylePicker;
+    }
+
+    pub fn open_mode_guide(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::ModeGuide;
+        self.sync_modal_edits_from_active();
+    }
+
     pub fn close_modal(&mut self) {
+        self.close_popover();
         self.modal = ActiveModal::None;
     }
 

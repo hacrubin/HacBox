@@ -8,12 +8,11 @@ use std::rc::Rc;
 
 use hacbox_core_client::RoutingRule;
 use hacbox_ui::{
-    HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, StatusTone, UiStrings, empty_state,
-    hac_icon, hairline_divider_inset, prism_grouped_card, prism_pill_button, prism_switch,
-    prism_top_icon_button, tiny_tag_pill,
+    HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismSelectOption,
+    StatusTone, UiStrings, empty_state, hac_icon, hairline_divider_inset, prism_grouped_card,
+    prism_pill_button, prism_select, prism_switch, prism_top_icon_button, tiny_tag_pill,
 };
 use rune::{Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
-use rune_kit::{ControlSize, Select, SelectAppearance, SelectOption};
 
 use super::{embedded_subheader, micro_icon_button};
 use crate::app_state::{ConfirmDialogState, HacAppState, RoutingRuleDraft};
@@ -366,9 +365,9 @@ pub fn view_routing(
         ],
     );
 
-    // Routing profile selector card (1:1 Electron `RoutingPage` card)
-    let mut profile_options: Vec<SelectOption> = if state.routing_profiles.is_empty() {
-        vec![SelectOption::new("default", s.routing_profile_default)]
+    // Routing profile selector card (1:1 Electron `RoutingPage` card w/ unified `prism_select`)
+    let mut profile_options: Vec<PrismSelectOption> = if state.routing_profiles.is_empty() {
+        vec![PrismSelectOption::new("default", s.routing_profile_default)]
     } else {
         let mut sorted = state.routing_profiles.clone();
         sorted.sort_by_key(|p| (p.order_index, p.id.clone()));
@@ -380,30 +379,33 @@ pub fn view_routing(
                 } else {
                     p.name
                 };
-                SelectOption::new(p.id, label)
+                PrismSelectOption::new(p.id, label)
             })
             .collect()
     };
-    if !profile_options.iter().any(|o| o.id() == active_pid) {
+    if !profile_options.iter().any(|o| o.value == active_pid) {
         profile_options.insert(
             0,
-            SelectOption::new(active_pid.clone(), s.routing_profile_default),
+            PrismSelectOption::new(active_pid.clone(), s.routing_profile_default),
         );
     }
 
-    let profile_select = Select::options("routing-profile-select", profile_options)
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(210.0)
-        .current(Some(active_pid.as_str()))
-        .open_state(
-            &state.select_states.routing_profile,
-            |st: &mut HacAppState| &mut st.select_states.routing_profile,
-        )
-        .on_choose(|st: &mut HacAppState, id: &str, _| {
+    let profile_select = el().w(210.0).child(prism_select(
+        theme,
+        "routing-profile-select",
+        s.routing_profile_label,
+        &profile_options,
+        active_pid.as_str(),
+        state.is_popover_open("routing-profile-select"),
+        false,
+        Placement::BottomEnd,
+        |st: &mut HacAppState| st.toggle_popover("routing-profile-select"),
+        |st: &mut HacAppState, id: &str| {
             st.dispatch(AppCommand::SelectRoutingProfile(id.to_string()));
-        })
-        .build(&theme.kit, layer);
+        },
+        |st: &mut HacAppState| st.close_popover(),
+        layer,
+    ));
 
     let profile_card = prism_grouped_card(
         theme,
