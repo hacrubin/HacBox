@@ -475,6 +475,7 @@ pub struct PrismSettingRowSpec<'a> {
     pub subtitle: Option<&'a str>,
     pub glyph: Option<HacGlyph>,
     pub value_text: Option<&'a str>,
+    pub value_live: Option<&'a rune::LiveText>,
     pub show_chevron: bool,
     pub selected: bool,
     pub inset: bool,
@@ -490,6 +491,7 @@ impl<'a> PrismSettingRowSpec<'a> {
             subtitle: None,
             glyph: None,
             value_text: None,
+            value_live: None,
             show_chevron: true,
             selected: false,
             inset: false,
@@ -510,6 +512,11 @@ impl<'a> PrismSettingRowSpec<'a> {
 
     pub const fn value_text(mut self, value: &'a str) -> Self {
         self.value_text = Some(value);
+        self
+    }
+
+    pub const fn value_live(mut self, live: &'a rune::LiveText) -> Self {
+        self.value_live = Some(live);
         self
     }
 
@@ -600,7 +607,20 @@ fn build_setting_row_shell(
         tail
     } else {
         let mut r = row().center_y().gap(6.0);
-        if let Some(val) = spec.value_text.filter(|s| !s.trim().is_empty()) {
+        if let Some(live) = spec.value_live {
+            let fallback = spec.value_text.unwrap_or("0");
+            r = r.child(
+                text(fallback.to_owned())
+                    .font(theme.ty.body)
+                    .color(if spec.selected {
+                        t.primary
+                    } else {
+                        t.text_muted
+                    })
+                    .single_line()
+                    .live_text_reflow(live),
+            );
+        } else if let Some(val) = spec.value_text.filter(|s| !s.trim().is_empty()) {
             r = r.child(
                 text(val.to_owned())
                     .font(theme.ty.body)

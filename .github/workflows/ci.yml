@@ -216,7 +216,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             desktop/target
-          key: cargo-desktop-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml') }}
+          key: cargo-desktop-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml', 'desktop/patches/rune-win32-vulkan.patch') }}
           restore-keys: |
             cargo-desktop-${{ runner.os }}-
 
@@ -234,6 +234,16 @@ jobs:
           fi
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             bash -n scripts/build_desktop_linux.sh
+            bash -n desktop/scripts/sync-rune-patch.sh
+          fi
+
+      - name: Sync patched Rune checkout
+        shell: bash
+        run: |
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/scripts/sync-rune-patch.ps1
+          else
+            bash desktop/scripts/sync-rune-patch.sh
           fi
 
       - name: Check formatting, clippy, unit tests & release-thin build

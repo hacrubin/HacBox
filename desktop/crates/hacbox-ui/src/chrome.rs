@@ -135,6 +135,10 @@ pub struct SidebarStatusSnapshot<'a> {
     pub down_speed: &'a str,
     /// Formatted live upload speed (e.g. `"128 KB/s"`).
     pub up_speed: &'a str,
+    /// Optional [`rune::LiveText`] binding for zero-rebuild 1s download speed ticks.
+    pub down_speed_live: Option<&'a rune::LiveText>,
+    /// Optional [`rune::LiveText`] binding for zero-rebuild 1s upload speed ticks.
+    pub up_speed_live: Option<&'a rune::LiveText>,
     /// Optional compact version tag shown beneath the status card (e.g. `"v0.3.0"`).
     pub version_label: Option<&'a str>,
 }
@@ -447,28 +451,36 @@ pub fn prism_sidebar<S: 'static>(
                         },
                         false,
                     ))
-                    .child(
-                        text(st.down_speed.to_owned())
+                    .child({
+                        let mut el_down = text(st.down_speed.to_owned())
                             .font(theme.ty.mono_sm)
                             .color(if st.is_running {
                                 t.primary
                             } else {
                                 t.text_faint
                             })
-                            .single_line(),
-                    ),
+                            .single_line();
+                        if let Some(live) = st.down_speed_live {
+                            el_down = el_down.live_text_reflow(live);
+                        }
+                        el_down
+                    }),
             )
             .child(
                 row()
                     .center_y()
                     .gap(3.0)
                     .child(hac_icon(HacGlyph::ArrowUp, 10.0, t.text_faint, false))
-                    .child(
-                        text(st.up_speed.to_owned())
+                    .child({
+                        let mut el_up = text(st.up_speed.to_owned())
                             .font(theme.ty.mono_sm)
                             .color(t.text_faint)
-                            .single_line(),
-                    ),
+                            .single_line();
+                        if let Some(live) = st.up_speed_live {
+                            el_up = el_up.live_text_reflow(live);
+                        }
+                        el_up
+                    }),
             );
 
         let mut well = col()

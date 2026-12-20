@@ -2640,13 +2640,13 @@ fn build_updates_backdrop_assets(theme: &HacTheme) -> Option<UpdatesBackdropAsse
     })
 }
 
-/// Renders the full-bleed pinned atmospheric Plush-Glass backdrop for the Updates page with
-/// 3 independently drifting sculptural squircles driven by renderer-owned translate-only
-/// `LoopSpec::sequence` loops (0 view rebuilds, auto-pauses under OS Reduce Motion):
-/// - When `is_gpu` is `true` (active hardware GPU), runs at `60fps` with real hardware Gaussian
-///   blur (`El::blur(26.0)`) on the drifting atmospheric Plush-Glass squircles.
-/// - When `is_gpu` is `false` (CPU Frame 1 or CPU-only mode), runs at `24fps` with zero blur
-///   passes (`0 NeedsGpu`).
+/// Renders the full-bleed pinned atmospheric Plush-Glass backdrop for the Updates page:
+/// - When `is_gpu` is `true` (active hardware GPU), renders 3 independently drifting sculptural
+///   squircles at `60fps` with real hardware Gaussian blur (`El::blur(26.0)`).
+/// - When `is_gpu` is `false` (CPU Frame 1 or CPU-only mode), renders the exact static composed
+///   wash + sculptural squircles with zero continuous `LoopSpec` timers and zero blur passes
+///   (`0 NeedsGpu`, `0%` idle CPU, and full `ScrollBlit` compatibility when hosted inside the
+///   scrolling hero).
 pub fn updates_atmospheric_backdrop_for(theme: &HacTheme, is_gpu: bool) -> El {
     let key = (theme.appearance, theme.palette);
     let assets = {
@@ -2680,33 +2680,28 @@ pub fn updates_atmospheric_backdrop_for(theme: &HacTheme, is_gpu: bool) -> El {
             .a11y_hidden();
     };
 
-    let fps = if is_gpu { 60.0 } else { 24.0 };
-    let loop1 = LoopSpec::sequence(Sequence::new(B1_FLOAT_BEATS).repeating().fps(fps));
-    let loop2 = LoopSpec::sequence(Sequence::new(B2_FLOAT_BEATS).repeating().fps(fps));
-    let loop3 = LoopSpec::sequence(Sequence::new(B3_FLOAT_BEATS).repeating().fps(fps));
-
     let mut b1 = el()
         .key("updates-backdrop-b1")
         .size(340.0, 340.0)
         .pin(Some(-56.0), None, None, Some(-126.0))
-        .pixels_fit(&a.block1, SurfaceFit::Fit)
-        .looping(loop1);
+        .pixels_fit(&a.block1, SurfaceFit::Fit);
     let mut b2 = el()
         .key("updates-backdrop-b2")
         .size(390.0, 390.0)
         .pin(Some(78.0), Some(-120.0), None, None)
-        .pixels_fit(&a.block2, SurfaceFit::Fit)
-        .looping(loop2);
+        .pixels_fit(&a.block2, SurfaceFit::Fit);
     let mut b3 = el()
         .key("updates-backdrop-b3")
         .size(356.0, 356.0)
         .pin(None, None, Some(-78.0), Some(-80.0))
-        .pixels_fit(&a.block3, SurfaceFit::Fit)
-        .looping(loop3);
+        .pixels_fit(&a.block3, SurfaceFit::Fit);
     if is_gpu {
-        b1 = b1.blur(26.0);
-        b2 = b2.blur(26.0);
-        b3 = b3.blur(26.0);
+        let loop1 = LoopSpec::sequence(Sequence::new(B1_FLOAT_BEATS).repeating().fps(60.0));
+        let loop2 = LoopSpec::sequence(Sequence::new(B2_FLOAT_BEATS).repeating().fps(60.0));
+        let loop3 = LoopSpec::sequence(Sequence::new(B3_FLOAT_BEATS).repeating().fps(60.0));
+        b1 = b1.looping(loop1).blur(26.0);
+        b2 = b2.looping(loop2).blur(26.0);
+        b3 = b3.looping(loop3).blur(26.0);
     }
 
     el().key("updates-backdrop-root")
@@ -2914,7 +2909,7 @@ fn build_updates_emblem_assets(theme: &HacTheme) -> Option<UpdatesEmblemAssets> 
     })
 }
 
-fn build_emblem_layers(theme: &HacTheme, side: f32, bounce_gen: u64) -> El {
+fn build_emblem_layers(theme: &HacTheme, side: f32, bounce_gen: u64, is_gpu: bool) -> El {
     let key = (theme.appearance, theme.palette);
     let assets = {
         let mut cache = UPDATES_EMBLEM_ASSETS
@@ -2938,7 +2933,6 @@ fn build_emblem_layers(theme: &HacTheme, side: f32, bounce_gen: u64) -> El {
         return crate::icons::hacbox_app_icon(theme, side);
     };
 
-    let idle_float = LoopSpec::sequence(Sequence::new(EMBLEM_IDLE_BEATS).repeating().fps(24.0));
     let mut back_layer = el()
         .key(format!("emblem-back-{bounce_gen}"))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -2957,30 +2951,39 @@ fn build_emblem_layers(theme: &HacTheme, side: f32, bounce_gen: u64) -> El {
         ));
     }
 
-    el().key("hacbox-emblem-hero-stack")
+    let mut stack = el()
+        .key("hacbox-emblem-hero-stack")
         .size(side, side)
-        .looping(idle_float)
         .child(
             el().key("emblem-pedestal")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .pixels_fit(&a.pedestal, SurfaceFit::Fill),
         )
         .child(back_layer)
-        .child(front_layer)
+        .child(front_layer);
+    if is_gpu {
+        let idle_float = LoopSpec::sequence(Sequence::new(EMBLEM_IDLE_BEATS).repeating().fps(24.0));
+        stack = stack.looping(idle_float);
+    }
+    stack
 }
 
 /// Renders the floating 124×124 sculptural Plush-Glass HacBox hero emblem (`HacBoxBouncyAssemblyEmblem`
-/// 1:1 port) with gentle buoyant CPU translate motion (`CpuFirst::Only`, `0 NeedsGpu`).
+/// 1:1 port, static at rest on CPU, `0 NeedsGpu`).
 pub fn hacbox_emblem_hero(theme: &HacTheme, size: f32) -> El {
-    build_emblem_layers(theme, size.max(48.0), 0).a11y_hidden()
+    build_emblem_layers(theme, size.max(48.0), 0, false).a11y_hidden()
 }
 
 /// Clickable 2-layer `HacBoxBouncyAssemblyEmblem` with Q-elastic one-shot `Sequence::release()`
-/// recoil whenever `bounce_gen` increments (`on_press` or check-for-updates click, `0 NeedsGpu`).
-pub fn hacbox_emblem_hero_interactive<M>(
+/// recoil whenever `bounce_gen` increments (`on_press` or check-for-updates click):
+/// - When `is_gpu` is `true`, includes continuous gentle idle buoyancy (`24fps`).
+/// - When `is_gpu` is `false` (CPU mode), stays calm at rest (`0%` idle CPU) while preserving
+///   the interactive click/check Q-elastic recoil.
+pub fn hacbox_emblem_hero_interactive_for<M>(
     theme: &HacTheme,
     size: f32,
     bounce_gen: u64,
+    is_gpu: bool,
     on_press: impl IntoPressHandler<M>,
 ) -> El {
     let side = size.max(48.0);
@@ -2991,7 +2994,17 @@ pub fn hacbox_emblem_hero_interactive<M>(
         .cursor(Cursor::Pointer)
         .size(side, side)
         .on_press(on_press)
-        .child(build_emblem_layers(theme, side, bounce_gen))
+        .child(build_emblem_layers(theme, side, bounce_gen, is_gpu))
+}
+
+/// Pure-CPU default wrapper around [`hacbox_emblem_hero_interactive_for`] (`is_gpu = false`).
+pub fn hacbox_emblem_hero_interactive<M>(
+    theme: &HacTheme,
+    size: f32,
+    bounce_gen: u64,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    hacbox_emblem_hero_interactive_for(theme, size, bounce_gen, false, on_press)
 }
 
 /// Renders the two-tone `HacBox` art wordmark + frosted squircle `major.minor` version badge +

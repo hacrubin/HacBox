@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = [".rune-patched"]
 members = [
     "apps/desktop",
     "crates/hacbox-platform",
@@ -16,12 +17,15 @@ version = "0.3.0"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-# Pinned to anomalyco/opencode v2.6.6 verified rev (`0e5f8f96`, 221 perf commits ahead of 9f48d24).
+# Pinned to anomalyco/opencode v2.6.6 verified rev (`0e5f8f96`, 221 perf commits ahead of 9f48d24),
+# patched via `desktop/patches/rune-win32-vulkan.patch` (materialized into gitignored
+# `desktop/.rune-patched` by `desktop/scripts/sync-rune-patch.{ps1,sh}`).
 # Full Hybrid CPU-First -> Direct Native GPU Handover feature stack (`CpuFirst::Auto` default:
-# instant CPU-first Frame 1, background handover to DX12 on Windows, Vulkan/GLES on Linux, Metal
-# on macOS, seamless CPU fallback on software-only/VM machines).
-# OS-specific Rune features (`windows-media`, `dbus`, `x11`, `gles`, `metal-backend`,
-# `macos-standard-menus`) live in `apps/desktop/Cargo.toml` target sections.
+# instant CPU-first Frame 1 with CPU ScrollBlit enabled, background handover to Direct Vulkan on
+# Windows via `windows-vulkan`, Vulkan/GLES on Linux, Metal on macOS, seamless CPU fallback on
+# software-only/VM machines).
+# OS-specific Rune features (`windows-media`, `windows-vulkan`, `dbus`, `x11`, `gles`,
+# `metal-backend`, `macos-standard-menus`) live in `apps/desktop/Cargo.toml` target sections.
 rune = { git = "https://github.com/anomalyco/rune", rev = "0e5f8f964e8aec95c4381af0bb019e2b6d19f865", default-features = false, features = [
     "a11y-tree",
     "accessibility",
@@ -188,3 +192,19 @@ codegen-units = 16
 codegen-units = 8
 [profile.release-thin.package.rune-window]
 codegen-units = 8
+
+# Local patched Rune checkout materialized by `desktop/scripts/sync-rune-patch.{ps1,sh}`
+# from upstream rev `0e5f8f964e8aec95c4381af0bb019e2b6d19f865` + `desktop/patches/rune-win32-vulkan.patch`
+# (Windows direct Vulkan `windows-vulkan` backend + CPU `ScrollBlit` `spatial_scope` fix).
+# Patching every direct Rune git dependency ensures a single unified crate graph (zero mixed git/path copies).
+[patch."https://github.com/anomalyco/rune"]
+procwatch = { path = ".rune-patched/crates/procwatch" }
+rune = { path = ".rune-patched/crates/rune" }
+rune-core = { path = ".rune-patched/crates/rune-core" }
+rune-dbus = { path = ".rune-patched/crates/rune-dbus" }
+rune-i18n = { path = ".rune-patched/crates/rune-i18n" }
+rune-kit = { path = ".rune-patched/crates/rune-kit" }
+rune-kit-core = { path = ".rune-patched/crates/rune-kit-core" }
+rune-shell = { path = ".rune-patched/crates/rune-shell" }
+rune-text = { path = ".rune-patched/crates/rune-text" }
+rune-win32 = { path = ".rune-patched/crates/rune-win32" }

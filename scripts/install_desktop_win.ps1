@@ -74,6 +74,10 @@ if (-not $SkipBuild) {
         }
     }
 
+    Write-Host "[HacBox] Syncing patched Rune checkout..." -ForegroundColor Cyan
+    & (Join-Path $DesktopDir "scripts\sync-rune-patch.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "sync-rune-patch.ps1 failed" }
+
     Write-Host "[HacBox] Building hacbox-desktop (cargo --profile $Profile$(if ($resolvedAppVersion) { ", v$resolvedAppVersion" }))..." -ForegroundColor Cyan
     Push-Location $DesktopDir
     $prevAppVersion = $env:HACBOX_APP_VERSION

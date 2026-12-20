@@ -31,7 +31,9 @@ use hacbox_ui::{
     prism_sticky_page_for, prism_switch, prism_switch_row, prism_toolbar, prism_top_icon_button,
     search_pill, status_dot, tiny_tag_pill,
 };
-use rune::{Cursor, Cx, El, FileDialogOptions, GrowthSpec, Tx, col, el, row, text};
+use rune::{
+    Color, Cursor, Cx, El, FileDialogOptions, GrowthSpec, Shadow, Tx, col, el, memo, row, text,
+};
 
 use super::{embedded_subheader, micro_icon_button};
 use crate::app_state::{HacAppState, NavPage};
@@ -546,6 +548,7 @@ fn mount_bundle_hover_card(
     theme: &HacTheme,
     s: &'static UiStrings,
     b: &AppBundleInfo,
+    is_gpu: bool,
     layer: &mut Vec<El>,
 ) {
     let t = &theme.tokens;
@@ -673,7 +676,7 @@ fn mount_bundle_hover_card(
     }
 
     let surface = rune_kit::over(t.popover, t.card);
-    let tip_card = col()
+    let mut tip_card = col()
         .key(format!("bundle-hover-card-{}", b.id))
         .role("tooltip")
         .min_w(220.0)
@@ -684,10 +687,27 @@ fn mount_bundle_hover_card(
         .radius(16.0)
         .continuous_corners()
         .fill(surface)
-        .border(1.0, t.popover_border)
-        .box_shadow(t.shadows.popover)
-        .box_shadow(t.shadows.popover_ambient)
         .children(sections);
+    if is_gpu {
+        tip_card = tip_card
+            .border(1.0, t.popover_border)
+            .box_shadow(t.shadows.popover)
+            .box_shadow(t.shadows.popover_ambient);
+    } else {
+        // CPU mode: crisp 0.5pt border + single lightweight blur-10 shadow avoids dual
+        // 28+6px Gaussian raster passes across ~36% of the viewport on pointer hover.
+        let cpu_shadow = Shadow {
+            x: 0.0,
+            y: 4.0,
+            blur: 10.0,
+            spread: 0.0,
+            color: Color::srgb(0x0F172A).alpha(if theme.is_dark() { 0.28 } else { 0.10 }),
+            inset: false,
+        };
+        tip_card = tip_card
+            .border(0.5, t.popover_border)
+            .box_shadow(cpu_shadow);
+    }
 
     layer.push(rune_kit::popover::anchored(
         &theme.kit,
@@ -698,6 +718,26 @@ fn mount_bundle_hover_card(
     ));
 }
 
+fn bundle_matches_filter(
+    b: &AppBundleInfo,
+    active_set: &HashSet<&str>,
+    only_selected: bool,
+    query: &str,
+) -> bool {
+    let is_on = active_set.contains(b.id.as_str());
+    if only_selected && !is_on && !b.sync_active {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    b.name.to_lowercase().contains(query)
+        || b.category.to_lowercase().contains(query)
+        || b.process_hints
+            .iter()
+            .any(|p| p.to_lowercase().contains(query))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_bundles_tab(
     state: &HacAppState,
@@ -706,273 +746,308 @@ fn build_bundles_tab(
     detail_w: f32,
     query: &str,
     win_bridge: bool,
+    is_gpu: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let t = &theme.tokens;
     let scope = effective_scope(state).to_string();
-    let active_set: HashSet<&str> = active_bundles(state).iter().map(String::as_str).collect();
-
-    let mut filtered: Vec<&AppBundleInfo> = state
-        .app_bundles
-        .iter()
-        .filter(|b| {
-            let is_on = active_set.contains(b.id.as_str());
-            if state.app_proxy_only_selected && !is_on && !b.sync_active {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            b.name.to_lowercase().contains(query)
-                || b.category.to_lowercase().contains(query)
-                || b.process_hints
-                    .iter()
-                    .any(|p| p.to_lowercase().contains(query))
-        })
-        .collect();
-
-    if filtered.is_empty() {
-        let scope_refresh = scope.clone();
-        return empty_state(
-            theme,
-            s.tab_common_apps,
-            s.no_per_app_rules_hint,
-            Some(prism_pill_button(
-                theme,
-                "app-bundles-empty-refresh",
-                s.refresh,
-                Some(HacGlyph::Sync),
-                PrismButtonVariant::Secondary,
-                PrismButtonSize::Md,
-                false,
-                move |st: &mut HacAppState| {
-                    st.dispatch(AppCommand::RefreshAppBundles {
-                        force: true,
-                        scope: scope_refresh.clone(),
-                    });
-                },
-            )),
-        );
-    }
-
-    // Sort installed-first, then alphabetically (matching Electron `PerAppScopeView.tsx`)
-    filtered.sort_by(|a, b| {
-        b.installed
-            .cmp(&a.installed)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-
+    let active_bundles_slice = active_bundles(state);
     let cols = (((detail_w + 12.0) / (270.0 + 12.0)).floor() as usize).clamp(1, 3);
 
-    // Mount rich floating hover card in overlay layer when a visible bundle is hovered
+    // Mount rich floating hover card in overlay layer OUTSIDE `memo` so pointer hover across
+    // cards never invalidates or rebuilds the underlying bundle grid.
     if let Some(hovered_id) = state.hovered_bundle_id.as_deref()
-        && let Some(hovered_bundle) = filtered.iter().copied().find(|b| b.id == hovered_id)
+        && let Some(hovered_bundle) = state.app_bundles.iter().find(|b| b.id == hovered_id)
     {
-        mount_bundle_hover_card(theme, s, hovered_bundle, layer);
+        let active_set: HashSet<&str> = active_bundles_slice.iter().map(String::as_str).collect();
+        if bundle_matches_filter(
+            hovered_bundle,
+            &active_set,
+            state.app_proxy_only_selected,
+            query,
+        ) {
+            mount_bundle_hover_card(theme, s, hovered_bundle, is_gpu, layer);
+        }
     }
 
-    let category_order = ["ai_ide", "dev_tools", "chat_media", "browser", "gaming"];
-    let mut sections = col().w_full().gap(14.0);
+    let bundles_version = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        win_bridge.hash(&mut h);
+        scope.hash(&mut h);
+        cols.hash(&mut h);
+        query.hash(&mut h);
+        state.app_proxy_only_selected.hash(&mut h);
+        theme.appearance.hash(&mut h);
+        theme.palette.hash(&mut h);
+        s.locale.hash(&mut h);
+        active_bundles_slice.len().hash(&mut h);
+        for id in active_bundles_slice {
+            id.hash(&mut h);
+        }
+        state.syncing_tools.len().hash(&mut h);
+        let mut sync_mix = 0u64;
+        for id in &state.syncing_tools {
+            let mut sh = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut sh);
+            sync_mix = sync_mix.wrapping_add(sh.finish());
+        }
+        sync_mix.hash(&mut h);
+        state.app_bundles.len().hash(&mut h);
+        for b in &state.app_bundles {
+            b.id.hash(&mut h);
+            b.name.hash(&mut h);
+            b.category.hash(&mut h);
+            b.installed.hash(&mut h);
+            b.supports_sync.hash(&mut h);
+            b.sync_active.hash(&mut h);
+            b.process_hints.hash(&mut h);
+            b.icon_data.as_deref().map(str::len).hash(&mut h);
+        }
+        h.finish()
+    };
 
-    for cat in category_order {
-        let items: Vec<&AppBundleInfo> = filtered
+    memo("app-proxy-bundles-grid", bundles_version, || {
+        let active_set: HashSet<&str> = active_bundles_slice.iter().map(String::as_str).collect();
+        let mut filtered: Vec<&AppBundleInfo> = state
+            .app_bundles
             .iter()
-            .copied()
-            .filter(|b| bundle_category_bucket(&b.category) == cat)
+            .filter(|b| bundle_matches_filter(b, &active_set, state.app_proxy_only_selected, query))
             .collect();
-        if items.is_empty() {
-            continue;
-        }
 
-        let mut cards = Vec::with_capacity(items.len());
-        for b in items {
-            let bid = b.id.clone();
-            let enabled = active_set.contains(b.id.as_str());
-            let syncing = state.syncing_tools.contains(&b.id);
-            let sync_active = b.sync_active;
-
-            let card_fill = if enabled {
-                rune_kit::over(t.primary.alpha(0.08), t.card)
-            } else {
-                t.card
-            };
-
-            let toggle_id_cb = bid.clone();
-            let toggle_id_card = bid.clone();
-            let hover_bid = bid.clone();
-
-            let mut title_row = row().w_full().min_w(0.0).center_y().gap(6.0).child(
-                text(b.name.clone())
-                    .font(theme.ty.body_medium)
-                    .color(if enabled { t.primary } else { t.text })
-                    .truncate(),
-            );
-            if b.installed {
-                title_row = title_row.child(status_dot(t.green, 6.0));
-            }
-
-            let hints_text = if b.process_hints.len() <= 2 {
-                b.process_hints.join(" · ")
-            } else {
-                format!(
-                    "{} +{}",
-                    b.process_hints[..2].join(" · "),
-                    b.process_hints.len() - 2
-                )
-            };
-
-            let mut right_controls = row().center_y().gap(8.0);
-            if b.supports_sync {
-                let sync_id = bid.clone();
-                let sync_scope = scope.clone();
-                let pill_label = if syncing {
-                    "…"
-                } else if sync_active {
-                    s.sync_config_active
-                } else {
-                    s.sync_config_btn
-                };
-                let mut sync_btn = row()
-                    .key(format!("bundle-sync-{bid}"))
-                    .role("button")
-                    .label(pill_label)
-                    .h(28.0)
-                    .px(10.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(t.radii.pill)
-                    .fill(if sync_active { t.green_soft } else { t.block });
-
-                if sync_active && !syncing {
-                    sync_btn = sync_btn.child(hac_icon(HacGlyph::Check, 11.0, t.green, false));
-                }
-                sync_btn = sync_btn.child(
-                    text(pill_label)
-                        .font(theme.ty.badge)
-                        .color(if sync_active { t.green } else { t.text_muted })
-                        .single_line(),
-                );
-
-                if syncing {
-                    sync_btn = sync_btn.disabled(true).opacity(0.55);
-                } else {
-                    sync_btn = sync_btn
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .hover_brightness(if sync_active { 0.92 } else { 0.96 })
-                        .press_fill(t.pressed)
-                        .on_press(move |st: &mut HacAppState| {
-                            st.hovered_bundle_id = None;
-                            if !st.syncing_tools.contains(&sync_id) {
-                                st.begin_tool_sync(&sync_id);
-                                st.dispatch(AppCommand::SyncLocalTool {
-                                    id: sync_id.clone(),
-                                    enable: !sync_active,
-                                    scope: sync_scope.clone(),
-                                });
-                            }
-                        });
-                }
-                right_controls = right_controls.child(sync_btn);
-            }
-            right_controls = right_controls.child(prism_checkbox(
+        if filtered.is_empty() {
+            let scope_refresh = scope.clone();
+            return empty_state(
                 theme,
-                format!("bundle-chk-{bid}"),
-                b.name.clone(),
-                enabled,
-                false,
-                move |st: &mut HacAppState| toggle_bundle(st, win_bridge, &toggle_id_cb),
-            ));
-
-            let mut card = row()
-                .key(format!("bundle-card-{bid}"))
-                .w_full()
-                .min_h(64.0)
-                .padding(14.0)
-                .gap(12.0)
-                .center_y()
-                .justify_between()
-                .radius(20.0)
-                .continuous_corners()
-                .fill(card_fill)
-                .hover_fill(if enabled { card_fill } else { t.hover })
-                .hover_delays(Duration::from_millis(260), Duration::from_millis(40))
-                .on_hover_change(move |st: &mut HacAppState, inside: bool, _tx: &mut Tx| {
-                    if inside {
-                        st.hovered_bundle_id = Some(hover_bid.clone());
-                    } else if st.hovered_bundle_id.as_deref() == Some(hover_bid.as_str()) {
-                        st.hovered_bundle_id = None;
-                    }
-                })
-                .child(
-                    row()
-                        .role("button")
-                        .label(b.name.clone())
-                        .a11y_selected(enabled)
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .center_y()
-                        .gap(12.0)
-                        .on_press(move |st: &mut HacAppState| {
-                            toggle_bundle(st, win_bridge, &toggle_id_card);
-                        })
-                        .child(app_bundle_icon(&b.id, b.icon_data.as_deref(), 36.0))
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .child(title_row)
-                                .child(
-                                    text(hints_text)
-                                        .font(theme.ty.mono_sm)
-                                        .color(t.text_muted)
-                                        .truncate(),
-                                ),
-                        ),
-                )
-                .child(right_controls);
-
-            if !enabled {
-                card = card.border(1.0, t.card_border);
-            }
-
-            cards.push(card);
+                s.tab_common_apps,
+                s.no_per_app_rules_hint,
+                Some(prism_pill_button(
+                    theme,
+                    "app-bundles-empty-refresh",
+                    s.refresh,
+                    Some(HacGlyph::Sync),
+                    PrismButtonVariant::Secondary,
+                    PrismButtonSize::Md,
+                    false,
+                    move |st: &mut HacAppState| {
+                        st.dispatch(AppCommand::RefreshAppBundles {
+                            force: true,
+                            scope: scope_refresh.clone(),
+                        });
+                    },
+                )),
+            );
         }
 
-        let mut grid_rows = Vec::new();
-        let mut iter = cards.into_iter();
-        loop {
-            let mut r = row().w_full().gap(12.0).items_start();
-            let mut pushed = 0usize;
-            for _ in 0..cols {
-                if let Some(c) = iter.next() {
-                    r = r.child(el().grow(1.0).shrink().min_w(0.0).child(c));
-                    pushed += 1;
-                } else if pushed > 0 {
-                    r = r.child(el().grow(1.0).shrink().min_w(0.0));
+        // Sort installed-first, then alphabetically (matching Electron `PerAppScopeView.tsx`)
+        filtered.sort_by(|a, b| {
+            b.installed
+                .cmp(&a.installed)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let category_order = ["ai_ide", "dev_tools", "chat_media", "browser", "gaming"];
+        let mut sections = col().w_full().gap(14.0);
+
+        for cat in category_order {
+            let items: Vec<&AppBundleInfo> = filtered
+                .iter()
+                .copied()
+                .filter(|b| bundle_category_bucket(&b.category) == cat)
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+
+            let mut cards = Vec::with_capacity(items.len());
+            for b in items {
+                let bid = b.id.clone();
+                let enabled = active_set.contains(b.id.as_str());
+                let syncing = state.syncing_tools.contains(&b.id);
+                let sync_active = b.sync_active;
+
+                let card_fill = if enabled {
+                    rune_kit::over(t.primary.alpha(0.08), t.card)
+                } else {
+                    t.card
+                };
+
+                let toggle_id_cb = bid.clone();
+                let toggle_id_card = bid.clone();
+                let hover_bid = bid.clone();
+
+                let mut title_row = row().w_full().min_w(0.0).center_y().gap(6.0).child(
+                    text(b.name.clone())
+                        .font(theme.ty.body_medium)
+                        .color(if enabled { t.primary } else { t.text })
+                        .truncate(),
+                );
+                if b.installed {
+                    title_row = title_row.child(status_dot(t.green, 6.0));
                 }
+
+                let hints_text = if b.process_hints.len() <= 2 {
+                    b.process_hints.join(" · ")
+                } else {
+                    format!(
+                        "{} +{}",
+                        b.process_hints[..2].join(" · "),
+                        b.process_hints.len() - 2
+                    )
+                };
+
+                let mut right_controls = row().center_y().gap(8.0);
+                if b.supports_sync {
+                    let sync_id = bid.clone();
+                    let sync_scope = scope.clone();
+                    let pill_label = if syncing {
+                        "…"
+                    } else if sync_active {
+                        s.sync_config_active
+                    } else {
+                        s.sync_config_btn
+                    };
+                    let mut sync_btn = row()
+                        .key(format!("bundle-sync-{bid}"))
+                        .role("button")
+                        .label(pill_label)
+                        .h(28.0)
+                        .px(10.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(t.radii.pill)
+                        .fill(if sync_active { t.green_soft } else { t.block });
+
+                    if sync_active && !syncing {
+                        sync_btn = sync_btn.child(hac_icon(HacGlyph::Check, 11.0, t.green, false));
+                    }
+                    sync_btn = sync_btn.child(
+                        text(pill_label)
+                            .font(theme.ty.badge)
+                            .color(if sync_active { t.green } else { t.text_muted })
+                            .single_line(),
+                    );
+
+                    if syncing {
+                        sync_btn = sync_btn.disabled(true).opacity(0.55);
+                    } else {
+                        sync_btn = sync_btn
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .hover_brightness(if sync_active { 0.92 } else { 0.96 })
+                            .press_fill(t.pressed)
+                            .on_press(move |st: &mut HacAppState| {
+                                st.hovered_bundle_id = None;
+                                if !st.syncing_tools.contains(&sync_id) {
+                                    st.begin_tool_sync(&sync_id);
+                                    st.dispatch(AppCommand::SyncLocalTool {
+                                        id: sync_id.clone(),
+                                        enable: !sync_active,
+                                        scope: sync_scope.clone(),
+                                    });
+                                }
+                            });
+                    }
+                    right_controls = right_controls.child(sync_btn);
+                }
+                right_controls = right_controls.child(prism_checkbox(
+                    theme,
+                    format!("bundle-chk-{bid}"),
+                    b.name.clone(),
+                    enabled,
+                    false,
+                    move |st: &mut HacAppState| toggle_bundle(st, win_bridge, &toggle_id_cb),
+                ));
+
+                let mut card = row()
+                    .key(format!("bundle-card-{bid}"))
+                    .w_full()
+                    .min_h(64.0)
+                    .padding(14.0)
+                    .gap(12.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(20.0)
+                    .continuous_corners()
+                    .fill(card_fill)
+                    .hover_fill(if enabled { card_fill } else { t.hover })
+                    .hover_delays(Duration::from_millis(260), Duration::from_millis(40))
+                    .on_hover_change(move |st: &mut HacAppState, inside: bool, _tx: &mut Tx| {
+                        if inside {
+                            st.hovered_bundle_id = Some(hover_bid.clone());
+                        } else if st.hovered_bundle_id.as_deref() == Some(hover_bid.as_str()) {
+                            st.hovered_bundle_id = None;
+                        }
+                    })
+                    .child(
+                        row()
+                            .role("button")
+                            .label(b.name.clone())
+                            .a11y_selected(enabled)
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .center_y()
+                            .gap(12.0)
+                            .on_press(move |st: &mut HacAppState| {
+                                toggle_bundle(st, win_bridge, &toggle_id_card);
+                            })
+                            .child(app_bundle_icon(&b.id, b.icon_data.as_deref(), 36.0))
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(title_row)
+                                    .child(
+                                        text(hints_text)
+                                            .font(theme.ty.mono_sm)
+                                            .color(t.text_muted)
+                                            .truncate(),
+                                    ),
+                            ),
+                    )
+                    .child(right_controls);
+
+                if !enabled {
+                    card = card.border(1.0, t.card_border);
+                }
+
+                cards.push(card);
             }
-            if pushed == 0 {
-                break;
+
+            let mut grid_rows = Vec::new();
+            let mut iter = cards.into_iter();
+            loop {
+                let mut r = row().w_full().gap(12.0).items_start();
+                let mut pushed = 0usize;
+                for _ in 0..cols {
+                    if let Some(c) = iter.next() {
+                        r = r.child(el().grow(1.0).shrink().min_w(0.0).child(c));
+                        pushed += 1;
+                    } else if pushed > 0 {
+                        r = r.child(el().grow(1.0).shrink().min_w(0.0));
+                    }
+                }
+                if pushed == 0 {
+                    break;
+                }
+                grid_rows.push(r);
             }
-            grid_rows.push(r);
+
+            sections = sections.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(prism_group_label(theme, category_display_label(cat, s)))
+                    .child(col().w_full().gap(12.0).children(grid_rows)),
+            );
         }
 
-        sections = sections.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(prism_group_label(theme, category_display_label(cat, s)))
-                .child(col().w_full().gap(12.0).children(grid_rows)),
-        );
-    }
-
-    sections
+        sections
+    })
 }
 
 fn build_installed_apps_tab(
@@ -984,187 +1059,221 @@ fn build_installed_apps_tab(
     win_bridge: bool,
 ) -> El {
     let entries = active_entries(state);
-    let filtered: Vec<InstalledAppInfo> = state
-        .installed_apps
-        .iter()
-        .filter(|app| {
-            let selected = entries.iter().any(|e| entry_matches_app(e, app));
-            if state.app_proxy_only_selected && !selected {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            app.name.to_lowercase().contains(query)
-                || app.exec_path.to_lowercase().contains(query)
-                || app.install_dir.to_lowercase().contains(query)
-                || app
-                    .bundle_id
-                    .as_deref()
-                    .is_some_and(|b| b.to_lowercase().contains(query))
-        })
-        .cloned()
-        .collect();
-
-    if filtered.is_empty() {
-        return empty_state(
-            theme,
-            s.tab_installed_apps,
-            if state.platform == PlatformKind::Linux {
-                s.linux_desktop_apps_hint
-            } else {
-                s.no_per_app_rules_hint
-            },
-            Some(prism_pill_button(
-                theme,
-                "apps-installed-empty-refresh",
-                s.refresh,
-                Some(HacGlyph::Sync),
-                PrismButtonVariant::Secondary,
-                PrismButtonSize::Md,
-                state.apps_loading,
-                |st: &mut HacAppState| {
-                    st.dispatch(AppCommand::RefreshInstalledApps { force: true })
-                },
-            )),
-        );
-    }
-
-    // 1:1 Electron `PrismFluidGrid minItemWidth={240} maxCols={4} gap={12}`, row-virtualized
-    // directly inside outer `app-proxy-page-scroll` (zero nested scroll box, zero bottom clip).
     let cols = (((detail_w + 12.0) / (240.0 + 12.0)).floor() as usize).clamp(1, 4);
-    let row_count = filtered.len().div_ceil(cols);
-    let mut vh = std::collections::hash_map::DefaultHasher::new();
-    cols.hash(&mut vh);
-    filtered.len().hash(&mut vh);
-    query.hash(&mut vh);
-    state.app_proxy_only_selected.hash(&mut vh);
-    if let Some(first) = filtered.first() {
-        first.id.hash(&mut vh);
-    }
-    if let Some(last) = filtered.last() {
-        last.id.hash(&mut vh);
-    }
-    let version = vh.finish();
 
-    let apps_rc = Rc::new(filtered);
-    let keys_rc = Rc::clone(&apps_rc);
-    let build_rc = Rc::clone(&apps_rc);
-    let theme_owned = theme.clone();
+    let installed_version = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        win_bridge.hash(&mut h);
+        cols.hash(&mut h);
+        query.hash(&mut h);
+        state.app_proxy_only_selected.hash(&mut h);
+        state.apps_loading.hash(&mut h);
+        state.platform.hash(&mut h);
+        theme.appearance.hash(&mut h);
+        theme.palette.hash(&mut h);
+        s.locale.hash(&mut h);
+        entries.len().hash(&mut h);
+        for e in entries {
+            e.enabled.hash(&mut h);
+            e.match_mode.hash(&mut h);
+            e.pattern.hash(&mut h);
+            e.exec_path.hash(&mut h);
+            e.name.hash(&mut h);
+        }
+        state.installed_apps.len().hash(&mut h);
+        for app in &state.installed_apps {
+            app.id.hash(&mut h);
+            app.name.hash(&mut h);
+            app.exec_path.hash(&mut h);
+            app.install_dir.hash(&mut h);
+            app.bundle_id.hash(&mut h);
+            app.icon_data.as_deref().map(str::len).hash(&mut h);
+        }
+        h.finish()
+    };
 
-    col()
-        .key("apps-installed-fluid-grid")
-        .w_full()
-        .growth(GrowthSpec::default())
-        .virtual_rows(
-            row_count,
-            78.0,
-            move |_st: &HacAppState, row_idx: usize| {
-                let start = row_idx * cols;
-                let first_id = keys_rc.get(start).map(|a| a.id.as_str()).unwrap_or("");
-                Cow::Owned(format!("iapp-r-{cols}-{row_idx}-{first_id}"))
-            },
-            move |st: &HacAppState, row_idx: usize| {
-                let start = row_idx * cols;
-                let mut r = row().w_full().pb(12.0).gap(12.0).items_start();
-                for col_i in 0..cols {
-                    let idx = start + col_i;
-                    let Some(app) = build_rc.get(idx) else {
-                        r = r.child(el().grow(1.0).shrink().min_w(0.0));
-                        continue;
-                    };
-                    let t = &theme_owned.tokens;
-                    let checked = active_entries(st).iter().any(|e| entry_matches_app(e, app));
-                    let app_clone = app.clone();
-                    let app_row_clone = app.clone();
-                    let subtitle = if !app.install_dir.trim().is_empty() {
-                        app.install_dir.as_str()
-                    } else if !app.exec_path.trim().is_empty() {
-                        app.exec_path.as_str()
-                    } else {
-                        app.bundle_id.as_deref().unwrap_or("")
-                    };
-                    let card_fill = if checked {
-                        rune_kit::over(t.primary.alpha(0.08), t.card)
-                    } else {
-                        t.card
-                    };
-
-                    let mut card = row()
-                        .key(format!("iapp-card-{idx}"))
-                        .w_full()
-                        .min_h(66.0)
-                        .padding(14.0)
-                        .gap(12.0)
-                        .center_y()
-                        .justify_between()
-                        .radius(20.0)
-                        .continuous_corners()
-                        .fill(card_fill)
-                        .hover_fill(if checked { card_fill } else { t.hover })
-                        .child(
-                            row()
-                                .role("button")
-                                .label(app.name.clone())
-                                .a11y_selected(checked)
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .center_y()
-                                .gap(12.0)
-                                .on_press(move |st: &mut HacAppState| {
-                                    toggle_installed_app(st, win_bridge, &app_row_clone);
-                                })
-                                .child(app_icon_tile(
-                                    &theme_owned,
-                                    app.icon_data.as_deref(),
-                                    HacGlyph::Apps,
-                                    36.0,
-                                    11.0,
-                                    18.0,
-                                ))
-                                .child(
-                                    col()
-                                        .grow(1.0)
-                                        .shrink()
-                                        .min_w(0.0)
-                                        .gap(2.0)
-                                        .child(
-                                            text(app.name.clone())
-                                                .font(theme_owned.ty.body_medium)
-                                                .color(if checked { t.primary } else { t.text })
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            text(subtitle.to_string())
-                                                .font(theme_owned.ty.mono_sm)
-                                                .color(t.text_muted)
-                                                .truncate(),
-                                        ),
-                                ),
-                        )
-                        .child(prism_checkbox(
-                            &theme_owned,
-                            format!("iapp-chk-{idx}"),
-                            app.name.clone(),
-                            checked,
-                            false,
-                            move |st: &mut HacAppState| {
-                                toggle_installed_app(st, win_bridge, &app_clone);
-                            },
-                        ));
-
-                    if !checked {
-                        card = card.border(1.0, t.card_border);
-                    }
-                    r = r.child(el().grow(1.0).shrink().min_w(0.0).child(card));
+    memo("app-proxy-installed-grid", installed_version, || {
+        let filtered: Vec<InstalledAppInfo> = state
+            .installed_apps
+            .iter()
+            .filter(|app| {
+                let selected = entries.iter().any(|e| entry_matches_app(e, app));
+                if state.app_proxy_only_selected && !selected {
+                    return false;
                 }
-                r
-            },
-        )
-        .virtual_rows_version(version)
+                if query.is_empty() {
+                    return true;
+                }
+                app.name.to_lowercase().contains(query)
+                    || app.exec_path.to_lowercase().contains(query)
+                    || app.install_dir.to_lowercase().contains(query)
+                    || app
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|b| b.to_lowercase().contains(query))
+            })
+            .cloned()
+            .collect();
+
+        if filtered.is_empty() {
+            return empty_state(
+                theme,
+                s.tab_installed_apps,
+                if state.platform == PlatformKind::Linux {
+                    s.linux_desktop_apps_hint
+                } else {
+                    s.no_per_app_rules_hint
+                },
+                Some(prism_pill_button(
+                    theme,
+                    "apps-installed-empty-refresh",
+                    s.refresh,
+                    Some(HacGlyph::Sync),
+                    PrismButtonVariant::Secondary,
+                    PrismButtonSize::Md,
+                    state.apps_loading,
+                    |st: &mut HacAppState| {
+                        st.dispatch(AppCommand::RefreshInstalledApps { force: true })
+                    },
+                )),
+            );
+        }
+
+        // 1:1 Electron `PrismFluidGrid minItemWidth={240} maxCols={4} gap={12}`, row-virtualized
+        // directly inside outer `app-proxy-page-scroll` (zero nested scroll box, zero bottom clip).
+        let row_count = filtered.len().div_ceil(cols);
+        let mut vh = std::collections::hash_map::DefaultHasher::new();
+        cols.hash(&mut vh);
+        filtered.len().hash(&mut vh);
+        query.hash(&mut vh);
+        state.app_proxy_only_selected.hash(&mut vh);
+        if let Some(first) = filtered.first() {
+            first.id.hash(&mut vh);
+        }
+        if let Some(last) = filtered.last() {
+            last.id.hash(&mut vh);
+        }
+        let version = vh.finish();
+
+        let apps_rc = Rc::new(filtered);
+        let keys_rc = Rc::clone(&apps_rc);
+        let build_rc = Rc::clone(&apps_rc);
+        let theme_owned = theme.clone();
+
+        col()
+            .key("apps-installed-fluid-grid")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                row_count,
+                78.0,
+                move |_st: &HacAppState, row_idx: usize| {
+                    let start = row_idx * cols;
+                    let first_id = keys_rc.get(start).map(|a| a.id.as_str()).unwrap_or("");
+                    Cow::Owned(format!("iapp-r-{cols}-{row_idx}-{first_id}"))
+                },
+                move |st: &HacAppState, row_idx: usize| {
+                    let start = row_idx * cols;
+                    let mut r = row().w_full().pb(12.0).gap(12.0).items_start();
+                    for col_i in 0..cols {
+                        let idx = start + col_i;
+                        let Some(app) = build_rc.get(idx) else {
+                            r = r.child(el().grow(1.0).shrink().min_w(0.0));
+                            continue;
+                        };
+                        let t = &theme_owned.tokens;
+                        let checked = active_entries(st).iter().any(|e| entry_matches_app(e, app));
+                        let app_clone = app.clone();
+                        let app_row_clone = app.clone();
+                        let subtitle = if !app.install_dir.trim().is_empty() {
+                            app.install_dir.as_str()
+                        } else if !app.exec_path.trim().is_empty() {
+                            app.exec_path.as_str()
+                        } else {
+                            app.bundle_id.as_deref().unwrap_or("")
+                        };
+                        let card_fill = if checked {
+                            rune_kit::over(t.primary.alpha(0.08), t.card)
+                        } else {
+                            t.card
+                        };
+
+                        let mut card = row()
+                            .key(format!("iapp-card-{idx}"))
+                            .w_full()
+                            .min_h(66.0)
+                            .padding(14.0)
+                            .gap(12.0)
+                            .center_y()
+                            .justify_between()
+                            .radius(20.0)
+                            .continuous_corners()
+                            .fill(card_fill)
+                            .hover_fill(if checked { card_fill } else { t.hover })
+                            .child(
+                                row()
+                                    .role("button")
+                                    .label(app.name.clone())
+                                    .a11y_selected(checked)
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .center_y()
+                                    .gap(12.0)
+                                    .on_press(move |st: &mut HacAppState| {
+                                        toggle_installed_app(st, win_bridge, &app_row_clone);
+                                    })
+                                    .child(app_icon_tile(
+                                        &theme_owned,
+                                        app.icon_data.as_deref(),
+                                        HacGlyph::Apps,
+                                        36.0,
+                                        11.0,
+                                        18.0,
+                                    ))
+                                    .child(
+                                        col()
+                                            .grow(1.0)
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .gap(2.0)
+                                            .child(
+                                                text(app.name.clone())
+                                                    .font(theme_owned.ty.body_medium)
+                                                    .color(if checked { t.primary } else { t.text })
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                text(subtitle.to_string())
+                                                    .font(theme_owned.ty.mono_sm)
+                                                    .color(t.text_muted)
+                                                    .truncate(),
+                                            ),
+                                    ),
+                            )
+                            .child(prism_checkbox(
+                                &theme_owned,
+                                format!("iapp-chk-{idx}"),
+                                app.name.clone(),
+                                checked,
+                                false,
+                                move |st: &mut HacAppState| {
+                                    toggle_installed_app(st, win_bridge, &app_clone);
+                                },
+                            ));
+
+                        if !checked {
+                            card = card.border(1.0, t.card_border);
+                        }
+                        r = r.child(el().grow(1.0).shrink().min_w(0.0).child(card));
+                    }
+                    r
+                },
+            )
+            .virtual_rows_version(version)
+    })
 }
 
 fn build_running_processes_tab(
@@ -1879,9 +1988,10 @@ pub fn view_app_proxy(
 
     let toolbar = prism_toolbar(vec![tabs], vec![only_selected_chip, search, refresh_btn]);
 
+    let is_gpu = cx.renderer_kind().is_gpu();
     let query = effective_search(state).to_lowercase();
     let content = match tab {
-        0 => build_bundles_tab(state, theme, s, detail_w, &query, win_bridge, layer),
+        0 => build_bundles_tab(state, theme, s, detail_w, &query, win_bridge, is_gpu, layer),
         1 => build_installed_apps_tab(state, theme, s, detail_w, &query, win_bridge),
         2 => build_running_processes_tab(state, theme, s, detail_w, &query, win_bridge),
         _ => build_selected_rules_tab(state, theme, s, detail_w, &query, win_bridge, layer),

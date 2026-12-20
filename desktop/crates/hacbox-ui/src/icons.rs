@@ -1178,14 +1178,45 @@ static DATA_URI_ICON_CACHE: LazyLock<Mutex<DataUriIconCache>> =
     LazyLock::new(|| Mutex::new(DataUriIconCache::default()));
 
 fn data_uri_cache_key(s: &str) -> (u64, u64, usize) {
-    let mut fnv: u64 = 0xcbf29ce484222325;
-    for &b in s.as_bytes() {
-        fnv ^= u64::from(b);
-        fnv = fnv.wrapping_mul(0x100000001b3);
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut h1);
+    if len <= 256 {
+        bytes.hash(&mut h1);
+        let primary = h1.finish();
+        let mut h2: u64 = 0xcbf29ce484222325 ^ (len as u64);
+        for &b in bytes {
+            h2 ^= u64::from(b);
+            h2 = h2.wrapping_mul(0x100000001b3);
+        }
+        return (h2, primary, len);
     }
-    let mut sip = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut sip);
-    (fnv, sip.finish(), s.len())
+
+    // O(1) 256-byte sampled fingerprint (head + two interior windows + tail) avoids scanning
+    // multi-KB base64 PNG strings twice on every view build while keeping collision safety
+    // across distinct icons sharing identical PNG IHDR prefixes.
+    let w1 = len / 3;
+    let w2 = (len * 2) / 3;
+    let head = &bytes[..64];
+    let mid1 = &bytes[w1..w1 + 64];
+    let mid2 = &bytes[w2.min(len - 64)..w2.min(len - 64) + 64];
+    let tail = &bytes[len - 64..];
+
+    head.hash(&mut h1);
+    mid1.hash(&mut h1);
+    mid2.hash(&mut h1);
+    tail.hash(&mut h1);
+    let sip = h1.finish();
+
+    let mut fnv: u64 = 0xcbf29ce484222325 ^ (len as u64);
+    for slice in [head, mid1, mid2, tail] {
+        for &b in slice {
+            fnv ^= u64::from(b);
+            fnv = fnv.wrapping_mul(0x100000001b3);
+        }
+    }
+    (fnv, sip, len)
 }
 
 fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {

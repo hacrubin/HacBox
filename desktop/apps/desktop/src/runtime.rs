@@ -4,7 +4,7 @@
 //! `LinuxUpdateApplier`; macOS `MacOsPlatformStub` seam).
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
 use hacbox_core_client::SystemProxyCheck;
 use hacbox_core_client::{
-    CoreClient, CoreClientConfig, CoreEvent, CoreState, CoreStatus, EgressIpInfo, StateSnapshot,
-    decode_state_snapshot_envelope,
+    CoreClient, CoreClientConfig, CoreEvent, CoreState, CoreStatsSnapshot, CoreStatus,
+    EgressIpInfo, StateSnapshot, decode_state_snapshot_envelope,
 };
 use hacbox_platform::{
     AppPaths, AutostartHost, PlatformKind, PlatformServices, UpdateApplier, UpdateApplyOutcome,
@@ -34,7 +34,10 @@ use hacbox_win_runtime::{UserSessionSysProxy, Win32SessionEndWatcher};
 use rune::AppHandle;
 use serde_json::Value;
 
-use crate::app_state::{ActiveModal, HacAppState, LaunchOptions, NavPage, QrCameraPhase};
+use crate::app_state::{
+    ActiveModal, HacAppState, LaunchOptions, LiveStatsHandles, NavPage, QrCameraPhase,
+    TRAFFIC_HISTORY_CAPACITY, TrafficTick,
+};
 use crate::commands::{AppCommand, CommandBus};
 use crate::tray::TrayController;
 
@@ -669,6 +672,35 @@ pub struct RuntimeController {
     egress_core: Mutex<EgressProbeCore>,
     egress_probe_seq: AtomicU64,
     toast_timer: ToastDismissScheduler,
+    live_stats: LiveStatsHandles,
+    pending_stats: Mutex<PendingStatsBuffer>,
+}
+
+#[derive(Default)]
+struct PendingStatsBuffer {
+    latest: Option<CoreStatsSnapshot>,
+    ticks: VecDeque<TrafficTick>,
+}
+
+impl PendingStatsBuffer {
+    fn push(&mut self, stats: CoreStatsSnapshot) {
+        if self.ticks.len() >= TRAFFIC_HISTORY_CAPACITY {
+            self.ticks.pop_front();
+        }
+        self.ticks.push_back(TrafficTick {
+            up_bytes_per_sec: stats.uplink_rate.max(0) as f64,
+            down_bytes_per_sec: stats.downlink_rate.max(0) as f64,
+            proxy_up_rate: stats.proxy_up_rate.max(0) as f64,
+            proxy_down_rate: stats.proxy_down_rate.max(0) as f64,
+        });
+        self.latest = Some(stats);
+    }
+
+    fn drain(&mut self) -> Option<(CoreStatsSnapshot, Vec<TrafficTick>)> {
+        let latest = self.latest.take()?;
+        let ticks = self.ticks.drain(..).collect();
+        Some((latest, ticks))
+    }
 }
 
 impl RuntimeController {
@@ -678,6 +710,7 @@ impl RuntimeController {
         rx: Receiver<AppCommand>,
         services: PlatformServices,
         launch: LaunchOptions,
+        live_stats: LiveStatsHandles,
     ) -> Arc<Self> {
         let paths = services.paths.clone();
         let tray = TrayController::start(app_handle.clone(), bus.clone());
@@ -804,6 +837,8 @@ impl RuntimeController {
             egress_core: Mutex::new(EgressProbeCore::new(!started_hidden, true)),
             egress_probe_seq: AtomicU64::new(0),
             toast_timer,
+            live_stats,
+            pending_stats: Mutex::new(PendingStatsBuffer::default()),
         });
 
         // Start dedicated Win32 WM_QUERYENDSESSION / WM_ENDSESSION watcher (non-destructive query,
@@ -1025,9 +1060,29 @@ impl RuntimeController {
                 }
             }
             CoreEvent::Stats(stats) => {
-                self.app_handle.update(move |st, _| {
-                    st.apply_stats(stats);
-                });
+                // Always update bound `LiveText` handles (Sidebar speed + Tools Hub active
+                // connections) in place with zero view rebuilds. Only trigger `app_handle.update`
+                // when the Dashboard is actively visible in the foreground; otherwise buffer ticks
+                // until the user returns to Dashboard.
+                self.live_stats.publish(&stats);
+                let needs_dashboard_ui = {
+                    let guard = self.egress_core.lock().unwrap();
+                    guard.app_foreground && guard.dashboard_visible
+                };
+                if needs_dashboard_ui {
+                    let flushed = {
+                        let mut pending = self.pending_stats.lock().unwrap();
+                        pending.push(stats);
+                        pending.drain()
+                    };
+                    if let Some((latest, ticks)) = flushed {
+                        self.app_handle.update(move |st, _| {
+                            st.apply_stats_batch(latest, ticks);
+                        });
+                    }
+                } else {
+                    self.pending_stats.lock().unwrap().push(stats);
+                }
             }
             CoreEvent::Log(entry) | CoreEvent::StderrLog(entry) => {
                 self.app_handle.update(move |st, _| {
@@ -1969,11 +2024,14 @@ impl RuntimeController {
                 self.schedule_egress_probe(force, delay_ms, retry_step);
             }
             AppCommand::DashboardVisibilityChanged(visible) => {
-                let trig = self
-                    .egress_core
-                    .lock()
-                    .unwrap()
-                    .on_dashboard_visibility_changed(visible, Instant::now());
+                let (trig, should_flush) = {
+                    let mut guard = self.egress_core.lock().unwrap();
+                    let t = guard.on_dashboard_visibility_changed(visible, Instant::now());
+                    (t, visible && guard.app_foreground)
+                };
+                if should_flush {
+                    self.flush_pending_stats_to_ui();
+                }
                 if let Some(t) = trig {
                     self.schedule_egress_probe(t.force, t.delay_ms, t.retry_step);
                 }
@@ -2388,11 +2446,14 @@ impl RuntimeController {
                         st.hovered_bundle_id = None;
                     });
                 }
-                let egress_trig = self
-                    .egress_core
-                    .lock()
-                    .unwrap()
-                    .on_foreground_changed(visible, Instant::now());
+                let (egress_trig, should_flush) = {
+                    let mut guard = self.egress_core.lock().unwrap();
+                    let t = guard.on_foreground_changed(visible, Instant::now());
+                    (t, visible && guard.dashboard_visible)
+                };
+                if should_flush {
+                    self.flush_pending_stats_to_ui();
+                }
                 if let Some(t) = egress_trig {
                     self.schedule_egress_probe(t.force, t.delay_ms, t.retry_step);
                 }
@@ -2428,6 +2489,15 @@ impl RuntimeController {
                 self.shutdown_sync();
                 self.app_handle.quit();
             }
+        }
+    }
+
+    fn flush_pending_stats_to_ui(&self) {
+        let flushed = self.pending_stats.lock().unwrap().drain();
+        if let Some((latest, ticks)) = flushed {
+            self.app_handle.update(move |st, _| {
+                st.apply_stats_batch(latest, ticks);
+            });
         }
     }
 

@@ -22,7 +22,7 @@ use hacbox_ui::{
     prism_popover_menu, prism_ring_spinner_paced, prism_select, prism_toolbar,
     prism_top_scroll_fade_for, protocol_short_tag, search_pill, status_dot,
 };
-use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, memo, row, text};
 
 use crate::app_state::{
     ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, NodeEditorDraft,
@@ -534,8 +534,6 @@ pub fn view_proxies(
 
     let filter_gid = state.effective_proxy_group_id();
     let active_outbound_gid = state.active_outbound_group_id();
-    let visible = compute_visible_nodes(state, filter_gid);
-    let visible_count = visible.len();
 
     // Left toolbar: ONLY real subscription/local group pills (NO "全部" tab, NO numeric counts!)
     let mut sorted_groups: Vec<_> = state.groups.iter().collect();
@@ -603,146 +601,211 @@ pub fn view_proxies(
     // Mount open node card `•••` popover menu if active
     mount_open_node_menu(state, theme, s, layer);
 
-    let body = if visible_count == 0 {
-        empty_state(
-            theme,
-            s.no_nodes_yet,
-            s.no_nodes_hint,
-            Some(
-                row()
-                    .center_y()
-                    .flex_wrap()
-                    .gap(10.0)
-                    .child(prism_pill_button(
-                        theme,
-                        "proxies-empty-import",
-                        s.import_dialog_title,
-                        Some(HacGlyph::Clipboard),
-                        PrismButtonVariant::Primary,
-                        PrismButtonSize::Md,
-                        false,
-                        move |st: &mut HacAppState| {
-                            st.open_import_dialog(ImportDraft {
-                                group_id: filter_gid.max(0),
-                                ..Default::default()
-                            });
-                        },
-                    ))
-                    .child(prism_pill_button(
-                        theme,
-                        "proxies-empty-qr",
-                        s.import_qr_code,
-                        Some(HacGlyph::QrCode),
-                        PrismButtonVariant::Secondary,
-                        PrismButtonSize::Md,
-                        false,
-                        move |st: &mut HacAppState| {
-                            st.open_qr_import(filter_gid.max(0));
-                        },
-                    ))
-                    .child(prism_pill_button(
-                        theme,
-                        "proxies-empty-add",
-                        s.add_node,
-                        Some(HacGlyph::Add),
-                        PrismButtonVariant::Secondary,
-                        PrismButtonSize::Md,
-                        false,
-                        move |st: &mut HacAppState| {
-                            st.open_node_editor(NodeEditorDraft {
-                                group_id: filter_gid.max(0),
-                                protocol: "VLESS".to_string(),
-                                server_port: "443".to_string(),
-                                ..Default::default()
-                            });
-                        },
-                    )),
-            ),
-        )
+    // 1:1 Electron 4-column fluid grid (`minItemWidth: 205`, default 4 cols at 1280px)
+    let win_w = cx.window_width();
+    let avail_w = (state.stage_width(win_w) - 56.0).max(240.0);
+    let gap = 12.0_f32;
+    let preferred_cols = state.effective_proxy_grid_columns();
+    let max_fit = ((avail_w + gap) / (205.0 + gap)).floor().max(1.0) as usize;
+    let cols = preferred_cols.min(max_fit).max(1);
+    let cell_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+        .floor()
+        .max(200.0);
+    let cell_h: f32 = if cols == 1 { 98.0 } else { 82.0 };
+    let active_id = if state.status.active_profile_id > 0 {
+        state.status.active_profile_id
     } else {
-        // 1:1 Electron 4-column fluid grid (`minItemWidth: 205`, default 4 cols at 1280px)
-        let win_w = cx.window_width();
-        let avail_w = (state.stage_width(win_w) - 56.0).max(240.0);
-        let gap = 12.0_f32;
-        let preferred_cols = state.effective_proxy_grid_columns();
-        let max_fit = ((avail_w + gap) / (205.0 + gap)).floor().max(1.0) as usize;
-        let cols = preferred_cols.min(max_fit).max(1);
-        let cell_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-            .floor()
-            .max(200.0);
-        let cell_h = if cols == 1 { 98.0 } else { 82.0 };
-
-        let active_id = if state.status.active_profile_id > 0 {
-            state.status.active_profile_id
-        } else {
-            state.settings.selected_profile_id
-        };
-
-        let mut key_hasher = std::collections::hash_map::DefaultHasher::new();
-        filter_gid.hash(&mut key_hasher);
-        current_sort.hash(&mut key_hasher);
-        cols.hash(&mut key_hasher);
-        visible_count.hash(&mut key_hasher);
-        for &(id, _) in &visible {
-            id.hash(&mut key_hasher);
-        }
-        let keys_version = key_hasher.finish();
-
-        let visible_rc = Rc::new(visible);
-        let keys_rc = Rc::clone(&visible_rc);
-        let build_rc = Rc::clone(&visible_rc);
-        let theme_owned = theme.clone();
-        let is_gpu = cx.renderer_kind().is_gpu();
-
-        col()
-            .key("proxies-virtual-viewport")
-            .w_full()
-            .h(0.0)
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_fade(prism_top_scroll_fade_for(is_gpu))
-            .child(
-                col()
-                    .key("proxies-virtual-grid")
-                    .w_full()
-                    .pt(4.0)
-                    .pb(24.0)
-                    .gap(gap)
-                    .virtual_grid_cols(cols)
-                    .virtual_grid(
-                        visible_count,
-                        (cell_w, cell_h),
-                        move |_st: &HacAppState, i: usize| {
-                            let id = keys_rc.get(i).map(|&(pid, _)| pid).unwrap_or(i as i64);
-                            Cow::Owned(format!("node-card-{id}"))
-                        },
-                        move |st: &HacAppState, i: usize| {
-                            let Some(&(pid, hint_idx)) = build_rc.get(i) else {
-                                return el().size(cell_w, cell_h);
-                            };
-                            let Some(profile) = find_profile(st, pid, hint_idx) else {
-                                return el().size(cell_w, cell_h);
-                            };
-                            build_node_card(
-                                st,
-                                profile,
-                                active_id,
-                                cols,
-                                &theme_owned,
-                                s,
-                                cell_w,
-                                cell_h,
-                                is_gpu,
-                            )
-                        },
-                    )
-                    .virtual_rows_version(keys_version),
-            )
+        state.settings.selected_profile_id
     };
+    let is_direct = state
+        .settings
+        .outbound_mode
+        .trim()
+        .eq_ignore_ascii_case("DIRECT");
+    let is_gpu = cx.renderer_kind().is_gpu();
+    let search_raw = effective_search_query(state);
+
+    // Memoize node filtering/sorting + virtual grid construction so 1s stats ticks and
+    // unrelated shell updates never re-sort `state.profiles` or rebuild virtual closures.
+    let body_version = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        filter_gid.hash(&mut h);
+        current_sort.hash(&mut h);
+        search_raw.hash(&mut h);
+        cols.hash(&mut h);
+        cell_w.to_bits().hash(&mut h);
+        cell_h.to_bits().hash(&mut h);
+        active_id.hash(&mut h);
+        is_direct.hash(&mut h);
+        is_gpu.hash(&mut h);
+        theme.appearance.hash(&mut h);
+        theme.palette.hash(&mut h);
+        s.locale.hash(&mut h);
+        state
+            .active_popover
+            .as_deref()
+            .filter(|k| k.starts_with("node-more-"))
+            .hash(&mut h);
+        state.testing_profile_ids.len().hash(&mut h);
+        let mut testing_mix = 0u64;
+        for &pid in &state.testing_profile_ids {
+            let mut ph = std::collections::hash_map::DefaultHasher::new();
+            pid.hash(&mut ph);
+            testing_mix = testing_mix.wrapping_add(ph.finish());
+        }
+        testing_mix.hash(&mut h);
+        if !search_raw.is_empty() {
+            state.groups.len().hash(&mut h);
+            for g in &state.groups {
+                g.id.hash(&mut h);
+                g.name.hash(&mut h);
+            }
+        }
+        state.profiles.len().hash(&mut h);
+        for p in &state.profiles {
+            p.id.hash(&mut h);
+            p.group_id.hash(&mut h);
+            p.order_index.hash(&mut h);
+            p.latency_ms.hash(&mut h);
+            p.name.hash(&mut h);
+            p.protocol.hash(&mut h);
+            p.config.server.hash(&mut h);
+            p.config.server_port.hash(&mut h);
+            p.config
+                .chain_hops
+                .as_ref()
+                .map_or(0, Vec::len)
+                .hash(&mut h);
+        }
+        h.finish()
+    };
+
+    let body = memo("proxies-node-grid-body", body_version, || {
+        let visible = compute_visible_nodes(state, filter_gid);
+        let visible_count = visible.len();
+
+        if visible_count == 0 {
+            empty_state(
+                theme,
+                s.no_nodes_yet,
+                s.no_nodes_hint,
+                Some(
+                    row()
+                        .center_y()
+                        .flex_wrap()
+                        .gap(10.0)
+                        .child(prism_pill_button(
+                            theme,
+                            "proxies-empty-import",
+                            s.import_dialog_title,
+                            Some(HacGlyph::Clipboard),
+                            PrismButtonVariant::Primary,
+                            PrismButtonSize::Md,
+                            false,
+                            move |st: &mut HacAppState| {
+                                st.open_import_dialog(ImportDraft {
+                                    group_id: filter_gid.max(0),
+                                    ..Default::default()
+                                });
+                            },
+                        ))
+                        .child(prism_pill_button(
+                            theme,
+                            "proxies-empty-qr",
+                            s.import_qr_code,
+                            Some(HacGlyph::QrCode),
+                            PrismButtonVariant::Secondary,
+                            PrismButtonSize::Md,
+                            false,
+                            move |st: &mut HacAppState| {
+                                st.open_qr_import(filter_gid.max(0));
+                            },
+                        ))
+                        .child(prism_pill_button(
+                            theme,
+                            "proxies-empty-add",
+                            s.add_node,
+                            Some(HacGlyph::Add),
+                            PrismButtonVariant::Secondary,
+                            PrismButtonSize::Md,
+                            false,
+                            move |st: &mut HacAppState| {
+                                st.open_node_editor(NodeEditorDraft {
+                                    group_id: filter_gid.max(0),
+                                    protocol: "VLESS".to_string(),
+                                    server_port: "443".to_string(),
+                                    ..Default::default()
+                                });
+                            },
+                        )),
+                ),
+            )
+        } else {
+            let mut key_hasher = std::collections::hash_map::DefaultHasher::new();
+            filter_gid.hash(&mut key_hasher);
+            current_sort.hash(&mut key_hasher);
+            cols.hash(&mut key_hasher);
+            visible_count.hash(&mut key_hasher);
+            for &(id, _) in &visible {
+                id.hash(&mut key_hasher);
+            }
+            let keys_version = key_hasher.finish();
+
+            let visible_rc = Rc::new(visible);
+            let keys_rc = Rc::clone(&visible_rc);
+            let build_rc = Rc::clone(&visible_rc);
+            let theme_owned = theme.clone();
+
+            col()
+                .key("proxies-virtual-viewport")
+                .w_full()
+                .h(0.0)
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_fade(prism_top_scroll_fade_for(is_gpu))
+                .child(
+                    col()
+                        .key("proxies-virtual-grid")
+                        .w_full()
+                        .pt(4.0)
+                        .pb(24.0)
+                        .gap(gap)
+                        .virtual_grid_cols(cols)
+                        .virtual_grid(
+                            visible_count,
+                            (cell_w, cell_h),
+                            move |_st: &HacAppState, i: usize| {
+                                let id = keys_rc.get(i).map(|&(pid, _)| pid).unwrap_or(i as i64);
+                                Cow::Owned(format!("node-card-{id}"))
+                            },
+                            move |st: &HacAppState, i: usize| {
+                                let Some(&(pid, hint_idx)) = build_rc.get(i) else {
+                                    return el().size(cell_w, cell_h);
+                                };
+                                let Some(profile) = find_profile(st, pid, hint_idx) else {
+                                    return el().size(cell_w, cell_h);
+                                };
+                                build_node_card(
+                                    st,
+                                    profile,
+                                    active_id,
+                                    cols,
+                                    &theme_owned,
+                                    s,
+                                    cell_w,
+                                    cell_h,
+                                    is_gpu,
+                                )
+                            },
+                        )
+                        .virtual_rows_version(keys_version),
+                )
+        }
+    });
 
     col()
         .w_full()

@@ -1,0 +1,1571 @@
+diff --git a/crates/rune-gpu/Cargo.toml b/crates/rune-gpu/Cargo.toml
+index 64dff1e37..4bd104228 100644
+--- a/crates/rune-gpu/Cargo.toml
++++ b/crates/rune-gpu/Cargo.toml
+@@ -48,6 +48,9 @@ test-shader-archives = []
+ # cleanly after retiring `wgpu`, `wgpu-hal`, and `naga`.
+ direct-dx12 = []
+ direct-vulkan = []
++# Windows: opt-in direct native Vulkan backend (`VK_KHR_win32_surface` + precompiled SPIR-V 1.3),
++# replacing DX12/DirectComposition on Windows to avoid heavy D3D12 driver heaps on UMA GPUs.
++windows-vulkan = ["dep:rune-vk-ffi"]
+ direct-webgpu = []
+ gles = []
+ metal-ray-query = []
+@@ -83,6 +86,7 @@ libc = { workspace = true, optional = true }
+ rune-objc = { workspace = true }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
++rune-vk-ffi = { workspace = true, optional = true }
+ rune-win-com = { workspace = true }
+ rune-win32 = { workspace = true }
+ 
+diff --git a/crates/rune-gpu/src/backend.rs b/crates/rune-gpu/src/backend.rs
+index 1f60fa810..d6b8967fb 100644
+--- a/crates/rune-gpu/src/backend.rs
++++ b/crates/rune-gpu/src/backend.rs
+@@ -43,6 +43,9 @@ const DEFAULT: GpuBackend = if cfg!(all(target_os = "macos", feature = "metal-ba
+ /// Windows (the backend that composites transparent surfaces, avoiding Vulkan ICD probing and
+ /// broken vendor drivers), and all wgpu backends elsewhere.
+ pub const fn default_wgpu_backends() -> crate::Backends {
++    if cfg!(all(target_os = "windows", feature = "windows-vulkan", not(feature = "test-gpu-noop"))) {
++        return crate::Backends::VULKAN;
++    }
+     default_wgpu_backends_for(cfg!(target_os = "windows"))
+ }
+ 
+@@ -90,7 +93,14 @@ pub fn active_wgpu_backends_for(
+ /// fallback is created lazily only when no usable hardware Vulkan adapter exists), and uses
+ /// [`default_wgpu_backends`] elsewhere.
+ pub fn active_wgpu_backends() -> crate::Backends {
+-    if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
++    if cfg!(all(
++        any(
++            target_os = "linux",
++            target_os = "android",
++            all(target_os = "windows", feature = "windows-vulkan"),
++        ),
++        not(feature = "test-gpu-noop"),
++    )) {
+         return crate::Backends::VULKAN;
+     }
+     active_wgpu_backends_for(
+diff --git a/crates/rune-gpu/src/backend_tests.rs b/crates/rune-gpu/src/backend_tests.rs
+index 845fc0ad1..645dd2a35 100644
+--- a/crates/rune-gpu/src/backend_tests.rs
++++ b/crates/rune-gpu/src/backend_tests.rs
+@@ -11,8 +11,10 @@ fn default_wgpu_backends_restricts_windows_to_dx12() {
+     assert!(!default_wgpu_backends_for(true).contains(crate::Backends::VULKAN));
+     assert!(!default_wgpu_backends_for(true).contains(crate::Backends::GL));
+     assert_eq!(default_wgpu_backends_for(false), crate::Backends::all());
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(target_os = "windows", not(feature = "windows-vulkan")))]
+     assert_eq!(default_wgpu_backends(), crate::Backends::DX12);
++    #[cfg(all(target_os = "windows", feature = "windows-vulkan"))]
++    assert_eq!(default_wgpu_backends(), crate::Backends::VULKAN);
+     #[cfg(not(target_os = "windows"))]
+     assert_eq!(default_wgpu_backends(), crate::Backends::all());
+ }
+diff --git a/crates/rune-gpu/src/builtin_dxbc/mod.rs b/crates/rune-gpu/src/builtin_dxbc/mod.rs
+index cb271d5e5..d70d5d26a 100644
+--- a/crates/rune-gpu/src/builtin_dxbc/mod.rs
++++ b/crates/rune-gpu/src/builtin_dxbc/mod.rs
+@@ -26,16 +26,16 @@
+ 
+ #![forbid(unsafe_code)]
+ 
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ use std::sync::OnceLock;
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ use rune_core::sync::RwLock;
+ 
+ pub use crate::shader_hash::archive_blake3_hex;
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ use crate::shader_hash::{source_hash, variant_key};
+ 
+ /// FourCC magic header shared by FXC DXBC containers (`"DXBC"`).
+@@ -43,7 +43,7 @@ pub const DXBC_MAGIC: &[u8; 4] = b"DXBC";
+ /// Minimum valid DXBC container byte length.
+ pub const DXBC_MIN_LEN: usize = 32;
+ 
+-#[cfg(any(target_os = "windows", test))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test))]
+ pub(crate) mod table;
+ 
+ /// Sorted lookup entry pointing into a packed `.dxbc` archive.
+@@ -59,7 +59,7 @@ pub struct BuiltinDxbcEntry {
+ 
+ impl BuiltinDxbcEntry {
+     /// Slices and validates the DXBC blob referenced by this entry inside `archive`.
+-    #[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++    #[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+     #[inline]
+     pub fn slice_from(self, archive: &[u8]) -> Option<&[u8]> {
+         let start = self.byte_offset as usize;
+@@ -73,7 +73,7 @@ impl BuiltinDxbcEntry {
+     }
+ 
+     /// Slices and validates the DXBC blob referenced by this entry inside `archive`.
+-    #[cfg(not(any(target_os = "windows", test, feature = "test-shader-archives")))]
++    #[cfg(not(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives")))]
+     #[inline(always)]
+     pub fn slice_from(self, _archive: &[u8]) -> Option<&[u8]> {
+         let _ = self;
+@@ -81,31 +81,31 @@ impl BuiltinDxbcEntry {
+     }
+ }
+ 
+-#[cfg(any(target_os = "windows", test))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test))]
+ static FLAT_CORE_ARCHIVE: &[u8] = include_bytes!("../shaders/builtin_flat_dx12.dxbc");
+ 
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ #[derive(Clone, Copy)]
+ struct RegisteredDxbcLibrary {
+     archive: &'static [u8],
+     entries: &'static [BuiltinDxbcEntry],
+ }
+ 
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ static EXTRA_COUNT: AtomicUsize = AtomicUsize::new(0);
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ static EXTRA_LIBRARIES: RwLock<Vec<RegisteredDxbcLibrary>> = RwLock::new(Vec::new());
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ static MISSES: AtomicUsize = AtomicUsize::new(0);
+ 
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ fn enabled() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| !rune_core::env::flag("RUNE_DISABLE_DXBC"))
+ }
+ 
+ /// Canonical lookup key for `(hash, constants, entry_point)`.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ pub fn stage_key(
+     hash: &rune_core::blake3::Hash,
+     constants: &[(&str, f64)],
+@@ -123,7 +123,7 @@ pub fn stage_key(
+ /// `rune-media`) and by [`register_effects_dxbc_library`] so binaries that never construct those
+ /// subsystems dead-strip their `.dxbc` bytes completely under Thin LTO. Idempotent when called
+ /// repeatedly with the same static slices.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ pub fn register_builtin_dxbc_library(
+     archive: &'static [u8],
+     entries: &'static [BuiltinDxbcEntry],
+@@ -147,10 +147,10 @@ pub fn register_builtin_dxbc_library(
+ /// Flat-only binaries that never reference this call allow ThinLTO/FatLTO to dead-strip
+ /// `uber_dx12.dxbc` and `UBER_ENTRIES` completely. Idempotent; no-op on non-Windows targets
+ /// or when the `uber-shaders` feature is disabled outside tests.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ #[inline]
+ pub fn register_uber_dxbc_library() {
+-    #[cfg(all(any(target_os = "windows", test), any(feature = "uber-shaders", test)))]
++    #[cfg(all(any(all(target_os = "windows", not(feature = "windows-vulkan")), test), any(feature = "uber-shaders", test)))]
+     {
+         static UBER_ARCHIVE: &[u8] = include_bytes!("../shaders/uber_dx12.dxbc");
+         static REGISTERED: OnceLock<()> = OnceLock::new();
+@@ -166,11 +166,11 @@ pub fn register_uber_dxbc_library() {
+ /// Flat-frame binaries that never touch offscreen layers, backdrop blur, or mipmaps never call
+ /// this, letting Thin LTO dead-strip `effects_dx12.dxbc` and `EFFECTS_ENTRIES`. Idempotent;
+ /// no-op on non-Windows targets or when the `effects-shaders` feature is disabled outside tests.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ #[inline]
+ pub fn register_effects_dxbc_library() {
+     #[cfg(all(
+-        any(target_os = "windows", test),
++        any(all(target_os = "windows", not(feature = "windows-vulkan")), test),
+         any(feature = "effects-shaders", test),
+     ))]
+     {
+@@ -182,7 +182,7 @@ pub fn register_effects_dxbc_library() {
+     }
+ }
+ 
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ fn find_in_table(
+     archive: &'static [u8],
+     entries: &'static [BuiltinDxbcEntry],
+@@ -193,12 +193,12 @@ fn find_in_table(
+ }
+ 
+ /// Looks up a precompiled DXBC SM 5.1 blob by its exact table `key`.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ pub fn lookup_builtin_dxbc_key(key: &str) -> Option<&'static [u8]> {
+     if !enabled() {
+         return None;
+     }
+-    #[cfg(any(target_os = "windows", test))]
++    #[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test))]
+     if let Some(blob) = find_in_table(FLAT_CORE_ARCHIVE, table::FLAT_ENTRIES, key) {
+         return Some(blob);
+     }
+@@ -217,7 +217,7 @@ pub fn lookup_builtin_dxbc_key(key: &str) -> Option<&'static [u8]> {
+ }
+ 
+ /// Looks up a precompiled DXBC SM 5.1 blob by precomputed WGSL BLAKE3 `hash` and `entry_point`.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ #[inline]
+ pub fn lookup_builtin_dxbc_by_hash(
+     hash: &rune_core::blake3::Hash,
+@@ -229,7 +229,7 @@ pub fn lookup_builtin_dxbc_by_hash(
+ 
+ /// Looks up a precompiled DXBC SM 5.1 blob by precomputed WGSL BLAKE3 `hash`, `entry_point`, and
+ /// optional pipeline override `constants`.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ #[inline]
+ pub fn lookup_builtin_dxbc_by_hash_with_constants(
+     hash: &rune_core::blake3::Hash,
+@@ -242,7 +242,7 @@ pub fn lookup_builtin_dxbc_by_hash_with_constants(
+ 
+ /// Looks up a precompiled DXBC SM 5.1 blob for `wgsl` (raw WGSL source or `"b3:<64-hex>"`
+ /// sentinel) and `entry_point`.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ #[inline]
+ pub fn lookup_builtin_dxbc(wgsl: &str, entry_point: &str) -> Option<&'static [u8]> {
+     let hash = source_hash(wgsl);
+@@ -251,7 +251,7 @@ pub fn lookup_builtin_dxbc(wgsl: &str, entry_point: &str) -> Option<&'static [u8
+ 
+ /// Looks up a precompiled DXBC SM 5.1 blob for `wgsl` (raw WGSL source or `"b3:<64-hex>"`
+ /// sentinel), `entry_point`, and override `constants`.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ #[inline]
+ pub fn lookup_builtin_dxbc_with_constants(
+     wgsl: &str,
+@@ -263,14 +263,14 @@ pub fn lookup_builtin_dxbc_with_constants(
+ }
+ 
+ /// Total number of failed precompiled DXBC lookups in this process.
+-#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
++#[cfg(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives"))]
+ #[doc(hidden)]
+ #[inline]
+ pub fn dxbc_misses() -> usize {
+     MISSES.load(Ordering::Relaxed)
+ }
+ 
+-#[cfg(not(any(target_os = "windows", test, feature = "test-shader-archives")))]
++#[cfg(not(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives")))]
+ #[rustfmt::skip]
+ mod stub {
+     use rune_core::blake3::Hash;
+@@ -287,7 +287,7 @@ mod stub {
+     #[inline(always)] pub fn lookup_builtin_dxbc_with_constants(_: &str, _: &str, _: &[(&str, f64)]) -> Option<&'static [u8]> { None }
+     #[doc(hidden)] #[inline(always)] pub fn dxbc_misses() -> usize { 0 }
+ }
+-#[cfg(not(any(target_os = "windows", test, feature = "test-shader-archives")))]
++#[cfg(not(any(all(target_os = "windows", not(feature = "windows-vulkan")), test, feature = "test-shader-archives")))]
+ pub use stub::*;
+ 
+ #[cfg(test)]
+diff --git a/crates/rune-gpu/src/builtin_spv.rs b/crates/rune-gpu/src/builtin_spv.rs
+index 8f9a640b1..fe72b68e0 100644
+--- a/crates/rune-gpu/src/builtin_spv.rs
++++ b/crates/rune-gpu/src/builtin_spv.rs
+@@ -26,6 +26,7 @@
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -33,6 +34,7 @@ use std::sync::OnceLock;
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -41,6 +43,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -56,7 +59,7 @@ pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+ /// SPIR-V 1.3 header version word (`(1 << 16) | (3 << 8)`).
+ pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", test))]
++#[cfg(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "windows-vulkan"), test))]
+ #[path = "spv_table.rs"]
+ pub(crate) mod spv_table;
+ 
+@@ -82,6 +85,7 @@ impl AlignedSpv<[u8]> {
+     #[cfg(any(
+         target_os = "linux",
+         target_os = "android",
++        all(target_os = "windows", feature = "windows-vulkan"),
+         test,
+         feature = "test-shader-archives",
+     ))]
+@@ -104,6 +108,7 @@ impl AlignedSpv<[u8]> {
+     #[cfg(not(any(
+         target_os = "linux",
+         target_os = "android",
++        all(target_os = "windows", feature = "windows-vulkan"),
+         test,
+         feature = "test-shader-archives",
+     )))]
+@@ -116,6 +121,7 @@ impl AlignedSpv<[u8]> {
+     #[cfg(any(
+         target_os = "linux",
+         target_os = "android",
++        all(target_os = "windows", feature = "windows-vulkan"),
+         test,
+         feature = "test-shader-archives",
+     ))]
+@@ -139,6 +145,7 @@ impl AlignedSpv<[u8]> {
+     #[cfg(not(any(
+         target_os = "linux",
+         target_os = "android",
++        all(target_os = "windows", feature = "windows-vulkan"),
+         test,
+         feature = "test-shader-archives",
+     )))]
+@@ -159,13 +166,14 @@ pub struct BuiltinSpvEntry {
+     pub word_len: u32,
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", test))]
++#[cfg(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "windows-vulkan"), test))]
+ static FLAT_CORE_ARCHIVE: &AlignedSpv<[u8]> =
+     &AlignedSpv(*include_bytes!("shaders/builtin_flat_vulkan.spv"));
+ 
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -179,6 +187,7 @@ struct RegisteredSpvLibrary {
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -186,6 +195,7 @@ static EXTRA_COUNT: AtomicUsize = AtomicUsize::new(0);
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -195,6 +205,7 @@ static EXTRA_LIBRARIES: RwLock<Vec<RegisteredSpvLibrary>> = RwLock::new(Vec::new
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -203,6 +214,7 @@ static MISSES: AtomicUsize = AtomicUsize::new(0);
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -220,6 +232,7 @@ fn enabled() -> bool {
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -250,13 +263,14 @@ pub fn register_builtin_spv_library(
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+ #[inline]
+ pub fn register_uber_spv_library() {
+     #[cfg(all(
+-        any(target_os = "linux", target_os = "android", test),
++        any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "windows-vulkan"), test),
+         any(feature = "uber-shaders", test),
+     ))]
+     {
+@@ -278,13 +292,14 @@ pub fn register_uber_spv_library() {
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+ #[inline]
+ pub fn register_effects_spv_library() {
+     #[cfg(all(
+-        any(target_os = "linux", target_os = "android", test),
++        any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "windows-vulkan"), test),
+         any(feature = "effects-shaders", test),
+     ))]
+     {
+@@ -300,6 +315,7 @@ pub fn register_effects_spv_library() {
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -316,6 +332,7 @@ fn find_in_table(
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -323,7 +340,7 @@ pub fn lookup_builtin_spv_key(key: &str) -> Option<&'static [u32]> {
+     if !enabled() {
+         return None;
+     }
+-    #[cfg(any(target_os = "linux", target_os = "android", test))]
++    #[cfg(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "windows-vulkan"), test))]
+     if let Some(words) = find_in_table(FLAT_CORE_ARCHIVE, spv_table::FLAT_ENTRIES, key) {
+         return Some(words);
+     }
+@@ -345,6 +362,7 @@ pub fn lookup_builtin_spv_key(key: &str) -> Option<&'static [u32]> {
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -359,6 +377,7 @@ pub fn lookup_builtin_spv_by_hash(hash: &rune_core::blake3::Hash) -> Option<&'st
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -378,6 +397,7 @@ pub fn lookup_builtin_spv_by_hash_with_constants(
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -392,6 +412,7 @@ pub fn lookup_builtin_spv(wgsl: &str) -> Option<&'static [u32]> {
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -408,6 +429,7 @@ pub fn lookup_builtin_spv_with_constants(
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ ))]
+@@ -420,6 +442,7 @@ pub fn spv_misses() -> usize {
+ #[cfg(not(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ )))]
+@@ -441,6 +464,7 @@ mod stub {
+ #[cfg(not(any(
+     target_os = "linux",
+     target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
+     test,
+     feature = "test-shader-archives",
+ )))]
+diff --git a/crates/rune-gpu/src/bundle.rs b/crates/rune-gpu/src/bundle.rs
+index 020ede16e..336e34494 100644
+--- a/crates/rune-gpu/src/bundle.rs
++++ b/crates/rune-gpu/src/bundle.rs
+@@ -492,13 +492,21 @@ macro_rules! match_backend {
+         {
+             $m
+         }
+-        #[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
++        #[cfg(all(
++            target_os = "windows",
++            not(feature = "windows-vulkan"),
++            not(feature = "test-gpu-noop"),
++        ))]
+         {
+             $d
+         }
+         #[cfg(all(
+-            any(target_os = "linux", target_os = "android"),
+-            not(feature = "test-gpu-noop")
++            any(
++                target_os = "linux",
++                target_os = "android",
++                all(target_os = "windows", feature = "windows-vulkan"),
++            ),
++            not(feature = "test-gpu-noop"),
+         ))]
+         {
+             $v
+diff --git a/crates/rune-gpu/src/d3d11_interop_tests.rs b/crates/rune-gpu/src/d3d11_interop_tests.rs
+index f5c109b40..276e52f98 100644
+--- a/crates/rune-gpu/src/d3d11_interop_tests.rs
++++ b/crates/rune-gpu/src/d3d11_interop_tests.rs
+@@ -2,12 +2,15 @@
+ 
+ #[cfg(target_os = "windows")]
+ mod win32 {
++    #[cfg(not(feature = "windows-vulkan"))]
+     use crate::win_com::DXGI_FORMAT_B8G8R8A8_UNORM;
+ 
++    #[cfg(not(feature = "windows-vulkan"))]
+     use super::super::{
+         create_d3d11_device_for_luid, create_shared_fence, create_shared_render_target,
+-        d3d12_device_luid, load_system_dll,
++        d3d12_device_luid,
+     };
++    use super::super::load_system_dll;
+ 
+     #[test]
+     fn load_system_dll_rejects_paths_and_caches_d3d11() {
+@@ -21,6 +24,7 @@ mod win32 {
+         assert_eq!(first, upper);
+     }
+ 
++    #[cfg(not(feature = "windows-vulkan"))]
+     #[test]
+     fn shared_fence_and_render_target_round_trip_on_adapter() {
+         let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+diff --git a/crates/rune-gpu/src/dx12/exports/mod.rs b/crates/rune-gpu/src/dx12/exports/mod.rs
+index a4f608829..d5155c2b7 100644
+--- a/crates/rune-gpu/src/dx12/exports/mod.rs
++++ b/crates/rune-gpu/src/dx12/exports/mod.rs
+@@ -280,6 +280,9 @@ impl Adapter {
+     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
+         self.0.get_presentation_timestamp()
+     }
++    #[must_use] pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) {
++        (0, 0, [0u8; 16])
++    }
+ 
+     pub fn request_device(
+         &self,
+diff --git a/crates/rune-gpu/src/dx12_compiler_tests.rs b/crates/rune-gpu/src/dx12_compiler_tests.rs
+index 98c6188ad..5c14cdaac 100644
+--- a/crates/rune-gpu/src/dx12_compiler_tests.rs
++++ b/crates/rune-gpu/src/dx12_compiler_tests.rs
+@@ -312,7 +312,7 @@ fn record_and_flush_fxc_fallback_latches_and_emits_diagnostic_once() {
+ }
+ 
+ 
+-#[cfg(target_os = "windows")]
++#[cfg(all(target_os = "windows", not(feature = "windows-vulkan")))]
+ #[test]
+ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
+     #[cfg(feature = "test-gpu-noop")]
+diff --git a/crates/rune-gpu/src/facade_parity_tests.rs b/crates/rune-gpu/src/facade_parity_tests.rs
+index 8b27ffd21..fa198f78d 100644
+--- a/crates/rune-gpu/src/facade_parity_tests.rs
++++ b/crates/rune-gpu/src/facade_parity_tests.rs
+@@ -153,7 +153,11 @@ facade_parity_suite!(noop_parity, crate::noop::exports, {
+     crate::noop::exports::Instance::new(desc)
+ });
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
++))]
+ facade_parity_suite!(
+     vulkan_parity,
+     crate::vulkan::exports,
+diff --git a/crates/rune-gpu/src/lib.rs b/crates/rune-gpu/src/lib.rs
+index bbef4cfde..481c87eea 100644
+--- a/crates/rune-gpu/src/lib.rs
++++ b/crates/rune-gpu/src/lib.rs
+@@ -18,7 +18,7 @@ pub mod configure;
+ #[doc(hidden)]
+ pub mod d3d11_interop;
+ pub mod direct;
+-#[cfg(target_os = "windows")]
++#[cfg(all(target_os = "windows", any(test, not(feature = "windows-vulkan"))))]
+ pub mod dx12;
+ #[cfg(target_os = "windows")]
+ #[doc(hidden)]
+@@ -35,7 +35,7 @@ mod features;
+ pub mod health;
+ #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+ mod indirect;
+-#[cfg(any(test, target_os = "windows", all(target_vendor = "apple", feature = "metal-backend")))]
++#[cfg(any(test, all(target_os = "windows", not(feature = "windows-vulkan")), all(target_vendor = "apple", feature = "metal-backend")))]
+ mod lazy_init;
+ pub mod limits;
+ pub mod memory;
+@@ -92,9 +92,17 @@ pub mod noop;
+ ))]
+ mod noop_interop;
+ pub mod types;
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
++))]
+ pub mod vulkan;
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
++))]
+ #[doc(hidden)]
+ pub use crate::vulkan::vk_ffi as vk;
+ #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+@@ -132,13 +140,27 @@ pub type RequestAdapterOptions<'a, 'b> = types::RequestAdapterOptions<&'a Surfac
+ pub use metal::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
+ #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
+ pub use metal::exports::*;
+-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
++#[cfg(all(target_os = "windows", not(feature = "windows-vulkan"), not(feature = "test-gpu-noop")))]
+ pub use dx12::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
+-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
++#[cfg(all(target_os = "windows", not(feature = "windows-vulkan"), not(feature = "test-gpu-noop")))]
+ pub use dx12::exports::*;
+-#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
++#[cfg(all(
++    any(
++        target_os = "linux",
++        target_os = "android",
++        all(target_os = "windows", feature = "windows-vulkan"),
++    ),
++    not(feature = "test-gpu-noop"),
++))]
+ pub use vulkan::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
+-#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
++#[cfg(all(
++    any(
++        target_os = "linux",
++        target_os = "android",
++        all(target_os = "windows", feature = "windows-vulkan"),
++    ),
++    not(feature = "test-gpu-noop"),
++))]
+ pub use vulkan::exports::*;
+ #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+ pub use webgpu::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
+@@ -189,9 +211,13 @@ pub fn register_builtin_metal_library(
+ /// (where macOS already keeps `uber*_native.metallib` separate from `builtin_native.metallib`).
+ #[inline]
+ pub fn register_uber_shader_library() {
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(target_os = "windows", not(feature = "windows-vulkan")))]
+     builtin_dxbc::register_uber_dxbc_library();
+-    #[cfg(any(target_os = "linux", target_os = "android"))]
++    #[cfg(any(
++        target_os = "linux",
++        target_os = "android",
++        all(target_os = "windows", feature = "windows-vulkan"),
++    ))]
+     builtin_spv::register_uber_spv_library();
+ }
+ 
+@@ -207,9 +233,13 @@ pub fn register_uber_shader_library() {
+ pub fn register_effects_metallib() {
+     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+     metal::register_effects_metallib();
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(target_os = "windows", not(feature = "windows-vulkan")))]
+     builtin_dxbc::register_effects_dxbc_library();
+-    #[cfg(any(target_os = "linux", target_os = "android"))]
++    #[cfg(any(
++        target_os = "linux",
++        target_os = "android",
++        all(target_os = "windows", feature = "windows-vulkan"),
++    ))]
+     builtin_spv::register_effects_spv_library();
+ }
+ 
+@@ -246,7 +276,7 @@ pub fn register_wgsl_compiler() {
+         let _installed = wgsl_hooks_tests::install_test_wgsl_hooks();
+     }
+     register_metal_wgsl_compiler();
+-    #[cfg(all(target_os = "windows", feature = "wgsl-compiler"))]
++    #[cfg(all(target_os = "windows", not(feature = "windows-vulkan"), feature = "wgsl-compiler"))]
+     if wgsl_hooks::get().is_some() {
+         let _installed = dx12::shader::install_hook_bridge();
+     }
+diff --git a/crates/rune-gpu/src/noop_interop.rs b/crates/rune-gpu/src/noop_interop.rs
+index 48897feec..0e3c08966 100644
+--- a/crates/rune-gpu/src/noop_interop.rs
++++ b/crates/rune-gpu/src/noop_interop.rs
+@@ -6,7 +6,11 @@
+ 
+ 
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
++))]
+ mod vulkan_stubs {
+     use crate::vulkan::vk_ffi as vk;
+ 
+@@ -128,6 +132,8 @@ mod dx12_stubs {
+ 
+     impl NoopAdapter {
+         #[must_use] pub const fn luid(&self) -> LUID { LUID { LowPart: 0, HighPart: 0 } }
++        #[cfg(not(feature = "windows-vulkan"))]
++        #[must_use] pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) { (0, 0, [0u8; 16]) }
+     }
+ 
+     impl NoopDevice {
+@@ -186,6 +192,7 @@ mod dx12_stubs {
+     }
+ 
+     impl NoopTexture {
++        #[cfg(any(test, not(feature = "windows-vulkan")))]
+         #[must_use]
+         pub const fn raw_dx12(&self) -> Option<&crate::dx12::upload::Dx12Texture> {
+             None
+diff --git a/crates/rune-gpu/src/pick_tests.rs b/crates/rune-gpu/src/pick_tests.rs
+index d89956299..ef728cf31 100644
+--- a/crates/rune-gpu/src/pick_tests.rs
++++ b/crates/rune-gpu/src/pick_tests.rs
+@@ -619,7 +619,7 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
+     assert!(seen.lock().unwrap().is_empty(), "quiet helpers must not invoke diagnostic hooks");
+ }
+ 
+-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
++#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop"), not(feature = "windows-vulkan")))]
+ #[test]
+ #[allow(unsafe_code)]
+ fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
+diff --git a/crates/rune-gpu/src/retire.rs b/crates/rune-gpu/src/retire.rs
+index 592dd7ec9..4be4a67da 100644
+--- a/crates/rune-gpu/src/retire.rs
++++ b/crates/rune-gpu/src/retire.rs
+@@ -31,7 +31,11 @@ pub(crate) struct CallbackRetireTracker {
+ 
+ /// Runs pre-sorted `(serial, batch)` items in order, advancing `guard` to the next serial as
+ /// each finishes and dropping `guard` once the final batch containing a callback completes.
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    all(target_os = "windows", feature = "windows-vulkan"),
++))]
+ pub(crate) fn run_sorted_batches<T>(
+     mut guard: Option<CallbackRetireGuard<'_>>,
+     batches: Vec<(u64, T)>,
+@@ -137,13 +141,13 @@ fn has_acyclic_blocker(state: &RetireState, me: ThreadId, target_serial: u64) ->
+ 
+ impl CallbackRetireTracker {
+     /// Returns `true` when any callback batch is currently executing on any thread.
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(target_os = "windows", any(test, not(feature = "windows-vulkan"))))]
+     pub(crate) fn has_any_active(&self) -> bool {
+         !self.state.lock().unwrap_or_else(|e| e.into_inner()).active.is_empty()
+     }
+ 
+     /// Returns `true` when the calling thread currently owns an active callback batch.
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(target_os = "windows", any(test, not(feature = "windows-vulkan"))))]
+     pub(crate) fn has_active_on_current_thread(&self) -> bool {
+         let me = std::thread::current().id();
+         self.state
+@@ -155,7 +159,7 @@ impl CallbackRetireTracker {
+     }
+ 
+     /// Returns `true` when any executing callback batch still has `min_serial <= target_serial`.
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(target_os = "windows", any(test, not(feature = "windows-vulkan"))))]
+     pub(crate) fn has_active_le(&self, target_serial: u64) -> bool {
+         self.state
+             .lock()
+diff --git a/crates/rune-gpu/src/vulkan/exports/mod.rs b/crates/rune-gpu/src/vulkan/exports/mod.rs
+index c12601b9d..04483b604 100644
+--- a/crates/rune-gpu/src/vulkan/exports/mod.rs
++++ b/crates/rune-gpu/src/vulkan/exports/mod.rs
+@@ -192,7 +192,12 @@ impl Instance {
+         let SurfaceTargetUnsafe::RawHandle {
+             raw_display_handle,
+             raw_window_handle,
+-        } = target;
++        } = target
++        else {
++            return Err(CreateSurfaceError::from_message(
++                "Vulkan backend requires a raw window handle surface target",
++            ));
++        };
+         // SAFETY: caller upholds raw handle validity and lifetime.
+         let raw = unsafe { inst.create_surface(raw_display_handle, raw_window_handle) }?;
+         Ok(Surface::new(raw, None))
+@@ -761,6 +766,84 @@ impl Device {
+ const INLINE_BIND_GROUP_ENTRIES: usize = 12;
+ const INLINE_PIPELINE_LAYOUTS: usize = 8;
+ 
++#[cfg(target_os = "windows")]
++mod dx12_compat_stubs {
++    use rune_win32::Win32::Foundation::{HANDLE, LUID, RECT};
++    use crate::types::Label;
++    use crate::win_com::{
++        D3D12_RESOURCE_STATES, DXGI_FRAME_STATISTICS, ID3D12Device, ID3D12Fence, ID3D12Resource,
++        IDXGIAdapter1, IDXGIFactory4, IDXGISwapChain3,
++    };
++
++    use super::{Adapter, Device, Instance, Queue, ShaderModule, Surface, Texture, TextureDescriptor};
++
++    impl Instance {
++        #[must_use] pub const fn is_current(&self) -> bool { true }
++        #[must_use] pub const fn raw_factory(&self) -> Option<&IDXGIFactory4> { None }
++        #[must_use] pub fn expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Option<Adapter> { None }
++    }
++
++    impl Adapter {
++        #[must_use] pub const fn luid(&self) -> LUID { LUID { LowPart: 0, HighPart: 0 } }
++    }
++
++    impl Device {
++        #[must_use] pub const fn try_raw_d3d12_device(&self) -> Option<&ID3D12Device> { None }
++        #[must_use] pub const fn try_adapter_luid(&self) -> Option<LUID> { None }
++
++        #[must_use]
++        pub fn texture_from_d3d12(
++            &self,
++            _resource: ID3D12Resource,
++            desc: &TextureDescriptor<'_>,
++            _initial_state: D3D12_RESOURCE_STATES,
++        ) -> Texture {
++            self.create_texture(desc)
++        }
++
++        #[must_use]
++        pub fn texture_from_d3d12_plane(
++            &self,
++            _resource: ID3D12Resource,
++            desc: &TextureDescriptor<'_>,
++            _initial_state: D3D12_RESOURCE_STATES,
++            _plane_slice: u32,
++        ) -> Texture {
++            self.create_texture(desc)
++        }
++
++        #[must_use]
++        pub fn create_shader_dxbc(&self, _label: Label<'_>, _bytecode: &[u8]) -> ShaderModule {
++            ShaderModule { raw: None, wgsl_source: None }
++        }
++    }
++
++    impl Queue {
++        pub fn wait_d3d12_fence(&self, _fence: &ID3D12Fence, _value: u64) -> Result<(), String> {
++            Err("Vulkan queue does not support D3D12 fences".into())
++        }
++
++        pub fn signal_d3d12_fence(&self, _fence: &ID3D12Fence, _value: u64) -> Result<(), String> {
++            Err("Vulkan queue does not support D3D12 fences".into())
++        }
++    }
++
++    impl Surface<'_> {
++        #[must_use] pub const fn buffer_count(&self) -> Option<u32> { None }
++        #[must_use] pub const fn waitable_handle(&self) -> Option<HANDLE> { None }
++        #[must_use] pub const fn swap_chain(&self) -> Option<IDXGISwapChain3> { None }
++        #[must_use] pub const fn last_present_count(&self) -> Option<u32> { None }
++        #[must_use] pub const fn frame_statistics(&self) -> Option<DXGI_FRAME_STATISTICS> { None }
++        pub fn set_present_rects(&self, _rects: &[RECT]) {}
++        pub fn set_prefer_flip_discard(&self, _prefer: bool) {}
++        #[must_use] pub const fn take_present_count_untracked(&self) -> bool { false }
++    }
++
++    impl Texture {
++        #[must_use] pub const fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool { false }
++    }
++}
++
+ #[cfg(test)]
+ mod parity_tests;
+ #[cfg(test)]
+diff --git a/crates/rune-gpu/src/vulkan/exports/surface.rs b/crates/rune-gpu/src/vulkan/exports/surface.rs
+index 5335715c9..6ab62f5f4 100644
+--- a/crates/rune-gpu/src/vulkan/exports/surface.rs
++++ b/crates/rune-gpu/src/vulkan/exports/surface.rs
+@@ -614,6 +614,7 @@ impl<'window> Surface<'window> {
+         self.with_raw(VulkanSurface::presents_rects).unwrap_or(false)
+     }
+ 
++    #[cfg(not(target_os = "windows"))]
+     pub fn set_present_rects(&self, rects: &[[i32; 4]]) {
+         self.with_raw(|s| s.set_present_rects(rects));
+     }
+diff --git a/crates/rune-gpu/src/vulkan/instance.rs b/crates/rune-gpu/src/vulkan/instance.rs
+index 1cabf074d..2cefe0bf5 100644
+--- a/crates/rune-gpu/src/vulkan/instance.rs
++++ b/crates/rune-gpu/src/vulkan/instance.rs
+@@ -395,6 +395,10 @@ pub(crate) fn filter_desired_instance_extensions(
+     {
+         desired.push(vk::KHR_ANDROID_SURFACE_NAME);
+     }
++    #[cfg(target_os = "windows")]
++    {
++        desired.push(vk::KHR_WIN32_SURFACE_NAME);
++    }
+     if flags.intersects(InstanceFlags::DEBUG | InstanceFlags::VALIDATION) {
+         desired.push(vk::EXT_DEBUG_UTILS_NAME);
+     }
+diff --git a/crates/rune-gpu/src/vulkan/surface.rs b/crates/rune-gpu/src/vulkan/surface.rs
+index fc912ac16..5197fb5b7 100644
+--- a/crates/rune-gpu/src/vulkan/surface.rs
++++ b/crates/rune-gpu/src/vulkan/surface.rs
+@@ -225,6 +225,44 @@ impl VulkanInstance {
+                     ))
+                 })?
+             }
++            #[cfg(target_os = "windows")]
++            (_, RawWindowHandle::Win32(w)) => {
++                if !self.supports_extension(vk::KHR_WIN32_SURFACE_NAME) {
++                    return Err(CreateSurfaceError::from_message(
++                        "VK_KHR_win32_surface is not supported by the Vulkan driver",
++                    ));
++                }
++                let hinstance = match w.hinstance {
++                    Some(h) => h.get() as *mut core::ffi::c_void,
++                    // `Win32WindowHandle::new(hwnd)` leaves `hinstance` as `None`; Vulkan spec
++                    // `VUID-VkWin32SurfaceCreateInfoKHR-hinstance-01307` requires a valid HINSTANCE.
++                    None => {
++                        // SAFETY: `GetModuleHandleW(NULL)` returns the current process's HINSTANCE.
++                        unsafe {
++                            rune_win32::Win32::System::LibraryLoader::GetModuleHandleW(
++                                core::ptr::null(),
++                            )
++                        }
++                    }
++                };
++                if hinstance.is_null() {
++                    return Err(CreateSurfaceError::from_message(
++                        "Win32 window handle has null HINSTANCE",
++                    ));
++                }
++                let info = vk::Win32SurfaceCreateInfoKHR {
++                    hinstance,
++                    hwnd: w.hwnd.get() as *mut core::ffi::c_void,
++                    ..Default::default()
++                };
++                // SAFETY: caller guarantees `hwnd` is a valid live Win32 window and `hinstance`
++                // is non-null.
++                unsafe { self.shared.raw.create_win32_surface(&info) }.map_err(|e| {
++                    CreateSurfaceError::from_message(format!(
++                        "vkCreateWin32SurfaceKHR failed: {e:?}"
++                    ))
++                })?
++            }
+             _ => {
+                 return Err(CreateSurfaceError::from_message(
+                     "unsupported or mismatched display/window handle pair for Vulkan surface",
+diff --git a/crates/rune-host/src/render/device.rs b/crates/rune-host/src/render/device.rs
+index aafa9f7ed..99909edaf 100644
+--- a/crates/rune-host/src/render/device.rs
++++ b/crates/rune-host/src/render/device.rs
+@@ -189,9 +189,13 @@ impl Gpu {
+     }
+ 
+     /// Active DX12 swap-chain presentation system on Windows: DirectComposition (`DxgiFromVisual`)
+-    /// by default, overridden explicitly by `WGPU_DX12_PRESENTATION_SYSTEM` (`visual` or `hwnd`).
++    /// by default, overridden explicitly by `WGPU_DX12_PRESENTATION_SYSTEM` (`visual` or `hwnd`),
++    /// or forced to plain `DxgiFromHwnd` when Rune's Windows Vulkan backend is active.
+     #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+     #[doc(hidden)] pub fn dx12_swapchain_kind() -> rune_gpu::Dx12SwapchainKind {
++        if rune_gpu::backend::active_wgpu_backends().contains(rune_gpu::Backends::VULKAN) {
++            return rune_gpu::Dx12SwapchainKind::DxgiFromHwnd;
++        }
+         rune_gpu::Dx12SwapchainKind::DxgiFromVisual.with_env()
+     }
+ 
+@@ -572,6 +576,9 @@ impl Gpu {
+         }
+         #[cfg(target_os = "windows")]
+         {
++            if backends.contains(rune_gpu::Backends::VULKAN) {
++                return (rune_gpu::Instance::new(Self::instance_descriptor(backends, false)), false);
++            }
+             let instance = crate::gpu::dx12_compiler::create_with_fxc_fallback(
+                 Self::dx12_compiler(),
+                 |compiler| {
+diff --git a/crates/rune-host/src/window/win32/handover/host.rs b/crates/rune-host/src/window/win32/handover/host.rs
+index 5bbd2295c..905aca322 100644
+--- a/crates/rune-host/src/window/win32/handover/host.rs
++++ b/crates/rune-host/src/window/win32/handover/host.rs
+@@ -300,7 +300,9 @@ impl Host {
+         self.frame_presented.reset();
+         // D3D12's idle-priority threads compile the first frame's shaders: on a busy machine they
+         // would hold the hand-over frame off.
+-        crate::platform::win32::unidle_d3d_threads_soon();
++        if gpu.backend() == rune_gpu::Backend::Dx12 {
++            crate::platform::win32::unidle_d3d_threads_soon();
++        }
+         w.surface = Some(surface);
+         w.config = config;
+         w.surface_ok = true;
+diff --git a/crates/rune-render-core/src/pipelines/vulkan_cache/fingerprint.rs b/crates/rune-render-core/src/pipelines/vulkan_cache/fingerprint.rs
+index 25375b123..885d8acf9 100644
+--- a/crates/rune-render-core/src/pipelines/vulkan_cache/fingerprint.rs
++++ b/crates/rune-render-core/src/pipelines/vulkan_cache/fingerprint.rs
+@@ -170,15 +170,17 @@ pub(super) fn current_shader_fingerprint_for_tier(tier: VulkanCacheTier) -> &'st
+     }
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+ pub(super) fn backend_device_props(adapter: &rune_gpu::Adapter) -> (u32, u32, [u8; 16]) {
++    // Returns real `(vendor_id, device_id, pipeline_cache_uuid)` on Vulkan (Linux/Android and
++    // Windows `windows-vulkan`) and `(0, 0, [0; 16])` on DX12 (where `RUNEDXC1` headers key on
++    // DXGI adapter/driver identity).
+     adapter.pipeline_cache_props()
+ }
+ 
+-#[cfg(any(target_os = "macos", target_os = "windows"))]
++#[cfg(target_os = "macos")]
+ pub(super) fn backend_device_props(_adapter: &rune_gpu::Adapter) -> (u32, u32, [u8; 16]) {
+-    // Native Metal (`RUNEMPC1`) and DX12 (`RUNEDXC1`) cache headers additionally key payloads on
+-    // GPU and OS/driver identity (`vendor_id`, `device_id`, `sub_sys_id`, `revision`, driver
+-    // version, and adapter description on DX12).
++    // Native Metal (`RUNEMPC1`) cache headers additionally key payloads on GPU and OS/driver
++    // identity.
+     (0, 0, [0u8; 16])
+ }
+diff --git a/crates/rune-render-core/src/pipelines/vulkan_cache/runtime.rs b/crates/rune-render-core/src/pipelines/vulkan_cache/runtime.rs
+index 46b55e1d5..b5edfdc4e 100644
+--- a/crates/rune-render-core/src/pipelines/vulkan_cache/runtime.rs
++++ b/crates/rune-render-core/src/pipelines/vulkan_cache/runtime.rs
+@@ -24,8 +24,10 @@ use super::fingerprint::{
+ use super::sync_cache_payload_with_prefix;
+ 
+ #[cfg(not(target_os = "macos"))]
+-const fn tier_file_prefix(tier: VulkanCacheTier) -> &'static str {
+-    if cfg!(target_os = "windows") {
++fn tier_file_prefix(tier: VulkanCacheTier) -> &'static str {
++    if cfg!(target_os = "windows")
++        && !rune_gpu::backend::active_wgpu_backends().contains(rune_gpu::Backends::VULKAN)
++    {
+         match tier {
+             VulkanCacheTier::Uber => super::DX12_UBER_FILE_PREFIX,
+             VulkanCacheTier::Auxiliary => super::DX12_FILE_PREFIX,
+@@ -461,7 +463,15 @@ impl DeviceDiskCache {
+             return None;
+         }
+         let info = adapter.get_info();
+-        let expected_backend = if cfg!(target_os = "macos") { rune_gpu::Backend::Metal } else if cfg!(target_os = "windows") { rune_gpu::Backend::Dx12 } else { rune_gpu::Backend::Vulkan };
++        let expected_backend = if cfg!(target_os = "macos") {
++            rune_gpu::Backend::Metal
++        } else if cfg!(target_os = "windows")
++            && !rune_gpu::backend::active_wgpu_backends().contains(rune_gpu::Backends::VULKAN)
++        {
++            rune_gpu::Backend::Dx12
++        } else {
++            rune_gpu::Backend::Vulkan
++        };
+         if info.backend != expected_backend || !device.features().contains(rune_gpu::Features::PIPELINE_CACHE) {
+             return None;
+         }
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/build.rs b/crates/rune-runtime-paint/src/runtime/paint/build.rs
+index 51dd0e63b..4e5e7757e 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/build.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/build.rs
+@@ -38,7 +38,10 @@ impl PaintBuildCoreExt for RuntimeCore {
+         let (_paint_time, _blend) = (crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint), crate::theme::scope(self.paint.srgb_blend));
+         self.motion.landed.flush_pending();
+         let s = self.env.scale;
+-        if spatial::spatial_nodes_enabled() && !self.paint.is_masked_snapshot_pass() {
++        if spatial::spatial_nodes_enabled()
++            && !self.host.renderer_kind.is_cpu()
++            && !self.paint.is_masked_snapshot_pass()
++        {
+             let prev_hit = self.tree.hit_geom_gen;
+             if self.try_spatial_pure_scroll(s) {
+                 return self.finish_spatial_pure_scroll_interaction(self.tree.hit_geom_gen != prev_hit);
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/build/spatial_scope.rs b/crates/rune-runtime-paint/src/runtime/paint/build/spatial_scope.rs
+index 86fca849f..1fbb21205 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/build/spatial_scope.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/build/spatial_scope.rs
+@@ -60,7 +60,7 @@ const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
+     #[inline]
+     fn begin_spatial_frame(&mut self, retry: bool, vp: [f32; 4]) {
+-        if !spatial::spatial_nodes_enabled() {
++        if !spatial::spatial_nodes_enabled() || self.host.renderer_kind.is_cpu() {
+             if !self.paint.spatial.is_empty() || self.paint.spatial.prev_had_spatial {
+                 self.paint.spatial.clear();
+                 self.paint.keep.or_insert().off_once = true;
+diff --git a/crates/rune-vk-ffi/Cargo.toml b/crates/rune-vk-ffi/Cargo.toml
+index 5c2d75f02..65d41d498 100644
+--- a/crates/rune-vk-ffi/Cargo.toml
++++ b/crates/rune-vk-ffi/Cargo.toml
+@@ -3,10 +3,13 @@ name = "rune-vk-ffi"
+ version = "0.0.1"
+ edition.workspace = true
+ license.workspace = true
+-description = "Minimal first-party Vulkan 1.0-1.3 and extension FFI bindings over dlopen/dlsym for Linux and Android."
++description = "Minimal first-party Vulkan 1.0-1.3 and extension FFI bindings over dlopen/dlsym (Linux/Android) and LoadLibraryExW/GetProcAddress (Windows)."
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+ libc = { workspace = true }
+ 
++[target.'cfg(target_os = "windows")'.dependencies]
++rune-win32 = { workspace = true }
++
+ [lints]
+ workspace = true
+diff --git a/crates/rune-vk-ffi/src/lib.rs b/crates/rune-vk-ffi/src/lib.rs
+index 17750c4e7..4d8a3aaf6 100644
+--- a/crates/rune-vk-ffi/src/lib.rs
++++ b/crates/rune-vk-ffi/src/lib.rs
+@@ -1,11 +1,12 @@
+-//! Minimal first-party Vulkan 1.0–1.3 and extension FFI replacing `ash` for Linux and Android.
++//! Minimal first-party Vulkan 1.0–1.3 and extension FFI replacing `ash` for Linux, Android,
++//! and Windows (`windows-vulkan`).
+ //!
+ //! On other targets this crate compiles to an empty `#![no_std]` crate with zero dependencies.
+ 
+-#![cfg_attr(not(any(target_os = "linux", target_os = "android")), no_std)]
++#![cfg_attr(not(any(target_os = "linux", target_os = "android", target_os = "windows")), no_std)]
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+ mod vk_ffi;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+ pub use vk_ffi::*;
+diff --git a/crates/rune-vk-ffi/src/vk_ffi/enums.rs b/crates/rune-vk-ffi/src/vk_ffi/enums.rs
+index 7814fd2bd..036a2cad4 100644
+--- a/crates/rune-vk-ffi/src/vk_ffi/enums.rs
++++ b/crates/rune-vk-ffi/src/vk_ffi/enums.rs
+@@ -94,8 +94,8 @@ define_enum!(StructureType {
+     SEMAPHORE_TYPE_CREATE_INFO = 1_000_207_002, SEMAPHORE_WAIT_INFO = 1_000_207_004,
+     SHADER_MODULE_CREATE_INFO = 16, SUBMIT_INFO = 4, SWAPCHAIN_CREATE_INFO_KHR = 1_000_001_000,
+     TIMELINE_SEMAPHORE_SUBMIT_INFO = 1_000_207_003, WAYLAND_SURFACE_CREATE_INFO_KHR = 1_000_006_000,
+-    WRITE_DESCRIPTOR_SET = 35, XCB_SURFACE_CREATE_INFO_KHR = 1_000_005_000,
+-    XLIB_SURFACE_CREATE_INFO_KHR = 1_000_004_000,
++    WIN32_SURFACE_CREATE_INFO_KHR = 1_000_009_000, WRITE_DESCRIPTOR_SET = 35,
++    XCB_SURFACE_CREATE_INFO_KHR = 1_000_005_000, XLIB_SURFACE_CREATE_INFO_KHR = 1_000_004_000,
+ });
+ 
+ define_enum!(Format {
+diff --git a/crates/rune-vk-ffi/src/vk_ffi/loader.rs b/crates/rune-vk-ffi/src/vk_ffi/loader.rs
+index c5ff531c8..068739196 100644
+--- a/crates/rune-vk-ffi/src/vk_ffi/loader.rs
++++ b/crates/rune-vk-ffi/src/vk_ffi/loader.rs
+@@ -5,10 +5,14 @@
+ 
+ #![allow(unsafe_code, non_camel_case_types, clippy::missing_safety_doc)]
+ 
+-use core::ffi::{CStr, c_char, c_int, c_void};
++use core::ffi::{CStr, c_char, c_void};
++#[cfg(not(target_os = "windows"))]
++use core::ffi::c_int;
+ use core::mem::{self, MaybeUninit};
+ use core::ptr::{self, NonNull};
++#[cfg(not(target_os = "windows"))]
+ use std::ffi::CString;
++#[cfg(not(target_os = "windows"))]
+ use std::path::Path;
+ use std::sync::Arc;
+ 
+@@ -41,16 +45,19 @@ pub(crate) unsafe fn enumerate_vec<T: Clone + Default>(
+     }
+ }
+ 
+-/// Thin `libc::dlopen`/`dlsym`/`dlclose` wrapper replacing `libloading`.
++/// Thin dynamic library handle (`libc::dlopen`/`dlsym`/`dlclose` on Unix;
++/// `LoadLibraryExW`/`GetProcAddress`/`FreeLibrary` on Windows).
+ pub struct DynLib {
+     handle: NonNull<c_void>,
+ }
+ 
+-// SAFETY: POSIX `dlopen` handles are process-global and thread-safe for `dlsym`/`dlclose`.
++// SAFETY: OS shared-library handles (`dlopen` / `HMODULE`) are process-global and thread-safe for
++// symbol lookup and unloading.
+ unsafe impl Send for DynLib {}
+-// SAFETY: POSIX `dlopen` handles are safe to share across threads for concurrent `dlsym`.
++// SAFETY: OS shared-library handles are safe to share across threads for concurrent symbol lookup.
+ unsafe impl Sync for DynLib {}
+ 
++#[cfg(not(target_os = "windows"))]
+ impl DynLib {
+     /// Opens a shared library by NUL-terminated name/path with `flags`.
+     ///
+@@ -94,10 +101,65 @@ impl DynLib {
+     }
+ }
+ 
++#[cfg(target_os = "windows")]
++impl DynLib {
++    /// Loads a System32 DLL by UTF-16 NUL-terminated name using `LOAD_LIBRARY_SEARCH_SYSTEM32`
++    /// so CWD / `PATH` DLL hijacking is impossible.
++    ///
++    /// # Safety
++    /// Running the DLL's `DllMain` must be sound in this process.
++    #[must_use]
++    pub unsafe fn open_system_dll(wide_name: &[u16]) -> Option<Self> {
++        use rune_win32::Win32::System::LibraryLoader::{
++            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
++        };
++        debug_assert_eq!(wide_name.last().copied(), Some(0));
++        // SAFETY: `wide_name` is NUL-terminated UTF-16; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts
++        // lookup strictly to `%SystemRoot%\System32`.
++        let h = unsafe {
++            LoadLibraryExW(
++                wide_name.as_ptr(),
++                ptr::null_mut(),
++                LOAD_LIBRARY_SEARCH_SYSTEM32,
++            )
++        };
++        NonNull::new(h).map(|handle| Self { handle })
++    }
++
++    #[must_use]
++    #[cfg(test)]
++    pub(crate) fn open_self() -> Self {
++        const KERNEL32: &[u16] = &[
++            b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
++            b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
++        ];
++        // SAFETY: `kernel32.dll` is always mapped in Win32 processes; `LoadLibraryExW` increments
++        // its refcount symmetrically with `FreeLibrary` in `Drop`.
++        unsafe { Self::open_system_dll(KERNEL32) }.expect("LoadLibraryExW(kernel32.dll) failed")
++    }
++
++    /// Resolves symbol `name` inside this DLL.
++    ///
++    /// # Safety
++    /// Caller must cast the returned pointer only to the exact ABI signature of `name`.
++    pub unsafe fn sym(&self, name: &CStr) -> Option<*mut c_void> {
++        use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
++        // SAFETY: `self.handle` is a live `HMODULE` and `name` is NUL-terminated ASCII.
++        let p = unsafe { GetProcAddress(self.handle.as_ptr(), name.as_ptr().cast()) }?;
++        Some(p as *mut c_void)
++    }
++}
++
+ impl Drop for DynLib {
+     fn drop(&mut self) {
++        #[cfg(not(target_os = "windows"))]
+         // SAFETY: `self.handle` was returned by `libc::dlopen` and is closed exactly once.
+         unsafe { libc::dlclose(self.handle.as_ptr()) };
++        #[cfg(target_os = "windows")]
++        // SAFETY: `self.handle` was returned by `LoadLibraryExW` and is freed exactly once.
++        unsafe {
++            let _ = rune_win32::Win32::Foundation::FreeLibrary(self.handle.as_ptr());
++        }
+     }
+ }
+ 
+@@ -114,6 +176,8 @@ pub struct InstanceExtensions {
+     pub khr_xlib_surface: bool,
+     #[cfg(target_os = "android")]
+     pub khr_android_surface: bool,
++    #[cfg(target_os = "windows")]
++    pub khr_win32_surface: bool,
+ }
+ 
+ impl InstanceExtensions {
+@@ -131,6 +195,8 @@ impl InstanceExtensions {
+             khr_xlib_surface: has(KHR_XLIB_SURFACE_NAME),
+             #[cfg(target_os = "android")]
+             khr_android_surface: has(KHR_ANDROID_SURFACE_NAME),
++            #[cfg(target_os = "windows")]
++            khr_win32_surface: has(KHR_WIN32_SURFACE_NAME),
+         }
+     }
+ }
+@@ -243,20 +309,33 @@ pub struct Entry {
+ }
+ 
+ impl Entry {
+-    /// Dynamically loads `libvulkan.so.1` (falling back to `libvulkan.so`) and resolves the 4
+-    /// global bootstrap functions.
++    /// Dynamically loads the system Vulkan loader (`libvulkan.so.1` / `libvulkan.so` on Unix;
++    /// `System32\vulkan-1.dll` on Windows) and resolves the 4 global bootstrap functions.
+     ///
+     /// # Safety
+     /// Loading the system Vulkan loader shared library must be sound in this process.
+     pub unsafe fn load() -> core::result::Result<Self, String> {
+-        let flags = libc::RTLD_NOW | libc::RTLD_LOCAL;
+-        // SAFETY: standard system Vulkan loader library names.
+-        let lib = unsafe { DynLib::open(c"libvulkan.so.1", flags) }
+-            .or_else(|| {
+-                // SAFETY: fallback standard Vulkan loader library name.
+-                unsafe { DynLib::open(c"libvulkan.so", flags) }
+-            })
+-            .ok_or_else(|| "could not open libvulkan.so.1 or libvulkan.so".to_owned())?;
++        #[cfg(not(target_os = "windows"))]
++        let lib = {
++            let flags = libc::RTLD_NOW | libc::RTLD_LOCAL;
++            // SAFETY: standard system Vulkan loader library names.
++            unsafe { DynLib::open(c"libvulkan.so.1", flags) }
++                .or_else(|| {
++                    // SAFETY: fallback standard Vulkan loader library name.
++                    unsafe { DynLib::open(c"libvulkan.so", flags) }
++                })
++                .ok_or_else(|| "could not open libvulkan.so.1 or libvulkan.so".to_owned())?
++        };
++        #[cfg(target_os = "windows")]
++        let lib = {
++            const VULKAN_1_DLL: &[u16] = &[
++                b'v' as u16, b'u' as u16, b'l' as u16, b'k' as u16, b'a' as u16, b'n' as u16,
++                b'-' as u16, b'1' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
++            ];
++            // SAFETY: loads the system Vulkan loader strictly from `%SystemRoot%\System32`.
++            unsafe { DynLib::open_system_dll(VULKAN_1_DLL) }
++                .ok_or_else(|| "could not open System32\\vulkan-1.dll".to_owned())?
++        };
+         // SAFETY: `vkGetInstanceProcAddr` is the mandatory Vulkan bootstrap symbol.
+         let raw_gipa = unsafe { lib.sym(c"vkGetInstanceProcAddr") }
+             .ok_or_else(|| "missing vkGetInstanceProcAddr in libvulkan".to_owned())?;
+@@ -410,6 +489,10 @@ pub struct Instance {
+     create_android_surface_khr: Option<
+         unsafe extern "system" fn(InstanceHandle, *const AndroidSurfaceCreateInfoKHR, *const c_void, *mut SurfaceKHR) -> Result,
+     >,
++    #[cfg(target_os = "windows")]
++    create_win32_surface_khr: Option<
++        unsafe extern "system" fn(InstanceHandle, *const Win32SurfaceCreateInfoKHR, *const c_void, *mut SurfaceKHR) -> Result,
++    >,
+ }
+ 
+ impl Instance {
+@@ -454,6 +537,8 @@ impl Instance {
+             create_xlib_surface_khr: load_inst_opt!(gipa, h, surf && exts.khr_xlib_surface, c"vkCreateXlibSurfaceKHR", unsafe extern "system" fn(InstanceHandle, *const XlibSurfaceCreateInfoKHR, *const c_void, *mut SurfaceKHR) -> Result),
+             #[cfg(target_os = "android")]
+             create_android_surface_khr: load_inst_opt!(gipa, h, surf && exts.khr_android_surface, c"vkCreateAndroidSurfaceKHR", unsafe extern "system" fn(InstanceHandle, *const AndroidSurfaceCreateInfoKHR, *const c_void, *mut SurfaceKHR) -> Result),
++            #[cfg(target_os = "windows")]
++            create_win32_surface_khr: load_inst_opt!(gipa, h, surf && exts.khr_win32_surface, c"vkCreateWin32SurfaceKHR", unsafe extern "system" fn(InstanceHandle, *const Win32SurfaceCreateInfoKHR, *const c_void, *mut SurfaceKHR) -> Result),
+         })
+     }
+ 
+@@ -648,6 +733,15 @@ impl Instance {
+         vk_ok(unsafe { f(self.handle, info, ptr::null(), &mut s) })?;
+         Ok(s)
+     }
++
++    #[cfg(target_os = "windows")]
++    pub unsafe fn create_win32_surface(&self, info: &Win32SurfaceCreateInfoKHR) -> VkResult<SurfaceKHR> {
++        let Some(f) = self.create_win32_surface_khr else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
++        let mut s = SurfaceKHR::null();
++        // SAFETY: caller guarantees live Win32 `HINSTANCE` and `HWND` in `info`.
++        vk_ok(unsafe { f(self.handle, info, ptr::null(), &mut s) })?;
++        Ok(s)
++    }
+ }
+ 
+ pub(crate) use {load_dev_opt, load_dev_promoted, load_dev_req};
+diff --git a/crates/rune-vk-ffi/src/vk_ffi/mod.rs b/crates/rune-vk-ffi/src/vk_ffi/mod.rs
+index c837085c1..c328dfea5 100644
+--- a/crates/rune-vk-ffi/src/vk_ffi/mod.rs
++++ b/crates/rune-vk-ffi/src/vk_ffi/mod.rs
+@@ -49,12 +49,13 @@ pub const API_VERSION_1_1: u32 = make_api_version(0, 1, 1, 0);
+ pub const API_VERSION_1_2: u32 = make_api_version(0, 1, 2, 0);
+ pub const API_VERSION_1_3: u32 = make_api_version(0, 1, 3, 0);
+ 
+-// Instance extension names (9)
++// Instance extension names (10)
+ pub const KHR_SURFACE_NAME: &CStr = c"VK_KHR_surface";
+ pub const KHR_WAYLAND_SURFACE_NAME: &CStr = c"VK_KHR_wayland_surface";
+ pub const KHR_XCB_SURFACE_NAME: &CStr = c"VK_KHR_xcb_surface";
+ pub const KHR_XLIB_SURFACE_NAME: &CStr = c"VK_KHR_xlib_surface";
+ pub const KHR_ANDROID_SURFACE_NAME: &CStr = c"VK_KHR_android_surface";
++pub const KHR_WIN32_SURFACE_NAME: &CStr = c"VK_KHR_win32_surface";
+ pub const KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME: &CStr =
+     c"VK_KHR_get_physical_device_properties2";
+ pub const EXT_SWAPCHAIN_COLORSPACE_NAME: &CStr = c"VK_EXT_swapchain_colorspace";
+diff --git a/crates/rune-vk-ffi/src/vk_ffi/structs.rs b/crates/rune-vk-ffi/src/vk_ffi/structs.rs
+index 6d94f0830..65ff58e62 100644
+--- a/crates/rune-vk-ffi/src/vk_ffi/structs.rs
++++ b/crates/rune-vk-ffi/src/vk_ffi/structs.rs
+@@ -605,6 +605,9 @@ vk_in_struct!(XcbSurfaceCreateInfoKHR, XCB_SURFACE_CREATE_INFO_KHR, {
+ vk_in_struct!(XlibSurfaceCreateInfoKHR, XLIB_SURFACE_CREATE_INFO_KHR, {
+     flags: Flags, dpy: *mut c_void, window: core::ffi::c_ulong,
+ });
++vk_in_struct!(Win32SurfaceCreateInfoKHR, WIN32_SURFACE_CREATE_INFO_KHR, {
++    flags: Flags, hinstance: *mut c_void, hwnd: *mut c_void,
++});
+ vk_plain_struct!(SurfaceCapabilitiesKHR, {
+     min_image_count: u32, max_image_count: u32, current_extent: Extent2D, min_image_extent: Extent2D,
+     max_image_extent: Extent2D, max_image_array_layers: u32, supported_transforms: SurfaceTransformFlagsKHR,
+diff --git a/crates/rune-vk-ffi/src/vk_ffi/tests.rs b/crates/rune-vk-ffi/src/vk_ffi/tests.rs
+index 38e14647a..8b4907a05 100644
+--- a/crates/rune-vk-ffi/src/vk_ffi/tests.rs
++++ b/crates/rune-vk-ffi/src/vk_ffi/tests.rs
+@@ -393,3 +393,29 @@ fn transient_attachment_and_lazy_memory_flags_match_vulkan_spec() {
+         | MemoryPropertyFlags::HOST_CACHED;
+     assert!(!other_mem.intersects(MemoryPropertyFlags::LAZILY_ALLOCATED));
+ }
++
++#[test]
++fn win32_surface_create_info_abi_matches_vulkan_spec() {
++    assert_eq!(KHR_WIN32_SURFACE_NAME, c"VK_KHR_win32_surface");
++    assert_eq!(StructureType::WIN32_SURFACE_CREATE_INFO_KHR.as_raw(), 1_000_009_000);
++    let info = Win32SurfaceCreateInfoKHR::default();
++    assert_eq!(info.s_type, StructureType::WIN32_SURFACE_CREATE_INFO_KHR);
++    assert!(info.p_next.is_null());
++    assert_eq!(info.flags, 0);
++    assert!(info.hinstance.is_null());
++    assert!(info.hwnd.is_null());
++    #[cfg(target_pointer_width = "64")]
++    {
++        assert_eq!(size_of::<Win32SurfaceCreateInfoKHR>(), 40);
++        assert_eq!(offset_of!(Win32SurfaceCreateInfoKHR, flags), 16);
++        assert_eq!(offset_of!(Win32SurfaceCreateInfoKHR, hinstance), 24);
++        assert_eq!(offset_of!(Win32SurfaceCreateInfoKHR, hwnd), 32);
++    }
++    #[cfg(target_pointer_width = "32")]
++    {
++        assert_eq!(size_of::<Win32SurfaceCreateInfoKHR>(), 20);
++        assert_eq!(offset_of!(Win32SurfaceCreateInfoKHR, flags), 8);
++        assert_eq!(offset_of!(Win32SurfaceCreateInfoKHR, hinstance), 12);
++        assert_eq!(offset_of!(Win32SurfaceCreateInfoKHR, hwnd), 16);
++    }
++}
+diff --git a/crates/rune/Cargo.toml b/crates/rune/Cargo.toml
+index 2605c7c50..50a5228ff 100644
+--- a/crates/rune/Cargo.toml
++++ b/crates/rune/Cargo.toml
+@@ -465,6 +465,9 @@ direct-dx12 = ["rune-gpu/direct-dx12", "rune-render-core?/direct-dx12", "rune-re
+ # Linux and Android: opt-in direct Vulkan backend forwarder (`rune-gpu/direct-vulkan`,
+ # `rune-render/direct-vulkan`).
+ direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render-core?/direct-vulkan", "rune-render-fx?/direct-vulkan"]
++# Windows: opt-in direct native Vulkan backend (`VK_KHR_win32_surface` + precompiled SPIR-V 1.3),
++# replacing DX12/DirectComposition on Windows.
++windows-vulkan = ["rune-gpu/windows-vulkan"]
+ # Runtime WGSL compiler (`rune-wgsl`) for custom or unarchived shaders across DX12, Metal,
+ # and Vulkan. On by default (and implied by `metal-wgsl-compiler`); disable with
+ # `default-features = false` on lean builds backed strictly by precompiled shader archives.
+diff --git a/crates/rune/src/runtime/paint/rigid_glide_tests.rs b/crates/rune/src/runtime/paint/rigid_glide_tests.rs
+index 5c1acd821..aff5d0812 100644
+--- a/crates/rune/src/runtime/paint/rigid_glide_tests.rs
++++ b/crates/rune/src/runtime/paint/rigid_glide_tests.rs
+@@ -980,3 +980,85 @@ fn rigid_glide_hold_corr_keeps_resting_grid_phase_across_growth_travel() {
+     assert_eq!(gl3, [false, false]);
+     assert!(!g.easing(), "matching rest phase must not enter RIGID_SETTLE");
+ }
++
++#[test]
++fn cpu_renderer_disables_spatial_nodes_for_scroll_blit_and_gpu_handover_reenables() {
++    use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
++
++    fn view(_: &(), _: &mut Cx<()>) -> El {
++        col()
++            .key("scroll")
++            .size(320.0, 256.0)
++            .scroll(ScrollSpec { stick_bottom: false })
++            .children((0..32).map(|i| {
++                let alpha = if i == 2 { 0.85 } else { 0.45 };
++                let shade = 0.15 + (i as f32) * 0.02;
++                el().key(format!("r{i}"))
++                    .size(320.0, 28.0)
++                    .fill(Color { r: shade, g: 0.25, b: 0.35, a: alpha })
++                    .child(text("Scroll row").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
++            }))
++    }
++
++    rune_runtime::runtime::paint::spatial::with_spatial_nodes_enabled(true, || {
++        let scale = 1.25_f32;
++        let (w, h) = (400_u32, 320_u32);
++        let mut rt = Runtime::new((), view, (320.0, 256.0), Env::new(true, scale));
++        rt.set_renderer_kind(RendererKind::Cpu);
++        rt.set_system_reduced_motion(false);
++        rt.set_wheel_glide(true);
++        rt.set_wheel_curve(WheelCurve::FastStart);
++        rt.set_font_smoothing(FontSmoothing::Windfoil);
++        attach_text(&mut rt.text.atlas);
++
++        let mut painter = CpuPainter::new(1);
++        let mut buf = vec![0u8; (w * h * 4) as usize];
++        rt.frame(0.0);
++        assert!(
++            rt.spatial_nodes().is_empty(),
++            "CPU renderer must disable spatial_nodes even when RUNE_SPATIAL_NODES=1"
++        );
++        painter.fill_masks(&mut rt.text.atlas);
++        let rest_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
++            .spatial_nodes(rt.spatial_nodes());
++        painter.paint(&rest_scene, &mut Target::new(&mut buf, w, h)).expect("CPU resting frame");
++
++        rt.pointer_move(100.0, 100.0);
++        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 100.0).notch(true));
++        let mut scroll_blits = 0usize;
++        for _ in 0..40 {
++            let moving = rt.frame(1.0 / 120.0);
++            assert!(rt.spatial_nodes().is_empty(), "CPU scroll frame must keep spatial_nodes empty");
++            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
++                .spatial_nodes(rt.spatial_nodes());
++            let painted = painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU scroll frame");
++            if painted.scrolled.is_some() {
++                scroll_blits += 1;
++            }
++            assert_eq!(rt.paint_keep_mismatches(), 0);
++            if !moving {
++                break;
++            }
++        }
++        assert!(
++            scroll_blits >= 3,
++            "expected CpuPainter ScrollBlit with RUNE_SPATIAL_NODES=1 on RendererKind::Cpu, got {scroll_blits}"
++        );
++
++        // Hybrid handover to GPU re-enables spatial_nodes cleanly.
++        rt.set_renderer_kind(RendererKind::Gpu);
++        rt.frame(1.0 / 60.0);
++        assert!(
++            rt.spatial_nodes().len() > 1,
++            "GPU handover must re-enable spatial_nodes for scrollport, got len={}",
++            rt.spatial_nodes().len()
++        );
++        assert_eq!(rt.paint_keep_mismatches(), 0);
++
++        // Fallback back to CPU clears spatial_nodes cleanly without PaintKeep mismatches.
++        rt.set_renderer_kind(RendererKind::Cpu);
++        rt.frame(1.0 / 60.0);
++        assert!(rt.spatial_nodes().is_empty(), "GPU -> CPU fallback must clear spatial_nodes");
++        assert_eq!(rt.paint_keep_mismatches(), 0);
++    });
++}

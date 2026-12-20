@@ -26,9 +26,9 @@ use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, Placement,
     PrimaryNavItem, PrismButtonSize, PrismButtonVariant, PrismMenuItem, PrismSidebarSpec,
     PrismTitleBarSpec, ProxyHealthBadge, ResolvedLocale, SidebarMode, SidebarStatusSnapshot,
-    StatusTone, ToastTone, UiStrings, format_speed, prism_help_look, prism_pill_button,
-    prism_popover_menu, prism_sidebar, prism_title_bar, prism_top_icon_button,
-    prism_top_scroll_fade_for, prism_window_shell, status_badge, toast_banner,
+    StatusTone, ToastTone, UiStrings, prism_help_look, prism_pill_button, prism_popover_menu,
+    prism_sidebar, prism_title_bar, prism_top_icon_button, prism_top_scroll_fade_for,
+    prism_window_shell, status_badge, toast_banner,
 };
 use rune::{
     App, AppSpec, CloseResponse, ColorScheme, Cx, El, GpuBackend, Key, KeyEvent, PowerEvent,
@@ -139,8 +139,8 @@ fn view_sidebar(
         _ => s.mode_rule,
     };
 
-    let down_speed = format_speed(state.stats.downlink_rate.max(0) as u64);
-    let up_speed = format_speed(state.stats.uplink_rate.max(0) as u64);
+    let down_speed = state.live_stats.down_speed.get();
+    let up_speed = state.live_stats.up_speed.get();
 
     let spec = PrismSidebarSpec {
         active: state.page.primary_nav(),
@@ -159,8 +159,10 @@ fn view_sidebar(
             intake_label,
             mode_label,
             intake_tone,
-            down_speed: &down_speed,
-            up_speed: &up_speed,
+            down_speed: down_speed.as_ref(),
+            up_speed: up_speed.as_ref(),
+            down_speed_live: Some(&state.live_stats.down_speed),
+            up_speed_live: Some(&state.live_stats.up_speed),
             version_label: None,
         },
     };
@@ -870,6 +872,7 @@ fn main() {
     let mut spec = AppSpec::new("HacBox", (1120.0, 740.0), HacAppState::default, view_shell);
     spec.min_size = Some((540.0, 560.0));
 
+    let live_stats = init_state.live_stats.clone();
     let mut app = App::new(spec)
         .with_state(init_state)
         .cpu_first(renderer::launch_cpu_first())
@@ -966,7 +969,7 @@ fn main() {
     });
 
     handle.set_color_scheme(map_color_scheme("SYSTEM"));
-    let ctrl = RuntimeController::start(handle, bus, cmd_rx, services, launch);
+    let ctrl = RuntimeController::start(handle, bus, cmd_rx, services, launch, live_stats);
     let _ = RUNTIME_CTRL.set(Arc::clone(&ctrl));
 
     app.run();
@@ -1895,6 +1898,7 @@ mod tests {
             memory_bytes: 48 * 1024 * 1024,
             ..Default::default()
         };
+        st.live_stats.publish(&st.stats);
         st.egress_ip = Some(EgressIpInfo {
             ip: "203.0.113.42".into(),
             country_code: "JP".into(),
@@ -2427,6 +2431,8 @@ mod tests {
         out_path: Option<&std::path::Path>,
     ) -> Vec<u8> {
         let mut rt = Runtime::new(state, view_shell, size, Env::new(is_dark, 1.0));
+        rt.set_renderer_kind(RendererKind::Cpu);
+        rt.set_render_tier(Some(RenderTier::SoftwareCpu));
         rt.frame(0.0);
         if out_path.is_some() {
             // Allow background Windows CJK font fallback (Microsoft YaHei) to settle for QA PNGs.
@@ -3245,5 +3251,189 @@ mod tests {
         assert_eq!(rt.state.saved_renderer, renderer::RendererMode::Cpu);
         assert!(!rt.state.renderer_recovered_notice);
         assert!(rt.find("settings-renderer-recovered").is_none());
+    }
+
+    #[test]
+    fn track2_update_page_cpu_is_idle_quiet_and_dashboard_instances_bounded() {
+        use crate::app_state::DashboardStyle;
+        use hacbox_updater::{DesktopReleaseInfo, DesktopUpdatePhase};
+        use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+
+        let mut st = build_qa_showcase_state();
+        let mut notes = String::from("## What's New in v0.4.0\n\n");
+        for i in 1..=26 {
+            notes.push_str(&format!(
+                "- **Release item #{i:02}**: Faster pure-CPU rendering and scroll reuse.\n"
+            ));
+        }
+        st.update_state.phase = DesktopUpdatePhase::Idle;
+        st.update_state.has_update = true;
+        st.update_state.release = Some(DesktopReleaseInfo {
+            latest_tag: "v0.4.0".into(),
+            latest_version: "0.4.0".into(),
+            sing_box_version: "1.14.6".into(),
+            release_notes: notes,
+            html_url: "https://github.com/hacrubin/HacBox/releases/tag/v0.4.0".into(),
+            ..Default::default()
+        });
+        st.navigate(NavPage::Updates);
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.set_renderer_kind(RendererKind::Cpu);
+        rt.set_render_tier(Some(RenderTier::SoftwareCpu));
+        let mut painter = CpuPainter::new(2);
+        let mut buf = vec![0u8; 1280 * 800 * 4];
+
+        let paint_one =
+            |rt: &mut Runtime<HacAppState>, painter: &mut CpuPainter, buf: &mut [u8]| {
+                if rt.text.atlas.has_pending_fills() {
+                    let _ = painter.fill_masks(&mut rt.text.atlas);
+                }
+                let spatial = rt.spatial_nodes();
+                let mut scene = Scene::new(
+                    &rt.instances,
+                    &rt.text.atlas,
+                    &rt.images,
+                    (1280, 800),
+                    rt.clear_color(),
+                )
+                .lcd(rt.text.atlas.lcd)
+                .srgb_blend(rt.srgb_blend())
+                .fade_stops(rt.fade_stops())
+                .backdrop_filters(rt.backdrop_filters())
+                .effect_backdrops(rt.effect_backdrops())
+                .font_smoothing(rt.font_smoothing());
+                if !spatial.is_empty() {
+                    scene = scene.spatial_nodes(spatial);
+                }
+                painter
+                    .paint(&scene, &mut Target::new(buf, 1280, 800))
+                    .expect("UpdatePage CPU must have 0 NeedsGpu")
+            };
+
+        // Initial render + settle any mount transitions.
+        rt.frame(0.0);
+        let _ = paint_one(&mut rt, &mut painter, &mut buf);
+        for _ in 0..8 {
+            rt.frame(1.0 / 24.0);
+            let _ = paint_one(&mut rt, &mut painter, &mut buf);
+        }
+        assert!(
+            rt.find("updates-cpu-hero-backdrop").is_some(),
+            "CPU UpdatePage must host static hero wash inside scroll content"
+        );
+
+        // Idle check: 12 consecutive frames at rest MUST produce 0 dirty tiles (no 24fps loop burn!).
+        let mut idle_dirty = 0usize;
+        for _ in 0..12 {
+            rt.frame(1.0 / 24.0);
+            let p = paint_one(&mut rt, &mut painter, &mut buf);
+            idle_dirty += p.dirty_tiles;
+        }
+        assert_eq!(
+            idle_dirty, 0,
+            "CPU UpdatePage must emit 0 dirty tiles at rest (no continuous 24fps backdrop/emblem loops)"
+        );
+
+        // Interactive emblem click Q-elastic recoil still triggers on CPU and settles back to 0!
+        click_key(&mut rt, "hacbox-emblem-hero-btn");
+        assert_eq!(rt.state.updates_emblem_bounce_gen, 1);
+        let mut recoil_dirty = 0usize;
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+            recoil_dirty += paint_one(&mut rt, &mut painter, &mut buf).dirty_tiles;
+        }
+        assert!(
+            recoil_dirty > 0,
+            "Clicking emblem on CPU must still animate Q-elastic recoil"
+        );
+        // Let recoil finish and verify UpdatePage scroll achieves ScrollBlit reuse when spatial
+        // nodes are disabled (CPU ScrollBlit path).
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+            let _ = paint_one(&mut rt, &mut painter, &mut buf);
+        }
+        if rt.spatial_nodes().is_empty() {
+            rt.wheel_event(
+                rune::WheelEvent::new(0.0, -96.0)
+                    .at(760.0, 500.0)
+                    .notch(true),
+            );
+            for _ in 0..6 {
+                rt.frame(1.0 / 60.0);
+                let _ = paint_one(&mut rt, &mut painter, &mut buf);
+            }
+            let mut blits = 0usize;
+            for f in 0..20 {
+                if f % 5 == 0 {
+                    rt.wheel_event(
+                        rune::WheelEvent::new(0.0, -96.0)
+                            .at(760.0, 500.0)
+                            .notch(true),
+                    );
+                }
+                rt.frame(1.0 / 60.0);
+                if paint_one(&mut rt, &mut painter, &mut buf)
+                    .scrolled
+                    .is_some()
+                {
+                    blits += 1;
+                }
+            }
+            assert!(
+                blits >= 16,
+                "CPU UpdatePage scroll must achieve high ScrollBlit reuse (got {blits}/20)"
+            );
+        }
+
+        // Dashboard Landmark + Classic + Compact must keep total instances bounded (< 2,500 vs 5,786-7,409!).
+        for style in [
+            DashboardStyle::Landmark,
+            DashboardStyle::Classic,
+            DashboardStyle::Focus,
+            DashboardStyle::Compact,
+        ] {
+            rt.update(move |s, _| {
+                s.dashboard_style = style;
+                s.navigate(NavPage::Dashboard);
+            });
+            // Advance past any layout switch exit transition so we measure settled instances.
+            rt.frame(1.0);
+            rt.frame(1.0 / 60.0);
+            let tri_count = rt
+                .instances
+                .iter()
+                .filter(|i| i.kind() == Some(rune::render::Kind::Triangle))
+                .count();
+            assert!(
+                tri_count > 50 && tri_count < 2000,
+                "Dashboard {style:?} TrafficChart triangles must stay < 2000 (got {tri_count}, total instances {})",
+                rt.instances.len()
+            );
+            let _ = paint_one(&mut rt, &mut painter, &mut buf);
+        }
+
+        // LiveStatsHandles + apply_stats_batch keep Sidebar & Tools Hub live text synced without drops.
+        rt.update(|s, _| {
+            let ticks = (0..5)
+                .map(|i| TrafficTick {
+                    up_bytes_per_sec: (100_000 * (i + 1)) as f64,
+                    down_bytes_per_sec: (2_000_000 * (i + 1)) as f64,
+                    ..Default::default()
+                })
+                .collect();
+            s.apply_stats_batch(
+                hacbox_core_client::CoreStatsSnapshot {
+                    uplink_rate: 512 * 1024,
+                    downlink_rate: 10 * 1024 * 1024,
+                    active_connections: 42,
+                    ..s.stats.clone()
+                },
+                ticks,
+            );
+        });
+        assert_eq!(rt.state.live_stats.active_connections.get().as_ref(), "42");
+        assert!(rt.state.live_stats.down_speed.get().contains("MB/s"));
+        assert!(rt.state.live_stats.up_speed.get().contains("KB/s"));
     }
 }

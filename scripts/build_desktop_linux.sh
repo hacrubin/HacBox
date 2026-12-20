@@ -156,6 +156,8 @@ if [[ ! -f "${DESKTOP_DIR}/build/tray-idle.png" || ! -f "${DESKTOP_DIR}/build/ic
   fi
 fi
 
+bash "${DESKTOP_DIR}/scripts/sync-rune-patch.sh"
+
 echo "[HacBox] Building pure-Rust Rune desktop (profile=${CARGO_PROFILE}, v${VERSION})..."
 HACBOX_APP_VERSION="${VERSION}" \
   cargo build --manifest-path "${DESKTOP_DIR}/Cargo.toml" --profile "${CARGO_PROFILE}" -p hacbox-desktop

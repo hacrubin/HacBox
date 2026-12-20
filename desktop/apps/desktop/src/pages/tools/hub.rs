@@ -151,6 +151,7 @@ fn tool_rail_row(
     glyph: HacGlyph,
     title: &'static str,
     value: Option<&str>,
+    value_live: Option<&rune::LiveText>,
     selected: bool,
     is_split: bool,
     target: NavPage,
@@ -160,7 +161,12 @@ fn tool_rail_row(
         .selected(selected)
         .inset(is_split)
         .show_chevron(!is_split);
-    if let Some(v) = value.filter(|s| !s.trim().is_empty()) {
+    if let Some(live) = value_live {
+        spec = spec.value_live(live);
+        if let Some(v) = value.filter(|s| !s.trim().is_empty()) {
+            spec = spec.value_text(v);
+        }
+    } else if let Some(v) = value.filter(|s| !s.trim().is_empty()) {
         spec = spec.value_text(v);
     }
     prism_setting_row(theme, &spec, None, move |st: &mut HacAppState| {
@@ -204,7 +210,7 @@ fn build_master_rail(
     };
 
     // Group 1: Traffic, Connections, Logs (+ conditional sing-box Dashboard when enabled)
-    let conn_val = state.stats.active_connections.max(0).to_string();
+    let conn_val = state.live_stats.active_connections.get();
     let logs_val = state.logs.entries().len().to_string();
 
     let mut group1: Vec<(bool, El)> = vec![
@@ -215,6 +221,7 @@ fn build_master_rail(
                 "tools-rail-traffic",
                 HacGlyph::BarChart,
                 s.nav_traffic,
+                None,
                 None,
                 active == NavPage::TrafficStats,
                 is_split,
@@ -228,7 +235,8 @@ fn build_master_rail(
                 "tools-rail-connections",
                 HacGlyph::Connections,
                 s.nav_connections,
-                Some(conn_val.as_str()),
+                Some(conn_val.as_ref()),
+                Some(&state.live_stats.active_connections),
                 active == NavPage::Connections,
                 is_split,
                 NavPage::Connections,
@@ -242,6 +250,7 @@ fn build_master_rail(
                 HacGlyph::Logs,
                 s.nav_logs,
                 Some(logs_val.as_str()),
+                None,
                 active == NavPage::Logs,
                 is_split,
                 NavPage::Logs,
@@ -261,6 +270,7 @@ fn build_master_rail(
                 HacGlyph::Monitor,
                 s.nav_singbox_dashboard,
                 Some(sb_val),
+                None,
                 active == NavPage::SingBoxDashboard,
                 is_split,
                 NavPage::SingBoxDashboard,
@@ -282,6 +292,7 @@ fn build_master_rail(
                 HacGlyph::Route,
                 s.nav_routing,
                 Some(enabled_rules.as_str()),
+                None,
                 active == NavPage::Routing,
                 is_split,
                 NavPage::Routing,
@@ -295,6 +306,7 @@ fn build_master_rail(
                 HacGlyph::Tailscale,
                 s.nav_tailscale,
                 Some(ts_val),
+                None,
                 active == NavPage::Tailscale,
                 is_split,
                 NavPage::Tailscale,
@@ -312,6 +324,7 @@ fn build_master_rail(
                 HacGlyph::Bolt,
                 s.nav_win_bridge,
                 Some(wb_val.as_str()),
+                None,
                 active == NavPage::WinBridge,
                 is_split,
                 NavPage::WinBridge,
@@ -327,6 +340,7 @@ fn build_master_rail(
             HacGlyph::Apps,
             s.tun_app_proxy_title,
             Some(tun_val.as_str()),
+            None,
             active == NavPage::AppProxy,
             is_split,
             NavPage::AppProxy,
@@ -340,6 +354,7 @@ fn build_master_rail(
             "tools-rail-settings",
             HacGlyph::Settings,
             s.nav_settings,
+            None,
             None,
             active == NavPage::Settings,
             is_split,
@@ -408,6 +423,7 @@ fn build_master_rail(
                 HacGlyph::Cloud,
                 s.nav_cloud_sync,
                 Some(sync_val),
+                None,
                 active == NavPage::CloudSync,
                 is_split,
                 NavPage::CloudSync,

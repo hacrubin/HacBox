@@ -42,7 +42,35 @@ pub fn prism_traffic_spline_chart(
     primary: Color,
     divider: Color,
 ) -> El {
+    prism_traffic_spline_chart_on_surface(
+        key,
+        label,
+        download_bps,
+        upload_bps,
+        height,
+        primary,
+        divider,
+        Color::WHITE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prism_traffic_spline_chart_on_surface(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    download_bps: Vec<f32>,
+    upload_bps: Vec<f32>,
+    height: f32,
+    primary: Color,
+    divider: Color,
+    surface_bg: Color,
+) -> El {
     let gray = Color::srgb(0x8E8E93);
+    // Pre-composite stroke tints onto the opaque card surface (`alpha = 1.0`) so Rune's
+    // `Op::Stroke` takes the zero-triangulation `KIND_SEGMENT` fast path (`fill[3] >= 0.9995`)
+    // instead of expanding every translucent polyline join into triangles.
+    let upload_stroke = rune_kit::over(gray.alpha(0.50), surface_bg);
+    let download_stroke = rune_kit::over(primary.alpha(0.92), surface_bg);
     canvas_with(move |[w, h], _scale| {
         let mut shape = Shape::new();
         if w <= 2.0 || h <= 2.0 {
@@ -101,6 +129,15 @@ pub fn prism_traffic_spline_chart(
                     }
                 }
 
+                // Sample each Fritsch-Carlson monotone cubic Hermite span directly via
+                // `Path::line_to` instead of `Path::cubic_to` (`TOLERANCE=0.1` emits 5-10+
+                // vertices/span -> 5,200-7,400 triangles):
+                // - Foreground stroke uses 3 substeps/span on the zero-triangulation
+                //   `KIND_SEGMENT` path (silky-smooth C1 cubic curve).
+                // - Subtle translucent gradient fill (`alpha 0.06..0.14`) uses 1 span/sample so
+                //   Rune's gradient band slicer stays well under 1,500 triangles even on wide
+                //   Classic/Compact charts (zero visible gap under the 1.5-2.0pt stroke).
+                const STROKE_SUBSTEPS: usize = 3;
                 let mut stroke_p = Path::new().move_to([0.0, ys[0]]);
                 let mut fill_p = Path::new().move_to([0.0, h]).line_to([0.0, ys[0]]);
                 for i in 0..m - 1 {
@@ -111,10 +148,28 @@ pub fn prism_traffic_spline_chart(
                     let (lo, hi) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
                     let c1_y = (y0 + tangents[i] / 3.0).clamp(lo, hi);
                     let c2_y = (y1 - tangents[i + 1] / 3.0).clamp(lo, hi);
-                    let c1 = [x0 + step_x / 3.0, c1_y];
-                    let c2 = [x1 - step_x / 3.0, c2_y];
-                    stroke_p = stroke_p.cubic_to(c1, c2, [x1, y1]);
-                    fill_p = fill_p.cubic_to(c1, c2, [x1, y1]);
+                    let c1_x = x0 + step_x / 3.0;
+                    let c2_x = x1 - step_x / 3.0;
+                    let eval = |t: f32| -> [f32; 2] {
+                        let u = 1.0 - t;
+                        let b0 = u * u * u;
+                        let b1 = 3.0 * u * u * t;
+                        let b2 = 3.0 * u * t * t;
+                        let b3 = t * t * t;
+                        [
+                            b0 * x0 + b1 * c1_x + b2 * c2_x + b3 * x1,
+                            (b0 * y0 + b1 * c1_y + b2 * c2_y + b3 * y1).clamp(lo, hi),
+                        ]
+                    };
+                    for k in 1..=STROKE_SUBSTEPS {
+                        let pt = if k == STROKE_SUBSTEPS {
+                            [x1, y1]
+                        } else {
+                            eval(k as f32 / STROKE_SUBSTEPS as f32)
+                        };
+                        stroke_p = stroke_p.line_to(pt);
+                    }
+                    fill_p = fill_p.line_to([x1, y1]);
                 }
                 let end_x = (m - 1) as f32 * step_x;
                 fill_p = fill_p.line_to([end_x, h]).close();
@@ -128,14 +183,14 @@ pub fn prism_traffic_spline_chart(
         // Upload behind, download crisp primary curve on top (delicate sleek Electron curve)
         draw_series(
             &upload_bps,
-            gray.alpha(0.50),
+            upload_stroke,
             gray.alpha(0.06),
             gray.alpha(0.0),
             1.5,
         );
         draw_series(
             &download_bps,
-            primary.alpha(0.92),
+            download_stroke,
             primary.alpha(0.14),
             primary.alpha(0.0),
             2.0,
@@ -161,7 +216,7 @@ pub fn throughput_line_chart<S: 'static>(
 /// Static dual-series smooth cubic-Bezier spline throughput chart (`CpuFirst::Only` safe).
 pub fn throughput_line_chart_static(theme: &HacTheme, spec: &ThroughputChartSpec<'_>) -> El {
     let t = &theme.tokens;
-    prism_traffic_spline_chart(
+    prism_traffic_spline_chart_on_surface(
         spec.key,
         spec.label,
         spec.download_bps.to_vec(),
@@ -169,6 +224,7 @@ pub fn throughput_line_chart_static(theme: &HacTheme, spec: &ThroughputChartSpec
         spec.height,
         t.primary,
         t.divider,
+        t.card,
     )
 }
 

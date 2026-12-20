@@ -14,10 +14,11 @@ use hacbox_core_client::{
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     DashboardStyleKind, HacTheme, Locale, PRISM_SIDEBAR_FOLD_BREAKPOINT,
-    PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem, SidebarMode, ToastTone, UiStrings, strings,
+    PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem, SidebarMode, ToastTone, UiStrings, format_speed,
+    strings,
 };
 use hacbox_updater::DesktopUpdateState;
-use rune::{RenderTier, RendererKind, TextEdit, Tx};
+use rune::{LiveText, RenderTier, RendererKind, TextEdit, Tx};
 use rune_kit::SelectState;
 
 use crate::commands::{AppCommand, CommandBus};
@@ -25,6 +26,43 @@ use crate::renderer::{RendererMode, RendererOverride};
 
 pub const TRAFFIC_HISTORY_CAPACITY: usize = 60;
 pub const MAX_TOASTS: usize = 4;
+
+/// Shared [`rune::LiveText`] handles bound to the Sidebar speed readout and Tools Hub active
+/// connection counter so 1s `CoreEvent::Stats` ticks update those labels in place without
+/// triggering full-shell element tree rebuilds while viewing non-Dashboard pages.
+#[derive(Clone)]
+pub struct LiveStatsHandles {
+    pub down_speed: LiveText,
+    pub up_speed: LiveText,
+    pub active_connections: LiveText,
+}
+
+impl Default for LiveStatsHandles {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveStatsHandles {
+    pub fn new() -> Self {
+        Self {
+            down_speed: LiveText::new("0 B/s"),
+            up_speed: LiveText::new("0 B/s"),
+            active_connections: LiveText::new("0"),
+        }
+    }
+
+    /// Publishes the latest stats snapshot to all bound `LiveText` handles (`set_instant` is a
+    /// zero-wake no-op when the formatted string is unchanged).
+    pub fn publish(&self, stats: &CoreStatsSnapshot) {
+        let down = format_speed(stats.downlink_rate.max(0) as u64);
+        let up = format_speed(stats.uplink_rate.max(0) as u64);
+        let conns = stats.active_connections.max(0).to_string();
+        self.down_speed.set_instant(down);
+        self.up_speed.set_instant(up);
+        self.active_connections.set_instant(conns);
+    }
+}
 
 /// CLI flags parsed once at startup (`--silent`/`--start-minimized`, `--show`, `--data-dir <path>`,
 /// `--renderer auto|gpu|cpu`).
@@ -1287,6 +1325,7 @@ pub struct HacAppState {
     pub status: CoreStatus,
     pub privilege: PrivilegeStatus,
     pub stats: CoreStatsSnapshot,
+    pub live_stats: LiveStatsHandles,
     pub traffic_history: TrafficHistory,
     pub logs: LogBuffer,
     pub log_stream_enabled: bool,
@@ -1434,6 +1473,7 @@ impl HacAppState {
             status: CoreStatus::default(),
             privilege: PrivilegeStatus::default(),
             stats: CoreStatsSnapshot::default(),
+            live_stats: LiveStatsHandles::new(),
             traffic_history: TrafficHistory::new(),
             logs: LogBuffer::default(),
             log_stream_enabled: false,
@@ -2696,7 +2736,19 @@ impl HacAppState {
             proxy_up_rate: stats.proxy_up_rate.max(0) as f64,
             proxy_down_rate: stats.proxy_down_rate.max(0) as f64,
         });
+        self.live_stats.publish(&stats);
         self.stats = stats;
+    }
+
+    /// Flushes a batch of buffered background 1s stats ticks into `traffic_history` alongside the
+    /// newest snapshot (used when returning to `NavPage::Dashboard` after off-Dashboard `LiveText`
+    /// updates so the 60s throughput spline stays completely continuous).
+    pub fn apply_stats_batch(&mut self, latest: CoreStatsSnapshot, ticks: Vec<TrafficTick>) {
+        for tick in ticks {
+            self.traffic_history.push(tick);
+        }
+        self.live_stats.publish(&latest);
+        self.stats = latest;
     }
 
     pub fn apply_installed_apps(&mut self, seq: u64, apps: Vec<InstalledAppInfo>) -> bool {

@@ -14,7 +14,7 @@ use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PaletteId, PrismButtonSize, PrismButtonVariant,
     PrismSettingRowSpec, ResolvedLocale, SegmentOption, StatusTone, ThemeAppearance, ToastTone,
     UiStrings, color_swatch_button, format_bytes, format_speed, format_timestamp_datetime,
-    hac_icon, hacbox_art_wordmark, hacbox_emblem_hero_interactive, hairline_divider,
+    hac_icon, hacbox_art_wordmark, hacbox_emblem_hero_interactive_for, hairline_divider,
     hairline_divider_inset, inline_alert_banner, prism_card, prism_embedded_header,
     prism_group_label, prism_grouped_card, prism_inset_subcard_rows, prism_pill_button,
     prism_segmented_control, prism_segmented_control_glass, prism_segmented_control_inset,
@@ -1749,8 +1749,27 @@ fn render_markdown_release_notes(theme: &HacTheme, raw: &str) -> El {
     lines_col
 }
 
-/// Frosted elevated glass card used over the Updates atmospheric backdrop (1:1 Electron Image 3 & 8).
-fn updates_frosted_card(theme: &HacTheme, children: Vec<El>) -> El {
+/// Elevated card used on the Updates page:
+/// - When `is_gpu` is `true`, keeps the frosted translucent glass surface (`alpha(0.78)`) +
+///   rim highlight + soft ambient elevation shadow over the 60fps blurred backdrop.
+/// - When `is_gpu` is `false` (CPU mode), uses opaque `t.card` + crisp `0.5pt` `t.card_border`
+///   with zero blur-28/34 shadow or translucent alpha over-blending so `CpuPainter` hits fast
+///   `ScrollBlit` reuse instead of re-shading hundreds of tiles per scroll frame.
+fn updates_frosted_card(theme: &HacTheme, is_gpu: bool, children: Vec<El>) -> El {
+    let t = &theme.tokens;
+    if !is_gpu {
+        return col()
+            .w_full()
+            .min_w(0.0)
+            .padding(20.0)
+            .gap(14.0)
+            .radius(26.0)
+            .continuous_corners()
+            .fill(t.card)
+            .border(0.5, t.card_border)
+            .children(children);
+    }
+
     let is_dark = theme.is_dark();
     let fill = if is_dark {
         Color::srgb(0x1C1C20).alpha(0.78)
@@ -1902,6 +1921,7 @@ pub fn view_updates(
 
         let core_card = updates_frosted_card(
             theme,
+            is_gpu,
             vec![
                 row()
                     .w_full()
@@ -1951,6 +1971,7 @@ pub fn view_updates(
         };
         let rules_card = updates_frosted_card(
             theme,
+            is_gpu,
             vec![
                 row()
                     .w_full()
@@ -2064,10 +2085,11 @@ pub fn view_updates(
             .gap(12.0)
             .pt(14.0)
             .pb(6.0)
-            .child(hacbox_emblem_hero_interactive(
+            .child(hacbox_emblem_hero_interactive_for(
                 theme,
                 124.0,
                 state.updates_emblem_bounce_gen,
+                is_gpu,
                 |st: &mut HacAppState| {
                     st.updates_emblem_bounce_gen = st.updates_emblem_bounce_gen.wrapping_add(1);
                 },
@@ -2309,6 +2331,7 @@ pub fn view_updates(
             col_inner = col_inner.child(
                 updates_frosted_card(
                     theme,
+                    is_gpu,
                     vec![
                         row()
                             .w_full()
@@ -2343,39 +2366,94 @@ pub fn view_updates(
             .children(hdr_actions)
     };
 
-    let fg = col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .px(20.0)
-        .pt(14.0)
-        .gap(12.0)
-        .child(el().w_full().shrink_by(0.0).child(top_hdr))
-        .child(el().w_full().shrink_by(0.0).child(tabs_bar))
-        .child(
-            col()
-                .key("updates-body-scroll")
-                .w_full()
-                .h(0.0)
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .scroll_fade(prism_top_scroll_fade_for(is_gpu))
-                .child(col().w_full().pt(4.0).pb(28.0).child(tab_body)),
-        );
+    if is_gpu {
+        let fg = col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .px(20.0)
+            .pt(14.0)
+            .gap(12.0)
+            .child(el().w_full().shrink_by(0.0).child(top_hdr))
+            .child(el().w_full().shrink_by(0.0).child(tabs_bar))
+            .child(
+                col()
+                    .key("updates-body-scroll")
+                    .w_full()
+                    .h(0.0)
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .scroll_fade(prism_top_scroll_fade_for(true))
+                    .child(col().w_full().pt(4.0).pb(28.0).child(tab_body)),
+            );
 
-    col()
-        .key("page-updates")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .radius(24.0)
-        .continuous_corners()
-        .clip_rounded(24.0)
-        .fill(t.page)
-        .child(updates_atmospheric_backdrop_for(theme, is_gpu))
-        .child(fg)
+        col()
+            .key("page-updates")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .radius(24.0)
+            .continuous_corners()
+            .clip_rounded(24.0)
+            .fill(t.page)
+            .child(updates_atmospheric_backdrop_for(theme, true))
+            .child(fg)
+    } else {
+        // CPU mode: keep `updates-body-scroll` opaque (`t.page`) and host the static atmospheric
+        // Plush-Glass wash + header + tabs + hero together inside the scrolling content so:
+        // 1. At rest, the rounded 24pt card is visually seamless from top header through release
+        //    notes (zero hard horizontal seam below the tab bar) with 0% idle CPU.
+        // 2. While scrolling, every pixel in `updates-body-scroll` translates rigidly by `(0, dy)`,
+        //    unlocking 100% `CpuPainter` `ScrollBlit` reuse instead of re-rasterizing over a
+        //    pinned background image (`0/24` blits).
+        let scroll_content = col()
+            .key("updates-scroll-content")
+            .w_full()
+            .min_h(680.0)
+            .fill(t.page)
+            .child(
+                el().key("updates-cpu-hero-backdrop")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .h(680.0)
+                    .clip_rounded(0.0)
+                    .a11y_hidden()
+                    .child(updates_atmospheric_backdrop_for(theme, false)),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .px(20.0)
+                    .pt(14.0)
+                    .pb(28.0)
+                    .gap(12.0)
+                    .child(top_hdr)
+                    .child(tabs_bar)
+                    .child(col().w_full().pt(4.0).child(tab_body)),
+            );
+
+        col()
+            .key("page-updates")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .radius(24.0)
+            .continuous_corners()
+            .clip_rounded(24.0)
+            .fill(t.page)
+            .child(
+                col()
+                    .key("updates-body-scroll")
+                    .w_full()
+                    .h_full()
+                    .min_h(0.0)
+                    .fill(t.page)
+                    .scroll(ScrollSpec::default())
+                    .scroll_fade(prism_top_scroll_fade_for(false))
+                    .child(scroll_content),
+            )
+    }
 }
 
 /// Zero-WebView native sing-box Dashboard status & browser launcher card

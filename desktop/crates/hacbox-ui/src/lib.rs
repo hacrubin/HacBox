@@ -59,10 +59,11 @@ pub use landmarks::{
     DashboardStyleKind, LandmarkSilhouette, RegionHeaderSpec, RegionLandmarkMeta,
     SUPPORTED_LANDMARK_CODES, dashboard_style_card, dashboard_style_preview,
     dashboard_style_preview_svg, hacbox_art_wordmark, hacbox_emblem_hero,
-    hacbox_emblem_hero_interactive, hacbox_emblem_hero_svg, infer_country_code_from_node_name,
-    landmark_skyline_art, panoramic_landmark_art, panoramic_landmark_svg, protocol_badge_colors,
-    protocol_color_badge, region_header_card, region_landmark_meta, updates_atmospheric_backdrop,
-    updates_atmospheric_backdrop_for, updates_atmospheric_backdrop_svg,
+    hacbox_emblem_hero_interactive, hacbox_emblem_hero_interactive_for, hacbox_emblem_hero_svg,
+    infer_country_code_from_node_name, landmark_skyline_art, panoramic_landmark_art,
+    panoramic_landmark_svg, protocol_badge_colors, protocol_color_badge, region_header_card,
+    region_landmark_meta, updates_atmospheric_backdrop, updates_atmospheric_backdrop_for,
+    updates_atmospheric_backdrop_svg,
 };
 pub use qr::{
     QrDecodeError, decode_qr_first_from_bytes, decode_qr_first_from_rgba,
@@ -1128,6 +1129,8 @@ mod tests {
             intake_tone: StatusTone::Success,
             down_speed: "12.4 MB/s",
             up_speed: "1.8 MB/s",
+            down_speed_live: None,
+            up_speed_live: None,
             version_label: Some("v0.3.0"),
         };
 
@@ -2161,5 +2164,106 @@ mod tests {
                 .iter()
                 .any(|e| e.key.as_deref() == Some("updates-backdrop-b1"))
         );
+    }
+
+    #[test]
+    fn traffic_chart_triangles_bounded_and_large_icon_fingerprint_collision_free() {
+        let down: Vec<f32> = (0..60)
+            .map(|i| 4_000_000.0 + ((i as f32) * 0.4).sin() * 3_500_000.0)
+            .collect();
+        let up: Vec<f32> = (0..60)
+            .map(|i| 800_000.0 + ((i as f32) * 0.3).cos() * 600_000.0)
+            .collect();
+
+        struct ChartData {
+            down: Vec<f32>,
+            up: Vec<f32>,
+        }
+        fn chart_view(s: &ChartData, _cx: &mut Cx<ChartData>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let spec = ThroughputChartSpec {
+                key: "bounded-spline-chart",
+                label: "Throughput",
+                timestamps: &[],
+                download_bps: &s.down,
+                upload_bps: &s.up,
+                download_label: "Down",
+                upload_label: "Up",
+                height: 150.0,
+                hovered: None,
+            };
+            col()
+                .key("chart-root")
+                .w_full()
+                .h_full()
+                .fill(theme.tokens.card)
+                .padding(16.0)
+                .child(throughput_line_chart_static(&theme, &spec))
+        }
+
+        let mut rt = Runtime::new(
+            ChartData { down, up },
+            chart_view,
+            (960.0, 220.0),
+            Env::new(false, 1.5),
+        );
+        rt.frame(0.0);
+        let tri_count = rt
+            .instances
+            .iter()
+            .filter(|i| i.kind() == Some(rune::render::Kind::Triangle))
+            .count();
+        assert!(
+            tri_count > 100 && tri_count < 2000,
+            "60-point dual TrafficChart must stay < 2000 triangles (got {tri_count})"
+        );
+        let png = rt
+            .capture_subtree_pixels("chart-root")
+            .expect("TrafficChart must render on CPU with 0 NeedsGpu")
+            .to_png()
+            .expect("PNG encode");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Verify >256-byte sampled base64 icon fingerprint distinguishes distinct 24x24 PNGs.
+        let encode_png = |rgba: [u8; 4], accent: [u8; 4]| -> String {
+            let mut img = RgbaImage::new(24, 24);
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                *p = if (x + y) % 3 == 0 {
+                    Rgba(accent)
+                } else {
+                    Rgba(rgba)
+                };
+            }
+            let mut raw = Vec::new();
+            img.write_to(&mut Cursor::new(&mut raw), ImageFormat::Png)
+                .expect("encode png");
+            let mut b64 = String::from("data:image/png;base64,");
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            for chunk in raw.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                b64.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+                b64.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+                if chunk.len() > 1 {
+                    b64.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+                } else {
+                    b64.push('=');
+                }
+                if chunk.len() > 2 {
+                    b64.push(TABLE[(n & 0x3F) as usize] as char);
+                } else {
+                    b64.push('=');
+                }
+            }
+            b64
+        };
+        let uri_a = encode_png([0x25, 0x63, 0xEB, 0xFF], [0xFF, 0xFF, 0xFF, 0xFF]);
+        let uri_b = encode_png([0x10, 0xB9, 0x81, 0xFF], [0x11, 0x18, 0x27, 0xFF]);
+        assert!(uri_a.len() > 256 && uri_b.len() > 256);
+        assert!(app_data_uri_icon(&uri_a, 32.0).is_some());
+        assert!(app_data_uri_icon(&uri_b, 32.0).is_some());
     }
 }

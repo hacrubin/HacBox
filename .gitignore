@@ -49,6 +49,7 @@ Thumbs.db
 # Desktop (Pure-Rust/Rune + Go core-daemon) build artifacts
 !desktop/build/
 !desktop/build/**
+desktop/.rune-patched/
 desktop/target/
 desktop/dist/
 desktop/resources/bin/
