@@ -384,6 +384,7 @@ pub enum ActiveModal {
     RuleSetsDialog,
     Onboarding,
     StartupUpdate,
+    StylePicker,
     ModeGuide,
     Confirm(ConfirmDialogState),
 }
@@ -787,6 +788,7 @@ pub struct HacAppState {
     pub app_proxy_only_selected: bool,
     pub dashboard_chart_hover: Option<usize>,
     pub dashboard_ip_revealed: bool,
+    pub dashboard_egress_expanded: bool,
 
     // Tool pages & modal `TextEdit` / tab UI models
     pub tools: ToolUiState,
@@ -902,6 +904,7 @@ impl HacAppState {
             app_proxy_only_selected: false,
             dashboard_chart_hover: None,
             dashboard_ip_revealed: false,
+            dashboard_egress_expanded: false,
             tools: ToolUiState::default(),
             modal_edits: ModalEdits::default(),
             pending_clipboard_copy: None,
@@ -1322,7 +1325,10 @@ impl HacAppState {
             ActiveModal::ModeGuide => {
                 self.modal_edits.mode_guide_tab = 0;
             }
-            ActiveModal::None | ActiveModal::StartupUpdate | ActiveModal::Confirm(_) => {}
+            ActiveModal::None
+            | ActiveModal::StartupUpdate
+            | ActiveModal::StylePicker
+            | ActiveModal::Confirm(_) => {}
         }
     }
 

@@ -17,9 +17,9 @@ use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, PrimaryNavItem,
     PrismButtonSize, PrismButtonVariant, PrismSidebarSpec, PrismTitleBarSpec, ProxyHealthBadge,
-    SegmentOption, SidebarMode, SidebarStatusSnapshot, StatusTone, ToastTone, UiStrings,
-    format_speed, prism_pill_button, prism_segmented_control, prism_sidebar, prism_title_bar,
-    prism_top_icon_button, prism_window_shell, status_badge, toast_banner,
+    SidebarMode, SidebarStatusSnapshot, StatusTone, ToastTone, UiStrings, format_speed,
+    prism_pill_button, prism_sidebar, prism_title_bar, prism_top_icon_button, prism_window_shell,
+    status_badge, toast_banner,
 };
 use rune::{
     App, AppSpec, CloseResponse, ColorScheme, CpuFirst, Cx, El, PowerEvent, ScrollSpec, Titlebar,
@@ -28,8 +28,8 @@ use rune::{
 use rune_kit::{ToastRegion, root};
 
 use crate::app_state::{
-    ActiveModal, ChainEditorDraft, ConfirmDialogState, DashboardStyle, HacAppState, ImportDraft,
-    LaunchOptions, NavPage, NodeEditorDraft, OverridesDraft, PolicyGroupDraft,
+    ActiveModal, ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, LaunchOptions,
+    NavPage, NodeEditorDraft, OverridesDraft, PolicyGroupDraft,
 };
 use crate::commands::{AppCommand, CommandBus};
 use crate::runtime::{RuntimeController, resolve_runtime_services};
@@ -131,7 +131,6 @@ fn view_sidebar(
 
     let down_speed = format_speed(state.stats.downlink_rate.max(0) as u64);
     let up_speed = format_speed(state.stats.uplink_rate.max(0) as u64);
-    let version_tag = format!("v{}", state.app_version);
 
     let spec = PrismSidebarSpec {
         active: state.page.primary_nav(),
@@ -141,7 +140,7 @@ fn view_sidebar(
         } else {
             15.0
         },
-        show_settings_shortcut: true,
+        show_settings_shortcut: false,
         strings: s,
         status: SidebarStatusSnapshot {
             is_running,
@@ -152,7 +151,7 @@ fn view_sidebar(
             intake_tone,
             down_speed: &down_speed,
             up_speed: &up_speed,
-            version_label: Some(&version_tag),
+            version_label: None,
         },
     };
 
@@ -205,82 +204,37 @@ fn view_titlebar(
         ));
     }
     if state.page == NavPage::Dashboard {
-        if stage_w >= 680.0 {
-            let style_idx = match state.dashboard_style {
-                DashboardStyle::Landmark => 0,
-                DashboardStyle::Classic => 1,
-                DashboardStyle::Focus => 2,
-                DashboardStyle::Compact => 3,
-            };
-            actions.push(prism_segmented_control(
-                theme,
-                "titlebar-dashboard-style",
-                &[
-                    SegmentOption::new(s.dashboard_style_landmark),
-                    SegmentOption::new(s.dashboard_style_classic),
-                    SegmentOption::new(s.dashboard_style_focus),
-                    SegmentOption::new(s.dashboard_style_compact),
-                ],
-                style_idx,
-                false,
-                |st: &mut HacAppState, idx| {
-                    let next = match idx {
-                        1 => DashboardStyle::Classic,
-                        2 => DashboardStyle::Focus,
-                        3 => DashboardStyle::Compact,
-                        _ => DashboardStyle::Landmark,
-                    };
-                    if st.dashboard_style != next {
-                        st.dashboard_style = next;
-                        st.settings.dashboard_style = next.as_code().to_string();
-                        st.settings.extra.remove("dashboardStyle");
-                        let settings = Box::new(st.settings.clone());
-                        st.dispatch(AppCommand::SaveSettings {
-                            settings,
-                            fields: vec!["dashboardStyle".to_string()],
-                            reload_if_running: false,
-                        });
-                    }
-                },
-            ));
-        } else {
-            actions.push(prism_top_icon_button(
-                theme,
-                "titlebar-dashboard-style-cycle",
-                HacGlyph::Layout,
-                s.dashboard_style_title,
-                false,
-                false,
-                |st: &mut HacAppState| {
-                    let next = match st.dashboard_style {
-                        DashboardStyle::Landmark => DashboardStyle::Classic,
-                        DashboardStyle::Classic => DashboardStyle::Focus,
-                        DashboardStyle::Focus => DashboardStyle::Compact,
-                        DashboardStyle::Compact => DashboardStyle::Landmark,
-                    };
-                    st.dashboard_style = next;
-                    st.settings.dashboard_style = next.as_code().to_string();
-                    st.settings.extra.remove("dashboardStyle");
-                    let settings = Box::new(st.settings.clone());
-                    st.dispatch(AppCommand::SaveSettings {
-                        settings,
-                        fields: vec!["dashboardStyle".to_string()],
-                        reload_if_running: false,
-                    });
-                },
-            ));
-        }
         actions.push(prism_top_icon_button(
             theme,
-            "titlebar-mode-guide",
+            "titlebar-dashboard-style-btn",
+            HacGlyph::Layout,
+            s.dashboard_style_title,
+            matches!(state.modal, ActiveModal::StylePicker),
+            false,
+            |st: &mut HacAppState| {
+                st.modal = ActiveModal::StylePicker;
+            },
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-mode-guide-btn",
             HacGlyph::Help,
-            s.mode_guide_title,
+            s.usage_guide_title,
             matches!(state.modal, ActiveModal::ModeGuide),
             false,
             |st: &mut HacAppState| {
                 st.modal = ActiveModal::ModeGuide;
                 st.sync_modal_edits_from_active();
             },
+        ));
+        actions.push(prism_top_icon_button(
+            theme,
+            "titlebar-settings-btn",
+            HacGlyph::Settings,
+            s.nav_settings,
+            false,
+            false,
+            |st: &mut HacAppState| st.navigate(NavPage::Settings),
         ));
     } else if state.page == NavPage::Proxies {
         let filter_gid = if state.proxy_group_filter > 0
@@ -764,10 +718,15 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.page, NavPage::Dashboard);
 
-        // Click sidebar item to navigate to Settings
+        // Strictly 4-item Electron sidebar (no redundant bottom Settings row)
+        assert!(
+            rt.find(NavPage::Settings.key()).is_none(),
+            "4-item Electron sidebar must not show bottom nav-settings"
+        );
+        // Click Dashboard TitleBar Settings button to navigate to Settings
         let (x, y) = rt
-            .find(NavPage::Settings.key())
-            .expect("settings nav item should be laid out");
+            .find("titlebar-settings-btn")
+            .expect("Dashboard titlebar settings button should be laid out");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
@@ -1388,17 +1347,27 @@ mod tests {
         click_key(&mut rt, "modal-startup-upd-skip");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (10) ModeGuide
+        // (10) StylePicker (Image 2 2x2 wireframe modal)
+        rt.update(|st, _| st.modal = ActiveModal::StylePicker);
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-style-picker-focus");
+        assert_eq!(rt.state.dashboard_style, DashboardStyle::Focus);
+        assert!(matches!(rt.state.modal, ActiveModal::None));
+
+        // (11) ModeGuide (Image 6 3-card intake guide + rerun onboarding + done)
         rt.update(|st, _| {
             st.modal = ActiveModal::ModeGuide;
             st.sync_modal_edits_from_active();
         });
         rt.frame(1.0 / 60.0);
-        click_key(&mut rt, "mode-guide-set-global");
+        click_key(&mut rt, "mode-guide-rerun-onboarding");
+        assert!(matches!(rt.state.modal, ActiveModal::Onboarding));
+        rt.update(|st, _| st.modal = ActiveModal::ModeGuide);
+        rt.frame(1.0 / 60.0);
         click_key(&mut rt, "modal-mode-guide-done");
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
-        // (11) Confirm
+        // (12) Confirm
         rt.update(|st, _| {
             st.open_confirm(ConfirmDialogState {
                 title: "Confirm?".into(),
@@ -1445,10 +1414,10 @@ mod tests {
             cmds.iter()
                 .any(|c| matches!(c, AppCommand::DismissUpdateVersion(v) if v == "0.3.1"))
         );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, AppCommand::SetOutboundMode(m) if m == "GLOBAL"))
-        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SaveSettings { fields, .. } if fields.iter().any(|f| f == "dashboardStyle")
+        )));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::ReloadCore)));
     }
 
@@ -1945,6 +1914,7 @@ mod tests {
         #[derive(Clone, Copy)]
         enum ModalShot {
             None,
+            StylePicker,
             ModeGuide,
             ImportDialog,
         }
@@ -1967,6 +1937,20 @@ mod tests {
                 NavPage::Dashboard,
                 Some(DashboardStyle::Landmark),
                 ModalShot::None,
+            ),
+            (
+                "modal-style-picker-light.png",
+                false,
+                NavPage::Dashboard,
+                Some(DashboardStyle::Landmark),
+                ModalShot::StylePicker,
+            ),
+            (
+                "modal-mode-guide-light.png",
+                false,
+                NavPage::Dashboard,
+                Some(DashboardStyle::Landmark),
+                ModalShot::ModeGuide,
             ),
             (
                 "modal-mode-guide-dark.png",
@@ -2012,9 +1996,30 @@ mod tests {
             ),
         ];
 
-        // When HACBOX_DUMP_SHOTS_DIR is set (Phase UI-3 visual QA), render the full 23-shot matrix!
+        // When HACBOX_DUMP_SHOTS_DIR is set (visual QA), render ALL 4 Dashboard styles in Light & Dark + full suite!
         if dump_dir.is_some() {
             shots.extend([
+                (
+                    "dashboard-classic-light.png",
+                    false,
+                    NavPage::Dashboard,
+                    Some(DashboardStyle::Classic),
+                    ModalShot::None,
+                ),
+                (
+                    "dashboard-focus-light.png",
+                    false,
+                    NavPage::Dashboard,
+                    Some(DashboardStyle::Focus),
+                    ModalShot::None,
+                ),
+                (
+                    "dashboard-compact-light.png",
+                    false,
+                    NavPage::Dashboard,
+                    Some(DashboardStyle::Compact),
+                    ModalShot::None,
+                ),
                 (
                     "dashboard-classic-dark.png",
                     true,
@@ -2123,7 +2128,10 @@ mod tests {
             ]);
         }
 
+        let mut dash_light_png: Option<Vec<u8>> = None;
         let mut dash_dark_png: Option<Vec<u8>> = None;
+        let mut style_picker_light_png: Option<Vec<u8>> = None;
+        let mut mode_guide_light_png: Option<Vec<u8>> = None;
         let mut modal_dark_png: Option<Vec<u8>> = None;
 
         for (file, is_dark, page, dash_style, modal_shot) in shots {
@@ -2140,6 +2148,9 @@ mod tests {
             }
             match modal_shot {
                 ModalShot::None => {}
+                ModalShot::StylePicker => {
+                    st.modal = ActiveModal::StylePicker;
+                }
                 ModalShot::ModeGuide => {
                     st.modal = ActiveModal::ModeGuide;
                     st.sync_modal_edits_from_active();
@@ -2153,18 +2164,32 @@ mod tests {
             }
             let out = dump_dir.as_ref().map(|d| d.join(file));
             let png = capture_shell_png(st, is_dark, size, out.as_deref());
-            if file == "dashboard-landmark-dark.png" {
-                dash_dark_png = Some(png);
-            } else if file == "modal-mode-guide-dark.png" {
-                modal_dark_png = Some(png);
+            match file {
+                "dashboard-landmark-light.png" => dash_light_png = Some(png),
+                "dashboard-landmark-dark.png" => dash_dark_png = Some(png),
+                "modal-style-picker-light.png" => style_picker_light_png = Some(png),
+                "modal-mode-guide-light.png" => mode_guide_light_png = Some(png),
+                "modal-mode-guide-dark.png" => modal_dark_png = Some(png),
+                _ => {}
             }
         }
 
-        // V0 #2 regression guard: modal overlay MUST visibly render in `kit-root` capture!
-        let base = dash_dark_png.expect("dashboard-landmark-dark.png captured");
+        // Regression guard: modal overlays MUST visibly render in `kit-root` captures!
+        let base_light = dash_light_png.expect("dashboard-landmark-light.png captured");
+        assert_ne!(
+            base_light,
+            style_picker_light_png.expect("modal-style-picker-light.png captured"),
+            "modal-style-picker-light.png must visibly differ from dashboard-landmark-light.png"
+        );
+        assert_ne!(
+            base_light,
+            mode_guide_light_png.expect("modal-mode-guide-light.png captured"),
+            "modal-mode-guide-light.png must visibly differ from dashboard-landmark-light.png"
+        );
+        let base_dark = dash_dark_png.expect("dashboard-landmark-dark.png captured");
         let with_modal = modal_dark_png.expect("modal-mode-guide-dark.png captured");
         assert_ne!(
-            base, with_modal,
+            base_dark, with_modal,
             "modal-mode-guide-dark.png must visibly differ from dashboard-landmark-dark.png"
         );
     }

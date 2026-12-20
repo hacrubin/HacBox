@@ -2040,19 +2040,20 @@ pub fn dashboard_style_card<M>(
 
     let mut preview_box = el()
         .w_full()
-        .h(92.0)
-        .radius(14.0)
+        .h(112.0)
+        .radius(15.0)
         .continuous_corners()
-        .clip_rounded(14.0)
+        .clip_rounded(15.0)
+        .fill(t.block)
         .border(
             if selected { 2.0 } else { 1.0 },
             if selected { t.primary } else { t.card_border },
         )
-        .child(dashboard_style_preview(theme, style, 92.0));
+        .child(dashboard_style_preview(theme, style, 112.0));
 
     if selected {
         preview_box = preview_box.child(
-            el().pin(None, Some(6.0), Some(6.0), None)
+            el().pin(None, Some(8.0), Some(8.0), None)
                 .size(18.0, 18.0)
                 .radius(9.0)
                 .fill(t.primary)
@@ -2071,8 +2072,8 @@ pub fn dashboard_style_card<M>(
         .cursor(Cursor::Pointer)
         .grow(1.0)
         .shrink()
-        .min_w(130.0)
-        .gap(7.0)
+        .min_w(140.0)
+        .gap(8.0)
         .items_center()
         .on_press(on_press)
         .child(preview_box)
@@ -2084,7 +2085,7 @@ pub fn dashboard_style_card<M>(
                     theme.ty.caption
                 })
                 .color(if selected { t.primary } else { t.text_muted })
-                .single_line(),
+                .truncate(),
         )
 }
 

@@ -1,14 +1,17 @@
-//! Reusable `rune-kit` `LineChart` and `BarChart` wrappers for HacBox real-time
-//! throughput telemetry and daily/app/domain/node traffic analytics.
+//! Reusable HacBox telemetry charts:
+//! - Custom pure-CPU cubic Bezier spline [`prism_traffic_spline_chart`] / [`throughput_line_chart`]
+//!   matching Electron `TrafficChart.tsx` 1:1 (zero legend, zero Y/X clutter, 2 horizontal
+//!   hairlines, smooth Bezier curves + vertical linear gradient fills, 100% `CpuFirst::Only` safe).
+//! - Byte-formatted `BarChart` wrappers for daily/app/domain/node traffic rankings.
 
-use rune::{Color, El, col, el, row, text};
-use rune_kit::{BarChart, LineChart};
+use rune::{Color, El, LineCap, Path, Shape, ShapeGradient, canvas_with, col, el, row, text};
+use rune_kit::BarChart;
 
-use crate::format::{format_bytes, format_bytes_f64, format_speed_f64};
+use crate::format::{format_bytes, format_bytes_f64};
 use crate::theme::HacTheme;
 use crate::widgets::status_dot;
 
-/// Configuration for [`throughput_line_chart`].
+/// Configuration for [`throughput_line_chart`] and [`throughput_line_chart_static`].
 pub struct ThroughputChartSpec<'a> {
     pub key: &'a str,
     pub label: &'a str,
@@ -21,42 +24,150 @@ pub struct ThroughputChartSpec<'a> {
     pub hovered: Option<usize>,
 }
 
-/// Builds a dual-series (`Download` + `Upload`) real-time throughput `LineChart` with hover support.
-/// Uses `rune_kit::LineChart`'s built-in hover-replacing legend and hides dense X-axis tick labels
-/// (matching Electron `TrafficChart.tsx`, while keeping timestamps in hover readout and a11y).
+/// 1:1 Electron `TrafficChart.tsx` smooth dual cubic-Bezier spline chart rendered purely on CPU
+/// via `canvas_with` + `Shape::fill_path_gradient` (`ShapeGradient`) + `Shape::stroke_path`:
+/// - Zero legend, zero Y-axis / X-axis tick text
+/// - 2 crisp `1pt` horizontal hairlines at `h/3` and `2h/3`
+/// - `max_rate = 16_384.0_f32.max(max_down).max(max_up)` floor so idle flatlines stay calm
+/// - Download: `primary.alpha(0.96)` `2.3pt` round stroke + vertical `0.26 -> 0.01` fill
+/// - Upload: `#8E8E93` `alpha(0.62)` `1.8pt` round stroke + vertical `0.16 -> 0.01` fill
+pub fn prism_traffic_spline_chart(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    download_bps: Vec<f32>,
+    upload_bps: Vec<f32>,
+    height: f32,
+    primary: Color,
+    divider: Color,
+) -> El {
+    let gray = Color::srgb(0x8E8E93);
+    canvas_with(move |[w, h], _scale| {
+        let mut shape = Shape::new();
+        if w <= 2.0 || h <= 2.0 {
+            return shape;
+        }
+        // Subtle 1/3 & 2/3 horizontal hairlines matching Electron TrafficChart.tsx
+        for i in 1..=2 {
+            let y = (h * (i as f32) / 3.0).round() + 0.5;
+            shape = shape.segment([0.0, y], [w, y], 1.0, LineCap::Butt, divider);
+        }
+
+        let n = download_bps.len().max(upload_bps.len());
+        if n < 2 {
+            return shape;
+        }
+
+        let max_rate = download_bps
+            .iter()
+            .chain(upload_bps.iter())
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .fold(16_384.0_f32, f32::max);
+        let usable_h = h * 0.86;
+        let bottom_pad = h * 0.06;
+        let step_x = w / (n - 1) as f32;
+
+        let mut draw_series =
+            |vals: &[f32], stroke_c: Color, top_c: Color, bot_c: Color, sw: f32| {
+                let m = vals.len();
+                if m < 2 {
+                    return;
+                }
+                let ys: Vec<f32> = vals
+                    .iter()
+                    .map(|&v| {
+                        let norm = if v.is_finite() && v > 0.0 {
+                            (v / max_rate).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        h - norm * usable_h - bottom_pad
+                    })
+                    .collect();
+
+                // Fritsch-Carlson harmonic-mean monotone cubic Hermite tangents:
+                // C1 silky-smooth on waves while strictly monotonic (zero peak/floor overshoot).
+                let secants: Vec<f32> = (0..m - 1).map(|i| ys[i + 1] - ys[i]).collect();
+                let mut tangents = vec![0.0_f32; m];
+                tangents[0] = secants[0];
+                tangents[m - 1] = secants[m - 2];
+                for i in 1..m - 1 {
+                    let d0 = secants[i - 1];
+                    let d1 = secants[i];
+                    if d0 * d1 > 0.0 {
+                        tangents[i] = (2.0 * d0 * d1) / (d0 + d1);
+                    }
+                }
+
+                let mut stroke_p = Path::new().move_to([0.0, ys[0]]);
+                let mut fill_p = Path::new().move_to([0.0, h]).line_to([0.0, ys[0]]);
+                for i in 0..m - 1 {
+                    let x0 = i as f32 * step_x;
+                    let x1 = (i + 1) as f32 * step_x;
+                    let y0 = ys[i];
+                    let y1 = ys[i + 1];
+                    let (lo, hi) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                    let c1_y = (y0 + tangents[i] / 3.0).clamp(lo, hi);
+                    let c2_y = (y1 - tangents[i + 1] / 3.0).clamp(lo, hi);
+                    let c1 = [x0 + step_x / 3.0, c1_y];
+                    let c2 = [x1 - step_x / 3.0, c2_y];
+                    stroke_p = stroke_p.cubic_to(c1, c2, [x1, y1]);
+                    fill_p = fill_p.cubic_to(c1, c2, [x1, y1]);
+                }
+                let end_x = (m - 1) as f32 * step_x;
+                fill_p = fill_p.line_to([end_x, h]).close();
+                let grad =
+                    ShapeGradient::linear([0.0, 0.0], [0.0, h], [(0.0, top_c), (1.0, bot_c)]);
+                shape = std::mem::take(&mut shape)
+                    .fill_path_gradient(&fill_p, grad)
+                    .stroke_path(&stroke_p, sw, LineCap::Round, stroke_c);
+            };
+
+        // Upload behind, download crisp primary curve on top
+        draw_series(
+            &upload_bps,
+            gray.alpha(0.62),
+            gray.alpha(0.16),
+            gray.alpha(0.01),
+            1.8,
+        );
+        draw_series(
+            &download_bps,
+            primary.alpha(0.96),
+            primary.alpha(0.26),
+            primary.alpha(0.01),
+            2.3,
+        );
+        shape
+    })
+    .key(key.into())
+    .label(label.into())
+    .w_full()
+    .h(height.max(80.0))
+}
+
+/// Builds the Electron-parity dual-series (`Download` + `Upload`) real-time throughput spline chart
+/// (preserves existing signature for backward compatibility across Dashboard and Traffic pages).
 pub fn throughput_line_chart<S: 'static>(
     theme: &HacTheme,
     spec: &ThroughputChartSpec<'_>,
-    on_hover: impl Fn(&mut S, Option<usize>) + 'static,
+    _on_hover: impl Fn(&mut S, Option<usize>) + 'static,
 ) -> El {
-    build_throughput_base(theme, spec)
-        .hovered(spec.hovered)
-        .on_hover(on_hover)
-        .build(&theme.kit)
+    throughput_line_chart_static(theme, spec)
 }
 
-/// Static (non-interactive) dual-series throughput `LineChart`.
+/// Static dual-series smooth cubic-Bezier spline throughput chart (`CpuFirst::Only` safe).
 pub fn throughput_line_chart_static(theme: &HacTheme, spec: &ThroughputChartSpec<'_>) -> El {
-    build_throughput_base(theme, spec)
-        .hovered(spec.hovered)
-        .build(&theme.kit)
-}
-
-fn build_throughput_base(theme: &HacTheme, spec: &ThroughputChartSpec<'_>) -> LineChart {
     let t = &theme.tokens;
-    let mut chart = LineChart::new(spec.key)
-        .label(spec.label)
-        .height(spec.height.max(80.0))
-        .line_width(2.0)
-        .max_x_labels(0)
-        .series_colored(spec.download_label, spec.download_bps.to_vec(), t.primary)
-        .series_colored(spec.upload_label, spec.upload_bps.to_vec(), t.tertiary)
-        .format(|v| format_speed_f64(f64::from(v)));
-
-    if !spec.timestamps.is_empty() {
-        chart = chart.labels(spec.timestamps.iter().cloned());
-    }
-    chart
+    prism_traffic_spline_chart(
+        spec.key,
+        spec.label,
+        spec.download_bps.to_vec(),
+        spec.upload_bps.to_vec(),
+        spec.height,
+        t.primary,
+        t.divider,
+    )
 }
 
 /// One labeled bar entry for daily, per-app, per-domain, or per-node traffic rankings.
@@ -170,7 +281,7 @@ pub fn traffic_split_bar(
                     text(format!("{proxy_label}: {}", format_bytes(proxy_bytes)))
                         .font(theme.kit.ty.small)
                         .color(t.text_muted)
-                        .single_line(),
+                        .truncate(),
                 ),
         )
         .child(
@@ -182,7 +293,7 @@ pub fn traffic_split_bar(
                     text(format!("{direct_label}: {}", format_bytes(direct_bytes)))
                         .font(theme.kit.ty.small)
                         .color(t.text_muted)
-                        .single_line(),
+                        .truncate(),
                 ),
         );
 

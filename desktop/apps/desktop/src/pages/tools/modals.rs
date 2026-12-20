@@ -1,20 +1,21 @@
 //! Full interactive Rune modal overlays for all 11 `ActiveModal` variants.
 
 use hacbox_core_client::{PolicyGroup, ProxyConfig, ProxyProfile, RoutingRule, RuleSetEntry};
+use hacbox_platform::PlatformKind;
 use hacbox_ui::{
-    AlertTone, HacGlyph, HacTheme, ModalSheetSpec, PrismButtonSize, PrismButtonVariant,
-    SegmentOption, StatusTone, TextFieldSpec, ToastTone, UiStrings, action_bar, chip_row,
-    collapsible_section, empty_state, filter_chip, format_bytes, format_timestamp_datetime,
-    hac_icon, hairline_divider, inline_alert_banner, key_value_row, labeled_password_input,
-    labeled_text_input, labeled_textarea, modal_sheet, pill_button, prism_card, prism_pill_button,
-    prism_segmented_control, progress_bar, protocol_color_badge, section_title, segmented_control,
-    setting_toggle_row, status_badge,
+    AlertTone, DashboardStyleKind, HacGlyph, HacTheme, ModalSheetSpec, PrismButtonSize,
+    PrismButtonVariant, ResolvedLocale, StatusTone, TextFieldSpec, ToastTone, UiStrings,
+    action_bar, chip_row, collapsible_section, dashboard_style_card, empty_state, filter_chip,
+    format_bytes, format_timestamp_datetime, hac_icon, hairline_divider, inline_alert_banner,
+    key_value_row, labeled_password_input, labeled_text_input, labeled_textarea, modal_sheet,
+    pill_button, prism_card, prism_pill_button, progress_bar, protocol_color_badge, section_title,
+    segmented_control, setting_toggle_row, status_badge, tiny_tag_pill,
 };
-use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, row, text};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app_state::{
-    ActiveModal, ChainEditorDraft, HacAppState, ImportDraft, NavPage, NodeEditorDraft,
-    OverridesDraft, PolicyGroupDraft, RoutingRuleDraft,
+    ActiveModal, ChainEditorDraft, DashboardStyle, HacAppState, ImportDraft, NavPage,
+    NodeEditorDraft, OverridesDraft, PolicyGroupDraft, RoutingRuleDraft,
 };
 use crate::commands::AppCommand;
 
@@ -91,6 +92,7 @@ pub fn view_active_modal(
         ActiveModal::RuleSetsDialog => view_rule_sets_modal(state, theme, s, layer),
         ActiveModal::Onboarding => view_onboarding_modal(state, theme, s, layer),
         ActiveModal::StartupUpdate => view_startup_update_modal(state, theme, s, layer),
+        ActiveModal::StylePicker => view_style_picker_modal(state, theme, s, layer),
         ActiveModal::ModeGuide => view_mode_guide_modal(state, theme, s, layer),
         ActiveModal::Confirm(cfg) => {
             let cmd = cfg.on_confirm.clone();
@@ -2160,162 +2162,361 @@ fn view_startup_update_modal(
     );
 }
 
+fn view_style_picker_modal(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let current = state.dashboard_style.to_kind();
+    let make_card = |kind: DashboardStyleKind| {
+        let key = format!("modal-style-picker-{}", kind.as_id().to_ascii_lowercase());
+        dashboard_style_card(
+            theme,
+            kind,
+            kind.label(s),
+            current == kind,
+            key,
+            move |st: &mut HacAppState| {
+                let next = DashboardStyle::from_kind(kind);
+                st.dashboard_style = next;
+                st.settings.dashboard_style = next.as_code().to_string();
+                st.settings.extra.remove("dashboardStyle");
+                let settings = Box::new(st.settings.clone());
+                st.dispatch(AppCommand::SaveSettings {
+                    settings,
+                    fields: vec!["dashboardStyle".to_string()],
+                    reload_if_running: false,
+                });
+                st.close_modal();
+            },
+        )
+    };
+
+    let grid = col()
+        .w_full()
+        .pt(2.0)
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .gap(14.0)
+                .child(make_card(DashboardStyleKind::Landmark))
+                .child(make_card(DashboardStyleKind::Bento)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(14.0)
+                .child(make_card(DashboardStyleKind::Minimal))
+                .child(make_card(DashboardStyleKind::Compact)),
+        );
+
+    let spec =
+        ModalSheetSpec::new("modal-style-picker", s.dashboard_style_title, true).width(512.0);
+    modal_sheet(
+        theme,
+        &spec,
+        vec![grid],
+        vec![],
+        |st: &mut HacAppState| st.close_modal(),
+        layer,
+    );
+}
+
+struct GuideModeItem {
+    glyph: HacGlyph,
+    title: &'static str,
+    badge: &'static str,
+    badge_accent: Option<Color>,
+    summary: &'static str,
+    detail: &'static str,
+}
+
 fn view_mode_guide_modal(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
     layer: &mut Vec<El>,
 ) {
-    let tab = state.modal_edits.mode_guide_tab.min(1);
-    let tab_seg = prism_segmented_control(
-        theme,
-        "modal-mode-guide-tab",
-        &[
-            SegmentOption::with_glyph(s.outbound_mode, HacGlyph::Route),
-            SegmentOption::with_glyph(s.dashboard_intake_label, HacGlyph::Bolt),
-        ],
-        tab,
-        true,
-        |st: &mut HacAppState, idx| st.modal_edits.mode_guide_tab = idx.min(1),
-    );
+    let t = &theme.tokens;
+    let is_windows = state.platform == PlatformKind::Windows;
 
-    let cards = if tab == 0 {
-        vec![
-            prism_card(
-                theme,
-                vec![
-                    section_title(
-                        theme,
-                        s.mode_rule,
-                        Some(pill_button(
-                            theme,
-                            "mode-guide-set-rule",
-                            s.mode_rule,
-                            state.settings.outbound_mode.eq_ignore_ascii_case("RULE"),
-                            false,
-                            |st: &mut HacAppState| {
-                                st.settings.outbound_mode = "RULE".into();
-                                st.dispatch(AppCommand::SetOutboundMode("RULE".into()));
-                            },
-                        )),
-                    ),
-                    text(s.mode_guide_rule_desc)
-                        .font(theme.kit.ty.small)
-                        .color(theme.tokens.text_muted)
-                        .wrap()
-                        .w_full(),
-                ],
-            ),
-            prism_card(
-                theme,
-                vec![
-                    section_title(
-                        theme,
-                        s.mode_global,
-                        Some(pill_button(
-                            theme,
-                            "mode-guide-set-global",
-                            s.mode_global,
-                            state.settings.outbound_mode.eq_ignore_ascii_case("GLOBAL"),
-                            false,
-                            |st: &mut HacAppState| {
-                                st.settings.outbound_mode = "GLOBAL".into();
-                                st.dispatch(AppCommand::SetOutboundMode("GLOBAL".into()));
-                            },
-                        )),
-                    ),
-                    text(s.mode_guide_global_desc)
-                        .font(theme.kit.ty.small)
-                        .color(theme.tokens.text_muted)
-                        .wrap()
-                        .w_full(),
-                ],
-            ),
-            prism_card(
-                theme,
-                vec![
-                    section_title(
-                        theme,
-                        s.mode_direct,
-                        Some(pill_button(
-                            theme,
-                            "mode-guide-set-direct",
-                            s.mode_direct,
-                            state.settings.outbound_mode.eq_ignore_ascii_case("DIRECT"),
-                            false,
-                            |st: &mut HacAppState| {
-                                st.settings.outbound_mode = "DIRECT".into();
-                                st.dispatch(AppCommand::SetOutboundMode("DIRECT".into()));
-                            },
-                        )),
-                    ),
-                    text(s.mode_guide_direct_desc)
-                        .font(theme.kit.ty.small)
-                        .color(theme.tokens.text_muted)
-                        .wrap()
-                        .w_full(),
-                ],
-            ),
-        ]
-    } else {
-        vec![
-            prism_card(
-                theme,
-                vec![
-                    section_title(theme, s.system_proxy, None),
-                    text(s.mode_guide_sysproxy_desc)
-                        .font(theme.kit.ty.small)
-                        .color(theme.tokens.text_muted)
-                        .wrap()
-                        .w_full(),
-                ],
-            ),
-            prism_card(
-                theme,
-                vec![
-                    section_title(theme, s.tun_mode, None),
-                    text(s.mode_guide_tun_desc)
-                        .font(theme.kit.ty.small)
-                        .color(theme.tokens.text_muted)
-                        .wrap()
-                        .w_full(),
-                ],
-            ),
-            prism_card(
-                theme,
-                vec![
-                    section_title(theme, s.win_bridge_mode, None),
-                    text(s.mode_guide_winbridge_desc)
-                        .font(theme.kit.ty.small)
-                        .color(theme.tokens.text_muted)
-                        .wrap()
-                        .w_full(),
-                ],
-            ),
-        ]
+    let (modes, combo_label, combo_body, tip_label, tip_body, rerun_label) = match s.locale {
+        ResolvedLocale::En => {
+            let mut m = vec![GuideModeItem {
+                glyph: HacGlyph::LocalProxy,
+                title: "System Proxy",
+                badge: "Browsers & Apps",
+                badge_accent: Some(t.primary),
+                summary: "Routes Chrome, Edge, and proxy-aware desktop apps through the local HTTP/SOCKS5 port.",
+                detail: "Zero driver overhead. Best kept on for daily browsing.",
+            }];
+            if is_windows {
+                m.push(GuideModeItem {
+                    glyph: HacGlyph::Apps,
+                    title: "App Bridge",
+                    badge: "Recommended Pair",
+                    badge_accent: Some(t.green),
+                    summary: "Transparently captures only the apps you check (Git, CLI tools, IDEs, games) without creating a virtual NIC.",
+                    detail: "Works alongside System Proxy. Supports 1-click CLI config sync for Git, npm, pip, and Cargo/Go.",
+                });
+            }
+            m.push(GuideModeItem {
+                glyph: HacGlyph::Bolt,
+                title: "TUN Mode",
+                badge: "Full-Device NIC",
+                badge_accent: None,
+                summary: "Creates a virtual network interface to capture all system traffic, including hidden child processes and UDP.",
+                detail: if is_windows {
+                    "Mutually exclusive with App Bridge. Configure Bypass / Proxy-Only lists independently in TUN Per-App."
+                } else {
+                    "Configure Bypass / Proxy-Only rules independently in TUN Per-App."
+                },
+            });
+            (
+                m,
+                "Recommended Setup: ",
+                if is_windows {
+                    "Each mode works independently (System Proxy is not required by the others). For daily use, keep System Proxy + App Bridge together; switch to TUN Mode alone for whole-machine capture or UDP games."
+                } else {
+                    "System Proxy and TUN Mode work independently. Keep System Proxy on for browsers, or switch to TUN Mode when non-proxy-aware terminals or IDEs need routing."
+                },
+                "Quick Discovery: ",
+                "If an app fails to route, open Tools -> Connections to inspect its active process and add it to App Bridge / TUN.",
+                "Setup Wizard",
+            )
+        }
+        ResolvedLocale::ZhTw => {
+            let mut m = vec![GuideModeItem {
+                glyph: HacGlyph::LocalProxy,
+                title: "系統代理",
+                badge: "瀏覽器與常規軟體",
+                badge_accent: Some(t.primary),
+                summary: "設定系統 HTTP / SOCKS5 代理連接埠，瀏覽器及支援系統代理的桌面軟體會自動套用。",
+                detail: "無需驅動、零額外開銷，建議日常常駐開啟。",
+            }];
+            if is_windows {
+                m.push(GuideModeItem {
+                    glyph: HacGlyph::Apps,
+                    title: "透明代理",
+                    badge: "Windows 推薦搭配",
+                    badge_accent: Some(t.green),
+                    summary: "針對不走系統代理的軟體（如 Git、終端 CLI、開發工具、遊戲客戶端）按處理程序精準接管並嗅探網域。",
+                    detail: "不建立虛擬網卡，可與「系統代理」同時開啟；支援一鍵「同步設定」寫入本地工具。",
+                });
+            }
+            m.push(GuideModeItem {
+                glyph: HacGlyph::Bolt,
+                title: "TUN 模式",
+                badge: "全機虛擬網卡",
+                badge_accent: None,
+                summary: "建立虛擬網卡接管整機流量（含未知子處理程序與 UDP），適合需要全局兜底的場景。",
+                detail: if is_windows {
+                    "與「透明代理」互斥；可在「TUN 分應用」中單獨設定略過或僅代理名單。"
+                } else {
+                    "可在「TUN 分應用」中單獨設定略過或僅代理名單。"
+                },
+            });
+            (
+                m,
+                "日常推薦組合：",
+                if is_windows {
+                    "三個開關可獨立啟用（系統代理並非透明代理或 TUN 的前提）。日常推薦「系統代理 + 透明代理」同開；若需整機接管或 UDP 遊戲，可單開「TUN 模式」。"
+                } else {
+                    "系統代理與 TUN 模式可獨立啟用。日常開啟「系統代理」，需要接管終端或底層程式時可單開「TUN 模式」。"
+                },
+                "排障小技巧：",
+                "若某軟體走不通，前往「工具 → 活躍連線」檢視實際連網處理程序並加入透明代理或 TUN 分應用。",
+                "重新引導",
+            )
+        }
+        ResolvedLocale::ZhCn => {
+            let mut m = vec![GuideModeItem {
+                glyph: HacGlyph::LocalProxy,
+                title: "系统代理",
+                badge: "浏览器与常规软件",
+                badge_accent: Some(t.primary),
+                summary: "配置系统 HTTP / SOCKS5 代理端口，浏览器及支持系统代理的桌面软件会自动生效。",
+                detail: "无需驱动、零额外开销，建议日常常驻开启。",
+            }];
+            if is_windows {
+                m.push(GuideModeItem {
+                    glyph: HacGlyph::Apps,
+                    title: "透明代理",
+                    badge: "Windows 推荐搭配",
+                    badge_accent: Some(t.green),
+                    summary: "针对不走系统代理的软件（如 Git、终端 CLI、开发工具、游戏客户端）按进程精准接管并嗅探域名。",
+                    detail: "不创建虚拟网卡，可与「系统代理」同时开启；支持一键「同步配置」写入本地工具。",
+                });
+            }
+            m.push(GuideModeItem {
+                glyph: HacGlyph::Bolt,
+                title: "TUN 模式",
+                badge: "全机虚拟网卡",
+                badge_accent: None,
+                summary: "创建虚拟网卡接管整机流量（含未知子进程与 UDP），适合需要全机兜底或外服游戏的场景。",
+                detail: if is_windows {
+                    "与「透明代理」互斥；可在「TUN 分应用」单独设置绕过或仅代理白名单。"
+                } else {
+                    "可在「TUN 分应用」单独设置绕过或仅代理白名单。"
+                },
+            });
+            (
+                m,
+                "日常推荐组合：",
+                if is_windows {
+                    "三个开关互相独立（系统代理并非另外两种的前提）。日常推荐「系统代理 + 透明代理」同开；若需整机兜底或 UDP 游戏，直接单开「TUN 模式」即可。"
+                } else {
+                    "系统代理与 TUN 模式互相独立。日常开启「系统代理」，需要接管终端或底层不走代理的程序时可单开「TUN 模式」。"
+                },
+                "排障小技巧：",
+                "若某软件走不通，去「工具 → 活跃连接」找到实际连网进程，点击加入透明代理或 TUN 分应用即可一键收录。",
+                "重新配置引导",
+            )
+        }
     };
 
-    let mut body = vec![tab_seg];
-    body.extend(cards);
+    let mut mode_cards = col().w_full().gap(10.0);
+    for m in modes {
+        let icon_well = el()
+            .size(36.0, 36.0)
+            .radius(11.0)
+            .continuous_corners()
+            .fill(t.primary.alpha(0.12))
+            .center()
+            .child(hac_icon(m.glyph, 18.0, t.primary, false))
+            .a11y_hidden();
 
-    prism_modal_sheet(
-        theme,
-        "modal-mode-guide",
-        s.mode_guide_title,
-        None,
-        560.0,
-        None,
-        body,
-        vec![prism_pill_button(
+        let copy_col = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .child(
+                        text(m.title)
+                            .font(theme.ty.row_title_medium)
+                            .color(t.text)
+                            .single_line(),
+                    )
+                    .child(tiny_tag_pill(theme, m.badge, m.badge_accent)),
+            )
+            .child(
+                text(m.summary)
+                    .font(theme.ty.caption)
+                    .color(t.text)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
+                text(m.detail)
+                    .font(theme.ty.micro)
+                    .color(t.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
+
+        mode_cards = mode_cards.child(
+            row()
+                .w_full()
+                .padding(14.0)
+                .gap(14.0)
+                .items_start()
+                .radius(18.0)
+                .continuous_corners()
+                .fill(t.block)
+                .border(1.0, t.card_border)
+                .child(icon_well)
+                .child(copy_col),
+        );
+    }
+
+    // Borderless soft-blue tip strip matching Electron Image 6
+    let tip_box = col()
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(t.primary.alpha(0.07))
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(combo_label)
+                        .font(theme.ty.caption_medium)
+                        .color(t.primary),
+                )
+                .child(
+                    text(combo_body)
+                        .font(theme.ty.caption)
+                        .color(t.text)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(tip_label)
+                        .font(theme.ty.caption_medium)
+                        .color(t.primary),
+                )
+                .child(
+                    text(tip_body)
+                        .font(theme.ty.caption)
+                        .color(t.text_muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+
+    let footer_row = row()
+        .w_full()
+        .pt(4.0)
+        .center_y()
+        .justify_between()
+        .child(prism_pill_button(
+            theme,
+            "mode-guide-rerun-onboarding",
+            rerun_label,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Sm,
+            false,
+            |st: &mut HacAppState| {
+                st.modal = ActiveModal::Onboarding;
+                st.sync_modal_edits_from_active();
+            },
+        ))
+        .child(prism_pill_button(
             theme,
             "modal-mode-guide-done",
             s.done,
-            Some(HacGlyph::Check),
+            None,
             PrismButtonVariant::Primary,
-            PrismButtonSize::Md,
+            PrismButtonSize::Sm,
             false,
             |st: &mut HacAppState| st.close_modal(),
-        )],
+        ));
+
+    let spec = ModalSheetSpec::new("modal-mode-guide", s.usage_guide_title, true).width(576.0);
+    modal_sheet(
+        theme,
+        &spec,
+        vec![mode_cards, tip_box, footer_row],
+        vec![],
+        |st: &mut HacAppState| st.close_modal(),
         layer,
     );
 }

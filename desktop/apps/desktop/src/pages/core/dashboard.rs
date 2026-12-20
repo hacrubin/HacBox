@@ -1,31 +1,35 @@
 //! Dashboard screen: 1:1 Electron Prism rebuild of all 4 authentic HacBox layouts
-//! (`Landmark`, `Classic`, `Focus`, `Compact`) with panoramic SVG landmarks, multi-color vector
-//! country flags, `HeroPowerCapsule` & `HeroConnectOrb`, live `LineChart`, Egress IP inspector,
-//! Quick Toggles (System Proxy takeover detection + reclaim, TUN privilege badge, Windows-only
-//! WinBridge, Outbound Mode), and runtime notice banners.
+//! (`Landmark`, `Classic`, `Focus`, `Compact`) matching Electron `DashboardStylesDesktop.tsx`
+//! and `DashboardPage.tsx` pixel-for-pixel:
+//! - Borderless Prism error/degraded notices only (zero privilege/update clutter banners)
+//! - Pure-CPU smooth cubic-Bezier `TrafficChart` spline with vertical gradient fill
+//! - Spring-animated sliding-capsule `prism_segmented_control`
+//! - Exact intake order: System Proxy -> WinBridge [Proxy N] > (Windows) -> TUN Mode >
+//! - Expandable `EgressExpandedDrawer` (`state.dashboard_egress_expanded`)
+//! - Sculpted `164×164` Dual-Squircle HacBox Prism Orb in Focus sanctuary
 //!
 //! Zero Unicode/ASCII fake icons; 100% `CpuFirst::Only` safe.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hacbox_core_client::{
-    CoreState, SystemProxyCheck, WinBridgeState, resolve_win_bridge_runtime_state,
+    CoreState, EgressIpInfo, SystemProxyCheck, WinBridgeState, resolve_win_bridge_runtime_state,
 };
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, ProxyHealthBadge,
-    SegmentOption, StatusTone, ThroughputChartSpec, UiStrings, country_flag_svg, format_bytes,
-    format_duration_ms, format_latency_ms, format_speed, hac_icon, hairline_divider,
-    hero_connect_orb, hero_power_capsule, infer_country_code_from_node_name, inline_alert_banner,
-    latency_colors, latency_pill, mask_ip, panoramic_landmark_art, prism_grouped_card,
-    prism_pill_button, prism_segmented_control, prism_switch, protocol_color_badge,
-    protocol_short_tag, pulsing_status_dot, throughput_line_chart, tiny_tag_pill,
+    ResolvedLocale, SegmentOption, StatusTone, ThroughputChartSpec, UiStrings, country_flag_svg,
+    format_bytes, format_duration_ms, format_latency_ms, format_speed, hac_icon, hairline_divider,
+    hairline_divider_inset, hero_connect_orb, hero_power_capsule,
+    infer_country_code_from_node_name, inline_alert_banner, latency_colors, latency_pill, mask_ip,
+    panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_segmented_control,
+    prism_switch, protocol_color_badge, protocol_short_tag, pulsing_status_dot,
+    throughput_line_chart_static, tiny_tag_pill,
 };
-use hacbox_updater::DesktopUpdatePhase;
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
 use super::micro_icon_button;
-use crate::app_state::{ActiveModal, DashboardStyle, HacAppState, NavPage};
+use crate::app_state::{DashboardStyle, HacAppState, NavPage};
 use crate::commands::AppCommand;
 
 fn status_dot_and_label(
@@ -88,32 +92,31 @@ fn active_group_name(state: &HacAppState) -> Option<&str> {
 }
 
 fn intake_summary_label(state: &HacAppState, s: &'static UiStrings) -> String {
-    if state
-        .settings
-        .outbound_mode
-        .trim()
-        .eq_ignore_ascii_case("DIRECT")
-    {
+    if is_direct_mode(state) {
         return s.mode_direct.to_string();
     }
     let mut parts = Vec::new();
     if state.settings.tun_enabled {
         parts.push("TUN");
     } else if state.platform == PlatformKind::Windows && state.settings.win_bridge_enabled {
-        parts.push("WinBridge");
+        parts.push(s.win_bridge_mode);
     }
     if state.settings.system_proxy_enabled {
         parts.push(s.system_proxy);
     }
     if parts.is_empty() {
-        let port = if state.status.mixed_port > 0 {
-            state.status.mixed_port
-        } else {
-            state.settings.mixed_port.max(7890)
-        };
+        let port = effective_mixed_port(state);
         format!(":{port}")
     } else {
         parts.join(" + ")
+    }
+}
+
+fn effective_mixed_port(state: &HacAppState) -> u16 {
+    if state.status.mixed_port > 0 {
+        state.status.mixed_port
+    } else {
+        state.settings.mixed_port.max(7890)
     }
 }
 
@@ -158,6 +161,9 @@ fn is_transitioning(state: &HacAppState) -> bool {
     )
 }
 
+/// Only surfaces genuine error / degraded states in borderless Prism notice cards
+/// (matches Electron `DashboardPage.tsx` & Android `DashboardScreen.kt`: zero privilege or
+/// update-available clutter boxes above Dashboard!).
 fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> Vec<El> {
     let mut notices = Vec::new();
 
@@ -180,7 +186,7 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
         ));
     }
 
-    // System proxy external takeover banner with one-click reclaim (keeps `dash-reclaim-sysproxy` key)
+    // System proxy external takeover notice with one-click reclaim (keeps `dash-reclaim-sysproxy` key)
     if state.sys_proxy_status == SystemProxyCheck::External {
         notices.push(inline_alert_banner(
             theme,
@@ -219,7 +225,7 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
         ));
     }
 
-    // Windows WinBridge degraded state banner (strictly Windows-only)
+    // Windows WinBridge degraded state notice (strictly Windows-only)
     if state.platform == PlatformKind::Windows {
         let wb = resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings));
         match wb {
@@ -267,60 +273,7 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
         }
     }
 
-    // Privilege / Service install banner when TUN/WinBridge is requested or privilege not ready
-    let needs_privilege = !state.privilege.tun_ready
-        && (state.settings.tun_enabled
-            || (state.platform == PlatformKind::Windows && state.settings.win_bridge_enabled)
-            || state.privilege.message.is_some());
-    if needs_privilege {
-        let (msg, install_label) = match state.platform {
-            PlatformKind::Windows => (
-                state
-                    .privilege
-                    .message
-                    .as_deref()
-                    .filter(|m| !m.trim().is_empty())
-                    .unwrap_or(s.priv_need_win),
-                s.priv_install_win,
-            ),
-            PlatformKind::Linux => (
-                state
-                    .privilege
-                    .message
-                    .as_deref()
-                    .filter(|m| !m.trim().is_empty())
-                    .unwrap_or(s.priv_need_linux),
-                s.priv_install_linux,
-            ),
-            PlatformKind::MacOS => (
-                state
-                    .privilege
-                    .message
-                    .as_deref()
-                    .filter(|m| !m.trim().is_empty())
-                    .unwrap_or(s.priv_need_mac),
-                s.priv_install_mac,
-            ),
-        };
-        notices.push(inline_alert_banner(
-            theme,
-            AlertTone::Warning,
-            Some(s.tun_need_auth_tag),
-            msg,
-            Some(prism_pill_button(
-                theme,
-                "dash-install-service",
-                install_label,
-                Some(HacGlyph::Key),
-                PrismButtonVariant::Primary,
-                PrismButtonSize::Sm,
-                false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
-            )),
-        ));
-    }
-
-    // Linux GNOME tray-host missing guidance banner
+    // Linux GNOME tray-host missing guidance notice
     if state.linux_tray_host_missing {
         let guidance = state
             .linux_tray_guidance
@@ -336,69 +289,16 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
         ));
     }
 
-    // Startup Update available notice banner
-    if state.update_state.has_update {
-        let target = state
-            .update_state
-            .release
-            .as_ref()
-            .map(|r| r.latest_version.as_str())
-            .filter(|v| !v.is_empty())
-            .unwrap_or(state.update_state.target_version.as_str());
-        let title = if state.update_state.phase == DesktopUpdatePhase::Ready {
-            s.update_ready_title
-        } else {
-            s.update_available_title
-        };
-        let desc = if target.is_empty() {
-            title.to_string()
-        } else {
-            format!("{title}: v{target}")
-        };
-        notices.push(inline_alert_banner(
-            theme,
-            AlertTone::Info,
-            Some(s.updates_title),
-            desc,
-            Some(
-                row()
-                    .center_y()
-                    .gap(6.0)
-                    .child(prism_pill_button(
-                        theme,
-                        "dash-update-details",
-                        s.startup_update_notes_label,
-                        Some(HacGlyph::Info),
-                        PrismButtonVariant::Secondary,
-                        PrismButtonSize::Sm,
-                        false,
-                        |st: &mut HacAppState| {
-                            st.modal = ActiveModal::StartupUpdate;
-                        },
-                    ))
-                    .child(prism_pill_button(
-                        theme,
-                        "dash-open-updates",
-                        s.nav_updates,
-                        Some(HacGlyph::Update),
-                        PrismButtonVariant::Primary,
-                        PrismButtonSize::Sm,
-                        false,
-                        |st: &mut HacAppState| st.navigate(NavPage::Updates),
-                    )),
-            ),
-        ));
-    }
-
     notices
 }
 
-/// 1:1 Electron Landmark/Compact `36pt`-tall pill Connect / Disconnect button.
+/// 1:1 Electron Landmark/Compact pill Connect / Disconnect button.
 fn landmark_connect_pill(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
     key: &str,
+    height: f32,
 ) -> El {
     let t = &theme.tokens;
     let running = state.is_running();
@@ -435,7 +335,7 @@ fn landmark_connect_pill(
         .key(key)
         .role("button")
         .label(label)
-        .h(36.0)
+        .h(height)
         .px(16.0)
         .gap(7.0)
         .center()
@@ -467,8 +367,48 @@ fn landmark_connect_pill(
     }
 }
 
-/// Compact inline Egress IP control used inside the Landmark telemetry dock, Focus sanctuary footer,
-/// Classic hero footer, and Compact inspector.
+fn quality_meta(
+    info: &EgressIpInfo,
+    theme: &HacTheme,
+    locale: ResolvedLocale,
+) -> Option<(String, Color)> {
+    let t = &theme.tokens;
+    let q = info.quality.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let (label, color) = match q.as_str() {
+        "clean" | "good" | "low" => (
+            match locale {
+                ResolvedLocale::En => "Clean",
+                ResolvedLocale::ZhTw => "純淨度 良好",
+                ResolvedLocale::ZhCn => "纯净度 良好",
+            },
+            t.green,
+        ),
+        "moderate" | "medium" | "fair" => (
+            match locale {
+                ResolvedLocale::En => "Moderate",
+                ResolvedLocale::ZhTw => "純淨度 一般",
+                ResolvedLocale::ZhCn => "纯净度 一般",
+            },
+            t.amber,
+        ),
+        "risky" | "high" | "poor" => (
+            match locale {
+                ResolvedLocale::En => "Risky",
+                ResolvedLocale::ZhTw => "純淨度 較差",
+                ResolvedLocale::ZhCn => "纯净度 较差",
+            },
+            t.red,
+        ),
+        _ => (info.quality.as_str(), t.text_muted),
+    };
+    Some((label.to_string(), color))
+}
+
+/// 1:1 Electron `InlineEgressControl`: flag + clickable masked/revealed IP + quality/route pill
+/// + org/location line with chevron toggling `dashboard_egress_expanded` + trailing refresh button.
 fn build_inline_egress(
     state: &HacAppState,
     theme: &HacTheme,
@@ -502,40 +442,70 @@ fn build_inline_egress(
         } else {
             mask_ip(&info.ip)
         };
-        let ip_for_copy = info.ip.clone();
-        let loc = match (info.country.trim(), info.city.trim()) {
-            ("", "") => info.org.trim().to_string(),
-            (c, "") => c.to_string(),
-            ("", ci) => ci.to_string(),
-            (c, ci) => format!("{c} · {ci}"),
+        let sub_text = if !info.org.trim().is_empty() {
+            info.org.trim().to_string()
+        } else {
+            match (info.country.trim(), info.city.trim()) {
+                ("", "") => "--".to_string(),
+                (c, "") => c.to_string(),
+                ("", ci) => ci.to_string(),
+                (c, ci) => format!("{c} · {ci}"),
+            }
         };
 
-        let reveal_btn = micro_icon_button(
-            theme,
-            "dash-egress-reveal",
-            if state.dashboard_ip_revealed {
-                HacGlyph::EyeOff
-            } else {
-                HacGlyph::Eye
-            },
-            s.egress_ip,
-            false,
-            false,
-            |st: &mut HacAppState| {
+        let badge = if let Some((q_label, q_color)) = quality_meta(info, theme, s.locale) {
+            tiny_tag_pill(theme, q_label, Some(q_color))
+        } else {
+            tiny_tag_pill(
+                theme,
+                if info.is_direct {
+                    s.egress_direct
+                } else {
+                    s.egress_proxy
+                },
+                (!info.is_direct).then_some(t.primary),
+            )
+        };
+
+        let ip_btn = row()
+            .key("dash-egress-reveal")
+            .role("button")
+            .label(s.egress_ip)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .center_y()
+            .gap(6.0)
+            .min_w(0.0)
+            .on_press(|st: &mut HacAppState| {
                 st.dashboard_ip_revealed = !st.dashboard_ip_revealed;
-            },
-        );
-        let copy_btn = micro_icon_button(
-            theme,
-            "dash-egress-copy",
-            HacGlyph::Copy,
-            s.copy_ip,
-            false,
-            info.ip.trim().is_empty(),
-            move |st: &mut HacAppState, tx: &mut Tx| {
-                st.copy_text_with_toast(tx, ip_for_copy.clone());
-            },
-        );
+            })
+            .child(text(shown_ip).font(theme.ty.mono).color(t.text).truncate())
+            .child(badge);
+
+        let expand_glyph = if state.dashboard_egress_expanded {
+            HacGlyph::ArrowUp
+        } else {
+            HacGlyph::ChevronDown
+        };
+        let org_toggle = row()
+            .key("dash-egress-expand")
+            .role("button")
+            .label(sub_text.clone())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .center_y()
+            .gap(4.0)
+            .min_w(0.0)
+            .on_press(|st: &mut HacAppState| {
+                st.dashboard_egress_expanded = !st.dashboard_egress_expanded;
+            })
+            .child(
+                text(sub_text)
+                    .font(theme.ty.micro)
+                    .color(t.text_muted)
+                    .truncate(),
+            )
+            .child(hac_icon(expand_glyph, 11.0, t.text_faint, false));
 
         row()
             .w_full()
@@ -552,55 +522,20 @@ fn build_inline_egress(
                     .child(country_flag_svg(
                         theme,
                         &info.country_code,
-                        if compact { 24.0 } else { 30.0 },
-                        if compact { 16.0 } else { 20.0 },
+                        if compact { 26.0 } else { 32.0 },
+                        if compact { 17.0 } else { 21.0 },
                     ))
                     .child(
                         col()
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
-                            .gap(1.0)
-                            .child(
-                                row()
-                                    .center_y()
-                                    .gap(6.0)
-                                    .child(
-                                        text(shown_ip)
-                                            .font(theme.ty.mono)
-                                            .color(t.text)
-                                            .single_line(),
-                                    )
-                                    .child(tiny_tag_pill(
-                                        theme,
-                                        if info.is_direct {
-                                            s.egress_direct
-                                        } else {
-                                            s.egress_proxy
-                                        },
-                                        (!info.is_direct).then_some(t.primary),
-                                    )),
-                            )
-                            .child(
-                                text(if loc.is_empty() {
-                                    "--".to_string()
-                                } else {
-                                    loc
-                                })
-                                .font(theme.ty.micro)
-                                .color(t.text_muted)
-                                .truncate(),
-                            ),
+                            .gap(2.0)
+                            .child(ip_btn)
+                            .child(org_toggle),
                     ),
             )
-            .child(
-                row()
-                    .center_y()
-                    .gap(2.0)
-                    .child(reveal_btn)
-                    .child(copy_btn)
-                    .child(refresh_btn),
-            )
+            .child(refresh_btn)
     } else {
         row()
             .w_full()
@@ -629,7 +564,7 @@ fn build_inline_egress(
                                 })
                                 .font(theme.ty.caption)
                                 .color(t.text_faint)
-                                .single_line(),
+                                .truncate(),
                             ),
                     ),
             )
@@ -637,27 +572,187 @@ fn build_inline_egress(
     }
 }
 
-/// 1:1 Electron `DesktopIntakeControlRow`: `14pt` radius inset row with `28×28` tinted SVG icon well,
-/// title, optional semantic status pill, and `prism_switch`.
+/// 1:1 Electron `EgressExpandedDrawer`: clean borderless `t.block` `14pt` inset card displaying
+/// Org, ASN, Region, Type, Full IP + Copy button, and Probe Source when expanded.
+fn build_egress_expanded_drawer(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+) -> Option<El> {
+    if !state.dashboard_egress_expanded {
+        return None;
+    }
+    let info = state.egress_ip.as_ref()?;
+    let t = &theme.tokens;
+
+    let (l_org, l_region, l_type, l_full_ip, l_source) = match s.locale {
+        ResolvedLocale::En => ("Org", "Region", "Type", "Full IP", "Source"),
+        ResolvedLocale::ZhTw => ("組織", "地區", "類型", "完整 IP", "探測源"),
+        ResolvedLocale::ZhCn => ("组织", "地区", "类型", "完整 IP", "探测源"),
+    };
+
+    let region_val = match (info.country.trim(), info.city.trim()) {
+        ("", "") => "--".to_string(),
+        (c, "") => c.to_string(),
+        ("", ci) => ci.to_string(),
+        (c, ci) => format!("{c} · {ci}"),
+    };
+    let org_val = if info.org.trim().is_empty() {
+        "--"
+    } else {
+        info.org.trim()
+    };
+    let asn_val = if info.asn.trim().is_empty() {
+        "--"
+    } else {
+        info.asn.trim()
+    };
+    let type_val = if info.ip_type.trim().is_empty() {
+        if info.is_direct {
+            s.egress_direct
+        } else {
+            s.egress_proxy
+        }
+    } else {
+        info.ip_type.trim()
+    };
+    let source_val = if info.source.trim().is_empty() {
+        "--"
+    } else {
+        info.source.trim()
+    };
+
+    let drawer_field = |label: &str, value: String, mono: bool| {
+        col()
+            .grow(1.0)
+            .shrink()
+            .min_w(110.0)
+            .gap(2.0)
+            .child(
+                text(label)
+                    .font(theme.ty.micro)
+                    .color(t.text_muted)
+                    .single_line(),
+            )
+            .child(
+                text(value)
+                    .font(if mono {
+                        theme.ty.mono_sm
+                    } else {
+                        theme.ty.caption_medium
+                    })
+                    .color(t.text)
+                    .truncate(),
+            )
+    };
+
+    let ip_for_copy = info.ip.clone();
+    let full_ip_cell = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(140.0)
+        .gap(2.0)
+        .child(
+            text(l_full_ip)
+                .font(theme.ty.micro)
+                .color(t.text_muted)
+                .single_line(),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    text(info.ip.clone())
+                        .font(theme.ty.mono_sm)
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(micro_icon_button(
+                    theme,
+                    "dash-egress-copy",
+                    HacGlyph::Copy,
+                    s.copy_ip,
+                    false,
+                    info.ip.trim().is_empty(),
+                    move |st: &mut HacAppState, tx: &mut Tx| {
+                        st.copy_text_with_toast(tx, ip_for_copy.clone());
+                    },
+                )),
+        );
+
+    Some(
+        col()
+            .key("dash-egress-drawer")
+            .w_full()
+            .px(14.0)
+            .py(11.0)
+            .gap(10.0)
+            .radius(14.0)
+            .continuous_corners()
+            .fill(t.block)
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(14.0)
+                    .child(drawer_field(l_org, org_val.to_string(), false))
+                    .child(drawer_field("ASN", asn_val.to_string(), true))
+                    .child(drawer_field(l_region, region_val, false)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .center_y()
+                    .gap(14.0)
+                    .child(drawer_field(l_type, type_val.to_string(), false))
+                    .child(full_ip_cell)
+                    .child(drawer_field(l_source, source_val.to_string(), true)),
+            ),
+    )
+}
+
+/// 1:1 Electron `DesktopIntakeControlRow`:
+/// - Active row fill = `rune_kit::over(t.primary.alpha(0.08), t.card)`, inactive = `t.block`
+/// - `28×28` `radius(9.0)` icon well = `t.primary.alpha(0.14)` active / `t.card` inactive
+/// - Optional clickable label navigating to WinBridge / TUN Per-App settings with `ChevronRight`
 #[allow(clippy::too_many_arguments)]
-fn intake_control_row<M>(
+fn intake_control_row<M1, M2>(
     theme: &HacTheme,
     switch_key: &str,
     glyph: HacGlyph,
     title: &str,
-    badge: Option<(&str, StatusTone)>,
+    badge: Option<(String, StatusTone)>,
     checked: bool,
     disabled: bool,
-    on_toggle: impl rune::IntoPressHandler<M>,
+    standalone_card: bool,
+    on_label_click: Option<impl rune::IntoPressHandler<M1>>,
+    on_toggle: impl rune::IntoPressHandler<M2>,
 ) -> El {
     let t = &theme.tokens;
     let active_tint = checked && !disabled;
+
+    let row_bg = if active_tint {
+        rune_kit::over(t.primary.alpha(0.08), t.card)
+    } else if standalone_card {
+        t.card
+    } else {
+        t.block
+    };
+    let well_bg = if active_tint {
+        t.primary.alpha(0.14)
+    } else if standalone_card {
+        t.block
+    } else {
+        t.card
+    };
 
     let icon_well = el()
         .size(28.0, 28.0)
         .radius(9.0)
         .continuous_corners()
-        .fill(if active_tint { t.primary_soft } else { t.card })
+        .fill(well_bg)
         .center()
         .child(hac_icon(
             glyph,
@@ -667,44 +762,112 @@ fn intake_control_row<M>(
         ))
         .a11y_hidden();
 
-    let mut label_col = row()
+    let mut label_row = row()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .center_y()
-        .gap(8.0)
+        .gap(7.0)
         .child(
             text(title)
-                .font(theme.ty.body_medium)
-                .color(if disabled { t.text_faint } else { t.text })
-                .single_line(),
+                .font(if active_tint {
+                    theme.ty.body_medium
+                } else {
+                    theme.ty.body
+                })
+                .color(if disabled {
+                    t.text_faint
+                } else if active_tint {
+                    t.primary
+                } else {
+                    t.text
+                })
+                .truncate(),
         );
     if let Some((tag, tone)) = badge {
-        label_col = label_col.child(tiny_tag_pill(
+        label_row = label_row.child(tiny_tag_pill(
             theme,
             tag,
             (!matches!(tone, StatusTone::Neutral)).then(|| tone.accent_color(theme)),
         ));
     }
 
-    row()
+    let leading = if let Some(handler) = on_label_click {
+        row()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .gap(10.0)
+            .role("button")
+            .label(title)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .on_press(handler)
+            .child(icon_well)
+            .child(label_row)
+            .child(hac_icon(
+                HacGlyph::ChevronRight,
+                13.0,
+                if active_tint {
+                    t.primary.alpha(0.70)
+                } else {
+                    t.text_faint
+                },
+                false,
+            ))
+    } else {
+        row()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .gap(10.0)
+            .child(icon_well)
+            .child(label_row)
+    };
+
+    let mut container = row()
         .w_full()
-        .px(12.0)
-        .py(9.0)
+        .px(if standalone_card { 14.0 } else { 12.0 })
+        .py(if standalone_card { 11.0 } else { 9.0 })
         .gap(10.0)
         .center_y()
         .justify_between()
-        .radius(14.0)
+        .radius(if standalone_card { 18.0 } else { 14.0 })
         .continuous_corners()
-        .fill(t.block)
-        .child(icon_well)
-        .child(label_col)
+        .fill(row_bg)
+        .child(leading)
         .child(prism_switch(
             theme, switch_key, title, checked, disabled, on_toggle,
-        ))
+        ));
+    if standalone_card {
+        container = container.grow(1.0).shrink().min_w(205.0).border(
+            1.0,
+            if active_tint {
+                t.primary.alpha(0.22)
+            } else {
+                t.card_border
+            },
+        );
+    }
+    container
 }
 
+/// Exact Electron intake order:
+/// 1. System Proxy (`系统代理`)
+/// 2. WinBridge (`透明代理 [代理 N] >`, strictly Windows-only)
+/// 3. TUN Mode (`TUN 模式 >`, with inline amber badge when unprivileged)
 fn build_intake_rows(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> Vec<El> {
+    build_intake_rows_styled(state, theme, s, false)
+}
+
+fn build_intake_rows_styled(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    standalone_cards: bool,
+) -> Vec<El> {
     let sys_badge_state = if state.status.system_proxy_waiting.unwrap_or(false) {
         ProxyHealthBadge::WaitingNetwork
     } else {
@@ -724,7 +887,7 @@ fn build_intake_rows(state: &HacAppState, theme: &HacTheme, s: &'static UiString
             ProxyHealthBadge::Checking => StatusTone::Info,
             ProxyHealthBadge::Ok => StatusTone::Neutral,
         };
-        (label, tone)
+        (label.to_string(), tone)
     });
 
     let mut rows = vec![intake_control_row(
@@ -735,52 +898,97 @@ fn build_intake_rows(state: &HacAppState, theme: &HacTheme, s: &'static UiString
         sys_badge,
         state.settings.system_proxy_enabled,
         false,
+        standalone_cards,
+        None::<fn(&mut HacAppState)>,
         |st: &mut HacAppState| st.dispatch(AppCommand::ToggleSystemProxy),
     )];
 
-    let tun_tag = if state.privilege.tun_ready {
-        (s.tun_ready_tag, StatusTone::Success)
-    } else {
-        (s.tun_need_auth_tag, StatusTone::Warning)
-    };
-    rows.push(intake_control_row(
-        theme,
-        "dash-toggle-tun",
-        HacGlyph::Route,
-        s.tun_mode,
-        Some(tun_tag),
-        state.settings.tun_enabled,
-        false,
-        |st: &mut HacAppState| st.dispatch(AppCommand::ToggleTun),
-    ));
-
+    // Strictly Windows-only WinBridge second (matching Electron Images 1/3/4/5)
     if state.platform == PlatformKind::Windows {
         let wb_state = resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings));
+        let wb_app_count = state
+            .settings
+            .win_bridge_entries
+            .iter()
+            .filter(|e| e.enabled)
+            .count()
+            + state.settings.win_bridge_bundles.len();
         let wb_badge = match wb_state {
-            WinBridgeState::Active => Some((s.win_bridge_ready_tag, StatusTone::Success)),
-            WinBridgeState::Standby => Some((s.win_bridge_standby_tag, StatusTone::Neutral)),
-            WinBridgeState::WaitingNetwork => Some((s.win_bridge_waiting_tag, StatusTone::Warning)),
-            WinBridgeState::Recovering => Some((s.win_bridge_recovering_tag, StatusTone::Info)),
-            WinBridgeState::Failed => Some((s.win_bridge_failed_tag, StatusTone::Danger)),
-            WinBridgeState::Off => {
-                if !state.privilege.win_bridge_available {
-                    Some((s.win_bridge_missing_tag, StatusTone::Warning))
-                } else {
-                    None
-                }
+            WinBridgeState::WaitingNetwork => {
+                Some((s.win_bridge_waiting_tag.to_string(), StatusTone::Warning))
             }
+            WinBridgeState::Recovering => {
+                Some((s.win_bridge_recovering_tag.to_string(), StatusTone::Info))
+            }
+            WinBridgeState::Failed => {
+                Some((s.win_bridge_failed_tag.to_string(), StatusTone::Danger))
+            }
+            _ if !state.privilege.win_bridge_available => {
+                Some((s.win_bridge_missing_tag.to_string(), StatusTone::Warning))
+            }
+            _ if wb_app_count > 0 => {
+                let tag = match s.locale {
+                    ResolvedLocale::En => format!("Proxy {wb_app_count}"),
+                    _ => format!("代理 {wb_app_count}"),
+                };
+                Some((tag, StatusTone::Accent))
+            }
+            _ => None,
         };
         rows.push(intake_control_row(
             theme,
             "dash-toggle-winbridge",
-            HacGlyph::Bolt,
+            HacGlyph::Apps,
             s.win_bridge_mode,
             wb_badge,
             state.settings.win_bridge_enabled,
             state.settings.tun_enabled,
+            standalone_cards,
+            Some(|st: &mut HacAppState| {
+                st.app_proxy_scope = "win_bridge".to_string();
+                st.navigate(NavPage::AppProxy);
+            }),
             |st: &mut HacAppState| st.dispatch(AppCommand::ToggleWinBridge),
         ));
     }
+
+    // TUN Mode third (inline amber badge only when unprivileged; label opens AppProxy TUN tab)
+    let tun_badge = if !state.privilege.tun_ready {
+        Some((s.tun_need_auth_tag.to_string(), StatusTone::Warning))
+    } else {
+        let tun_app_count = state
+            .settings
+            .per_app_entries
+            .iter()
+            .filter(|e| e.enabled)
+            .count()
+            + state.settings.tun_app_bundles.len();
+        if state.settings.per_app_enabled && tun_app_count > 0 {
+            let tag = match s.locale {
+                ResolvedLocale::En => format!("{tun_app_count} apps"),
+                ResolvedLocale::ZhTw => format!("分應用 {tun_app_count}"),
+                ResolvedLocale::ZhCn => format!("分应用 {tun_app_count}"),
+            };
+            Some((tag, StatusTone::Accent))
+        } else {
+            None
+        }
+    };
+    rows.push(intake_control_row(
+        theme,
+        "dash-toggle-tun",
+        HacGlyph::Bolt,
+        s.tun_mode,
+        tun_badge,
+        state.settings.tun_enabled,
+        false,
+        standalone_cards,
+        Some(|st: &mut HacAppState| {
+            st.app_proxy_scope = "tun".to_string();
+            st.navigate(NavPage::AppProxy);
+        }),
+        |st: &mut HacAppState| st.dispatch(AppCommand::ToggleTun),
+    ));
 
     rows
 }
@@ -818,7 +1026,7 @@ fn build_outbound_and_intake_card(
 
     let intake_stack = col()
         .w_full()
-        .gap(7.0)
+        .gap(8.0)
         .children(build_intake_rows(state, theme, s));
 
     prism_grouped_card(
@@ -827,25 +1035,16 @@ fn build_outbound_and_intake_card(
         vec![
             col()
                 .w_full()
-                .padding(16.0)
-                .gap(12.0)
-                .child(col().w_full().gap(8.0).child(header).child(seg))
+                .padding(18.0)
+                .gap(13.0)
+                .child(col().w_full().gap(10.0).child(header).child(seg))
                 .child(hairline_divider(theme))
                 .child(intake_stack),
         ],
     )
 }
 
-/// 1:1 Electron Live Throughput Card (`radius: 24`, `p: 20`) with speed readout, smooth Bezier
-/// `throughput_line_chart`, divider, and crisp 4-column compact telemetry footer.
-fn build_throughput_and_footer_card(
-    state: &HacAppState,
-    theme: &HacTheme,
-    s: &'static UiStrings,
-    chart_height: f32,
-) -> El {
-    let t = &theme.tokens;
-
+fn collect_speed_series(state: &HacAppState) -> (Vec<f32>, Vec<f32>, Vec<String>) {
     let mut down: Vec<f32> = state
         .traffic_history
         .download_series()
@@ -886,23 +1085,12 @@ fn build_throughput_and_footer_card(
             }
         })
         .collect();
+    (down, up, timestamps)
+}
 
-    let spec = ThroughputChartSpec {
-        key: "dashboard-throughput-chart",
-        label: s.network_speed,
-        timestamps: &timestamps,
-        download_bps: &down,
-        upload_bps: &up,
-        download_label: s.traffic_download_label,
-        upload_label: s.traffic_upload_label,
-        height: chart_height,
-        hovered: state.dashboard_chart_hover,
-    };
-    let chart = throughput_line_chart(theme, &spec, |st: &mut HacAppState, idx| {
-        st.dashboard_chart_hover = idx;
-    });
-
-    let header = row()
+fn build_speed_header(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
+    let t = &theme.tokens;
+    row()
         .w_full()
         .flex_wrap()
         .center_y()
@@ -912,7 +1100,7 @@ fn build_throughput_and_footer_card(
             row()
                 .center_y()
                 .gap(7.0)
-                .child(hac_icon(HacGlyph::Speed, 16.0, t.primary, false))
+                .child(hac_icon(HacGlyph::Speed, 16.0, t.text_muted, false))
                 .child(
                     text(s.network_speed)
                         .font(theme.ty.row_title_medium)
@@ -923,7 +1111,7 @@ fn build_throughput_and_footer_card(
         .child(
             row()
                 .center_y()
-                .gap(12.0)
+                .gap(14.0)
                 .child(
                     row()
                         .center_y()
@@ -948,8 +1136,12 @@ fn build_throughput_and_footer_card(
                                 .single_line(),
                         ),
                 ),
-        );
+        )
+}
 
+/// Crisp 4-column `FooterStatLink` strip (zero clipping at `1280×800`, clickable cells with chevron).
+fn build_four_metric_footer(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
+    let t = &theme.tokens;
     let total_session = state
         .stats
         .downlink_total
@@ -958,90 +1150,129 @@ fn build_throughput_and_footer_card(
     let mem_value = if state.is_running() && state.stats.memory_bytes > 0 {
         format_bytes(state.stats.memory_bytes as u64)
     } else {
-        s.core_idle.to_string()
+        "--".to_string()
     };
-    let port = if state.status.mixed_port > 0 {
-        state.status.mixed_port
-    } else {
-        state.settings.mixed_port.max(7890)
-    };
+    let port = effective_mixed_port(state);
 
-    let footer_item = |label: &str, value: String, accent: Option<Color>| {
-        col()
-            .grow(1.0)
-            .shrink()
-            .min_w(88.0)
-            .gap(2.0)
-            .child(
-                text(label)
-                    .font(theme.ty.micro)
-                    .color(t.text_muted)
-                    .single_line(),
-            )
-            .child(
-                text(value)
-                    .font(theme.ty.mono)
-                    .color(accent.unwrap_or(t.text))
-                    .single_line(),
-            )
-    };
-
-    let conns_item = col()
-        .key("dash-kpi-connections")
-        .role("button")
-        .label(s.active_connections)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .grow(1.0)
-        .shrink()
-        .min_w(88.0)
-        .gap(2.0)
-        .px(6.0)
-        .py(3.0)
-        .radius(8.0)
-        .hover_fill(t.hover)
-        .on_press(|st: &mut HacAppState| st.navigate(NavPage::Connections))
-        .child(
-            text(s.active_connections)
+    let stat_link = |key: &str,
+                     label: &str,
+                     value: String,
+                     tag: Option<&str>,
+                     on_press: Option<fn(&mut HacAppState)>| {
+        let mut top = row().center_y().gap(3.0).min_w(0.0).child(
+            text(label)
                 .font(theme.ty.micro)
                 .color(t.text_muted)
-                .single_line(),
-        )
-        .child(
-            text(state.stats.active_connections.max(0).to_string())
-                .font(theme.ty.mono)
-                .color(t.primary)
-                .single_line(),
+                .truncate(),
         );
+        if on_press.is_some() {
+            top = top.child(hac_icon(HacGlyph::ChevronRight, 10.0, t.text_faint, false));
+        }
 
-    let footer = row()
+        let mut val_row = row().center_y().gap(5.0).min_w(0.0);
+        if let Some(tg) = tag {
+            val_row = val_row.child(tiny_tag_pill(theme, tg, Some(t.primary)));
+        }
+        val_row = val_row.child(text(value).font(theme.ty.mono).color(t.text).truncate());
+
+        let mut cell = col()
+            .key(key)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(3.0)
+            .px(6.0)
+            .py(4.0)
+            .radius(9.0)
+            .child(top)
+            .child(val_row);
+
+        if let Some(cb) = on_press {
+            cell = cell
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover_fill(t.hover)
+                .on_press(cb);
+        }
+        cell
+    };
+
+    row()
         .w_full()
-        .flex_wrap()
         .center_y()
-        .gap(12.0)
-        .child(footer_item(
+        .gap(6.0)
+        .child(stat_link(
+            "dash-kpi-traffic",
             s.session_traffic,
             format_bytes(total_session),
             None,
+            Some(|st: &mut HacAppState| st.navigate(NavPage::TrafficStats)),
         ))
-        .child(conns_item)
-        .child(footer_item(s.core_memory, mem_value, None))
-        .child(footer_item(s.local_proxy, format!(":{port}"), None));
+        .child(stat_link(
+            "dash-kpi-connections",
+            s.active_connections,
+            state.stats.active_connections.max(0).to_string(),
+            None,
+            Some(|st: &mut HacAppState| st.navigate(NavPage::Connections)),
+        ))
+        .child(stat_link(
+            "dash-kpi-memory",
+            s.core_memory,
+            mem_value,
+            None,
+            None,
+        ))
+        .child(stat_link(
+            "dash-kpi-local-proxy",
+            s.local_proxy,
+            format!(":{port}"),
+            state.settings.allow_lan.then_some("LAN"),
+            Some(|st: &mut HacAppState| st.navigate(NavPage::Settings)),
+        ))
+}
 
-    prism_grouped_card(
+/// 1:1 Electron Live Speed Card (`radius: 24`, `p: 18`) with custom pure-CPU Bezier spline chart
+/// and clean 4-column `FooterStatLink` strip.
+fn build_throughput_and_footer_card(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    chart_key: &'static str,
+    chart_height: f32,
+    include_footer: bool,
+) -> El {
+    let (down, up, timestamps) = collect_speed_series(state);
+    let chart = throughput_line_chart_static(
         theme,
-        false,
-        vec![
-            col()
-                .w_full()
-                .padding(16.0)
-                .gap(12.0)
-                .child(header)
-                .child(chart)
-                .child(hairline_divider(theme))
-                .child(footer),
-        ],
-    )
+        &ThroughputChartSpec {
+            key: chart_key,
+            label: s.network_speed,
+            timestamps: &timestamps,
+            download_bps: &down,
+            upload_bps: &up,
+            download_label: s.traffic_download_label,
+            upload_label: s.traffic_upload_label,
+            height: chart_height,
+            hovered: None,
+        },
+    );
+
+    let mut inner = col()
+        .w_full()
+        .padding(18.0)
+        .gap(12.0)
+        .child(build_speed_header(state, theme, s))
+        .child(chart);
+
+    if include_footer {
+        inner = inner
+            .child(hairline_divider(theme))
+            .child(build_four_metric_footer(state, theme, s));
+    }
+
+    prism_grouped_card(theme, false, vec![inner])
 }
 
 fn build_active_node_selector_card(
@@ -1059,11 +1290,11 @@ fn build_active_node_selector_card(
             .cursor(Cursor::Pointer)
             .w_full()
             .px(14.0)
-            .py(12.0)
+            .py(11.0)
             .gap(10.0)
             .center_y()
             .justify_between()
-            .radius(16.0)
+            .radius(14.0)
             .continuous_corners()
             .fill(t.block)
             .hover_fill(t.hover)
@@ -1077,7 +1308,7 @@ fn build_active_node_selector_card(
                         text(s.direct_mode_active_hint)
                             .font(theme.ty.caption)
                             .color(t.text_muted)
-                            .single_line(),
+                            .truncate(),
                     ),
             )
             .child(hac_icon(HacGlyph::ChevronRight, 15.0, t.text_faint, false));
@@ -1092,11 +1323,11 @@ fn build_active_node_selector_card(
             .cursor(Cursor::Pointer)
             .w_full()
             .px(14.0)
-            .py(12.0)
+            .py(11.0)
             .gap(10.0)
             .center_y()
             .justify_between()
-            .radius(16.0)
+            .radius(14.0)
             .continuous_corners()
             .fill(t.block)
             .hover_fill(t.hover)
@@ -1111,13 +1342,13 @@ fn build_active_node_selector_card(
                         text(s.no_node_selected)
                             .font(theme.ty.row_title_medium)
                             .color(t.text)
-                            .single_line(),
+                            .truncate(),
                     )
                     .child(
                         text(s.no_node_selected_hint)
                             .font(theme.ty.caption)
                             .color(t.text_muted)
-                            .single_line(),
+                            .truncate(),
                     ),
             )
             .child(hac_icon(HacGlyph::ChevronRight, 15.0, t.text_faint, false));
@@ -1131,11 +1362,11 @@ fn build_active_node_selector_card(
     row()
         .w_full()
         .px(14.0)
-        .py(11.0)
+        .py(10.0)
         .gap(10.0)
         .center_y()
         .justify_between()
-        .radius(16.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(t.block)
         .child(
@@ -1162,7 +1393,7 @@ fn build_active_node_selector_card(
                             text(profile.name.clone())
                                 .font(theme.ty.row_title_medium)
                                 .color(t.text)
-                                .single_line(),
+                                .truncate(),
                         )
                         .child(
                             row()
@@ -1180,7 +1411,7 @@ fn build_active_node_selector_card(
                                     })
                                     .font(theme.ty.micro)
                                     .color(t.text_muted)
-                                    .single_line(),
+                                    .truncate(),
                                 ),
                         ),
                 ),
@@ -1205,7 +1436,7 @@ fn build_active_node_selector_card(
 }
 
 // ============================================================================
-// Style 1 (Default): LANDMARK — Panoramic Skyline Hero + 1.45:1 Bento Workspace
+// Style 1 (Default, Image 1): LANDMARK — Panoramic Skyline + 1.45:1 Bento
 // ============================================================================
 
 fn build_landmark_layout(
@@ -1291,8 +1522,8 @@ fn build_landmark_layout(
 
     let hero_header = row()
         .w_full()
-        .px(22.0)
-        .pt(14.0)
+        .px(24.0)
+        .pt(16.0)
         .pb(2.0)
         .center_y()
         .justify_between()
@@ -1328,19 +1559,20 @@ fn build_landmark_layout(
             theme,
             s,
             "dash-landmark-connect",
+            36.0,
         ));
 
-    // Integrated lower telemetry dock (4 balanced columns separated by subtle vertical hairlines)
+    // Integrated lower telemetry dock (4 balanced columns + expandable EgressExpandedDrawer)
     let duration_val = if running {
         format_duration_ms(elapsed_connected_ms(state))
     } else {
-        "--:--".to_string()
+        "--:--:--".to_string()
     };
     let dock_cell = |label: &str, value: String, mono: bool, grow: f32, border_left: bool| {
         let mut cell = col()
             .grow(grow)
             .shrink()
-            .min_w(90.0)
+            .min_w(86.0)
             .gap(2.0)
             .child(
                 text(label)
@@ -1359,16 +1591,14 @@ fn build_landmark_layout(
                     .truncate(),
             );
         if border_left {
-            cell = cell.pl(18.0).border_sides([0.0, 0.0, 0.0, 1.0], t.divider);
+            cell = cell.pl(16.0).border_sides([0.0, 0.0, 0.0, 1.0], t.divider);
         }
         cell
     };
 
-    let dock_row = if wide {
+    let dock_top = if wide {
         row()
             .w_full()
-            .px(22.0)
-            .py(11.0)
             .center_y()
             .gap(16.0)
             .child(dock_cell(
@@ -1393,9 +1623,9 @@ fn build_landmark_layout(
                 true,
             ))
             .child(
-                el().grow(1.7)
+                el().grow(1.75)
                     .shrink()
-                    .min_w(200.0)
+                    .min_w(210.0)
                     .pl(16.0)
                     .border_sides([0.0, 0.0, 0.0, 1.0], t.divider)
                     .child(build_inline_egress(state, theme, s, true)),
@@ -1403,8 +1633,6 @@ fn build_landmark_layout(
     } else {
         col()
             .w_full()
-            .px(18.0)
-            .py(11.0)
             .gap(10.0)
             .child(
                 row()
@@ -1436,6 +1664,18 @@ fn build_landmark_layout(
             .child(build_inline_egress(state, theme, s, true))
     };
 
+    let mut dock_section = col()
+        .w_full()
+        .px(22.0)
+        .py(13.0)
+        .gap(12.0)
+        .fill(t.card)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.divider)
+        .child(dock_top);
+    if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
+        dock_section = dock_section.child(drawer);
+    }
+
     let hero_card = col()
         .w_full()
         .radius(t.radii.card_hero)
@@ -1448,29 +1688,24 @@ fn build_landmark_layout(
                 .w_full()
                 .gradient(sky_top, sky_bot)
                 .child(hero_header)
-                .child(panoramic_landmark_art(theme, &cc, running, 134.0)),
+                .child(panoramic_landmark_art(theme, &cc, running, 146.0)),
         )
-        .child(
-            col()
-                .w_full()
-                .fill(t.card)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.divider)
-                .child(dock_row),
-        );
+        .child(dock_section);
 
-    let left_traffic = build_throughput_and_footer_card(state, theme, s, 126.0);
+    let left_traffic =
+        build_throughput_and_footer_card(state, theme, s, "dashboard-landmark-chart", 134.0, true);
     let right_controls = build_outbound_and_intake_card(state, theme, s);
 
     let lower_workspace = if wide {
         row()
             .w_full()
-            .gap(14.0)
+            .gap(16.0)
             .child(col().grow(1.45).shrink().min_w(360.0).child(left_traffic))
             .child(col().grow(1.0).shrink().min_w(280.0).child(right_controls))
     } else {
         col()
             .w_full()
-            .gap(14.0)
+            .gap(16.0)
             .child(left_traffic)
             .child(right_controls)
     };
@@ -1478,13 +1713,13 @@ fn build_landmark_layout(
     col()
         .key("dash-layout-landmark")
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .child(hero_card)
         .child(lower_workspace)
 }
 
 // ============================================================================
-// Style 2: CLASSIC (Bento) — 7:5 Top Split + Intake Strip + Throughput Chart
+// Style 2 (Image 3): CLASSIC — 7:5 Split + 3-Col Intake Bar + Chart + 4 KPIs
 // ============================================================================
 
 fn build_classic_bento_layout(
@@ -1500,69 +1735,69 @@ fn build_classic_bento_layout(
     let duration_str = if running {
         format_duration_ms(elapsed_connected_ms(state))
     } else {
-        "00:00".to_string()
+        "00:00:00".to_string()
     };
 
-    let hero_left = prism_grouped_card(
-        theme,
-        false,
-        vec![
-            col()
+    let mut hero_left_col = col()
+        .w_full()
+        .padding(20.0)
+        .gap(14.0)
+        .child(
+            row()
                 .w_full()
-                .padding(22.0)
-                .gap(16.0)
+                .center_y()
+                .justify_between()
+                .gap(14.0)
                 .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(14.0)
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
                         .child(
-                            col()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .gap(4.0)
+                            row()
+                                .center_y()
+                                .gap(8.0)
+                                .child(pulsing_status_dot(dot_color, running))
                                 .child(
-                                    row()
-                                        .center_y()
-                                        .gap(8.0)
-                                        .child(pulsing_status_dot(dot_color, running))
-                                        .child(
-                                            text(status_text)
-                                                .font(theme.ty.hero_title)
-                                                .color(t.text)
-                                                .single_line(),
-                                        ),
-                                )
-                                .child(
-                                    text(if running {
-                                        format!("{} {duration_str}", s.dashboard_duration_label)
-                                    } else {
-                                        s.tap_to_connect.to_string()
-                                    })
-                                    .font(theme.ty.mono)
-                                    .color(t.text_muted)
-                                    .single_line(),
+                                    text(status_text)
+                                        .font(theme.ty.hero_title)
+                                        .color(t.text)
+                                        .truncate(),
                                 ),
                         )
-                        .child(hero_power_capsule(
-                            theme,
-                            "dash-classic-connect",
-                            running,
-                            busy,
-                            if running {
-                                s.dashboard_action_disconnect
+                        .child(
+                            text(if running {
+                                format!("{} {duration_str}", s.dashboard_duration_label)
                             } else {
-                                s.dashboard_action_connect
-                            },
-                            |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
-                        )),
+                                s.tap_to_connect.to_string()
+                            })
+                            .font(theme.ty.mono)
+                            .color(t.text_muted)
+                            .single_line(),
+                        ),
                 )
-                .child(hairline_divider(theme))
-                .child(build_inline_egress(state, theme, s, false)),
-        ],
-    );
+                .child(hero_power_capsule(
+                    theme,
+                    "dash-classic-connect",
+                    running,
+                    busy,
+                    if running {
+                        s.dashboard_action_disconnect
+                    } else {
+                        s.dashboard_action_connect
+                    },
+                    |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
+                )),
+        )
+        .child(hairline_divider(theme))
+        .child(build_inline_egress(state, theme, s, false));
+    if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
+        hero_left_col = hero_left_col.child(drawer);
+    }
+
+    let hero_left =
+        prism_grouped_card(theme, false, vec![hero_left_col.h_full().justify_between()]).h_full();
 
     let mode_idx = outbound_mode_index(&state.settings.outbound_mode);
     let mode_opts = [
@@ -1576,8 +1811,10 @@ fn build_classic_bento_layout(
         vec![
             col()
                 .w_full()
+                .h_full()
                 .padding(20.0)
                 .gap(12.0)
+                .justify_between()
                 .child(
                     text(s.outbound_mode)
                         .font(theme.ty.row_title_medium)
@@ -1598,11 +1835,13 @@ fn build_classic_bento_layout(
                 ))
                 .child(build_active_node_selector_card(state, theme, s)),
         ],
-    );
+    )
+    .h_full();
 
     let top_row = if wide {
         row()
             .w_full()
+            .items_stretch()
             .gap(16.0)
             .child(col().grow(7.0).shrink().min_w(320.0).child(hero_left))
             .child(col().grow(5.0).shrink().min_w(280.0).child(hero_right))
@@ -1610,23 +1849,147 @@ fn build_classic_bento_layout(
         col().w_full().gap(16.0).child(hero_left).child(hero_right)
     };
 
-    let intake_strip = row().w_full().flex_wrap().gap(12.0).children(
-        build_intake_rows(state, theme, s)
-            .into_iter()
-            .map(|r| el().grow(1.0).shrink().min_w(210.0).child(r)),
-    );
+    // Middle: 3-column horizontal standalone intake cards (1:1 Image 3, no double box)
+    let intake_strip = row()
+        .w_full()
+        .flex_wrap()
+        .gap(12.0)
+        .children(build_intake_rows_styled(state, theme, s, true));
+
+    // Full-width spline chart card (footer metrics stand alone as 4 cards below per Image 3)
+    let chart_card =
+        build_throughput_and_footer_card(state, theme, s, "dashboard-classic-chart", 118.0, false);
+
+    // Bottom: 4 standalone KPI cards matching Image 3
+    let total_session = state
+        .stats
+        .downlink_total
+        .max(0)
+        .saturating_add(state.stats.uplink_total.max(0)) as u64;
+    let mem_value = if running && state.stats.memory_bytes > 0 {
+        format_bytes(state.stats.memory_bytes as u64)
+    } else {
+        s.core_idle.to_string()
+    };
+    let port = effective_mixed_port(state);
+
+    let kpi_card = |key: &str,
+                    glyph: HacGlyph,
+                    label: &str,
+                    value: String,
+                    sub: String,
+                    on_press: Option<fn(&mut HacAppState)>| {
+        let mut card = col()
+            .key(key)
+            .grow(1.0)
+            .shrink()
+            .min_w(160.0)
+            .px(16.0)
+            .py(14.0)
+            .gap(6.0)
+            .radius(20.0)
+            .continuous_corners()
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(6.0)
+                            .child(hac_icon(glyph, 14.0, t.text_muted, false))
+                            .child(
+                                text(label)
+                                    .font(theme.ty.caption_medium)
+                                    .color(t.text_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(if on_press.is_some() {
+                        hac_icon(HacGlyph::ChevronRight, 13.0, t.text_faint, false)
+                    } else {
+                        el().size(0.0, 0.0)
+                    }),
+            )
+            .child(text(value).font(theme.ty.kpi).color(t.text).truncate())
+            .child(
+                text(sub)
+                    .font(theme.ty.micro)
+                    .color(t.text_faint)
+                    .truncate(),
+            );
+        if let Some(cb) = on_press {
+            card = card
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover_fill(t.hover)
+                .on_press(cb);
+        }
+        card
+    };
+
+    let kpi_row = row()
+        .w_full()
+        .flex_wrap()
+        .gap(12.0)
+        .child(kpi_card(
+            "dash-classic-kpi-traffic",
+            HacGlyph::Traffic,
+            s.session_traffic,
+            format_bytes(total_session),
+            format!(
+                "↓ {} · ↑ {}",
+                format_bytes(state.stats.downlink_total.max(0) as u64),
+                format_bytes(state.stats.uplink_total.max(0) as u64),
+            ),
+            Some(|st: &mut HacAppState| st.navigate(NavPage::TrafficStats)),
+        ))
+        .child(kpi_card(
+            "dash-kpi-connections",
+            HacGlyph::Connections,
+            s.active_connections,
+            state.stats.active_connections.max(0).to_string(),
+            s.tap_to_inspect.to_string(),
+            Some(|st: &mut HacAppState| st.navigate(NavPage::Connections)),
+        ))
+        .child(kpi_card(
+            "dash-classic-kpi-memory",
+            HacGlyph::Memory,
+            s.core_memory,
+            mem_value,
+            s.nav_tools.to_string(),
+            None,
+        ))
+        .child(kpi_card(
+            "dash-classic-kpi-local-proxy",
+            HacGlyph::LocalProxy,
+            s.local_proxy,
+            format!(":{port}"),
+            if state.settings.allow_lan {
+                s.lan_exposed.to_string()
+            } else {
+                s.local_only.to_string()
+            },
+            Some(|st: &mut HacAppState| st.navigate(NavPage::Settings)),
+        ));
 
     col()
         .key("dash-layout-classic")
         .w_full()
-        .gap(16.0)
+        .gap(14.0)
         .child(top_row)
         .child(intake_strip)
-        .child(build_throughput_and_footer_card(state, theme, s, 134.0))
+        .child(chart_card)
+        .child(kpi_row)
 }
 
 // ============================================================================
-// Style 3: FOCUS (Minimal Sanctuary) — 316px Orb Column + Stacked Telemetry
+// Style 3 (Image 4): FOCUS — 316pt Dual-Squircle Sanctuary + Right Stack
 // ============================================================================
 
 fn build_focus_minimal_layout(
@@ -1642,8 +2005,18 @@ fn build_focus_minimal_layout(
     let timer_str = if running {
         format_duration_ms(elapsed_connected_ms(state))
     } else {
-        "00:00".to_string()
+        "00:00:00".to_string()
     };
+
+    let mut sanctuary_footer = col()
+        .w_full()
+        .pt(14.0)
+        .gap(10.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.divider)
+        .child(build_inline_egress(state, theme, s, true));
+    if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
+        sanctuary_footer = sanctuary_footer.child(drawer);
+    }
 
     let sanctuary_card = prism_grouped_card(
         theme,
@@ -1651,13 +2024,16 @@ fn build_focus_minimal_layout(
         vec![
             col()
                 .w_full()
-                .padding(24.0)
+                .h_full()
+                .padding(22.0)
                 .gap(20.0)
+                .justify_between()
                 .items_center()
                 .child(
                     col()
                         .items_center()
                         .gap(6.0)
+                        .pt(6.0)
                         .child(
                             row()
                                 .center_y()
@@ -1686,7 +2062,7 @@ fn build_focus_minimal_layout(
                             "dash-focus-connect",
                             running,
                             busy,
-                            132.0,
+                            164.0,
                             if running {
                                 s.tap_to_disconnect
                             } else {
@@ -1705,8 +2081,7 @@ fn build_focus_minimal_layout(
                             .single_line(),
                         ),
                 )
-                .child(hairline_divider(theme))
-                .child(build_inline_egress(state, theme, s, true)),
+                .child(sanctuary_footer),
         ],
     );
 
@@ -1717,27 +2092,92 @@ fn build_focus_minimal_layout(
         SegmentOption::new(s.mode_direct),
     ];
 
+    // Right top card: inline Node + Protocol + Latency left | 216pt sliding mode control right + 3 intake rows
+    let active_profile = state.active_profile();
+    let cc = resolved_country_code(state);
+    let node_title = if is_direct_mode(state) {
+        s.mode_direct
+    } else {
+        active_profile
+            .map(|p| p.name.as_str())
+            .unwrap_or(s.no_node_selected)
+    };
+
+    let mut focus_node_left = row()
+        .key("dash-focus-node-btn")
+        .role("button")
+        .label(node_title)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .shrink()
+        .min_w(160.0)
+        .center_y()
+        .gap(9.0)
+        .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
+        .child(country_flag_svg(theme, &cc, 26.0, 17.0))
+        .child(
+            text(node_title)
+                .font(theme.ty.row_title_medium)
+                .color(t.text)
+                .truncate(),
+        )
+        .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
+
+    if let Some(p) = active_profile
+        && !is_direct_mode(state)
+    {
+        focus_node_left = focus_node_left.child(protocol_color_badge(theme, &p.protocol));
+    }
+
+    let mut focus_top_right = row().center_y().gap(8.0);
+    if let Some(p) = active_profile
+        && !is_direct_mode(state)
+    {
+        let pid = p.id;
+        focus_top_right = focus_top_right.child(latency_pill(
+            theme,
+            format!("dash-focus-ping-{pid}"),
+            p.latency_ms,
+            state.testing_profile_ids.contains(&pid),
+            s.timeout,
+            Some(move |st: &mut HacAppState| {
+                st.testing_profile_ids.insert(pid);
+                st.dispatch(AppCommand::TestNode(pid));
+            }),
+        ));
+    }
+    focus_top_right = focus_top_right.child(el().w(216.0).child(prism_segmented_control(
+        theme,
+        "dash-focus-mode-seg",
+        &mode_opts,
+        mode_idx,
+        true,
+        |st: &mut HacAppState, idx: usize| {
+            st.dispatch(AppCommand::SetOutboundMode(
+                outbound_mode_code(idx).to_string(),
+            ));
+        },
+    )));
+
     let right_controls = prism_grouped_card(
         theme,
         false,
         vec![
             col()
                 .w_full()
-                .padding(20.0)
-                .gap(14.0)
-                .child(build_active_node_selector_card(state, theme, s))
-                .child(prism_segmented_control(
-                    theme,
-                    "dash-focus-mode-seg",
-                    &mode_opts,
-                    mode_idx,
-                    true,
-                    |st: &mut HacAppState, idx: usize| {
-                        st.dispatch(AppCommand::SetOutboundMode(
-                            outbound_mode_code(idx).to_string(),
-                        ));
-                    },
-                ))
+                .padding(18.0)
+                .gap(13.0)
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .center_y()
+                        .justify_between()
+                        .gap(10.0)
+                        .child(focus_node_left)
+                        .child(focus_top_right),
+                )
                 .child(
                     col()
                         .w_full()
@@ -1753,7 +2193,14 @@ fn build_focus_minimal_layout(
         .min_w(320.0)
         .gap(16.0)
         .child(right_controls)
-        .child(build_throughput_and_footer_card(state, theme, s, 148.0));
+        .child(build_throughput_and_footer_card(
+            state,
+            theme,
+            s,
+            "dashboard-focus-chart",
+            150.0,
+            true,
+        ));
 
     if wide {
         row()
@@ -1773,7 +2220,7 @@ fn build_focus_minimal_layout(
 }
 
 // ============================================================================
-// Style 4: COMPACT — Single Unified Executive Inspector Card
+// Style 4 (Image 5): COMPACT — Unified Inspector Card w/ 7-Row KV Table
 // ============================================================================
 
 fn build_compact_layout(
@@ -1793,13 +2240,17 @@ fn build_compact_layout(
             .map(|p| p.name.as_str())
             .unwrap_or(s.no_node_selected)
     };
-    let cc = resolved_country_code(state);
     let mode_idx = outbound_mode_index(&state.settings.outbound_mode);
     let mode_opts = [
         SegmentOption::new(s.mode_rule),
         SegmentOption::new(s.mode_global),
         SegmentOption::new(s.mode_direct),
     ];
+    let duration_val = if running {
+        format_duration_ms(elapsed_connected_ms(state))
+    } else {
+        "--:--:--".to_string()
+    };
 
     let mut top_left = row()
         .grow(1.0)
@@ -1808,12 +2259,24 @@ fn build_compact_layout(
         .center_y()
         .gap(10.0)
         .child(pulsing_status_dot(dot_color, running))
-        .child(country_flag_svg(theme, &cc, 24.0, 16.0))
         .child(
-            text(active_name)
-                .font(theme.ty.row_title_medium)
-                .color(t.text)
-                .single_line(),
+            row()
+                .key("dash-compact-node-btn")
+                .role("button")
+                .label(active_name)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .center_y()
+                .gap(5.0)
+                .min_w(0.0)
+                .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
+                .child(
+                    text(active_name)
+                        .font(theme.ty.card_title)
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false)),
         );
     if let Some(p) = active_profile
         && !is_direct_mode(state)
@@ -1831,11 +2294,17 @@ fn build_compact_layout(
             }),
         ));
     }
+    top_left = top_left.child(
+        text(duration_val.clone())
+            .font(theme.ty.mono_sm)
+            .color(t.text_muted)
+            .single_line(),
+    );
 
     let top_bar = row()
         .w_full()
         .flex_wrap()
-        .px(20.0)
+        .px(22.0)
         .py(14.0)
         .center_y()
         .justify_between()
@@ -1845,7 +2314,7 @@ fn build_compact_layout(
             row()
                 .center_y()
                 .gap(10.0)
-                .child(el().w(220.0).child(prism_segmented_control(
+                .child(el().w(210.0).child(prism_segmented_control(
                     theme,
                     "dash-compact-mode-seg",
                     &mode_opts,
@@ -1862,6 +2331,7 @@ fn build_compact_layout(
                     theme,
                     s,
                     "dash-compact-connect",
+                    34.0,
                 )),
         );
 
@@ -1873,116 +2343,36 @@ fn build_compact_layout(
     let mem_value = if running && state.stats.memory_bytes > 0 {
         format_bytes(state.stats.memory_bytes as u64)
     } else {
-        s.core_idle.to_string()
+        "--".to_string()
     };
-    let port = if state.status.mixed_port > 0 {
-        state.status.mixed_port
+    let port = effective_mixed_port(state);
+    let protocol_short = if is_direct_mode(state) {
+        s.mode_direct.to_string()
     } else {
-        state.settings.mixed_port.max(7890)
-    };
-    let duration_val = if running {
-        format_duration_ms(elapsed_connected_ms(state))
-    } else {
-        "--:--".to_string()
-    };
-    let protocol_short = active_profile
-        .map(|p| protocol_short_tag(&p.protocol))
-        .unwrap_or_else(|| "--".to_string());
-
-    let compact_kv = |label: &str, value: String| {
-        row()
-            .w_full()
-            .py(5.0)
-            .center_y()
-            .justify_between()
-            .gap(10.0)
-            .child(
-                text(label)
-                    .font(theme.ty.caption)
-                    .color(t.text_muted)
-                    .single_line(),
-            )
-            .child(text(value).font(theme.ty.mono).color(t.text).single_line())
+        active_profile
+            .map(|p| protocol_short_tag(&p.protocol))
+            .unwrap_or_else(|| "--".to_string())
     };
 
-    // Left pane: throughput chart + inline egress
-    let mut down: Vec<f32> = state
-        .traffic_history
-        .download_series()
-        .into_iter()
-        .map(|v| {
-            if v.is_finite() && v > 0.0 {
-                v as f32
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    let mut up: Vec<f32> = state
-        .traffic_history
-        .upload_series()
-        .into_iter()
-        .map(|v| {
-            if v.is_finite() && v > 0.0 {
-                v as f32
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    while down.len() < 2 {
-        down.push(0.0);
+    let (down, up, timestamps) = collect_speed_series(state);
+    let mut left_egress = col()
+        .w_full()
+        .pt(14.0)
+        .gap(10.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.divider)
+        .child(build_inline_egress(state, theme, s, false));
+    if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
+        left_egress = left_egress.child(drawer);
     }
-    while up.len() < 2 {
-        up.push(0.0);
-    }
-    let timestamps: Vec<String> = (0..down.len())
-        .map(|i| {
-            let ago = down.len().saturating_sub(1 + i);
-            if ago == 0 {
-                "now".to_string()
-            } else {
-                format!("-{ago}s")
-            }
-        })
-        .collect();
 
     let left_pane = col()
         .grow(1.38)
         .shrink()
-        .min_w(300.0)
-        .padding(18.0)
+        .min_w(320.0)
+        .padding(20.0)
         .gap(14.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    text(s.network_speed)
-                        .font(theme.ty.caption_medium)
-                        .color(t.text_muted)
-                        .single_line(),
-                )
-                .child(
-                    row()
-                        .center_y()
-                        .gap(10.0)
-                        .child(
-                            text(format_speed(state.stats.downlink_rate.max(0) as u64))
-                                .font(theme.ty.mono)
-                                .color(t.primary)
-                                .single_line(),
-                        )
-                        .child(
-                            text(format_speed(state.stats.uplink_rate.max(0) as u64))
-                                .font(theme.ty.mono)
-                                .color(t.text_muted)
-                                .single_line(),
-                        ),
-                ),
-        )
-        .child(throughput_line_chart(
+        .child(build_speed_header(state, theme, s))
+        .child(el().grow(1.0).w_full().child(throughput_line_chart_static(
             theme,
             &ThroughputChartSpec {
                 key: "dashboard-compact-chart",
@@ -1992,41 +2382,127 @@ fn build_compact_layout(
                 upload_bps: &up,
                 download_label: s.traffic_download_label,
                 upload_label: s.traffic_upload_label,
-                height: 176.0,
-                hovered: state.dashboard_chart_hover,
+                height: 290.0,
+                hovered: None,
             },
-            |st: &mut HacAppState, idx| st.dashboard_chart_hover = idx,
+        )))
+        .child(left_egress);
+
+    // 7-row Electron CompactRow key-value inspector with 18pt inset hairlines
+    let compact_row = |key: &str,
+                       label: &str,
+                       value: String,
+                       tag: Option<&str>,
+                       on_press: Option<fn(&mut HacAppState)>| {
+        let mut right = row().center_y().gap(6.0);
+        if let Some(tg) = tag {
+            right = right.child(tiny_tag_pill(theme, tg, Some(t.primary)));
+        }
+        right = right.child(text(value).font(theme.ty.mono).color(t.text).single_line());
+        if on_press.is_some() {
+            right = right.child(hac_icon(HacGlyph::ChevronRight, 13.0, t.text_faint, false));
+        }
+
+        let mut r = row()
+            .key(key)
+            .w_full()
+            .px(18.0)
+            .py(10.0)
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                text(label)
+                    .font(theme.ty.caption)
+                    .color(t.text_muted)
+                    .truncate(),
+            )
+            .child(right);
+        if let Some(cb) = on_press {
+            r = r
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover_fill(t.hover)
+                .on_press(cb);
+        }
+        r
+    };
+
+    let kv_rows = col()
+        .w_full()
+        .pb(4.0)
+        .child(compact_row(
+            "dash-compact-kv-intake",
+            s.dashboard_intake_label,
+            intake_summary_label(state, s),
+            None,
+            None,
         ))
-        .child(hairline_divider(theme))
-        .child(build_inline_egress(state, theme, s, true));
+        .child(hairline_divider_inset(theme, 18.0, 18.0))
+        .child(compact_row(
+            "dash-compact-kv-protocol",
+            s.dashboard_protocol_label,
+            protocol_short,
+            None,
+            None,
+        ))
+        .child(hairline_divider_inset(theme, 18.0, 18.0))
+        .child(compact_row(
+            "dash-compact-kv-duration",
+            s.dashboard_duration_label,
+            duration_val,
+            None,
+            None,
+        ))
+        .child(hairline_divider_inset(theme, 18.0, 18.0))
+        .child(compact_row(
+            "dash-compact-kv-traffic",
+            s.session_traffic,
+            format_bytes(total_session),
+            None,
+            Some(|st: &mut HacAppState| st.navigate(NavPage::TrafficStats)),
+        ))
+        .child(hairline_divider_inset(theme, 18.0, 18.0))
+        .child(compact_row(
+            "dash-kpi-connections",
+            s.active_connections,
+            state.stats.active_connections.max(0).to_string(),
+            None,
+            Some(|st: &mut HacAppState| st.navigate(NavPage::Connections)),
+        ))
+        .child(hairline_divider_inset(theme, 18.0, 18.0))
+        .child(compact_row(
+            "dash-compact-kv-memory",
+            s.core_memory,
+            mem_value,
+            None,
+            None,
+        ))
+        .child(hairline_divider_inset(theme, 18.0, 18.0))
+        .child(compact_row(
+            "dash-compact-kv-proxy",
+            s.local_proxy,
+            format!(":{port}"),
+            state.settings.allow_lan.then_some("LAN"),
+            Some(|st: &mut HacAppState| st.navigate(NavPage::Settings)),
+        ));
 
     let mut right_pane = col()
         .grow(1.0)
         .shrink()
-        .min_w(250.0)
-        .padding(18.0)
-        .gap(10.0)
+        .min_w(260.0)
+        .justify_between()
         .child(
             col()
                 .w_full()
-                .gap(7.0)
+                .padding(18.0)
+                .gap(8.0)
                 .children(build_intake_rows(state, theme, s)),
         )
         .child(hairline_divider(theme))
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .child(compact_kv(s.dashboard_duration_label, duration_val))
-                .child(compact_kv(s.session_traffic, format_bytes(total_session)))
-                .child(compact_kv(
-                    s.active_connections,
-                    state.stats.active_connections.max(0).to_string(),
-                ))
-                .child(compact_kv(s.core_memory, mem_value))
-                .child(compact_kv(s.local_proxy, format!("127.0.0.1:{port}")))
-                .child(compact_kv(s.dashboard_protocol_label, protocol_short)),
-        );
+        .child(kv_rows);
     if wide {
         right_pane = right_pane.border_sides([0.0, 0.0, 0.0, 1.0], t.divider);
     }

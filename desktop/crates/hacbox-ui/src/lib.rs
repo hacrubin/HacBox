@@ -19,8 +19,9 @@ pub mod theme;
 pub mod widgets;
 
 pub use charts::{
-    ThroughputChartSpec, TrafficBarChartSpec, TrafficBarEntry, throughput_line_chart,
-    throughput_line_chart_static, traffic_bar_chart, traffic_bar_chart_static, traffic_split_bar,
+    ThroughputChartSpec, TrafficBarChartSpec, TrafficBarEntry, prism_traffic_spline_chart,
+    throughput_line_chart, throughput_line_chart_static, traffic_bar_chart,
+    traffic_bar_chart_static, traffic_split_bar,
 };
 pub use chrome::{
     PRISM_SIDEBAR_COLLAPSED_WIDTH, PRISM_SIDEBAR_EXPANDED_WIDTH, PRISM_SIDEBAR_FOLD_BREAKPOINT,

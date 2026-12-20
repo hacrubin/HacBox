@@ -392,7 +392,7 @@ pub fn prism_sidebar<S: 'static>(
                                 text(st.headline.to_owned())
                                     .font(theme.ty.caption_medium)
                                     .color(t.text)
-                                    .single_line(),
+                                    .truncate(),
                             )
                             .child(
                                 row()
@@ -403,14 +403,13 @@ pub fn prism_sidebar<S: 'static>(
                                         text(st.intake_label.to_owned())
                                             .font(theme.ty.badge)
                                             .color(intake_color)
-                                            .single_line()
-                                            .shrink(),
+                                            .truncate(),
                                     )
                                     .child(
                                         text(st.mode_label.to_owned())
                                             .font(theme.ty.badge)
                                             .color(t.text_faint)
-                                            .single_line(),
+                                            .truncate(),
                                     ),
                             ),
                     ),

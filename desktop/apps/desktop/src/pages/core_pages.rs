@@ -506,6 +506,41 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_egress_drawer_toggles_cleanly_across_styles() {
+        let (mut st, _rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        st.page = NavPage::Dashboard;
+        st.dashboard_style = DashboardStyle::Landmark;
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("dash-egress-drawer").is_none());
+
+        let (x, y) = rt
+            .find("dash-egress-expand")
+            .expect("egress expand toggle button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        assert!(rt.state.dashboard_egress_expanded);
+        assert!(rt.find("dash-egress-drawer").is_some());
+
+        // Verify expanded drawer renders cleanly under CpuFirst::Only across all 4 styles.
+        for style in DashboardStyle::ALL {
+            rt.update(|s, _| s.dashboard_style = style);
+            rt.frame(0.0);
+            rt.frame(0.05);
+            let png = rt
+                .capture_subtree_pixels("root")
+                .expect("expanded egress drawer must pass CpuFirst::Only PNG gate")
+                .to_png()
+                .expect("encode PNG");
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+    }
+
+    #[test]
     fn routing_reorder_down_dispatches_updated_order_index() {
         let (mut st, rx) = make_state_with_bus();
         seed_rich_state(&mut st);

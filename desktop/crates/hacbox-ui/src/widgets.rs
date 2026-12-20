@@ -9,9 +9,14 @@
 //! Every widget obeys the `CpuFirst::Only` safety matrix (zero `.blur`, `.backdrop_blur`,
 //! `.drop_shadow`, `.mask_linear`, or `.shader`).
 
+use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
+use std::sync::{LazyLock, Mutex};
 
-use rune::{Color, Cursor, El, IntoPressHandler, Tx, col, el, row, spacer, text};
+use rune::{
+    Color, Cursor, El, IntoPressHandler, Pixels, Spring, SurfaceFit, SvgRasterOptions, Tx, col, el,
+    row, spacer, svg_rgba_with_options, text,
+};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Dialog, Select,
     SelectAppearance, SelectOption, SelectState, Switch, Toast,
@@ -20,7 +25,9 @@ use rune_kit::{
 use crate::flags::country_flag_svg;
 use crate::format::{format_country_code, format_latency_ms, latency_colors, protocol_short_tag};
 use crate::icons::{HacGlyph, hac_icon};
-use crate::theme::{HacShadows, HacTheme, PaletteId, ThemeAppearance};
+use crate::theme::{
+    HacShadows, HacTheme, PaletteId, ResolvedAppearance, ThemeAppearance, color_to_hex,
+};
 
 /// Semantic visual tone for badges, pills, and indicators.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -776,8 +783,68 @@ pub fn hero_power_capsule<M>(
         .child(hac_icon(HacGlyph::Play, 17.0, t.on_primary, true))
 }
 
-/// Large Focus-style circular Hero Connect Orb with luminous concentric radial aura ring
-/// (for Focus Dashboard sanctuary — 100% pure CPU, zero `NeedsGpu`).
+const MAX_FOCUS_ORB_CACHE: usize = 32;
+type FocusOrbKey = (ResolvedAppearance, PaletteId, bool, bool, u32);
+type FocusOrbCache = Mutex<HashMap<FocusOrbKey, Pixels>>;
+
+static FOCUS_ORB_CACHE: LazyLock<FocusOrbCache> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn focus_orb_svg(theme: &HacTheme, is_running: bool, is_transitioning: bool) -> String {
+    let dark = theme.is_dark();
+    let primary_hex = color_to_hex(theme.tokens.primary);
+    let glow_opacity = if is_running {
+        if dark { "0.34" } else { "0.24" }
+    } else {
+        "0.06"
+    };
+    let rear_fill = if is_running || is_transitioning {
+        primary_hex.as_str()
+    } else if dark {
+        "#3A3A3E"
+    } else {
+        "#BAC3D2"
+    };
+    let shadow_fill = if is_running {
+        primary_hex.as_str()
+    } else {
+        "#000000"
+    };
+    let shadow_opacity = if dark { "0.28" } else { "0.12" };
+    let (front_fill, front_opacity, stroke_opacity) = if dark {
+        ("#3C4048", "0.80", "0.36")
+    } else {
+        ("#FFFFFF", "0.88", "0.96")
+    };
+
+    format!(
+        concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 164 164" width="164" height="164" fill="none">"##,
+            r##"<defs>"##,
+            r##"<radialGradient id="focus-hero-glow" cx="50%" cy="50%" r="50%">"##,
+            r##"<stop offset="0%" stop-color="{primary_hex}" stop-opacity="{glow_opacity}"/>"##,
+            r##"<stop offset="100%" stop-color="{primary_hex}" stop-opacity="0"/>"##,
+            r##"</radialGradient>"##,
+            r##"</defs>"##,
+            r##"<circle cx="82" cy="82" r="82" fill="url(#focus-hero-glow)"/>"##,
+            r##"<rect x="56" y="24" width="86" height="86" rx="24" fill="{rear_fill}"/>"##,
+            r##"<rect x="28" y="55" width="82" height="82" rx="23" fill="{shadow_fill}" fill-opacity="{shadow_opacity}"/>"##,
+            r##"<rect x="28" y="50" width="82" height="82" rx="23" fill="{front_fill}" fill-opacity="{front_opacity}" stroke="#FFFFFF" stroke-opacity="{stroke_opacity}" stroke-width="1.8"/>"##,
+            r##"</svg>"##
+        ),
+        primary_hex = primary_hex,
+        glow_opacity = glow_opacity,
+        rear_fill = rear_fill,
+        shadow_fill = shadow_fill,
+        shadow_opacity = shadow_opacity,
+        front_fill = front_fill,
+        front_opacity = front_opacity,
+        stroke_opacity = stroke_opacity,
+    )
+}
+
+/// 1:1 Electron Focus Dashboard sculpted Dual-Squircle HacBox Prism Power Hero Button
+/// (`164 × 164pt` SVG radial glow + rear blue squircle + frosted-white front squircle +
+/// centered Stop/Play glyph — 100% pure CPU under `CpuFirst::Only`).
 #[allow(clippy::too_many_arguments)]
 pub fn hero_connect_orb<M>(
     theme: &HacTheme,
@@ -789,78 +856,88 @@ pub fn hero_connect_orb<M>(
     on_press: impl IntoPressHandler<M>,
 ) -> El {
     let t = &theme.tokens;
-    let outer = size.max(72.0);
-    let inner = (outer * 0.66).round();
-    let p = t.primary;
+    let outer = size.max(56.0);
+    let px_bucket: u32 = if outer <= 96.0 { 164 } else { 328 };
+    let cache_key = (
+        theme.appearance,
+        theme.palette,
+        is_running,
+        is_transitioning,
+        px_bucket,
+    );
 
-    let aura_alpha = if is_running {
-        if theme.is_dark() { 0.28 } else { 0.20 }
-    } else if theme.is_dark() {
-        0.10
-    } else {
-        0.08
+    let pixels = {
+        let mut cache = FOCUS_ORB_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(&cache_key) {
+            Some(existing.clone())
+        } else {
+            let svg = focus_orb_svg(theme, is_running, is_transitioning);
+            let decoded = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(px_bucket))
+                .ok()
+                .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
+            if let Some(ref px) = decoded {
+                if cache.len() >= MAX_FOCUS_ORB_CACHE {
+                    cache.clear();
+                }
+                cache.insert(cache_key, px.clone());
+            }
+            decoded
+        }
     };
 
-    let core_fill = if is_running {
-        rune_kit::over(p.alpha(0.14), t.card)
-    } else if is_transitioning {
-        t.primary.alpha(0.16)
-    } else {
-        p
-    };
-    let core_icon = if is_transitioning {
-        hac_icon(HacGlyph::Sync, inner * 0.34, p, false)
+    // Center the Play/Stop glyph inside the front frosted squircle (`x=28..110, y=50..132`).
+    let icon_sz = (outer * 24.0 / 164.0).clamp(14.0, 28.0);
+    let center_x = outer * (28.0 + 41.0) / 164.0;
+    let center_y = outer * (50.0 + 41.0) / 164.0;
+    let glyph = if is_transitioning {
+        HacGlyph::Sync
     } else if is_running {
-        hac_icon(HacGlyph::Stop, inner * 0.34, p, true)
+        HacGlyph::Stop
     } else {
-        hac_icon(HacGlyph::Play, inner * 0.36, t.on_primary, true)
+        HacGlyph::Play
+    };
+    let icon_color = if is_running || is_transitioning {
+        t.primary
+    } else {
+        t.text_muted
     };
 
-    let mut button = el()
+    let mut btn = el()
         .key(key.into())
         .role("button")
         .label(label.into())
-        .size(inner, inner)
-        .radius(inner * 0.5)
-        .fill(core_fill)
-        .border(
-            if is_running { 2.0 } else { 1.0 },
-            if is_running {
-                p.alpha(0.65)
-            } else {
-                p.alpha(0.25)
-            },
-        )
-        .center()
-        .child(core_icon);
+        .size(outer, outer)
+        .radius(outer * 0.5);
 
-    if is_running {
-        button = button.box_shadow(HacShadows::accent_glow(p, theme.is_dark()));
+    if let Some(ref px) = pixels {
+        btn = btn.pixels_fit(px, SurfaceFit::Fill);
+    } else {
+        btn = btn.fill(t.primary_soft);
     }
+
+    btn = btn.child(
+        el().pin(
+            Some((center_x - icon_sz * 0.5).round()),
+            Some((center_y - icon_sz * 0.5).round()),
+            None,
+            None,
+        )
+        .size(icon_sz, icon_sz)
+        .center()
+        .child(hac_icon(glyph, icon_sz, icon_color, !is_transitioning))
+        .a11y_hidden(),
+    );
 
     if is_transitioning {
-        button = button.disabled(true);
+        btn.disabled(true)
     } else {
-        button = button
-            .focusable(true)
+        btn.focusable(true)
             .cursor(Cursor::Pointer)
-            .hover_brightness(if is_running { 1.06 } else { 0.92 })
-            .on_press(on_press);
+            .hover_brightness(if is_running { 1.04 } else { 0.96 })
+            .on_press(on_press)
     }
-
-    el().size(outer, outer)
-        .radius(outer * 0.5)
-        .radial_gradient(
-            [0.5, 0.5],
-            outer * 0.5,
-            [
-                (0.0, p.alpha(aura_alpha)),
-                (0.68, p.alpha(aura_alpha * 0.42)),
-                (1.0, p.alpha(0.0)),
-            ],
-        )
-        .center()
-        .child(button)
 }
 
 /// Circular `34 × 34pt` icon button matching Electron `PrismTopIconButton` (for TitleBar actions,
@@ -997,8 +1074,9 @@ impl<'a> SegmentOption<'a> {
     }
 }
 
-/// Authentic Electron/Apple pill `PrismSegmentedControl`: `15pt` continuous-corner `--hb-block`
-/// track holding equal-width segments with elevated `12pt` `--hb-card` active pill & soft shadow.
+/// Authentic Electron/Apple spring-animated sliding-capsule `PrismSegmentedControl`:
+/// `15pt` continuous-corner `--hb-block` track (`equal_columns(n)`) with a persistent keyed
+/// elevated `--hb-card` sliding pill thumb (`Spring::new(0.26, 0.08)`, 100% pure CPU).
 pub fn prism_segmented_control<S: 'static>(
     theme: &HacTheme,
     key: impl Into<String>,
@@ -1009,50 +1087,61 @@ pub fn prism_segmented_control<S: 'static>(
 ) -> El {
     let t = &theme.tokens;
     let key_str = key.into();
+    let n = options.len().max(1);
+    let sel = selected.min(n - 1);
+
+    let thumb = el()
+        .key(format!("{key_str}-thumb"))
+        .grid_cell(sel)
+        .w_full()
+        .h(32.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .box_shadow(t.shadows.segment_thumb)
+        .motion(Spring::new(0.26, 0.08))
+        .a11y_hidden();
+
     let mut track = row()
         .key(key_str.clone())
-        .role("tablist")
+        .role("radiogroup")
+        .equal_columns(n)
         .padding(3.0)
-        .gap(2.0)
         .radius(15.0)
         .continuous_corners()
-        .fill(t.block);
+        .fill(t.block)
+        .child(thumb);
 
     if full_width {
         track = track.w_full();
     }
 
     for (idx, opt) in options.iter().enumerate() {
-        let active = idx == selected;
+        let active = idx == sel;
         let cb = on_select.clone();
         let fg = if active { t.primary } else { t.text_muted };
 
         let mut seg = row()
             .key(format!("{key_str}-{idx}"))
-            .role("tab")
+            .grid_cell(idx)
+            .role("radio")
             .label(opt.label.to_owned())
             .a11y_selected(active)
             .focusable(true)
             .cursor(Cursor::Pointer)
+            .w_full()
+            .h(32.0)
             .px(10.0)
-            .py(7.0)
             .gap(6.0)
             .center()
             .radius(12.0)
             .continuous_corners()
+            .fill(Color::TRANSPARENT)
             .on_press(move |s: &mut S| cb(s, idx));
 
-        if full_width {
-            seg = seg.grow(1.0).shrink().min_w(0.0);
-        }
-
-        if active {
-            seg = seg
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .box_shadow(t.shadows.segment_thumb);
-        } else {
-            seg = seg.fill(Color::TRANSPARENT).hover_fill(t.hover);
+        if !active {
+            seg = seg.hover_fill(t.hover);
         }
 
         if let Some(g) = opt.glyph {
@@ -1066,7 +1155,7 @@ pub fn prism_segmented_control<S: 'static>(
                     theme.ty.caption
                 })
                 .color(fg)
-                .single_line(),
+                .truncate(),
         );
         track = track.child(seg);
     }

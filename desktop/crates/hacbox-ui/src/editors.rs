@@ -2,10 +2,7 @@
 //! `rune` and `rune-kit` for HacBox Desktop's screens and modal editors.
 
 use rune::{Color, Cursor, El, IntoPressHandler, TextEdit, Tx, col, el, row, spacer, text};
-use rune_kit::{
-    Callout, CalloutVariant, Collapsible, ControlSize, Dialog, SegmentedControl, TextArea,
-    TextInput,
-};
+use rune_kit::{Collapsible, ControlSize, Dialog, SegmentedControl, TextArea, TextInput};
 
 use crate::icons::{HacGlyph, hac_icon};
 use crate::theme::HacTheme;
@@ -637,7 +634,9 @@ pub fn modal_sheet<S: 'static>(
     layer.push(backdrop);
 }
 
-/// Inline alert banner (`Info`, `Warning`, `Danger`, `Success`) backed by `rune_kit::Callout`.
+/// Borderless Android/Electron Prism inline notice card (`Info`, `Warning`, `Danger`, `Success`).
+/// Uses a clean flat translucent surface (`radius 18pt`, zero hard borders) with a soft tinted
+/// icon badge, crisp title/body typography, and optional trailing pill actions.
 pub fn inline_alert_banner(
     theme: &HacTheme,
     tone: AlertTone,
@@ -645,24 +644,59 @@ pub fn inline_alert_banner(
     description: impl Into<String>,
     action: Option<El>,
 ) -> El {
-    let variant = match tone {
-        AlertTone::Info => CalloutVariant::Info,
-        AlertTone::Warning => CalloutVariant::Warning,
-        AlertTone::Danger => CalloutVariant::Danger,
-        AlertTone::Success => CalloutVariant::Success,
+    let t = &theme.tokens;
+    let (bg, accent, glyph) = match tone {
+        AlertTone::Info => (t.primary.alpha(0.08), t.primary, HacGlyph::Info),
+        AlertTone::Warning => (t.amber.alpha(0.14), t.amber, HacGlyph::Bolt),
+        AlertTone::Danger => (t.red.alpha(0.12), t.red, HacGlyph::Close),
+        AlertTone::Success => (t.green.alpha(0.12), t.green, HacGlyph::Check),
     };
 
-    let mut callout = Callout::new().variant(variant).description(description);
-    if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
-        callout = callout.title(t);
+    let icon_well = el()
+        .size(28.0, 28.0)
+        .radius(9.0)
+        .continuous_corners()
+        .fill(accent.alpha(0.16))
+        .center()
+        .child(hac_icon(glyph, 14.0, accent, false))
+        .a11y_hidden();
+
+    let mut copy = col().grow(1.0).shrink().min_w(0.0).gap(2.0);
+    if let Some(heading) = title.filter(|s| !s.trim().is_empty()) {
+        copy = copy.child(
+            text(heading.to_owned())
+                .font(theme.ty.body_medium)
+                .color(t.text)
+                .truncate(),
+        );
     }
+    copy = copy.child(
+        text(description.into())
+            .font(theme.ty.caption)
+            .color(t.text_muted)
+            .wrap(),
+    );
+
+    let mut card = row()
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .radius(18.0)
+        .continuous_corners()
+        .fill(bg)
+        .child(icon_well)
+        .child(copy);
+
     if let Some(act) = action {
-        callout = callout.action(act);
+        card = card.child(act);
     }
     if matches!(tone, AlertTone::Danger) {
-        callout = callout.role("alert");
+        card = card.role("alert");
     }
-    callout.build(&theme.kit)
+    card
 }
 
 /// Column definition for [`table_header_row`] and [`table_data_row`].
