@@ -168,7 +168,15 @@ pub enum AppCommand {
     RefreshRecentLogs,
     ClearLogs,
     InspectEgress {
-        outbound_tag: String,
+        force: bool,
+        delay_ms: u64,
+        retry_step: u8,
+    },
+    DashboardVisibilityChanged(bool),
+    SetEgressTargetGroup(String),
+    ScheduleToastDismiss {
+        id: u64,
+        delay_ms: u64,
     },
 
     // Tailscale

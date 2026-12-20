@@ -22,7 +22,7 @@ pub use charts::{
     ThroughputChartSpec, TrafficBarChartSpec, TrafficBarEntry, TrafficStackedBarChartSpec,
     TrafficStackedBarEntry, prism_traffic_spline_chart, throughput_line_chart,
     throughput_line_chart_static, traffic_bar_chart, traffic_bar_chart_static, traffic_split_bar,
-    traffic_stacked_bar_chart,
+    traffic_split_bar_minimal, traffic_stacked_bar_chart,
 };
 pub use chrome::{
     PRISM_SIDEBAR_COLLAPSED_WIDTH, PRISM_SIDEBAR_EXPANDED_WIDTH, PRISM_SIDEBAR_FOLD_BREAKPOINT,
@@ -36,9 +36,9 @@ pub use editors::{
     AlertTone, ModalSheetSpec, PrismMenuItem, PrismSelectOption, TableColumnSpec, TextFieldSpec,
     chip_row, collapsible_section, dialog_footer_row, filter_chip, inline_alert_banner,
     key_value_row, labeled_password_input, labeled_text_input, labeled_textarea,
-    modal_dialog_frame, modal_sheet, prism_help_look, prism_popover_menu, prism_select,
-    prism_toolbar, search_bar, search_pill, segmented_control, table_data_row,
-    table_data_row_static, table_header_row,
+    modal_dialog_frame, modal_sheet, prism_help_look, prism_modal_form_group, prism_popover_menu,
+    prism_select, prism_select_on_block, prism_toolbar, search_bar, search_pill, segmented_control,
+    table_data_row, table_data_row_static, table_header_row,
 };
 pub use flags::{SUPPORTED_FLAG_CODES, country_flag_svg, flag_svg_markup, is_supported_flag};
 pub use format::{
@@ -52,16 +52,17 @@ pub use i18n::{
     resolve_os_locale, strings, strings_for,
 };
 pub use icons::{
-    CURATED_APP_BRAND_IDS, HacGlyph, app_brand_icon, app_brand_icon_svg, hac_icon, hacbox_app_icon,
-    hacbox_app_icon_svg,
+    CURATED_APP_BRAND_IDS, HacGlyph, app_brand_icon, app_brand_icon_svg, app_bundle_icon,
+    app_data_uri_icon, app_icon_tile, hac_icon, hacbox_app_icon, hacbox_app_icon_svg,
 };
 pub use landmarks::{
     DashboardStyleKind, LandmarkSilhouette, RegionHeaderSpec, RegionLandmarkMeta,
     SUPPORTED_LANDMARK_CODES, dashboard_style_card, dashboard_style_preview,
-    dashboard_style_preview_svg, hacbox_art_wordmark, hacbox_emblem_hero, hacbox_emblem_hero_svg,
-    infer_country_code_from_node_name, landmark_skyline_art, panoramic_landmark_art,
-    panoramic_landmark_svg, protocol_badge_colors, protocol_color_badge, region_header_card,
-    region_landmark_meta, updates_atmospheric_backdrop, updates_atmospheric_backdrop_svg,
+    dashboard_style_preview_svg, hacbox_art_wordmark, hacbox_emblem_hero,
+    hacbox_emblem_hero_interactive, hacbox_emblem_hero_svg, infer_country_code_from_node_name,
+    landmark_skyline_art, panoramic_landmark_art, panoramic_landmark_svg, protocol_badge_colors,
+    protocol_color_badge, region_header_card, region_landmark_meta, updates_atmospheric_backdrop,
+    updates_atmospheric_backdrop_svg,
 };
 pub use qr::{
     QrDecodeError, decode_qr_first_from_bytes, decode_qr_first_from_rgba,
@@ -79,7 +80,7 @@ pub use widgets::{
     hairline_divider, hairline_divider_inset, hero_connect_orb, hero_power_capsule, latency_pill,
     latency_pill_static, metric_tile, page_header, pill_button, prism_card, prism_card_clickable,
     prism_card_padded, prism_checkbox, prism_group_label, prism_grouped_card, prism_inset_subcard,
-    prism_inset_subcard_rows, prism_pill_button, prism_segmented_control,
+    prism_inset_subcard_rows, prism_pill_button, prism_ring_spinner, prism_segmented_control,
     prism_segmented_control_glass, prism_segmented_control_inset, prism_setting_row,
     prism_setting_row_static, prism_switch, prism_switch_row, prism_switch_row_detached,
     prism_top_icon_button, profile_traffic_bar, progress_bar, protocol_tag, pulsing_status_dot,
@@ -1891,6 +1892,193 @@ mod tests {
         let png = rt
             .capture_subtree_pixels("ep-root")
             .expect("8-point infra must pass CpuFirst::Only PNG gate with zero NeedsGpu")
+            .to_png()
+            .expect("PNG encode");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn eleven_point_infra_spinner_motion_sticky_icons_and_modal_group_pure_cpu() {
+        // 1. Base64 PNG data URI icon decode + adversarial rejection
+        let mut img = RgbaImage::new(16, 16);
+        for p in img.pixels_mut() {
+            *p = Rgba([0x25, 0x63, 0xEB, 0xFF]);
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode test PNG");
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::with_capacity(png_bytes.len().div_ceil(3) * 4);
+        for chunk in png_bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(B64[((n >> 18) & 63) as usize] as char);
+            b64.push(B64[((n >> 12) & 63) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                B64[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                B64[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let valid_uri = format!("data:image/png;base64,{b64}");
+        assert!(app_data_uri_icon(&valid_uri, 36.0).is_some());
+        assert!(app_data_uri_icon("", 36.0).is_none());
+        assert!(app_data_uri_icon("data:text/plain;base64,SGVsbG8=", 36.0).is_none());
+        assert!(app_data_uri_icon("data:image/png;base64,!!!invalid!!!", 36.0).is_none());
+        assert!(app_data_uri_icon("data:image/png;base64,AAAA", 36.0).is_none());
+
+        // 2. Multi-frame spring slide proof on `prism_segmented_control`
+        struct SegState {
+            idx: usize,
+            bounce: u64,
+            valid_uri: String,
+        }
+        fn seg_view(st: &SegState, _cx: &mut Cx<SegState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let seg = prism_segmented_control(
+                &theme,
+                "motion-seg",
+                &[
+                    SegmentOption::new("规则"),
+                    SegmentOption::new("全局"),
+                    SegmentOption::new("直连"),
+                ],
+                st.idx,
+                true,
+                |s: &mut SegState, i| s.idx = i,
+            );
+            let form = prism_modal_form_group(
+                &theme,
+                vec![
+                    prism_setting_row_static(
+                        &theme,
+                        &PrismSettingRowSpec::new("test-transport", "传输层"),
+                        Some(text("TCP").font(theme.ty.caption).color(theme.tokens.text)),
+                    ),
+                    prism_setting_row_static(
+                        &theme,
+                        &PrismSettingRowSpec::new("test-tls", "TLS"),
+                        Some(
+                            text("开启")
+                                .font(theme.ty.caption)
+                                .color(theme.tokens.primary),
+                        ),
+                    ),
+                ],
+            );
+            let sticky = prism_sticky_page(
+                Some(
+                    rune::el()
+                        .key("sticky-hdr-probe")
+                        .w_full()
+                        .child(prism_embedded_header(&theme, "设置", None, Vec::new())),
+                ),
+                None,
+                "sticky-scroll-probe",
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(seg)
+                    .child(prism_ring_spinner(&theme, "node-spin", 15.0))
+                    .child(traffic_split_bar_minimal(&theme, 0.55, 0.25))
+                    .child(app_data_uri_icon(&st.valid_uri, 36.0).unwrap())
+                    .child(form)
+                    .child(hacbox_emblem_hero_interactive(
+                        &theme,
+                        124.0,
+                        st.bounce,
+                        |s: &mut SegState| s.bounce += 1,
+                    ))
+                    .child(rune::el().w_full().h(1600.0)),
+            );
+            let stage = col()
+                .key("eleven-pt-root")
+                .w_full()
+                .h_full()
+                .fill(theme.tokens.page)
+                .padding(16.0)
+                .child(sticky);
+            root(stage, Vec::new())
+        }
+
+        let mut rt = Runtime::new(
+            SegState {
+                idx: 0,
+                bounce: 1,
+                valid_uri,
+            },
+            seg_view,
+            (900.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        let rect_of = |rt: &Runtime<SegState>, needle: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(needle))
+                .unwrap_or_else(|| panic!("missing element {needle}"))
+                .rect
+        };
+
+        // 3. Strict sticky header non-overlap invariant (Point 4)
+        let hdr_rect = rect_of(&rt, "sticky-hdr-probe");
+        let scroll_rect = rect_of(&rt, "sticky-scroll-probe");
+        assert!(
+            hdr_rect[1] + hdr_rect[3] <= scroll_rect[1] + 0.5,
+            "sticky header {:?} must stay strictly above scroll viewport {:?}",
+            hdr_rect,
+            scroll_rect
+        );
+        assert!(
+            hdr_rect[3] >= 26.0,
+            "sticky header must never be crushed by tall scroll sibling: {:?}",
+            hdr_rect
+        );
+
+        // 4. Multi-frame spring glide on segment click (Point 3)
+        let start_x = rect_of(&rt, "motion-seg-thumb")[0];
+        let seg2 = rect_of(&rt, "motion-seg-2");
+        let click_x = seg2[0] + seg2[2] * 0.5;
+        let click_y = seg2[1] + seg2[3] * 0.5;
+        rt.pointer_move(click_x, click_y);
+        rt.pointer_down(click_x, click_y);
+        rt.pointer_up(click_x, click_y);
+        rt.frame(0.016);
+        rt.frame(0.06);
+        let mid_x = rect_of(&rt, "motion-seg-thumb")[0];
+        rt.frame(0.60);
+        rt.frame(1.20);
+        let end_x = rect_of(&rt, "motion-seg-thumb")[0];
+        assert!(
+            end_x > start_x + 100.0,
+            "thumb must reach target segment 2: start={start_x} end={end_x}"
+        );
+        assert!(
+            mid_x > start_x + 5.0 && mid_x < end_x - 5.0,
+            "thumb must smoothly glide through intermediate X instead of snapping: start={start_x} mid={mid_x} end={end_x}"
+        );
+
+        // 5. Strict CpuFirst::Only (0 NeedsGpu) PNG capture while spinner + emblem + spring active
+        let png = rt
+            .capture_subtree_pixels("eleven-pt-root")
+            .expect("11-point infra (spinner + spring + emblem + icons) must pass CpuFirst::Only with 0 NeedsGpu")
             .to_png()
             .expect("PNG encode");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));

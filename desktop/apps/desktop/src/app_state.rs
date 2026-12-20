@@ -1262,6 +1262,12 @@ pub struct HacAppState {
     // Feature-page datasets & monotonic request guards
     pub egress_ip: Option<EgressIpInfo>,
     pub egress_loading: bool,
+    pub egress_error: Option<String>,
+    pub egress_has_probed: bool,
+    pub last_direct_country_code: Option<String>,
+    pub egress_target_group_tag: String,
+    pub egress_route_key: String,
+    pub egress_probe_seq: u64,
     pub tailscale_status: TailscaleStatusSnapshot,
     pub tailscale_pings: BTreeMap<String, TailscalePingResult>,
     pub traffic_stats: TrafficStatsResponse,
@@ -1296,6 +1302,10 @@ pub struct HacAppState {
     pub app_proxy_scope: String,
     pub app_proxy_tab: usize,
     pub app_proxy_only_selected: bool,
+    /// Currently hovered Common App Bundle ID for the rich floating hover card (Point 6).
+    pub hovered_bundle_id: Option<String>,
+    /// Monotonic click/check counter triggering Q-elastic emblem recoil on UpdatePage (Point 7).
+    pub updates_emblem_bounce_gen: u64,
     pub dashboard_chart_hover: Option<usize>,
     pub dashboard_ip_revealed: bool,
     pub dashboard_egress_expanded: bool,
@@ -1392,6 +1402,12 @@ impl HacAppState {
             linux_tray_guidance: None,
             egress_ip: None,
             egress_loading: false,
+            egress_error: None,
+            egress_has_probed: false,
+            last_direct_country_code: None,
+            egress_target_group_tag: String::new(),
+            egress_route_key: String::new(),
+            egress_probe_seq: 0,
             tailscale_status: TailscaleStatusSnapshot::default(),
             tailscale_pings: BTreeMap::new(),
             traffic_stats: TrafficStatsResponse::default(),
@@ -1422,6 +1438,8 @@ impl HacAppState {
             app_proxy_scope: "tun".into(),
             app_proxy_tab: 0,
             app_proxy_only_selected: false,
+            hovered_bundle_id: None,
+            updates_emblem_bounce_gen: 0,
             dashboard_chart_hover: None,
             dashboard_ip_revealed: false,
             dashboard_egress_expanded: false,
@@ -1453,6 +1471,7 @@ impl HacAppState {
 
     pub fn close_popover(&mut self) {
         self.active_popover = None;
+        self.hovered_bundle_id = None;
     }
 
     /// Effective preferred node grid columns (`1..=4`; `0` defaults to 4).
@@ -1610,7 +1629,12 @@ impl HacAppState {
             return;
         }
         let was_logs = self.page == NavPage::Logs;
+        let was_dashboard = self.page == NavPage::Dashboard;
         self.page = next;
+        let now_dashboard = next == NavPage::Dashboard;
+        if was_dashboard != now_dashboard {
+            self.dispatch(AppCommand::DashboardVisibilityChanged(now_dashboard));
+        }
         match next {
             NavPage::Logs => {
                 self.log_stream_enabled = true;
@@ -1618,9 +1642,14 @@ impl HacAppState {
                 self.dispatch(AppCommand::RefreshRecentLogs);
             }
             NavPage::Connections => self.dispatch(AppCommand::RefreshConnections),
-            NavPage::TrafficStats => self.dispatch(AppCommand::RefreshTrafficStats {
-                range: self.traffic_range.clone(),
-            }),
+            NavPage::TrafficStats => {
+                self.dispatch(AppCommand::RefreshTrafficStats {
+                    range: self.traffic_range.clone(),
+                });
+                if self.installed_apps.is_empty() {
+                    self.dispatch(AppCommand::RefreshInstalledApps { force: false });
+                }
+            }
             NavPage::PolicyGroups => self.dispatch(AppCommand::RefreshPolicyGroups),
             NavPage::Tailscale => self.dispatch(AppCommand::RefreshTailscale),
             NavPage::WinBridge | NavPage::AppProxy => {
@@ -1632,6 +1661,7 @@ impl HacAppState {
                 if self.installed_apps.is_empty() {
                     self.dispatch(AppCommand::RefreshInstalledApps { force: false });
                 }
+                self.dispatch(AppCommand::RefreshRunningProcesses);
                 self.dispatch(AppCommand::RefreshAppBundles {
                     force: false,
                     scope: scope.to_string(),
@@ -1681,11 +1711,29 @@ impl HacAppState {
     }
 
     pub fn push_toast(&mut self, tone: ToastTone, message: impl Into<String>) -> u64 {
-        self.toasts.push(tone, message)
+        let id = self.toasts.push(tone, message);
+        let delay_ms = match tone {
+            ToastTone::Info | ToastTone::Success => 3_500,
+            ToastTone::Warning | ToastTone::Error => 5_000,
+        };
+        self.dispatch(AppCommand::ScheduleToastDismiss { id, delay_ms });
+        id
     }
 
     pub fn dismiss_toast(&mut self, id: u64) {
         self.toasts.dismiss(id);
+    }
+
+    /// Applies a resolved egress IP payload and caches direct country code for disconnected landmarks.
+    pub fn apply_egress_result(&mut self, info: EgressIpInfo) {
+        let cc = info.country_code.trim();
+        if info.is_direct && cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+            self.last_direct_country_code = Some(cc.to_ascii_uppercase());
+        }
+        self.egress_loading = false;
+        self.egress_error = None;
+        self.egress_has_probed = true;
+        self.egress_ip = Some(info);
     }
 
     pub fn theme(&self, system_dark: bool) -> HacTheme {
@@ -2494,8 +2542,8 @@ impl HacAppState {
     }
 
     /// Directly reads the system clipboard via Rune's `Tx` and immediately imports URI/links
-    /// (or a clipboard QR image) without opening `ImportDialog`, matching Electron `ProxiesPage`
-    /// & `ProfilesPage` TitleBar Clipboard actions (1:1 Point 6A).
+    /// without opening `ImportDialog`, matching Electron `ProxiesPage` & `ProfilesPage`
+    /// TitleBar Clipboard actions (strictly text-only; image QR decoding belongs inside `QrImportDialog`).
     pub fn import_clipboard_text_direct(&mut self, tx: &mut Tx, group_id: i64) {
         self.close_popover();
         tx.read_clipboard(move |st: &mut HacAppState, content, _| {
@@ -2505,11 +2553,6 @@ impl HacAppState {
                     text: trimmed.to_string(),
                     group_id,
                     group_name: String::new(),
-                });
-            } else if let Some(img) = content.image() {
-                st.dispatch(AppCommand::ImportQrImageBytes {
-                    png_bytes: img.png().to_vec(),
-                    group_id,
                 });
             } else {
                 st.push_toast(ToastTone::Info, st.strings().clipboard_empty);

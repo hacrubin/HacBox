@@ -12,8 +12,10 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use hacbox_core_client::{
     AppBundleInfo, InstalledAppInfo, PerAppEntry, RunningProcessInfo, WinBridgeState,
@@ -23,13 +25,13 @@ use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, Placement, PrismButtonSize,
     PrismButtonVariant, PrismSelectOption, SegmentOption, StatusTone, ToastTone, UiStrings,
-    app_brand_icon, empty_state, filter_chip, hac_icon, hairline_divider_inset,
-    inline_alert_banner, prism_checkbox, prism_group_label, prism_grouped_card, prism_pill_button,
-    prism_segmented_control, prism_select, prism_sticky_page, prism_switch, prism_switch_row,
-    prism_toolbar, prism_top_icon_button, prism_top_scroll_fade, search_pill, status_dot,
-    tiny_tag_pill,
+    app_bundle_icon, app_icon_tile, empty_state, filter_chip, hac_icon, hairline_divider,
+    hairline_divider_inset, inline_alert_banner, prism_checkbox, prism_group_label,
+    prism_grouped_card, prism_pill_button, prism_segmented_control, prism_select,
+    prism_sticky_page, prism_switch, prism_switch_row, prism_toolbar, prism_top_icon_button,
+    search_pill, status_dot, tiny_tag_pill,
 };
-use rune::{Cursor, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
+use rune::{Cursor, Cx, El, FileDialogOptions, GrowthSpec, Tx, col, el, row, text};
 
 use super::{embedded_subheader, micro_icon_button};
 use crate::app_state::{HacAppState, NavPage};
@@ -105,6 +107,7 @@ fn dispatch_save_scope(
 }
 
 fn toggle_bundle(st: &mut HacAppState, win_bridge: bool, bundle_id: &str) {
+    st.hovered_bundle_id = None;
     let mut bundles = if win_bridge {
         st.settings.win_bridge_bundles.clone()
     } else {
@@ -316,54 +319,67 @@ fn build_scope_control_card(
             Some(wb_tag),
             state.settings.win_bridge_enabled,
             state.settings.tun_enabled,
-            |st: &mut HacAppState| st.dispatch(AppCommand::ToggleWinBridge),
+            |st: &mut HacAppState| {
+                st.settings.win_bridge_enabled = !st.settings.win_bridge_enabled;
+                st.dispatch(AppCommand::ToggleWinBridge);
+            },
         )];
 
         if wb_state == WinBridgeState::WaitingNetwork {
             children.push(
-                el().w_full().px(16.0).pb(14.0).child(inline_alert_banner(
-                    theme,
-                    AlertTone::Warning,
-                    None,
-                    state
-                        .status
-                        .win_bridge_message
-                        .as_deref()
-                        .unwrap_or(s.win_bridge_waiting_hint),
-                    None,
-                )),
+                el().key("wb-alert-waiting")
+                    .w_full()
+                    .px(16.0)
+                    .pb(14.0)
+                    .child(inline_alert_banner(
+                        theme,
+                        AlertTone::Warning,
+                        None,
+                        state
+                            .status
+                            .win_bridge_message
+                            .as_deref()
+                            .unwrap_or(s.win_bridge_waiting_hint),
+                        None,
+                    )),
             );
         } else if wb_state == WinBridgeState::Failed {
             children.push(
-                el().w_full().px(16.0).pb(14.0).child(inline_alert_banner(
-                    theme,
-                    AlertTone::Danger,
-                    None,
-                    state
-                        .status
-                        .win_bridge_message
-                        .as_deref()
-                        .unwrap_or(s.win_bridge_failed_hint),
-                    None,
-                )),
+                el().key("wb-alert-failed")
+                    .w_full()
+                    .px(16.0)
+                    .pb(14.0)
+                    .child(inline_alert_banner(
+                        theme,
+                        AlertTone::Danger,
+                        None,
+                        state
+                            .status
+                            .win_bridge_message
+                            .as_deref()
+                            .unwrap_or(s.win_bridge_failed_hint),
+                        None,
+                    )),
             );
         } else if !state.privilege.tun_ready {
-            children.push(el().w_full().px(16.0).pb(14.0).child(inline_alert_banner(
-                theme,
-                AlertTone::Warning,
-                Some(s.tun_need_auth_tag),
-                s.priv_need_win,
-                Some(prism_pill_button(
+            children.push(el().key("wb-alert-priv").w_full().px(16.0).pb(14.0).child(
+                inline_alert_banner(
                     theme,
-                    "app-proxy-win-install-svc",
-                    s.priv_install_win,
-                    Some(HacGlyph::Key),
-                    PrismButtonVariant::Primary,
-                    PrismButtonSize::Sm,
-                    false,
-                    |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
-                )),
-            )));
+                    AlertTone::Warning,
+                    Some(s.tun_need_auth_tag),
+                    s.priv_need_win,
+                    Some(prism_pill_button(
+                        theme,
+                        "app-proxy-win-install-svc",
+                        s.priv_install_win,
+                        Some(HacGlyph::Key),
+                        PrismButtonVariant::Primary,
+                        PrismButtonSize::Sm,
+                        false,
+                        |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
+                    )),
+                ),
+            ));
         }
 
         return prism_grouped_card(theme, false, children);
@@ -522,43 +538,167 @@ fn category_display_label(bucket: &str, s: &'static UiStrings) -> &'static str {
     }
 }
 
-fn build_bundle_tooltip(b: &AppBundleInfo, s: &'static UiStrings) -> String {
-    let mut lines = Vec::new();
-    let header = if b.installed {
-        format!("{} · ● {}", b.name, s.installed_badge)
-    } else {
-        b.name.clone()
-    };
-    lines.push(header);
-    if !b.process_hints.is_empty() {
-        lines.push(format!(
-            "{}: {}",
-            s.bundle_processes_label,
-            b.process_hints.join(", ")
-        ));
+/// Builds the 1:1 Electron `PrismTooltip rich` floating card for a Common App Bundle
+/// (`PerAppScopeView.tsx:526-590`, Image 6): header (`name` + green `• 已安装` pill),
+/// `匹配进程` wrapped mono chips, `安装路径` wrapped mono paths, and `1px` divider + green
+/// `同步代理` URL. Mounted via pure-CPU `rune_kit::popover::anchored` (`0 NeedsGpu`, non-blocking).
+fn mount_bundle_hover_card(
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    b: &AppBundleInfo,
+    layer: &mut Vec<El>,
+) {
+    let t = &theme.tokens;
+    let mut sections: Vec<El> = Vec::new();
+
+    // 1. Header: Bundle Name + optional green `• 已安装` badge
+    let mut hdr = row().w_full().center_y().justify_between().gap(8.0).child(
+        text(b.name.clone())
+            .font(theme.ty.caption_medium)
+            .color(t.text)
+            .truncate()
+            .grow(1.0)
+            .shrink(),
+    );
+    if b.installed {
+        hdr = hdr.child(
+            row()
+                .px(6.0)
+                .py(2.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .fill(t.green_soft)
+                .child(status_dot(t.green, 5.5))
+                .child(
+                    text(s.installed_badge)
+                        .font(theme.ty.micro)
+                        .color(t.green)
+                        .single_line(),
+                ),
+        );
     }
+    sections.push(hdr);
+
+    // 2. Matched process hints as wrapped mono pills
+    if !b.process_hints.is_empty() {
+        let mut chips = row().w_full().flex_wrap().gap(4.0);
+        for proc_name in &b.process_hints {
+            chips = chips.child(
+                el().px(6.0).py(2.0).radius(6.0).fill(t.block).child(
+                    text(proc_name.clone())
+                        .font(theme.ty.mono_sm)
+                        .color(t.text)
+                        .single_line(),
+                ),
+            );
+        }
+        sections.push(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(s.bundle_processes_label)
+                        .font(theme.ty.micro)
+                        .color(t.text_faint)
+                        .single_line(),
+                )
+                .child(chips),
+        );
+    }
+
+    // 3. Detected installation directories
     let paths: Vec<&str> = b
         .detected_paths
         .iter()
         .map(String::as_str)
-        .filter(|p| !p.trim().is_empty())
-        .take(2)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
         .collect();
     if !paths.is_empty() {
-        lines.push(format!(
-            "{}: {}",
-            s.bundle_install_dir_label,
-            paths.join("\n")
-        ));
+        let mut path_list = col().w_full().gap(2.0);
+        for p in paths {
+            path_list = path_list.child(
+                text(p.to_owned())
+                    .font(theme.ty.mono_sm)
+                    .color(t.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        sections.push(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(s.bundle_install_dir_label)
+                        .font(theme.ty.micro)
+                        .color(t.text_faint)
+                        .single_line(),
+                )
+                .child(path_list),
+        );
     }
+
+    // 4. Synced proxy target footer (`1px` divider + green URL)
     if let Some(ref target) = b.sync_target
         && !target.trim().is_empty()
     {
-        lines.push(format!("{}: {target}", s.bundle_synced_proxy_label));
+        sections.push(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(hairline_divider(theme))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            text(s.bundle_synced_proxy_label)
+                                .font(theme.ty.micro)
+                                .color(t.text_faint)
+                                .single_line(),
+                        )
+                        .child(
+                            text(target.trim().to_owned())
+                                .font(theme.ty.mono_sm)
+                                .color(t.green)
+                                .truncate(),
+                        ),
+                ),
+        );
     }
-    lines.join("\n")
+
+    let surface = rune_kit::over(t.popover, t.card);
+    let tip_card = col()
+        .key(format!("bundle-hover-card-{}", b.id))
+        .role("tooltip")
+        .min_w(220.0)
+        .max_w(320.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(surface)
+        .border(1.0, t.popover_border)
+        .box_shadow(t.shadows.popover)
+        .box_shadow(t.shadows.popover_ambient)
+        .children(sections);
+
+    layer.push(rune_kit::popover::anchored(
+        &theme.kit,
+        tip_card,
+        &format!("bundle-card-{}", b.id),
+        Placement::Bottom,
+        8.0,
+    ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bundles_tab(
     state: &HacAppState,
     theme: &HacTheme,
@@ -566,6 +706,7 @@ fn build_bundles_tab(
     detail_w: f32,
     query: &str,
     win_bridge: bool,
+    layer: &mut Vec<El>,
 ) -> El {
     let t = &theme.tokens;
     let scope = effective_scope(state).to_string();
@@ -621,13 +762,14 @@ fn build_bundles_tab(
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    let cols = if detail_w >= 860.0 {
-        3
-    } else if detail_w >= 540.0 {
-        2
-    } else {
-        1
-    };
+    let cols = (((detail_w + 12.0) / (270.0 + 12.0)).floor() as usize).clamp(1, 3);
+
+    // Mount rich floating hover card in overlay layer when a visible bundle is hovered
+    if let Some(hovered_id) = state.hovered_bundle_id.as_deref()
+        && let Some(hovered_bundle) = filtered.iter().copied().find(|b| b.id == hovered_id)
+    {
+        mount_bundle_hover_card(theme, s, hovered_bundle, layer);
+    }
 
     let category_order = ["ai_ide", "dev_tools", "chat_media", "browser", "gaming"];
     let mut sections = col().w_full().gap(14.0);
@@ -648,7 +790,6 @@ fn build_bundles_tab(
             let enabled = active_set.contains(b.id.as_str());
             let syncing = state.syncing_tools.contains(&b.id);
             let sync_active = b.sync_active;
-            let tip = build_bundle_tooltip(b, s);
 
             let card_fill = if enabled {
                 rune_kit::over(t.primary.alpha(0.08), t.card)
@@ -658,6 +799,7 @@ fn build_bundles_tab(
 
             let toggle_id_cb = bid.clone();
             let toggle_id_card = bid.clone();
+            let hover_bid = bid.clone();
 
             let mut title_row = row().w_full().min_w(0.0).center_y().gap(6.0).child(
                 text(b.name.clone())
@@ -669,10 +811,14 @@ fn build_bundles_tab(
                 title_row = title_row.child(status_dot(t.green, 6.0));
             }
 
-            let hints_text = if b.process_hints.is_empty() {
-                String::new()
+            let hints_text = if b.process_hints.len() <= 2 {
+                b.process_hints.join(" · ")
             } else {
-                b.process_hints.join(", ")
+                format!(
+                    "{} +{}",
+                    b.process_hints[..2].join(" · "),
+                    b.process_hints.len() - 2
+                )
             };
 
             let mut right_controls = row().center_y().gap(8.0);
@@ -716,6 +862,7 @@ fn build_bundles_tab(
                         .hover_brightness(if sync_active { 0.92 } else { 0.96 })
                         .press_fill(t.pressed)
                         .on_press(move |st: &mut HacAppState| {
+                            st.hovered_bundle_id = None;
                             if !st.syncing_tools.contains(&sync_id) {
                                 st.begin_tool_sync(&sync_id);
                                 st.dispatch(AppCommand::SyncLocalTool {
@@ -749,7 +896,14 @@ fn build_bundles_tab(
                 .continuous_corners()
                 .fill(card_fill)
                 .hover_fill(if enabled { card_fill } else { t.hover })
-                .help(tip)
+                .hover_delays(Duration::from_millis(260), Duration::from_millis(40))
+                .on_hover_change(move |st: &mut HacAppState, inside: bool, _tx: &mut Tx| {
+                    if inside {
+                        st.hovered_bundle_id = Some(hover_bid.clone());
+                    } else if st.hovered_bundle_id.as_deref() == Some(hover_bid.as_str()) {
+                        st.hovered_bundle_id = None;
+                    }
+                })
                 .child(
                     row()
                         .role("button")
@@ -765,7 +919,7 @@ fn build_bundles_tab(
                         .on_press(move |st: &mut HacAppState| {
                             toggle_bundle(st, win_bridge, &toggle_id_card);
                         })
-                        .child(app_brand_icon(&b.id, 36.0))
+                        .child(app_bundle_icon(&b.id, b.icon_data.as_deref(), 36.0))
                         .child(
                             col()
                                 .grow(1.0)
@@ -793,7 +947,7 @@ fn build_bundles_tab(
         let mut grid_rows = Vec::new();
         let mut iter = cards.into_iter();
         loop {
-            let mut r = row().w_full().gap(10.0).items_start();
+            let mut r = row().w_full().gap(12.0).items_start();
             let mut pushed = 0usize;
             for _ in 0..cols {
                 if let Some(c) = iter.next() {
@@ -814,7 +968,7 @@ fn build_bundles_tab(
                 .w_full()
                 .gap(4.0)
                 .child(prism_group_label(theme, category_display_label(cat, s)))
-                .child(col().w_full().gap(10.0).children(grid_rows)),
+                .child(col().w_full().gap(12.0).children(grid_rows)),
         );
     }
 
@@ -825,7 +979,7 @@ fn build_installed_apps_tab(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
-    cx: &mut Cx<HacAppState>,
+    detail_w: f32,
     query: &str,
     win_bridge: bool,
 ) -> El {
@@ -843,6 +997,7 @@ fn build_installed_apps_tab(
             }
             app.name.to_lowercase().contains(query)
                 || app.exec_path.to_lowercase().contains(query)
+                || app.install_dir.to_lowercase().contains(query)
                 || app
                     .bundle_id
                     .as_deref()
@@ -875,151 +1030,148 @@ fn build_installed_apps_tab(
         );
     }
 
-    let count = filtered.len();
+    // 1:1 Electron `PrismFluidGrid minItemWidth={240} maxCols={4} gap={12}`, row-virtualized
+    // directly inside outer `app-proxy-page-scroll` (zero nested scroll box, zero bottom clip).
+    let cols = (((detail_w + 12.0) / (240.0 + 12.0)).floor() as usize).clamp(1, 4);
+    let row_count = filtered.len().div_ceil(cols);
+    let mut vh = std::collections::hash_map::DefaultHasher::new();
+    cols.hash(&mut vh);
+    filtered.len().hash(&mut vh);
+    query.hash(&mut vh);
+    state.app_proxy_only_selected.hash(&mut vh);
+    if let Some(first) = filtered.first() {
+        first.id.hash(&mut vh);
+    }
+    if let Some(last) = filtered.last() {
+        last.id.hash(&mut vh);
+    }
+    let version = vh.finish();
+
     let apps_rc = Rc::new(filtered);
     let keys_rc = Rc::clone(&apps_rc);
     let build_rc = Rc::clone(&apps_rc);
     let theme_owned = theme.clone();
-    let viewport_h = (cx.window_height() - 330.0).clamp(280.0, 860.0);
 
-    prism_grouped_card(
-        theme,
-        false,
-        vec![
-            col()
-                .key("apps-installed-virtual-viewport")
-                .w_full()
-                .h(viewport_h)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_fade(prism_top_scroll_fade())
-                .child(
-                    col()
-                        .key("apps-installed-virtual-rows")
+    col()
+        .key("apps-installed-fluid-grid")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            row_count,
+            78.0,
+            move |_st: &HacAppState, row_idx: usize| {
+                let start = row_idx * cols;
+                let first_id = keys_rc.get(start).map(|a| a.id.as_str()).unwrap_or("");
+                Cow::Owned(format!("iapp-r-{cols}-{row_idx}-{first_id}"))
+            },
+            move |st: &HacAppState, row_idx: usize| {
+                let start = row_idx * cols;
+                let mut r = row().w_full().pb(12.0).gap(12.0).items_start();
+                for col_i in 0..cols {
+                    let idx = start + col_i;
+                    let Some(app) = build_rc.get(idx) else {
+                        r = r.child(el().grow(1.0).shrink().min_w(0.0));
+                        continue;
+                    };
+                    let t = &theme_owned.tokens;
+                    let checked = active_entries(st).iter().any(|e| entry_matches_app(e, app));
+                    let app_clone = app.clone();
+                    let app_row_clone = app.clone();
+                    let subtitle = if !app.install_dir.trim().is_empty() {
+                        app.install_dir.as_str()
+                    } else if !app.exec_path.trim().is_empty() {
+                        app.exec_path.as_str()
+                    } else {
+                        app.bundle_id.as_deref().unwrap_or("")
+                    };
+                    let card_fill = if checked {
+                        rune_kit::over(t.primary.alpha(0.08), t.card)
+                    } else {
+                        t.card
+                    };
+
+                    let mut card = row()
+                        .key(format!("iapp-card-{idx}"))
                         .w_full()
-                        .growth(GrowthSpec::default())
-                        .virtual_rows(
-                            count,
-                            58.0,
-                            move |_st: &HacAppState, i: usize| {
-                                let k = keys_rc
-                                    .get(i)
-                                    .map(|a| format!("iapp-{}-{}", a.id, a.exec_path))
-                                    .unwrap_or_else(|| format!("iapp-{i}"));
-                                Cow::Owned(k)
+                        .min_h(66.0)
+                        .padding(14.0)
+                        .gap(12.0)
+                        .center_y()
+                        .justify_between()
+                        .radius(20.0)
+                        .continuous_corners()
+                        .fill(card_fill)
+                        .hover_fill(if checked { card_fill } else { t.hover })
+                        .child(
+                            row()
+                                .role("button")
+                                .label(app.name.clone())
+                                .a11y_selected(checked)
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .center_y()
+                                .gap(12.0)
+                                .on_press(move |st: &mut HacAppState| {
+                                    toggle_installed_app(st, win_bridge, &app_row_clone);
+                                })
+                                .child(app_icon_tile(
+                                    &theme_owned,
+                                    app.icon_data.as_deref(),
+                                    HacGlyph::Apps,
+                                    36.0,
+                                    11.0,
+                                    18.0,
+                                ))
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text(app.name.clone())
+                                                .font(theme_owned.ty.body_medium)
+                                                .color(if checked { t.primary } else { t.text })
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(subtitle.to_string())
+                                                .font(theme_owned.ty.mono_sm)
+                                                .color(t.text_muted)
+                                                .truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(prism_checkbox(
+                            &theme_owned,
+                            format!("iapp-chk-{idx}"),
+                            app.name.clone(),
+                            checked,
+                            false,
+                            move |st: &mut HacAppState| {
+                                toggle_installed_app(st, win_bridge, &app_clone);
                             },
-                            move |st: &HacAppState, i: usize| {
-                                let Some(app) = build_rc.get(i) else {
-                                    return el().h(58.0);
-                                };
-                                let t = &theme_owned.tokens;
-                                let checked =
-                                    active_entries(st).iter().any(|e| entry_matches_app(e, app));
-                                let app_clone = app.clone();
-                                let app_row_clone = app.clone();
-                                let subtitle = if !app.exec_path.trim().is_empty() {
-                                    app.exec_path.as_str()
-                                } else {
-                                    app.bundle_id.as_deref().unwrap_or("")
-                                };
-                                let brand_key = app
-                                    .bundle_id
-                                    .as_deref()
-                                    .filter(|b| !b.is_empty())
-                                    .unwrap_or(&app.id);
-                                let row_fill = if checked {
-                                    rune_kit::over(t.primary.alpha(0.07), t.card)
-                                } else {
-                                    t.card
-                                };
+                        ));
 
-                                col()
-                                    .w_full()
-                                    .child(
-                                        row()
-                                            .w_full()
-                                            .min_h(56.0)
-                                            .px(16.0)
-                                            .py(9.0)
-                                            .gap(12.0)
-                                            .center_y()
-                                            .justify_between()
-                                            .fill(row_fill)
-                                            .hover_fill(if checked { row_fill } else { t.hover })
-                                            .child(
-                                                row()
-                                                    .role("button")
-                                                    .label(app.name.clone())
-                                                    .focusable(true)
-                                                    .cursor(Cursor::Pointer)
-                                                    .grow(1.0)
-                                                    .shrink()
-                                                    .min_w(0.0)
-                                                    .center_y()
-                                                    .gap(12.0)
-                                                    .on_press(move |st: &mut HacAppState| {
-                                                        toggle_installed_app(
-                                                            st,
-                                                            win_bridge,
-                                                            &app_row_clone,
-                                                        );
-                                                    })
-                                                    .child(app_brand_icon(brand_key, 32.0))
-                                                    .child(
-                                                        col()
-                                                            .grow(1.0)
-                                                            .shrink()
-                                                            .min_w(0.0)
-                                                            .gap(2.0)
-                                                            .child(
-                                                                text(app.name.clone())
-                                                                    .font(
-                                                                        theme_owned
-                                                                            .ty
-                                                                            .row_title_medium,
-                                                                    )
-                                                                    .color(if checked {
-                                                                        t.primary
-                                                                    } else {
-                                                                        t.text
-                                                                    })
-                                                                    .truncate(),
-                                                            )
-                                                            .child(
-                                                                text(subtitle.to_string())
-                                                                    .font(theme_owned.ty.mono_sm)
-                                                                    .color(t.text_muted)
-                                                                    .truncate(),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(prism_checkbox(
-                                                &theme_owned,
-                                                format!("iapp-chk-{i}"),
-                                                app.name.clone(),
-                                                checked,
-                                                false,
-                                                move |st: &mut HacAppState| {
-                                                    toggle_installed_app(
-                                                        st, win_bridge, &app_clone,
-                                                    );
-                                                },
-                                            )),
-                                    )
-                                    .child(hairline_divider_inset(&theme_owned, 60.0, 16.0))
-                            },
-                        ),
-                ),
-        ],
-    )
+                    if !checked {
+                        card = card.border(1.0, t.card_border);
+                    }
+                    r = r.child(el().grow(1.0).shrink().min_w(0.0).child(card));
+                }
+                r
+            },
+        )
+        .virtual_rows_version(version)
 }
 
 fn build_running_processes_tab(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
-    cx: &mut Cx<HacAppState>,
+    detail_w: f32,
     query: &str,
     win_bridge: bool,
 ) -> El {
@@ -1060,172 +1212,153 @@ fn build_running_processes_tab(
         );
     }
 
-    let count = filtered.len();
+    // 1:1 Electron `PrismFluidGrid minItemWidth={290} maxCols={3} gap={12}`, row-virtualized
+    // directly inside outer `app-proxy-page-scroll` (zero nested scroll box).
+    let cols = (((detail_w + 12.0) / (290.0 + 12.0)).floor() as usize).clamp(1, 3);
+    let row_count = filtered.len().div_ceil(cols);
+    let mut vh = std::collections::hash_map::DefaultHasher::new();
+    cols.hash(&mut vh);
+    filtered.len().hash(&mut vh);
+    query.hash(&mut vh);
+    state.app_proxy_only_selected.hash(&mut vh);
+    if let Some(first) = filtered.first() {
+        first.pid.hash(&mut vh);
+    }
+    if let Some(last) = filtered.last() {
+        last.pid.hash(&mut vh);
+    }
+    let version = vh.finish();
+
     let procs_rc = Rc::new(filtered);
     let keys_rc = Rc::clone(&procs_rc);
     let build_rc = Rc::clone(&procs_rc);
     let theme_owned = theme.clone();
-    let viewport_h = (cx.window_height() - 330.0).clamp(280.0, 860.0);
 
-    prism_grouped_card(
-        theme,
-        false,
-        vec![
-            col()
-                .key("apps-procs-virtual-viewport")
-                .w_full()
-                .h(viewport_h)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_fade(prism_top_scroll_fade())
-                .child(
-                    col()
-                        .key("apps-procs-virtual-rows")
+    col()
+        .key("apps-procs-fluid-grid")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            row_count,
+            78.0,
+            move |_st: &HacAppState, row_idx: usize| {
+                let start = row_idx * cols;
+                let first_pid = keys_rc.get(start).map(|p| p.pid).unwrap_or(0);
+                Cow::Owned(format!("proc-r-{cols}-{row_idx}-{first_pid}"))
+            },
+            move |st: &HacAppState, row_idx: usize| {
+                let start = row_idx * cols;
+                let mut r = row().w_full().pb(12.0).gap(12.0).items_start();
+                for col_i in 0..cols {
+                    let idx = start + col_i;
+                    let Some(proc_info) = build_rc.get(idx) else {
+                        r = r.child(el().grow(1.0).shrink().min_w(0.0));
+                        continue;
+                    };
+                    let t = &theme_owned.tokens;
+                    let checked = active_entries(st)
+                        .iter()
+                        .any(|e| entry_matches_proc(e, proc_info));
+                    let proc_clone = proc_info.clone();
+                    let proc_row_clone = proc_info.clone();
+                    let card_fill = if checked {
+                        rune_kit::over(t.primary.alpha(0.08), t.card)
+                    } else {
+                        t.card
+                    };
+
+                    let mut card = row()
+                        .key(format!("proc-card-{}-{idx}", proc_info.pid))
                         .w_full()
-                        .growth(GrowthSpec::default())
-                        .virtual_rows(
-                            count,
-                            56.0,
-                            move |_st: &HacAppState, i: usize| {
-                                let k = keys_rc
-                                    .get(i)
-                                    .map(|p| format!("proc-{}-{}", p.pid, p.name))
-                                    .unwrap_or_else(|| format!("proc-{i}"));
-                                Cow::Owned(k)
+                        .min_h(66.0)
+                        .padding(14.0)
+                        .gap(12.0)
+                        .center_y()
+                        .justify_between()
+                        .radius(20.0)
+                        .continuous_corners()
+                        .fill(card_fill)
+                        .hover_fill(if checked { card_fill } else { t.hover })
+                        .child(
+                            row()
+                                .role("button")
+                                .label(proc_info.name.clone())
+                                .a11y_selected(checked)
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .center_y()
+                                .gap(12.0)
+                                .on_press(move |st: &mut HacAppState| {
+                                    toggle_running_process(st, win_bridge, &proc_row_clone);
+                                })
+                                .child(app_icon_tile(
+                                    &theme_owned,
+                                    proc_info.icon_data.as_deref(),
+                                    HacGlyph::Memory,
+                                    32.0,
+                                    10.0,
+                                    16.0,
+                                ))
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            row()
+                                                .w_full()
+                                                .min_w(0.0)
+                                                .center_y()
+                                                .gap(7.0)
+                                                .child(
+                                                    text(proc_info.name.clone())
+                                                        .font(theme_owned.ty.body_medium)
+                                                        .color(if checked {
+                                                            t.primary
+                                                        } else {
+                                                            t.text
+                                                        })
+                                                        .truncate()
+                                                        .shrink(),
+                                                )
+                                                .child(tiny_tag_pill(
+                                                    &theme_owned,
+                                                    format!("PID {}", proc_info.pid),
+                                                    None,
+                                                )),
+                                        )
+                                        .child(
+                                            text(proc_info.exec_path.clone())
+                                                .font(theme_owned.ty.mono_sm)
+                                                .color(t.text_muted)
+                                                .truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(prism_checkbox(
+                            &theme_owned,
+                            format!("proc-chk-{}-{idx}", proc_info.pid),
+                            proc_info.name.clone(),
+                            checked,
+                            false,
+                            move |st: &mut HacAppState| {
+                                toggle_running_process(st, win_bridge, &proc_clone);
                             },
-                            move |st: &HacAppState, i: usize| {
-                                let Some(proc_info) = build_rc.get(i) else {
-                                    return el().h(56.0);
-                                };
-                                let t = &theme_owned.tokens;
-                                let checked = active_entries(st)
-                                    .iter()
-                                    .any(|e| entry_matches_proc(e, proc_info));
-                                let proc_clone = proc_info.clone();
-                                let proc_row_clone = proc_info.clone();
-                                let row_fill = if checked {
-                                    rune_kit::over(t.primary.alpha(0.07), t.card)
-                                } else {
-                                    t.card
-                                };
+                        ));
 
-                                col()
-                                    .w_full()
-                                    .child(
-                                        row()
-                                            .w_full()
-                                            .min_h(54.0)
-                                            .px(16.0)
-                                            .py(9.0)
-                                            .gap(12.0)
-                                            .center_y()
-                                            .justify_between()
-                                            .fill(row_fill)
-                                            .hover_fill(if checked { row_fill } else { t.hover })
-                                            .child(
-                                                row()
-                                                    .role("button")
-                                                    .label(proc_info.name.clone())
-                                                    .focusable(true)
-                                                    .cursor(Cursor::Pointer)
-                                                    .grow(1.0)
-                                                    .shrink()
-                                                    .min_w(0.0)
-                                                    .center_y()
-                                                    .gap(12.0)
-                                                    .on_press(move |st: &mut HacAppState| {
-                                                        toggle_running_process(
-                                                            st,
-                                                            win_bridge,
-                                                            &proc_row_clone,
-                                                        );
-                                                    })
-                                                    .child(
-                                                        el().size(32.0, 32.0)
-                                                            .radius(9.0)
-                                                            .continuous_corners()
-                                                            .fill(if checked {
-                                                                t.primary_soft
-                                                            } else {
-                                                                t.block
-                                                            })
-                                                            .center()
-                                                            .child(hac_icon(
-                                                                HacGlyph::Memory,
-                                                                16.0,
-                                                                if checked {
-                                                                    t.primary
-                                                                } else {
-                                                                    t.text_muted
-                                                                },
-                                                                false,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        col()
-                                                            .grow(1.0)
-                                                            .shrink()
-                                                            .min_w(0.0)
-                                                            .gap(2.0)
-                                                            .child(
-                                                                row()
-                                                                    .center_y()
-                                                                    .gap(7.0)
-                                                                    .child(
-                                                                        text(
-                                                                            proc_info.name.clone(),
-                                                                        )
-                                                                        .font(
-                                                                            theme_owned
-                                                                                .ty
-                                                                                .row_title_medium,
-                                                                        )
-                                                                        .color(if checked {
-                                                                            t.primary
-                                                                        } else {
-                                                                            t.text
-                                                                        })
-                                                                        .truncate(),
-                                                                    )
-                                                                    .child(tiny_tag_pill(
-                                                                        &theme_owned,
-                                                                        format!(
-                                                                            "PID {}",
-                                                                            proc_info.pid
-                                                                        ),
-                                                                        None,
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                text(proc_info.exec_path.clone())
-                                                                    .font(theme_owned.ty.mono_sm)
-                                                                    .color(t.text_muted)
-                                                                    .truncate(),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(prism_checkbox(
-                                                &theme_owned,
-                                                format!("proc-chk-{}-{}", proc_info.pid, i),
-                                                proc_info.name.clone(),
-                                                checked,
-                                                false,
-                                                move |st: &mut HacAppState| {
-                                                    toggle_running_process(
-                                                        st,
-                                                        win_bridge,
-                                                        &proc_clone,
-                                                    );
-                                                },
-                                            )),
-                                    )
-                                    .child(hairline_divider_inset(&theme_owned, 60.0, 16.0))
-                            },
-                        ),
-                ),
-        ],
-    )
+                    if !checked {
+                        card = card.border(1.0, t.card_border);
+                    }
+                    r = r.child(el().grow(1.0).shrink().min_w(0.0).child(card));
+                }
+                r
+            },
+        )
+        .virtual_rows_version(version)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1287,6 +1420,11 @@ fn build_selected_rules_tab(
         let mut pills = row().w_full().flex_wrap().gap(8.0);
         for (bid, bname) in filtered_bundles {
             let bid_rm = bid.clone();
+            let b_icon_data = state
+                .app_bundles
+                .iter()
+                .find(|b| b.id == bid)
+                .and_then(|b| b.icon_data.as_deref());
             pills = pills.child(
                 row()
                     .key(format!("sel-bundle-{bid}"))
@@ -1302,7 +1440,7 @@ fn build_selected_rules_tab(
                     .fill(t.primary_soft)
                     .hover_fill(t.primary.alpha(0.18))
                     .on_press(move |st: &mut HacAppState| toggle_bundle(st, win_bridge, &bid_rm))
-                    .child(app_brand_icon(&bid, 18.0))
+                    .child(app_bundle_icon(&bid, b_icon_data, 18.0))
                     .child(
                         text(bname)
                             .font(theme.ty.caption_medium)
@@ -1379,6 +1517,19 @@ fn build_selected_rules_tab(
             let del_id = entry_id.clone();
             let del_pat = entry_pattern.clone();
 
+            let entry_icon_data = state
+                .installed_apps
+                .iter()
+                .find(|a| entry_matches_app(entry, a))
+                .and_then(|a| a.icon_data.as_deref())
+                .or_else(|| {
+                    state
+                        .running_processes
+                        .iter()
+                        .find(|p| entry_matches_proc(entry, p))
+                        .and_then(|p| p.icon_data.as_deref())
+                });
+
             let mut card = row()
                 .key(format!("selected-rule-{orig_idx}-{entry_id}"))
                 .w_full()
@@ -1393,22 +1544,38 @@ fn build_selected_rules_tab(
                 .fill(t.card)
                 .border(1.0, t.card_border)
                 .child(
-                    col()
+                    row()
                         .grow(1.0)
                         .shrink()
-                        .min_w(140.0)
-                        .gap(3.0)
+                        .min_w(160.0)
+                        .center_y()
+                        .gap(10.0)
+                        .child(app_icon_tile(
+                            theme,
+                            entry_icon_data,
+                            HacGlyph::Apps,
+                            32.0,
+                            10.0,
+                            16.0,
+                        ))
                         .child(
-                            text(entry.name.clone())
-                                .font(theme.ty.row_title_medium)
-                                .color(if enabled { t.text } else { t.text_faint })
-                                .truncate(),
-                        )
-                        .child(
-                            text(entry.pattern.clone())
-                                .font(theme.ty.mono_sm)
-                                .color(t.text_muted)
-                                .truncate(),
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(3.0)
+                                .child(
+                                    text(entry.name.clone())
+                                        .font(theme.ty.row_title_medium)
+                                        .color(if enabled { t.text } else { t.text_faint })
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(entry.pattern.clone())
+                                        .font(theme.ty.mono_sm)
+                                        .color(t.text_muted)
+                                        .truncate(),
+                                ),
                         ),
                 )
                 .child(
@@ -1647,6 +1814,7 @@ pub fn view_app_proxy(
         tab,
         false,
         move |st: &mut HacAppState, idx: usize| {
+            st.hovered_bundle_id = None;
             st.app_proxy_tab = idx;
             match idx {
                 0 if st.app_bundles.is_empty() => st.dispatch(AppCommand::RefreshAppBundles {
@@ -1713,9 +1881,9 @@ pub fn view_app_proxy(
 
     let query = effective_search(state).to_lowercase();
     let content = match tab {
-        0 => build_bundles_tab(state, theme, s, detail_w, &query, win_bridge),
-        1 => build_installed_apps_tab(state, theme, s, cx, &query, win_bridge),
-        2 => build_running_processes_tab(state, theme, s, cx, &query, win_bridge),
+        0 => build_bundles_tab(state, theme, s, detail_w, &query, win_bridge, layer),
+        1 => build_installed_apps_tab(state, theme, s, detail_w, &query, win_bridge),
+        2 => build_running_processes_tab(state, theme, s, detail_w, &query, win_bridge),
         _ => build_selected_rules_tab(state, theme, s, detail_w, &query, win_bridge, layer),
     };
 
@@ -1731,4 +1899,204 @@ pub fn view_app_proxy(
         .child(body_stack);
 
     prism_sticky_page(Some(header), None, "app-proxy-page-scroll", scroll_body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::app_state::LaunchOptions;
+    use crate::commands::CommandBus;
+    use hacbox_ui::{PaletteId, ResolvedAppearance};
+    use rune::{Env, Runtime};
+
+    fn test_png_data_uri() -> String {
+        // Minimal valid 1x1 blue PNG encoded as standard base64
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==".to_string()
+    }
+
+    #[test]
+    fn app_proxy_hover_card_and_fluid_installed_running_grids_pure_cpu() {
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".to_string(),
+            "/tmp/hacbox".to_string(),
+        );
+        st.platform = PlatformKind::Windows;
+        st.page = NavPage::WinBridge;
+        st.app_proxy_scope = "win_bridge".to_string();
+        let icon_uri = test_png_data_uri();
+        st.app_bundles = vec![AppBundleInfo {
+            id: "git".to_string(),
+            name: "Git".to_string(),
+            category: "dev_tools".to_string(),
+            process_hints: vec![
+                "git.exe".to_string(),
+                "git-remote-https.exe".to_string(),
+                "ssh.exe".to_string(),
+            ],
+            installed: true,
+            enabled: false,
+            detected_paths: vec![r"C:\Program Files\Git".to_string()],
+            icon_data: Some(icon_uri.clone()),
+            supports_sync: true,
+            sync_active: true,
+            sync_target: Some("http://127.0.0.1:7890".to_string()),
+        }];
+        st.installed_apps = (0..12)
+            .map(|i| InstalledAppInfo {
+                id: format!("app-{i}"),
+                name: format!("Demo App {i}"),
+                exec_path: format!(r"C:\Program Files\DemoApp{i}\demo{i}.exe"),
+                install_dir: format!(r"C:\Program Files\DemoApp{i}"),
+                platform: "windows".to_string(),
+                bundle_id: None,
+                icon_data: Some(icon_uri.clone()),
+            })
+            .collect();
+        st.running_processes = vec![RunningProcessInfo {
+            pid: 4321,
+            name: "demo0.exe".to_string(),
+            exec_path: r"C:\Program Files\DemoApp0\demo0.exe".to_string(),
+            dir: r"C:\Program Files\DemoApp0".to_string(),
+            icon_data: Some(icon_uri),
+        }];
+
+        fn proxy_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_app_proxy(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(
+                col()
+                    .key("app-proxy-test-root")
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .fill(theme.tokens.page)
+                    .child(ui),
+                layer,
+            )
+        }
+
+        let mut rt = Runtime::new(st, proxy_view, (1200.0, 780.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        // Point 6: Hover `bundle-card-git` -> closed before 260ms, opens rich floating card >= 260ms!
+        let card_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bundle-card-git"))
+            .expect("bundle-card-git")
+            .rect;
+        rt.pointer_move(card_rect[0] + 20.0, card_rect[1] + 20.0);
+        rt.frame(0.10);
+        assert!(
+            rt.state.hovered_bundle_id.is_none(),
+            "hover card must respect 260ms delay"
+        );
+        rt.frame(0.32);
+        rt.frame(0.35);
+        assert_eq!(rt.state.hovered_bundle_id.as_deref(), Some("git"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("bundle-hover-card-git")),
+            "rich bundle hover card must mount in overlay layer"
+        );
+        let hover_png = rt
+            .capture_subtree_pixels("app-proxy-test-root")
+            .expect("hover card must pass CpuFirst::Only with 0 NeedsGpu")
+            .to_png()
+            .expect("PNG encode");
+        assert!(hover_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Point 5: Click `已安装` tab -> clears hover card + multi-col fluid cards, zero nested scroll, 0 NeedsGpu
+        let tab1_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("app-proxy-tabs-1"))
+            .expect("app-proxy-tabs-1")
+            .rect;
+        rt.pointer_move(
+            tab1_rect[0] + tab1_rect[2] * 0.5,
+            tab1_rect[1] + tab1_rect[3] * 0.5,
+        );
+        rt.pointer_down(
+            tab1_rect[0] + tab1_rect[2] * 0.5,
+            tab1_rect[1] + tab1_rect[3] * 0.5,
+        );
+        rt.pointer_up(
+            tab1_rect[0] + tab1_rect[2] * 0.5,
+            tab1_rect[1] + tab1_rect[3] * 0.5,
+        );
+        rt.frame(0.40);
+        rt.frame(0.42);
+        assert!(
+            rt.state.hovered_bundle_id.is_none(),
+            "tab switch must dismiss open bundle hover card"
+        );
+        let elems = rt.elements();
+        assert!(
+            !elems
+                .iter()
+                .any(|e| e.key.as_deref() == Some("apps-installed-virtual-viewport")),
+            "nested scroll viewport must be removed"
+        );
+        let c0 = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("iapp-card-0"))
+            .expect("iapp-card-0")
+            .rect;
+        let c1 = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("iapp-card-1"))
+            .expect("iapp-card-1")
+            .rect;
+        assert!(
+            (c0[1] - c1[1]).abs() < 2.0 && c1[0] > c0[0] + 150.0,
+            "installed tab must lay out as multi-column fluid cards: c0={c0:?} c1={c1:?}"
+        );
+        let installed_png = rt
+            .capture_subtree_pixels("app-proxy-test-root")
+            .expect("installed fluid grid must pass CpuFirst::Only with 0 NeedsGpu")
+            .to_png()
+            .expect("PNG encode");
+        assert!(installed_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Click `运行中` tab -> multi-col fluid cards with PID pill + real icon, 0 NeedsGpu
+        let tab2_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("app-proxy-tabs-2"))
+            .expect("app-proxy-tabs-2")
+            .rect;
+        rt.pointer_move(
+            tab2_rect[0] + tab2_rect[2] * 0.5,
+            tab2_rect[1] + tab2_rect[3] * 0.5,
+        );
+        rt.pointer_down(
+            tab2_rect[0] + tab2_rect[2] * 0.5,
+            tab2_rect[1] + tab2_rect[3] * 0.5,
+        );
+        rt.pointer_up(
+            tab2_rect[0] + tab2_rect[2] * 0.5,
+            tab2_rect[1] + tab2_rect[3] * 0.5,
+        );
+        rt.frame(0.45);
+        rt.frame(0.48);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("proc-card-4321-0"))
+        );
+        let running_png = rt
+            .capture_subtree_pixels("app-proxy-test-root")
+            .expect("running fluid grid must pass CpuFirst::Only with 0 NeedsGpu")
+            .to_png()
+            .expect("PNG encode");
+        assert!(running_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 }

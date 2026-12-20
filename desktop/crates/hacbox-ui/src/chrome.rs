@@ -675,6 +675,7 @@ pub fn prism_title_bar<S: 'static>(
         .key("prism-titlebar")
         .w_full()
         .h(PRISM_TITLEBAR_HEIGHT)
+        .shrink_by(0.0)
         .pl(left_pad)
         .pr(right_pad)
         .pt(4.0)
@@ -893,6 +894,8 @@ pub fn prism_embedded_header(
 
     let mut hdr = row()
         .w_full()
+        .min_h(28.0)
+        .shrink_by(0.0)
         .flex_wrap()
         .center_y()
         .justify_between()
@@ -939,46 +942,45 @@ pub fn prism_split_workspace(stage_width: f32, master: El, detail: El) -> El {
         )
 }
 
-/// Pure-CPU progressive top-only scroll dissolve (`CpuFirst::Only`, 0 `NeedsGpu`).
-/// Stays crisp at `scrollTop == 0` and smoothly feathers scrolled content over 22pt.
+/// Pure-CPU progressive top-only scroll feather (`CpuFirst::Only`, 0 `NeedsGpu`).
+/// Zero fade (`0px`) at `scrollTop == 0`, ramping linearly with scroll distance up to `24pt`.
 pub fn prism_top_scroll_fade() -> ScrollFade {
-    ScrollFade::strength(22.0)
-        .full_at(16.0)
-        .with_end(ScrollFade::strength(0.0))
+    ScrollFade::feather(24.0).with_end(ScrollFade::strength(0.0))
 }
 
-/// Pure-CPU subtle top+bottom scroll dissolve for scrollable modal dialog bodies
-/// (`CpuFirst::Only`, 0 `NeedsGpu`).
+/// Pure-CPU subtle top+bottom scroll feather for scrollable modal dialog bodies
+/// (`CpuFirst::Only`, 0 `NeedsGpu`). Zero washout at `scrollTop == 0`.
 pub fn prism_modal_scroll_fade() -> ScrollFade {
-    ScrollFade::strength(14.0).full_at(10.0)
+    ScrollFade::feather(14.0)
 }
 
 /// Pins optional `header` and `toolbar` strictly ABOVE a pure-CPU `.scroll_fade(...)`
-/// viewport (`CpuFirst::Only`, 0 `NeedsGpu`) so titles/controls remain stationary while
-/// scrolled cards dissolve smoothly under the header edge.
+/// viewport (`CpuFirst::Only`, 0 `NeedsGpu`) so titles/controls NEVER shrink or overlap
+/// scrolled cards.
 pub fn prism_sticky_page(
     header: Option<El>,
     toolbar: Option<El>,
     scroll_key: impl Into<String>,
     body: El,
 ) -> El {
-    let mut root = col().w_full().h_full().min_h(0.0).gap(12.0);
+    let mut root = col().w_full().h_full().min_h(0.0).gap(8.0);
     if let Some(hdr) = header {
-        root = root.child(hdr);
+        root = root.child(el().w_full().shrink_by(0.0).child(hdr));
     }
     if let Some(tb) = toolbar {
-        root = root.child(tb);
+        root = root.child(el().w_full().shrink_by(0.0).child(tb));
     }
     root.child(
         col()
             .key(scroll_key.into())
             .w_full()
+            .h(0.0)
             .grow(1.0)
             .shrink()
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .scroll_fade(prism_top_scroll_fade())
-            .child(col().w_full().pb(24.0).child(body)),
+            .child(col().w_full().pt(4.0).pb(24.0).child(body)),
     )
 }
 
@@ -992,9 +994,10 @@ pub fn prism_window_shell(theme: &HacTheme, sidebar: El, titlebar: El, page_cont
         .min_w(0.0)
         .h_full()
         .fill(theme.tokens.page)
-        .child(titlebar)
+        .child(el().w_full().shrink_by(0.0).child(titlebar))
         .child(
             col()
+                .h(0.0)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)

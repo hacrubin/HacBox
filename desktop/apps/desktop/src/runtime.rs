@@ -3,16 +3,18 @@
 //! `UserSessionSysProxy` + `LightweightController`; Linux `XdgAutostartManager` +
 //! `LinuxUpdateApplier`; macOS `MacOsPlatformStub` seam).
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use hacbox_core_client::SystemProxyCheck;
 use hacbox_core_client::{
-    CoreClient, CoreClientConfig, CoreEvent, CoreState, StateSnapshot,
+    CoreClient, CoreClientConfig, CoreEvent, CoreState, CoreStatus, EgressIpInfo, StateSnapshot,
     decode_state_snapshot_envelope,
 };
 use hacbox_platform::{
@@ -21,7 +23,7 @@ use hacbox_platform::{
 };
 #[cfg(target_os = "windows")]
 use hacbox_platform::{SessionEndHost, SystemProxyHost};
-use hacbox_ui::{ToastTone, decode_qr_first_from_bytes};
+use hacbox_ui::{ResolvedLocale, ToastTone, decode_qr_first_from_bytes};
 use hacbox_updater::{AutoCheckTrigger, CheckOptions, DesktopUpdater, DesktopUpdaterConfig};
 use hacbox_win_runtime::{
     LightweightAction, LightweightController, LightweightMode, LightweightResult,
@@ -61,6 +63,581 @@ pub fn resolve_runtime_services(launch: &LaunchOptions) -> PlatformServices {
     services
 }
 
+/// 1:1 Android/Electron egress IP probe timing constants.
+pub const EGRESS_CONFIRM_RETRY_MS: u64 = 1_200;
+pub const EGRESS_RESUME_STALE_MS: u64 = 60_000;
+pub const EGRESS_CACHE_TTL_MS: u64 = 300_000;
+pub const MAX_EGRESS_CACHE_ENTRIES: usize = 32;
+pub const EGRESS_RECHECK_DELAYS_MS: [u64; 2] = [15_000, 45_000];
+
+/// Resolved outbound route signature for egress IP inspection (`target_group_tag == ""` unless
+/// running in proxy + policy-groups mode).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressRouteDescriptor {
+    pub core_sig: String,
+    pub route_sig: String,
+    pub use_proxy: bool,
+    pub target_group_tag: String,
+    pub expected_direct: bool,
+    pub active_leaf: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressTrigger {
+    pub force: bool,
+    pub delay_ms: u64,
+    pub retry_step: u8,
+}
+
+#[derive(Debug, Clone)]
+pub enum EgressPrepareOutcome {
+    Deferred {
+        clear_stale_ip: bool,
+    },
+    CacheHit {
+        info: EgressIpInfo,
+        probe_key: String,
+        target_group_tag: String,
+    },
+    SkipAlreadyFresh,
+    Run {
+        probe_key: String,
+        target_group_tag: String,
+        expected_direct: bool,
+        clear_stale_ip: bool,
+        preview_cached: Option<EgressIpInfo>,
+    },
+}
+
+/// Computes the exact outbound tag and direct/proxy expectation for `egress/inspect`, matching
+/// Go `core-daemon/internal/rpc/server.go:4542-4569` and Electron `useAppStore.ts:1599-1604`.
+pub fn resolve_egress_route(snap: &StateSnapshot, wanted_group: &str) -> EgressRouteDescriptor {
+    let running = snap.status.state == CoreState::Running;
+    let mode = {
+        let m = snap.settings.outbound_mode.trim();
+        if m.is_empty() {
+            "RULE".to_string()
+        } else {
+            m.to_ascii_uppercase()
+        }
+    };
+    let use_proxy = running && mode != "DIRECT";
+    let policy_enabled = snap.settings.policy_groups_enabled.unwrap_or(false);
+    let runtime_groups = snap.runtime_groups.as_deref().unwrap_or(&[]);
+    let policy_groups = snap.policy_groups.as_deref().unwrap_or(&[]);
+
+    let target_group_tag = if !use_proxy || !policy_enabled {
+        String::new()
+    } else {
+        let wanted = wanted_group.trim();
+        let wanted_exists = !wanted.is_empty()
+            && (runtime_groups.iter().any(|g| g.tag == wanted)
+                || policy_groups.iter().any(|g| g.tag == wanted));
+        if wanted_exists {
+            wanted.to_string()
+        } else {
+            runtime_groups
+                .first()
+                .map(|g| g.tag.clone())
+                .or_else(|| policy_groups.first().map(|g| g.tag.clone()))
+                .unwrap_or_default()
+        }
+    };
+
+    let matched_runtime = if !target_group_tag.is_empty() {
+        runtime_groups.iter().find(|g| g.tag == target_group_tag)
+    } else {
+        None
+    };
+
+    let expected_direct = if !use_proxy {
+        true
+    } else if let Some(g) = matched_runtime {
+        g.resolved.eq_ignore_ascii_case("direct") || g.selected.eq_ignore_ascii_case("direct")
+    } else {
+        false
+    };
+
+    let active_leaf = if !use_proxy {
+        "direct".to_string()
+    } else if let Some(g) = matched_runtime {
+        format!("{}->{}", g.selected, g.resolved)
+    } else if !target_group_tag.is_empty() {
+        target_group_tag.clone()
+    } else {
+        let pid = if snap.status.active_profile_id > 0 {
+            snap.status.active_profile_id
+        } else {
+            snap.settings.selected_profile_id
+        };
+        format!("p{pid}")
+    };
+
+    let core_sig = format!("{:?}", snap.status.state);
+    let route_sig = format!(
+        "{mode}:{}:{policy_enabled}:{target_group_tag}:{active_leaf}",
+        snap.settings.mixed_port
+    );
+
+    EgressRouteDescriptor {
+        core_sig,
+        route_sig,
+        use_proxy,
+        target_group_tag,
+        expected_direct,
+        active_leaf,
+    }
+}
+
+/// Deterministic, lock-local egress IP probe state machine mirroring Android `CoreController.kt`
+/// and Electron `useAppStore.ts` (`EgressProbeScheduler`). Zero I/O runs while locked.
+#[derive(Debug)]
+pub struct EgressProbeCore {
+    pub core_epoch: u64,
+    pub route_epoch: u64,
+    pub host_epoch: u64,
+    pub app_foreground: bool,
+    pub dashboard_visible: bool,
+    pub pending_resync: bool,
+    pub last_success_at: Option<Instant>,
+    pub last_error: Option<String>,
+    pub in_flight_probe_key: Option<String>,
+    pub last_probe_key: Option<String>,
+    pub last_core_sig: Option<String>,
+    pub last_route_sig: Option<String>,
+    pub last_expected_direct: Option<bool>,
+    pub selected_target_group: String,
+    cache: HashMap<String, (Instant, EgressIpInfo)>,
+}
+
+impl EgressProbeCore {
+    pub fn new(app_foreground: bool, dashboard_visible: bool) -> Self {
+        Self {
+            core_epoch: 0,
+            route_epoch: 0,
+            host_epoch: 0,
+            app_foreground,
+            dashboard_visible,
+            pending_resync: false,
+            last_success_at: None,
+            last_error: None,
+            in_flight_probe_key: None,
+            last_probe_key: None,
+            last_core_sig: None,
+            last_route_sig: None,
+            last_expected_direct: None,
+            selected_target_group: String::new(),
+            cache: HashMap::new(),
+        }
+    }
+
+    pub fn probe_key(&self, desc: &EgressRouteDescriptor) -> String {
+        format!(
+            "c{}:r{}:h{}:{}:{}:{}",
+            self.core_epoch,
+            self.route_epoch,
+            self.host_epoch,
+            if desc.expected_direct {
+                "direct"
+            } else {
+                "proxy"
+            },
+            desc.target_group_tag,
+            desc.active_leaf
+        )
+    }
+
+    fn get_fresh_cache(
+        &self,
+        key: &str,
+        expected_direct: bool,
+        now: Instant,
+    ) -> Option<EgressIpInfo> {
+        let (ts, info) = self.cache.get(key)?;
+        if info.is_direct != expected_direct {
+            return None;
+        }
+        if now.saturating_duration_since(*ts) >= Duration::from_millis(EGRESS_CACHE_TTL_MS) {
+            return None;
+        }
+        Some(info.clone())
+    }
+
+    fn is_stale(&self, now: Instant) -> bool {
+        self.last_success_at.is_none_or(|t| {
+            now.saturating_duration_since(t) >= Duration::from_millis(EGRESS_RESUME_STALE_MS)
+        })
+    }
+
+    pub fn on_snapshot(&mut self, snap: &StateSnapshot) -> Option<EgressTrigger> {
+        let desc = resolve_egress_route(snap, &self.selected_target_group);
+        if self.last_core_sig.is_none() {
+            self.last_core_sig = Some(desc.core_sig);
+            self.last_route_sig = Some(desc.route_sig);
+            self.last_expected_direct = Some(desc.expected_direct);
+            return Some(EgressTrigger {
+                force: false,
+                delay_ms: 0,
+                retry_step: 0,
+            });
+        }
+
+        let core_moved = self.last_core_sig.as_deref() != Some(desc.core_sig.as_str());
+        let route_moved = self.last_route_sig.as_deref() != Some(desc.route_sig.as_str());
+        self.last_core_sig = Some(desc.core_sig);
+        self.last_route_sig = Some(desc.route_sig);
+
+        if core_moved && matches!(snap.status.state, CoreState::Running | CoreState::Stopped) {
+            self.core_epoch += 1;
+            if route_moved {
+                self.route_epoch += 1;
+            }
+            let delay_ms = if snap.status.state == CoreState::Running {
+                80
+            } else {
+                120
+            };
+            return Some(EgressTrigger {
+                force: false,
+                delay_ms,
+                retry_step: 0,
+            });
+        }
+
+        if route_moved && !matches!(snap.status.state, CoreState::Starting | CoreState::Stopping) {
+            self.route_epoch += 1;
+            let delay_ms = if snap.status.state == CoreState::Running {
+                120
+            } else {
+                0
+            };
+            return Some(EgressTrigger {
+                force: false,
+                delay_ms,
+                retry_step: 0,
+            });
+        }
+
+        None
+    }
+
+    pub fn on_core_status(&mut self, status: &CoreStatus) -> Option<EgressTrigger> {
+        let sig = format!("{:?}", status.state);
+        let prev = self.last_core_sig.replace(sig.clone());
+        if prev.as_deref() == Some(sig.as_str()) {
+            return None;
+        }
+        match status.state {
+            CoreState::Running => {
+                self.core_epoch += 1;
+                Some(EgressTrigger {
+                    force: false,
+                    delay_ms: 80,
+                    retry_step: 0,
+                })
+            }
+            CoreState::Stopped if prev.is_some() => {
+                self.core_epoch += 1;
+                Some(EgressTrigger {
+                    force: false,
+                    delay_ms: 120,
+                    retry_step: 0,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn on_policy_select(
+        &mut self,
+        snap: &StateSnapshot,
+        group_tag: &str,
+    ) -> Option<EgressTrigger> {
+        if snap.status.state != CoreState::Running {
+            return None;
+        }
+        let desc = resolve_egress_route(snap, &self.selected_target_group);
+        if desc.use_proxy
+            && (desc.target_group_tag.is_empty() || desc.target_group_tag == group_tag)
+        {
+            self.route_epoch += 1;
+            return Some(EgressTrigger {
+                force: true,
+                delay_ms: 220,
+                retry_step: 0,
+            });
+        }
+        None
+    }
+
+    pub fn on_set_target_group(&mut self, tag: String) -> EgressTrigger {
+        self.selected_target_group = tag;
+        self.route_epoch += 1;
+        EgressTrigger {
+            force: true,
+            delay_ms: 0,
+            retry_step: 0,
+        }
+    }
+
+    pub fn on_host_network_changed(&mut self) -> Option<EgressTrigger> {
+        self.host_epoch += 1;
+        self.cache.clear();
+        self.last_probe_key = None;
+        self.in_flight_probe_key = None;
+        if self.app_foreground && self.dashboard_visible {
+            self.pending_resync = false;
+            Some(EgressTrigger {
+                force: false,
+                delay_ms: 600,
+                retry_step: 0,
+            })
+        } else {
+            self.pending_resync = true;
+            None
+        }
+    }
+
+    pub fn on_foreground_changed(&mut self, visible: bool, now: Instant) -> Option<EgressTrigger> {
+        let prev = self.app_foreground;
+        self.app_foreground = visible;
+        if !visible {
+            return None;
+        }
+        let stale = self.is_stale(now);
+        let had_err = self.last_error.is_some();
+        if self.dashboard_visible && (!prev || self.pending_resync || stale || had_err) {
+            let delay_ms = if self.pending_resync || stale || had_err {
+                180
+            } else {
+                0
+            };
+            self.pending_resync = false;
+            Some(EgressTrigger {
+                force: stale || had_err,
+                delay_ms,
+                retry_step: 0,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn on_dashboard_visibility_changed(
+        &mut self,
+        visible: bool,
+        now: Instant,
+    ) -> Option<EgressTrigger> {
+        let prev = self.dashboard_visible;
+        self.dashboard_visible = visible;
+        if !visible || !self.app_foreground {
+            return None;
+        }
+        let stale = self.is_stale(now);
+        let had_err = self.last_error.is_some();
+        if !prev || self.pending_resync || stale || had_err {
+            self.pending_resync = false;
+            Some(EgressTrigger {
+                force: stale || had_err,
+                delay_ms: 0,
+                retry_step: 0,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn prepare_probe(
+        &mut self,
+        snap: &StateSnapshot,
+        force: bool,
+        now: Instant,
+    ) -> EgressPrepareOutcome {
+        let desc = resolve_egress_route(snap, &self.selected_target_group);
+        let path_flipped = self
+            .last_expected_direct
+            .is_some_and(|prev| prev != desc.expected_direct);
+        self.last_expected_direct = Some(desc.expected_direct);
+        let key = self.probe_key(&desc);
+
+        if !force && (!self.app_foreground || !self.dashboard_visible) {
+            self.pending_resync = true;
+            if path_flipped {
+                self.last_probe_key = None;
+            }
+            return EgressPrepareOutcome::Deferred {
+                clear_stale_ip: path_flipped,
+            };
+        }
+
+        if !force && let Some(info) = self.get_fresh_cache(&key, desc.expected_direct, now) {
+            self.last_probe_key = Some(key.clone());
+            self.last_error = None;
+            self.pending_resync = false;
+            return EgressPrepareOutcome::CacheHit {
+                info,
+                probe_key: key,
+                target_group_tag: desc.target_group_tag,
+            };
+        }
+
+        if !force
+            && (self.in_flight_probe_key.as_deref() == Some(key.as_str())
+                || (self.last_probe_key.as_deref() == Some(key.as_str())
+                    && self.last_error.is_none()))
+        {
+            return EgressPrepareOutcome::SkipAlreadyFresh;
+        }
+
+        let route_changed = self.last_probe_key.as_deref() != Some(key.as_str());
+        let clear_stale_ip = path_flipped || (route_changed && desc.use_proxy);
+        let preview_cached = if clear_stale_ip {
+            self.get_fresh_cache(&key, desc.expected_direct, now)
+        } else {
+            None
+        };
+
+        self.in_flight_probe_key = Some(key.clone());
+        self.pending_resync = false;
+
+        EgressPrepareOutcome::Run {
+            probe_key: key,
+            target_group_tag: desc.target_group_tag,
+            expected_direct: desc.expected_direct,
+            clear_stale_ip,
+            preview_cached,
+        }
+    }
+
+    pub fn record_success(&mut self, key: &str, info: EgressIpInfo, now: Instant) {
+        if self.in_flight_probe_key.as_deref() == Some(key) {
+            self.in_flight_probe_key = None;
+        }
+        self.last_probe_key = Some(key.to_string());
+        self.last_success_at = Some(now);
+        self.last_error = None;
+        if self.cache.len() >= MAX_EGRESS_CACHE_ENTRIES
+            && !self.cache.contains_key(key)
+            && let Some(oldest_key) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.cache.remove(&oldest_key);
+        }
+        self.cache.insert(key.to_string(), (now, info));
+    }
+
+    pub fn record_failure(&mut self, key: &str, err: String, retry_step: u8) -> Option<(u64, u8)> {
+        if self.in_flight_probe_key.as_deref() == Some(key) {
+            self.in_flight_probe_key = None;
+        }
+        self.last_error = Some(err);
+        if self.app_foreground && self.dashboard_visible {
+            EGRESS_RECHECK_DELAYS_MS
+                .get(retry_step as usize)
+                .map(|&delay| (delay, retry_step + 1))
+        } else {
+            self.pending_resync = true;
+            None
+        }
+    }
+
+    pub fn clear_in_flight(&mut self, key: &str) {
+        if self.in_flight_probe_key.as_deref() == Some(key) {
+            self.in_flight_probe_key = None;
+        }
+    }
+
+    pub fn accepts_broadcast(&self, snap: Option<&StateSnapshot>, info: &EgressIpInfo) -> bool {
+        if let Some(s) = snap {
+            let desc = resolve_egress_route(s, &self.selected_target_group);
+            info.is_direct == desc.expected_direct
+        } else {
+            true
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+}
+
+struct ToastDismissQueue {
+    heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    shutdown: bool,
+}
+
+/// Single daemon timer thread driving automatic Toast dismissal (0 threads spawned per toast).
+struct ToastDismissScheduler {
+    inner: Arc<(Mutex<ToastDismissQueue>, Condvar)>,
+}
+
+impl ToastDismissScheduler {
+    fn start(app_handle: AppHandle<HacAppState>) -> Self {
+        let inner = Arc::new((
+            Mutex::new(ToastDismissQueue {
+                heap: BinaryHeap::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker = Arc::clone(&inner);
+        thread::Builder::new()
+            .name("hacbox-toast-timer".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker;
+                let mut q = lock.lock().unwrap();
+                loop {
+                    if q.shutdown {
+                        break;
+                    }
+                    let Some(&Reverse((deadline, id))) = q.heap.peek() else {
+                        q = cvar.wait(q).unwrap();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if deadline <= now {
+                        q.heap.pop();
+                        drop(q);
+                        app_handle.update(move |st, _| {
+                            st.dismiss_toast(id);
+                        });
+                        q = lock.lock().unwrap();
+                    } else {
+                        let (guard, _) = cvar.wait_timeout(q, deadline - now).unwrap();
+                        q = guard;
+                    }
+                }
+            })
+            .ok();
+        Self { inner }
+    }
+
+    fn schedule(&self, id: u64, delay_ms: u64) {
+        let (lock, cvar) = &*self.inner;
+        let mut q = lock.lock().unwrap();
+        if q.shutdown {
+            return;
+        }
+        q.heap.push(Reverse((
+            Instant::now() + Duration::from_millis(delay_ms),
+            id,
+        )));
+        cvar.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut q = lock.lock().unwrap();
+        q.shutdown = true;
+        q.heap.clear();
+        cvar.notify_all();
+    }
+}
+
 /// Shared handle to the background runtime so OS hooks (`on_quit`, `WM_ENDSESSION`)
 /// can trigger synchronous, idempotent shutdown cleanly from any thread.
 pub struct RuntimeController {
@@ -89,6 +666,9 @@ pub struct RuntimeController {
     syncing_tools: Arc<Mutex<std::collections::HashSet<String>>>,
     qr_camera_gen: AtomicU64,
     qr_camera_stop: Mutex<Option<Arc<AtomicBool>>>,
+    egress_core: Mutex<EgressProbeCore>,
+    egress_probe_seq: AtomicU64,
+    toast_timer: ToastDismissScheduler,
 }
 
 impl RuntimeController {
@@ -193,6 +773,8 @@ impl RuntimeController {
             let _ = lw_ctrl.set_hidden(true, 0);
         }
 
+        let toast_timer = ToastDismissScheduler::start(app_handle.clone());
+
         let controller = Arc::new(Self {
             app_handle: app_handle.clone(),
             bus: bus.clone(),
@@ -219,6 +801,9 @@ impl RuntimeController {
             syncing_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
             qr_camera_gen: AtomicU64::new(0),
             qr_camera_stop: Mutex::new(None),
+            egress_core: Mutex::new(EgressProbeCore::new(!started_hidden, true)),
+            egress_probe_seq: AtomicU64::new(0),
+            toast_timer,
         });
 
         // Start dedicated Win32 WM_QUERYENDSESSION / WM_ENDSESSION watcher (non-destructive query,
@@ -383,6 +968,8 @@ impl RuntimeController {
             self.schedule_lightweight_action(action);
         }
 
+        let egress_trigger = self.egress_core.lock().unwrap().on_snapshot(&snap);
+
         let theme_mode = snap.settings.theme_mode.clone();
         let snap_for_ui = snap;
         self.app_handle
@@ -396,6 +983,10 @@ impl RuntimeController {
         self.app_handle.update(move |st, _| {
             st.apply_snapshot(snap_for_ui);
         });
+
+        if let Some(trig) = egress_trigger {
+            self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
+        }
 
         // Trigger proxy_connected silent update check once proxy transitions to available.
         if !self.isolated_run && !was_proxy_ready && now_proxy_ready {
@@ -420,9 +1011,18 @@ impl RuntimeController {
                 if !self.isolated_run {
                     self.sys_proxy.observe_core_status(&status);
                 }
+                let egress_trigger = {
+                    if let Some(ref mut cached) = *self.latest_snapshot.lock().unwrap() {
+                        cached.status = status.clone();
+                    }
+                    self.egress_core.lock().unwrap().on_core_status(&status)
+                };
                 self.app_handle.update(move |st, _| {
                     st.apply_status(status);
                 });
+                if let Some(trig) = egress_trigger {
+                    self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
+                }
             }
             CoreEvent::Stats(stats) => {
                 self.app_handle.update(move |st, _| {
@@ -442,10 +1042,17 @@ impl RuntimeController {
                 });
             }
             CoreEvent::EgressIp(info) => {
-                self.app_handle.update(move |st, _| {
-                    st.egress_loading = false;
-                    st.egress_ip = Some(*info);
-                });
+                let snap = self.latest_snapshot.lock().unwrap().clone();
+                let accepted = self
+                    .egress_core
+                    .lock()
+                    .unwrap()
+                    .accepts_broadcast(snap.as_ref(), &info);
+                if accepted {
+                    self.app_handle.update(move |st, _| {
+                        st.apply_egress_result(*info);
+                    });
+                }
             }
             CoreEvent::TailscaleStatus(ts) => {
                 self.app_handle.update(move |st, _| {
@@ -462,6 +1069,7 @@ impl RuntimeController {
                         }
                         this.publish_snapshot(snap);
                     }
+                    this.handle_host_network_changed();
                 });
             }
             CoreEvent::CoreReconnected { mode } => {
@@ -639,6 +1247,7 @@ impl RuntimeController {
                         }
                         self.publish_snapshot(snap);
                     }
+                    self.handle_host_network_changed();
                     let bus = self.bus.clone();
                     thread::spawn(move || {
                         thread::sleep(Duration::from_secs(3));
@@ -831,9 +1440,14 @@ impl RuntimeController {
                         });
                     }
                 },
-                Err(e) => {
-                    let msg = format!("QR decode failed: {e}");
+                Err(_e) => {
                     self.app_handle.update(move |st, _| {
+                        let msg = match st.strings().locale {
+                            ResolvedLocale::ZhCn => "未识别到二维码",
+                            ResolvedLocale::ZhTw => "未辨識到 QR 碼",
+                            ResolvedLocale::En => "No QR code found in image",
+                        }
+                        .to_string();
                         if let crate::app_state::ActiveModal::QrImport(ref mut d) = st.modal {
                             d.stage = None;
                             d.error = Some(msg);
@@ -851,8 +1465,13 @@ impl RuntimeController {
                     });
                 }
                 Err(e) => {
-                    let msg = format!("Failed to read image: {e}");
+                    let detail = e.to_string();
                     self.app_handle.update(move |st, _| {
+                        let msg = match st.strings().locale {
+                            ResolvedLocale::ZhCn => format!("读取图片失败：{detail}"),
+                            ResolvedLocale::ZhTw => format!("讀取圖片失敗：{detail}"),
+                            ResolvedLocale::En => format!("Failed to read image: {detail}"),
+                        };
                         if let crate::app_state::ActiveModal::QrImport(ref mut d) = st.modal {
                             d.stage = None;
                             d.error = Some(msg);
@@ -1009,7 +1628,17 @@ impl RuntimeController {
                 .core
                 .policy_select(&group_tag, &target_tag, sub_group_id)
             {
-                Ok(snap) => self.publish_snapshot(snap),
+                Ok(snap) => {
+                    let trig = self
+                        .egress_core
+                        .lock()
+                        .unwrap()
+                        .on_policy_select(&snap, &group_tag);
+                    self.publish_snapshot(snap);
+                    if let Some(t) = trig {
+                        self.schedule_egress_probe(t.force, t.delay_ms, t.retry_step);
+                    }
+                }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
             AppCommand::TestPolicyGroup {
@@ -1332,21 +1961,33 @@ impl RuntimeController {
                     self.app_handle.update(|st, _| st.logs.clear());
                 }
             }
-            AppCommand::InspectEgress { outbound_tag } => {
-                self.app_handle.update(|st, _| st.egress_loading = true);
-                let this = Arc::clone(self);
-                thread::spawn(move || match this.core.egress_inspect(&outbound_tag) {
-                    Ok(info) => {
-                        this.app_handle.update(move |st, _| {
-                            st.egress_loading = false;
-                            st.egress_ip = Some(info);
-                        });
-                    }
-                    Err(e) => {
-                        this.app_handle.update(|st, _| st.egress_loading = false);
-                        this.toast(ToastTone::Error, e.to_string());
-                    }
+            AppCommand::InspectEgress {
+                force,
+                delay_ms,
+                retry_step,
+            } => {
+                self.schedule_egress_probe(force, delay_ms, retry_step);
+            }
+            AppCommand::DashboardVisibilityChanged(visible) => {
+                let trig = self
+                    .egress_core
+                    .lock()
+                    .unwrap()
+                    .on_dashboard_visibility_changed(visible, Instant::now());
+                if let Some(t) = trig {
+                    self.schedule_egress_probe(t.force, t.delay_ms, t.retry_step);
+                }
+            }
+            AppCommand::SetEgressTargetGroup(tag) => {
+                let tag_ui = tag.clone();
+                self.app_handle.update(move |st, _| {
+                    st.egress_target_group_tag = tag_ui;
                 });
+                let trig = self.egress_core.lock().unwrap().on_set_target_group(tag);
+                self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
+            }
+            AppCommand::ScheduleToastDismiss { id, delay_ms } => {
+                self.toast_timer.schedule(id, delay_ms);
             }
 
             // Tailscale
@@ -1742,6 +2383,19 @@ impl RuntimeController {
                 }
             }
             AppCommand::WindowVisibilityChanged(visible) => {
+                if !visible {
+                    self.app_handle.update(|st, _| {
+                        st.hovered_bundle_id = None;
+                    });
+                }
+                let egress_trig = self
+                    .egress_core
+                    .lock()
+                    .unwrap()
+                    .on_foreground_changed(visible, Instant::now());
+                if let Some(t) = egress_trig {
+                    self.schedule_egress_probe(t.force, t.delay_ms, t.retry_step);
+                }
                 let now_ms = self.started_at.elapsed().as_millis() as u64;
                 let action = self
                     .lightweight
@@ -1767,6 +2421,208 @@ impl RuntimeController {
             AppCommand::QuitApp => {
                 self.shutdown_sync();
                 self.app_handle.quit();
+            }
+        }
+    }
+
+    fn handle_host_network_changed(self: &Arc<Self>) {
+        self.app_handle.update(|st, _| {
+            st.last_direct_country_code = None;
+        });
+        let trig = self.egress_core.lock().unwrap().on_host_network_changed();
+        if let Some(t) = trig {
+            self.schedule_egress_probe(t.force, t.delay_ms, t.retry_step);
+        }
+    }
+
+    fn schedule_egress_probe(self: &Arc<Self>, force: bool, delay_ms: u64, retry_step: u8) {
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return;
+        }
+        let seq = self.egress_probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let this = Arc::clone(self);
+        thread::spawn(move || {
+            if delay_ms > 0 {
+                let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                while Instant::now() < deadline {
+                    if this.shutdown_started.load(Ordering::Acquire)
+                        || this.egress_probe_seq.load(Ordering::Acquire) != seq
+                    {
+                        return;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(rem.min(Duration::from_millis(50)));
+                }
+            }
+            if this.shutdown_started.load(Ordering::Acquire)
+                || this.egress_probe_seq.load(Ordering::Acquire) != seq
+            {
+                return;
+            }
+            this.execute_egress_probe(seq, force, retry_step);
+        });
+    }
+
+    fn execute_egress_probe(self: &Arc<Self>, seq: u64, force: bool, retry_step: u8) {
+        let snap = self
+            .latest_snapshot
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        let outcome = self
+            .egress_core
+            .lock()
+            .unwrap()
+            .prepare_probe(&snap, force, Instant::now());
+
+        let (probe_key, target_group_tag, expected_direct, clear_stale_ip, preview_cached) =
+            match outcome {
+                EgressPrepareOutcome::Deferred { clear_stale_ip } => {
+                    if clear_stale_ip {
+                        self.app_handle.update(|st, _| {
+                            st.egress_ip = None;
+                            st.egress_loading = false;
+                            st.egress_error = None;
+                        });
+                    }
+                    return;
+                }
+                EgressPrepareOutcome::CacheHit {
+                    info,
+                    probe_key,
+                    target_group_tag,
+                } => {
+                    self.app_handle.update(move |st, _| {
+                        st.egress_route_key = probe_key;
+                        st.egress_target_group_tag = target_group_tag;
+                        st.egress_probe_seq = seq;
+                        st.apply_egress_result(info);
+                    });
+                    return;
+                }
+                EgressPrepareOutcome::SkipAlreadyFresh => return,
+                EgressPrepareOutcome::Run {
+                    probe_key,
+                    target_group_tag,
+                    expected_direct,
+                    clear_stale_ip,
+                    preview_cached,
+                } => (
+                    probe_key,
+                    target_group_tag,
+                    expected_direct,
+                    clear_stale_ip,
+                    preview_cached,
+                ),
+            };
+
+        let key_ui = probe_key.clone();
+        let tag_ui = target_group_tag.clone();
+        self.app_handle.update(move |st, _| {
+            st.egress_route_key = key_ui;
+            st.egress_target_group_tag = tag_ui;
+            st.egress_probe_seq = seq;
+            st.egress_loading = true;
+            st.egress_error = None;
+            if clear_stale_ip {
+                st.egress_ip = preview_cached;
+            }
+        });
+
+        let mut result = self.core.egress_inspect(&target_group_tag);
+        if result.is_err() && !force && retry_step == 0 {
+            // Two-stage silent confirm retry (1200ms) matching Android/Electron before surfacing error.
+            let deadline = Instant::now() + Duration::from_millis(EGRESS_CONFIRM_RETRY_MS);
+            while Instant::now() < deadline {
+                if self.shutdown_started.load(Ordering::Acquire)
+                    || self.egress_probe_seq.load(Ordering::Acquire) != seq
+                {
+                    self.egress_core.lock().unwrap().clear_in_flight(&probe_key);
+                    return;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(rem.min(Duration::from_millis(50)));
+            }
+            if self.shutdown_started.load(Ordering::Acquire)
+                || self.egress_probe_seq.load(Ordering::Acquire) != seq
+            {
+                self.egress_core.lock().unwrap().clear_in_flight(&probe_key);
+                return;
+            }
+            result = self.core.egress_inspect(&target_group_tag);
+        }
+
+        if self.shutdown_started.load(Ordering::Acquire)
+            || self.egress_probe_seq.load(Ordering::Acquire) != seq
+        {
+            self.egress_core.lock().unwrap().clear_in_flight(&probe_key);
+            return;
+        }
+
+        match result {
+            Ok(info) => {
+                if info.is_direct == expected_direct {
+                    self.egress_core.lock().unwrap().record_success(
+                        &probe_key,
+                        info.clone(),
+                        Instant::now(),
+                    );
+                    self.app_handle.update(move |st, _| {
+                        st.apply_egress_result(info);
+                    });
+                } else {
+                    self.egress_core.lock().unwrap().clear_in_flight(&probe_key);
+                    self.app_handle.update(|st, _| {
+                        st.egress_loading = false;
+                    });
+                }
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                let next_backoff = self.egress_core.lock().unwrap().record_failure(
+                    &probe_key,
+                    err_msg.clone(),
+                    retry_step,
+                );
+                // Quiet inline error state on Dashboard (ZERO ToastTone::Error spam!).
+                self.app_handle.update(move |st, _| {
+                    st.egress_loading = false;
+                    st.egress_has_probed = true;
+                    st.egress_error = Some(err_msg);
+                });
+                if let Some((backoff_ms, next_step)) = next_backoff {
+                    let this = Arc::clone(self);
+                    thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_millis(backoff_ms);
+                        while Instant::now() < deadline {
+                            if this.shutdown_started.load(Ordering::Acquire)
+                                || this.egress_probe_seq.load(Ordering::Acquire) != seq
+                            {
+                                return;
+                            }
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            thread::sleep(rem.min(Duration::from_millis(200)));
+                        }
+                        if this.shutdown_started.load(Ordering::Acquire)
+                            || this.egress_probe_seq.load(Ordering::Acquire) != seq
+                        {
+                            return;
+                        }
+                        let can_retry = {
+                            let mut guard = this.egress_core.lock().unwrap();
+                            if guard.app_foreground && guard.dashboard_visible {
+                                true
+                            } else {
+                                guard.pending_resync = true;
+                                false
+                            }
+                        };
+                        if can_retry {
+                            this.schedule_egress_probe(true, 0, next_step);
+                        }
+                    });
+                }
             }
         }
     }
@@ -1995,6 +2851,8 @@ impl RuntimeController {
             return;
         }
         self.stop_qr_camera_scan();
+        self.toast_timer.shutdown();
+        self.egress_probe_seq.fetch_add(1, Ordering::AcqRel);
         let detached = self.detached_for_core_mode.load(Ordering::Acquire);
         #[cfg(target_os = "windows")]
         {
@@ -2039,5 +2897,253 @@ fn build_platform_applier() -> Option<Arc<dyn UpdateApplier>> {
         PlatformKind::MacOS => Some(Arc::new(
             hacbox_platform::macos::MacOsPlatformStub::default(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hacbox_core_client::{AppSettings, OutboundGroupSnapshot};
+
+    fn make_snap(
+        state: CoreState,
+        mode: &str,
+        policy_enabled: bool,
+        profile_id: i64,
+    ) -> StateSnapshot {
+        StateSnapshot {
+            settings: AppSettings {
+                outbound_mode: mode.into(),
+                mixed_port: 7890,
+                selected_profile_id: profile_id,
+                policy_groups_enabled: Some(policy_enabled),
+                ..Default::default()
+            },
+            status: CoreStatus {
+                state,
+                active_profile_id: if state == CoreState::Running {
+                    profile_id
+                } else {
+                    0
+                },
+                ..Default::default()
+            },
+            runtime_groups: if policy_enabled {
+                Some(vec![OutboundGroupSnapshot {
+                    tag: "Proxy".into(),
+                    group_type: "selector".into(),
+                    selected: "JP-01".into(),
+                    resolved: "JP-01".into(),
+                    selectable: true,
+                    all: vec!["JP-01".into(), "SG-01".into(), "DIRECT".into()],
+                    ..Default::default()
+                }])
+            } else {
+                None
+            },
+            ..Default::default()
+        }
+    }
+
+    fn make_egress(ip: &str, cc: &str, is_direct: bool) -> EgressIpInfo {
+        EgressIpInfo {
+            ip: ip.into(),
+            country_code: cc.into(),
+            is_direct,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn egress_scheduler_startup_stopped_and_rapid_transitions() {
+        let now = Instant::now();
+        let mut core = EgressProbeCore::new(true, true);
+
+        // 1. Frame-0 STOPPED snapshot triggers immediate direct probe with empty outboundTag.
+        let stopped = make_snap(CoreState::Stopped, "RULE", false, 1);
+        let t0 = core
+            .on_snapshot(&stopped)
+            .expect("startup snapshot must trigger immediate probe");
+        assert_eq!(t0.delay_ms, 0);
+        assert!(!t0.force);
+        let desc = resolve_egress_route(&stopped, "");
+        assert_eq!(desc.target_group_tag, "");
+        assert!(desc.expected_direct);
+
+        match core.prepare_probe(&stopped, false, now) {
+            EgressPrepareOutcome::Run {
+                probe_key,
+                target_group_tag,
+                expected_direct,
+                ..
+            } => {
+                assert_eq!(target_group_tag, "");
+                assert!(expected_direct);
+                core.record_success(&probe_key, make_egress("1.2.3.4", "CN", true), now);
+            }
+            other => panic!("expected Run on startup, got {other:?}"),
+        }
+
+        // 2. Starting is transitional -> ignored; Running triggers 80ms + path_flipped clears IP.
+        let starting = make_snap(CoreState::Starting, "RULE", false, 1);
+        assert!(core.on_snapshot(&starting).is_none());
+
+        let running = make_snap(CoreState::Running, "RULE", false, 1);
+        let t_run = core
+            .on_snapshot(&running)
+            .expect("Running must trigger 80ms probe");
+        assert_eq!(t_run.delay_ms, 80);
+        match core.prepare_probe(&running, false, now) {
+            EgressPrepareOutcome::Run {
+                probe_key,
+                target_group_tag,
+                expected_direct,
+                clear_stale_ip,
+                ..
+            } => {
+                assert_eq!(target_group_tag, "");
+                assert!(!expected_direct);
+                assert!(clear_stale_ip, "direct->proxy flip must clear stale IP");
+                // Broadcast from stale direct route must be rejected while running proxy.
+                assert!(
+                    !core.accepts_broadcast(Some(&running), &make_egress("1.2.3.4", "CN", true))
+                );
+                assert!(
+                    core.accepts_broadcast(Some(&running), &make_egress("9.9.9.9", "JP", false))
+                );
+                core.record_success(&probe_key, make_egress("9.9.9.9", "JP", false), now);
+            }
+            other => panic!("expected Run on Running, got {other:?}"),
+        }
+
+        // 3. Stopped triggers 120ms + path_flipped clears stale proxy IP.
+        let t_stop = core
+            .on_snapshot(&stopped)
+            .expect("Stopped must trigger 120ms probe");
+        assert_eq!(t_stop.delay_ms, 120);
+        match core.prepare_probe(&stopped, false, now) {
+            EgressPrepareOutcome::Run {
+                expected_direct,
+                clear_stale_ip,
+                ..
+            } => {
+                assert!(expected_direct);
+                assert!(clear_stale_ip);
+            }
+            other => panic!("expected Run on Stopped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn egress_scheduler_policy_group_tag_deferral_backoff_and_cache() {
+        let t0 = Instant::now();
+        let mut core = EgressProbeCore::new(true, true);
+        let policy_run = make_snap(CoreState::Running, "RULE", true, 1);
+        let _ = core.on_snapshot(&policy_run);
+
+        let desc = resolve_egress_route(&policy_run, "");
+        assert_eq!(desc.target_group_tag, "Proxy");
+        assert!(!desc.expected_direct);
+
+        let pol_trig = core
+            .on_policy_select(&policy_run, "Proxy")
+            .expect("policy group switch must schedule 220ms probe");
+        assert!(pol_trig.force);
+        assert_eq!(pol_trig.delay_ms, 220);
+
+        // Foreground + Dashboard failure schedules [15s, 45s] then stops.
+        assert_eq!(
+            core.record_failure("k", "timeout".into(), 0),
+            Some((15_000, 1))
+        );
+        assert_eq!(
+            core.record_failure("k", "timeout".into(), 1),
+            Some((45_000, 2))
+        );
+        assert_eq!(core.record_failure("k", "timeout".into(), 2), None);
+
+        // Off-Dashboard failure schedules 0 backoff timers and marks pending_resync.
+        assert!(core.on_dashboard_visibility_changed(false, t0).is_none());
+        assert_eq!(core.record_failure("k", "timeout".into(), 0), None);
+        assert!(core.pending_resync);
+        match core.prepare_probe(&policy_run, false, t0) {
+            EgressPrepareOutcome::Deferred { .. } => {}
+            other => panic!("expected Deferred off-dashboard, got {other:?}"),
+        }
+
+        // Returning to Dashboard immediately probes with delay_ms = 0.
+        let back = core
+            .on_dashboard_visibility_changed(true, t0)
+            .expect("returning to dashboard must resync");
+        assert_eq!(back.delay_ms, 0);
+
+        // LRU cache bounded at 32 entries and cleared on host network change.
+        for i in 0..(MAX_EGRESS_CACHE_ENTRIES + 8) {
+            core.record_success(
+                &format!("key-{i}"),
+                make_egress("8.8.8.8", "US", false),
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(core.cache_len(), MAX_EGRESS_CACHE_ENTRIES);
+        let net_trig = core
+            .on_host_network_changed()
+            .expect("fg+dashboard host network change schedules 600ms");
+        assert_eq!(net_trig.delay_ms, 600);
+        assert_eq!(core.cache_len(), 0);
+    }
+
+    #[test]
+    fn push_toast_auto_dismiss_and_eager_page_navigation_commands() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".into(),
+            String::new(),
+        );
+
+        let id1 = st.push_toast(ToastTone::Info, "info");
+        let id2 = st.push_toast(ToastTone::Error, "err");
+        assert_eq!(st.toasts.items().len(), 2);
+
+        let c1 = rx.try_recv().expect("info toast must schedule dismiss");
+        let c2 = rx.try_recv().expect("error toast must schedule dismiss");
+        assert!(matches!(
+            c1,
+            AppCommand::ScheduleToastDismiss { id, delay_ms: 3_500 } if id == id1
+        ));
+        assert!(matches!(
+            c2,
+            AppCommand::ScheduleToastDismiss { id, delay_ms: 5_000 } if id == id2
+        ));
+
+        st.dismiss_toast(id1);
+        assert_eq!(st.toasts.items().len(), 1);
+        assert_eq!(st.toasts.items()[0].id, id2);
+        st.dismiss_toast(id1); // idempotent
+        assert_eq!(st.toasts.items().len(), 1);
+
+        // Navigating to WinBridge eagerly dispatches DashboardVisibilityChanged(false) +
+        // RefreshInstalledApps + RefreshRunningProcesses + RefreshAppBundles.
+        st.hovered_bundle_id = Some("git".into());
+        st.navigate(NavPage::WinBridge);
+        assert!(st.hovered_bundle_id.is_none());
+        let cmds: Vec<AppCommand> = rx.try_iter().collect();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::DashboardVisibilityChanged(false)))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::RefreshInstalledApps { force: false }))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::RefreshRunningProcesses))
+        );
+        assert!(cmds.iter().any(
+            |c| matches!(c, AppCommand::RefreshAppBundles { scope, .. } if scope == "win_bridge")
+        ));
     }
 }

@@ -13,9 +13,9 @@ use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant,
     PrismSelectOption, PrismSettingRowSpec, ResolvedLocale, SegmentOption, TextFieldSpec,
     ToastTone, UiStrings, chip_row, empty_state, filter_chip, format_bytes, hac_icon,
-    hairline_divider_inset, inline_alert_banner, labeled_text_input, labeled_textarea, prism_card,
-    prism_checkbox, prism_group_label, prism_grouped_card, prism_pill_button,
-    prism_segmented_control, prism_select, prism_setting_row, prism_switch_row,
+    inline_alert_banner, labeled_text_input, labeled_textarea, prism_checkbox, prism_group_label,
+    prism_modal_form_group, prism_pill_button, prism_segmented_control,
+    prism_segmented_control_inset, prism_select, prism_setting_row, prism_switch_row,
     prism_top_icon_button, search_pill, tiny_tag_pill,
 };
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
@@ -300,9 +300,8 @@ pub(super) fn view_overrides_modal(
 
     match draft.section {
         OverrideSection::Summary => {
-            body.push(prism_grouped_card(
+            body.push(prism_modal_form_group(
                 theme,
-                false,
                 vec![prism_switch_row(
                     theme,
                     "modal-overrides-enable-toggle",
@@ -385,7 +384,6 @@ pub(super) fn view_overrides_modal(
                         }
                     },
                 ));
-                rows.push(hairline_divider_inset(theme, 52.0, 18.0));
             }
 
             let prepend_val = count_str(prepend_count);
@@ -402,7 +400,6 @@ pub(super) fn view_overrides_modal(
                     }
                 },
             ));
-            rows.push(hairline_divider_inset(theme, 52.0, 18.0));
 
             let append_val = count_str(append_count);
             rows.push(prism_setting_row(
@@ -418,7 +415,6 @@ pub(super) fn view_overrides_modal(
                     }
                 },
             ));
-            rows.push(hairline_divider_inset(theme, 52.0, 18.0));
 
             let hosts_val = count_str(hosts_count);
             rows.push(prism_setting_row(
@@ -434,7 +430,6 @@ pub(super) fn view_overrides_modal(
                     }
                 },
             ));
-            rows.push(hairline_divider_inset(theme, 52.0, 18.0));
 
             rows.push(prism_setting_row(
                 theme,
@@ -449,7 +444,6 @@ pub(super) fn view_overrides_modal(
                     }
                 },
             ));
-            rows.push(hairline_divider_inset(theme, 52.0, 18.0));
 
             rows.push(prism_setting_row(
                 theme,
@@ -465,7 +459,7 @@ pub(super) fn view_overrides_modal(
                 },
             ));
 
-            body.push(prism_grouped_card(theme, false, rows));
+            body.push(prism_modal_form_group(theme, rows));
         }
 
         OverrideSection::AppendNodes => {
@@ -583,9 +577,6 @@ pub(super) fn view_overrides_modal(
             {
                 let mut list_rows = Vec::new();
                 for (idx, item) in entries.iter().enumerate() {
-                    if idx > 0 {
-                        list_rows.push(hairline_divider_inset(theme, 16.0, 16.0));
-                    }
                     let count_str = s.nodes_count(item.member_refs.len());
                     list_rows.push(
                         row()
@@ -628,7 +619,7 @@ pub(super) fn view_overrides_modal(
                             )),
                     );
                 }
-                body.push(prism_grouped_card(theme, false, list_rows));
+                body.push(prism_modal_form_group(theme, list_rows));
             }
         }
 
@@ -754,9 +745,6 @@ pub(super) fn view_overrides_modal(
             if !draft.hosts_rows.is_empty() {
                 let mut host_els = Vec::new();
                 for (idx, (dom, ips)) in draft.hosts_rows.iter().enumerate() {
-                    if idx > 0 {
-                        host_els.push(hairline_divider_inset(theme, 16.0, 16.0));
-                    }
                     host_els.push(
                         row()
                             .w_full()
@@ -801,7 +789,7 @@ pub(super) fn view_overrides_modal(
                             )),
                     );
                 }
-                body.push(prism_grouped_card(theme, false, host_els));
+                body.push(prism_modal_form_group(theme, host_els));
             }
         }
 
@@ -983,9 +971,6 @@ pub(super) fn view_policy_group_modal(
             if !query.is_empty() && !p.name.to_ascii_lowercase().contains(&query) {
                 continue;
             }
-            if shown > 0 {
-                list_rows.push(hairline_divider_inset(theme, 16.0, 16.0));
-            }
             shown += 1;
             let node_ref = format!("node:{}", p.id);
             let checked = draft.member_refs.contains(&node_ref);
@@ -1043,7 +1028,7 @@ pub(super) fn view_policy_group_modal(
             if list_rows.is_empty() {
                 empty_state(theme, s.no_nodes_yet, "", None)
             } else {
-                prism_grouped_card(theme, false, list_rows)
+                prism_modal_form_group(theme, list_rows)
             },
         ];
 
@@ -1083,7 +1068,6 @@ pub(super) fn view_policy_group_modal(
             .filter(|id| !id.trim().is_empty())
             .unwrap_or("default");
         let mut rule_rows: Vec<El> = Vec::new();
-        let mut shown = 0usize;
         for r in &state.rules {
             let r_pid = r
                 .profile_id
@@ -1093,10 +1077,6 @@ pub(super) fn view_policy_group_modal(
             if r_pid != active_rp {
                 continue;
             }
-            if shown > 0 {
-                rule_rows.push(hairline_divider_inset(theme, 16.0, 16.0));
-            }
-            shown += 1;
             let rid = r.id;
             let checked = draft.bound_rule_ids.contains(&rid);
             rule_rows.push(
@@ -1152,7 +1132,7 @@ pub(super) fn view_policy_group_modal(
                     None,
                 )
             } else {
-                prism_grouped_card(theme, false, rule_rows)
+                prism_modal_form_group(theme, rule_rows)
             },
         ];
 
@@ -1327,7 +1307,6 @@ pub(super) fn view_policy_group_modal(
                 }
             },
         ));
-        nav_rows.push(hairline_divider_inset(theme, 52.0, 18.0));
     }
     let rules_txt = format!("{bound_rule_count}");
     nav_rows.push(prism_setting_row(
@@ -1343,7 +1322,7 @@ pub(super) fn view_policy_group_modal(
             }
         },
     ));
-    body.push(prism_grouped_card(theme, false, nav_rows));
+    body.push(prism_modal_form_group(theme, nav_rows));
 
     // Include Outbounds toggle chips (DIRECT, BLOCK, other Policy Groups)
     let mut outbound_chips: Vec<El> = vec![
@@ -1495,6 +1474,7 @@ pub(super) fn view_policy_group_modal(
                     },
                 )
                 .placeholder("HK|JP|SG")
+                .surface_card(true)
                 .mono(),
                 &state.modal_edits.pg_include_regex,
                 |st: &mut HacAppState| &mut st.modal_edits.pg_include_regex,
@@ -1510,6 +1490,7 @@ pub(super) fn view_policy_group_modal(
                     },
                 )
                 .placeholder(INFO_NODE_FILTER_REGEX)
+                .surface_card(true)
                 .mono(),
                 &state.modal_edits.pg_exclude_regex,
                 |st: &mut HacAppState| &mut st.modal_edits.pg_exclude_regex,
@@ -1521,6 +1502,7 @@ pub(super) fn view_policy_group_modal(
                 theme,
                 &TextFieldSpec::new("modal-pg-url", s.settings_url_test_url)
                     .placeholder("https://www.gstatic.com/generate_204")
+                    .surface_card(true)
                     .mono(),
                 &state.modal_edits.pg_url,
                 |st: &mut HacAppState| &mut st.modal_edits.pg_url,
@@ -1545,6 +1527,7 @@ pub(super) fn view_policy_group_modal(
                                     },
                                 )
                                 .placeholder("600")
+                                .surface_card(true)
                                 .mono(),
                                 &state.modal_edits.pg_interval,
                                 |st: &mut HacAppState| &mut st.modal_edits.pg_interval,
@@ -1566,6 +1549,7 @@ pub(super) fn view_policy_group_modal(
                                     },
                                 )
                                 .placeholder("50")
+                                .surface_card(true)
                                 .mono(),
                                 &state.modal_edits.pg_tolerance,
                                 |st: &mut HacAppState| &mut st.modal_edits.pg_tolerance,
@@ -1580,6 +1564,7 @@ pub(super) fn view_policy_group_modal(
                                 theme,
                                 &TextFieldSpec::new("modal-pg-idle", s.pg_idle_timeout_label)
                                     .placeholder("1800")
+                                    .surface_card(true)
                                     .mono(),
                                 &state.modal_edits.pg_idle_timeout,
                                 |st: &mut HacAppState| &mut st.modal_edits.pg_idle_timeout,
@@ -1602,7 +1587,16 @@ pub(super) fn view_policy_group_modal(
             ));
         }
 
-        body.push(prism_card(theme, adv_items));
+        body.push(
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(12.0)
+                .radius(18.0)
+                .continuous_corners()
+                .fill(t.block)
+                .children(adv_items),
+        );
     }
 
     let footer = vec![
@@ -1805,9 +1799,6 @@ pub(super) fn view_routing_rule_modal(
                 {
                     continue;
                 }
-                if shown > 0 {
-                    picker_rows.push(hairline_divider_inset(theme, 16.0, 16.0));
-                }
                 shown += 1;
                 let proc_token = app
                     .exec_path
@@ -1859,9 +1850,6 @@ pub(super) fn view_routing_rule_modal(
                     && !proc_item.exec_path.to_ascii_lowercase().contains(&query)
                 {
                     continue;
-                }
-                if shown > 0 {
-                    picker_rows.push(hairline_divider_inset(theme, 16.0, 16.0));
                 }
                 shown += 1;
                 let token = proc_item.name.clone();
@@ -1953,7 +1941,7 @@ pub(super) fn view_routing_rule_modal(
                     None,
                 )
             } else {
-                prism_grouped_card(theme, false, picker_rows)
+                prism_modal_form_group(theme, picker_rows)
             },
         ];
 
@@ -2049,9 +2037,8 @@ pub(super) fn view_routing_rule_modal(
             &state.modal_edits.rule_name,
             |st: &mut HacAppState| &mut st.modal_edits.rule_name,
         ),
-        prism_grouped_card(
+        prism_modal_form_group(
             theme,
-            false,
             vec![prism_switch_row(
                 theme,
                 "modal-rule-enabled",
@@ -2423,9 +2410,8 @@ pub(super) fn view_routing_profiles_manager_modal(
         ];
 
         if edit.is_new {
-            body.push(prism_grouped_card(
+            body.push(prism_modal_form_group(
                 theme,
-                false,
                 vec![prism_switch_row(
                     theme,
                     "modal-rp-seed-defaults",
@@ -2536,9 +2522,6 @@ pub(super) fn view_routing_profiles_manager_modal(
 
     let mut rows: Vec<El> = Vec::new();
     for (idx, rp) in state.routing_profiles.iter().enumerate() {
-        if idx > 0 {
-            rows.push(hairline_divider_inset(theme, 16.0, 16.0));
-        }
         let is_active = rp.id == active_rp;
         let is_protected = rp.id == "default" || rp.origin_group_id.is_some();
         let rule_count = state
@@ -2668,7 +2651,7 @@ pub(super) fn view_routing_profiles_manager_modal(
             None,
         )
     } else {
-        prism_grouped_card(theme, false, rows)
+        prism_modal_form_group(theme, rows)
     }];
 
     let footer = vec![
@@ -2799,6 +2782,7 @@ pub(super) fn view_rule_sets_modal(
                                 if is_en { "Tag" } else { "规则集标签" },
                             )
                             .placeholder("my-custom-sites")
+                            .surface_card(true)
                             .mono(),
                             &state.modal_edits.ruleset_tag,
                             |st: &mut HacAppState| &mut st.modal_edits.ruleset_tag,
@@ -2819,7 +2803,8 @@ pub(super) fn view_rule_sets_modal(
                                     "显示名称"
                                 },
                             )
-                            .placeholder("My Custom Sites"),
+                            .placeholder("My Custom Sites")
+                            .surface_card(true),
                             &state.modal_edits.ruleset_name,
                             |st: &mut HacAppState| &mut st.modal_edits.ruleset_name,
                         )),
@@ -2828,6 +2813,7 @@ pub(super) fn view_rule_sets_modal(
                 theme,
                 &TextFieldSpec::new("modal-rs-url", "URL")
                     .placeholder("https://example.com/rules.srs")
+                    .surface_card(true)
                     .mono(),
                 &state.modal_edits.ruleset_url,
                 |st: &mut HacAppState| &mut st.modal_edits.ruleset_url,
@@ -2837,7 +2823,7 @@ pub(super) fn view_rule_sets_modal(
                 .center_y()
                 .justify_between()
                 .gap(10.0)
-                .child(prism_segmented_control(
+                .child(prism_segmented_control_inset(
                     theme,
                     "modal-rs-fmt-seg",
                     &[SegmentOption::new("SRS"), SegmentOption::new("JSON")],
@@ -2916,15 +2902,21 @@ pub(super) fn view_rule_sets_modal(
                 None,
             ));
         }
-        body.push(prism_card(theme, add_items));
+        body.push(
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(12.0)
+                .radius(18.0)
+                .continuous_corners()
+                .fill(t.block)
+                .children(add_items),
+        );
     }
 
     // Section 1: Installed RuleSets
     let mut inst_rows: Vec<El> = Vec::new();
     for (idx, entry) in state.rule_sets.entries.iter().enumerate() {
-        if idx > 0 {
-            inst_rows.push(hairline_divider_inset(theme, 16.0, 16.0));
-        }
         let is_bundled = entry.source_type.eq_ignore_ascii_case("bundled");
         let badge_label = if is_bundled {
             "Bundled"
@@ -3042,7 +3034,7 @@ pub(super) fn view_rule_sets_modal(
                     None,
                 )
             } else {
-                prism_grouped_card(theme, false, inst_rows)
+                prism_modal_form_group(theme, inst_rows)
             }),
     );
 
@@ -3062,9 +3054,6 @@ pub(super) fn view_rule_sets_modal(
             && !item.category.to_ascii_lowercase().contains(&cat_query)
         {
             continue;
-        }
-        if cat_shown > 0 {
-            cat_rows.push(hairline_divider_inset(theme, 16.0, 16.0));
         }
         cat_shown += 1;
         let already = installed_tags.contains(item.tag.as_str());
@@ -3162,7 +3151,7 @@ pub(super) fn view_rule_sets_modal(
                     None,
                 )
             } else {
-                prism_grouped_card(theme, false, cat_rows)
+                prism_modal_form_group(theme, cat_rows)
             }),
     );
 

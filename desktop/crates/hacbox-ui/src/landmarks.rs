@@ -11,8 +11,8 @@ use std::sync::{LazyLock, Mutex};
 
 use rune::tok::type_;
 use rune::{
-    Align, Color, Cursor, El, IntoPressHandler, Pixels, SurfaceFit, SvgRasterOptions, TextStyle,
-    col, el, row, svg_rgba_with_options, text,
+    Align, Beat, Color, Cursor, Easing, El, IntoPressHandler, LoopSpec, Pixels, Sequence,
+    SurfaceFit, SvgRasterOptions, TextStyle, col, el, row, svg_rgba_with_options, text,
 };
 
 use crate::flags::country_flag_svg;
@@ -2413,53 +2413,303 @@ pub fn updates_atmospheric_backdrop_svg(theme: &HacTheme) -> String {
 
 const MAX_UPDATES_ART_CACHE: usize = 8;
 
-static UPDATES_BACKDROP_CACHE: LazyLock<Mutex<HashMap<(ResolvedAppearance, PaletteId), Pixels>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Clone)]
+struct UpdatesBackdropAssets {
+    wash: Pixels,
+    block1: Pixels,
+    block2: Pixels,
+    block3: Pixels,
+}
 
-static UPDATES_EMBLEM_CACHE: LazyLock<Mutex<HashMap<(ResolvedAppearance, PaletteId), Pixels>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Clone)]
+struct UpdatesEmblemAssets {
+    pedestal: Pixels,
+    back_cube: Pixels,
+    front_glass: Pixels,
+}
 
-/// Renders the full-bleed pinned atmospheric Plush-Glass backdrop for the Updates page
-/// (pre-rasterized once per `(appearance, palette)` into a bounded CPU `Pixels` cache:
-/// 0 `NeedsGpu`, 0% idle CPU).
+static UPDATES_BACKDROP_ASSETS: LazyLock<
+    Mutex<HashMap<(ResolvedAppearance, PaletteId), UpdatesBackdropAssets>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static UPDATES_EMBLEM_ASSETS: LazyLock<
+    Mutex<HashMap<(ResolvedAppearance, PaletteId), UpdatesEmblemAssets>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const B1_FLOAT_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(3.2)
+        .translate(10.0, 8.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(6.4)
+        .translate(-7.0, 6.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(9.6)
+        .translate(0.0, 0.0)
+        .easing(Easing::EASE_IN_OUT),
+];
+
+const B2_FLOAT_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(3.8)
+        .translate(-12.0, -8.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(7.6)
+        .translate(8.0, -5.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(11.4)
+        .translate(0.0, 0.0)
+        .easing(Easing::EASE_IN_OUT),
+];
+
+const B3_FLOAT_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(4.4)
+        .translate(11.0, -7.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(8.8)
+        .translate(-9.0, -3.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(13.2)
+        .translate(0.0, 0.0)
+        .easing(Easing::EASE_IN_OUT),
+];
+
+const EMBLEM_IDLE_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(2.0)
+        .translate(0.0, -3.5)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(4.0)
+        .translate(0.0, 0.0)
+        .easing(Easing::EASE_IN_OUT),
+];
+
+const EMBLEM_Q_BACK_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(0.14)
+        .translate(-7.0, -7.0)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.30)
+        .translate(3.0, 3.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.44)
+        .translate(-1.5, -1.5)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.56).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+const EMBLEM_Q_FRONT_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(0.14).translate(7.0, 7.0).easing(Easing::EASE_OUT),
+    Beat::new(0.30)
+        .translate(-3.0, -3.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.44)
+        .translate(1.5, 1.5)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.56).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+fn raster_svg_pixels(svg: &str, max_dim: u32) -> Option<Pixels> {
+    svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(max_dim))
+        .ok()
+        .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plush_squircle_svg(
+    box_dim: u32,
+    rect_side: f32,
+    rx: f32,
+    angle_deg: f32,
+    tl_rgb: (u8, u8, u8),
+    tl_a: f32,
+    br_rgb: (u8, u8, u8),
+    br_a: f32,
+    rim_a: f32,
+) -> String {
+    let cx = box_dim as f32 * 0.5;
+    let offset = (box_dim as f32 - rect_side) * 0.5;
+    let inner = rect_side - 1.5;
+    format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{box_dim}" height="{box_dim}" viewBox="0 0 {box_dim} {box_dim}" fill="none">"#,
+            r#"<defs>"#,
+            r#"<linearGradient id="b" x1="0" y1="0" x2="{rect_side:.1}" y2="{rect_side:.1}" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="rgb({tlr},{tlg},{tlb})" stop-opacity="{tl_a:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({brr},{brg},{brb})" stop-opacity="{br_a:.3}"/>"#,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="g" x1="0" y1="0" x2="{rect_side:.1}" y2="{rect_side:.1}" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{gloss:.3}"/>"##,
+            r##"<stop offset="42%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="r" x1="0" y1="0" x2="{rect_side:.1}" y2="{rect_side:.1}" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{rim_a:.3}"/>"##,
+            r##"<stop offset="48%" stop-color="#FFFFFF" stop-opacity="{rim_mid:.3}"/>"##,
+            r##"<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"</defs>"#,
+            r#"<g transform="rotate({angle_deg:.1} {cx:.1} {cx:.1}) translate({offset:.1} {offset:.1})">"#,
+            r#"<rect x="0.75" y="0.75" width="{inner:.2}" height="{inner:.2}" rx="{rx:.1}" fill="url(#b)"/>"#,
+            r#"<rect x="0.75" y="0.75" width="{inner:.2}" height="{inner:.2}" rx="{rx:.1}" fill="url(#g)"/>"#,
+            r#"<rect x="0.75" y="0.75" width="{inner:.2}" height="{inner:.2}" rx="{rx:.1}" stroke="url(#r)" stroke-width="1.25"/>"#,
+            r#"</g></svg>"#,
+        ),
+        box_dim = box_dim,
+        rect_side = rect_side,
+        inner = inner,
+        rx = rx,
+        angle_deg = angle_deg,
+        cx = cx,
+        offset = offset,
+        tlr = tl_rgb.0,
+        tlg = tl_rgb.1,
+        tlb = tl_rgb.2,
+        tl_a = tl_a,
+        brr = br_rgb.0,
+        brg = br_rgb.1,
+        brb = br_rgb.2,
+        br_a = br_a,
+        rim_a = rim_a,
+        gloss = rim_a * 0.42,
+        rim_mid = rim_a * 0.16,
+    )
+}
+
+fn build_updates_backdrop_assets(theme: &HacTheme) -> Option<UpdatesBackdropAssets> {
+    let is_dark = theme.is_dark();
+    let p = color_to_srgb_u8(theme.tokens.primary);
+    let ab = derive_analogous_rgb(p, 20.0, if is_dark { 0.11 } else { 0.07 }, 1.04);
+    let ad = derive_analogous_rgb(p, -18.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
+
+    let (w0, w1, w2) = if is_dark {
+        (0.18_f32, 0.08_f32, 0.045_f32)
+    } else {
+        (0.12_f32, 0.055_f32, 0.028_f32)
+    };
+    let wash_svg = format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320" fill="none">"#,
+            r#"<defs><linearGradient id="wash" x1="0" y1="0" x2="0" y2="320" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{w0:.3}"/>"#,
+            r#"<stop offset="42%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{w1:.3}"/>"#,
+            r#"<stop offset="78%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="{w2:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="0"/>"#,
+            r#"</linearGradient></defs><rect x="0" y="0" width="320" height="320" fill="url(#wash)"/></svg>"#,
+        ),
+        pr = p.0,
+        pg = p.1,
+        pb = p.2,
+        abr = ab.0,
+        abg = ab.1,
+        abb = ab.2,
+        adr = ad.0,
+        adg = ad.1,
+        adb = ad.2,
+        w0 = w0,
+        w1 = w1,
+        w2 = w2,
+    );
+
+    let (b1_tl, b1_br, b1_rim) = if is_dark {
+        (0.30, 0.10, 0.24)
+    } else {
+        (0.24, 0.08, 0.82)
+    };
+    let (b2_tl, b2_br, b2_rim) = if is_dark {
+        (0.34, 0.12, 0.22)
+    } else {
+        (0.26, 0.09, 0.80)
+    };
+    let (b3_tl, b3_br, b3_rim) = if is_dark {
+        (0.26, 0.09, 0.20)
+    } else {
+        (0.20, 0.07, 0.78)
+    };
+
+    let b1_svg = plush_squircle_svg(340, 264.0, 74.0, -14.0, ab, b1_tl, p, b1_br, b1_rim);
+    let b2_svg = plush_squircle_svg(390, 296.0, 88.0, 18.0, p, b2_tl, ad, b2_br, b2_rim);
+    let b3_svg = plush_squircle_svg(356, 252.0, 72.0, 24.0, ab, b3_tl, p, b3_br, b3_rim);
+
+    Some(UpdatesBackdropAssets {
+        wash: raster_svg_pixels(&wash_svg, 320)?,
+        block1: raster_svg_pixels(&b1_svg, 340)?,
+        block2: raster_svg_pixels(&b2_svg, 390)?,
+        block3: raster_svg_pixels(&b3_svg, 356)?,
+    })
+}
+
+/// Renders the full-bleed pinned atmospheric Plush-Glass backdrop for the Updates page with
+/// 3 independently drifting sculptural squircles driven by renderer-owned translate-only
+/// `LoopSpec::sequence` loops (`24fps`, `0 NeedsGpu`, 0 view rebuilds, auto-pauses under OS Reduce Motion).
 pub fn updates_atmospheric_backdrop(theme: &HacTheme) -> El {
     let key = (theme.appearance, theme.palette);
-    let pixels = {
-        let mut cache = UPDATES_BACKDROP_CACHE
+    let assets = {
+        let mut cache = UPDATES_BACKDROP_ASSETS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = cache.get(&key) {
             Some(existing.clone())
         } else {
-            let svg = updates_atmospheric_backdrop_svg(theme);
-            let decoded = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(960))
-                .ok()
-                .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
-            if let Some(ref px) = decoded {
+            let built = build_updates_backdrop_assets(theme);
+            if let Some(ref a) = built {
                 if cache.len() >= MAX_UPDATES_ART_CACHE {
                     cache.clear();
                 }
-                cache.insert(key, px.clone());
+                cache.insert(key, a.clone());
             }
-            decoded
+            built
         }
     };
 
-    let bg = el()
+    let Some(a) = assets else {
+        return el()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .gradient(
+                theme
+                    .tokens
+                    .primary
+                    .alpha(if theme.is_dark() { 0.17 } else { 0.12 }),
+                theme.tokens.page,
+            )
+            .a11y_hidden();
+    };
+
+    let loop1 = LoopSpec::sequence(Sequence::new(B1_FLOAT_BEATS).repeating().fps(24.0));
+    let loop2 = LoopSpec::sequence(Sequence::new(B2_FLOAT_BEATS).repeating().fps(24.0));
+    let loop3 = LoopSpec::sequence(Sequence::new(B3_FLOAT_BEATS).repeating().fps(24.0));
+
+    el().key("updates-backdrop-root")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .a11y_hidden();
-    if let Some(px) = pixels {
-        bg.pixels_fit(&px, SurfaceFit::Fill)
-            .surface_anchor(Align::Center, Align::Start)
-    } else {
-        bg.gradient(
-            theme
-                .tokens
-                .primary
-                .alpha(if theme.is_dark() { 0.17 } else { 0.12 }),
-            theme.tokens.page,
+        .clip_rounded(0.0)
+        .a11y_hidden()
+        .child(
+            el().key("updates-backdrop-wash")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(&a.wash, SurfaceFit::Fill),
         )
-    }
+        .child(
+            el().key("updates-backdrop-b1")
+                .size(340.0, 340.0)
+                .pin(Some(-56.0), None, None, Some(-126.0))
+                .pixels_fit(&a.block1, SurfaceFit::Fit)
+                .looping(loop1),
+        )
+        .child(
+            el().key("updates-backdrop-b2")
+                .size(390.0, 390.0)
+                .pin(Some(78.0), Some(-120.0), None, None)
+                .pixels_fit(&a.block2, SurfaceFit::Fit)
+                .looping(loop2),
+        )
+        .child(
+            el().key("updates-backdrop-b3")
+                .size(356.0, 356.0)
+                .pin(None, None, Some(-78.0), Some(-80.0))
+                .pixels_fit(&a.block3, SurfaceFit::Fit)
+                .looping(loop3),
+        )
 }
 
 /// Builds the 124×124 sculptural dual-squircle Plush-Glass emblem SVG (`HacBoxBouncyAssemblyEmblem`
@@ -2555,39 +2805,177 @@ pub fn hacbox_emblem_hero_svg(theme: &HacTheme) -> String {
     svg
 }
 
-/// Renders the floating 124×124 sculptural Plush-Glass HacBox hero emblem (`HacBoxBouncyAssemblyEmblem`
-/// 1:1 port), rasterized at 2x HiDPI (`248px`) into a bounded CPU `Pixels` cache (`CpuFirst::Only`).
-pub fn hacbox_emblem_hero(theme: &HacTheme, size: f32) -> El {
-    let side = size.max(48.0);
+fn build_updates_emblem_assets(theme: &HacTheme) -> Option<UpdatesEmblemAssets> {
+    let is_dark = theme.is_dark();
+    let p = color_to_srgb_u8(theme.tokens.primary);
+    let ab = derive_analogous_rgb(p, 20.0, if is_dark { 0.11 } else { 0.07 }, 1.04);
+    let ad = derive_analogous_rgb(p, -18.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
+    let cube_top = lerp_rgb(ab, (255, 255, 255), if is_dark { 0.22 } else { 0.28 });
+    let cube_bot = lerp_rgb(ad, (0, 0, 0), if is_dark { 0.14 } else { 0.18 });
+    let (ped0, ped1) = if is_dark { (0.32, 0.10) } else { (0.18, 0.06) };
+    let (front_tl, front_br, rim_a, sh_a) = if is_dark {
+        ("rgba(138,142,154,0.62)", "rgba(74,78,88,0.50)", 0.46, 0.34)
+    } else {
+        (
+            "rgba(255,255,255,0.86)",
+            "rgba(255,255,255,0.64)",
+            0.94,
+            0.16,
+        )
+    };
+
+    let ped_svg = format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="124" height="124" viewBox="0 0 124 124" fill="none">"#,
+            r#"<defs><radialGradient id="ped" cx="50%" cy="50%" r="50%">"#,
+            r#"<stop offset="0%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{ped0:.3}"/>"#,
+            r#"<stop offset="56%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{ped1:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="0"/>"#,
+            r#"</radialGradient></defs><circle cx="62" cy="62" r="58" fill="url(#ped)"/></svg>"#,
+        ),
+        pr = p.0,
+        pg = p.1,
+        pb = p.2,
+        abr = ab.0,
+        abg = ab.1,
+        abb = ab.2,
+        ped0 = ped0,
+        ped1 = ped1,
+    );
+
+    let back_svg = format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="124" height="124" viewBox="0 0 124 124" fill="none">"#,
+            r#"<defs><linearGradient id="cube" x1="39" y1="19" x2="105" y2="85" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="rgb({ctr},{ctg},{ctb})"/>"#,
+            r#"<stop offset="55%" stop-color="rgb({pr},{pg},{pb})"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({cbr},{cbg},{cbb})"/>"#,
+            r#"</linearGradient></defs>"#,
+            r#"<rect x="40" y="27" width="66" height="66" rx="19" fill="rgb({pr},{pg},{pb})" fill-opacity="{sh_a:.3}"/>"#,
+            r#"<rect x="39" y="19" width="66" height="66" rx="18" fill="url(#cube)"/>"#,
+            r##"<rect x="39.75" y="19.75" width="64.5" height="64.5" rx="17.25" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="1.2"/>"##,
+            r#"</svg>"#,
+        ),
+        pr = p.0,
+        pg = p.1,
+        pb = p.2,
+        ctr = cube_top.0,
+        ctg = cube_top.1,
+        ctb = cube_top.2,
+        cbr = cube_bot.0,
+        cbg = cube_bot.1,
+        cbb = cube_bot.2,
+        sh_a = sh_a,
+    );
+
+    let front_svg = format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="124" height="124" viewBox="0 0 124 124" fill="none">"#,
+            r#"<defs>"#,
+            r#"<linearGradient id="glass" x1="22" y1="42" x2="80" y2="100" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="{front_tl}"/>"#,
+            r#"<stop offset="100%" stop-color="{front_br}"/>"#,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="sheen" x1="22" y1="42" x2="66" y2="86" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>"##,
+            r##"<stop offset="55%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient></defs>"#,
+            r##"<rect x="23" y="47" width="58" height="58" rx="16" fill="#0F172A" fill-opacity="0.14"/>"##,
+            r#"<rect x="22" y="42" width="58" height="58" rx="16" fill="url(#glass)"/>"#,
+            r#"<rect x="22" y="42" width="58" height="58" rx="16" fill="url(#sheen)"/>"#,
+            r##"<rect x="22.75" y="42.75" width="56.5" height="56.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="{rim_a:.3}" stroke-width="1.5"/>"##,
+            r#"</svg>"#,
+        ),
+        front_tl = front_tl,
+        front_br = front_br,
+        rim_a = rim_a,
+    );
+
+    Some(UpdatesEmblemAssets {
+        pedestal: raster_svg_pixels(&ped_svg, 248)?,
+        back_cube: raster_svg_pixels(&back_svg, 248)?,
+        front_glass: raster_svg_pixels(&front_svg, 248)?,
+    })
+}
+
+fn build_emblem_layers(theme: &HacTheme, side: f32, bounce_gen: u64) -> El {
     let key = (theme.appearance, theme.palette);
-    let pixels = {
-        let mut cache = UPDATES_EMBLEM_CACHE
+    let assets = {
+        let mut cache = UPDATES_EMBLEM_ASSETS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = cache.get(&key) {
             Some(existing.clone())
         } else {
-            let svg = hacbox_emblem_hero_svg(theme);
-            let decoded = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(248))
-                .ok()
-                .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
-            if let Some(ref px) = decoded {
+            let built = build_updates_emblem_assets(theme);
+            if let Some(ref a) = built {
                 if cache.len() >= MAX_UPDATES_ART_CACHE {
                     cache.clear();
                 }
-                cache.insert(key, px.clone());
+                cache.insert(key, a.clone());
             }
-            decoded
+            built
         }
     };
 
-    if let Some(px) = pixels {
-        el().size(side, side)
-            .pixels_fit(&px, SurfaceFit::Fill)
-            .a11y_hidden()
-    } else {
-        crate::icons::hacbox_app_icon(theme, side)
+    let Some(a) = assets else {
+        return crate::icons::hacbox_app_icon(theme, side);
+    };
+
+    let idle_float = LoopSpec::sequence(Sequence::new(EMBLEM_IDLE_BEATS).repeating().fps(24.0));
+    let mut back_layer = el()
+        .key(format!("emblem-back-{bounce_gen}"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pixels_fit(&a.back_cube, SurfaceFit::Fill);
+    let mut front_layer = el()
+        .key(format!("emblem-front-{bounce_gen}"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pixels_fit(&a.front_glass, SurfaceFit::Fill);
+
+    if bounce_gen > 0 {
+        back_layer = back_layer.looping(LoopSpec::sequence(
+            Sequence::new(EMBLEM_Q_BACK_BEATS).release().fps(60.0),
+        ));
+        front_layer = front_layer.looping(LoopSpec::sequence(
+            Sequence::new(EMBLEM_Q_FRONT_BEATS).release().fps(60.0),
+        ));
     }
+
+    el().key("hacbox-emblem-hero-stack")
+        .size(side, side)
+        .looping(idle_float)
+        .child(
+            el().key("emblem-pedestal")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(&a.pedestal, SurfaceFit::Fill),
+        )
+        .child(back_layer)
+        .child(front_layer)
+}
+
+/// Renders the floating 124×124 sculptural Plush-Glass HacBox hero emblem (`HacBoxBouncyAssemblyEmblem`
+/// 1:1 port) with gentle buoyant CPU translate motion (`CpuFirst::Only`, `0 NeedsGpu`).
+pub fn hacbox_emblem_hero(theme: &HacTheme, size: f32) -> El {
+    build_emblem_layers(theme, size.max(48.0), 0).a11y_hidden()
+}
+
+/// Clickable 2-layer `HacBoxBouncyAssemblyEmblem` with Q-elastic one-shot `Sequence::release()`
+/// recoil whenever `bounce_gen` increments (`on_press` or check-for-updates click, `0 NeedsGpu`).
+pub fn hacbox_emblem_hero_interactive<M>(
+    theme: &HacTheme,
+    size: f32,
+    bounce_gen: u64,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let side = size.max(48.0);
+    el().key("hacbox-emblem-hero-btn")
+        .role("button")
+        .label("HacBox")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(side, side)
+        .on_press(on_press)
+        .child(build_emblem_layers(theme, side, bounce_gen))
 }
 
 /// Renders the two-tone `HacBox` art wordmark + frosted squircle `major.minor` version badge +

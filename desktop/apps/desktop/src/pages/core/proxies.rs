@@ -19,8 +19,8 @@ use hacbox_core_client::ProxyProfile;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     PrismSelectOption, ResolvedLocale, UiStrings, empty_state, hac_icon, prism_pill_button,
-    prism_popover_menu, prism_select, prism_toolbar, prism_top_scroll_fade, protocol_short_tag,
-    search_pill, status_dot,
+    prism_popover_menu, prism_ring_spinner, prism_select, prism_toolbar, prism_top_scroll_fade,
+    protocol_short_tag, search_pill, status_dot,
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text};
 
@@ -350,12 +350,24 @@ fn build_node_card(
         None
     };
 
-    // Row 2: plain muted gray protocol label on left | plain semantic latency text on right
+    // Row 2: plain muted gray protocol label on left | pure-CPU ring spinner or semantic latency
     let (lat_text, lat_color) = node_latency_display(theme, profile.latency_ms, testing, s.timeout);
+    let latency_content = if testing {
+        prism_ring_spinner(theme, format!("node-spin-{pid}"), 15.0)
+    } else {
+        text(lat_text.clone())
+            .font(theme.ty.mono_sm)
+            .color(lat_color)
+            .single_line()
+    };
     let latency_btn = el()
         .key(format!("node-ping-{pid}"))
         .role("button")
-        .label(lat_text.clone())
+        .label(if testing {
+            s.testing.to_string()
+        } else {
+            lat_text
+        })
         .focusable(true)
         .cursor(Cursor::Pointer)
         .px(4.0)
@@ -366,12 +378,7 @@ fn build_node_card(
             st.testing_profile_ids.insert(pid);
             st.dispatch(AppCommand::TestNode(pid));
         })
-        .child(
-            text(lat_text)
-                .font(theme.ty.mono_sm)
-                .color(lat_color)
-                .single_line(),
-        );
+        .child(latency_content);
 
     let row_bottom = row()
         .key("bottom")
@@ -688,6 +695,7 @@ pub fn view_proxies(
         col()
             .key("proxies-virtual-viewport")
             .w_full()
+            .h(0.0)
             .grow(1.0)
             .shrink()
             .min_h(0.0)
@@ -699,6 +707,7 @@ pub fn view_proxies(
                 col()
                     .key("proxies-virtual-grid")
                     .w_full()
+                    .pt(4.0)
                     .pb(24.0)
                     .gap(gap)
                     .virtual_grid_cols(cols)
@@ -736,7 +745,132 @@ pub fn view_proxies(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .gap(14.0)
-        .child(toolbar)
+        .gap(10.0)
+        .child(el().w_full().shrink_by(0.0).child(toolbar))
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::app_state::LaunchOptions;
+    use crate::commands::CommandBus;
+    use crate::pages::core_pages::view_policy_groups;
+    use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup};
+    use hacbox_platform::PlatformKind;
+    use hacbox_ui::{PaletteId, ResolvedAppearance};
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn proxies_and_policy_groups_ring_spinners_pass_cpu_first_only_zero_needs_gpu() {
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".to_string(),
+            "/tmp/hacbox".to_string(),
+        );
+        st.platform = PlatformKind::Windows;
+        st.profiles = vec![
+            ProxyProfile {
+                id: 101,
+                name: "[洛杉矶] Hy2".to_string(),
+                protocol: "hysteria2".to_string(),
+                latency_ms: -1,
+                ..Default::default()
+            },
+            ProxyProfile {
+                id: 102,
+                name: "[东京] VLESS".to_string(),
+                protocol: "vless".to_string(),
+                latency_ms: 58,
+                ..Default::default()
+            },
+        ];
+        st.testing_profile_ids.insert(101);
+        st.policy_groups = vec![PolicyGroup {
+            tag: "Proxy".to_string(),
+            group_type: "selector".to_string(),
+            member_refs: vec!["node:101".to_string(), "node:102".to_string()],
+            ..Default::default()
+        }];
+        st.runtime_groups = vec![OutboundGroupSnapshot {
+            tag: "Proxy".to_string(),
+            group_type: "selector".to_string(),
+            selected: "[洛杉矶] Hy2".to_string(),
+            resolved: "[洛杉矶] Hy2".to_string(),
+            selectable: true,
+            all: vec!["node:101".to_string(), "node:102".to_string()],
+            ..Default::default()
+        }];
+
+        fn proxies_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_proxies(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(
+                col()
+                    .key("proxies-spin-root")
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .fill(theme.tokens.page)
+                    .child(ui),
+                layer,
+            )
+        }
+
+        let mut rt = Runtime::new(st, proxies_view, (1120.0, 720.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.20);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("node-spin-101")),
+            "testing node must render prism_ring_spinner"
+        );
+        let p_png = rt
+            .capture_subtree_pixels("proxies-spin-root")
+            .expect("proxies view with active ring spinner must pass CpuFirst::Only (0 NeedsGpu)")
+            .to_png()
+            .expect("PNG encode");
+        assert!(p_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        fn pg_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_policy_groups(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(
+                col()
+                    .key("pg-spin-root")
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .fill(theme.tokens.page)
+                    .child(ui),
+                layer,
+            )
+        }
+
+        let st2 = rt.state;
+        let mut rt2 = Runtime::new(st2, pg_view, (1120.0, 720.0), Env::new(false, 1.0));
+        rt2.frame(0.0);
+        rt2.frame(0.20);
+        assert!(
+            rt2.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("pg-spin-Proxy-101")),
+            "testing policy group candidate must render prism_ring_spinner"
+        );
+        let pg_png = rt2
+            .capture_subtree_pixels("pg-spin-root")
+            .expect(
+                "policy groups view with active ring spinner must pass CpuFirst::Only (0 NeedsGpu)",
+            )
+            .to_png()
+            .expect("PNG encode");
+        assert!(pg_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 }

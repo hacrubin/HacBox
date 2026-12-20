@@ -12,7 +12,8 @@ use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup, ProxyProfile};
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
     empty_state, format_latency_ms, hac_icon, hairline_divider_inset, latency_colors,
-    prism_pill_button, prism_popover_menu, prism_sticky_page, protocol_short_tag, status_dot,
+    prism_pill_button, prism_popover_menu, prism_ring_spinner, prism_sticky_page,
+    protocol_short_tag, status_dot,
 };
 use rune::{Color, Cursor, Cx, El, col, el, row, text};
 
@@ -109,13 +110,14 @@ fn build_candidate_card(
     };
     let fg = if active { t.primary } else { t.text };
 
-    let (title_text, proto_label, right_text, right_color, profile_id) = match kind {
+    let (title_text, proto_label, right_text, right_color, profile_id, is_testing) = match kind {
         CandidateKind::Direct => (
             s.outbound_direct.to_string(),
             s.outbound_direct.to_string(),
             s.pg_member_direct.to_string(),
             t.green,
             None,
+            false,
         ),
         CandidateKind::Block => (
             s.outbound_block.to_string(),
@@ -123,6 +125,7 @@ fn build_candidate_card(
             s.pg_member_block.to_string(),
             t.red,
             None,
+            false,
         ),
         CandidateKind::Group(gtag) => {
             let (lat_str, lat_c) = match delay_ms {
@@ -138,6 +141,7 @@ fn build_candidate_card(
                 lat_str,
                 lat_c,
                 None,
+                false,
             )
         }
         CandidateKind::Profile(p) => {
@@ -148,8 +152,8 @@ fn build_candidate_card(
                 verbatim.to_string()
             };
             let effective_ms = delay_ms.unwrap_or(p.latency_ms);
-            let is_testing = state.testing_profile_ids.contains(&p.id);
-            let (lat_str, lat_c) = if is_testing {
+            let testing_now = state.testing_profile_ids.contains(&p.id);
+            let (lat_str, lat_c) = if testing_now {
                 (s.testing.to_string(), t.primary)
             } else if effective_ms >= 0 {
                 let (c, _) = latency_colors(t, effective_ms);
@@ -163,6 +167,7 @@ fn build_candidate_card(
                 lat_str,
                 lat_c,
                 Some(p.id),
+                testing_now,
             )
         }
         CandidateKind::Raw => {
@@ -179,7 +184,7 @@ fn build_candidate_card(
                 }
                 None => (String::new(), t.text_faint),
             };
-            (display, String::new(), lat_str, lat_c, None)
+            (display, String::new(), lat_str, lat_c, None, false)
         }
     };
 
@@ -255,6 +260,16 @@ fn build_candidate_card(
             .min_w(0.0),
     );
 
+    let right_indicator = if is_testing {
+        let spin_id = profile_id.unwrap_or(0);
+        prism_ring_spinner(theme, format!("pg-spin-{group_tag}-{spin_id}"), 14.0)
+    } else {
+        text(right_text)
+            .font(theme.ty.mono_sm)
+            .color(right_color)
+            .single_line()
+    };
+
     let row_bottom = row()
         .w_full()
         .center_y()
@@ -266,12 +281,7 @@ fn build_candidate_card(
                 .color(t.text_muted)
                 .single_line(),
         )
-        .child(
-            text(right_text)
-                .font(theme.ty.mono_sm)
-                .color(right_color)
-                .single_line(),
-        );
+        .child(right_indicator);
 
     card_select = card_select.child(row_top_inner).child(row_bottom);
 
@@ -512,6 +522,13 @@ fn build_policy_group_card(
         .child(header_left)
         .child(chevron);
 
+    // Keep header hover rounded to card corners WITHOUT `.clip_rounded` on the outer group card
+    // so `prism_ring_spinner` inside candidate cards stays on `DirectTurn::Shape` (0 `NeedsGpu`).
+    let header_corners = if expanded {
+        [t.radii.card_lg, t.radii.card_lg, 0.0, 0.0]
+    } else {
+        [t.radii.card_lg; 4]
+    };
     let header_row = row()
         .w_full()
         .px(20.0)
@@ -519,6 +536,8 @@ fn build_policy_group_card(
         .center_y()
         .justify_between()
         .gap(10.0)
+        .corners(header_corners)
+        .continuous_corners()
         .hover_fill(t.hover)
         .child(header_trigger)
         .child(row().center_y().gap(6.0).child(test_pill).child(more_btn));
@@ -528,7 +547,6 @@ fn build_policy_group_card(
         .w_full()
         .radius(t.radii.card_lg)
         .continuous_corners()
-        .clip_rounded(t.radii.card_lg)
         .fill(t.card)
         .border(1.0, t.card_border)
         .child(header_row);

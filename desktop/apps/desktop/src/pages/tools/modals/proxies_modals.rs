@@ -10,10 +10,10 @@ use hacbox_core_client::{ProxyConfig, ProxyGroup, ProxyProfile};
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant,
     PrismSelectOption, PrismSettingRowSpec, ResolvedLocale, SegmentOption, TextFieldSpec,
-    ToastTone, UiStrings, chip_row, filter_chip, format_latency_ms, hac_icon,
-    hairline_divider_inset, inline_alert_banner, labeled_password_input, labeled_text_input,
-    labeled_textarea, latency_colors, prism_grouped_card, prism_inset_subcard_rows,
-    prism_pill_button, prism_segmented_control, prism_select, prism_setting_row_static,
+    ToastTone, UiStrings, chip_row, filter_chip, format_latency_ms, hac_icon, inline_alert_banner,
+    labeled_password_input, labeled_text_input, labeled_textarea, latency_colors,
+    prism_modal_form_group, prism_pill_button, prism_segmented_control,
+    prism_segmented_control_inset, prism_select, prism_select_on_block, prism_setting_row_static,
     prism_switch_row, prism_top_icon_button, protocol_short_tag, search_pill, status_dot,
     tiny_tag_pill,
 };
@@ -947,9 +947,8 @@ pub(super) fn view_node_editor_modal(
                                 )),
                         ),
                 );
-                body.push(prism_grouped_card(
+                body.push(prism_modal_form_group(
                     theme,
-                    false,
                     vec![prism_switch_row(
                         theme,
                         "modal-node-tuic-0rtt",
@@ -1056,6 +1055,11 @@ pub(super) fn view_node_editor_modal(
             _ => {}
         }
 
+        // Unified borderless `t.block` modal form group (Image 11 — Point 10):
+        // Transport + TLS + Multiplex + Upstream Proxy sit cleanly inside ONE cohesive container
+        // with 16pt-inset hairlines instead of 4 stacked bordered white pill boxes.
+        let mut option_rows: Vec<El> = Vec::new();
+
         // Transport section for TCP-based protocols
         if matches!(
             active_proto.as_str(),
@@ -1078,18 +1082,17 @@ pub(super) fn view_node_editor_modal(
                 PrismSelectOption::new("xhttp", "XHTTP"),
                 PrismSelectOption::new("quic", "QUIC"),
             ];
-            let mut tr_items: Vec<El> = vec![prism_setting_row_static(
+            let mut tr_section = col().w_full().child(prism_setting_row_static(
                 theme,
                 &PrismSettingRowSpec::new("modal-node-tr-row", s.node_transport_label)
                     .show_chevron(false),
-                Some(prism_select(
+                Some(prism_select_on_block(
                     theme,
                     "modal-node-tr-select",
                     s.node_transport_label,
                     &tr_opts,
                     &cur_tr,
                     state.is_popover_open("modal-node-tr-select"),
-                    false,
                     Placement::BottomEnd,
                     |st: &mut HacAppState| st.toggle_popover("modal-node-tr-select"),
                     |st: &mut HacAppState, v: &str| {
@@ -1101,9 +1104,9 @@ pub(super) fn view_node_editor_modal(
                     |st: &mut HacAppState| st.close_popover(),
                     layer,
                 )),
-            )];
+            ));
             if matches!(cur_tr.as_str(), "ws" | "httpupgrade" | "http" | "xhttp") {
-                tr_items.push(
+                tr_section = tr_section.child(
                     col().w_full().px(14.0).pb(12.0).gap(8.0).child(
                         row()
                             .w_full()
@@ -1120,6 +1123,7 @@ pub(super) fn view_node_editor_modal(
                                             s.node_transport_host_label,
                                         )
                                         .placeholder("cdn.example.com")
+                                        .surface_card(true)
                                         .mono(),
                                         &state.modal_edits.node_ws_host,
                                         |st: &mut HacAppState| &mut st.modal_edits.node_ws_host,
@@ -1137,6 +1141,7 @@ pub(super) fn view_node_editor_modal(
                                             s.node_transport_path_label,
                                         )
                                         .placeholder("/")
+                                        .surface_card(true)
                                         .mono(),
                                         &state.modal_edits.node_ws_path,
                                         |st: &mut HacAppState| &mut st.modal_edits.node_ws_path,
@@ -1145,19 +1150,23 @@ pub(super) fn view_node_editor_modal(
                     ),
                 );
             } else if cur_tr == "grpc" {
-                tr_items.push(el().w_full().px(14.0).pb(12.0).child(labeled_text_input(
-                    theme,
-                    &TextFieldSpec::new("modal-node-grpc-svc", s.node_grpc_service_label).mono(),
-                    &state.modal_edits.node_grpc_service,
-                    |st: &mut HacAppState| &mut st.modal_edits.node_grpc_service,
-                )));
+                tr_section = tr_section.child(
+                    el().w_full().px(14.0).pb(12.0).child(labeled_text_input(
+                        theme,
+                        &TextFieldSpec::new("modal-node-grpc-svc", s.node_grpc_service_label)
+                            .surface_card(true)
+                            .mono(),
+                        &state.modal_edits.node_grpc_service,
+                        |st: &mut HacAppState| &mut st.modal_edits.node_grpc_service,
+                    )),
+                );
             }
-            body.push(prism_grouped_card(theme, false, tr_items));
+            option_rows.push(tr_section);
         }
 
-        // TLS + Reality + uTLS + ALPN + ECH Grouped Card
+        // TLS + Reality + uTLS + ALPN + ECH section
         if active_proto != "WIREGUARD" && active_proto != "SSH" {
-            let mut tls_items: Vec<El> = vec![prism_switch_row(
+            let mut tls_section = col().w_full().child(prism_switch_row(
                 theme,
                 "modal-node-tls-toggle",
                 None,
@@ -1170,7 +1179,7 @@ pub(super) fn view_node_editor_modal(
                         d.tls_enabled = !d.tls_enabled;
                     }
                 },
-            )];
+            ));
             if draft.tls_enabled {
                 let fp_opts = [
                     PrismSelectOption::new("", if is_en { "Default" } else { "默认" }),
@@ -1187,7 +1196,8 @@ pub(super) fn view_node_editor_modal(
                     col()
                         .w_full()
                         .px(14.0)
-                        .py(10.0)
+                        .pt(4.0)
+                        .pb(10.0)
                         .gap(10.0)
                         .child(
                             row()
@@ -1202,6 +1212,7 @@ pub(super) fn view_node_editor_modal(
                                             theme,
                                             &TextFieldSpec::new("modal-node-sni", s.node_sni_label)
                                                 .placeholder("example.com")
+                                                .surface_card(true)
                                                 .mono(),
                                             &state.modal_edits.node_sni,
                                             |st: &mut HacAppState| &mut st.modal_edits.node_sni,
@@ -1216,6 +1227,7 @@ pub(super) fn view_node_editor_modal(
                                             theme,
                                             &TextFieldSpec::new("modal-node-alpn", "ALPN")
                                                 .placeholder("h2, http/1.1")
+                                                .surface_card(true)
                                                 .mono(),
                                             &state.modal_edits.node_alpn,
                                             |st: &mut HacAppState| &mut st.modal_edits.node_alpn,
@@ -1232,14 +1244,13 @@ pub(super) fn view_node_editor_modal(
                                         .font(theme.ty.caption_medium)
                                         .color(t.text_muted),
                                 )
-                                .child(prism_select(
+                                .child(prism_select_on_block(
                                     theme,
                                     "modal-node-fp-select",
                                     s.node_fingerprint,
                                     &fp_opts,
                                     &draft.utls_fingerprint,
                                     state.is_popover_open("modal-node-fp-select"),
-                                    false,
                                     Placement::BottomEnd,
                                     |st: &mut HacAppState| {
                                         st.toggle_popover("modal-node-fp-select")
@@ -1302,6 +1313,7 @@ pub(super) fn view_node_editor_modal(
                                                 "modal-node-reality-pbk",
                                                 s.node_reality_pbk,
                                             )
+                                            .surface_card(true)
                                             .mono(),
                                             &state.modal_edits.node_reality_pbk,
                                             |st: &mut HacAppState| {
@@ -1320,6 +1332,7 @@ pub(super) fn view_node_editor_modal(
                                                 "modal-node-reality-sid",
                                                 s.node_reality_sid,
                                             )
+                                            .surface_card(true)
                                             .mono(),
                                             &state.modal_edits.node_reality_sid,
                                             |st: &mut HacAppState| {
@@ -1354,13 +1367,16 @@ pub(super) fn view_node_editor_modal(
                             .gap(8.0)
                             .child(labeled_text_input(
                                 theme,
-                                &TextFieldSpec::new("modal-node-ech-cfg", "ECH Config").mono(),
+                                &TextFieldSpec::new("modal-node-ech-cfg", "ECH Config")
+                                    .surface_card(true)
+                                    .mono(),
                                 &state.modal_edits.node_ech_config,
                                 |st: &mut HacAppState| &mut st.modal_edits.node_ech_config,
                             ))
                             .child(labeled_text_input(
                                 theme,
                                 &TextFieldSpec::new("modal-node-ech-qsn", "Query Server Name")
+                                    .surface_card(true)
                                     .mono(),
                                 &state.modal_edits.node_ech_query_server,
                                 |st: &mut HacAppState| &mut st.modal_edits.node_ech_query_server,
@@ -1368,17 +1384,17 @@ pub(super) fn view_node_editor_modal(
                     );
                 }
 
-                tls_items.push(prism_inset_subcard_rows(theme, inner_tls));
+                tls_section = tls_section.child(col().w_full().pb(6.0).children(inner_tls));
             }
-            body.push(prism_grouped_card(theme, false, tls_items));
+            option_rows.push(tls_section);
         }
 
-        // Multiplex card (for TCP protocols)
+        // Multiplex section (for TCP protocols)
         if matches!(
             active_proto.as_str(),
             "VLESS" | "VMESS" | "TROJAN" | "SHADOWSOCKS"
         ) {
-            let mut mux_items: Vec<El> = vec![prism_switch_row(
+            let mut mux_section = col().w_full().child(prism_switch_row(
                 theme,
                 "modal-node-mux-toggle",
                 None,
@@ -1395,100 +1411,102 @@ pub(super) fn view_node_editor_modal(
                         d.mux_enabled = !d.mux_enabled;
                     }
                 },
-            )];
+            ));
             if draft.mux_enabled {
                 let mux_opts = [
                     PrismSelectOption::new("h2mux", "h2mux"),
                     PrismSelectOption::new("smux", "smux"),
                     PrismSelectOption::new("yamux", "yamux"),
                 ];
-                mux_items.push(prism_inset_subcard_rows(
-                    theme,
-                    vec![
-                        prism_setting_row_static(
-                            theme,
-                            &PrismSettingRowSpec::new("modal-node-mux-proto-row", "Protocol")
-                                .show_chevron(false),
-                            Some(prism_select(
+                mux_section =
+                    mux_section.child(
+                        col()
+                            .w_full()
+                            .pb(6.0)
+                            .child(prism_setting_row_static(
                                 theme,
-                                "modal-node-mux-proto",
-                                "Mux Protocol",
-                                &mux_opts,
-                                &draft.mux_protocol,
-                                state.is_popover_open("modal-node-mux-proto"),
+                                &PrismSettingRowSpec::new("modal-node-mux-proto-row", "Protocol")
+                                    .show_chevron(false),
+                                Some(prism_select_on_block(
+                                    theme,
+                                    "modal-node-mux-proto",
+                                    "Mux Protocol",
+                                    &mux_opts,
+                                    &draft.mux_protocol,
+                                    state.is_popover_open("modal-node-mux-proto"),
+                                    Placement::BottomEnd,
+                                    |st: &mut HacAppState| {
+                                        st.toggle_popover("modal-node-mux-proto")
+                                    },
+                                    |st: &mut HacAppState, v: &str| {
+                                        if let ActiveModal::NodeEditor(ref mut d) = st.modal {
+                                            d.mux_protocol = v.to_string();
+                                        }
+                                    },
+                                    |st: &mut HacAppState| st.close_popover(),
+                                    layer,
+                                )),
+                            ))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .px(14.0)
+                                    .py(8.0)
+                                    .gap(10.0)
+                                    .child(
+                                        col().grow(1.0).shrink().min_w(0.0).child(
+                                            labeled_text_input(
+                                                theme,
+                                                &TextFieldSpec::new(
+                                                    "modal-node-mux-conns",
+                                                    "Max Connections",
+                                                )
+                                                .placeholder("4")
+                                                .surface_card(true)
+                                                .mono(),
+                                                &state.modal_edits.node_mux_max_conns,
+                                                |st: &mut HacAppState| {
+                                                    &mut st.modal_edits.node_mux_max_conns
+                                                },
+                                            ),
+                                        ),
+                                    )
+                                    .child(
+                                        col().grow(1.0).shrink().min_w(0.0).child(
+                                            labeled_text_input(
+                                                theme,
+                                                &TextFieldSpec::new(
+                                                    "modal-node-mux-streams",
+                                                    "Min Streams",
+                                                )
+                                                .placeholder("4")
+                                                .surface_card(true)
+                                                .mono(),
+                                                &state.modal_edits.node_mux_min_streams,
+                                                |st: &mut HacAppState| {
+                                                    &mut st.modal_edits.node_mux_min_streams
+                                                },
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(prism_switch_row(
+                                theme,
+                                "modal-node-mux-padding",
+                                None,
+                                "Padding",
+                                None,
+                                draft.mux_padding,
                                 false,
-                                Placement::BottomEnd,
-                                |st: &mut HacAppState| st.toggle_popover("modal-node-mux-proto"),
-                                |st: &mut HacAppState, v: &str| {
+                                |st: &mut HacAppState| {
                                     if let ActiveModal::NodeEditor(ref mut d) = st.modal {
-                                        d.mux_protocol = v.to_string();
+                                        d.mux_padding = !d.mux_padding;
                                     }
                                 },
-                                |st: &mut HacAppState| st.close_popover(),
-                                layer,
                             )),
-                        ),
-                        row()
-                            .w_full()
-                            .px(14.0)
-                            .py(8.0)
-                            .gap(10.0)
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .child(labeled_text_input(
-                                        theme,
-                                        &TextFieldSpec::new(
-                                            "modal-node-mux-conns",
-                                            "Max Connections",
-                                        )
-                                        .placeholder("4")
-                                        .mono(),
-                                        &state.modal_edits.node_mux_max_conns,
-                                        |st: &mut HacAppState| {
-                                            &mut st.modal_edits.node_mux_max_conns
-                                        },
-                                    )),
-                            )
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .child(labeled_text_input(
-                                        theme,
-                                        &TextFieldSpec::new(
-                                            "modal-node-mux-streams",
-                                            "Min Streams",
-                                        )
-                                        .placeholder("4")
-                                        .mono(),
-                                        &state.modal_edits.node_mux_min_streams,
-                                        |st: &mut HacAppState| {
-                                            &mut st.modal_edits.node_mux_min_streams
-                                        },
-                                    )),
-                            ),
-                        prism_switch_row(
-                            theme,
-                            "modal-node-mux-padding",
-                            None,
-                            "Padding",
-                            None,
-                            draft.mux_padding,
-                            false,
-                            |st: &mut HacAppState| {
-                                if let ActiveModal::NodeEditor(ref mut d) = st.modal {
-                                    d.mux_padding = !d.mux_padding;
-                                }
-                            },
-                        ),
-                    ],
-                ));
+                    );
             }
-            body.push(prism_grouped_card(theme, false, mux_items));
+            option_rows.push(mux_section);
         }
 
         // Upstream (`detourRef`) selector
@@ -1519,41 +1537,38 @@ pub(super) fn view_node_editor_modal(
                 p.name.clone(),
             ));
         }
-        body.push(prism_grouped_card(
+        option_rows.push(prism_setting_row_static(
             theme,
-            false,
-            vec![prism_setting_row_static(
+            &PrismSettingRowSpec::new(
+                "modal-node-detour-row",
+                if is_en {
+                    "Upstream Proxy"
+                } else {
+                    "前置代理"
+                },
+            )
+            .glyph(HacGlyph::Link)
+            .show_chevron(false),
+            Some(prism_select_on_block(
                 theme,
-                &PrismSettingRowSpec::new(
-                    "modal-node-detour-row",
-                    if is_en {
-                        "Upstream Proxy"
-                    } else {
-                        "前置代理"
-                    },
-                )
-                .glyph(HacGlyph::Link)
-                .show_chevron(false),
-                Some(prism_select(
-                    theme,
-                    "modal-node-detour-select",
-                    "Upstream Proxy",
-                    &detour_opts,
-                    &draft.detour_ref,
-                    state.is_popover_open("modal-node-detour-select"),
-                    false,
-                    Placement::TopEnd,
-                    |st: &mut HacAppState| st.toggle_popover("modal-node-detour-select"),
-                    |st: &mut HacAppState, v: &str| {
-                        if let ActiveModal::NodeEditor(ref mut d) = st.modal {
-                            d.detour_ref = v.to_string();
-                        }
-                    },
-                    |st: &mut HacAppState| st.close_popover(),
-                    layer,
-                )),
-            )],
+                "modal-node-detour-select",
+                "Upstream Proxy",
+                &detour_opts,
+                &draft.detour_ref,
+                state.is_popover_open("modal-node-detour-select"),
+                Placement::TopEnd,
+                |st: &mut HacAppState| st.toggle_popover("modal-node-detour-select"),
+                |st: &mut HacAppState, v: &str| {
+                    if let ActiveModal::NodeEditor(ref mut d) = st.modal {
+                        d.detour_ref = v.to_string();
+                    }
+                },
+                |st: &mut HacAppState| st.close_popover(),
+                layer,
+            )),
         ));
+
+        body.push(prism_modal_form_group(theme, option_rows));
     }
 
     let footer = vec![
@@ -2404,37 +2419,34 @@ pub(super) fn view_import_modal(
                 &state.modal_edits.import_sub_name,
                 |st: &mut HacAppState| &mut st.modal_edits.import_sub_name,
             ));
+            let mut sub_opts: Vec<El> = Vec::new();
             if policy_enabled {
-                body.push(prism_grouped_card(
+                sub_opts.push(prism_setting_row_static(
                     theme,
-                    false,
-                    vec![prism_setting_row_static(
+                    &PrismSettingRowSpec::new("modal-import-mode-row", s.subscription_tag)
+                        .show_chevron(false),
+                    Some(prism_segmented_control_inset(
                         theme,
-                        &PrismSettingRowSpec::new("modal-import-mode-row", s.subscription_tag)
-                            .show_chevron(false),
-                        Some(prism_segmented_control(
-                            theme,
-                            "modal-import-mode-seg",
-                            &[
-                                SegmentOption::new(s.profile_import_mode_nodes),
-                                SegmentOption::new(s.profile_import_mode_full),
-                            ],
-                            usize::from(cur_mode == "full"),
-                            false,
-                            |st: &mut HacAppState, idx| {
-                                if let ActiveModal::ImportDialog(ref mut d) = st.modal {
-                                    d.import_mode = if idx == 1 {
-                                        "full".to_string()
-                                    } else {
-                                        "nodes".to_string()
-                                    };
-                                }
-                            },
-                        )),
-                    )],
+                        "modal-import-mode-seg",
+                        &[
+                            SegmentOption::new(s.profile_import_mode_nodes),
+                            SegmentOption::new(s.profile_import_mode_full),
+                        ],
+                        usize::from(cur_mode == "full"),
+                        false,
+                        |st: &mut HacAppState, idx| {
+                            if let ActiveModal::ImportDialog(ref mut d) = st.modal {
+                                d.import_mode = if idx == 1 {
+                                    "full".to_string()
+                                } else {
+                                    "nodes".to_string()
+                                };
+                            }
+                        },
+                    )),
                 ));
             }
-            let mut auto_rows = vec![prism_switch_row(
+            let mut auto_sec = col().w_full().child(prism_switch_row(
                 theme,
                 "modal-import-auto-upd",
                 None,
@@ -2447,7 +2459,7 @@ pub(super) fn view_import_modal(
                         d.auto_update = !d.auto_update;
                     }
                 },
-            )];
+            ));
             if draft.auto_update {
                 let presets = chip_row(
                     INTERVAL_PRESETS
@@ -2471,7 +2483,7 @@ pub(super) fn view_import_modal(
                         })
                         .collect(),
                 );
-                auto_rows.push(
+                auto_sec = auto_sec.child(
                     col()
                         .w_full()
                         .px(14.0)
@@ -2485,13 +2497,15 @@ pub(super) fn view_import_modal(
                                 s.auto_update_interval_label,
                             )
                             .placeholder("24")
+                            .surface_card(true)
                             .mono(),
                             &state.modal_edits.import_sub_interval,
                             |st: &mut HacAppState| &mut st.modal_edits.import_sub_interval,
                         )),
                 );
             }
-            body.push(prism_grouped_card(theme, false, auto_rows));
+            sub_opts.push(auto_sec);
+            body.push(prism_modal_form_group(theme, sub_opts));
         }
         1 => {
             body.push(labeled_textarea(
@@ -2686,14 +2700,13 @@ pub(super) fn view_group_editor_modal(
         &PrismSettingRowSpec::new("modal-group-rp-row", s.routing_profile_label)
             .glyph(HacGlyph::Route)
             .show_chevron(false),
-        Some(prism_select(
+        Some(prism_select_on_block(
             theme,
             "modal-group-rp-select",
             s.routing_profile_label,
             &rp_opts,
             &draft.routing_profile_id,
             state.is_popover_open("modal-group-rp-select"),
-            false,
             Placement::BottomEnd,
             |st: &mut HacAppState| st.toggle_popover("modal-group-rp-select"),
             |st: &mut HacAppState, v: &str| {
@@ -2708,12 +2721,11 @@ pub(super) fn view_group_editor_modal(
 
     if is_sub {
         if policy_enabled {
-            settings_rows.push(hairline_divider_inset(theme, 18.0, 18.0));
             settings_rows.push(prism_setting_row_static(
                 theme,
                 &PrismSettingRowSpec::new("modal-group-mode-row", s.subscription_tag)
                     .show_chevron(false),
-                Some(prism_segmented_control(
+                Some(prism_segmented_control_inset(
                     theme,
                     "modal-group-mode-seg",
                     &[
@@ -2735,8 +2747,7 @@ pub(super) fn view_group_editor_modal(
             ));
         }
 
-        settings_rows.push(hairline_divider_inset(theme, 18.0, 18.0));
-        settings_rows.push(prism_switch_row(
+        let mut auto_sec = col().w_full().child(prism_switch_row(
             theme,
             "modal-group-auto-upd",
             None,
@@ -2773,7 +2784,7 @@ pub(super) fn view_group_editor_modal(
                     })
                     .collect(),
             );
-            settings_rows.push(
+            auto_sec = auto_sec.child(
                 col()
                     .w_full()
                     .px(14.0)
@@ -2783,12 +2794,14 @@ pub(super) fn view_group_editor_modal(
                     .child(labeled_text_input(
                         theme,
                         &TextFieldSpec::new("modal-group-interval", s.auto_update_interval_label)
+                            .surface_card(true)
                             .mono(),
                         &state.modal_edits.group_edit_interval,
                         |st: &mut HacAppState| &mut st.modal_edits.group_edit_interval,
                     )),
             );
         }
+        settings_rows.push(auto_sec);
 
         let ua_opts = [
             PrismSelectOption::new("default", s.profile_ua_default),
@@ -2797,18 +2810,16 @@ pub(super) fn view_group_editor_modal(
             PrismSelectOption::new("v2rayN", "v2rayN"),
             PrismSelectOption::new("custom", s.profile_ua_custom),
         ];
-        settings_rows.push(hairline_divider_inset(theme, 18.0, 18.0));
-        settings_rows.push(prism_setting_row_static(
+        let mut ua_sec = col().w_full().child(prism_setting_row_static(
             theme,
             &PrismSettingRowSpec::new("modal-group-ua-row", s.custom_ua_label).show_chevron(false),
-            Some(prism_select(
+            Some(prism_select_on_block(
                 theme,
                 "modal-group-ua-select",
                 s.custom_ua_label,
                 &ua_opts,
                 &draft.user_agent_preset,
                 state.is_popover_open("modal-group-ua-select"),
-                false,
                 Placement::TopEnd,
                 |st: &mut HacAppState| st.toggle_popover("modal-group-ua-select"),
                 |st: &mut HacAppState, v: &str| {
@@ -2831,18 +2842,23 @@ pub(super) fn view_group_editor_modal(
             )),
         ));
         if draft.user_agent_preset == "custom" {
-            settings_rows.push(el().w_full().px(14.0).pb(12.0).child(labeled_text_input(
-                theme,
-                &TextFieldSpec::new("modal-group-ua-custom", s.custom_ua_label).mono(),
-                &state.modal_edits.group_edit_ua,
-                |st: &mut HacAppState| &mut st.modal_edits.group_edit_ua,
-            )));
+            ua_sec = ua_sec.child(
+                el().w_full().px(14.0).pb(12.0).child(labeled_text_input(
+                    theme,
+                    &TextFieldSpec::new("modal-group-ua-custom", s.custom_ua_label)
+                        .surface_card(true)
+                        .mono(),
+                    &state.modal_edits.group_edit_ua,
+                    |st: &mut HacAppState| &mut st.modal_edits.group_edit_ua,
+                )),
+            );
         }
+        settings_rows.push(ua_sec);
     }
 
     let body = vec![
         col().w_full().gap(10.0).children(id_items),
-        prism_grouped_card(theme, false, settings_rows),
+        prism_modal_form_group(theme, settings_rows),
     ];
 
     let footer = vec![

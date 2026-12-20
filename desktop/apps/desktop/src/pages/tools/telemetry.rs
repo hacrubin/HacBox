@@ -14,11 +14,11 @@ use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     SegmentOption, StatusTone, ToastTone, TrafficStackedBarChartSpec, TrafficStackedBarEntry,
-    UiStrings, empty_state, format_bytes, format_timestamp_hms, hac_icon, hairline_divider,
-    hairline_divider_inset, prism_card, prism_embedded_header, prism_group_label,
+    UiStrings, app_icon_tile, empty_state, format_bytes, format_timestamp_hms, hac_icon,
+    hairline_divider, hairline_divider_inset, prism_card, prism_embedded_header, prism_group_label,
     prism_grouped_card, prism_pill_button, prism_popover_menu, prism_segmented_control,
     prism_sticky_page, prism_toolbar, prism_top_icon_button, search_pill, status_badge, status_dot,
-    tiny_tag_pill, traffic_split_bar, traffic_stacked_bar_chart,
+    tiny_tag_pill, traffic_split_bar_minimal, traffic_stacked_bar_chart,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -137,11 +137,61 @@ struct RankRowData {
     key: String,
     label: String,
     glyph: HacGlyph,
+    icon_data: Option<String>,
+    protocol_badge: Option<String>,
     proxy_up: u64,
     proxy_down: u64,
     direct_up: u64,
     direct_down: u64,
     is_node_tab: bool,
+}
+
+fn find_installed_app_icon(
+    state: &HacAppState,
+    process_path: Option<&str>,
+    app_id: &str,
+    label: &str,
+) -> Option<String> {
+    let norm = |s: &str| s.trim().replace('/', "\\").to_ascii_lowercase();
+    let basename = |s: &str| {
+        s.trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let target_path = process_path.map(norm).filter(|p| !p.is_empty());
+    let target_base = process_path
+        .map(basename)
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            let b = basename(app_id);
+            (!b.is_empty()).then_some(b)
+        });
+    let label_lower = label.trim().to_ascii_lowercase();
+
+    for app in &state.installed_apps {
+        let Some(ref icon) = app.icon_data else {
+            continue;
+        };
+        if icon.trim().is_empty() {
+            continue;
+        }
+        if let Some(ref tp) = target_path
+            && norm(&app.exec_path) == *tp
+        {
+            return Some(icon.clone());
+        }
+        if let Some(ref tb) = target_base
+            && basename(&app.exec_path) == *tb
+        {
+            return Some(icon.clone());
+        }
+        if !label_lower.is_empty() && app.name.trim().to_ascii_lowercase() == label_lower {
+            return Some(icon.clone());
+        }
+    }
+    None
 }
 
 impl RankRowData {
@@ -534,19 +584,30 @@ pub fn view_traffic_stats(
         0 => ts
             .apps
             .iter()
-            .map(|a| RankRowData {
-                key: format!("app:{}", a.app_id),
-                label: if a.label.trim().is_empty() {
+            .map(|a| {
+                let display_label = if a.label.trim().is_empty() {
                     a.app_id.clone()
                 } else {
                     a.label.clone()
-                },
-                glyph: HacGlyph::Apps,
-                proxy_up: a.proxy_up.max(0) as u64,
-                proxy_down: a.proxy_down.max(0) as u64,
-                direct_up: a.direct_up.max(0) as u64,
-                direct_down: a.direct_down.max(0) as u64,
-                is_node_tab: false,
+                };
+                let icon_data = find_installed_app_icon(
+                    state,
+                    a.process_path.as_deref(),
+                    &a.app_id,
+                    &display_label,
+                );
+                RankRowData {
+                    key: format!("app:{}", a.app_id),
+                    label: display_label,
+                    glyph: HacGlyph::Apps,
+                    icon_data,
+                    protocol_badge: None,
+                    proxy_up: a.proxy_up.max(0) as u64,
+                    proxy_down: a.proxy_down.max(0) as u64,
+                    direct_up: a.direct_up.max(0) as u64,
+                    direct_down: a.direct_down.max(0) as u64,
+                    is_node_tab: false,
+                }
             })
             .collect(),
         1 => ts
@@ -557,7 +618,9 @@ pub fn view_traffic_stats(
             .map(|d| RankRowData {
                 key: format!("dom:{}", d.domain),
                 label: d.domain.clone(),
-                glyph: HacGlyph::Link,
+                glyph: HacGlyph::Proxies,
+                icon_data: None,
+                protocol_badge: None,
                 proxy_up: d.proxy_up.max(0) as u64,
                 proxy_down: d.proxy_down.max(0) as u64,
                 direct_up: d.direct_up.max(0) as u64,
@@ -571,16 +634,22 @@ pub fn view_traffic_stats(
             .map(|map| {
                 map.iter()
                     .map(|(pid_str, totals)| {
-                        let name = pid_str
+                        let matched = pid_str
                             .parse::<i64>()
                             .ok()
-                            .and_then(|pid| state.profiles.iter().find(|p| p.id == pid))
+                            .and_then(|pid| state.profiles.iter().find(|p| p.id == pid));
+                        let name = matched
                             .map(|p| p.name.clone())
                             .unwrap_or_else(|| format!("#{pid_str}"));
+                        let protocol_badge = matched
+                            .map(|p| p.protocol.trim().to_ascii_uppercase())
+                            .filter(|proto| !proto.is_empty());
                         RankRowData {
                             key: format!("node:{pid_str}"),
                             label: name,
                             glyph: HacGlyph::Proxies,
+                            icon_data: None,
+                            protocol_badge,
                             proxy_up: totals.tx_bytes.max(0) as u64,
                             proxy_down: totals.rx_bytes.max(0) as u64,
                             direct_up: 0,
@@ -608,19 +677,46 @@ pub fn view_traffic_stats(
         .unwrap_or(1)
         .max(1);
 
-    let mut rank_list = col().w_full().gap(4.0);
+    let mut rank_list = col().w_full().gap(0.0);
     if rows_data.is_empty() {
         rank_list = rank_list.child(empty_state(theme, s.traffic_empty, "", None));
     } else {
         for (idx, item) in rows_data.iter().take(60).enumerate() {
+            if idx > 0 {
+                rank_list = rank_list.child(hairline_divider_inset(
+                    theme,
+                    if rank_tab == 2 { 16.0 } else { 64.0 },
+                    16.0,
+                ));
+            }
             let expanded = state.tools.traffic_expanded_key.as_deref() == Some(item.key.as_str());
             let row_key = item.key.clone();
             let tot = item.filtered_total(show_proxy, show_direct);
             let p_part = if show_proxy { item.proxy_total() } else { 0 };
             let d_part = if show_direct { item.direct_total() } else { 0 };
-            let bar_ratio = (tot as f32 / max_row_total as f32).clamp(0.04, 1.0);
+            let total_ratio = (tot as f32 / max_row_total as f32).clamp(0.03, 1.0);
+            let parts_sum = (p_part + d_part).max(1) as f32;
+            let proxy_ratio = total_ratio * (p_part as f32 / parts_sum);
+            let direct_ratio = total_ratio * (d_part as f32 / parts_sum);
 
-            let top_row = row()
+            let mut title_left = row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(item.label.clone())
+                        .font(theme.ty.body_medium)
+                        .color(t.text)
+                        .truncate()
+                        .shrink(),
+                );
+            if let Some(ref proto) = item.protocol_badge {
+                title_left = title_left.child(tiny_tag_pill(theme, proto, None));
+            }
+
+            let mut top_row = row()
                 .key(format!("traffic-rank-row-{idx}"))
                 .role("button")
                 .label(item.label.clone())
@@ -628,7 +724,7 @@ pub fn view_traffic_stats(
                 .cursor(Cursor::Pointer)
                 .w_full()
                 .px(10.0)
-                .py(10.0)
+                .py(11.0)
                 .gap(12.0)
                 .center_y()
                 .radius(14.0)
@@ -641,54 +737,43 @@ pub fn view_traffic_stats(
                     } else {
                         st.tools.traffic_expanded_key = Some(row_key.clone());
                     }
-                })
-                .child(
-                    el().size(36.0, 36.0)
-                        .radius(11.0)
-                        .continuous_corners()
-                        .fill(t.primary_soft)
-                        .center()
-                        .child(hac_icon(item.glyph, 16.0, t.primary, false)),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .justify_between()
-                                .gap(8.0)
-                                .child(
-                                    text(item.label.clone())
-                                        .font(theme.ty.body_medium)
-                                        .color(t.text)
-                                        .truncate()
-                                        .grow(1.0)
-                                        .shrink(),
-                                )
-                                .child(
-                                    text(format_bytes(tot))
-                                        .font(theme.ty.mono_sm)
-                                        .color(t.text)
-                                        .single_line(),
-                                ),
-                        )
-                        .child(el().w_full().max_w((bar_ratio * 560.0).max(28.0)).child(
-                            traffic_split_bar(
-                                theme,
-                                p_part,
-                                d_part,
-                                s.outbound_proxy,
-                                s.outbound_direct,
-                            ),
-                        )),
-                );
+                });
 
-            let mut wrap = col().w_full().gap(6.0).child(top_row);
+            if !item.is_node_tab {
+                top_row = top_row.child(app_icon_tile(
+                    theme,
+                    item.icon_data.as_deref(),
+                    item.glyph,
+                    36.0,
+                    10.0,
+                    17.0,
+                ));
+            }
+
+            top_row = top_row.child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(title_left)
+                            .child(
+                                text(format_bytes(tot))
+                                    .font(theme.ty.mono_sm)
+                                    .color(t.text)
+                                    .single_line(),
+                            ),
+                    )
+                    .child(traffic_split_bar_minimal(theme, proxy_ratio, direct_ratio)),
+            );
+
+            let mut wrap = col().w_full().gap(4.0).child(top_row);
             if expanded {
                 let cell = |label: &str, val: u64, accent: Color| {
                     row()
@@ -712,8 +797,8 @@ pub fn view_traffic_stats(
                 };
                 let mut drawer = col()
                     .w_full()
-                    .px(14.0)
-                    .py(10.0)
+                    .px(12.0)
+                    .py(8.0)
                     .gap(8.0)
                     .radius(12.0)
                     .continuous_corners()
@@ -742,7 +827,8 @@ pub fn view_traffic_stats(
                             t.text,
                         )),
                 );
-                wrap = wrap.child(el().w_full().px(10.0).pb(6.0).child(drawer));
+                let indent_l = if item.is_node_tab { 10.0 } else { 58.0 };
+                wrap = wrap.child(el().w_full().pl(indent_l).pr(10.0).pb(8.0).child(drawer));
             }
             rank_list = rank_list.child(wrap);
         }

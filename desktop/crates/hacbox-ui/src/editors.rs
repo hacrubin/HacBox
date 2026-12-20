@@ -683,6 +683,7 @@ pub fn modal_sheet<S: 'static>(
 
     let header = row()
         .w_full()
+        .shrink_by(0.0)
         .center_y()
         .justify_between()
         .gap(12.0)
@@ -695,7 +696,7 @@ pub fn modal_sheet<S: 'static>(
         .label(spec.title.to_owned())
         .w(sheet_w)
         .padding(24.0)
-        .gap(16.0)
+        .gap(14.0)
         .radius(t.radii.card_hero)
         .continuous_corners()
         .fill(t.card)
@@ -704,22 +705,26 @@ pub fn modal_sheet<S: 'static>(
         .box_shadow(t.shadows.popover_ambient)
         .hit()
         .child(header)
-        .child(col().w_full().gap(12.0).children(body));
+        .child(el().w_full().shrink_by(0.0).child(hairline_divider(theme)))
+        .child(col().w_full().min_h(0.0).shrink().gap(12.0).children(body));
 
     if let Some(mh) = spec.max_height.filter(|h| *h > 120.0) {
         sheet = sheet.max_h(mh);
     }
 
     if !footer.is_empty() {
-        sheet = sheet.child(
-            row()
-                .w_full()
-                .pt(4.0)
-                .justify_end()
-                .center_y()
-                .gap(8.0)
-                .children(footer),
-        );
+        sheet = sheet
+            .child(el().w_full().shrink_by(0.0).child(hairline_divider(theme)))
+            .child(
+                row()
+                    .w_full()
+                    .shrink_by(0.0)
+                    .pt(2.0)
+                    .justify_end()
+                    .center_y()
+                    .gap(8.0)
+                    .children(footer),
+            );
     }
 
     let backdrop = el()
@@ -732,6 +737,28 @@ pub fn modal_sheet<S: 'static>(
         .child(sheet);
 
     layer.push(backdrop);
+}
+
+/// Unified borderless modal form group (`t.block`, `18pt` continuous corners, zero outer border)
+/// automatically interleaving `16pt`-inset hairlines between rows.
+///
+/// Replaces stacked white-on-white bordered `prism_grouped_card` pills inside `modal_sheet`
+/// (Image 11 — Point 10). Pair inner controls with `TextFieldSpec::surface_card(true)` and
+/// [`prism_select_on_block`] so fields pop cleanly against the `t.block` group well.
+pub fn prism_modal_form_group(theme: &HacTheme, rows: Vec<El>) -> El {
+    let mut interleaved = Vec::with_capacity(rows.len().saturating_mul(2));
+    for (idx, row_el) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            interleaved.push(crate::widgets::hairline_divider_inset(theme, 16.0, 16.0));
+        }
+        interleaved.push(row_el);
+    }
+    col()
+        .w_full()
+        .radius(18.0)
+        .continuous_corners()
+        .fill(theme.tokens.block)
+        .children(interleaved)
 }
 
 /// Borderless Android/Electron Prism inline notice card (`Info`, `Warning`, `Danger`, `Success`).
@@ -1255,6 +1282,73 @@ pub fn prism_select<S: 'static>(
     on_close: impl Fn(&mut S) + Clone + 'static,
     layer: &mut Vec<El>,
 ) -> El {
+    build_prism_select(
+        theme,
+        key,
+        aria_label,
+        options,
+        selected_value,
+        open,
+        pill,
+        false,
+        placement,
+        on_toggle,
+        on_pick,
+        on_close,
+        layer,
+    )
+}
+
+/// Variant of [`prism_select`] for controls nestled inside a `t.block` [`prism_modal_form_group`]:
+/// uses elevated `t.card` fill with subtle neutral `t.divider` rim (focus ring `t.primary` when open)
+/// so the trigger never merges into the surrounding `t.block` well.
+#[allow(clippy::too_many_arguments)]
+pub fn prism_select_on_block<S: 'static>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    aria_label: impl Into<String>,
+    options: &[PrismSelectOption],
+    selected_value: &str,
+    open: bool,
+    placement: Placement,
+    on_toggle: impl Fn(&mut S) + 'static,
+    on_pick: impl Fn(&mut S, &str) + Clone + 'static,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+    layer: &mut Vec<El>,
+) -> El {
+    build_prism_select(
+        theme,
+        key,
+        aria_label,
+        options,
+        selected_value,
+        open,
+        false,
+        true,
+        placement,
+        on_toggle,
+        on_pick,
+        on_close,
+        layer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_prism_select<S: 'static>(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    aria_label: impl Into<String>,
+    options: &[PrismSelectOption],
+    selected_value: &str,
+    open: bool,
+    pill: bool,
+    surface_card: bool,
+    placement: Placement,
+    on_toggle: impl Fn(&mut S) + 'static,
+    on_pick: impl Fn(&mut S, &str) + Clone + 'static,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+    layer: &mut Vec<El>,
+) -> El {
     let t = &theme.tokens;
     let key_str = key.into();
     let aria_str = aria_label.into();
@@ -1298,6 +1392,18 @@ pub fn prism_select<S: 'static>(
             .radius(t.radii.pill)
             .fill(t.card)
             .border(1.0, t.card_border)
+    } else if surface_card {
+        trigger
+            .h(40.0)
+            .min_w(148.0)
+            .px(14.0)
+            .radius(14.0)
+            .continuous_corners()
+            .fill(t.card)
+            .border(
+                if open { 1.3 } else { 1.0 },
+                if open { t.primary } else { t.divider },
+            )
     } else {
         trigger
             .h(40.0)

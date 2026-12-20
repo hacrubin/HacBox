@@ -9,10 +9,9 @@
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, PrismSettingRowSpec,
     ResolvedLocale, SegmentOption, TextFieldSpec, UiStrings, chip_row, filter_chip,
-    format_timestamp_datetime, hairline_divider_inset, inline_alert_banner, labeled_password_input,
-    labeled_text_input, labeled_textarea, prism_grouped_card, prism_pill_button,
-    prism_segmented_control, prism_setting_row, prism_setting_row_static, prism_top_icon_button,
-    tiny_tag_pill,
+    format_timestamp_datetime, inline_alert_banner, labeled_password_input, labeled_text_input,
+    labeled_textarea, prism_modal_form_group, prism_pill_button, prism_segmented_control,
+    prism_setting_row, prism_setting_row_static, prism_top_icon_button, tiny_tag_pill,
 };
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 
@@ -1447,9 +1446,8 @@ pub(super) fn view_cloud_sync_editor_modal(
                 } else {
                     format!("{} 分组，{} 节点", meta.group_count, meta.profile_count)
                 };
-                body.push(prism_grouped_card(
+                body.push(prism_modal_form_group(
                     theme,
-                    false,
                     vec![
                         prism_setting_row_static(
                             theme,
@@ -1465,7 +1463,6 @@ pub(super) fn view_cloud_sync_editor_modal(
                             .show_chevron(false),
                             None,
                         ),
-                        hairline_divider_inset(theme, 18.0, 18.0),
                         prism_setting_row_static(
                             theme,
                             &PrismSettingRowSpec::new(
@@ -1476,7 +1473,6 @@ pub(super) fn view_cloud_sync_editor_modal(
                             .show_chevron(false),
                             None,
                         ),
-                        hairline_divider_inset(theme, 18.0, 18.0),
                         prism_setting_row_static(
                             theme,
                             &PrismSettingRowSpec::new(
@@ -1652,7 +1648,6 @@ pub(super) fn view_tailscale_peer_detail_modal(
     )];
 
     if peer.exit_node || peer.exit_node_option {
-        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
         rows.push(prism_setting_row_static(
             theme,
             &PrismSettingRowSpec::new("modal-ts-peer-exit-status", s.tailscale_exit_node_label)
@@ -1674,15 +1669,12 @@ pub(super) fn view_tailscale_peer_detail_modal(
     }
 
     if !ipv4.is_empty() {
-        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
         rows.push(copy_row("modal-ts-peer-ipv4", "IPv4", ipv4));
     }
     if !ipv6.is_empty() {
-        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
         rows.push(copy_row("modal-ts-peer-ipv6", "IPv6", ipv6));
     }
     if !peer.dns_name.trim().is_empty() {
-        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
         rows.push(copy_row(
             "modal-ts-peer-dns",
             "MagicDNS",
@@ -1690,7 +1682,6 @@ pub(super) fn view_tailscale_peer_detail_modal(
         ));
     }
     if let Some(os) = peer.os.as_deref().filter(|o| !o.trim().is_empty()) {
-        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
         rows.push(prism_setting_row_static(
             theme,
             &PrismSettingRowSpec::new("modal-ts-peer-os", "OS")
@@ -1701,7 +1692,6 @@ pub(super) fn view_tailscale_peer_detail_modal(
     }
     if let Some(last_seen) = peer.last_seen.filter(|&ts| ts > 0) {
         let ts_str = format_timestamp_datetime(last_seen);
-        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
         rows.push(prism_setting_row_static(
             theme,
             &PrismSettingRowSpec::new(
@@ -1715,7 +1705,6 @@ pub(super) fn view_tailscale_peer_detail_modal(
     }
     if let Some(expiry) = peer.key_expiry.filter(|&ts| ts > 0) {
         let exp_str = format_timestamp_datetime(expiry);
-        rows.push(hairline_divider_inset(theme, 18.0, 18.0));
         rows.push(prism_setting_row_static(
             theme,
             &PrismSettingRowSpec::new(
@@ -1745,7 +1734,6 @@ pub(super) fn view_tailscale_peer_detail_modal(
         "点击测速".to_string()
     };
     let ping_ip = primary_ip.clone();
-    rows.push(hairline_divider_inset(theme, 18.0, 18.0));
     rows.push(prism_setting_row(
         theme,
         &PrismSettingRowSpec::new("modal-ts-peer-ping-row", s.tailscale_ping_btn)
@@ -1763,7 +1751,7 @@ pub(super) fn view_tailscale_peer_detail_modal(
         },
     ));
 
-    let body = vec![prism_grouped_card(theme, false, rows)];
+    let body = vec![prism_modal_form_group(theme, rows)];
     let footer = vec![prism_pill_button(
         theme,
         "modal-ts-peer-close",

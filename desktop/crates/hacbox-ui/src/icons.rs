@@ -8,7 +8,8 @@
 //! Renders 100% on CPU (`CpuFirst::Only`) via `rune::icon` + `rune-svg` with zero Unicode
 //! symbol icons and zero GPU initialization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, Mutex};
 
 use rune::{
@@ -1144,4 +1145,182 @@ pub fn app_brand_icon(bundle_id: &str, size: f32) -> El {
             .child(hac_icon(HacGlyph::Apps, side * 0.56, Color::WHITE, false))
             .a11y_hidden()
     }
+}
+
+const MAX_DATA_URI_ICON_CACHE: usize = 256;
+const MAX_DATA_URI_BYTES: usize = 512 * 1024;
+
+#[derive(Default)]
+struct DataUriIconCache {
+    map: HashMap<(u64, u64, usize), Option<Pixels>>,
+    order: VecDeque<(u64, u64, usize)>,
+}
+
+impl DataUriIconCache {
+    fn get_or_decode(&mut self, data_uri: &str) -> Option<Pixels> {
+        let key = data_uri_cache_key(data_uri);
+        if let Some(existing) = self.map.get(&key) {
+            return existing.clone();
+        }
+        let decoded = decode_data_uri_to_pixels(data_uri);
+        if self.map.len() >= MAX_DATA_URI_ICON_CACHE
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.map.insert(key, decoded.clone());
+        decoded
+    }
+}
+
+static DATA_URI_ICON_CACHE: LazyLock<Mutex<DataUriIconCache>> =
+    LazyLock::new(|| Mutex::new(DataUriIconCache::default()));
+
+fn data_uri_cache_key(s: &str) -> (u64, u64, usize) {
+    let mut fnv: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        fnv ^= u64::from(b);
+        fnv = fnv.wrapping_mul(0x100000001b3);
+    }
+    let mut sip = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut sip);
+    (fnv, sip.finish(), s.len())
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3));
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    let mut seen_pad = false;
+
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            seen_pad = true;
+            continue;
+        }
+        if seen_pad {
+            return None;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a') + 26,
+            b'0'..=b'9' => u32::from(b - b'0') + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+            if out.len() > MAX_DATA_URI_BYTES {
+                return None;
+            }
+        }
+    }
+
+    if bits >= 6 {
+        return None;
+    }
+    Some(out)
+}
+
+fn decode_data_uri_to_pixels(data_uri: &str) -> Option<Pixels> {
+    let trimmed = data_uri.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DATA_URI_BYTES.saturating_mul(2) {
+        return None;
+    }
+    let (header, payload) = trimmed.split_once(',')?;
+    let header_lower = header.to_ascii_lowercase();
+    if !header_lower.starts_with("data:image/") || !header_lower.contains(";base64") {
+        return None;
+    }
+    let bytes = decode_base64_standard(payload)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > 1024 || h > 1024 {
+        return None;
+    }
+    Some(Pixels::from_rgba(w, h, rgba.into_raw()))
+}
+
+/// Pure-CPU decoder/renderer for OS-extracted `data:image/png;base64,...` app icons backed by a
+/// bounded 256-entry LRU `rune::Pixels` cache (`#![forbid(unsafe_code)]`, 0 new deps, 0 `NeedsGpu`).
+///
+/// Returns `None` when `data_uri` is empty, malformed, oversized, or fails PNG/image decoding
+/// (negative-cached so invalid strings never re-decode on subsequent frames).
+pub fn app_data_uri_icon(data_uri: &str, size: f32) -> Option<El> {
+    let px = {
+        let mut cache = DATA_URI_ICON_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.get_or_decode(data_uri)?
+    };
+    let side = size.max(12.0);
+    let radius = (side * 0.30).round();
+    Some(
+        el().size(side, side)
+            .radius(radius)
+            .continuous_corners()
+            .pixels_fit(&px, SurfaceFit::Fit)
+            .a11y_hidden(),
+    )
+}
+
+/// Renders an OS-extracted `icon_data` PNG when present and valid, falling back to a calm neutral
+/// `t.block` squircle tile containing `fallback_glyph` in `t.text_muted` (1:1 Electron
+/// `PerAppScopeView.tsx` installed/running cards & `TrafficStatsPage.tsx` app rows).
+pub fn app_icon_tile(
+    theme: &HacTheme,
+    icon_data: Option<&str>,
+    fallback_glyph: HacGlyph,
+    size: f32,
+    radius: f32,
+    glyph_size: f32,
+) -> El {
+    let side = size.max(16.0);
+    if let Some(uri) = icon_data
+        && let Some(px) = {
+            let mut cache = DATA_URI_ICON_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.get_or_decode(uri)
+        }
+    {
+        return el()
+            .size(side, side)
+            .radius(radius)
+            .continuous_corners()
+            .pixels_fit(&px, SurfaceFit::Fit)
+            .a11y_hidden();
+    }
+
+    let t = &theme.tokens;
+    el().size(side, side)
+        .radius(radius)
+        .continuous_corners()
+        .fill(t.block)
+        .center()
+        .child(hac_icon(fallback_glyph, glyph_size, t.text_muted, false))
+        .a11y_hidden()
+}
+
+/// 1:1 Electron `AppBundleIcon`: renders the real installed executable's `icon_data` when available,
+/// falling back to the curated vector squircle emblem [`app_brand_icon`].
+pub fn app_bundle_icon(bundle_id: &str, icon_data: Option<&str>, size: f32) -> El {
+    if let Some(uri) = icon_data
+        && let Some(el_icon) = app_data_uri_icon(uri, size)
+    {
+        return el_icon;
+    }
+    app_brand_icon(bundle_id, size)
 }

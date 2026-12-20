@@ -38,14 +38,14 @@ pub(super) fn prism_modal_sheet(
         spec = spec.subtitle(sub);
     }
     let body_cap = max_height
-        .map(|h| (h - 148.0).clamp(200.0, 560.0))
-        .unwrap_or(500.0);
+        .map(|h| (h - 136.0).clamp(240.0, 620.0))
+        .unwrap_or(560.0);
     let scroll_body = col()
         .key(format!("{key}-body-scroll"))
         .w_full()
         .max_h(body_cap)
-        .pt(2.0)
-        .pb(4.0)
+        .pt(4.0)
+        .pb(6.0)
         .gap(12.0)
         .scroll(ScrollSpec::default())
         .scroll_fade(prism_modal_scroll_fade())

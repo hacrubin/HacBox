@@ -72,22 +72,76 @@ fn elapsed_connected_ms(state: &HacAppState) -> u64 {
 }
 
 fn resolved_country_code(state: &HacAppState) -> String {
-    if let Some(ref egress) = state.egress_ip
-        && !egress.country_code.trim().is_empty()
-    {
-        return egress.country_code.trim().to_ascii_uppercase();
+    let visual_connected = matches!(state.status.state, CoreState::Running | CoreState::Stopping);
+    let active_group = if !state.egress_target_group_tag.trim().is_empty() {
+        state
+            .runtime_groups
+            .iter()
+            .find(|g| g.tag == state.egress_target_group_tag)
+            .or_else(|| state.runtime_groups.first())
+    } else {
+        state.runtime_groups.first()
+    };
+    let active_group_is_direct = state.settings.policy_groups_enabled.unwrap_or(false)
+        && active_group.is_some_and(|g| {
+            g.resolved.trim().eq_ignore_ascii_case("DIRECT")
+                || g.selected.trim().eq_ignore_ascii_case("DIRECT")
+        });
+    let use_proxy_exit = visual_connected && !is_direct_mode(state) && !active_group_is_direct;
+
+    if let Some(ref egress) = state.egress_ip {
+        let live = egress.country_code.trim().to_ascii_uppercase();
+        let live_matches_route = egress.is_direct == !use_proxy_exit;
+        if live_matches_route && live.len() == 2 {
+            return live;
+        }
     }
-    if let Some(profile) = state.active_profile()
-        && let Some(inferred) = infer_country_code_from_node_name(&profile.name)
-    {
-        return inferred.to_string();
+
+    if use_proxy_exit {
+        if state.settings.policy_groups_enabled.unwrap_or(false)
+            && let Some(group) = active_group
+            && !group.resolved.trim().is_empty()
+            && let Some(inferred) = infer_country_code_from_node_name(&group.resolved)
+        {
+            return inferred.to_string();
+        }
+        if let Some(profile) = state.active_profile()
+            && let Some(inferred) = infer_country_code_from_node_name(&profile.name)
+        {
+            return inferred.to_string();
+        }
+        if !state.status.active_profile_name.trim().is_empty()
+            && let Some(inferred) =
+                infer_country_code_from_node_name(&state.status.active_profile_name)
+        {
+            return inferred.to_string();
+        }
+    } else if let Some(ref cached) = state.last_direct_country_code {
+        let cc = cached.trim().to_ascii_uppercase();
+        if cc.len() == 2 {
+            return cc;
+        }
     }
-    if !state.status.active_profile_name.trim().is_empty()
-        && let Some(inferred) = infer_country_code_from_node_name(&state.status.active_profile_name)
-    {
-        return inferred.to_string();
-    }
+
     "WORLD".to_string()
+}
+
+fn select_outbound_mode(st: &mut HacAppState, idx: usize) {
+    let code = outbound_mode_code(idx).to_string();
+    // Mutate synchronously on the prompted click commit so Rune triggers the spring slide
+    // animation immediately instead of snapping later on `tx.unprompted` snapshot sync.
+    if !st.settings.outbound_mode.eq_ignore_ascii_case(&code) {
+        st.settings.outbound_mode = code.clone();
+    }
+    st.dispatch(AppCommand::SetOutboundMode(code));
+}
+
+fn egress_empty_status_label(state: &HacAppState, s: &'static UiStrings) -> &'static str {
+    if state.egress_loading || (!state.egress_has_probed && state.egress_error.is_none()) {
+        s.egress_detecting
+    } else {
+        s.egress_tap_to_retry
+    }
 }
 
 fn intake_summary_label(state: &HacAppState, s: &'static UiStrings) -> String {
@@ -452,12 +506,6 @@ fn ip_type_label(info: &EgressIpInfo, locale: ResolvedLocale) -> Option<String> 
 /// - Row 2: dedicated full-width `组织 <org>` row with far-right `ChevronDown` toggling drawer.
 fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
     let t = &theme.tokens;
-    let outbound_tag = if is_direct_mode(state) {
-        "direct".to_string()
-    } else {
-        "proxy".to_string()
-    };
-
     let refresh_btn = el()
         .key("dash-egress-refresh")
         .role("button")
@@ -470,35 +518,52 @@ fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static 
         .fill(t.block)
         .hover_fill(t.hover)
         .center()
-        .on_press(move |st: &mut HacAppState| {
+        .on_press(|st: &mut HacAppState| {
             st.dispatch(AppCommand::InspectEgress {
-                outbound_tag: outbound_tag.clone(),
+                force: true,
+                delay_ms: 0,
+                retry_step: 0,
             });
         })
         .child(hac_icon(HacGlyph::Sync, 14.0, t.text_muted, false));
 
     let Some(ref info) = state.egress_ip else {
+        let status_label = egress_empty_status_label(state, s);
+        let mut retry_row = row()
+            .key("dash-egress-retry-text")
+            .role("button")
+            .label(status_label)
+            .focusable(!state.egress_loading)
+            .disabled(state.egress_loading)
+            .cursor(Cursor::Pointer)
+            .center_y()
+            .gap(10.0)
+            .px(4.0)
+            .py(2.0)
+            .radius(8.0)
+            .hover_fill(t.hover)
+            .child(hac_icon(HacGlyph::Proxies, 18.0, t.text_faint, false))
+            .child(
+                text(status_label)
+                    .font(theme.ty.body)
+                    .color(t.text_muted)
+                    .truncate(),
+            );
+        if !state.egress_loading {
+            retry_row = retry_row.on_press(|st: &mut HacAppState| {
+                st.dispatch(AppCommand::InspectEgress {
+                    force: true,
+                    delay_ms: 0,
+                    retry_step: 0,
+                });
+            });
+        }
         return row()
             .w_full()
             .center_y()
             .justify_between()
             .gap(10.0)
-            .child(
-                row()
-                    .center_y()
-                    .gap(10.0)
-                    .child(hac_icon(HacGlyph::Proxies, 18.0, t.text_faint, false))
-                    .child(
-                        text(if state.egress_loading {
-                            s.egress_detecting
-                        } else {
-                            s.egress_tap_to_retry
-                        })
-                        .font(theme.ty.body)
-                        .color(t.text_muted)
-                        .truncate(),
-                    ),
-            )
+            .child(retry_row)
             .child(refresh_btn);
     };
 
@@ -648,12 +713,6 @@ fn build_inline_egress(
     compact: bool,
 ) -> El {
     let t = &theme.tokens;
-    let outbound_tag = if is_direct_mode(state) {
-        "direct".to_string()
-    } else {
-        "proxy".to_string()
-    };
-
     let refresh_btn = micro_icon_button(
         theme,
         "dash-egress-refresh",
@@ -661,9 +720,11 @@ fn build_inline_egress(
         s.refresh,
         false,
         state.egress_loading,
-        move |st: &mut HacAppState| {
+        |st: &mut HacAppState| {
             st.dispatch(AppCommand::InspectEgress {
-                outbound_tag: outbound_tag.clone(),
+                force: true,
+                delay_ms: 0,
+                retry_step: 0,
             });
         },
     );
@@ -769,37 +830,52 @@ fn build_inline_egress(
             )
             .child(refresh_btn)
     } else {
+        let status_label = egress_empty_status_label(state, s);
+        let mut retry_row = row()
+            .key("dash-inline-egress-retry")
+            .role("button")
+            .label(status_label)
+            .focusable(!state.egress_loading)
+            .disabled(state.egress_loading)
+            .cursor(Cursor::Pointer)
+            .center_y()
+            .gap(8.0)
+            .px(4.0)
+            .py(2.0)
+            .radius(8.0)
+            .hover_fill(t.hover)
+            .child(hac_icon(HacGlyph::Proxies, 16.0, t.text_faint, false))
+            .child(
+                col()
+                    .gap(1.0)
+                    .child(
+                        text(s.egress_ip)
+                            .font(theme.ty.micro)
+                            .color(t.text_muted)
+                            .single_line(),
+                    )
+                    .child(
+                        text(status_label)
+                            .font(theme.ty.caption)
+                            .color(t.text_faint)
+                            .truncate(),
+                    ),
+            );
+        if !state.egress_loading {
+            retry_row = retry_row.on_press(|st: &mut HacAppState| {
+                st.dispatch(AppCommand::InspectEgress {
+                    force: true,
+                    delay_ms: 0,
+                    retry_step: 0,
+                });
+            });
+        }
         row()
             .w_full()
             .center_y()
             .justify_between()
             .gap(8.0)
-            .child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(hac_icon(HacGlyph::Proxies, 16.0, t.text_faint, false))
-                    .child(
-                        col()
-                            .gap(1.0)
-                            .child(
-                                text(s.egress_ip)
-                                    .font(theme.ty.micro)
-                                    .color(t.text_muted)
-                                    .single_line(),
-                            )
-                            .child(
-                                text(if state.egress_loading {
-                                    s.egress_detecting
-                                } else {
-                                    s.egress_tap_to_retry
-                                })
-                                .font(theme.ty.caption)
-                                .color(t.text_faint)
-                                .truncate(),
-                            ),
-                    ),
-            )
+            .child(retry_row)
             .child(refresh_btn)
     }
 }
@@ -1121,7 +1197,10 @@ fn build_intake_rows_styled(
         false,
         standalone_cards,
         None::<fn(&mut HacAppState)>,
-        |st: &mut HacAppState| st.dispatch(AppCommand::ToggleSystemProxy),
+        |st: &mut HacAppState| {
+            st.settings.system_proxy_enabled = !st.settings.system_proxy_enabled;
+            st.dispatch(AppCommand::ToggleSystemProxy);
+        },
     )];
 
     // Strictly Windows-only WinBridge second (matching Electron Images 1/3/4/5)
@@ -1169,7 +1248,10 @@ fn build_intake_rows_styled(
                 st.app_proxy_scope = "win_bridge".to_string();
                 st.navigate(NavPage::AppProxy);
             }),
-            |st: &mut HacAppState| st.dispatch(AppCommand::ToggleWinBridge),
+            |st: &mut HacAppState| {
+                st.settings.win_bridge_enabled = !st.settings.win_bridge_enabled;
+                st.dispatch(AppCommand::ToggleWinBridge);
+            },
         ));
     }
 
@@ -1208,7 +1290,10 @@ fn build_intake_rows_styled(
             st.app_proxy_scope = "tun".to_string();
             st.navigate(NavPage::AppProxy);
         }),
-        |st: &mut HacAppState| st.dispatch(AppCommand::ToggleTun),
+        |st: &mut HacAppState| {
+            st.settings.tun_enabled = !st.settings.tun_enabled;
+            st.dispatch(AppCommand::ToggleTun);
+        },
     ));
 
     rows
@@ -1238,11 +1323,7 @@ fn build_outbound_and_intake_card(
         &options,
         mode_idx,
         true,
-        |st: &mut HacAppState, idx: usize| {
-            st.dispatch(AppCommand::SetOutboundMode(
-                outbound_mode_code(idx).to_string(),
-            ));
-        },
+        select_outbound_mode,
     );
 
     let intake_stack = col()
@@ -2105,11 +2186,7 @@ fn build_classic_bento_layout(
                             &mode_opts,
                             mode_idx,
                             true,
-                            |st: &mut HacAppState, idx: usize| {
-                                st.dispatch(AppCommand::SetOutboundMode(
-                                    outbound_mode_code(idx).to_string(),
-                                ));
-                            },
+                            select_outbound_mode,
                         )),
                 )
                 .child(build_active_node_selector_card(state, theme, s)),
@@ -2428,11 +2505,7 @@ fn build_focus_minimal_layout(
         &mode_opts,
         mode_idx,
         true,
-        |st: &mut HacAppState, idx: usize| {
-            st.dispatch(AppCommand::SetOutboundMode(
-                outbound_mode_code(idx).to_string(),
-            ));
-        },
+        select_outbound_mode,
     )));
 
     let right_controls = prism_grouped_card(
@@ -2595,11 +2668,7 @@ fn build_compact_layout(
                     &mode_opts,
                     mode_idx,
                     true,
-                    |st: &mut HacAppState, idx: usize| {
-                        st.dispatch(AppCommand::SetOutboundMode(
-                            outbound_mode_code(idx).to_string(),
-                        ));
-                    },
+                    select_outbound_mode,
                 )))
                 .child(landmark_connect_pill(
                     state,
@@ -2824,4 +2893,140 @@ pub fn view_dashboard(
         root = root.child(col().w_full().gap(8.0).children(notices));
     }
     root.child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::app_state::LaunchOptions;
+    use crate::commands::CommandBus;
+    use hacbox_core_client::{CoreState, EgressIpInfo, ProxyProfile};
+    use hacbox_ui::{PaletteId, ResolvedAppearance};
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn dashboard_outbound_mode_glides_and_egress_retry_works_pure_cpu() {
+        let (tx, rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".to_string(),
+            "/tmp/hacbox".to_string(),
+        );
+        st.platform = PlatformKind::Windows;
+        st.settings.outbound_mode = "RULE".to_string();
+        st.status.state = CoreState::Stopped;
+        st.last_direct_country_code = Some("CN".to_string());
+        st.profiles.push(ProxyProfile {
+            id: 1,
+            name: "[新加坡] VLESS-01".to_string(),
+            protocol: "vless".to_string(),
+            latency_ms: 42,
+            ..Default::default()
+        });
+        st.settings.selected_profile_id = 1;
+
+        // Point 11: When stopped, landmark MUST use `last_direct_country_code` ("CN"),
+        // NEVER infer "SG" from `selected_profile.name`!
+        assert_eq!(resolved_country_code(&st), "CN");
+        // Before first probe completes (`egress_has_probed == false`), show detecting (NOT failed!)
+        assert_eq!(
+            egress_empty_status_label(&st, st.strings()),
+            st.strings().egress_detecting
+        );
+
+        // When proxy connected, live direct egress MUST NOT match proxy route -> infer node "SG"
+        st.status.state = CoreState::Running;
+        st.egress_ip = Some(EgressIpInfo {
+            ip: "203.0.113.10".to_string(),
+            country_code: "CN".to_string(),
+            is_direct: true,
+            ..Default::default()
+        });
+        assert_eq!(resolved_country_code(&st), "SG");
+
+        // Reset to stopped + failed probe to test clickable retry + Point 3 mode spring glide
+        st.status.state = CoreState::Stopped;
+        st.egress_ip = None;
+        st.egress_loading = false;
+        st.egress_has_probed = true;
+        st.egress_error = Some("timeout".to_string());
+        assert_eq!(
+            egress_empty_status_label(&st, st.strings()),
+            st.strings().egress_tap_to_retry
+        );
+
+        fn dash_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_dashboard(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(
+                col()
+                    .key("dash-test-root")
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .fill(theme.tokens.page)
+                    .child(ui),
+                layer,
+            )
+        }
+
+        let mut rt = Runtime::new(st, dash_view, (1100.0, 760.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        let rect_of = |rt: &Runtime<HacAppState>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+                .rect
+        };
+
+        // Click clickable retry label -> dispatches forced InspectEgress
+        let retry_r = rect_of(&rt, "dash-inline-egress-retry");
+        rt.pointer_move(retry_r[0] + 10.0, retry_r[1] + 10.0);
+        rt.pointer_down(retry_r[0] + 10.0, retry_r[1] + 10.0);
+        rt.pointer_up(retry_r[0] + 10.0, retry_r[1] + 10.0);
+        rt.frame(0.016);
+        let cmds: Vec<AppCommand> = rx.try_iter().collect();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::InspectEgress {
+                    force: true,
+                    delay_ms: 0,
+                    retry_step: 0
+                }
+            )),
+            "clicking retry label must dispatch forced InspectEgress: {cmds:?}"
+        );
+
+        // Point 3: Click segment 2 ("直连") -> optimistic mutation + multi-frame spring glide!
+        let start_x = rect_of(&rt, "dash-outbound-mode-seg-thumb")[0];
+        let seg2 = rect_of(&rt, "dash-outbound-mode-seg-2");
+        rt.pointer_move(seg2[0] + seg2[2] * 0.5, seg2[1] + seg2[3] * 0.5);
+        rt.pointer_down(seg2[0] + seg2[2] * 0.5, seg2[1] + seg2[3] * 0.5);
+        rt.pointer_up(seg2[0] + seg2[2] * 0.5, seg2[1] + seg2[3] * 0.5);
+        rt.frame(0.032);
+        assert_eq!(rt.state.settings.outbound_mode, "DIRECT");
+        rt.frame(0.075);
+        let mid_x = rect_of(&rt, "dash-outbound-mode-seg-thumb")[0];
+        rt.frame(0.60);
+        rt.frame(1.20);
+        let end_x = rect_of(&rt, "dash-outbound-mode-seg-thumb")[0];
+        assert!(
+            end_x > start_x + 40.0 && mid_x > start_x + 2.0 && mid_x < end_x - 2.0,
+            "outbound mode thumb must slide smoothly: start={start_x} mid={mid_x} end={end_x}"
+        );
+
+        let png = rt
+            .capture_subtree_pixels("dash-test-root")
+            .expect("dashboard must pass CpuFirst::Only with 0 NeedsGpu")
+            .to_png()
+            .expect("PNG encode");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 }

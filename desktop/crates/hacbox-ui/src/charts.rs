@@ -302,6 +302,63 @@ pub fn traffic_split_bar(
     col().w_full().gap(6.0).child(bar).child(meta)
 }
 
+/// Clean 1:1 Electron `TrafficStatsPage` collapsed ranking progress bar (`5pt` full-width
+/// `t.block` track with proportional Proxy + Direct split fill and ZERO inline `• 代理 / • 直连`
+/// legend text clutter — detailed breakdown reveals only when the row is clicked/expanded).
+///
+/// `proxy_ratio` and `direct_ratio` are each expressed as fractions of the maximum row's total
+/// bytes in `[0.0, 1.0]` (`proxy_ratio + direct_ratio <= 1.0`).
+pub fn traffic_split_bar_minimal(theme: &HacTheme, proxy_ratio: f32, direct_ratio: f32) -> El {
+    let t = &theme.tokens;
+    let raw_p = if proxy_ratio.is_finite() {
+        proxy_ratio.max(0.0)
+    } else {
+        0.0
+    };
+    let raw_d = if direct_ratio.is_finite() {
+        direct_ratio.max(0.0)
+    } else {
+        0.0
+    };
+    let raw_sum = raw_p + raw_d;
+    let (p_frac, d_frac) = if raw_sum <= 0.0 {
+        (0.0_f32, 0.0_f32)
+    } else {
+        let clamped_sum = raw_sum.clamp(0.03, 1.0);
+        let scale = clamped_sum / raw_sum;
+        (raw_p * scale, raw_d * scale)
+    };
+
+    let has_both = p_frac > 0.0 && d_frac > 0.0;
+    let mut track = row()
+        .w_full()
+        .h(5.0)
+        .gap(if has_both { 1.5 } else { 0.0 })
+        .radius(t.radii.pill)
+        .clip_rounded(t.radii.pill)
+        .fill(t.block);
+
+    if p_frac > 0.0 {
+        track = track.child(
+            el().h_full()
+                .min_w(4.0)
+                .flex_basis_frac(p_frac)
+                .radius(t.radii.pill)
+                .fill(t.primary),
+        );
+    }
+    if d_frac > 0.0 {
+        track = track.child(
+            el().h_full()
+                .min_w(4.0)
+                .flex_basis_frac(d_frac)
+                .radius(t.radii.pill)
+                .fill(t.chart_direct),
+        );
+    }
+    track
+}
+
 /// One stacked bucket entry for [`traffic_stacked_bar_chart`] (`TrafficStatsPage`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrafficStackedBarEntry {

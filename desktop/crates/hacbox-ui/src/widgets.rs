@@ -14,8 +14,8 @@ use std::f32::consts::FRAC_PI_2;
 use std::sync::{LazyLock, Mutex};
 
 use rune::{
-    Color, Cursor, El, IntoPressHandler, Pixels, Spring, SurfaceFit, SvgRasterOptions, Tx, col, el,
-    row, spacer, svg_rgba_with_options, text,
+    Color, Cursor, El, IntoPressHandler, LineCap, LoopSpec, Path, Pixels, Shape, Spring,
+    SurfaceFit, SvgRasterOptions, Tx, canvas, col, el, row, spacer, svg_rgba_with_options, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Dialog, Select,
@@ -1238,6 +1238,43 @@ pub fn prism_segmented_control_glass<S: 'static>(
     )
 }
 
+/// Pure-CPU continuous rotating circular ring spinner matching Electron `QuietLatencySpan`
+/// (Image 1 — `[洛杉矶] Hy2` latency probe indicator).
+///
+/// Renders via Rune's `DirectTurn::Shape` fast path (pure leaf `canvas(Shape)` with no fill,
+/// border, shadow, icon, or `clip_rounded` ancestor) -> **0 offscreen layers, 0 `NeedsGpu`**.
+pub fn prism_ring_spinner(theme: &HacTheme, key: impl Into<String>, size: f32) -> El {
+    let side = size.max(10.0);
+    let half = side * 0.5;
+    let stroke_w = (side * 0.135).clamp(1.75, 2.5);
+    let r = (half - stroke_w).max(2.0);
+    let color = theme.tokens.primary;
+
+    let track_path = Path::arc([half, half], r, 0.0, std::f32::consts::TAU - 0.001);
+    let arc_path = Path::arc([half, half], r, -FRAC_PI_2, -FRAC_PI_2 + 2.1);
+    let track = Shape::new().stroke_path(&track_path, stroke_w, LineCap::Round, color.alpha(0.20));
+    let arc = Shape::new().stroke_path(&arc_path, stroke_w, LineCap::Round, color);
+    let spin = LoopSpec::rotation(0.85).fps(30.0).essential(true);
+
+    el().key(key.into())
+        .role("progressbar")
+        .label("Loading")
+        .size(side, side)
+        .child(
+            canvas(track)
+                .key("track")
+                .size(side, side)
+                .pin(Some(0.0), None, None, Some(0.0)),
+        )
+        .child(
+            canvas(arc)
+                .key("arc")
+                .size(side, side)
+                .pin(Some(0.0), None, None, Some(0.0))
+                .looping(spin),
+        )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SegmentSurface {
     Standard,
@@ -1261,26 +1298,59 @@ fn build_prism_segmented_control<S: 'static>(
     let is_glass = surface == SegmentSurface::Glass;
 
     let thumb_radius = if is_glass { t.radii.pill } else { 12.0 };
-    let thumb_fill = if is_glass {
-        if theme.is_dark() {
-            Color::srgb(0x2C2C30)
-        } else {
-            Color::WHITE
-        }
-    } else {
-        t.card
-    };
-    let thumb_border = if is_glass {
-        if theme.is_dark() {
-            Color::WHITE.alpha(0.14)
-        } else {
-            Color::WHITE.alpha(0.88)
-        }
-    } else {
-        t.card_border
+    let (track_fill, track_border, thumb_fill, thumb_rim) = match (surface, theme.appearance) {
+        (SegmentSurface::Standard, ResolvedAppearance::Light) => (
+            Color::srgb(0x1C1C1E).alpha(0.065),
+            None,
+            Color::WHITE,
+            Some((0.5, Color::srgb(0x0F172A).alpha(0.06))),
+        ),
+        (SegmentSurface::Standard, ResolvedAppearance::Dark) => (
+            Color::WHITE.alpha(0.065),
+            None,
+            Color::srgb(0x36363A),
+            Some((0.5, Color::WHITE.alpha(0.08))),
+        ),
+        (SegmentSurface::Standard, ResolvedAppearance::Oled) => (
+            Color::WHITE.alpha(0.085),
+            None,
+            Color::srgb(0x2C2C30),
+            Some((0.5, Color::WHITE.alpha(0.10))),
+        ),
+        (SegmentSurface::Inset, ResolvedAppearance::Light) => (
+            Color::srgb(0x1C1C1E).alpha(0.085),
+            None,
+            Color::WHITE,
+            Some((0.5, Color::srgb(0x0F172A).alpha(0.06))),
+        ),
+        (SegmentSurface::Inset, ResolvedAppearance::Dark) => (
+            Color::WHITE.alpha(0.085),
+            None,
+            Color::srgb(0x36363A),
+            Some((0.5, Color::WHITE.alpha(0.08))),
+        ),
+        (SegmentSurface::Inset, ResolvedAppearance::Oled) => (
+            Color::WHITE.alpha(0.11),
+            None,
+            Color::srgb(0x2C2C30),
+            Some((0.5, Color::WHITE.alpha(0.10))),
+        ),
+        (SegmentSurface::Glass, ResolvedAppearance::Light) => (
+            Color::WHITE.alpha(0.56),
+            Some((1.0, Color::WHITE.alpha(0.78))),
+            Color::WHITE.alpha(0.94),
+            None,
+        ),
+        (SegmentSurface::Glass, ResolvedAppearance::Dark | ResolvedAppearance::Oled) => (
+            Color::WHITE.alpha(0.09),
+            Some((1.0, Color::WHITE.alpha(0.15))),
+            Color::WHITE.alpha(0.17),
+            Some((0.5, Color::WHITE.alpha(0.16))),
+        ),
     };
 
-    let thumb = el()
+    let slide_spring = Spring::new(0.28, 0.08);
+    let mut thumb = el()
         .key(format!("{key_str}-thumb"))
         .grid_cell(sel)
         .w_full()
@@ -1288,22 +1358,13 @@ fn build_prism_segmented_control<S: 'static>(
         .radius(thumb_radius)
         .continuous_corners()
         .fill(thumb_fill)
-        .border(1.0, thumb_border)
-        .box_shadow(t.shadows.segment_thumb)
-        .motion(Spring::new(0.26, 0.08))
+        .motion(slide_spring)
+        .frame_motion(slide_spring)
         .a11y_hidden();
 
-    let track_fill = match surface {
-        SegmentSurface::Standard => t.block,
-        SegmentSurface::Inset => t.inset,
-        SegmentSurface::Glass => {
-            if theme.is_dark() {
-                Color::WHITE.alpha(0.08)
-            } else {
-                Color::WHITE.alpha(0.58)
-            }
-        }
-    };
+    if let Some((bw, bc)) = thumb_rim {
+        thumb = thumb.border(bw, bc);
+    }
 
     let mut track = row()
         .key(key_str.clone())
@@ -1315,13 +1376,8 @@ fn build_prism_segmented_control<S: 'static>(
         .fill(track_fill)
         .child(thumb);
 
-    if is_glass {
-        let glass_rim = if theme.is_dark() {
-            Color::WHITE.alpha(0.12)
-        } else {
-            Color::WHITE.alpha(0.78)
-        };
-        track = track.border(1.0, glass_rim);
+    if let Some((bw, bc)) = track_border {
+        track = track.border(bw, bc);
     }
 
     if full_width {

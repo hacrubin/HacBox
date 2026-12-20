@@ -499,7 +499,7 @@ fn view_titlebar(
             );
         }
 
-        // 7. Primary Pill: `[⚡ 并发测速]`
+        // 7. Primary Pill: `[⚡ 并发测速]` (1:1 Electron: stays Primary + disabled `测速中…`, NEVER red!)
         let first_runtime_tag = if is_policy_mode && state.is_running() {
             state.runtime_groups.first().map(|g| g.tag.clone())
         } else {
@@ -510,49 +510,41 @@ fn view_titlebar(
         } else {
             !state.testing_profile_ids.is_empty()
         };
-        if is_testing {
-            let testing_count = if first_runtime_tag.is_some() {
-                state.testing_groups.len()
-            } else {
-                state.testing_profile_ids.len()
-            };
-            actions.push(prism_pill_button(
-                theme,
-                "titlebar-proxies-cancel-tests",
-                format!("{} ({})", s.cancel, testing_count),
-                Some(HacGlyph::Stop),
-                PrismButtonVariant::Danger,
-                PrismButtonSize::Sm,
-                false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::CancelUrlTests),
-            ));
+        let test_disabled = if is_testing {
+            true
+        } else if first_runtime_tag.is_some() {
+            false
         } else {
-            let test_disabled = if first_runtime_tag.is_some() {
-                false
-            } else {
-                visible_count == 0
-            };
-            actions.push(prism_pill_button(
-                theme,
-                "titlebar-proxies-test-all",
-                s.test_all,
-                Some(HacGlyph::Bolt),
-                PrismButtonVariant::Primary,
-                PrismButtonSize::Sm,
-                test_disabled,
-                move |st: &mut HacAppState| {
-                    st.close_popover();
-                    if let Some(ref tag) = first_runtime_tag {
-                        st.dispatch(AppCommand::TestPolicyGroup {
-                            group_tag: tag.clone(),
-                            timeout_ms: 5000,
-                        });
-                    } else {
-                        st.dispatch(AppCommand::TestAllNodes(active_group_id));
-                    }
-                },
-            ));
-        }
+            visible_count == 0
+        };
+        actions.push(prism_pill_button(
+            theme,
+            "titlebar-proxies-test-all",
+            if is_testing { s.testing } else { s.test_all },
+            Some(HacGlyph::Bolt),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Sm,
+            test_disabled,
+            move |st: &mut HacAppState| {
+                st.close_popover();
+                if let Some(ref tag) = first_runtime_tag {
+                    st.testing_groups.insert(tag.clone());
+                    st.dispatch(AppCommand::TestPolicyGroup {
+                        group_tag: tag.clone(),
+                        timeout_ms: 5000,
+                    });
+                } else {
+                    let ids: Vec<i64> = st
+                        .profiles
+                        .iter()
+                        .filter(|p| active_group_id <= 0 || p.group_id == active_group_id)
+                        .map(|p| p.id)
+                        .collect();
+                    st.testing_profile_ids.extend(ids);
+                    st.dispatch(AppCommand::TestAllNodes(active_group_id));
+                }
+            },
+        ));
     } else if state.page == NavPage::Profiles {
         let has_subs = state
             .groups
@@ -2081,6 +2073,7 @@ mod tests {
                 ..Default::default()
             },
         ];
+        let synthetic_png_icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         st.app_bundles = vec![
             AppBundleInfo {
                 id: "chrome".into(),
@@ -2089,6 +2082,7 @@ mod tests {
                 installed: true,
                 enabled: true,
                 process_hints: vec!["chrome.exe".into()],
+                detected_paths: vec![r"C:\Program Files\Google\Chrome\Application".into()],
                 ..Default::default()
             },
             AppBundleInfo {
@@ -2098,6 +2092,7 @@ mod tests {
                 installed: true,
                 enabled: true,
                 process_hints: vec!["Code.exe".into()],
+                detected_paths: vec![r"C:\Apps\VSCode".into()],
                 ..Default::default()
             },
             AppBundleInfo {
@@ -2108,7 +2103,13 @@ mod tests {
                 enabled: false,
                 supports_sync: true,
                 sync_active: true,
-                process_hints: vec!["git.exe".into()],
+                sync_target: Some("http://127.0.0.1:7890".into()),
+                process_hints: vec![
+                    "git.exe".into(),
+                    "ssh.exe".into(),
+                    "git-remote-https.exe".into(),
+                ],
+                detected_paths: vec![r"C:\Program Files\Git".into()],
                 ..Default::default()
             },
             AppBundleInfo {
@@ -2118,6 +2119,73 @@ mod tests {
                 installed: true,
                 enabled: true,
                 process_hints: vec!["Telegram.exe".into()],
+                detected_paths: vec![r"C:\Apps\Telegram".into()],
+                ..Default::default()
+            },
+        ];
+        st.installed_apps = vec![
+            hacbox_core_client::InstalledAppInfo {
+                id: "app-chrome".into(),
+                name: "Google Chrome".into(),
+                exec_path: r"C:\Apps\Chrome\chrome.exe".into(),
+                install_dir: r"C:\Apps\Chrome".into(),
+                icon_data: Some(synthetic_png_icon.into()),
+                ..Default::default()
+            },
+            hacbox_core_client::InstalledAppInfo {
+                id: "app-vscode".into(),
+                name: "VS Code".into(),
+                exec_path: r"C:\Apps\VSCode\Code.exe".into(),
+                install_dir: r"C:\Apps\VSCode".into(),
+                icon_data: Some(synthetic_png_icon.into()),
+                ..Default::default()
+            },
+            hacbox_core_client::InstalledAppInfo {
+                id: "app-git".into(),
+                name: "Git".into(),
+                exec_path: r"C:\Program Files\Git\cmd\git.exe".into(),
+                install_dir: r"C:\Program Files\Git".into(),
+                icon_data: Some(synthetic_png_icon.into()),
+                ..Default::default()
+            },
+            hacbox_core_client::InstalledAppInfo {
+                id: "app-tg".into(),
+                name: "Telegram Desktop".into(),
+                exec_path: r"C:\Apps\Telegram\Telegram.exe".into(),
+                install_dir: r"C:\Apps\Telegram".into(),
+                icon_data: Some(synthetic_png_icon.into()),
+                ..Default::default()
+            },
+            hacbox_core_client::InstalledAppInfo {
+                id: "app-discord".into(),
+                name: "Discord".into(),
+                exec_path: r"C:\Apps\Discord\Discord.exe".into(),
+                install_dir: r"C:\Apps\Discord".into(),
+                icon_data: None,
+                ..Default::default()
+            },
+            hacbox_core_client::InstalledAppInfo {
+                id: "app-terminal".into(),
+                name: "Windows Terminal".into(),
+                exec_path: r"C:\Apps\Terminal\wt.exe".into(),
+                install_dir: r"C:\Apps\Terminal".into(),
+                icon_data: Some(synthetic_png_icon.into()),
+                ..Default::default()
+            },
+        ];
+        st.running_processes = vec![
+            hacbox_core_client::RunningProcessInfo {
+                pid: 4120,
+                name: "chrome.exe".into(),
+                exec_path: r"C:\Apps\Chrome\chrome.exe".into(),
+                icon_data: Some(synthetic_png_icon.into()),
+                ..Default::default()
+            },
+            hacbox_core_client::RunningProcessInfo {
+                pid: 8832,
+                name: "Code.exe".into(),
+                exec_path: r"C:\Apps\VSCode\Code.exe".into(),
+                icon_data: Some(synthetic_png_icon.into()),
                 ..Default::default()
             },
         ];
@@ -2255,7 +2323,7 @@ mod tests {
             latest_version: "0.3.1".into(),
             sing_box_version: "1.14.6".into(),
             published_at: "2026-12-20T00:00:00Z".into(),
-            release_notes: "## 更新内容\n- 升级核心至 `sing-box 1.14.6` 并优化内存占用\n- 新增 **纯 CPU 摄像头二维码扫描** 与 `PrismTextField` 全局圆角输入组件".into(),
+            release_notes: "## 更新内容\n- 1. **修复后台异常耗电与发热**：修复后台及息屏运行期间高频保活导致的资源占用问题，确保切换 `sing-box 1.14.6` 内核与规则集时稳定可靠。\n- 2. 新增 **纯 CPU 摄像头二维码扫描** 与 `PrismTextField` 全局圆角表单组件。".into(),
             html_url: "https://github.com/hacrubin/HacBox/releases/tag/v0.3.1".into(),
             ..Default::default()
         });
@@ -2315,6 +2383,9 @@ mod tests {
             Onboarding,
             StartupUpdate,
             StandaloneSettings,
+            ProxiesTesting,
+            WinBridgeHover,
+            WinBridgeInstalled,
         }
 
         let dump_dir = std::env::var_os("HACBOX_DUMP_SHOTS_DIR").map(std::path::PathBuf::from);
@@ -2377,6 +2448,34 @@ mod tests {
                 NavPage::Proxies,
                 None,
                 OverlayShot::ProxiesMoreMenu,
+            ),
+            (
+                "proxies-testing-light.png",
+                false,
+                NavPage::Proxies,
+                None,
+                OverlayShot::ProxiesTesting,
+            ),
+            (
+                "tools-winbridge-hover-light.png",
+                false,
+                NavPage::WinBridge,
+                None,
+                OverlayShot::WinBridgeHover,
+            ),
+            (
+                "tools-winbridge-installed-light.png",
+                false,
+                NavPage::WinBridge,
+                None,
+                OverlayShot::WinBridgeInstalled,
+            ),
+            (
+                "modal-node-editor-light.png",
+                false,
+                NavPage::Proxies,
+                None,
+                OverlayShot::NodeEditor,
             ),
             (
                 "proxies-dark.png",
@@ -2697,6 +2796,16 @@ mod tests {
                 OverlayShot::StartupUpdate => {
                     st.modal = ActiveModal::StartupUpdate;
                 }
+                OverlayShot::ProxiesTesting => {
+                    st.testing_profile_ids.insert(101);
+                    st.testing_profile_ids.insert(107);
+                }
+                OverlayShot::WinBridgeHover => {
+                    st.hovered_bundle_id = Some("git".into());
+                }
+                OverlayShot::WinBridgeInstalled => {
+                    st.app_proxy_tab = 1;
+                }
             }
             let out = dump_dir.as_ref().map(|d| d.join(file));
             let png = capture_shell_png(st, is_dark, size, out.as_deref());
@@ -2872,5 +2981,74 @@ mod tests {
             c,
             AppCommand::SaveSettings { fields, .. } if fields.iter().any(|f| f == "ipv6Mode")
         )));
+    }
+
+    #[test]
+    fn headless_eleven_point_slice_b_gates() {
+        let (tx, rx) = mpsc::channel();
+        let mut st = build_qa_showcase_state();
+        st.bus = CommandBus::new(tx);
+        st.settings.policy_groups_enabled = Some(false);
+        st.navigate(NavPage::Proxies);
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        // Point 1: Clicking `并发测速` keeps `titlebar-proxies-test-all` (never swaps to red cancel)
+        // and synchronously populates `testing_profile_ids` for frame-1 ring spinners.
+        click_key(&mut rt, "titlebar-proxies-test-all");
+        assert!(
+            !rt.state.testing_profile_ids.is_empty(),
+            "clicking Test All must synchronously populate testing_profile_ids"
+        );
+        assert!(
+            rt.find("titlebar-proxies-test-all").is_some(),
+            "Test All button must keep its Primary pill key while testing"
+        );
+        assert!(
+            rt.find("titlebar-proxies-cancel-tests").is_none(),
+            "Test All button must never swap into a red Danger cancel button"
+        );
+
+        // Point 7: Clicking UpdatePage emblem increments bounce generation cleanly with 0 NeedsGpu.
+        rt.update(|s, _| s.navigate(NavPage::Updates));
+        rt.frame(1.0 / 60.0);
+        let gen0 = rt.state.updates_emblem_bounce_gen;
+        click_key(&mut rt, "hacbox-emblem-hero-btn");
+        assert_eq!(rt.state.updates_emblem_bounce_gen, gen0 + 1);
+        assert!(
+            rt.capture_subtree_pixels("kit-root").is_ok(),
+            "UpdatePage with animated squircles + rune::rich notes must stay CpuFirst::Only"
+        );
+
+        // Point 8: TrafficStats collapsed rank rows expand/collapse on click cleanly with 0 NeedsGpu.
+        rt.update(|s, _| s.navigate(NavPage::TrafficStats));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tools.traffic_expanded_key.is_none());
+        click_key(&mut rt, "traffic-rank-row-0");
+        assert!(rt.state.tools.traffic_expanded_key.is_some());
+        click_key(&mut rt, "traffic-rank-row-0");
+        assert!(rt.state.tools.traffic_expanded_key.is_none());
+
+        // Point 10: NodeEditor modal with unified prism_modal_form_group stays CpuFirst::Only.
+        rt.update(|s, _| {
+            s.open_node_editor(NodeEditorDraft {
+                group_id: 1,
+                name: "HK-01 · IEPL".into(),
+                protocol: "VLESS".into(),
+                server: "hk.example.com".into(),
+                server_port: "443".into(),
+                ..Default::default()
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("modal-node-editor-body-scroll").is_some());
+        assert!(rt.capture_subtree_pixels("kit-root").is_ok());
+
+        let cmds = drain_commands(&rx);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::TestAllNodes(_)))
+        );
     }
 }

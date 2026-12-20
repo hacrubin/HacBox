@@ -14,16 +14,16 @@ use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PaletteId, PrismButtonSize, PrismButtonVariant,
     PrismSettingRowSpec, ResolvedLocale, SegmentOption, StatusTone, ThemeAppearance, ToastTone,
     UiStrings, color_swatch_button, format_bytes, format_speed, format_timestamp_datetime,
-    hac_icon, hacbox_art_wordmark, hacbox_emblem_hero, hairline_divider, hairline_divider_inset,
-    inline_alert_banner, prism_card, prism_embedded_header, prism_group_label, prism_grouped_card,
-    prism_inset_subcard_rows, prism_pill_button, prism_segmented_control,
-    prism_segmented_control_glass, prism_segmented_control_inset, prism_setting_row,
-    prism_setting_row_static, prism_sticky_page, prism_switch_row, prism_switch_row_detached,
-    prism_top_icon_button, prism_top_scroll_fade, progress_bar, status_badge,
-    theme_mode_preview_tile, updates_atmospheric_backdrop,
+    hac_icon, hacbox_art_wordmark, hacbox_emblem_hero_interactive, hairline_divider,
+    hairline_divider_inset, inline_alert_banner, prism_card, prism_embedded_header,
+    prism_group_label, prism_grouped_card, prism_inset_subcard_rows, prism_pill_button,
+    prism_segmented_control, prism_segmented_control_glass, prism_segmented_control_inset,
+    prism_setting_row, prism_setting_row_static, prism_sticky_page, prism_switch_row,
+    prism_switch_row_detached, prism_top_icon_button, prism_top_scroll_fade, progress_bar,
+    status_badge, theme_mode_preview_tile, updates_atmospheric_backdrop,
 };
 use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase};
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cx, El, ScrollSpec, Shadow, Span, Tx, col, el, rich, row, text};
 
 use crate::app_state::{
     ControllerEditorDraft, ControllerEditorKind, HacAppState, NavPage, SettingsTextEditorDraft,
@@ -1505,11 +1505,12 @@ pub fn view_settings(
     }
 }
 
-/// Renders inline Markdown spans (`code` pill chips + **bold** emphasis) matching Electron
-/// `UpdatePage.tsx`'s `ReleaseNotesMarkdown`.
+/// Renders inline Markdown spans (`code` mono pills + **bold** emphasis) in a single native
+/// wrapping `rune::rich` paragraph so numbered/bulleted clauses never split or overflow the card.
 fn render_markdown_inline_line(theme: &HacTheme, raw: &str, base_color: Color) -> El {
     let t = &theme.tokens;
-    let mut items: Vec<El> = Vec::new();
+    let mut plain = String::with_capacity(raw.len());
+    let mut spans: Vec<Span> = Vec::new();
     let mut rest = raw;
 
     while !rest.is_empty() {
@@ -1518,83 +1519,51 @@ fn render_markdown_inline_line(theme: &HacTheme, raw: &str, base_color: Color) -
         if let Some(ci) = next_code
             && next_bold.is_none_or(|b| ci < b)
         {
-            if ci > 0 {
-                items.push(
-                    text(rest[..ci].to_owned())
-                        .font(theme.ty.caption)
-                        .color(base_color),
-                );
-            }
+            plain.push_str(&rest[..ci]);
             let after = &rest[ci + 1..];
             if let Some(end) = after.find('`') {
-                let code_str = &after[..end];
-                if !code_str.is_empty() {
-                    items.push(
-                        el().px(6.0).py(1.5).radius(6.0).fill(t.block).child(
-                            text(code_str.to_owned())
-                                .font(theme.ty.mono_sm)
-                                .color(t.primary)
-                                .single_line(),
-                        ),
+                let start_b = plain.len();
+                plain.push_str(&after[..end]);
+                let end_b = plain.len();
+                if end_b > start_b {
+                    spans.push(
+                        Span::new(start_b, end_b)
+                            .mono()
+                            .color(t.primary)
+                            .bg(t.primary_soft, 3.5),
                     );
                 }
                 rest = &after[end + 1..];
             } else {
-                items.push(
-                    text(rest[ci..].to_owned())
-                        .font(theme.ty.caption)
-                        .color(base_color),
-                );
+                plain.push_str(&rest[ci..]);
                 break;
             }
         } else if let Some(bi) = next_bold {
-            if bi > 0 {
-                items.push(
-                    text(rest[..bi].to_owned())
-                        .font(theme.ty.caption)
-                        .color(base_color),
-                );
-            }
+            plain.push_str(&rest[..bi]);
             let after = &rest[bi + 2..];
             if let Some(end) = after.find("**") {
-                let bold_str = &after[..end];
-                if !bold_str.is_empty() {
-                    items.push(
-                        text(bold_str.to_owned())
-                            .font(theme.ty.caption_medium)
-                            .color(t.text),
-                    );
+                let start_b = plain.len();
+                plain.push_str(&after[..end]);
+                let end_b = plain.len();
+                if end_b > start_b {
+                    spans.push(Span::new(start_b, end_b).bold().color(t.text));
                 }
                 rest = &after[end + 2..];
             } else {
-                items.push(
-                    text(rest[bi..].to_owned())
-                        .font(theme.ty.caption)
-                        .color(base_color),
-                );
+                plain.push_str(&rest[bi..]);
                 break;
             }
         } else {
-            items.push(
-                text(rest.to_owned())
-                    .font(theme.ty.caption)
-                    .color(base_color)
-                    .wrap(),
-            );
+            plain.push_str(rest);
             break;
         }
     }
 
-    if items.len() == 1 {
-        items.into_iter().next().unwrap()
-    } else {
-        row()
-            .w_full()
-            .center_y()
-            .flex_wrap()
-            .gap(4.0)
-            .children(items)
-    }
+    rich(plain, spans)
+        .font(theme.ty.caption)
+        .color(base_color)
+        .w_full()
+        .min_w(0.0)
 }
 
 /// Renders lightweight formatted Markdown release notes (headings, primary bullet dots,
@@ -1660,29 +1629,48 @@ fn render_markdown_release_notes(theme: &HacTheme, raw: &str) -> El {
     lines_col
 }
 
-/// Frosted elevated glass card used over the Updates atmospheric backdrop (1:1 Electron Image 3).
+/// Frosted elevated glass card used over the Updates atmospheric backdrop (1:1 Electron Image 3 & 8).
 fn updates_frosted_card(theme: &HacTheme, children: Vec<El>) -> El {
-    let t = &theme.tokens;
     let is_dark = theme.is_dark();
     let fill = if is_dark {
         Color::srgb(0x1C1C20).alpha(0.78)
     } else {
-        Color::WHITE.alpha(0.76)
+        Color::WHITE.alpha(0.78)
     };
     let rim = if is_dark {
-        Color::WHITE.alpha(0.10)
+        Color::WHITE.alpha(0.11)
     } else {
-        Color::WHITE.alpha(0.86)
+        Color::WHITE.alpha(0.88)
+    };
+    let elevation = if is_dark {
+        Shadow {
+            x: 0.0,
+            y: 14.0,
+            blur: 34.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(0.34),
+            inset: false,
+        }
+    } else {
+        Shadow {
+            x: 0.0,
+            y: 10.0,
+            blur: 28.0,
+            spread: 0.0,
+            color: Color::srgb(0x0F172A).alpha(0.055),
+            inset: false,
+        }
     };
     col()
         .w_full()
+        .min_w(0.0)
         .padding(20.0)
         .gap(14.0)
         .radius(26.0)
         .continuous_corners()
         .fill(fill)
         .border(1.0, rim)
-        .box_shadow(t.shadows.popover_ambient)
+        .box_shadow(elevation)
         .children(children)
 }
 
@@ -1745,6 +1733,7 @@ pub fn view_updates(
             true,
             checking || downloading || verifying || installing,
             |st: &mut HacAppState| {
+                st.updates_emblem_bounce_gen = st.updates_emblem_bounce_gen.wrapping_add(1);
                 st.dispatch(AppCommand::CheckUpdates {
                     silent: false,
                     trigger: AutoCheckTrigger::Foreground,
@@ -1954,7 +1943,14 @@ pub fn view_updates(
             .gap(12.0)
             .pt(14.0)
             .pb(6.0)
-            .child(hacbox_emblem_hero(theme, 124.0))
+            .child(hacbox_emblem_hero_interactive(
+                theme,
+                124.0,
+                state.updates_emblem_bounce_gen,
+                |st: &mut HacAppState| {
+                    st.updates_emblem_bounce_gen = st.updates_emblem_bounce_gen.wrapping_add(1);
+                },
+            ))
             .child(hacbox_art_wordmark(
                 theme,
                 &major_minor,
@@ -2109,6 +2105,7 @@ pub fn view_updates(
                 PrismButtonSize::Lg,
                 checking || verifying || installing,
                 |st: &mut HacAppState| {
+                    st.updates_emblem_bounce_gen = st.updates_emblem_bounce_gen.wrapping_add(1);
                     st.dispatch(AppCommand::CheckUpdates {
                         silent: false,
                         trigger: AutoCheckTrigger::Foreground,
@@ -2166,6 +2163,28 @@ pub fn view_updates(
         if let Some(rel) = &upd.release
             && !rel.release_notes.trim().is_empty()
         {
+            let ver_pill_fill = if theme.is_dark() {
+                Color::WHITE.alpha(0.09)
+            } else {
+                Color::WHITE.alpha(0.68)
+            };
+            let ver_pill_rim = if theme.is_dark() {
+                Color::WHITE.alpha(0.14)
+            } else {
+                Color::WHITE.alpha(0.88)
+            };
+            let ver_pill = el()
+                .px(10.0)
+                .py(3.0)
+                .radius(t.radii.pill)
+                .fill(ver_pill_fill)
+                .border(1.0, ver_pill_rim)
+                .child(
+                    text(format!("v{}", rel.latest_version))
+                        .font(theme.ty.mono_sm)
+                        .color(t.text_muted)
+                        .single_line(),
+                );
             col_inner = col_inner.child(
                 updates_frosted_card(
                     theme,
@@ -2174,16 +2193,13 @@ pub fn view_updates(
                             .w_full()
                             .center_y()
                             .justify_between()
+                            .gap(8.0)
                             .child(
                                 text(s.startup_update_notes_label)
                                     .font(theme.ty.card_title)
                                     .color(t.text),
                             )
-                            .child(
-                                text(format!("v{}", rel.latest_version))
-                                    .font(theme.ty.mono_sm)
-                                    .color(t.text_muted),
-                            ),
+                            .child(ver_pill),
                         hairline_divider(theme),
                         render_markdown_release_notes(theme, &rel.release_notes),
                     ],
@@ -2213,18 +2229,19 @@ pub fn view_updates(
         .px(20.0)
         .pt(14.0)
         .gap(12.0)
-        .child(top_hdr)
-        .child(tabs_bar)
+        .child(el().w_full().shrink_by(0.0).child(top_hdr))
+        .child(el().w_full().shrink_by(0.0).child(tabs_bar))
         .child(
             col()
                 .key("updates-body-scroll")
                 .w_full()
+                .h(0.0)
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .scroll_fade(prism_top_scroll_fade())
-                .child(col().w_full().pb(28.0).child(tab_body)),
+                .child(col().w_full().pt(4.0).pb(28.0).child(tab_body)),
         );
 
     col()
