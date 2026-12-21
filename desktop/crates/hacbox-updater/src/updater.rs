@@ -1236,12 +1236,25 @@ fn partial_path_for(updates_dir: &Path, version: &str) -> PathBuf {
     updates_dir.join(format!("pending-{safe}.part"))
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastApplyResult {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    target_version: String,
+    #[serde(default)]
+    error: String,
+}
+
 fn cleanup_update_files_in(updates_dir: &Path, keep: Option<&Path>) {
     let Ok(entries) = fs::read_dir(updates_dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name() == "state.json" {
+        let name = entry.file_name();
+        // Preserve persisted state and update forensic logs/results across restarts & manual upgrades.
+        if name == "state.json" || name == "apply-update.log" || name == "last-apply-result.json" {
             continue;
         }
         let path = entry.path();
@@ -1284,6 +1297,7 @@ fn load_persisted_state(
         merged.downloaded_bytes = 0;
         merged.total_bytes = 0;
         merged.target_version.clear();
+        merged.error = None;
     } else if merged.phase == DesktopUpdatePhase::Ready
         && (merged.ready_file_path.is_empty() || !Path::new(&merged.ready_file_path).exists())
     {
@@ -1306,7 +1320,9 @@ fn load_persisted_state(
                 .unwrap_or("latest")
         };
         let part = partial_path_for(updates_dir, ver);
-        if part.exists() {
+        if !merged.ready_file_path.is_empty() && Path::new(&merged.ready_file_path).exists() {
+            merged.phase = DesktopUpdatePhase::Ready;
+        } else if part.exists() {
             merged.phase = DesktopUpdatePhase::Paused;
             merged.downloaded_bytes = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         } else {
@@ -1314,6 +1330,25 @@ fn load_persisted_state(
             merged.downloaded_bytes = 0;
         }
     }
+
+    // Surface any failed native update handoff recorded by `hacbox-updater.exe` so the user
+    // immediately sees why the restart rolled back instead of silently landing on the old version.
+    let result_path = updates_dir.join("last-apply-result.json");
+    if let Ok(raw_res) = fs::read_to_string(&result_path)
+        && let Ok(res) = serde_json::from_str::<LastApplyResult>(&raw_res)
+        && !res.ok
+        && !res.error.trim().is_empty()
+    {
+        let still_behind = res.target_version.trim().is_empty()
+            || compare_semver(&res.target_version, current_version) == std::cmp::Ordering::Greater;
+        if still_behind {
+            merged.error = Some(format!(
+                "上次原地更新失败并已回滚：{}（可查看 updates/apply-update.log）",
+                res.error.trim()
+            ));
+        }
+    }
+
     merged.has_update = merged.release.as_ref().is_some_and(|r| {
         compare_semver(&r.latest_version, current_version) == std::cmp::Ordering::Greater
     });
@@ -2283,6 +2318,76 @@ mod tests {
         assert_eq!(dl_state.phase, DesktopUpdatePhase::Ready);
         let _ = chk_thread.join().unwrap();
         assert_eq!(u.get_state().phase, DesktopUpdatePhase::Ready);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_preserves_forensic_logs_and_load_surfaces_failed_apply_result() {
+        let dir = temp_dir("apply-forensics");
+        let updates_dir = dir.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+
+        let pkg = updates_dir.join("HacBox-0.3.9-win-x64.zip");
+        fs::write(&pkg, b"verified-zip").unwrap();
+        let stale_zip = updates_dir.join("HacBox-0.3.1-win-x64.zip");
+        fs::write(&stale_zip, b"stale").unwrap();
+        let log_file = updates_dir.join("apply-update.log");
+        fs::write(&log_file, "[2026-12-21] apply started\n").unwrap();
+        let result_file = updates_dir.join("last-apply-result.json");
+        fs::write(
+            &result_file,
+            serde_json::to_vec(&json!({
+                "ok": false,
+                "targetVersion": "0.3.9",
+                "error": "mirror failed: file locked by hacbox-core.exe",
+                "rolledBack": true,
+                "timestamp": "2026-12-21T12:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // cleanup_update_files_in must remove stale archives while preserving logs & result JSON.
+        cleanup_update_files_in(&updates_dir, Some(&pkg));
+        assert!(pkg.exists());
+        assert!(!stale_zip.exists());
+        assert!(log_file.exists(), "apply-update.log must be preserved");
+        assert!(
+            result_file.exists(),
+            "last-apply-result.json must be preserved"
+        );
+
+        // Persisting Ready state + creating DesktopUpdater must surface the failed apply error.
+        let persisted = DesktopUpdateState {
+            phase: DesktopUpdatePhase::Ready,
+            target_version: "0.3.9".into(),
+            ready_file_path: pkg.to_string_lossy().into_owned(),
+            downloaded_bytes: 12,
+            total_bytes: 12,
+            sha256_verified: Some(true),
+            checked_at_ms: 1_700_000_000_000,
+            ..Default::default()
+        };
+        fs::write(
+            updates_dir.join("state.json"),
+            serde_json::to_vec_pretty(&persisted).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = base_cfg(
+            &dir,
+            DesktopTarget::Win32X64,
+            None,
+            "http://127.0.0.1:1".into(),
+        );
+        let updater = DesktopUpdater::new(cfg);
+        let st = updater.get_state();
+        assert_eq!(st.phase, DesktopUpdatePhase::Ready);
+        let err = st
+            .error
+            .as_deref()
+            .expect("failed last-apply-result.json must surface error on restart");
+        assert!(err.contains("hacbox-core.exe") && err.contains("apply-update.log"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

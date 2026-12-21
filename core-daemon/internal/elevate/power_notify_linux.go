@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	logindBusName    = "org.freedesktop.login1"
-	logindObjectPath = dbus.ObjectPath("/org/freedesktop/login1")
+	logindBusName      = "org.freedesktop.login1"
+	logindObjectPath   = dbus.ObjectPath("/org/freedesktop/login1")
 	logindManagerIface = "org.freedesktop.login1.Manager"
 
 	linuxPowerQueueCap        = 16

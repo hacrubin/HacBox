@@ -13,13 +13,13 @@ use std::cell::Cell;
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, DashboardStyleKind, HacGlyph, HacTheme, ModalSheetSpec, PrismButtonSize,
-    PrismButtonVariant, ResolvedLocale, UiStrings, dashboard_style_card, hac_icon,
+    PrismButtonVariant, ResolvedLocale, UiStrings, dashboard_style_card, hac_icon, hacbox_app_icon,
     inline_alert_banner, modal_sheet, prism_modal_scroll_fade_for, prism_pill_button,
     tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text};
 
-use crate::app_state::{ActiveModal, DashboardStyle, HacAppState, NavPage, OnboardingPreset};
+use crate::app_state::{ActiveModal, DashboardStyle, HacAppState, OnboardingPreset};
 use crate::commands::AppCommand;
 
 thread_local! {
@@ -39,6 +39,10 @@ impl Drop for ModalGpuScope {
     fn drop(&mut self) {
         MODAL_IS_GPU.with(|cell| cell.set(self.0));
     }
+}
+
+pub(super) fn modal_is_gpu() -> bool {
+    MODAL_IS_GPU.with(Cell::get)
 }
 
 /// Shared modal sheet builder ensuring inner `prism_select` / popover layers pushed before
@@ -204,6 +208,12 @@ pub fn view_active_modal(
                 s,
                 &mut modal_layer,
             );
+        }
+        ActiveModal::DataDirEditor => {
+            settings_tools_modals::view_data_dir_editor_modal(state, theme, s, &mut modal_layer);
+        }
+        ActiveModal::LocalProxyDialog => {
+            settings_tools_modals::view_local_proxy_modal(state, theme, s, &mut modal_layer);
         }
         ActiveModal::TailscalePeerDetail(stable_id) => {
             settings_tools_modals::view_tailscale_peer_detail_modal(
@@ -711,14 +721,7 @@ fn view_startup_update_modal(
         .items_center()
         .gap(10.0)
         .pt(4.0)
-        .child(
-            el().size(48.0, 48.0)
-                .radius(15.0)
-                .continuous_corners()
-                .fill(t.primary_soft)
-                .center()
-                .child(hac_icon(HacGlyph::Update, 24.0, t.primary, true)),
-        )
+        .child(hacbox_app_icon(theme, 52.0))
         .child(
             row()
                 .center_y()
@@ -771,7 +774,7 @@ fn view_startup_update_modal(
         false,
         |st: &mut HacAppState| {
             st.close_modal();
-            st.navigate(NavPage::Updates);
+            st.open_updates_tab(crate::app_state::UpdateTab::App);
             st.dispatch(AppCommand::DownloadUpdate);
         },
     )

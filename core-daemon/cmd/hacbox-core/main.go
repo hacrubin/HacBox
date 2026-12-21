@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -34,13 +35,34 @@ func nativePowerSource() string {
 	return "os-powernotify"
 }
 
-func defaultDataDir() string {
+func baseConfigDataDir() string {
 	cfgDir, err := os.UserConfigDir()
 	if err != nil || cfgDir == "" {
 		home, _ := os.UserHomeDir()
 		return filepath.Join(home, ".hacbox")
 	}
 	return filepath.Join(cfgDir, "HacBox")
+}
+
+func defaultDataDir() string {
+	base := baseConfigDataDir()
+	// Honor optional custom data directory bootstrap pointer (`data-dir.json`) when no explicit
+	// `--data-dir` CLI flag was supplied.
+	raw, err := os.ReadFile(filepath.Join(base, "data-dir.json"))
+	if err == nil {
+		var ptr struct {
+			DataDir string `json:"dataDir"`
+		}
+		if json.Unmarshal(raw, &ptr) == nil {
+			custom := strings.TrimSpace(ptr.DataDir)
+			if custom != "" && filepath.IsAbs(custom) {
+				if err := os.MkdirAll(custom, 0o755); err == nil {
+					return filepath.Clean(custom)
+				}
+			}
+		}
+	}
+	return base
 }
 
 func defaultRulesetDir() string {

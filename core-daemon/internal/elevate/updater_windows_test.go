@@ -166,3 +166,87 @@ func TestRollbackPreservesBackupWhenRestoreFails(t *testing.T) {
 		t.Fatalf("expected backup preserved after failed rollback, got %q err=%v", string(saved), readErr)
 	}
 }
+
+func TestApplyWindowsUpdateWritesStructuredResultOnSuccessAndFailure(t *testing.T) {
+	// 1. Success writes ok=true result JSON.
+	src := t.TempDir()
+	dst := t.TempDir()
+	_ = os.WriteFile(filepath.Join(src, "HacBox.exe"), []byte("exe-v2"), 0o644)
+	_ = os.WriteFile(filepath.Join(dst, "HacBox.exe"), []byte("exe-v1"), 0o644)
+
+	resultPath := filepath.Join(t.TempDir(), "last-apply-result.json")
+	planPath := filepath.Join(t.TempDir(), "plan-ok.json")
+	plan := WindowsUpdatePlan{
+		SourceDir:     src,
+		InstallDir:    dst,
+		TargetVersion: "0.3.1",
+		ResultPath:    resultPath,
+		KeepSource:    true,
+	}
+	raw, _ := json.Marshal(plan)
+	_ = os.WriteFile(planPath, raw, 0o644)
+	if err := ApplyWindowsUpdate(planPath, false); err != nil {
+		t.Fatalf("ApplyWindowsUpdate success path failed: %v", err)
+	}
+	resBytes, err := os.ReadFile(resultPath)
+	if err != nil {
+		t.Fatalf("expected result file written: %v", err)
+	}
+	var okRes UpdateApplyResult
+	if err := json.Unmarshal(resBytes, &okRes); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if !okRes.OK || okRes.TargetVersion != "0.3.1" || okRes.Error != "" {
+		t.Fatalf("unexpected success result: %+v", okRes)
+	}
+
+	// 2. Failure (file colliding with directory) writes ok=false + rolledBack=true + error reason.
+	failSrc := t.TempDir()
+	failDst := t.TempDir()
+	_ = os.WriteFile(filepath.Join(failDst, "HacBox.exe"), []byte("exe-v1"), 0o644)
+	_ = os.MkdirAll(filepath.Join(failDst, "Z_dir"), 0o755)
+	_ = os.WriteFile(filepath.Join(failSrc, "HacBox.exe"), []byte("exe-v2"), 0o644)
+	_ = os.WriteFile(filepath.Join(failSrc, "Z_dir"), []byte("collide"), 0o644)
+
+	failResultPath := filepath.Join(t.TempDir(), "last-apply-fail.json")
+	failPlanPath := filepath.Join(t.TempDir(), "plan-fail.json")
+	failPlan := WindowsUpdatePlan{
+		SourceDir:     failSrc,
+		InstallDir:    failDst,
+		TargetVersion: "0.3.2",
+		ResultPath:    failResultPath,
+		KeepSource:    true,
+	}
+	rawFail, _ := json.Marshal(failPlan)
+	_ = os.WriteFile(failPlanPath, rawFail, 0o644)
+	if err := ApplyWindowsUpdate(failPlanPath, false); err == nil {
+		t.Fatal("expected ApplyWindowsUpdate to fail on file/dir collision")
+	}
+	failBytes, err := os.ReadFile(failResultPath)
+	if err != nil {
+		t.Fatalf("expected failure result file written: %v", err)
+	}
+	var failRes UpdateApplyResult
+	if err := json.Unmarshal(failBytes, &failRes); err != nil {
+		t.Fatalf("unmarshal failure result: %v", err)
+	}
+	if failRes.OK || failRes.Error == "" || failRes.TimestampMs <= 0 {
+		t.Fatalf("unexpected failure result: %+v", failRes)
+	}
+}
+
+func TestReplaceFileViaRenameReplacesExisting(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.bin")
+	dst := filepath.Join(dir, "dst.bin")
+	_ = os.WriteFile(src, []byte("new-binary-payload"), 0o644)
+	_ = os.WriteFile(dst, []byte("old-binary-payload"), 0o644)
+
+	if err := replaceFileViaRename(src, dst); err != nil {
+		t.Fatalf("replaceFileViaRename failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "new-binary-payload" {
+		t.Fatalf("expected replaced content, got %q err=%v", string(got), err)
+	}
+}

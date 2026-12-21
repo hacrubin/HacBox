@@ -20,9 +20,14 @@ pub fn view_active_page(
     layer: &mut Vec<El>,
     stage_width: f32,
 ) -> El {
-    // Standalone Settings (pushed from Dashboard gear) renders full-stage outside the Tools Split.
-    if state.page == NavPage::Settings && state.settings_standalone {
-        return tool_pages::view_settings(state, theme, s, cx, layer);
+    // Standalone subpages pushed from Dashboard (Settings / Traffic / Connections / Transparent
+    // Proxy / TUN Per-App / Updates) render full-stage with a TitleBar `←` Back button and ZERO
+    // Tools Master Rail (1:1 Electron `App.tsx` `subPage` semantics).
+    if state.is_standalone_subpage() {
+        if state.page == NavPage::Settings {
+            return tool_pages::view_settings(state, theme, s, cx, layer);
+        }
+        return tool_pages::view_standalone_tool_page(state, theme, s, cx, layer);
     }
     if state.page.is_tool_hub_member() {
         return tool_pages::view_tools_workspace(state, theme, s, cx, layer, stage_width);

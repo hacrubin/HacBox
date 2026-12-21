@@ -12,13 +12,13 @@ import (
 )
 
 const (
-	winIfOperStatusUp        uint32 = 1
-	winIfTypeLoopback        uint32 = 24
-	winIfTypePropVirtual     uint32 = 53
-	winIfMaxStringSize              = 256
-	winIfMaxPhysAddrLen             = 32
-	winScopeLevelCount              = 16
-	winAnySize                      = 1
+	winIfOperStatusUp    uint32 = 1
+	winIfTypeLoopback    uint32 = 24
+	winIfTypePropVirtual uint32 = 53
+	winIfMaxStringSize          = 256
+	winIfMaxPhysAddrLen         = 32
+	winScopeLevelCount          = 16
+	winAnySize                  = 1
 )
 
 var (

@@ -382,8 +382,10 @@ fn build_scope_control_card(
                 } else {
                     (s.bridge_auth_linux, s.priv_install_linux)
                 }
+            } else if state.privilege.service_installed {
+                (s.priv_mismatch_win, s.priv_update_win)
             } else {
-                (s.priv_need_win, s.priv_install_win)
+                (s.bridge_need_win, s.priv_install_win)
             };
             children.push(el().key("wb-alert-priv").w_full().px(16.0).pb(14.0).child(
                 inline_alert_banner(
@@ -522,6 +524,9 @@ fn build_scope_control_card(
 
     if !state.privilege.tun_ready {
         let (priv_desc, install_label) = match state.platform {
+            PlatformKind::Windows if state.privilege.service_installed => {
+                (s.priv_mismatch_win, s.priv_update_win)
+            }
             PlatformKind::Windows => (s.priv_need_win, s.priv_install_win),
             PlatformKind::Linux => (s.priv_need_linux, s.priv_install_linux),
             PlatformKind::MacOS => (s.priv_need_mac, s.priv_install_mac),
@@ -1899,8 +1904,8 @@ pub fn view_app_proxy(
 
     let vp_w = cx.window_width();
     let detail_w = state.detail_pane_width(vp_w);
-    let is_narrow_pushed =
-        state.stage_width(vp_w) < PRISM_TOOLS_SPLIT_BREAKPOINT && state.tools_narrow_pushed;
+    let is_narrow_pushed = state.is_standalone_subpage()
+        || (state.stage_width(vp_w) < PRISM_TOOLS_SPLIT_BREAKPOINT && state.tools_narrow_pushed);
 
     let header = if is_narrow_pushed {
         row()

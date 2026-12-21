@@ -11,7 +11,7 @@ use std::sync::{LazyLock, Mutex};
 
 use rune::tok::type_;
 use rune::{
-    Align, Beat, Color, Cursor, Easing, El, IntoPressHandler, LoopSpec, Pixels, Sequence,
+    Align, Beat, Color, Cursor, Easing, El, Gradient, IntoPressHandler, LoopSpec, Pixels, Sequence,
     SurfaceFit, SvgRasterOptions, TextStyle, col, el, row, svg_rgba_with_options, text,
 };
 
@@ -2477,38 +2477,69 @@ const B3_FLOAT_BEATS: &[Beat] = &[
 
 const EMBLEM_IDLE_BEATS: &[Beat] = &[
     Beat::new(0.0).translate(0.0, 0.0),
-    Beat::new(2.0)
-        .translate(0.0, -3.5)
+    Beat::new(2.4)
+        .translate(0.0, -3.0)
         .easing(Easing::EASE_IN_OUT),
-    Beat::new(4.0)
+    Beat::new(4.8)
         .translate(0.0, 0.0)
         .easing(Easing::EASE_IN_OUT),
 ];
 
-const EMBLEM_Q_BACK_BEATS: &[Beat] = &[
-    Beat::new(0.0).translate(0.0, 0.0),
-    Beat::new(0.14)
-        .translate(-7.0, -7.0)
+const EMBLEM_HALO_PULSE_BEATS: &[Beat] = &[
+    Beat::new(0.0).scale(1.0).opacity(1.0),
+    Beat::new(0.16)
+        .scale(1.10)
+        .opacity(0.92)
         .easing(Easing::EASE_OUT),
-    Beat::new(0.30)
-        .translate(3.0, 3.0)
+    Beat::new(0.38)
+        .scale(0.97)
+        .opacity(1.0)
         .easing(Easing::EASE_IN_OUT),
-    Beat::new(0.44)
-        .translate(-1.5, -1.5)
+    Beat::new(0.58)
+        .scale(1.0)
+        .opacity(1.0)
+        .easing(Easing::EASE_OUT),
+];
+
+// Pure translate + scale spring beats (zero `.rotate(...)` so CPU mode stays strictly 0 NeedsGpu).
+const EMBLEM_Q_BACK_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0).scale(1.0),
+    Beat::new(0.15)
+        .translate(6.0, -6.0)
+        .scale(1.055)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.32)
+        .translate(-2.2, 2.2)
+        .scale(0.98)
         .easing(Easing::EASE_IN_OUT),
-    Beat::new(0.56).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+    Beat::new(0.46)
+        .translate(1.0, -1.0)
+        .scale(1.01)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.60)
+        .translate(0.0, 0.0)
+        .scale(1.0)
+        .easing(Easing::EASE_OUT),
 ];
 
 const EMBLEM_Q_FRONT_BEATS: &[Beat] = &[
-    Beat::new(0.0).translate(0.0, 0.0),
-    Beat::new(0.14).translate(7.0, 7.0).easing(Easing::EASE_OUT),
-    Beat::new(0.30)
-        .translate(-3.0, -3.0)
+    Beat::new(0.0).translate(0.0, 0.0).scale(1.0),
+    Beat::new(0.15)
+        .translate(-6.0, 6.0)
+        .scale(0.955)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.32)
+        .translate(2.4, -2.4)
+        .scale(1.024)
         .easing(Easing::EASE_IN_OUT),
-    Beat::new(0.44)
-        .translate(1.5, 1.5)
+    Beat::new(0.46)
+        .translate(-1.0, 1.0)
+        .scale(0.992)
         .easing(Easing::EASE_IN_OUT),
-    Beat::new(0.56).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+    Beat::new(0.60)
+        .translate(0.0, 0.0)
+        .scale(1.0)
+        .easing(Easing::EASE_OUT),
 ];
 
 fn raster_svg_pixels(svg: &str, max_dim: u32) -> Option<Pixels> {
@@ -2517,86 +2548,102 @@ fn raster_svg_pixels(svg: &str, max_dim: u32) -> Option<Pixels> {
         .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plush_squircle_svg(
+fn optical_aura_orb_svg(
     box_dim: u32,
-    rect_side: f32,
-    rx: f32,
-    angle_deg: f32,
-    tl_rgb: (u8, u8, u8),
-    tl_a: f32,
-    br_rgb: (u8, u8, u8),
-    br_a: f32,
-    rim_a: f32,
+    core_rgb: (u8, u8, u8),
+    core_a: f32,
+    mid_rgb: (u8, u8, u8),
+    mid_a: f32,
 ) -> String {
     let cx = box_dim as f32 * 0.5;
-    let offset = (box_dim as f32 - rect_side) * 0.5;
-    let inner = rect_side - 1.5;
+    let r = cx * 0.96;
     format!(
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{box_dim}" height="{box_dim}" viewBox="0 0 {box_dim} {box_dim}" fill="none">"#,
             r#"<defs>"#,
-            r#"<linearGradient id="b" x1="0" y1="0" x2="{rect_side:.1}" y2="{rect_side:.1}" gradientUnits="userSpaceOnUse">"#,
-            r#"<stop offset="0%" stop-color="rgb({tlr},{tlg},{tlb})" stop-opacity="{tl_a:.3}"/>"#,
-            r#"<stop offset="100%" stop-color="rgb({brr},{brg},{brb})" stop-opacity="{br_a:.3}"/>"#,
-            r#"</linearGradient>"#,
-            r#"<linearGradient id="g" x1="0" y1="0" x2="{rect_side:.1}" y2="{rect_side:.1}" gradientUnits="userSpaceOnUse">"#,
-            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{gloss:.3}"/>"##,
-            r##"<stop offset="42%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
-            r#"</linearGradient>"#,
-            r#"<linearGradient id="r" x1="0" y1="0" x2="{rect_side:.1}" y2="{rect_side:.1}" gradientUnits="userSpaceOnUse">"#,
-            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{rim_a:.3}"/>"##,
-            r##"<stop offset="48%" stop-color="#FFFFFF" stop-opacity="{rim_mid:.3}"/>"##,
-            r##"<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
-            r#"</linearGradient>"#,
+            r#"<radialGradient id="orb" cx="50%" cy="50%" r="50%">"#,
+            r#"<stop offset="0%" stop-color="rgb({cr},{cg},{cb})" stop-opacity="{ca:.3}"/>"#,
+            r#"<stop offset="40%" stop-color="rgb({mr},{mg},{mb})" stop-opacity="{ma:.3}"/>"#,
+            r#"<stop offset="74%" stop-color="rgb({mr},{mg},{mb})" stop-opacity="{tail:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({mr},{mg},{mb})" stop-opacity="0"/>"#,
+            r#"</radialGradient>"#,
             r#"</defs>"#,
-            r#"<g transform="rotate({angle_deg:.1} {cx:.1} {cx:.1}) translate({offset:.1} {offset:.1})">"#,
-            r#"<rect x="0.75" y="0.75" width="{inner:.2}" height="{inner:.2}" rx="{rx:.1}" fill="url(#b)"/>"#,
-            r#"<rect x="0.75" y="0.75" width="{inner:.2}" height="{inner:.2}" rx="{rx:.1}" fill="url(#g)"/>"#,
-            r#"<rect x="0.75" y="0.75" width="{inner:.2}" height="{inner:.2}" rx="{rx:.1}" stroke="url(#r)" stroke-width="1.25"/>"#,
-            r#"</g></svg>"#,
+            r#"<circle cx="{cx:.1}" cy="{cx:.1}" r="{r:.1}" fill="url(#orb)"/>"#,
+            r#"</svg>"#,
         ),
         box_dim = box_dim,
-        rect_side = rect_side,
-        inner = inner,
-        rx = rx,
-        angle_deg = angle_deg,
         cx = cx,
-        offset = offset,
-        tlr = tl_rgb.0,
-        tlg = tl_rgb.1,
-        tlb = tl_rgb.2,
-        tl_a = tl_a,
-        brr = br_rgb.0,
-        brg = br_rgb.1,
-        brb = br_rgb.2,
-        br_a = br_a,
-        rim_a = rim_a,
-        gloss = rim_a * 0.42,
-        rim_mid = rim_a * 0.16,
+        r = r,
+        cr = core_rgb.0,
+        cg = core_rgb.1,
+        cb = core_rgb.2,
+        ca = core_a,
+        mr = mid_rgb.0,
+        mg = mid_rgb.1,
+        mb = mid_rgb.2,
+        ma = mid_a,
+        tail = mid_a * 0.24,
     )
 }
 
 fn build_updates_backdrop_assets(theme: &HacTheme) -> Option<UpdatesBackdropAssets> {
     let is_dark = theme.is_dark();
     let p = color_to_srgb_u8(theme.tokens.primary);
-    let ab = derive_analogous_rgb(p, 20.0, if is_dark { 0.11 } else { 0.07 }, 1.04);
-    let ad = derive_analogous_rgb(p, -18.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
+    let ab = derive_analogous_rgb(p, 22.0, if is_dark { 0.12 } else { 0.07 }, 1.05);
+    let ad = derive_analogous_rgb(p, -20.0, if is_dark { -0.05 } else { -0.07 }, 0.96);
 
-    let (w0, w1, w2) = if is_dark {
-        (0.18_f32, 0.08_f32, 0.045_f32)
+    // v0.3 Prism Horizon: serene architectural radial light washes + subtle frosted prism facets
+    // (zero wireframe orbit rings, zero El::blur overhead, 0 NeedsGpu on CPU, 1:1 Android Compose Canvas portable).
+    let (w0, w1, w2, side_a, facet_a, facet_rim) = if is_dark {
+        (
+            0.22_f32, 0.10_f32, 0.030_f32, 0.095_f32, 0.085_f32, 0.14_f32,
+        )
     } else {
-        (0.12_f32, 0.055_f32, 0.028_f32)
+        (
+            0.14_f32, 0.065_f32, 0.020_f32, 0.070_f32, 0.070_f32, 0.42_f32,
+        )
     };
     let wash_svg = format!(
         concat!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320" fill="none">"#,
-            r#"<defs><linearGradient id="wash" x1="0" y1="0" x2="0" y2="320" gradientUnits="userSpaceOnUse">"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360" viewBox="0 0 480 360" fill="none">"#,
+            r#"<defs>"#,
+            r#"<radialGradient id="dome" cx="50%" cy="18%" r="64%" fx="50%" fy="15%">"#,
             r#"<stop offset="0%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{w0:.3}"/>"#,
-            r#"<stop offset="42%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{w1:.3}"/>"#,
-            r#"<stop offset="78%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="{w2:.3}"/>"#,
+            r#"<stop offset="44%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{w1:.3}"/>"#,
+            r#"<stop offset="76%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="{w2:.3}"/>"#,
             r#"<stop offset="100%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="0"/>"#,
-            r#"</linearGradient></defs><rect x="0" y="0" width="320" height="320" fill="url(#wash)"/></svg>"#,
+            r#"</radialGradient>"#,
+            r#"<radialGradient id="sideL" cx="14%" cy="28%" r="44%">"#,
+            r#"<stop offset="0%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{side_a:.3}"/>"#,
+            r#"<stop offset="62%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{side_mid:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="0"/>"#,
+            r#"</radialGradient>"#,
+            r#"<radialGradient id="sideR" cx="86%" cy="32%" r="48%">"#,
+            r#"<stop offset="0%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="{side_a:.3}"/>"#,
+            r#"<stop offset="62%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{side_mid:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="0"/>"#,
+            r#"</radialGradient>"#,
+            r#"<linearGradient id="facet1" x1="0" y1="0" x2="148" y2="148" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{facet_rim:.3}"/>"##,
+            r#"<stop offset="42%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{facet_a:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="0"/>"#,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="facet2" x1="0" y1="0" x2="164" y2="164" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{facet_rim2:.3}"/>"##,
+            r#"<stop offset="46%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{facet_a:.3}"/>"#,
+            r#"<stop offset="100%" stop-color="rgb({adr},{adg},{adb})" stop-opacity="0"/>"#,
+            r#"</linearGradient>"#,
+            r#"</defs>"#,
+            r#"<rect x="0" y="0" width="480" height="360" fill="url(#dome)"/>"#,
+            r#"<rect x="0" y="0" width="480" height="360" fill="url(#sideL)"/>"#,
+            r#"<rect x="0" y="0" width="480" height="360" fill="url(#sideR)"/>"#,
+            r#"<g transform="translate(-44, -22) rotate(-14 74 74)">"#,
+            r#"<rect x="0" y="0" width="148" height="148" rx="42" fill="url(#facet1)"/>"#,
+            r#"</g>"#,
+            r#"<g transform="translate(366, 48) rotate(16 82 82)">"#,
+            r#"<rect x="0" y="0" width="164" height="164" rx="48" fill="url(#facet2)"/>"#,
+            r#"</g>"#,
+            r#"</svg>"#,
         ),
         pr = p.0,
         pg = p.1,
@@ -2610,43 +2657,33 @@ fn build_updates_backdrop_assets(theme: &HacTheme) -> Option<UpdatesBackdropAsse
         w0 = w0,
         w1 = w1,
         w2 = w2,
+        side_a = side_a,
+        side_mid = side_a * 0.28,
+        facet_a = facet_a,
+        facet_rim = facet_rim,
+        facet_rim2 = facet_rim * 0.82,
     );
 
-    let (b1_tl, b1_br, b1_rim) = if is_dark {
-        (0.30, 0.10, 0.24)
-    } else {
-        (0.24, 0.08, 0.82)
-    };
-    let (b2_tl, b2_br, b2_rim) = if is_dark {
-        (0.34, 0.12, 0.22)
-    } else {
-        (0.26, 0.09, 0.80)
-    };
-    let (b3_tl, b3_br, b3_rim) = if is_dark {
-        (0.26, 0.09, 0.20)
-    } else {
-        (0.20, 0.07, 0.78)
-    };
+    let (o1_c, o1_m) = if is_dark { (0.19, 0.08) } else { (0.13, 0.05) };
+    let (o2_c, o2_m) = if is_dark { (0.17, 0.07) } else { (0.11, 0.045) };
+    let (o3_c, o3_m) = if is_dark { (0.13, 0.05) } else { (0.09, 0.038) };
 
-    let b1_svg = plush_squircle_svg(340, 264.0, 74.0, -14.0, ab, b1_tl, p, b1_br, b1_rim);
-    let b2_svg = plush_squircle_svg(390, 296.0, 88.0, 18.0, p, b2_tl, ad, b2_br, b2_rim);
-    let b3_svg = plush_squircle_svg(356, 252.0, 72.0, 24.0, ab, b3_tl, p, b3_br, b3_rim);
+    let b1_svg = optical_aura_orb_svg(340, ab, o1_c, p, o1_m);
+    let b2_svg = optical_aura_orb_svg(380, p, o2_c, ad, o2_m);
+    let b3_svg = optical_aura_orb_svg(320, ad, o3_c, ab, o3_m);
 
     Some(UpdatesBackdropAssets {
-        wash: raster_svg_pixels(&wash_svg, 320)?,
+        wash: raster_svg_pixels(&wash_svg, 480)?,
         block1: raster_svg_pixels(&b1_svg, 340)?,
-        block2: raster_svg_pixels(&b2_svg, 390)?,
-        block3: raster_svg_pixels(&b3_svg, 356)?,
+        block2: raster_svg_pixels(&b2_svg, 380)?,
+        block3: raster_svg_pixels(&b3_svg, 320)?,
     })
 }
 
-/// Renders the full-bleed pinned atmospheric Plush-Glass backdrop for the Updates page:
-/// - When `is_gpu` is `true` (active hardware GPU), renders 3 independently drifting sculptural
-///   squircles at `60fps` with real hardware Gaussian blur (`El::blur(26.0)`).
-/// - When `is_gpu` is `false` (CPU Frame 1 or CPU-only mode), renders the exact static composed
-///   wash + sculptural squircles with zero continuous `LoopSpec` timers and zero blur passes
-///   (`0 NeedsGpu`, `0%` idle CPU, and full `ScrollBlit` compatibility when hosted inside the
-///   scrolling hero).
+/// Renders the full-bleed pinned v0.3 Prism Horizon backdrop for the Updates page:
+/// - Serene architectural radial light washes + subtle frosted prism facets + ringless optical aura clouds.
+/// - Zero `El::blur` passes so BOTH pure CPU and hardware GPU render identically crisp & fast
+///   (`0 NeedsGpu`, `0%` idle CPU at rest on CPU mode, gentle 60fps optical drift on GPU).
 pub fn updates_atmospheric_backdrop_for(theme: &HacTheme, is_gpu: bool) -> El {
     let key = (theme.appearance, theme.palette);
     let assets = {
@@ -2683,25 +2720,25 @@ pub fn updates_atmospheric_backdrop_for(theme: &HacTheme, is_gpu: bool) -> El {
     let mut b1 = el()
         .key("updates-backdrop-b1")
         .size(340.0, 340.0)
-        .pin(Some(-56.0), None, None, Some(-126.0))
+        .pin(Some(-72.0), None, None, Some(-96.0))
         .pixels_fit(&a.block1, SurfaceFit::Fit);
     let mut b2 = el()
         .key("updates-backdrop-b2")
-        .size(390.0, 390.0)
-        .pin(Some(78.0), Some(-120.0), None, None)
+        .size(380.0, 380.0)
+        .pin(Some(32.0), Some(-110.0), None, None)
         .pixels_fit(&a.block2, SurfaceFit::Fit);
     let mut b3 = el()
         .key("updates-backdrop-b3")
-        .size(356.0, 356.0)
-        .pin(None, None, Some(-78.0), Some(-80.0))
+        .size(320.0, 320.0)
+        .pin(None, None, Some(-86.0), Some(-56.0))
         .pixels_fit(&a.block3, SurfaceFit::Fit);
     if is_gpu {
         let loop1 = LoopSpec::sequence(Sequence::new(B1_FLOAT_BEATS).repeating().fps(60.0));
         let loop2 = LoopSpec::sequence(Sequence::new(B2_FLOAT_BEATS).repeating().fps(60.0));
         let loop3 = LoopSpec::sequence(Sequence::new(B3_FLOAT_BEATS).repeating().fps(60.0));
-        b1 = b1.looping(loop1).blur(26.0);
-        b2 = b2.looping(loop2).blur(26.0);
-        b3 = b3.looping(loop3).blur(26.0);
+        b1 = b1.looping(loop1);
+        b2 = b2.looping(loop2);
+        b3 = b3.looping(loop3);
     }
 
     el().key("updates-backdrop-root")
@@ -2718,39 +2755,45 @@ pub fn updates_atmospheric_backdrop_for(theme: &HacTheme, is_gpu: bool) -> El {
         .child(b3)
 }
 
-/// Pure-CPU (`24fps`, `0 NeedsGpu`) atmospheric Plush-Glass backdrop for the Updates page.
+/// Pure-CPU (`0%` idle CPU, `0 NeedsGpu`) v0.3 Prism Horizon backdrop for the Updates page.
 pub fn updates_atmospheric_backdrop(theme: &HacTheme) -> El {
     updates_atmospheric_backdrop_for(theme, false)
 }
 
-/// Builds the 124×124 sculptural dual-squircle Plush-Glass emblem SVG (`HacBoxBouncyAssemblyEmblem`
-/// 1:1 port: luminous ambient pedestal + back-right primary cube + front-left frosted glass square).
+/// Builds the 124×124 v0.3 Prism Refraction hero emblem SVG (clean soft radial glow +
+/// vibrant primary prism squircle + authentic frosted semi-transparent crystal front squircle
+/// that naturally alpha-composites over the back plate; zero wireframe orbit rings, zero
+/// static clipped overlap patches, zero hard-edged offset shadow rectangles).
 pub fn hacbox_emblem_hero_svg(theme: &HacTheme) -> String {
     let is_dark = theme.is_dark();
     let p = color_to_srgb_u8(theme.tokens.primary);
-    let ab = derive_analogous_rgb(p, 20.0, if is_dark { 0.11 } else { 0.07 }, 1.04);
-    let ad = derive_analogous_rgb(p, -18.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
-    let cube_top = lerp_rgb(ab, (255, 255, 255), if is_dark { 0.22 } else { 0.28 });
-    let cube_bot = lerp_rgb(ad, (0, 0, 0), if is_dark { 0.14 } else { 0.18 });
+    let ab = derive_analogous_rgb(p, 24.0, if is_dark { 0.14 } else { 0.08 }, 1.06);
+    let ad = derive_analogous_rgb(p, -20.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
+    let cube_top = lerp_rgb(ab, (255, 255, 255), if is_dark { 0.28 } else { 0.34 });
+    let cube_bot = lerp_rgb(ad, (0, 0, 0), if is_dark { 0.12 } else { 0.16 });
 
     let (ped0, ped1) = if is_dark {
-        (0.32_f32, 0.10_f32)
+        (0.28_f32, 0.10_f32)
     } else {
-        (0.18_f32, 0.06_f32)
+        (0.18_f32, 0.065_f32)
     };
-    let (front_tl, front_br, rim_a, sh_a) = if is_dark {
+    let (front_tl, front_br, sheen_a, rim_tl, rim_mid, rim_br) = if is_dark {
         (
-            "rgba(138,142,154,0.62)",
-            "rgba(74,78,88,0.50)",
-            0.46_f32,
-            0.34_f32,
+            "rgba(255,255,255,0.26)",
+            "rgba(255,255,255,0.10)",
+            0.22_f32,
+            "rgba(255,255,255,0.58)",
+            "rgba(255,255,255,0.24)",
+            "rgba(255,255,255,0.14)",
         )
     } else {
         (
-            "rgba(255,255,255,0.86)",
-            "rgba(255,255,255,0.64)",
-            0.94_f32,
-            0.16_f32,
+            "rgba(255,255,255,0.78)",
+            "rgba(255,255,255,0.56)",
+            0.36_f32,
+            "rgba(255,255,255,0.96)",
+            "rgba(255,255,255,0.52)",
+            "rgba(180,198,224,0.34)",
         )
     };
 
@@ -2762,36 +2805,40 @@ pub fn hacbox_emblem_hero_svg(theme: &HacTheme) -> String {
             r#"<defs>"#,
             r#"<radialGradient id="ped" cx="50%" cy="50%" r="50%">"#,
             r#"<stop offset="0%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{ped0:.3}"/>"#,
-            r#"<stop offset="56%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{ped1:.3}"/>"#,
+            r#"<stop offset="48%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{ped1:.3}"/>"#,
+            r#"<stop offset="80%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="0.022"/>"#,
             r#"<stop offset="100%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="0"/>"#,
             r#"</radialGradient>"#,
-            r#"<linearGradient id="cube" x1="39" y1="19" x2="105" y2="85" gradientUnits="userSpaceOnUse">"#,
+            r#"<linearGradient id="cube" x1="41" y1="18" x2="105" y2="82" gradientUnits="userSpaceOnUse">"#,
             r#"<stop offset="0%" stop-color="rgb({ctr},{ctg},{ctb})"/>"#,
-            r#"<stop offset="55%" stop-color="rgb({pr},{pg},{pb})"/>"#,
+            r#"<stop offset="52%" stop-color="rgb({pr},{pg},{pb})"/>"#,
             r#"<stop offset="100%" stop-color="rgb({cbr},{cbg},{cbb})"/>"#,
             r#"</linearGradient>"#,
-            r#"<linearGradient id="glass" x1="22" y1="42" x2="80" y2="100" gradientUnits="userSpaceOnUse">"#,
+            r#"<linearGradient id="cubeRim" x1="41" y1="18" x2="105" y2="82" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.54"/>"##,
+            r##"<stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.14"/>"##,
+            r##"<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>"##,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="glass" x1="20" y1="43" x2="78" y2="101" gradientUnits="userSpaceOnUse">"#,
             r#"<stop offset="0%" stop-color="{front_tl}"/>"#,
             r#"<stop offset="100%" stop-color="{front_br}"/>"#,
             r#"</linearGradient>"#,
-            r#"<linearGradient id="sheen" x1="22" y1="42" x2="66" y2="86" gradientUnits="userSpaceOnUse">"#,
-            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>"##,
-            r##"<stop offset="55%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"<linearGradient id="sheen" x1="20" y1="43" x2="62" y2="85" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{sheen_a:.3}"/>"##,
+            r##"<stop offset="50%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="lensRim" x1="20" y1="43" x2="78" y2="101" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="{rim_tl}"/>"#,
+            r#"<stop offset="58%" stop-color="{rim_mid}"/>"#,
+            r#"<stop offset="100%" stop-color="{rim_br}"/>"#,
             r#"</linearGradient>"#,
             r#"</defs>"#,
-            // Luminous ambient cushion
-            r#"<circle cx="62" cy="62" r="58" fill="url(#ped)"/>"#,
-            // Soft shadow under back-right primary cube
-            r#"<rect x="40" y="27" width="66" height="66" rx="19" fill="rgb({pr},{pg},{pb})" fill-opacity="{sh_a:.3}"/>"#,
-            // Back-right primary squircle (66x66 rx=18)
-            r#"<rect x="39" y="19" width="66" height="66" rx="18" fill="url(#cube)"/>"#,
-            r##"<rect x="39.75" y="19.75" width="64.5" height="64.5" rx="17.25" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="1.2"/>"##,
-            // Soft drop shadow under front-left frosted glass squircle
-            r##"<rect x="23" y="47" width="58" height="58" rx="16" fill="#0F172A" fill-opacity="0.14"/>"##,
-            // Front-left frosted glass squircle (58x58 rx=16)
-            r#"<rect x="22" y="42" width="58" height="58" rx="16" fill="url(#glass)"/>"#,
-            r#"<rect x="22" y="42" width="58" height="58" rx="16" fill="url(#sheen)"/>"#,
-            r##"<rect x="22.75" y="42.75" width="56.5" height="56.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="{rim_a:.3}" stroke-width="1.5"/>"##,
+            r#"<circle cx="62" cy="62" r="59" fill="url(#ped)"/>"#,
+            r#"<rect x="41" y="18" width="64" height="64" rx="18" fill="url(#cube)"/>"#,
+            r#"<rect x="41.75" y="18.75" width="62.5" height="62.5" rx="17.25" stroke="url(#cubeRim)" stroke-width="1.25"/>"#,
+            r#"<rect x="20" y="43" width="58" height="58" rx="17" fill="url(#glass)"/>"#,
+            r#"<rect x="20" y="43" width="58" height="58" rx="17" fill="url(#sheen)"/>"#,
+            r#"<rect x="20.7" y="43.7" width="56.6" height="56.6" rx="16.3" stroke="url(#lensRim)" stroke-width="1.3"/>"#,
             r#"</svg>"#,
         ),
         pr = p.0,
@@ -2810,8 +2857,10 @@ pub fn hacbox_emblem_hero_svg(theme: &HacTheme) -> String {
         ped1 = ped1,
         front_tl = front_tl,
         front_br = front_br,
-        rim_a = rim_a,
-        sh_a = sh_a,
+        sheen_a = sheen_a,
+        rim_tl = rim_tl,
+        rim_mid = rim_mid,
+        rim_br = rim_br,
     );
     svg
 }
@@ -2819,30 +2868,48 @@ pub fn hacbox_emblem_hero_svg(theme: &HacTheme) -> String {
 fn build_updates_emblem_assets(theme: &HacTheme) -> Option<UpdatesEmblemAssets> {
     let is_dark = theme.is_dark();
     let p = color_to_srgb_u8(theme.tokens.primary);
-    let ab = derive_analogous_rgb(p, 20.0, if is_dark { 0.11 } else { 0.07 }, 1.04);
-    let ad = derive_analogous_rgb(p, -18.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
-    let cube_top = lerp_rgb(ab, (255, 255, 255), if is_dark { 0.22 } else { 0.28 });
-    let cube_bot = lerp_rgb(ad, (0, 0, 0), if is_dark { 0.14 } else { 0.18 });
-    let (ped0, ped1) = if is_dark { (0.32, 0.10) } else { (0.18, 0.06) };
-    let (front_tl, front_br, rim_a, sh_a) = if is_dark {
-        ("rgba(138,142,154,0.62)", "rgba(74,78,88,0.50)", 0.46, 0.34)
+    let ab = derive_analogous_rgb(p, 24.0, if is_dark { 0.14 } else { 0.08 }, 1.06);
+    let ad = derive_analogous_rgb(p, -20.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
+    let cube_top = lerp_rgb(ab, (255, 255, 255), if is_dark { 0.28 } else { 0.34 });
+    let cube_bot = lerp_rgb(ad, (0, 0, 0), if is_dark { 0.12 } else { 0.16 });
+    let (ped0, ped1) = if is_dark {
+        (0.28_f32, 0.10_f32)
+    } else {
+        (0.18_f32, 0.065_f32)
+    };
+    let (front_tl, front_br, sheen_a, rim_tl, rim_mid, rim_br) = if is_dark {
+        (
+            "rgba(255,255,255,0.26)",
+            "rgba(255,255,255,0.10)",
+            0.22_f32,
+            "rgba(255,255,255,0.58)",
+            "rgba(255,255,255,0.24)",
+            "rgba(255,255,255,0.14)",
+        )
     } else {
         (
-            "rgba(255,255,255,0.86)",
-            "rgba(255,255,255,0.64)",
-            0.94,
-            0.16,
+            "rgba(255,255,255,0.78)",
+            "rgba(255,255,255,0.56)",
+            0.36_f32,
+            "rgba(255,255,255,0.96)",
+            "rgba(255,255,255,0.52)",
+            "rgba(180,198,224,0.34)",
         )
     };
 
     let ped_svg = format!(
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="124" height="124" viewBox="0 0 124 124" fill="none">"#,
-            r#"<defs><radialGradient id="ped" cx="50%" cy="50%" r="50%">"#,
+            r#"<defs>"#,
+            r#"<radialGradient id="ped" cx="50%" cy="50%" r="50%">"#,
             r#"<stop offset="0%" stop-color="rgb({pr},{pg},{pb})" stop-opacity="{ped0:.3}"/>"#,
-            r#"<stop offset="56%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{ped1:.3}"/>"#,
+            r#"<stop offset="48%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="{ped1:.3}"/>"#,
+            r#"<stop offset="80%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="0.022"/>"#,
             r#"<stop offset="100%" stop-color="rgb({abr},{abg},{abb})" stop-opacity="0"/>"#,
-            r#"</radialGradient></defs><circle cx="62" cy="62" r="58" fill="url(#ped)"/></svg>"#,
+            r#"</radialGradient>"#,
+            r#"</defs>"#,
+            r#"<circle cx="62" cy="62" r="59" fill="url(#ped)"/>"#,
+            r#"</svg>"#,
         ),
         pr = p.0,
         pg = p.1,
@@ -2857,14 +2924,20 @@ fn build_updates_emblem_assets(theme: &HacTheme) -> Option<UpdatesEmblemAssets> 
     let back_svg = format!(
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="124" height="124" viewBox="0 0 124 124" fill="none">"#,
-            r#"<defs><linearGradient id="cube" x1="39" y1="19" x2="105" y2="85" gradientUnits="userSpaceOnUse">"#,
+            r#"<defs>"#,
+            r#"<linearGradient id="cube" x1="41" y1="18" x2="105" y2="82" gradientUnits="userSpaceOnUse">"#,
             r#"<stop offset="0%" stop-color="rgb({ctr},{ctg},{ctb})"/>"#,
-            r#"<stop offset="55%" stop-color="rgb({pr},{pg},{pb})"/>"#,
+            r#"<stop offset="52%" stop-color="rgb({pr},{pg},{pb})"/>"#,
             r#"<stop offset="100%" stop-color="rgb({cbr},{cbg},{cbb})"/>"#,
-            r#"</linearGradient></defs>"#,
-            r#"<rect x="40" y="27" width="66" height="66" rx="19" fill="rgb({pr},{pg},{pb})" fill-opacity="{sh_a:.3}"/>"#,
-            r#"<rect x="39" y="19" width="66" height="66" rx="18" fill="url(#cube)"/>"#,
-            r##"<rect x="39.75" y="19.75" width="64.5" height="64.5" rx="17.25" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="1.2"/>"##,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="cubeRim" x1="41" y1="18" x2="105" y2="82" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.54"/>"##,
+            r##"<stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.14"/>"##,
+            r##"<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>"##,
+            r#"</linearGradient>"#,
+            r#"</defs>"#,
+            r#"<rect x="41" y="18" width="64" height="64" rx="18" fill="url(#cube)"/>"#,
+            r#"<rect x="41.75" y="18.75" width="62.5" height="62.5" rx="17.25" stroke="url(#cubeRim)" stroke-width="1.25"/>"#,
             r#"</svg>"#,
         ),
         pr = p.0,
@@ -2876,30 +2949,37 @@ fn build_updates_emblem_assets(theme: &HacTheme) -> Option<UpdatesEmblemAssets> 
         cbr = cube_bot.0,
         cbg = cube_bot.1,
         cbb = cube_bot.2,
-        sh_a = sh_a,
     );
 
     let front_svg = format!(
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="124" height="124" viewBox="0 0 124 124" fill="none">"#,
             r#"<defs>"#,
-            r#"<linearGradient id="glass" x1="22" y1="42" x2="80" y2="100" gradientUnits="userSpaceOnUse">"#,
+            r#"<linearGradient id="glass" x1="20" y1="43" x2="78" y2="101" gradientUnits="userSpaceOnUse">"#,
             r#"<stop offset="0%" stop-color="{front_tl}"/>"#,
             r#"<stop offset="100%" stop-color="{front_br}"/>"#,
             r#"</linearGradient>"#,
-            r#"<linearGradient id="sheen" x1="22" y1="42" x2="66" y2="86" gradientUnits="userSpaceOnUse">"#,
-            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>"##,
-            r##"<stop offset="55%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
-            r#"</linearGradient></defs>"#,
-            r##"<rect x="23" y="47" width="58" height="58" rx="16" fill="#0F172A" fill-opacity="0.14"/>"##,
-            r#"<rect x="22" y="42" width="58" height="58" rx="16" fill="url(#glass)"/>"#,
-            r#"<rect x="22" y="42" width="58" height="58" rx="16" fill="url(#sheen)"/>"#,
-            r##"<rect x="22.75" y="42.75" width="56.5" height="56.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="{rim_a:.3}" stroke-width="1.5"/>"##,
+            r#"<linearGradient id="sheen" x1="20" y1="43" x2="62" y2="85" gradientUnits="userSpaceOnUse">"#,
+            r##"<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{sheen_a:.3}"/>"##,
+            r##"<stop offset="50%" stop-color="#FFFFFF" stop-opacity="0"/>"##,
+            r#"</linearGradient>"#,
+            r#"<linearGradient id="lensRim" x1="20" y1="43" x2="78" y2="101" gradientUnits="userSpaceOnUse">"#,
+            r#"<stop offset="0%" stop-color="{rim_tl}"/>"#,
+            r#"<stop offset="58%" stop-color="{rim_mid}"/>"#,
+            r#"<stop offset="100%" stop-color="{rim_br}"/>"#,
+            r#"</linearGradient>"#,
+            r#"</defs>"#,
+            r#"<rect x="20" y="43" width="58" height="58" rx="17" fill="url(#glass)"/>"#,
+            r#"<rect x="20" y="43" width="58" height="58" rx="17" fill="url(#sheen)"/>"#,
+            r#"<rect x="20.7" y="43.7" width="56.6" height="56.6" rx="16.3" stroke="url(#lensRim)" stroke-width="1.3"/>"#,
             r#"</svg>"#,
         ),
         front_tl = front_tl,
         front_br = front_br,
-        rim_a = rim_a,
+        sheen_a = sheen_a,
+        rim_tl = rim_tl,
+        rim_mid = rim_mid,
+        rim_br = rim_br,
     );
 
     Some(UpdatesEmblemAssets {
@@ -2933,6 +3013,10 @@ fn build_emblem_layers(theme: &HacTheme, side: f32, bounce_gen: u64, is_gpu: boo
         return crate::icons::hacbox_app_icon(theme, side);
     };
 
+    let mut pedestal_layer = el()
+        .key(format!("emblem-pedestal-{bounce_gen}"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pixels_fit(&a.pedestal, SurfaceFit::Fill);
     let mut back_layer = el()
         .key(format!("emblem-back-{bounce_gen}"))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -2943,6 +3027,9 @@ fn build_emblem_layers(theme: &HacTheme, side: f32, bounce_gen: u64, is_gpu: boo
         .pixels_fit(&a.front_glass, SurfaceFit::Fill);
 
     if bounce_gen > 0 {
+        pedestal_layer = pedestal_layer.looping(LoopSpec::sequence(
+            Sequence::new(EMBLEM_HALO_PULSE_BEATS).release().fps(60.0),
+        ));
         back_layer = back_layer.looping(LoopSpec::sequence(
             Sequence::new(EMBLEM_Q_BACK_BEATS).release().fps(60.0),
         ));
@@ -2954,11 +3041,7 @@ fn build_emblem_layers(theme: &HacTheme, side: f32, bounce_gen: u64, is_gpu: boo
     let mut stack = el()
         .key("hacbox-emblem-hero-stack")
         .size(side, side)
-        .child(
-            el().key("emblem-pedestal")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(&a.pedestal, SurfaceFit::Fill),
-        )
+        .child(pedestal_layer)
         .child(back_layer)
         .child(front_layer);
     if is_gpu {
@@ -3007,8 +3090,9 @@ pub fn hacbox_emblem_hero_interactive<M>(
     hacbox_emblem_hero_interactive_for(theme, size, bounce_gen, false, on_press)
 }
 
-/// Renders the two-tone `HacBox` art wordmark + frosted squircle `major.minor` version badge +
-/// optional `NEW vX.Y.Z` accent pill (1:1 port of `HacBoxArtWordmark` in `UpdatePage.tsx`).
+/// Renders the v0.3 sculptural `HacBox` Prism brand wordmark with a borderless minimal version
+/// mark and optional borderless `NEW vX.Y.Z` accent pill (pure vector + glyph-gradient typography,
+/// 0 `NeedsGpu` on CPU & GPU, 1:1 portable to Android Compose).
 pub fn hacbox_art_wordmark(
     theme: &HacTheme,
     major_minor: &str,
@@ -3017,51 +3101,68 @@ pub fn hacbox_art_wordmark(
     let t = &theme.tokens;
     let is_dark = theme.is_dark();
 
-    let badge_bg = if is_dark {
-        Color::WHITE.alpha(0.12)
-    } else {
-        Color::WHITE.alpha(0.76)
-    };
-    let badge_rim = if is_dark {
-        Color::WHITE.alpha(0.24)
-    } else {
-        Color::WHITE.alpha(0.94)
-    };
-    let wordmark_font = TextStyle::new(33.0, 800.0).lh(38.0).tracking(-1.0);
-    let badge_font = TextStyle::new(14.0, 700.0)
+    let p = color_to_srgb_u8(t.primary);
+    let ab = derive_analogous_rgb(p, 24.0, if is_dark { 0.14 } else { 0.08 }, 1.06);
+    let ad = derive_analogous_rgb(p, -20.0, if is_dark { -0.06 } else { -0.08 }, 0.96);
+    let hi_rgb = lerp_rgb(ab, (255, 255, 255), if is_dark { 0.28 } else { 0.22 });
+    let lo_rgb = lerp_rgb(ad, (0, 0, 0), if is_dark { 0.08 } else { 0.14 });
+    let box_grad = Gradient::linear_deg(
+        135.0,
+        [
+            (0.0, Color::srgb_u8(hi_rgb.0, hi_rgb.1, hi_rgb.2)),
+            (0.54, t.primary),
+            (1.0, Color::srgb_u8(lo_rgb.0, lo_rgb.1, lo_rgb.2)),
+        ],
+    );
+
+    let hac_font = TextStyle::new(36.0, 600.0).lh(42.0).tracking(-1.4);
+    let box_font = TextStyle::new(36.0, 800.0).lh(42.0).tracking(-1.5);
+    let ver_font = TextStyle::new(12.5, 600.0)
         .mono()
         .features("'tnum' 1")
-        .lh(18.0);
+        .lh(16.0)
+        .tracking(0.2);
+
+    let ver_bg = if is_dark {
+        Color::WHITE.alpha(0.09)
+    } else {
+        Color::srgb(0x1C1C1E).alpha(0.06)
+    };
+    let trimmed_ver = major_minor.trim();
+    let ver_label = if trimmed_ver.starts_with('v') || trimmed_ver.starts_with('V') {
+        trimmed_ver.to_owned()
+    } else {
+        format!("v{trimmed_ver}")
+    };
 
     let mut line = row()
         .center_y()
         .justify_center()
         .flex_wrap()
-        .gap(8.0)
+        .gap(10.0)
         .child(
             row()
                 .center_y()
                 .gap(0.0)
-                .child(text("Hac").font(wordmark_font).color(t.text).single_line())
+                .child(text("Hac").font(hac_font).color(t.text).single_line())
                 .child(
                     text("Box")
-                        .font(wordmark_font)
+                        .font(box_font)
                         .color(t.primary)
+                        .text_gradient(box_grad)
                         .single_line(),
                 ),
         )
         .child(
-            el().h(28.0)
-                .px(10.0)
+            el().h(24.0)
+                .px(9.0)
                 .center()
-                .radius(10.0)
-                .continuous_corners()
-                .fill(badge_bg)
-                .border(1.0, badge_rim)
+                .radius(t.radii.pill)
+                .fill(ver_bg)
                 .child(
-                    text(major_minor.to_owned())
-                        .font(badge_font)
-                        .color(t.primary)
+                    text(ver_label)
+                        .font(ver_font)
+                        .color(t.text_muted)
                         .single_line(),
                 ),
         );
@@ -3069,14 +3170,14 @@ pub fn hacbox_art_wordmark(
     if let Some(new_ver) = new_version_badge.filter(|v| !v.trim().is_empty()) {
         line = line.child(
             el().h(24.0)
-                .px(10.0)
+                .px(9.0)
                 .center()
                 .radius(t.radii.pill)
-                .fill(t.primary.alpha(if is_dark { 0.24 } else { 0.14 }))
+                .fill(t.green)
                 .child(
                     text(format!("NEW {new_ver}"))
                         .font(theme.ty.badge)
-                        .color(t.primary)
+                        .color(Color::WHITE)
                         .single_line(),
                 ),
         );

@@ -14,7 +14,7 @@ mod settings;
 #[path = "tools/telemetry.rs"]
 mod telemetry;
 
-pub use hub::{show_embedded_detail_header, view_tools_workspace};
+pub use hub::{show_embedded_detail_header, view_standalone_tool_page, view_tools_workspace};
 pub use modals::view_active_modal;
 pub use services::{view_cloud_sync, view_tailscale};
 pub use settings::{view_settings, view_singbox_dashboard, view_updates};

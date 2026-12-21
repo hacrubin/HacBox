@@ -14,7 +14,6 @@ use hacbox_ui::{
 use rune::{Cx, El, ScrollSpec, col, el};
 
 use crate::app_state::{HacAppState, NavPage, UpdateTab};
-use crate::commands::AppCommand;
 use crate::pages::core_pages;
 use crate::pages::tool_pages::{
     view_cloud_sync, view_connections, view_logs, view_settings, view_singbox_dashboard,
@@ -25,7 +24,7 @@ use crate::pages::tool_pages::{
 /// pure-typography header (split mode `>= 820pt`). When narrow-pushed (`< 820pt`), the outer
 /// TitleBar renders `←` + page title so subpages suppress duplicate inner titles.
 pub fn show_embedded_detail_header(state: &HacAppState, stage_width: f32) -> bool {
-    if state.page == NavPage::Settings && state.settings_standalone {
+    if state.is_standalone_subpage() {
         return false;
     }
     stage_width >= PRISM_TOOLS_SPLIT_BREAKPOINT
@@ -169,26 +168,30 @@ fn tool_rail_row(
         spec = spec.value_text(v);
     }
     prism_setting_row(theme, &spec, None, move |st: &mut HacAppState| {
+        st.standalone_subpage = false;
         st.settings_standalone = false;
         st.navigate(target);
         st.tools_narrow_pushed = true;
     })
 }
 
-fn build_grouped_with_smart_dividers(
+fn build_grouped_with_stable_dividers(
     theme: &HacTheme,
+    group_key: &'static str,
     is_split: bool,
     rows: Vec<(bool, El)>,
 ) -> El {
-    let selected_flags: Vec<bool> = rows.iter().map(|(sel, _)| *sel).collect();
-    let mut children = Vec::with_capacity(rows.len() * 2);
+    let len = rows.len();
+    let mut children = Vec::with_capacity(len.saturating_mul(2));
     for (idx, (_, row_el)) in rows.into_iter().enumerate() {
         children.push(row_el);
-        if idx + 1 < selected_flags.len() && !selected_flags[idx] && !selected_flags[idx + 1] {
-            children.push(hairline_divider_inset(
-                theme,
-                if is_split { 46.0 } else { 52.0 },
-                if is_split { 12.0 } else { 0.0 },
+        if idx + 1 < len {
+            children.push(el().key(format!("{group_key}-div-{idx}")).w_full().child(
+                hairline_divider_inset(
+                    theme,
+                    if is_split { 46.0 } else { 52.0 },
+                    if is_split { 12.0 } else { 0.0 },
+                ),
             ));
         }
     }
@@ -277,41 +280,69 @@ fn build_master_rail(
         ));
     }
 
-    // Group 2: Routing, Tailscale, Transparent proxy, TUN Per-App, Settings
-    let enabled_rules = state.rules.iter().filter(|r| r.enabled).count().to_string();
+    // Group 2: Network & Proxy — Routing, Transparent Proxy, TUN Per-App, Tailscale
+    // Count enabled rules strictly for the active routing profile (matches `routing.rs`).
+    let active_rp_raw = state
+        .settings
+        .active_routing_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("default");
+    let active_rp_id = if state.routing_profiles.is_empty() {
+        active_rp_raw
+    } else {
+        state
+            .routing_profiles
+            .iter()
+            .find(|p| {
+                let id = p.id.trim();
+                id == active_rp_raw
+                    || (id.eq_ignore_ascii_case("default")
+                        && active_rp_raw.eq_ignore_ascii_case("default"))
+            })
+            .map(|p| p.id.trim())
+            .or_else(|| state.routing_profiles.first().map(|p| p.id.trim()))
+            .unwrap_or("default")
+    };
+    let enabled_rules = state
+        .rules
+        .iter()
+        .filter(|r| {
+            if !r.enabled {
+                return false;
+            }
+            if state.routing_profiles.is_empty() {
+                return true;
+            }
+            match r.profile_id.as_deref().map(str::trim) {
+                None | Some("") => active_rp_id.eq_ignore_ascii_case("default"),
+                Some(pid) => {
+                    pid == active_rp_id
+                        || (pid.eq_ignore_ascii_case("default")
+                            && active_rp_id.eq_ignore_ascii_case("default"))
+                }
+            }
+        })
+        .count()
+        .to_string();
     let ts_val = format_tailscale_summary(state, s);
     let tun_val = format_tun_per_app_summary(state, s);
 
-    let mut group2: Vec<(bool, El)> = vec![
-        (
+    let mut group2: Vec<(bool, El)> = vec![(
+        active == NavPage::Routing,
+        tool_rail_row(
+            theme,
+            "tools-rail-routing",
+            HacGlyph::Route,
+            s.nav_routing,
+            Some(enabled_rules.as_str()),
+            None,
             active == NavPage::Routing,
-            tool_rail_row(
-                theme,
-                "tools-rail-routing",
-                HacGlyph::Route,
-                s.nav_routing,
-                Some(enabled_rules.as_str()),
-                None,
-                active == NavPage::Routing,
-                is_split,
-                NavPage::Routing,
-            ),
+            is_split,
+            NavPage::Routing,
         ),
-        (
-            active == NavPage::Tailscale,
-            tool_rail_row(
-                theme,
-                "tools-rail-tailscale",
-                HacGlyph::Tailscale,
-                s.nav_tailscale,
-                Some(ts_val),
-                None,
-                active == NavPage::Tailscale,
-                is_split,
-                NavPage::Tailscale,
-            ),
-        ),
-    ];
+    )];
 
     if state.bridge_supported() {
         let wb_val = format_winbridge_summary(state, s);
@@ -320,7 +351,7 @@ fn build_master_rail(
             tool_rail_row(
                 theme,
                 "tools-rail-win-bridge",
-                HacGlyph::Bolt,
+                HacGlyph::Apps,
                 s.nav_win_bridge,
                 Some(wb_val.as_str()),
                 None,
@@ -336,7 +367,7 @@ fn build_master_rail(
         tool_rail_row(
             theme,
             "tools-rail-app-proxy",
-            HacGlyph::Apps,
+            HacGlyph::Bolt,
             s.tun_app_proxy_title,
             Some(tun_val.as_str()),
             None,
@@ -347,21 +378,21 @@ fn build_master_rail(
     ));
 
     group2.push((
-        active == NavPage::Settings,
+        active == NavPage::Tailscale,
         tool_rail_row(
             theme,
-            "tools-rail-settings",
-            HacGlyph::Settings,
-            s.nav_settings,
+            "tools-rail-tailscale",
+            HacGlyph::Tailscale,
+            s.nav_tailscale,
+            Some(ts_val),
             None,
-            None,
-            active == NavPage::Settings,
+            active == NavPage::Tailscale,
             is_split,
-            NavPage::Settings,
+            NavPage::Tailscale,
         ),
     ));
 
-    // Group 3: Cloud Sync, HacBox Desktop Updates (App tab), Core (Updates Core tab), Open Data Dir
+    // Group 3: System & Sync — Cloud Sync, Settings, App & Core Updates
     let sync_val = if !state.settings.webdav_url.trim().is_empty() {
         "WebDAV"
     } else {
@@ -377,40 +408,16 @@ fn build_master_rail(
     } else {
         format!("v{}", state.app_version)
     };
-    let app_upd_selected = active == NavPage::Updates && state.update_tab == UpdateTab::App;
-    let core_upd_selected = active == NavPage::Updates && state.update_tab == UpdateTab::Core;
+    let upd_selected = active == NavPage::Updates;
 
-    let app_upd_spec = PrismSettingRowSpec::new("tools-rail-updates", "HacBox Desktop")
+    let upd_spec = PrismSettingRowSpec::new("tools-rail-updates", s.updates_title)
         .glyph(HacGlyph::Update)
         .value_text(&upd_val)
-        .selected(app_upd_selected)
+        .selected(upd_selected)
         .inset(is_split)
         .show_chevron(!is_split);
-    let app_upd_row = prism_setting_row(theme, &app_upd_spec, None, |st: &mut HacAppState| {
+    let upd_row = prism_setting_row(theme, &upd_spec, None, |st: &mut HacAppState| {
         st.open_updates_tab(UpdateTab::App);
-    });
-
-    let sb_ver = if state.status.sing_box_version.trim().is_empty() {
-        "sing-box".to_string()
-    } else {
-        format!("sing-box {}", state.status.sing_box_version)
-    };
-    let core_spec = PrismSettingRowSpec::new("tools-rail-core-ver", s.settings_core_label)
-        .glyph(HacGlyph::Memory)
-        .value_text(&sb_ver)
-        .selected(core_upd_selected)
-        .inset(is_split)
-        .show_chevron(!is_split);
-    let core_row = prism_setting_row(theme, &core_spec, None, |st: &mut HacAppState| {
-        st.open_updates_tab(UpdateTab::Core);
-    });
-
-    let dir_spec = PrismSettingRowSpec::new("tools-rail-data-dir", s.open_data_dir)
-        .glyph(HacGlyph::Folder)
-        .inset(is_split)
-        .show_chevron(true);
-    let dir_row = prism_setting_row(theme, &dir_spec, None, |st: &mut HacAppState| {
-        st.dispatch(AppCommand::OpenDataDir);
     });
 
     let group3: Vec<(bool, El)> = vec![
@@ -428,9 +435,21 @@ fn build_master_rail(
                 NavPage::CloudSync,
             ),
         ),
-        (app_upd_selected, app_upd_row),
-        (core_upd_selected, core_row),
-        (false, dir_row),
+        (
+            active == NavPage::Settings,
+            tool_rail_row(
+                theme,
+                "tools-rail-settings",
+                HacGlyph::Settings,
+                s.nav_settings,
+                None,
+                None,
+                active == NavPage::Settings,
+                is_split,
+                NavPage::Settings,
+            ),
+        ),
+        (upd_selected, upd_row),
     ];
 
     col()
@@ -442,9 +461,27 @@ fn build_master_rail(
         .gap(16.0)
         .scroll(ScrollSpec::default())
         .scroll_fade(prism_top_scroll_fade_for(is_gpu))
-        .child(build_grouped_with_smart_dividers(theme, is_split, group1))
-        .child(build_grouped_with_smart_dividers(theme, is_split, group2))
-        .child(build_grouped_with_smart_dividers(theme, is_split, group3))
+        .child(build_grouped_with_stable_dividers(
+            theme, "tools-g1", is_split, group1,
+        ))
+        .child(build_grouped_with_stable_dividers(
+            theme, "tools-g2", is_split, group2,
+        ))
+        .child(build_grouped_with_stable_dividers(
+            theme, "tools-g3", is_split, group3,
+        ))
+}
+
+/// Renders a tool-hub detail page standalone full-stage (pushed from Dashboard / outside Tools,
+/// with NO Tools Master Rail — 1:1 Electron `App.tsx` `subPage`).
+pub fn view_standalone_tool_page(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    cx: &mut Cx<HacAppState>,
+    layer: &mut Vec<El>,
+) -> El {
+    render_tool_detail(state.page, state, theme, s, cx, layer)
 }
 
 fn render_tool_detail(

@@ -118,6 +118,29 @@ func (j *mirrorJournal) commit() {
 	}
 }
 
+func writeApplyResult(plan *WindowsUpdatePlan, ok bool, applyErr error) {
+	resultPath := strings.TrimSpace(plan.ResultPath)
+	if resultPath == "" && strings.TrimSpace(plan.LogPath) != "" {
+		resultPath = filepath.Join(filepath.Dir(plan.LogPath), "last-apply-result.json")
+	}
+	if resultPath == "" {
+		return
+	}
+	res := UpdateApplyResult{
+		OK:            ok,
+		TargetVersion: strings.TrimSpace(plan.TargetVersion),
+		TimestampMs:   time.Now().UnixMilli(),
+		LogPath:       plan.LogPath,
+	}
+	if applyErr != nil {
+		res.Error = applyErr.Error()
+	}
+	if raw, err := json.MarshalIndent(res, "", "  "); err == nil {
+		_ = os.MkdirAll(filepath.Dir(resultPath), 0o755)
+		_ = os.WriteFile(resultPath, raw, 0o644)
+	}
+}
+
 // ApplyWindowsUpdate performs an in-place Windows upgrade natively via Win32 APIs
 // without invoking PowerShell, VBScript, or wscript.exe.
 //
@@ -151,7 +174,9 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
 	if plan.PidToWait > 0 {
 		waitForPIDExit(uint32(plan.PidToWait), 20*time.Second)
 	}
-	terminateInstallDirGuiProcesses(plan.InstallDir, plan.ExePath)
+	binExePath := filepath.Join(plan.InstallDir, "resources", "bin", "hacbox-core.exe")
+	svcRunning, svcPointsHere := inspectServiceBinding(binExePath)
+	terminateInstallDirProcesses(plan.InstallDir, plan.ExePath, !(svcRunning && svcPointsHere), logger)
 	time.Sleep(350 * time.Millisecond)
 
 	// MSI direct passive upgrade flow
@@ -165,8 +190,11 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
 		)
 		if err := cmd.Run(); err != nil {
 			logger.logf("msiexec failed: %v", err)
+			writeApplyResult(&plan, false, fmt.Errorf("msiexec failed: %w", err))
+			relaunchHacBox(&plan, logger)
 			return fmt.Errorf("msiexec failed: %w", err)
 		}
+		writeApplyResult(&plan, true, nil)
 		notifyShellIconsChanged()
 		relaunchHacBox(&plan, logger)
 		logger.logf("=== Native MSI update finished ===")
@@ -174,12 +202,13 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
 	}
 
 	if strings.TrimSpace(plan.SourceDir) == "" {
-		return fmt.Errorf("update plan missing sourceDir")
+		err := fmt.Errorf("update plan missing sourceDir")
+		writeApplyResult(&plan, false, err)
+		relaunchHacBox(&plan, logger)
+		return err
 	}
 
 	writable := isDirWritableNative(plan.InstallDir)
-	binExePath := filepath.Join(plan.InstallDir, "resources", "bin", "hacbox-core.exe")
-	svcRunning, svcPointsHere := inspectServiceBinding(binExePath)
 	changedCore, _ := diffCoreBinaries(plan.SourceDir, plan.InstallDir)
 	coreChanged := len(changedCore) > 0
 	needElevation := !writable || (svcRunning && svcPointsHere && coreChanged)
@@ -209,13 +238,18 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
 
 	if applyErr != nil {
 		logger.logf("ERROR: update apply failed (preserving package for retry): %v", applyErr)
+		writeApplyResult(&plan, false, applyErr)
 		// Never remove StageDir if the elevated child timed out and may still be reading from it.
 		if !plan.KeepSource && strings.TrimSpace(plan.StageDir) != "" && !errors.Is(applyErr, errElevatedTimeout) {
 			_ = os.RemoveAll(plan.StageDir)
 		}
+		// Always relaunch HacBox after a clean abort/rollback so the user sees the failure banner
+		// and can retry immediately instead of experiencing a silent dead-end exit.
+		relaunchHacBox(&plan, logger)
 		return applyErr
 	}
 
+	writeApplyResult(&plan, true, nil)
 	if !plan.KeepSource && strings.TrimSpace(plan.StageDir) != "" {
 		_ = os.RemoveAll(plan.StageDir)
 	}
@@ -346,7 +380,7 @@ func waitForPIDExit(pid uint32, timeout time.Duration) {
 	_, _ = windows.WaitForSingleObject(h, uint32(timeout/time.Millisecond))
 }
 
-func terminateInstallDirGuiProcesses(installDir, exePath string) {
+func terminateInstallDirProcesses(installDir, exePath string, includeStdioCore bool, logger *updateLogger) {
 	normDir := strings.ToLower(filepath.Clean(installDir))
 	normExe := strings.ToLower(filepath.Clean(exePath))
 	selfPID := uint32(os.Getpid())
@@ -365,10 +399,21 @@ func terminateInstallDirGuiProcesses(installDir, exePath string) {
 	for {
 		pid := entry.ProcessID
 		name := strings.ToLower(windows.UTF16ToString(entry.ExeFile[:]))
-		if pid != 0 && pid != selfPID && name == "hacbox.exe" {
+		targetMatch := name == "hacbox.exe" || (includeStdioCore && name == "hacbox-core.exe")
+		if pid != 0 && pid != selfPID && targetMatch {
 			if img := strings.ToLower(filepath.Clean(queryProcessImagePath(pid))); img != "" {
 				if img == normExe || strings.HasPrefix(img, normDir+string(os.PathSeparator)) {
 					if h, openErr := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid); openErr == nil {
+						// Give non-service core a brief grace window to exit on its own after GUI exit.
+						if name == "hacbox-core.exe" {
+							if waitSt, _ := windows.WaitForSingleObject(h, 1500); waitSt == uint32(windows.WAIT_OBJECT_0) {
+								_ = windows.CloseHandle(h)
+								goto nextProc
+							}
+						}
+						if logger != nil {
+							logger.logf("Terminating residual installDir process pid=%d name=%s", pid, name)
+						}
 						_ = windows.TerminateProcess(h, 0)
 						_, _ = windows.WaitForSingleObject(h, 3000)
 						_ = windows.CloseHandle(h)
@@ -376,6 +421,7 @@ func terminateInstallDirGuiProcesses(installDir, exePath string) {
 				}
 			}
 		}
+	nextProc:
 		if err := windows.Process32Next(snap, &entry); err != nil {
 			break
 		}
@@ -623,15 +669,56 @@ func mirrorDirectory(sourceDir, installDir string, skipRel map[string]bool, _ bo
 
 func copyFileWithRetry(srcPath, dstPath string) error {
 	var lastErr error
-	for attempt := 0; attempt < 4; attempt++ {
-		err := copyFileDirect(srcPath, dstPath)
-		if err == nil {
+	for attempt := 0; attempt < 16; attempt++ {
+		if err := copyFileDirect(srcPath, dstPath); err == nil {
 			return nil
+		} else {
+			lastErr = err
 		}
-		lastErr = err
-		time.Sleep(250 * time.Millisecond)
+		// Fallback: rename-aside replacement works even when Explorer or antivirus holds a brief
+		// read/image-mapping handle on an old binary.
+		if attempt >= 2 {
+			if err := replaceFileViaRename(srcPath, dstPath); err == nil {
+				return nil
+			} else {
+				lastErr = err
+			}
+		}
+		sleepMs := 200 + attempt*40
+		if sleepMs > 500 {
+			sleepMs = 500
+		}
+		time.Sleep(time.Duration(sleepMs) * time.Millisecond)
 	}
 	return lastErr
+}
+
+func replaceFileViaRename(srcPath, dstPath string) error {
+	tmpNew := fmt.Sprintf("%s.hacbox-new-%d", dstPath, time.Now().UnixNano())
+	tmpOld := fmt.Sprintf("%s.hacbox-old-%d", dstPath, time.Now().UnixNano())
+	if err := copyFileDirect(srcPath, tmpNew); err != nil {
+		_ = os.Remove(tmpNew)
+		return err
+	}
+	hadDst := false
+	if _, statErr := os.Stat(dstPath); statErr == nil {
+		hadDst = true
+		if err := os.Rename(dstPath, tmpOld); err != nil {
+			_ = os.Remove(tmpNew)
+			return err
+		}
+	}
+	if err := os.Rename(tmpNew, dstPath); err != nil {
+		_ = os.Remove(tmpNew)
+		if hadDst {
+			_ = os.Rename(tmpOld, dstPath)
+		}
+		return err
+	}
+	if hadDst {
+		_ = os.Remove(tmpOld)
+	}
+	return nil
 }
 
 func copyFileDirect(srcPath, dstPath string) error {

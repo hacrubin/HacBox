@@ -2095,21 +2095,29 @@ pub fn latency_pill<M>(
     on_press: Option<impl IntoPressHandler<M>>,
 ) -> El {
     let t = &theme.tokens;
-    let (label, fg, bg) = if testing {
-        ("…".to_owned(), t.text_muted, t.block)
+    let key_str = key.into();
+    let (bg, content) = if testing {
+        (
+            t.block,
+            prism_ring_spinner(theme, format!("{key_str}-spin"), 13.0),
+        )
     } else {
         let (fg, bg) = latency_colors(t, latency_ms);
-        (format_latency_ms(latency_ms, timeout_label), fg, bg)
+        let label = format_latency_ms(latency_ms, timeout_label);
+        (
+            bg,
+            text(label).font(theme.ty.mono_sm).color(fg).single_line(),
+        )
     };
 
     let mut pill = row()
-        .key(key.into())
+        .key(key_str)
         .px(8.0)
         .py(3.0)
         .radius(9.0)
         .center_y()
         .fill(bg)
-        .child(text(label).font(theme.ty.mono_sm).color(fg).single_line());
+        .child(content);
 
     if let Some(handler) = on_press {
         pill = pill

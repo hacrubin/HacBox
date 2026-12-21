@@ -172,7 +172,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "HacBox\0"
-            VALUE "FileDescription", "HacBox Desktop\0"
+            VALUE "FileDescription", "HacBox\0"
             VALUE "FileVersion", "{safe_ver}\0"
             VALUE "InternalName", "HacBox\0"
             VALUE "OriginalFilename", "HacBox.exe\0"

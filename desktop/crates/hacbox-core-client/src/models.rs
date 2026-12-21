@@ -553,6 +553,8 @@ pub struct AppSettings {
     pub sync_last_at_ms: i64,
     #[serde(default)]
     pub sync_last_device: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sync_modules: Vec<String>,
     #[serde(default)]
     pub webdav_url: String,
     #[serde(default)]
@@ -565,11 +567,42 @@ pub struct AppSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteModuleInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub version: i32,
+    #[serde(default)]
+    pub present: bool,
+    #[serde(default)]
+    pub compatible: bool,
+    #[serde(default)]
+    pub item_count: i64,
+    #[serde(default)]
+    pub local_count: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudRemoteMeta {
     #[serde(default)]
     pub exists: bool,
     #[serde(default)]
     pub encrypted: bool,
+    #[serde(default)]
+    pub schema_version: i32,
+    #[serde(default)]
+    pub engine_version: i32,
     #[serde(default)]
     pub updated_at_ms: i64,
     #[serde(default)]
@@ -584,6 +617,8 @@ pub struct CloudRemoteMeta {
     pub rule_count: i64,
     #[serde(default)]
     pub size_bytes: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub modules: Vec<RemoteModuleInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

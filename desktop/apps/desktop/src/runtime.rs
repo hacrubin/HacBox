@@ -4,12 +4,16 @@
 //! `LinuxUpdateApplier`; macOS `MacOsPlatformStub` seam).
 
 use std::cmp::Reverse;
+use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::hash::BuildHasher;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
 use hacbox_core_client::SystemProxyCheck;
@@ -51,12 +55,20 @@ pub const fn should_clear_proxy_on_shutdown(
     !detached_for_core_mode && !isolated_run
 }
 
-/// Resolves `PlatformServices` applying optional `--data-dir` override for isolated runs.
+/// Resolves `PlatformServices` applying optional `--data-dir` CLI override (highest precedence)
+/// or persisted `data-dir.json` custom data directory bootstrap pointer.
 pub fn resolve_runtime_services(launch: &LaunchOptions) -> PlatformServices {
     let is_packaged = !cfg!(debug_assertions);
     let mut services = default_platform_services(is_packaged);
     if let Some(ref custom_data_dir) = launch.data_dir_override {
         let _ = std::fs::create_dir_all(custom_data_dir);
+        services.paths.data_dir = custom_data_dir.clone();
+        services.paths.user_data_dir = custom_data_dir.clone();
+        services.paths.updates_dir = custom_data_dir.join("updates");
+    } else if let Some(custom_data_dir) =
+        hacbox_platform::read_custom_data_dir(&services.paths.data_dir)
+        && std::fs::create_dir_all(&custom_data_dir).is_ok()
+    {
         services.paths.data_dir = custom_data_dir.clone();
         services.paths.user_data_dir = custom_data_dir.clone();
         services.paths.updates_dir = custom_data_dir.join("updates");
@@ -667,6 +679,8 @@ pub struct RuntimeController {
     procs_seq: AtomicU64,
     bundles_seq: AtomicU64,
     syncing_tools: Arc<Mutex<std::collections::HashSet<String>>>,
+    updating_rulesets: Arc<Mutex<std::collections::HashSet<String>>>,
+    updating_all_rulesets: Arc<AtomicBool>,
     qr_camera_gen: AtomicU64,
     qr_camera_stop: Mutex<Option<Arc<AtomicBool>>>,
     egress_core: Mutex<EgressProbeCore>,
@@ -832,6 +846,8 @@ impl RuntimeController {
             procs_seq: AtomicU64::new(0),
             bundles_seq: AtomicU64::new(0),
             syncing_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            updating_rulesets: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            updating_all_rulesets: Arc::new(AtomicBool::new(false)),
             qr_camera_gen: AtomicU64::new(0),
             qr_camera_stop: Mutex::new(None),
             egress_core: Mutex::new(EgressProbeCore::new(!started_hidden, true)),
@@ -1747,6 +1763,12 @@ impl RuntimeController {
                 Ok(snap) => self.publish_snapshot(snap),
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
+            AppCommand::SwapRoutingRules(rule_a, rule_b) => {
+                match self.core.rule_swap_order(&rule_a, &rule_b) {
+                    Ok(snap) => self.publish_snapshot(snap),
+                    Err(e) => self.toast(ToastTone::Error, e.to_string()),
+                }
+            }
             AppCommand::DeleteRoutingRule(id) => match self.core.rule_delete(id) {
                 Ok(snap) => self.publish_snapshot(snap),
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
@@ -1807,12 +1829,57 @@ impl RuntimeController {
                 }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
-            AppCommand::UpdateRuleSet(tag) => match self.core.ruleset_update(&tag) {
-                Ok(_) => {
-                    let _ = self.bus.send(AppCommand::RefreshRuleSets);
+            AppCommand::UpdateRuleSet(tag) => {
+                if self.updating_all_rulesets.load(Ordering::Acquire) {
+                    return;
                 }
-                Err(e) => self.toast(ToastTone::Error, e.to_string()),
-            },
+                let acquired = {
+                    let mut active = self.updating_rulesets.lock().unwrap();
+                    if self.updating_all_rulesets.load(Ordering::Acquire) {
+                        false
+                    } else {
+                        active.insert(tag.clone())
+                    }
+                };
+                if !acquired {
+                    return;
+                }
+                let tag_ui = tag.clone();
+                self.app_handle.update(move |st, _| {
+                    st.updating_ruleset_tags.insert(tag_ui);
+                });
+                let this = Arc::clone(self);
+                thread::spawn(move || {
+                    let res = this.core.ruleset_update(&tag);
+                    if let Ok(list) = this.core.ruleset_list() {
+                        this.app_handle.update(move |st, _| {
+                            st.rule_sets = list;
+                        });
+                    }
+                    this.updating_rulesets.lock().unwrap().remove(&tag);
+                    let tag_done = tag.clone();
+                    this.app_handle.update(move |st, _| {
+                        st.updating_ruleset_tags.remove(&tag_done);
+                    });
+                    match res {
+                        Ok(_) => {
+                            let is_en = this
+                                .latest_snapshot
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|s| s.settings.language.eq_ignore_ascii_case("EN"));
+                            let msg = if is_en {
+                                format!("Rule set '{tag}' updated")
+                            } else {
+                                format!("规则集 {tag} 已更新")
+                            };
+                            this.toast(ToastTone::Success, msg);
+                        }
+                        Err(e) => this.toast(ToastTone::Error, e.to_string()),
+                    }
+                });
+            }
             AppCommand::DeleteRuleSet(tag) => match self.core.ruleset_delete(&tag) {
                 Ok(_) => {
                     let _ = self.bus.send(AppCommand::RefreshRuleSets);
@@ -1820,16 +1887,71 @@ impl RuntimeController {
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
             AppCommand::UpdateAllRuleSets => {
-                let this = Arc::clone(self);
-                thread::spawn(move || match this.core.ruleset_update_all() {
-                    Ok(_) => {
-                        if let Ok(list) = this.core.ruleset_list() {
-                            this.app_handle.update(move |st, _| {
-                                st.rule_sets = list;
-                            });
-                        }
+                {
+                    let active = self.updating_rulesets.lock().unwrap();
+                    if !active.is_empty() {
+                        return;
                     }
-                    Err(e) => this.toast(ToastTone::Error, e.to_string()),
+                    if self
+                        .updating_all_rulesets
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                self.app_handle.update(|st, _| {
+                    st.updating_all_rulesets = true;
+                });
+                let this = Arc::clone(self);
+                thread::spawn(move || {
+                    let res = this.core.ruleset_update_all();
+                    if let Ok(list) = this.core.ruleset_list() {
+                        this.app_handle.update(move |st, _| {
+                            st.rule_sets = list;
+                        });
+                    }
+                    this.updating_all_rulesets.store(false, Ordering::Release);
+                    this.app_handle.update(|st, _| {
+                        st.updating_all_rulesets = false;
+                    });
+                    match res {
+                        Ok(val) => {
+                            let updated = val.get("updated").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let changed = val.get("changed").and_then(|v| v.as_u64());
+                            let is_en = this
+                                .latest_snapshot
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|s| s.settings.language.eq_ignore_ascii_case("EN"));
+                            let msg = match changed {
+                                Some(0) if updated > 0 => {
+                                    if is_en {
+                                        format!("All {updated} rule sets are already up to date")
+                                    } else {
+                                        format!("全部 {updated} 个规则集已是最新")
+                                    }
+                                }
+                                Some(c) if c > 0 => {
+                                    if is_en {
+                                        format!("Updated {c}/{updated} rule sets")
+                                    } else {
+                                        format!("已更新 {c} 个规则集（共检查 {updated} 个）")
+                                    }
+                                }
+                                _ => {
+                                    if is_en {
+                                        format!("Updated {updated} rule sets")
+                                    } else {
+                                        format!("已更新 {updated} 个规则集")
+                                    }
+                                }
+                            };
+                            this.toast(ToastTone::Success, msg);
+                        }
+                        Err(e) => this.toast(ToastTone::Error, e.to_string()),
+                    }
                 });
             }
 
@@ -2157,21 +2279,75 @@ impl RuntimeController {
                     }
                 });
             }
-            AppCommand::CloudSyncUpload => self.run_cloud_sync(|c| c.sync_push().map(|_| ())),
-            AppCommand::CloudSyncDownload => {
+            AppCommand::CloudSyncUpload { modules } => {
                 let this = Arc::clone(self);
                 self.app_handle.update(|st, _| st.cloud_sync_busy = true);
                 thread::spawn(move || {
-                    let res = this.core.sync_pull();
-                    this.app_handle.update(|st, _| st.cloud_sync_busy = false);
+                    let mod_slice = if modules.is_empty() {
+                        None
+                    } else {
+                        Some(modules.as_slice())
+                    };
+                    let res = this.core.sync_push(mod_slice);
                     match res {
                         Ok(val) => {
                             this.maybe_publish_nested_state(&val);
                             if let Ok(snap) = this.core.get_state() {
                                 this.publish_snapshot(snap);
                             }
+                            if let Ok(meta) = this.core.sync_inspect() {
+                                this.app_handle.update(move |st, _| {
+                                    st.cloud_remote_meta = Some(meta);
+                                });
+                            }
+                            this.app_handle.update(|st, _| {
+                                st.cloud_sync_busy = false;
+                                st.push_toast(
+                                    ToastTone::Success,
+                                    st.strings().cloud_sync_status_ok,
+                                );
+                            });
                         }
-                        Err(e) => this.toast(ToastTone::Error, e.to_string()),
+                        Err(e) => {
+                            this.app_handle.update(|st, _| st.cloud_sync_busy = false);
+                            this.toast(ToastTone::Error, e.to_string());
+                        }
+                    }
+                });
+            }
+            AppCommand::CloudSyncDownload { modules } => {
+                let this = Arc::clone(self);
+                self.app_handle.update(|st, _| st.cloud_sync_busy = true);
+                thread::spawn(move || {
+                    let mod_slice = if modules.is_empty() {
+                        None
+                    } else {
+                        Some(modules.as_slice())
+                    };
+                    let res = this.core.sync_pull(mod_slice);
+                    match res {
+                        Ok(val) => {
+                            this.maybe_publish_nested_state(&val);
+                            if let Ok(snap) = this.core.get_state() {
+                                this.publish_snapshot(snap);
+                            }
+                            if let Ok(meta) = this.core.sync_inspect() {
+                                this.app_handle.update(move |st, _| {
+                                    st.cloud_remote_meta = Some(meta);
+                                });
+                            }
+                            this.app_handle.update(|st, _| {
+                                st.cloud_sync_busy = false;
+                                st.push_toast(
+                                    ToastTone::Success,
+                                    st.strings().cloud_sync_status_ok,
+                                );
+                            });
+                        }
+                        Err(e) => {
+                            this.app_handle.update(|st, _| st.cloud_sync_busy = false);
+                            this.toast(ToastTone::Error, e.to_string());
+                        }
                     }
                 });
             }
@@ -2195,6 +2371,22 @@ impl RuntimeController {
                 fields,
                 reload_if_running,
             } => {
+                // Immediately synchronize native window/tray menu color scheme when themeMode is saved,
+                // without waiting for the core RPC round-trip.
+                if fields.is_empty()
+                    || fields
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case("themeMode") || f == "theme_mode")
+                {
+                    let scheme = if settings.theme_mode.eq_ignore_ascii_case("DARK") {
+                        rune::ColorScheme::Dark
+                    } else if settings.theme_mode.eq_ignore_ascii_case("LIGHT") {
+                        rune::ColorScheme::Light
+                    } else {
+                        rune::ColorScheme::System
+                    };
+                    self.app_handle.set_color_scheme(scheme);
+                }
                 let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
                 let fields_opt = if field_refs.is_empty() {
                     None
@@ -2281,9 +2473,15 @@ impl RuntimeController {
                     return;
                 };
                 settings.tun_enabled = !settings.tun_enabled;
+                let fields: &[&str] = if settings.tun_enabled && settings.win_bridge_enabled {
+                    settings.win_bridge_enabled = false;
+                    &["tunEnabled", "winBridgeEnabled"]
+                } else {
+                    &["tunEnabled"]
+                };
                 match self
                     .core
-                    .settings_update(&settings, Some(&["tunEnabled"]), None, true)
+                    .settings_update(&settings, Some(fields), None, true)
                 {
                     Ok(snap) => self.publish_snapshot(snap),
                     Err(e) => self.toast(ToastTone::Error, e.to_string()),
@@ -2300,9 +2498,15 @@ impl RuntimeController {
                     return;
                 };
                 settings.win_bridge_enabled = !settings.win_bridge_enabled;
+                let fields: &[&str] = if settings.win_bridge_enabled && settings.tun_enabled {
+                    settings.tun_enabled = false;
+                    &["winBridgeEnabled", "tunEnabled"]
+                } else {
+                    &["winBridgeEnabled"]
+                };
                 match self
                     .core
-                    .settings_update(&settings, Some(&["winBridgeEnabled"]), None, true)
+                    .settings_update(&settings, Some(fields), None, true)
                 {
                     Ok(snap) => self.publish_snapshot(snap),
                     Err(e) => self.toast(ToastTone::Error, e.to_string()),
@@ -2444,7 +2648,7 @@ impl RuntimeController {
 
             // External URLs, Sing-Box Dashboard & Shell Lifecycle
             AppCommand::OpenSingBoxDashboard => {
-                let url = {
+                let target = {
                     let guard = self.latest_snapshot.lock().unwrap();
                     guard.as_ref().and_then(|snap| {
                         if snap.status.state == CoreState::Running
@@ -2452,14 +2656,31 @@ impl RuntimeController {
                         {
                             let port = snap.status.active_native_port.unwrap_or(0);
                             if port >= 1024 {
-                                return Some(format!("http://127.0.0.1:{port}/dashboard/"));
+                                return Some((
+                                    port,
+                                    snap.settings.external_controller.native.secret.clone(),
+                                    snap.settings.theme_mode.clone(),
+                                    snap.settings.language.clone(),
+                                ));
                             }
                         }
                         None
                     })
                 };
-                if let Some(u) = url {
-                    self.open_external_url_safe(&u);
+                if let Some((port, secret, theme_mode, language)) = target {
+                    let api_origin = format!("http://127.0.0.1:{port}");
+                    let open_url = if let Some((handoff_port, nonce)) =
+                        spawn_dashboard_handoff_server(
+                            api_origin.clone(),
+                            secret,
+                            theme_mode,
+                            language,
+                        ) {
+                        format!("{api_origin}/dashboard/?hacbox_handoff={handoff_port}:{nonce}")
+                    } else {
+                        format!("{api_origin}/dashboard/")
+                    };
+                    self.open_external_url_safe(&open_url);
                 } else {
                     self.toast(
                         ToastTone::Warning,
@@ -2473,6 +2694,80 @@ impl RuntimeController {
             AppCommand::OpenDataDir => {
                 if let Err(e) = rune::open_path(&self.paths.data_dir) {
                     self.toast(ToastTone::Error, format!("Failed to open data dir: {e}"));
+                }
+            }
+            AppCommand::ChangeDataDir {
+                target_dir,
+                migrate,
+            } => {
+                let default_dir = hacbox_platform::default_os_data_dir();
+                let install_dir = self.paths.executable_path.parent();
+                let current_dir = &self.paths.data_dir;
+
+                let op_result: Result<std::path::PathBuf, String> = (|| match target_dir {
+                    Some(raw) => {
+                        let validated = hacbox_platform::validate_custom_data_dir(
+                            &raw,
+                            install_dir,
+                            current_dir,
+                            migrate,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
+                            hacbox_platform::migrate_data_dir_contents(current_dir, &validated)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if hacbox_platform::paths_equal(&validated, &default_dir) {
+                            hacbox_platform::write_custom_data_dir(&default_dir, None)
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            hacbox_platform::write_custom_data_dir(&default_dir, Some(&validated))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(validated)
+                    }
+                    None => {
+                        let validated = hacbox_platform::validate_custom_data_dir(
+                            &default_dir,
+                            install_dir,
+                            current_dir,
+                            migrate,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
+                            hacbox_platform::migrate_data_dir_contents(current_dir, &validated)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        hacbox_platform::write_custom_data_dir(&default_dir, None)
+                            .map_err(|e| e.to_string())?;
+                        Ok(validated)
+                    }
+                })();
+
+                match op_result {
+                    Ok(target) => {
+                        if self.isolated_run {
+                            let display = target.to_string_lossy().into_owned();
+                            self.app_handle.update(move |st, _| {
+                                st.close_modal();
+                                st.push_toast(
+                                    ToastTone::Success,
+                                    format!("{} ({display})", st.strings().custom_data_dir),
+                                );
+                            });
+                        } else {
+                            crate::renderer::disarm_gpu_probe_on_quit();
+                            self.shutdown_sync();
+                            self.app_handle.relaunch();
+                        }
+                    }
+                    Err(msg) => {
+                        let err_copy = msg.clone();
+                        self.app_handle.update(move |st, _| {
+                            st.modal_edits.data_dir_error = Some(err_copy);
+                        });
+                        self.toast(ToastTone::Error, msg);
+                    }
                 }
             }
             AppCommand::WindowVisibilityChanged(visible) => {
@@ -2993,6 +3288,142 @@ impl RuntimeController {
     }
 }
 
+fn generate_handoff_nonce_64() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let pid = std::process::id();
+    let w0 = RandomState::new().hash_one((nanos, pid, 1u8));
+    let w1 = RandomState::new().hash_one((nanos.rotate_left(17), pid, 2u8));
+    let w2 = RandomState::new().hash_one((nanos.rotate_left(33), pid, 3u8));
+    let w3 = RandomState::new().hash_one((nanos.rotate_left(49), pid, 4u8));
+    format!("{w0:016x}{w1:016x}{w2:016x}{w3:016x}")
+}
+
+fn dashboard_theme_token(theme_mode: &str) -> &'static str {
+    match theme_mode.trim().to_ascii_uppercase().as_str() {
+        "DARK" => "dark",
+        "LIGHT" => "light",
+        _ => "system",
+    }
+}
+
+fn dashboard_lang_token(language: &str) -> &'static str {
+    match language.trim().to_ascii_uppercase().as_str() {
+        "ZH_CN" | "ZH-CN" => "zh-Hans",
+        "ZH_TW" | "ZH-TW" => "zh-Hant",
+        "EN" | "EN_US" | "EN-US" => "en",
+        _ => "system",
+    }
+}
+
+/// Spawns a short-lived (20s), single-use, IPv4-loopback HTTP handoff listener that serves the
+/// sing-box API origin + secret strictly to `Origin == api_origin` presenting a matching 256-bit
+/// nonce. Keeps persistent secrets out of browser URLs, OS command lines, and history logs.
+fn spawn_dashboard_handoff_server(
+    api_origin: String,
+    secret: String,
+    theme_mode: String,
+    language: String,
+) -> Option<(u16, String)> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let _ = listener.set_nonblocking(true);
+    let nonce = generate_handoff_nonce_64();
+    let expected_nonce = nonce.clone();
+    let payload_body = serde_json::json!({
+        "url": api_origin,
+        "secret": secret,
+        "theme": dashboard_theme_token(&theme_mode),
+        "lang": dashboard_lang_token(&language),
+    })
+    .to_string();
+
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+                    let mut buf = [0u8; 4096];
+                    let mut n = 0usize;
+                    while n < buf.len() {
+                        match stream.read(&mut buf[n..]) {
+                            Ok(0) => break,
+                            Ok(k) => {
+                                n += k;
+                                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut lines = req.lines();
+                    let first_line = lines.next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let mut origin_hdr: Option<&str> = None;
+                    for line in lines {
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("origin")
+                        {
+                            origin_hdr = Some(v.trim());
+                        }
+                    }
+
+                    let origin_ok =
+                        origin_hdr.is_some_and(|o| o.eq_ignore_ascii_case(api_origin.as_str()));
+
+                    if method.eq_ignore_ascii_case("OPTIONS") && origin_ok {
+                        let resp = format!(
+                            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {api_origin}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 30\r\nVary: Origin\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        continue;
+                    }
+
+                    let expected_target = format!("/bootstrap?nonce={expected_nonce}");
+                    if method.eq_ignore_ascii_case("GET") && origin_ok && target == expected_target
+                    {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: {api_origin}\r\nVary: Origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload_body.len(),
+                            payload_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        break;
+                    }
+
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Some((port, nonce))
+}
+
 fn build_platform_autostart(services: &PlatformServices) -> Arc<dyn AutostartHost> {
     #[cfg(target_os = "linux")]
     {
@@ -3260,5 +3691,101 @@ mod tests {
         assert!(cmds.iter().any(
             |c| matches!(c, AppCommand::RefreshAppBundles { scope, .. } if scope == "win_bridge")
         ));
+    }
+
+    #[test]
+    fn dashboard_handoff_server_enforces_origin_nonce_and_single_use() {
+        use std::net::TcpStream;
+
+        fn send_raw_http(port: u16, req: &str) -> std::io::Result<String> {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+            stream.write_all(req.as_bytes())?;
+            stream.flush()?;
+            let mut out = String::new();
+            let _ = stream.read_to_string(&mut out);
+            Ok(out)
+        }
+
+        let origin = "http://127.0.0.1:9091";
+        let secret = "top-secret-123456";
+        let (port, nonce) = spawn_dashboard_handoff_server(
+            origin.into(),
+            secret.into(),
+            "DARK".into(),
+            "ZH_CN".into(),
+        )
+        .expect("loopback handoff listener must bind");
+        assert_eq!(nonce.len(), 64);
+
+        // 1. Wrong Origin -> 403 Forbidden, zero secret leakage.
+        let bad_origin = send_raw_http(
+            port,
+            &format!(
+                "GET /bootstrap?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("wrong-origin request must reach server");
+        assert!(bad_origin.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(!bad_origin.contains(secret));
+
+        // 2. Right Origin + wrong nonce -> 403 Forbidden, zero secret leakage.
+        let bad_nonce = send_raw_http(
+            port,
+            &format!(
+                "GET /bootstrap?nonce=deadbeef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("wrong-nonce request must reach server");
+        assert!(bad_nonce.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(!bad_nonce.contains(secret));
+
+        // 3. CORS preflight OPTIONS with matching Origin -> 204 No Content without consuming nonce.
+        let preflight = send_raw_http(
+            port,
+            &format!(
+                "OPTIONS /bootstrap?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("preflight OPTIONS must succeed");
+        assert!(preflight.starts_with("HTTP/1.1 204 No Content"));
+        assert!(preflight.contains(&format!("Access-Control-Allow-Origin: {origin}")));
+
+        // 4. Valid GET with matching Origin + nonce -> 200 OK JSON payload + no-store.
+        let ok_resp = send_raw_http(
+            port,
+            &format!(
+                "GET /bootstrap?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("valid GET must succeed");
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(ok_resp.contains("Cache-Control: no-store"));
+        assert!(ok_resp.contains(&format!("Access-Control-Allow-Origin: {origin}")));
+        let body = ok_resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .expect("HTTP response must include body");
+        let parsed: serde_json::Value =
+            serde_json::from_str(body).expect("handoff body must be valid JSON");
+        assert_eq!(parsed["url"], origin);
+        assert_eq!(parsed["secret"], secret);
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["lang"], "zh-Hans");
+
+        // 5. Listener shuts down immediately after single successful exchange (single-use).
+        let mut closed = false;
+        for _ in 0..20 {
+            if TcpStream::connect(("127.0.0.1", port)).is_err() {
+                closed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            closed,
+            "handoff listener must close immediately after serving one valid bootstrap"
+        );
     }
 }

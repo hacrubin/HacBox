@@ -843,6 +843,17 @@ pub struct ConfirmDialogState {
     pub on_confirm: AppCommand,
 }
 
+/// Canonical ordered list of decoupled v2 Cloud Sync modules (matches Go `cloudsync.AllModuleIDs`).
+pub const ALL_SYNC_MODULES: &[&str] = &[
+    "subscriptions",
+    "policy_groups",
+    "routing",
+    "custom_rulesets",
+    "proxy_network",
+    "per_app",
+    "appearance",
+];
+
 /// Active modal dialog overlay state (singleton field on `HacAppState`).
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::large_enum_variant)]
@@ -869,6 +880,8 @@ pub enum ActiveModal {
         command: String,
     },
     CloudSyncEditor(CloudSyncEditorKind),
+    DataDirEditor,
+    LocalProxyDialog,
     TailscalePeerDetail(String),
     TrafficFilter,
     Onboarding,
@@ -1067,6 +1080,7 @@ pub struct ToolUiState {
     pub sync_file_edit: TextEdit,
     pub sync_edits_synced: bool,
     pub sync_pending_restore_prompt: bool,
+    pub sync_restore_modules: Vec<String>,
 
     // Settings
     pub mixed_port_edit: TextEdit,
@@ -1124,6 +1138,7 @@ impl Default for ToolUiState {
             sync_file_edit: TextEdit::new("hacbox-sync-v1.json"),
             sync_edits_synced: false,
             sync_pending_restore_prompt: false,
+            sync_restore_modules: Vec::new(),
             mixed_port_edit: TextEdit::new("2080"),
             tun_mtu_edit: TextEdit::new("9000"),
             remote_dns_edit: TextEdit::default(),
@@ -1266,6 +1281,16 @@ pub struct ModalEdits {
     pub onboarding_step: usize,
     pub onboarding_preset: OnboardingPreset,
     pub mode_guide_tab: usize,
+
+    // LocalProxyDialog (Quick Local Proxy Settings)
+    pub local_proxy_port: TextEdit,
+    pub local_proxy_allow_lan: bool,
+    pub local_proxy_error: Option<String>,
+
+    // DataDirEditor (Custom Data Directory)
+    pub data_dir_path: TextEdit,
+    pub data_dir_migrate: bool,
+    pub data_dir_error: Option<String>,
 }
 
 /// Central application state owned by Rune's UI runtime and updated on the UI thread
@@ -1286,6 +1311,11 @@ pub struct HacAppState {
     /// True when `NavPage::Settings` was pushed standalone (e.g. via Dashboard TitleBar gear)
     /// so it renders full-stage with a `←` Back button instead of embedded inside Tools Split.
     pub settings_standalone: bool,
+    /// True when ANY tool-hub member (`Settings`, `TrafficStats`, `Connections`, `WinBridge`,
+    /// `AppProxy`, `Updates`, etc.) was pushed standalone from Dashboard / another primary tab so
+    /// it renders full-stage without the Tools Master Rail (1:1 Electron `App.tsx` `subPage`).
+    pub standalone_subpage: bool,
+    pub standalone_stack: Vec<NavPage>,
     pub return_page: NavPage,
     pub update_tab: UpdateTab,
     pub proxies_subtab: usize,
@@ -1352,6 +1382,8 @@ pub struct HacAppState {
     pub traffic_range: String,
     pub connections: Vec<ActiveConnection>,
     pub rule_sets: RuleSetsListResponse,
+    pub updating_ruleset_tags: HashSet<String>,
+    pub updating_all_rulesets: bool,
     pub cloud_remote_meta: Option<CloudRemoteMeta>,
     pub cloud_sync_busy: bool,
 
@@ -1464,6 +1496,8 @@ impl HacAppState {
             tools_narrow_pushed: false,
             last_tool_page: NavPage::Connections,
             settings_standalone: false,
+            standalone_subpage: false,
+            standalone_stack: Vec::new(),
             return_page: NavPage::Dashboard,
             update_tab: UpdateTab::App,
             proxies_subtab: 0,
@@ -1522,6 +1556,8 @@ impl HacAppState {
             traffic_range: "day".into(),
             connections: Vec::new(),
             rule_sets: RuleSetsListResponse::default(),
+            updating_ruleset_tags: HashSet::new(),
+            updating_all_rulesets: false,
             cloud_remote_meta: None,
             cloud_sync_busy: false,
             installed_apps: Vec::new(),
@@ -1664,6 +1700,14 @@ impl HacAppState {
         (viewport_w - self.effective_sidebar_mode(viewport_w).width()).max(320.0)
     }
 
+    /// Returns `true` when the active tool-hub page is displayed as a standalone full-stage
+    /// subpage (pushed from Dashboard/outside Tools) with NO Tools Master Rail.
+    pub fn is_standalone_subpage(&self) -> bool {
+        self.page.is_tool_hub_member()
+            && (self.standalone_subpage
+                || (self.page == NavPage::Settings && self.settings_standalone))
+    }
+
     /// Computes the actual inner pixel width available to the active detail pane
     /// (subtracting outer gutter and the `286`/`310pt` Tools Master Rail + `22pt` gap when split).
     pub fn detail_pane_width(&self, viewport_w: f32) -> f32 {
@@ -1677,7 +1721,7 @@ impl HacAppState {
         };
         let content_w = (stage_w.min(1600.0) - 2.0 * gutter).max(320.0);
         if self.page.is_tool_hub_member()
-            && !(self.page == NavPage::Settings && self.settings_standalone)
+            && !self.is_standalone_subpage()
             && stage_w >= PRISM_TOOLS_SPLIT_BREAKPOINT
         {
             let master_w = if stage_w >= 1220.0 { 310.0 } else { 286.0 };
@@ -1687,20 +1731,41 @@ impl HacAppState {
         }
     }
 
+    /// Opens any tool-hub page as a full-stage standalone pushed screen (e.g. from Dashboard
+    /// Traffic / Connections / Transparent Proxy / TUN Mode / Settings gear) with a TitleBar `←`
+    /// Back button and ZERO Tools Master Rail (1:1 Electron `openSubPage`).
+    pub fn open_standalone_subpage(&mut self, next: NavPage) {
+        if self.is_standalone_subpage() {
+            if self.page != next && self.standalone_stack.last().copied() != Some(self.page) {
+                self.standalone_stack.push(self.page);
+            }
+        } else if self.page != next {
+            self.return_page = self.page;
+            self.standalone_stack.clear();
+        }
+        self.standalone_subpage = true;
+        self.settings_standalone = next == NavPage::Settings;
+        self.navigate_internal(next, true);
+    }
+
     /// Opens Settings as a full-stage standalone pushed screen (from Dashboard gear),
     /// remembering the caller page for the TitleBar `←` Back button.
     pub fn open_standalone_settings(&mut self) {
-        if self.page != NavPage::Settings {
-            self.return_page = self.page;
-        }
-        self.settings_standalone = true;
-        self.navigate(NavPage::Settings);
+        self.open_standalone_subpage(NavPage::Settings);
     }
 
-    /// Exits standalone Settings back to `self.return_page`.
+    /// Exits a standalone subpage back through `standalone_stack` or to `self.return_page`.
     pub fn go_back_from_standalone(&mut self) {
+        if let Some(prev) = self.standalone_stack.pop() {
+            self.standalone_subpage = true;
+            self.settings_standalone = prev == NavPage::Settings;
+            self.navigate_internal(prev, true);
+            return;
+        }
+        self.standalone_subpage = false;
         self.settings_standalone = false;
-        let target = if self.return_page == NavPage::Settings {
+        self.standalone_stack.clear();
+        let target = if self.return_page.is_tool_hub_member() {
             NavPage::Dashboard
         } else {
             self.return_page
@@ -1708,17 +1773,26 @@ impl HacAppState {
         self.navigate(target);
     }
 
-    /// Opens Updates directly on the requested tab (`App` or `Core`) inside Tools.
+    /// Opens Updates directly on the requested tab (`App` or `Core`).
+    /// Preserves standalone stack if already navigating from a standalone screen (e.g. Dashboard -> Settings -> Updates).
     pub fn open_updates_tab(&mut self, tab: UpdateTab) {
         self.update_tab = tab;
-        self.settings_standalone = false;
-        self.navigate(NavPage::Updates);
-        self.tools_narrow_pushed = true;
+        if self.is_standalone_subpage() {
+            self.open_standalone_subpage(NavPage::Updates);
+        } else {
+            self.standalone_subpage = false;
+            self.settings_standalone = false;
+            self.standalone_stack.clear();
+            self.navigate(NavPage::Updates);
+            self.tools_narrow_pushed = true;
+        }
     }
 
     pub fn navigate_primary(&mut self, item: PrimaryNavItem) {
         self.close_popover();
+        self.standalone_subpage = false;
         self.settings_standalone = false;
+        self.standalone_stack.clear();
         match item {
             PrimaryNavItem::Dashboard => self.navigate(NavPage::Dashboard),
             PrimaryNavItem::Proxies => self.navigate(NavPage::Proxies),
@@ -1737,12 +1811,18 @@ impl HacAppState {
     }
 
     pub fn navigate(&mut self, next: NavPage) {
+        self.navigate_internal(next, false);
+    }
+
+    fn navigate_internal(&mut self, next: NavPage, preserve_standalone: bool) {
         self.close_popover();
-        if next != NavPage::Settings {
+        if !preserve_standalone {
+            self.standalone_subpage = false;
             self.settings_standalone = false;
+            self.standalone_stack.clear();
         }
         if next.is_tool_hub_member() {
-            if !(next == NavPage::Settings && self.settings_standalone) {
+            if !self.is_standalone_subpage() && !preserve_standalone {
                 self.last_tool_page = next;
                 self.tools_narrow_pushed = true;
             }
@@ -1783,6 +1863,14 @@ impl HacAppState {
             }
             NavPage::PolicyGroups => self.dispatch(AppCommand::RefreshPolicyGroups),
             NavPage::Tailscale => self.dispatch(AppCommand::RefreshTailscale),
+            NavPage::CloudSync => {
+                if !self.settings.webdav_url.trim().is_empty()
+                    && self.cloud_remote_meta.is_none()
+                    && !self.cloud_sync_busy
+                {
+                    self.dispatch(AppCommand::CloudSyncInspect);
+                }
+            }
             NavPage::WinBridge | NavPage::AppProxy => {
                 let scope = if next == NavPage::WinBridge {
                     "win_bridge"
@@ -1927,9 +2015,9 @@ impl HacAppState {
         }
     }
 
-    /// Returns the strictly loopback-verified sing-box native dashboard URL when active,
-    /// matching `#5` & `#19`'s zero-webview system-browser strategy.
-    pub fn singbox_dashboard_url(&self) -> Option<String> {
+    /// Returns the strictly loopback-verified sing-box native API root origin (`http://127.0.0.1:{port}`)
+    /// without `/dashboard/` — the exact URL expected by `sing-box-dashboard` gRPC-Web clients.
+    pub fn singbox_api_origin(&self) -> Option<String> {
         if self.status.state != CoreState::Running
             || self.status.native_dashboard_ready != Some(true)
         {
@@ -1939,7 +2027,14 @@ impl HacAppState {
         if port < 1024 {
             return None;
         }
-        Some(format!("http://127.0.0.1:{port}/dashboard/"))
+        Some(format!("http://127.0.0.1:{port}"))
+    }
+
+    /// Returns the strictly loopback-verified sing-box native dashboard URL when active,
+    /// matching `#5` & `#19`'s zero-webview system-browser strategy.
+    pub fn singbox_dashboard_url(&self) -> Option<String> {
+        self.singbox_api_origin()
+            .map(|origin| format!("{origin}/dashboard/"))
     }
 
     /// Applies an incoming `StateSnapshot` iff accepted by `SnapshotVersionGuard`.
@@ -2411,8 +2506,31 @@ impl HacAppState {
             ActiveModal::BackupImport => {
                 self.tools.backup_import_edit.clear();
             }
-            ActiveModal::CloudSyncEditor(_) => {
+            ActiveModal::CloudSyncEditor(kind) => {
+                let kind = *kind;
                 self.sync_tool_edits_from_settings(true);
+                if kind == CloudSyncEditorKind::RestoreConfirm {
+                    self.init_sync_restore_modules();
+                }
+            }
+            ActiveModal::DataDirEditor => {
+                self.modal_edits
+                    .data_dir_path
+                    .replace_text(self.data_dir.clone());
+                self.modal_edits.data_dir_migrate = true;
+                self.modal_edits.data_dir_error = None;
+            }
+            ActiveModal::LocalProxyDialog => {
+                let port = if self.settings.mixed_port > 0 {
+                    self.settings.mixed_port
+                } else {
+                    2080
+                };
+                self.modal_edits
+                    .local_proxy_port
+                    .replace_text(port.to_string());
+                self.modal_edits.local_proxy_allow_lan = self.settings.allow_lan;
+                self.modal_edits.local_proxy_error = None;
             }
             ActiveModal::TrafficFilter => {
                 let b = self.tools.traffic_min_bytes;
@@ -2562,6 +2680,13 @@ impl HacAppState {
         self.dispatch(AppCommand::RefreshRuleSets);
     }
 
+    /// Opens the 1:1 Electron / Android Quick Local Proxy Settings dialog from Dashboard.
+    pub fn open_local_proxy_dialog(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::LocalProxyDialog;
+        self.sync_modal_edits_from_active();
+    }
+
     pub fn open_per_app_manual_rule(&mut self, scope: impl Into<String>) {
         self.close_popover();
         let default_mode = if self.platform == PlatformKind::MacOS {
@@ -2621,6 +2746,123 @@ impl HacAppState {
         self.close_popover();
         self.modal = ActiveModal::CloudSyncEditor(kind);
         self.sync_modal_edits_from_active();
+    }
+
+    pub fn open_data_dir_editor(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::DataDirEditor;
+        self.sync_modal_edits_from_active();
+    }
+
+    /// Returns the canonically ordered active Cloud Sync module list (defaults to all 7 when empty).
+    pub fn effective_sync_modules(&self) -> Vec<String> {
+        let mut selected: Vec<String> = ALL_SYNC_MODULES
+            .iter()
+            .filter(|id| {
+                self.settings
+                    .sync_modules
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(id))
+            })
+            .map(|id| (*id).to_string())
+            .collect();
+        if selected.is_empty() {
+            selected = ALL_SYNC_MODULES
+                .iter()
+                .map(|id| (*id).to_string())
+                .collect();
+        }
+        selected
+    }
+
+    pub fn is_sync_module_selected(&self, id: &str) -> bool {
+        if self.settings.sync_modules.is_empty() {
+            return true;
+        }
+        self.settings
+            .sync_modules
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case(id))
+    }
+
+    pub fn toggle_sync_module(&mut self, id: &str) {
+        let mut current = self.effective_sync_modules();
+        if let Some(pos) = current.iter().position(|x| x.eq_ignore_ascii_case(id)) {
+            if current.len() <= 1 {
+                return;
+            }
+            current.remove(pos);
+        } else if ALL_SYNC_MODULES.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+            current.push(id.to_ascii_lowercase());
+            current.sort_by_key(|k| {
+                ALL_SYNC_MODULES
+                    .iter()
+                    .position(|x| x.eq_ignore_ascii_case(k))
+                    .unwrap_or(99)
+            });
+        }
+        self.settings.sync_modules = current;
+        self.dispatch(AppCommand::SaveSettings {
+            settings: Box::new(self.settings.clone()),
+            fields: vec!["syncModules".into()],
+            reload_if_running: false,
+        });
+    }
+
+    pub fn init_sync_restore_modules(&mut self) {
+        let preferred = self.effective_sync_modules();
+        let next = if let Some(meta) = self.cloud_remote_meta.as_ref().filter(|m| m.exists)
+            && !meta.modules.is_empty()
+        {
+            let compatible_ids: Vec<String> = meta
+                .modules
+                .iter()
+                .filter(|m| m.present && m.compatible)
+                .map(|m| m.id.clone())
+                .collect();
+            let intersected: Vec<String> = compatible_ids
+                .iter()
+                .filter(|id| preferred.iter().any(|p| p.eq_ignore_ascii_case(id)))
+                .cloned()
+                .collect();
+            if intersected.is_empty() {
+                compatible_ids
+            } else {
+                intersected
+            }
+        } else {
+            preferred
+        };
+        self.tools.sync_restore_modules = next;
+    }
+
+    pub fn toggle_sync_restore_module(&mut self, id: &str) {
+        if let Some(pos) = self
+            .tools
+            .sync_restore_modules
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(id))
+        {
+            self.tools.sync_restore_modules.remove(pos);
+        } else {
+            self.tools
+                .sync_restore_modules
+                .push(id.to_ascii_lowercase());
+            self.tools.sync_restore_modules.sort_by_key(|k| {
+                ALL_SYNC_MODULES
+                    .iter()
+                    .position(|x| x.eq_ignore_ascii_case(k))
+                    .unwrap_or(99)
+            });
+        }
+    }
+
+    pub fn is_using_custom_data_dir(&self) -> bool {
+        let def = hacbox_platform::default_os_data_dir();
+        if self.launch.data_dir_override.is_some() {
+            return hacbox_platform::read_custom_data_dir(&def).is_some();
+        }
+        !hacbox_platform::paths_equal(std::path::Path::new(&self.data_dir), &def)
     }
 
     pub fn open_tailscale_peer_detail(&mut self, stable_id: String) {

@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 pub struct WindowsUpdatePlan {
     pub pid_to_wait: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_dir: Option<String>,
     pub install_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,6 +27,8 @@ pub struct WindowsUpdatePlan {
     pub exe_path: String,
     pub log_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_path: Option<String>,
     pub relaunch_args: Vec<String>,
 }
@@ -32,6 +36,7 @@ pub struct WindowsUpdatePlan {
 #[derive(Debug, Clone)]
 pub struct WindowsUpdatePlanInput {
     pub pid_to_wait: u32,
+    pub target_version: Option<String>,
     pub source_dir: Option<PathBuf>,
     pub install_dir: PathBuf,
     pub stage_dir: Option<PathBuf>,
@@ -39,6 +44,7 @@ pub struct WindowsUpdatePlanInput {
     pub msi_path: Option<PathBuf>,
     pub exe_path: PathBuf,
     pub log_path: PathBuf,
+    pub result_path: Option<PathBuf>,
     pub endpoint_path: Option<PathBuf>,
     pub relaunch_args: Vec<String>,
 }
@@ -51,6 +57,7 @@ pub fn build_windows_update_plan(input: WindowsUpdatePlanInput) -> WindowsUpdate
     };
     WindowsUpdatePlan {
         pid_to_wait: input.pid_to_wait,
+        target_version: input.target_version,
         source_dir: input.source_dir.map(|p| p.to_string_lossy().into_owned()),
         install_dir: input.install_dir.to_string_lossy().into_owned(),
         stage_dir: input.stage_dir.map(|p| p.to_string_lossy().into_owned()),
@@ -58,6 +65,7 @@ pub fn build_windows_update_plan(input: WindowsUpdatePlanInput) -> WindowsUpdate
         msi_path: input.msi_path.map(|p| p.to_string_lossy().into_owned()),
         exe_path: input.exe_path.to_string_lossy().into_owned(),
         log_path: input.log_path.to_string_lossy().into_owned(),
+        result_path: input.result_path.map(|p| p.to_string_lossy().into_owned()),
         endpoint_path: input
             .endpoint_path
             .map(|p| p.to_string_lossy().into_owned()),
@@ -87,6 +95,25 @@ impl WindowsNativeUpdateApplier {
     ) -> PlatformResult<()> {
         let updater_exe = updates_dir.join("hacbox-updater.exe");
         let plan_path = updates_dir.join("update-plan.json");
+        if let Some(ref res_path) = plan.result_path {
+            let _ = std::fs::remove_file(res_path);
+        }
+        // Write a pre-spawn diagnostic header before starting the updater so apply-update.log
+        // always exists even if AV or OS policy terminates the helper immediately.
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&plan.log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "--- Handoff to hacbox-updater.exe pid={} target={} installDir={} ---",
+                plan.pid_to_wait,
+                plan.target_version.as_deref().unwrap_or("unknown"),
+                plan.install_dir
+            );
+        }
         let _ = std::fs::remove_file(&updater_exe);
         std::fs::copy(core_source_exe, &updater_exe)?;
         let json = serde_json::to_string_pretty(plan)
@@ -108,8 +135,20 @@ impl WindowsNativeUpdateApplier {
             cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
         }
 
-        cmd.spawn()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| PlatformError::Other(format!("启动原生更新组件失败: {e}")))?;
+        // Brief early-crash probe: if the detached updater immediately exits with an error
+        // (e.g., blocked by antivirus or invalid plan), fail before quitting the GUI.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if let Ok(Some(status)) = child.try_wait()
+            && !status.success()
+        {
+            return Err(PlatformError::Other(format!(
+                "原生更新组件启动后立即退出（退出码 {:?}），请检查安全软件拦截或查看 updates/apply-update.log",
+                status.code()
+            )));
+        }
         Ok(())
     }
 
@@ -197,6 +236,7 @@ impl UpdateApplier for WindowsNativeUpdateApplier {
                 .join("hacbox-core.exe")
         };
         let log_path = req.updates_dir.join("apply-update.log");
+        let result_path = req.updates_dir.join("last-apply-result.json");
 
         let pkg_lower = req.package_path.to_string_lossy().to_ascii_lowercase();
         if pkg_lower.ends_with(".msi") {
@@ -207,6 +247,7 @@ impl UpdateApplier for WindowsNativeUpdateApplier {
             }
             let plan = build_windows_update_plan(WindowsUpdatePlanInput {
                 pid_to_wait: req.current_pid,
+                target_version: Some(req.target_version.clone()),
                 source_dir: None,
                 install_dir,
                 stage_dir: None,
@@ -214,6 +255,7 @@ impl UpdateApplier for WindowsNativeUpdateApplier {
                 msi_path: Some(req.package_path.clone()),
                 exe_path,
                 log_path,
+                result_path: Some(result_path),
                 endpoint_path: None,
                 relaunch_args: req.relaunch_args.clone(),
             });
@@ -276,6 +318,7 @@ impl UpdateApplier for WindowsNativeUpdateApplier {
 
         let plan = build_windows_update_plan(WindowsUpdatePlanInput {
             pid_to_wait: req.current_pid,
+            target_version: Some(req.target_version.clone()),
             source_dir: Some(source_dir),
             install_dir,
             stage_dir: Some(stage_dir),
@@ -283,6 +326,7 @@ impl UpdateApplier for WindowsNativeUpdateApplier {
             msi_path: None,
             exe_path,
             log_path,
+            result_path: Some(result_path),
             endpoint_path: Some(req.data_dir.join("service-endpoint.json")),
             relaunch_args: req.relaunch_args.clone(),
         });
@@ -299,6 +343,7 @@ mod tests {
     fn windows_native_update_plan_defaults_to_show_and_contains_no_powershell() {
         let plan = build_windows_update_plan(WindowsUpdatePlanInput {
             pid_to_wait: 4321,
+            target_version: Some("0.3.1".into()),
             source_dir: Some(PathBuf::from(
                 r"C:\Users\u\AppData\Roaming\HacBox\updates\staged-1",
             )),
@@ -312,6 +357,9 @@ mod tests {
             msi_path: None,
             exe_path: PathBuf::from(r"C:\Program Files\HacBox\HacBox.exe"),
             log_path: PathBuf::from(r"C:\Users\u\AppData\Roaming\HacBox\updates\apply-update.log"),
+            result_path: Some(PathBuf::from(
+                r"C:\Users\u\AppData\Roaming\HacBox\updates\last-apply-result.json",
+            )),
             endpoint_path: Some(PathBuf::from(
                 r"C:\Users\u\AppData\Roaming\HacBox\service-endpoint.json",
             )),

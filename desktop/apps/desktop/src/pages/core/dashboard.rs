@@ -22,10 +22,10 @@ use hacbox_ui::{
     ResolvedLocale, SegmentOption, StatusTone, ThroughputChartSpec, UiStrings, country_flag_svg,
     format_bytes, format_duration_ms, format_latency_ms, format_speed, hac_icon, hairline_divider,
     hairline_divider_inset, hero_connect_orb, hero_power_capsule,
-    infer_country_code_from_node_name, inline_alert_banner, latency_colors, latency_pill, mask_ip,
-    panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_segmented_control,
-    prism_switch, protocol_color_badge, protocol_short_tag, protocol_tag, pulsing_status_dot,
-    section_header_icon, throughput_line_chart_static, tiny_tag_pill,
+    infer_country_code_from_node_name, inline_alert_banner, latency_colors, mask_ip,
+    panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_ring_spinner_paced,
+    prism_segmented_control, prism_switch, protocol_color_badge, protocol_short_tag, protocol_tag,
+    pulsing_status_dot, section_header_icon, throughput_line_chart_static, tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -318,7 +318,7 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
                         false,
                         |st: &mut HacAppState| {
                             st.app_proxy_scope = "win_bridge".to_string();
-                            st.navigate(NavPage::AppProxy);
+                            st.open_standalone_subpage(NavPage::WinBridge);
                         },
                     )),
                 ));
@@ -1104,6 +1104,7 @@ fn intake_control_row<M1, M2>(
 
     let leading = if let Some(handler) = on_label_click {
         row()
+            .key(format!("{switch_key}-label"))
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -1249,11 +1250,12 @@ fn build_intake_rows_styled(
             standalone_cards,
             Some(|st: &mut HacAppState| {
                 st.app_proxy_scope = "win_bridge".to_string();
-                st.navigate(NavPage::AppProxy);
+                st.open_standalone_subpage(NavPage::WinBridge);
             }),
             |st: &mut HacAppState| {
                 if st.bridge_needs_service() && !st.settings.win_bridge_enabled {
-                    st.navigate(NavPage::WinBridge);
+                    st.app_proxy_scope = "win_bridge".to_string();
+                    st.open_standalone_subpage(NavPage::WinBridge);
                     return;
                 }
                 st.settings.win_bridge_enabled = !st.settings.win_bridge_enabled;
@@ -1295,7 +1297,7 @@ fn build_intake_rows_styled(
         standalone_cards,
         Some(|st: &mut HacAppState| {
             st.app_proxy_scope = "tun".to_string();
-            st.navigate(NavPage::AppProxy);
+            st.open_standalone_subpage(NavPage::AppProxy);
         }),
         |st: &mut HacAppState| {
             st.settings.tun_enabled = !st.settings.tun_enabled;
@@ -1344,6 +1346,7 @@ fn build_outbound_and_intake_card(
         vec![
             col()
                 .w_full()
+                .h_full()
                 .padding(18.0)
                 .gap(13.0)
                 .child(col().w_full().gap(10.0).child(header).child(seg))
@@ -1351,6 +1354,7 @@ fn build_outbound_and_intake_card(
                 .child(intake_stack),
         ],
     )
+    .h_full()
 }
 
 fn collect_speed_series(state: &HacAppState) -> (Vec<f32>, Vec<f32>, Vec<String>) {
@@ -1470,29 +1474,34 @@ fn build_four_metric_footer(state: &HacAppState, theme: &HacTheme, s: &'static U
                      on_press: Option<fn(&mut HacAppState)>| {
         let mut top = row().center_y().gap(3.0).min_w(0.0).child(
             text(label)
-                .font(theme.ty.micro)
+                .font(theme.ty.body_medium)
                 .color(t.text_muted)
                 .truncate(),
         );
         if on_press.is_some() {
-            top = top.child(hac_icon(HacGlyph::ChevronRight, 10.0, t.text_faint, false));
+            top = top.child(hac_icon(HacGlyph::ChevronRight, 11.5, t.text_faint, false));
         }
 
-        let mut val_row = row().center_y().gap(5.0).min_w(0.0);
+        let mut val_row = row().center_y().gap(6.0).min_w(0.0);
         if let Some(tg) = tag {
             val_row = val_row.child(tiny_tag_pill(theme, tg, Some(t.primary)));
         }
-        val_row = val_row.child(text(value).font(theme.ty.mono).color(t.text).truncate());
+        val_row = val_row.child(
+            text(value)
+                .font(theme.ty.mono_metric)
+                .color(t.text)
+                .truncate(),
+        );
 
         let mut cell = col()
             .key(key)
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .gap(3.0)
-            .px(6.0)
-            .py(4.0)
-            .radius(9.0)
+            .gap(4.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(10.0)
             .child(top)
             .child(val_row);
 
@@ -1517,14 +1526,14 @@ fn build_four_metric_footer(state: &HacAppState, theme: &HacTheme, s: &'static U
             s.session_traffic,
             format_bytes(total_session),
             None,
-            Some(|st: &mut HacAppState| st.navigate(NavPage::TrafficStats)),
+            Some(|st: &mut HacAppState| st.open_standalone_subpage(NavPage::TrafficStats)),
         ))
         .child(stat_link(
             "dash-kpi-connections",
             s.active_connections,
             state.stats.active_connections.max(0).to_string(),
             None,
-            Some(|st: &mut HacAppState| st.navigate(NavPage::Connections)),
+            Some(|st: &mut HacAppState| st.open_standalone_subpage(NavPage::Connections)),
         ))
         .child(stat_link(
             "dash-kpi-memory",
@@ -1538,12 +1547,18 @@ fn build_four_metric_footer(state: &HacAppState, theme: &HacTheme, s: &'static U
             s.local_proxy,
             format!(":{port}"),
             state.settings.allow_lan.then_some("LAN"),
-            Some(|st: &mut HacAppState| st.navigate(NavPage::Settings)),
+            Some(|st: &mut HacAppState| st.open_local_proxy_dialog()),
         ))
 }
 
 /// 1:1 Electron Live Speed Card (`radius: 24`, `p: 18`) with custom pure-CPU Bezier spline chart
 /// and clean 4-column `FooterStatLink` strip.
+///
+/// `fill_height` MUST only be `true` when the card is a direct child of an equal-height
+/// side-by-side row cell (Landmark wide bento), where `h_full` + `justify_between` stretches the
+/// card to match its sibling. In vertical stacks (Classic, Focus, Landmark narrow) it is `false`
+/// so the card sizes naturally to `header + chart + divider + footer` (a `h_full` there resolves
+/// against the whole viewport/column and leaves a blank void under the chart).
 fn build_throughput_and_footer_card(
     state: &HacAppState,
     theme: &HacTheme,
@@ -1551,6 +1566,7 @@ fn build_throughput_and_footer_card(
     chart_key: &'static str,
     chart_height: f32,
     include_footer: bool,
+    fill_height: bool,
 ) -> El {
     let (down, up, timestamps) = collect_speed_series(state);
     let chart = throughput_line_chart_static(
@@ -1568,20 +1584,74 @@ fn build_throughput_and_footer_card(
         },
     );
 
-    let mut inner = col()
-        .w_full()
-        .padding(18.0)
-        .gap(12.0)
-        .child(build_speed_header(state, theme, s))
-        .child(chart);
-
-    if include_footer {
-        inner = inner
-            .child(hairline_divider(theme))
-            .child(build_four_metric_footer(state, theme, s));
+    let mut inner = col().w_full().padding(18.0).gap(12.0).child(
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(build_speed_header(state, theme, s))
+            .child(chart),
+    );
+    if fill_height {
+        inner = inner.h_full().justify_between();
     }
 
-    prism_grouped_card(theme, false, vec![inner])
+    if include_footer {
+        inner = inner.child(
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(hairline_divider(theme))
+                .child(build_four_metric_footer(state, theme, s)),
+        );
+    }
+
+    let card = prism_grouped_card(theme, false, vec![inner]);
+    if fill_height { card.h_full() } else { card }
+}
+
+/// Unified Dashboard active-node latency trigger matching node cards (`proxies.rs`) 1:1:
+/// same `<350ms` green / `<800ms` amber / `>=800ms` red palette and GPU-paced ring spinner while
+/// testing.
+#[allow(clippy::too_many_arguments)]
+fn build_dashboard_latency_button(
+    theme: &HacTheme,
+    key: String,
+    pid: i64,
+    latency_ms: i64,
+    testing: bool,
+    timeout_label: &str,
+    aria_label: &str,
+    is_gpu: bool,
+) -> El {
+    let t = &theme.tokens;
+    let content = if testing {
+        prism_ring_spinner_paced(theme, format!("{key}-spin"), 14.0, is_gpu)
+    } else {
+        let fg = if latency_ms > 0 {
+            latency_colors(t, latency_ms).0
+        } else {
+            t.text_faint
+        };
+        text(format_latency_ms(latency_ms, timeout_label))
+            .font(theme.ty.mono_sm)
+            .color(fg)
+            .single_line()
+    };
+
+    el().key(key)
+        .role("button")
+        .label(aria_label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(6.0)
+        .py(3.0)
+        .radius(8.0)
+        .hover_fill(t.hover)
+        .on_press(move |st: &mut HacAppState| {
+            st.testing_profile_ids.insert(pid);
+            st.dispatch(AppCommand::TestNode(pid));
+        })
+        .child(content)
 }
 
 /// 1:1 Electron Classic active node row (`DashboardPage.tsx` lines 855-920):
@@ -1592,6 +1662,7 @@ fn build_active_node_selector_card(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     if is_direct_mode(state) {
@@ -1683,12 +1754,16 @@ fn build_active_node_selector_card(
     } else {
         format!("{}:{}", profile.config.server, profile.config.server_port)
     };
-    let (lat_label, lat_color) = if testing {
-        ("…".to_string(), t.text_faint)
-    } else {
-        let (fg, _) = latency_colors(t, profile.latency_ms);
-        (format_latency_ms(profile.latency_ms, s.timeout), fg)
-    };
+    let lat_btn = build_dashboard_latency_button(
+        theme,
+        format!("dash-active-ping-{pid}"),
+        pid,
+        profile.latency_ms,
+        testing,
+        s.timeout,
+        s.test_latency,
+        is_gpu,
+    );
 
     row()
         .w_full()
@@ -1748,33 +1823,12 @@ fn build_active_node_selector_card(
                         ),
                 ),
         )
-        .child(
-            row()
-                .center_y()
-                .gap(4.0)
-                .child(
-                    el().key(format!("dash-active-ping-{pid}"))
-                        .role("button")
-                        .label(lat_label.clone())
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(6.0)
-                        .py(4.0)
-                        .radius(8.0)
-                        .hover_fill(t.hover)
-                        .on_press(move |st: &mut HacAppState| {
-                            st.testing_profile_ids.insert(pid);
-                            st.dispatch(AppCommand::TestNode(pid));
-                        })
-                        .child(
-                            text(lat_label)
-                                .font(theme.ty.mono_sm)
-                                .color(lat_color)
-                                .single_line(),
-                        ),
-                )
-                .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false)),
-        )
+        .child(row().center_y().gap(4.0).child(lat_btn).child(hac_icon(
+            HacGlyph::ChevronRight,
+            14.0,
+            t.text_faint,
+            false,
+        )))
 }
 
 // ============================================================================
@@ -1786,6 +1840,7 @@ fn build_landmark_layout(
     theme: &HacTheme,
     s: &'static UiStrings,
     wide: bool,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     let cc = resolved_country_code(state);
@@ -1835,33 +1890,16 @@ fn build_landmark_layout(
     {
         let pid = p.id;
         let testing = state.testing_profile_ids.contains(&pid);
-        let (lat_fg, _) = latency_colors(t, p.latency_ms);
-        let lat_txt = if testing {
-            "…".to_string()
-        } else {
-            format_latency_ms(p.latency_ms, s.timeout)
-        };
-        status_sub = status_sub.child(
-            el().key(format!("dash-active-ping-{pid}"))
-                .role("button")
-                .label(s.test_latency)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(6.0)
-                .py(2.0)
-                .radius(7.0)
-                .hover_fill(t.hover)
-                .on_press(move |st: &mut HacAppState| {
-                    st.testing_profile_ids.insert(pid);
-                    st.dispatch(AppCommand::TestNode(pid));
-                })
-                .child(
-                    text(lat_txt)
-                        .font(theme.ty.mono_sm)
-                        .color(if testing { t.text_faint } else { lat_fg })
-                        .single_line(),
-                ),
-        );
+        status_sub = status_sub.child(build_dashboard_latency_button(
+            theme,
+            format!("dash-active-ping-{pid}"),
+            pid,
+            p.latency_ms,
+            testing,
+            s.timeout,
+            s.test_latency,
+            is_gpu,
+        ));
     }
 
     let hero_header = row()
@@ -2044,16 +2082,38 @@ fn build_landmark_layout(
         .child(hero_header)
         .child(scenic_and_dock);
 
-    let left_traffic =
-        build_throughput_and_footer_card(state, theme, s, "dashboard-landmark-chart", 134.0, true);
+    let left_traffic = build_throughput_and_footer_card(
+        state,
+        theme,
+        s,
+        "dashboard-landmark-chart",
+        176.0,
+        true,
+        wide,
+    );
     let right_controls = build_outbound_and_intake_card(state, theme, s);
 
     let lower_workspace = if wide {
         row()
             .w_full()
+            .items_stretch()
             .gap(16.0)
-            .child(col().grow(1.45).shrink().min_w(360.0).child(left_traffic))
-            .child(col().grow(1.0).shrink().min_w(280.0).child(right_controls))
+            .child(
+                col()
+                    .grow(1.45)
+                    .shrink()
+                    .min_w(360.0)
+                    .h_full()
+                    .child(left_traffic),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(280.0)
+                    .h_full()
+                    .child(right_controls),
+            )
     } else {
         col()
             .w_full()
@@ -2079,6 +2139,7 @@ fn build_classic_bento_layout(
     theme: &HacTheme,
     s: &'static UiStrings,
     wide: bool,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     let running = state.is_running();
@@ -2196,7 +2257,7 @@ fn build_classic_bento_layout(
                             select_outbound_mode,
                         )),
                 )
-                .child(build_active_node_selector_card(state, theme, s)),
+                .child(build_active_node_selector_card(state, theme, s, is_gpu)),
         ],
     )
     .h_full();
@@ -2220,8 +2281,15 @@ fn build_classic_bento_layout(
         .children(build_intake_rows_styled(state, theme, s, true));
 
     // Full-width spline chart card
-    let chart_card =
-        build_throughput_and_footer_card(state, theme, s, "dashboard-classic-chart", 124.0, false);
+    let chart_card = build_throughput_and_footer_card(
+        state,
+        theme,
+        s,
+        "dashboard-classic-chart",
+        124.0,
+        false,
+        false,
+    );
 
     // Bottom: 4 quiet 2-line minimal MetricTile cards (zero noisy 3rd sub-label lines!)
     let total_session = state
@@ -2310,7 +2378,7 @@ fn build_classic_bento_layout(
             s.session_traffic,
             format_bytes(total_session),
             None,
-            Some(|st: &mut HacAppState| st.navigate(NavPage::TrafficStats)),
+            Some(|st: &mut HacAppState| st.open_standalone_subpage(NavPage::TrafficStats)),
         ))
         .child(kpi_card(
             "dash-kpi-connections",
@@ -2318,7 +2386,7 @@ fn build_classic_bento_layout(
             s.active_connections,
             state.stats.active_connections.max(0).to_string(),
             None,
-            Some(|st: &mut HacAppState| st.navigate(NavPage::Connections)),
+            Some(|st: &mut HacAppState| st.open_standalone_subpage(NavPage::Connections)),
         ))
         .child(kpi_card(
             "dash-classic-kpi-memory",
@@ -2334,7 +2402,7 @@ fn build_classic_bento_layout(
             s.local_proxy,
             format!(":{port}"),
             state.settings.allow_lan.then_some("LAN"),
-            Some(|st: &mut HacAppState| st.navigate(NavPage::Settings)),
+            Some(|st: &mut HacAppState| st.open_local_proxy_dialog()),
         ));
 
     col()
@@ -2356,6 +2424,7 @@ fn build_focus_minimal_layout(
     theme: &HacTheme,
     s: &'static UiStrings,
     wide: bool,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     let running = state.is_running();
@@ -2494,16 +2563,15 @@ fn build_focus_minimal_layout(
         && !is_direct_mode(state)
     {
         let pid = p.id;
-        focus_top_right = focus_top_right.child(latency_pill(
+        focus_top_right = focus_top_right.child(build_dashboard_latency_button(
             theme,
             format!("dash-focus-ping-{pid}"),
+            pid,
             p.latency_ms,
             state.testing_profile_ids.contains(&pid),
             s.timeout,
-            Some(move |st: &mut HacAppState| {
-                st.testing_profile_ids.insert(pid);
-                st.dispatch(AppCommand::TestNode(pid));
-            }),
+            s.test_latency,
+            is_gpu,
         ));
     }
     focus_top_right = focus_top_right.child(el().w(216.0).child(prism_segmented_control(
@@ -2555,6 +2623,7 @@ fn build_focus_minimal_layout(
             "dashboard-focus-chart",
             150.0,
             true,
+            false,
         ));
 
     if wide {
@@ -2583,6 +2652,7 @@ fn build_compact_layout(
     theme: &HacTheme,
     s: &'static UiStrings,
     wide: bool,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     let running = state.is_running();
@@ -2637,16 +2707,15 @@ fn build_compact_layout(
         && !is_direct_mode(state)
     {
         let pid = p.id;
-        top_left = top_left.child(latency_pill(
+        top_left = top_left.child(build_dashboard_latency_button(
             theme,
             format!("dash-compact-ping-{pid}"),
+            pid,
             p.latency_ms,
             state.testing_profile_ids.contains(&pid),
             s.timeout,
-            Some(move |st: &mut HacAppState| {
-                st.testing_profile_ids.insert(pid);
-                st.dispatch(AppCommand::TestNode(pid));
-            }),
+            s.test_latency,
+            is_gpu,
         ));
     }
     top_left = top_left.child(
@@ -2813,7 +2882,7 @@ fn build_compact_layout(
             s.session_traffic,
             format_bytes(total_session),
             None,
-            Some(|st: &mut HacAppState| st.navigate(NavPage::TrafficStats)),
+            Some(|st: &mut HacAppState| st.open_standalone_subpage(NavPage::TrafficStats)),
         ))
         .child(hairline_divider_inset(theme, 18.0, 18.0))
         .child(compact_row(
@@ -2821,7 +2890,7 @@ fn build_compact_layout(
             s.active_connections,
             state.stats.active_connections.max(0).to_string(),
             None,
-            Some(|st: &mut HacAppState| st.navigate(NavPage::Connections)),
+            Some(|st: &mut HacAppState| st.open_standalone_subpage(NavPage::Connections)),
         ))
         .child(hairline_divider_inset(theme, 18.0, 18.0))
         .child(compact_row(
@@ -2837,7 +2906,7 @@ fn build_compact_layout(
             s.local_proxy,
             format!(":{port}"),
             state.settings.allow_lan.then_some("LAN"),
-            Some(|st: &mut HacAppState| st.navigate(NavPage::Settings)),
+            Some(|st: &mut HacAppState| st.open_local_proxy_dialog()),
         ));
 
     let mut right_pane = col()
@@ -2886,13 +2955,14 @@ pub fn view_dashboard(
     _layer: &mut Vec<El>,
 ) -> El {
     let wide = state.stage_width(cx.window_width()) >= 820.0;
+    let is_gpu = cx.renderer_kind().is_gpu();
     let notices = build_notices(state, theme, s);
 
     let body = match state.dashboard_style {
-        DashboardStyle::Landmark => build_landmark_layout(state, theme, s, wide),
-        DashboardStyle::Classic => build_classic_bento_layout(state, theme, s, wide),
-        DashboardStyle::Focus => build_focus_minimal_layout(state, theme, s, wide),
-        DashboardStyle::Compact => build_compact_layout(state, theme, s, wide),
+        DashboardStyle::Landmark => build_landmark_layout(state, theme, s, wide, is_gpu),
+        DashboardStyle::Classic => build_classic_bento_layout(state, theme, s, wide, is_gpu),
+        DashboardStyle::Focus => build_focus_minimal_layout(state, theme, s, wide, is_gpu),
+        DashboardStyle::Compact => build_compact_layout(state, theme, s, wide, is_gpu),
     };
 
     let mut root = col().w_full().gap(12.0);
@@ -3035,5 +3105,99 @@ mod tests {
             .to_png()
             .expect("PNG encode");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn classic_and_focus_throughput_cards_do_not_stretch_or_clip_footer() {
+        let (tx, _rx) = mpsc::channel();
+        let make_state = |style: DashboardStyle| {
+            let mut st = HacAppState::new(
+                CommandBus::new(tx.clone()),
+                LaunchOptions::default(),
+                "0.3.0".to_string(),
+                "/tmp/hacbox".to_string(),
+            );
+            st.platform = PlatformKind::Windows;
+            st.dashboard_style = style;
+            st.settings.dashboard_style = style.as_code().to_string();
+            st.settings.outbound_mode = "RULE".to_string();
+            st.status.state = CoreState::Running;
+            st.profiles.push(ProxyProfile {
+                id: 1,
+                name: "[SG] VLESS-01".to_string(),
+                protocol: "vless".to_string(),
+                latency_ms: 42,
+                ..Default::default()
+            });
+            st.settings.selected_profile_id = 1;
+            st
+        };
+
+        fn dash_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_dashboard(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(
+                col()
+                    .key("dash-test-root")
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .fill(theme.tokens.page)
+                    .child(ui),
+                layer,
+            )
+        }
+
+        let rect_of = |rt: &Runtime<HacAppState>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+                .rect
+        };
+
+        for (vw, vh) in [(1120.0, 740.0), (1280.0, 800.0)] {
+            // Classic Bento: chart card must stay compact and KPI row must sit directly below it
+            // inside the viewport (no 100% h_full blank void pushing KPIs offscreen).
+            let mut rt = Runtime::new(
+                make_state(DashboardStyle::Classic),
+                dash_view,
+                (vw, vh),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let chart_r = rect_of(&rt, "dashboard-classic-chart");
+            let kpi_r = rect_of(&rt, "dash-classic-kpi-traffic");
+            let gap_below_chart = kpi_r[1] - (chart_r[1] + chart_r[3]);
+            assert!(
+                (0.0..80.0).contains(&gap_below_chart),
+                "Classic ({vw}x{vh}): huge blank void below chart ({gap_below_chart}pt), chart={chart_r:?}, kpi={kpi_r:?}"
+            );
+            assert!(
+                kpi_r[1] + kpi_r[3] <= vh + 24.0,
+                "Classic ({vw}x{vh}): KPI row pushed outside viewport: kpi={kpi_r:?}"
+            );
+
+            // Focus Minimal: 4-metric footer must sit right below the chart and stay inside viewport.
+            let mut rt_focus = Runtime::new(
+                make_state(DashboardStyle::Focus),
+                dash_view,
+                (vw, vh),
+                Env::new(false, 1.0),
+            );
+            rt_focus.frame(0.0);
+            let f_chart = rect_of(&rt_focus, "dashboard-focus-chart");
+            let f_kpi = rect_of(&rt_focus, "dash-kpi-traffic");
+            let f_gap = f_kpi[1] - (f_chart[1] + f_chart[3]);
+            assert!(
+                (0.0..60.0).contains(&f_gap),
+                "Focus ({vw}x{vh}): huge blank void between chart and footer ({f_gap}pt), chart={f_chart:?}, footer={f_kpi:?}"
+            );
+            assert!(
+                f_kpi[1] + f_kpi[3] <= vh,
+                "Focus ({vw}x{vh}): 4-metric footer clipped below viewport: footer={f_kpi:?}"
+            );
+        }
     }
 }

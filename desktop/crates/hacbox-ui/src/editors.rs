@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use rune::{
-    Color, Cursor, El, HelpLook, IntoPressHandler, Key, KeyEvent, Side, TextEdit, Tx, col, el, row,
-    spacer, text,
+    Color, Cursor, El, HelpLook, IntoPressHandler, Key, KeyEvent, OverscrollBehavior, ScrollFade,
+    ScrollSpec, Side, TextEdit, Tx, col, el, row, spacer, text,
 };
 use rune_kit::{
     Collapsible, ControlSize, Dialog, Placement, SegmentedControl, TextArea, TextInput, popover,
@@ -429,37 +429,42 @@ pub fn search_bar<S: 'static>(
 
 /// Apple Spotlight / Electron `PrismSearchBar` (`36pt` tall smooth capsule pill with crisp
 /// vector [`HacGlyph::Search`] icon and borderless `.plain()` `TextInput` inside).
+///
+/// While the field has text, a compact `20×20` circular [`HacGlyph::Close`] button
+/// (`{key}-clear`) is rendered as a trailing sibling; pressing it clears the `TextEdit`.
+/// (`rune-kit`'s built-in `.clear_button()` is intentionally not used: it renders an oversized
+/// bare `×` and does not clear the field inside a `.plain()` input.)
 pub fn search_pill<S: 'static>(
     theme: &HacTheme,
     key: impl Into<String>,
     placeholder: impl Into<String>,
     surface_block: bool,
     edit: &TextEdit,
-    on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+    on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
 ) -> El {
     let t = &theme.tokens;
     let key = key.into();
     let ph = placeholder.into();
     let leading = hac_icon(HacGlyph::Search, 15.0, t.text_muted, false);
+    let on_clear = on_edit.clone();
 
-    let mut input = TextInput::new(edit)
+    let input = TextInput::new(edit)
         .label(ph.clone())
         .placeholder(ph)
         .leading(leading)
         .plain()
         .height(34.0)
         .width(None)
-        .on_edit(on_edit);
-    if !edit.text.is_empty() {
-        input = input.clear_button();
-    }
-    let input = input.build(&theme.kit).key(key);
+        .on_edit(on_edit)
+        .build(&theme.kit)
+        .key(key.clone());
 
-    row()
+    let mut shell = row()
         .w_full()
         .h(36.0)
         .px(6.0)
         .center_y()
+        .gap(4.0)
         .radius(t.radii.pill)
         .fill(if surface_block { t.block } else { t.card })
         .border(
@@ -470,7 +475,83 @@ pub fn search_pill<S: 'static>(
                 t.card_border
             },
         )
-        .child(el().grow(1.0).shrink().min_w(0.0).child(input))
+        .child(el().grow(1.0).shrink().min_w(0.0).child(input));
+
+    if !edit.text.is_empty() {
+        shell = shell.child(
+            el().key(format!("{key}-clear"))
+                .role("button")
+                .label("Clear")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .fill(if surface_block { t.hover } else { t.block })
+                .hover_fill(t.text.alpha(0.12))
+                .press_fill(t.pressed)
+                .center()
+                .on_press(move |s: &mut S| {
+                    on_clear(s).clear();
+                })
+                .child(hac_icon(HacGlyph::Close, 10.0, t.text_muted, false)),
+        );
+    }
+    shell
+}
+
+#[cfg(test)]
+mod search_pill_tests {
+    use rune::{Cx, El, Env, Runtime, TextEdit};
+    use rune_kit::root;
+
+    use super::search_pill;
+    use crate::theme::{HacTheme, PaletteId, ResolvedAppearance};
+
+    #[derive(Default)]
+    struct PillState {
+        search: TextEdit,
+    }
+
+    fn pill_view(s: &PillState, _cx: &mut Cx<PillState>) -> El {
+        let theme = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+        let page = rune::col().w_full().padding(16.0).child(search_pill(
+            &theme,
+            "pill",
+            "Search",
+            true,
+            &s.search,
+            |st: &mut PillState| &mut st.search,
+        ));
+        root(page, Vec::new())
+    }
+
+    #[test]
+    fn search_pill_clear_button_clears_text_only_when_non_empty() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(PillState::default(), pill_view, (480.0, 200.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("pill-clear").is_none(),
+            "no clear button when empty"
+        );
+
+        rt.update(|st, _| {
+            st.search.replace_text("hello");
+        });
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt.find("pill-clear").expect("clear button laid out");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.search.text, "");
+
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("pill-clear").is_none(), "clear button hidden again");
+    }
 }
 
 /// Clean horizontal key-value inspector row (optional monospace value + trailing action).
@@ -1140,34 +1221,25 @@ pub fn prism_popover_menu<S: 'static>(
         return;
     }
 
+    const POPOVER_MAX_SCROLL_H: f32 = 264.0;
     let t = &theme.tokens;
     let surface = rune_kit::over(t.popover, t.card);
     let esc_close = on_close.clone();
-    let mut card = col()
-        .key(format!("{anchor_key}-menu"))
-        .role("menu")
-        .min_w(162.0)
-        .max_w(248.0)
-        .padding(5.0)
-        .gap(2.0)
-        .radius(16.0)
-        .continuous_corners()
-        .fill(surface)
-        .border(1.0, t.popover_border)
-        .box_shadow(t.shadows.popover)
-        .box_shadow(t.shadows.popover_ambient)
-        .hit()
-        .on_key(move |s: &mut S, ev: &KeyEvent, _| {
-            if ev.key == Key::Escape {
-                esc_close(s);
-                return true;
-            }
-            false
-        });
+
+    let item_count = items.len();
+    let divider_count = items.iter().filter(|i| i.divider_before).count();
+    let selected_key = items.iter().find(|i| i.selected).map(|i| i.key.clone());
+    let estimated_content_h = (item_count as f32) * 35.0
+        + (divider_count as f32) * 7.0
+        + item_count.saturating_sub(1) as f32 * 2.0;
+    let needs_scroll = estimated_content_h > POPOVER_MAX_SCROLL_H;
+
+    let mut items_col = col().w_full().gap(2.0);
 
     for item in items {
         if item.divider_before {
-            card = card.child(el().w_full().px(6.0).py(3.0).child(hairline_divider(theme)));
+            items_col =
+                items_col.child(el().w_full().px(6.0).py(3.0).child(hairline_divider(theme)));
         }
         let fg = if item.disabled {
             t.text_faint
@@ -1236,8 +1308,55 @@ pub fn prism_popover_menu<S: 'static>(
                     action_cb(s, tx);
                 });
         }
-        card = card.child(row_el);
+        items_col = items_col.child(row_el);
     }
+
+    let menu_body = if needs_scroll {
+        let scroll_scope = format!("{anchor_key}-menu-scroll");
+        let mut scroller = col()
+            .key(scroll_scope.clone())
+            .w_full()
+            .h(POPOVER_MAX_SCROLL_H)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .overscroll_behavior_y(OverscrollBehavior::Contain)
+            .always_bounce_y(true)
+            .scroll_mouse_drag(true)
+            .scroll_fade(ScrollFade::feather(18.0))
+            .child(items_col);
+        if let Some(sel_key) = selected_key {
+            scroller = scroller.on_mount_any(move |tx: &mut Tx| {
+                tx.scroll_center_in(scroll_scope.clone(), sel_key.clone());
+            });
+        }
+        scroller
+    } else {
+        items_col
+    };
+
+    let card = col()
+        .key(format!("{anchor_key}-menu"))
+        .role("menu")
+        .min_w(168.0)
+        .max_w(268.0)
+        .max_h(POPOVER_MAX_SCROLL_H + 12.0)
+        .padding(5.0)
+        .radius(16.0)
+        .continuous_corners()
+        .clip_rounded(16.0)
+        .fill(surface)
+        .border(1.0, t.popover_border)
+        .box_shadow(t.shadows.popover)
+        .box_shadow(t.shadows.popover_ambient)
+        .hit()
+        .on_key(move |s: &mut S, ev: &KeyEvent, _| {
+            if ev.key == Key::Escape {
+                esc_close(s);
+                return true;
+            }
+            false
+        })
+        .child(menu_body);
 
     layer.push(scrim(format!("{anchor_key}-scrim"), on_close));
     layer.push(popover::anchored(

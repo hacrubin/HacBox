@@ -104,6 +104,7 @@ pub enum AppCommand {
 
     // Routing rules, profiles & rule-sets
     SaveRoutingRule(Box<RoutingRule>),
+    SwapRoutingRules(Box<RoutingRule>, Box<RoutingRule>),
     DeleteRoutingRule(i64),
     ToggleRoutingRule {
         rule_id: i64,
@@ -197,8 +198,12 @@ pub enum AppCommand {
     // Cloud sync & backup
     CloudSyncTest,
     CloudSyncInspect,
-    CloudSyncUpload,
-    CloudSyncDownload,
+    CloudSyncUpload {
+        modules: Vec<String>,
+    },
+    CloudSyncDownload {
+        modules: Vec<String>,
+    },
     ExportBackup,
     ImportBackup {
         json: String,
@@ -237,6 +242,10 @@ pub enum AppCommand {
     OpenSingBoxDashboard,
     OpenExternalUrl(String),
     OpenDataDir,
+    ChangeDataDir {
+        target_dir: Option<PathBuf>,
+        migrate: bool,
+    },
     WindowVisibilityChanged(bool),
     ShowMainWindow,
     HideToTray,

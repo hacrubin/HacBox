@@ -6,19 +6,25 @@
 //! - `TailscalePeerDetail` (copyable fields + live Ping test)
 //! - `TrafficFilter` (presets + KB/MB/GB threshold)
 
+use std::path::PathBuf;
+
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, PrismSettingRowSpec,
-    ResolvedLocale, SegmentOption, TextFieldSpec, UiStrings, chip_row, filter_chip,
-    format_timestamp_datetime, inline_alert_banner, labeled_password_input, labeled_text_input,
-    labeled_textarea, prism_modal_form_group, prism_pill_button, prism_segmented_control,
-    prism_setting_row, prism_setting_row_static, prism_top_icon_button, tiny_tag_pill,
+    ResolvedLocale, SegmentOption, TextFieldSpec, ToastTone, UiStrings, chip_row, filter_chip,
+    format_timestamp_datetime, hac_icon, hairline_divider_inset, inline_alert_banner,
+    labeled_password_input, labeled_text_input, labeled_textarea, prism_modal_form_group,
+    prism_pill_button, prism_segmented_control, prism_setting_row, prism_setting_row_static,
+    prism_switch, prism_switch_row, prism_top_icon_button, tiny_tag_pill,
 };
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Cursor, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, spacer, text};
 
+use super::super::services::{
+    build_sync_module_status_pill, sync_module_meta, sync_platform_label,
+};
 use super::super::settings::generate_controller_secret_32;
 use super::prism_modal_sheet;
 use crate::app_state::{
-    ActiveModal, CloudSyncEditorKind, ConfigPreviewDraft, ControllerEditorDraft,
+    ALL_SYNC_MODULES, ActiveModal, CloudSyncEditorKind, ConfigPreviewDraft, ControllerEditorDraft,
     ControllerEditorKind, HacAppState, SettingsTextEditorDraft, SettingsTextTarget,
 };
 use crate::commands::AppCommand;
@@ -1429,12 +1435,16 @@ pub(super) fn view_cloud_sync_editor_modal(
 
         CloudSyncEditorKind::RestoreConfirm => {
             let mut body: Vec<El> = Vec::new();
-            let can_restore = state.cloud_remote_meta.as_ref().is_some_and(|m| m.exists);
+            let selected_restore = &state.tools.sync_restore_modules;
+            let can_restore = state.cloud_remote_meta.as_ref().is_some_and(|m| m.exists)
+                && !selected_restore.is_empty();
             if let Some(meta) = state.cloud_remote_meta.as_ref().filter(|m| m.exists) {
                 let device = if meta.device_name.trim().is_empty() {
-                    "--"
+                    "--".to_string()
+                } else if meta.platform.trim().is_empty() {
+                    meta.device_name.trim().to_string()
                 } else {
-                    meta.device_name.trim()
+                    format!("{} ({})", meta.device_name.trim(), meta.platform.trim())
                 };
                 let time_str = if meta.updated_at_ms > 0 {
                     format_timestamp_datetime(meta.updated_at_ms)
@@ -1459,7 +1469,7 @@ pub(super) fn view_cloud_sync_editor_modal(
                                     "备份设备"
                                 },
                             )
-                            .value_text(device)
+                            .value_text(&device)
                             .show_chevron(false),
                             None,
                         ),
@@ -1483,13 +1493,26 @@ pub(super) fn view_cloud_sync_editor_modal(
                             Some(
                                 row()
                                     .center_y()
-                                    .gap(8.0)
+                                    .gap(6.0)
                                     .child(
                                         text(counts)
                                             .font(theme.ty.caption)
                                             .color(t.text_muted)
                                             .single_line(),
                                     )
+                                    .child(tiny_tag_pill(
+                                        theme,
+                                        if meta.engine_version >= 2 {
+                                            s.sync_engine_v2_tag
+                                        } else {
+                                            s.sync_engine_v1_tag
+                                        },
+                                        if meta.engine_version >= 2 {
+                                            Some(t.primary)
+                                        } else {
+                                            None
+                                        },
+                                    ))
                                     .child(tiny_tag_pill(
                                         theme,
                                         if meta.encrypted {
@@ -1503,14 +1526,80 @@ pub(super) fn view_cloud_sync_editor_modal(
                         ),
                     ],
                 ));
+
+                // Selective per-module restore selector
+                let mut mod_rows: Vec<El> = Vec::new();
+                let local_plat = sync_platform_label(state.platform);
+                for mod_id in ALL_SYNC_MODULES {
+                    let (glyph, title, _) = sync_module_meta(mod_id, s);
+                    let info = meta
+                        .modules
+                        .iter()
+                        .find(|m| m.id.eq_ignore_ascii_case(mod_id));
+                    let eligible = info.map(|m| m.present && m.compatible).unwrap_or(true);
+                    let checked = eligible
+                        && selected_restore
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(mod_id));
+                    let id_owned = (*mod_id).to_string();
+                    let id_toggle = id_owned.clone();
+
+                    let mut trailing = row().center_y().gap(6.0);
+                    if *mod_id == "per_app" {
+                        trailing = trailing.child(tiny_tag_pill(theme, local_plat, None));
+                    }
+                    if let Some(pill) = build_sync_module_status_pill(theme, s, info) {
+                        trailing = trailing.child(pill);
+                    }
+                    trailing = trailing.child(prism_switch(
+                        theme,
+                        format!("modal-sync-rc-mod-{mod_id}"),
+                        title,
+                        checked,
+                        !eligible,
+                        move |st: &mut HacAppState| st.toggle_sync_restore_module(&id_toggle),
+                    ));
+                    let row_key = format!("modal-sync-rc-row-{mod_id}");
+                    mod_rows.push(prism_setting_row(
+                        theme,
+                        &PrismSettingRowSpec::new(&row_key, title)
+                            .glyph(glyph)
+                            .show_chevron(false),
+                        Some(trailing),
+                        move |st: &mut HacAppState| {
+                            if eligible {
+                                st.toggle_sync_restore_module(&id_owned);
+                            }
+                        },
+                    ));
+                }
+
+                body.push(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            text(s.sync_restore_select_hint)
+                                .font(theme.ty.caption)
+                                .color(t.text_muted)
+                                .wrap(),
+                        )
+                        .child(prism_modal_form_group(theme, mod_rows)),
+                );
                 body.push(inline_alert_banner(
                     theme,
                     AlertTone::Warning,
                     None,
                     if is_en {
-                        "Restoring from cloud will overwrite your local subscriptions, nodes, and routing rules."
+                        format!(
+                            "Restoring will overwrite the {} selected module(s) locally; unchecked modules stay unchanged.",
+                            selected_restore.len()
+                        )
                     } else {
-                        "从云端恢复将覆盖本地的订阅、节点与分流规则配置。"
+                        format!(
+                            "将覆盖本地已勾选的 {} 个模块，未勾选模块对应的本地配置保持不变。",
+                            selected_restore.len()
+                        )
                     },
                     None,
                 ));
@@ -1544,7 +1633,8 @@ pub(super) fn view_cloud_sync_editor_modal(
                     PrismButtonSize::Md,
                     !can_restore || state.cloud_sync_busy,
                     |st: &mut HacAppState| {
-                        st.dispatch(AppCommand::CloudSyncDownload);
+                        let modules = st.tools.sync_restore_modules.clone();
+                        st.dispatch(AppCommand::CloudSyncDownload { modules });
                         st.close_modal();
                     },
                 ),
@@ -1554,14 +1644,193 @@ pub(super) fn view_cloud_sync_editor_modal(
                 "modal-cloud-sync-restore",
                 s.cloud_sync_restore_confirm_title,
                 None,
-                448.0,
-                Some(440.0),
+                520.0,
+                Some(620.0),
                 body,
                 footer,
                 layer,
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6b. DataDirEditor (Custom Data Directory + Safe Migration + Restart)
+// ---------------------------------------------------------------------------
+
+pub fn view_data_dir_editor_modal(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let t = &theme.tokens;
+    let is_custom = state.is_using_custom_data_dir();
+    let default_dir_str = hacbox_platform::default_os_data_dir()
+        .to_string_lossy()
+        .into_owned();
+    let mut body: Vec<El> = Vec::new();
+
+    // Section 1: Path input paired cleanly with a height-matched folder picker pill
+    let path_spec = TextFieldSpec::new("modal-data-dir-path", s.custom_data_dir_path_label)
+        .placeholder(&default_dir_str)
+        .mono();
+    let path_row = row()
+        .w_full()
+        .items_end()
+        .gap(8.0)
+        .child(el().grow(1.0).shrink().min_w(0.0).child(labeled_text_input(
+            theme,
+            &path_spec,
+            &state.modal_edits.data_dir_path,
+            |st: &mut HacAppState| {
+                st.modal_edits.data_dir_error = None;
+                &mut st.modal_edits.data_dir_path
+            },
+        )))
+        .child(el().h(40.0).center_y().child(prism_pill_button(
+            theme,
+            "modal-data-dir-pick",
+            s.custom_data_dir_pick_folder,
+            Some(HacGlyph::Folder),
+            PrismButtonVariant::Secondary,
+            PrismButtonSize::Md,
+            false,
+            move |_st: &mut HacAppState, tx: &mut Tx| {
+                let opts = FileDialogOptions {
+                    title: s.custom_data_dir_pick_folder.to_string(),
+                    ..Default::default()
+                };
+                tx.open_folder(opts, move |st: &mut HacAppState, result, _| match result {
+                    Ok(Some(path)) => {
+                        st.modal_edits
+                            .data_dir_path
+                            .replace_text(path.to_string_lossy().into_owned());
+                        st.modal_edits.data_dir_error = None;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        st.modal_edits.data_dir_error = Some(e.to_string());
+                    }
+                });
+            },
+        )));
+    body.push(path_row);
+
+    // Section 2: Crisp single-line migration toggle (zero truncated subtitle essay)
+    body.push(prism_modal_form_group(
+        theme,
+        vec![prism_switch_row(
+            theme,
+            "modal-data-dir-migrate",
+            Some(HacGlyph::Sync),
+            s.custom_data_dir_migrate,
+            None,
+            state.modal_edits.data_dir_migrate,
+            false,
+            |st: &mut HacAppState| {
+                st.modal_edits.data_dir_migrate = !st.modal_edits.data_dir_migrate;
+                st.modal_edits.data_dir_error = None;
+            },
+        )],
+    ));
+
+    // Quiet single-line caption note (plain muted typography, zero info alert boxes)
+    let note = if state.launch.data_dir_override.is_some() {
+        s.custom_data_dir_cli_override_hint
+    } else {
+        s.custom_data_dir_service_hint
+    };
+    body.push(
+        text(note)
+            .font(theme.ty.caption)
+            .color(t.text_muted)
+            .px(4.0)
+            .wrap(),
+    );
+
+    if let Some(err) = state
+        .modal_edits
+        .data_dir_error
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        body.push(
+            inline_alert_banner(theme, AlertTone::Danger, None, err, None)
+                .key("modal-data-dir-error"),
+        );
+    }
+
+    let can_reset = is_custom
+        || !hacbox_platform::paths_equal(
+            std::path::Path::new(state.modal_edits.data_dir_path.text.trim()),
+            std::path::Path::new(&default_dir_str),
+        );
+    let can_save = !state.modal_edits.data_dir_path.text.trim().is_empty();
+
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "modal-data-dir-reset",
+            s.custom_data_dir_reset_default,
+            Some(HacGlyph::Reset),
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            !can_reset,
+            |st: &mut HacAppState| {
+                let migrate = st.modal_edits.data_dir_migrate;
+                st.modal_edits.data_dir_error = None;
+                st.dispatch(AppCommand::ChangeDataDir {
+                    target_dir: None,
+                    migrate,
+                });
+            },
+        ),
+        spacer(),
+        prism_pill_button(
+            theme,
+            "modal-data-dir-cancel",
+            s.cancel,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+        prism_pill_button(
+            theme,
+            "modal-data-dir-save",
+            s.custom_data_dir_apply_restart,
+            Some(HacGlyph::Check),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            !can_save,
+            |st: &mut HacAppState| {
+                let raw = st.modal_edits.data_dir_path.text.trim().to_string();
+                if raw.is_empty() {
+                    return;
+                }
+                let migrate = st.modal_edits.data_dir_migrate;
+                st.modal_edits.data_dir_error = None;
+                st.dispatch(AppCommand::ChangeDataDir {
+                    target_dir: Some(PathBuf::from(raw)),
+                    migrate,
+                });
+            },
+        ),
+    ];
+
+    prism_modal_sheet(
+        theme,
+        "modal-data-dir-editor",
+        s.custom_data_dir,
+        None,
+        468.0,
+        Some(380.0),
+        body,
+        footer,
+        layer,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1900,6 +2169,206 @@ pub(super) fn view_traffic_filter_modal(
         None,
         420.0,
         Some(360.0),
+        body,
+        footer,
+        layer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. LocalProxyDialog (1:1 Electron & Android Quick Local Proxy Settings)
+// ---------------------------------------------------------------------------
+
+pub(super) fn view_local_proxy_modal(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let t = &theme.tokens;
+    let raw_port = state.modal_edits.local_proxy_port.text.trim();
+    let parsed_port = raw_port
+        .parse::<u32>()
+        .ok()
+        .filter(|&p| (1024..=65535).contains(&p))
+        .map(|p| p as u16);
+
+    let api = &state.settings.external_controller;
+    let has_controller_conflict = parsed_port.is_some_and(|p| {
+        (api.enabled && api.port == p) || (api.native.enabled && api.native.port == p)
+    });
+
+    let inline_error: Option<String> = if parsed_port.is_none() {
+        Some(s.controller_port_error.to_string())
+    } else if has_controller_conflict {
+        Some(s.controller_conflict.to_string())
+    } else {
+        state.modal_edits.local_proxy_error.clone()
+    };
+
+    let fallback_port = if state.settings.mixed_port > 0 {
+        state.settings.mixed_port
+    } else {
+        2080
+    };
+    let display_port = parsed_port.unwrap_or(fallback_port);
+    let allow_lan = state.modal_edits.local_proxy_allow_lan;
+    let http_addr = format!("127.0.0.1:{display_port}");
+    let socks_addr = format!("127.0.0.1:{display_port}");
+    let http_copy = format!("http://127.0.0.1:{display_port}");
+    let socks_copy = format!("socks5://127.0.0.1:{display_port}");
+
+    let copy_row = |key: &str, label: &str, addr: String, copy_val: String| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .center_y()
+            .justify_between()
+            .gap(10.0)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(t.hover)
+            .press_fill(t.pressed)
+            .on_press(move |st: &mut HacAppState, tx: &mut Tx| {
+                st.copy_text_with_toast(tx, copy_val.clone());
+            })
+            .child(text(label).font(theme.ty.body).color(t.text).single_line())
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text(addr)
+                            .font(theme.ty.mono)
+                            .color(t.text_muted)
+                            .single_line(),
+                    )
+                    .child(hac_icon(HacGlyph::Copy, 13.5, t.text_faint, false)),
+            )
+    };
+
+    let lan_and_endpoints_group = col()
+        .w_full()
+        .radius(18.0)
+        .continuous_corners()
+        .clip_rounded(18.0)
+        .fill(t.block)
+        .child(prism_switch_row(
+            theme,
+            "modal-local-proxy-allow-lan",
+            None,
+            s.allow_lan_label,
+            None,
+            allow_lan,
+            false,
+            |st: &mut HacAppState| {
+                st.modal_edits.local_proxy_allow_lan = !st.modal_edits.local_proxy_allow_lan;
+                st.modal_edits.local_proxy_error = None;
+            },
+        ))
+        .child(hairline_divider_inset(theme, 16.0, 0.0))
+        .child(copy_row(
+            "modal-local-proxy-copy-http",
+            "HTTP",
+            http_addr,
+            http_copy,
+        ))
+        .child(hairline_divider_inset(theme, 16.0, 0.0))
+        .child(copy_row(
+            "modal-local-proxy-copy-socks",
+            "SOCKS5",
+            socks_addr,
+            socks_copy,
+        ));
+
+    let mut body: Vec<El> = vec![
+        labeled_text_input(
+            theme,
+            &TextFieldSpec::new("modal-local-proxy-port", s.mixed_port_label)
+                .placeholder("2080")
+                .mono(),
+            &state.modal_edits.local_proxy_port,
+            |st: &mut HacAppState| {
+                st.modal_edits.local_proxy_error = None;
+                &mut st.modal_edits.local_proxy_port
+            },
+        ),
+        lan_and_endpoints_group,
+    ];
+
+    if let Some(err) = inline_error.as_deref() {
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Danger,
+            None,
+            err,
+            None,
+        ));
+    }
+
+    let can_save = parsed_port.is_some() && !has_controller_conflict;
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "modal-local-proxy-cancel",
+            s.cancel,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+        prism_pill_button(
+            theme,
+            "modal-local-proxy-save",
+            s.save,
+            Some(HacGlyph::Check),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            !can_save,
+            move |st: &mut HacAppState| {
+                let Some(next_port) = st
+                    .modal_edits
+                    .local_proxy_port
+                    .text
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&p| (1024..=65535).contains(&p))
+                    .map(|p| p as u16)
+                else {
+                    return;
+                };
+                let next_lan = st.modal_edits.local_proxy_allow_lan;
+                let changed =
+                    st.settings.mixed_port != next_port || st.settings.allow_lan != next_lan;
+                if changed {
+                    st.settings.mixed_port = next_port;
+                    st.settings.allow_lan = next_lan;
+                    st.dispatch(AppCommand::SaveSettings {
+                        settings: Box::new(st.settings.clone()),
+                        fields: vec!["mixedPort".into(), "allowLan".into()],
+                        reload_if_running: true,
+                    });
+                }
+                let saved_msg = st.strings().local_proxy_saved.to_string();
+                st.close_modal();
+                st.push_toast(ToastTone::Success, saved_msg);
+            },
+        ),
+    ];
+
+    prism_modal_sheet(
+        theme,
+        "modal-local-proxy",
+        s.local_proxy_dialog_title,
+        None,
+        448.0,
+        Some(460.0),
         body,
         footer,
         layer,

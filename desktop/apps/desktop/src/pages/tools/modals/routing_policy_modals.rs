@@ -14,13 +14,13 @@ use hacbox_ui::{
     PrismSelectOption, PrismSettingRowSpec, ResolvedLocale, SegmentOption, TextFieldSpec,
     ToastTone, UiStrings, chip_row, empty_state, filter_chip, format_bytes, hac_icon,
     inline_alert_banner, labeled_text_input, labeled_textarea, prism_checkbox, prism_group_label,
-    prism_modal_form_group, prism_pill_button, prism_segmented_control,
+    prism_modal_form_group, prism_pill_button, prism_ring_spinner_paced, prism_segmented_control,
     prism_segmented_control_inset, prism_select, prism_setting_row, prism_switch_row,
     prism_top_icon_button, search_pill, tiny_tag_pill,
 };
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
-use super::prism_modal_sheet;
+use super::{modal_is_gpu, prism_modal_sheet};
 use crate::app_state::{
     ActiveModal, HacAppState, OverrideSection, OverridesDraft, PerAppManualRuleDraft,
     PolicyGroupDraft, QuickRouteDraft, RoutingProfileEditDraft, RoutingProfilesManagerDraft,
@@ -2340,6 +2340,18 @@ pub(super) fn view_routing_rule_modal(
 // 4. RoutingProfilesManager (Level-2 Profile List + Level-3 Create/Edit Form)
 // ---------------------------------------------------------------------------
 
+fn display_routing_profile_name(profile: &RoutingProfile, s: &UiStrings) -> String {
+    let trimmed = profile.name.trim();
+    if trimmed.is_empty()
+        || (profile.id.trim().eq_ignore_ascii_case("default")
+            && trimmed.eq_ignore_ascii_case("default"))
+    {
+        s.routing_profile_default.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub(super) fn view_routing_profiles_manager_modal(
     state: &HacAppState,
     draft: &RoutingProfilesManagerDraft,
@@ -2517,38 +2529,55 @@ pub(super) fn view_routing_profiles_manager_modal(
         .settings
         .active_routing_profile_id
         .as_deref()
-        .filter(|id| !id.trim().is_empty())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
         .unwrap_or("default");
 
+    let mut sorted_profiles: Vec<&RoutingProfile> = state.routing_profiles.iter().collect();
+    sorted_profiles.sort_by_key(|p| (p.order_index, p.id.as_str()));
+
     let mut rows: Vec<El> = Vec::new();
-    for (idx, rp) in state.routing_profiles.iter().enumerate() {
-        let is_active = rp.id == active_rp;
-        let is_protected = rp.id == "default" || rp.origin_group_id.is_some();
+    for (idx, rp) in sorted_profiles.into_iter().enumerate() {
+        let rp_id_trimmed = rp.id.trim();
+        let rp_is_default = rp_id_trimmed.eq_ignore_ascii_case("default");
+        let is_active = rp_id_trimmed == active_rp
+            || (rp_is_default && active_rp.eq_ignore_ascii_case("default"));
+        let is_protected = rp_is_default || rp.origin_group_id.is_some();
         let rule_count = state
             .rules
             .iter()
-            .filter(|r| {
-                r.profile_id
-                    .as_deref()
-                    .filter(|id| !id.trim().is_empty())
-                    .unwrap_or("default")
-                    == rp.id
+            .filter(|r| match r.profile_id.as_deref().map(str::trim) {
+                None | Some("") => rp_is_default,
+                Some(pid) => {
+                    if pid.eq_ignore_ascii_case("default") {
+                        rp_is_default
+                    } else {
+                        pid == rp_id_trimmed
+                    }
+                }
             })
             .count();
+        let outbound_label = if rp.default_outbound.eq_ignore_ascii_case("direct") {
+            s.outbound_direct
+        } else {
+            s.outbound_proxy
+        };
         let sub_str = format!(
             "{} · {} {}",
-            rp.default_outbound,
+            outbound_label,
             rule_count,
             if is_en { "rules" } else { "条规则" }
         );
 
+        let display_name = display_routing_profile_name(rp, s);
         let rp_for_edit = rp.clone();
+        let edit_initial_name = display_name.clone();
         let rp_id_dup = rp.id.clone();
-        let rp_name_dup = format!("{} (Copy)", rp.name);
+        let rp_name_dup = format!("{display_name} (Copy)");
         let rp_id_del = rp.id.clone();
 
         let mut title_row = row().center_y().gap(6.0).child(
-            text(rp.name.clone())
+            text(display_name)
                 .font(theme.ty.row_title_medium)
                 .color(t.text)
                 .truncate(),
@@ -2574,7 +2603,7 @@ pub(super) fn view_routing_profiles_manager_modal(
                 move |st: &mut HacAppState| {
                     let edit_draft = RoutingProfileEditDraft {
                         id: rp_for_edit.id.clone(),
-                        name: rp_for_edit.name.clone(),
+                        name: edit_initial_name.clone(),
                         default_outbound: rp_for_edit.default_outbound.clone(),
                         is_new: false,
                         seed_default_rules: false,
@@ -2713,6 +2742,8 @@ pub(super) fn view_rule_sets_modal(
 ) {
     let t = &theme.tokens;
     let is_en = s.locale == ResolvedLocale::En;
+    let is_gpu = modal_is_gpu();
+    let updating_all = state.updating_all_rulesets;
     let installed_tags: HashSet<&str> = state
         .rule_sets
         .entries
@@ -2720,12 +2751,34 @@ pub(super) fn view_rule_sets_modal(
         .map(|e| e.tag.as_str())
         .collect();
 
-    let top_actions = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(8.0)
-        .child(prism_pill_button(
+    let update_all_btn = if updating_all {
+        row()
+            .key("modal-rs-update-all")
+            .h(32.0)
+            .px(12.0)
+            .gap(7.0)
+            .center_y()
+            .radius(t.radii.pill)
+            .fill(t.block)
+            .border(1.0, t.card_border)
+            .child(prism_ring_spinner_paced(
+                theme,
+                "modal-rs-update-all-spin",
+                13.0,
+                is_gpu,
+            ))
+            .child(
+                text(if is_en {
+                    "Updating…"
+                } else {
+                    "正在更新…"
+                })
+                .font(theme.ty.caption_medium)
+                .color(t.text_muted)
+                .single_line(),
+            )
+    } else {
+        prism_pill_button(
             theme,
             "modal-rs-update-all",
             s.update_rulesets,
@@ -2734,7 +2787,15 @@ pub(super) fn view_rule_sets_modal(
             PrismButtonSize::Sm,
             false,
             |st: &mut HacAppState| st.dispatch(AppCommand::UpdateAllRuleSets),
-        ))
+        )
+    };
+
+    let top_actions = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(update_all_btn)
         .child(prism_pill_button(
             theme,
             "modal-rs-toggle-add",
@@ -2980,17 +3041,34 @@ pub(super) fn view_rule_sets_modal(
             );
         }
 
-        let mut row_actions = row().center_y().gap(4.0).child(prism_top_icon_button(
-            theme,
-            format!("modal-rs-sync-{idx}"),
-            HacGlyph::Sync,
-            s.refresh,
-            false,
-            false,
-            move |st: &mut HacAppState| {
-                st.dispatch(AppCommand::UpdateRuleSet(tag_sync.clone()));
-            },
-        ));
+        let row_updating = updating_all || state.updating_ruleset_tags.contains(&entry.tag);
+        let sync_btn = if row_updating {
+            el().key(format!("modal-rs-sync-{idx}"))
+                .size(34.0, 34.0)
+                .radius(17.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .center()
+                .child(prism_ring_spinner_paced(
+                    theme,
+                    format!("modal-rs-sync-spin-{idx}"),
+                    15.0,
+                    is_gpu,
+                ))
+        } else {
+            prism_top_icon_button(
+                theme,
+                format!("modal-rs-sync-{idx}"),
+                HacGlyph::Sync,
+                s.refresh,
+                false,
+                false,
+                move |st: &mut HacAppState| {
+                    st.dispatch(AppCommand::UpdateRuleSet(tag_sync.clone()));
+                },
+            )
+        };
+        let mut row_actions = row().center_y().gap(4.0).child(sync_btn);
         if !is_bundled {
             row_actions = row_actions.child(prism_top_icon_button(
                 theme,

@@ -494,6 +494,8 @@ pub struct HacTypography {
     pub kpi: TextStyle,
     /// Standard monospace readout (`12.5pt`, medium 500, tabular numerals).
     pub mono: TextStyle,
+    /// Emphasized dashboard KPI footer readout (`15.5pt`, semibold 600, monospace tabular).
+    pub mono_metric: TextStyle,
     /// Compact monospace readout (`11pt`, semibold 600 — latency pills, sidebar speeds).
     pub mono_sm: TextStyle,
 }
@@ -535,6 +537,11 @@ impl Default for HacTypography {
                 .mono()
                 .features("'tnum' 1")
                 .lh(18.0),
+            mono_metric: TextStyle::new(16.0, 700.0)
+                .mono()
+                .features("'tnum' 1")
+                .lh(22.0)
+                .tracking(-0.15),
             mono_sm: TextStyle::new(11.0, 600.0)
                 .mono()
                 .features("'tnum' 1")

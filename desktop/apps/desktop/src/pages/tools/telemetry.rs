@@ -12,12 +12,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hacbox_core_client::{ActiveConnection, CoreLogEntry, PerAppEntry};
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
-    SegmentOption, StatusTone, ToastTone, TrafficStackedBarChartSpec, TrafficStackedBarEntry,
-    UiStrings, app_icon_tile, empty_state, format_bytes, format_timestamp_hms, hac_icon,
-    hairline_divider, hairline_divider_inset, prism_card, prism_embedded_header, prism_group_label,
-    prism_grouped_card, prism_pill_button, prism_popover_menu, prism_segmented_control,
-    prism_sticky_page_for, prism_toolbar, prism_top_icon_button, search_pill, status_badge,
-    status_dot, tiny_tag_pill, traffic_split_bar_minimal, traffic_stacked_bar_chart,
+    ResolvedLocale, SegmentOption, StatusTone, ToastTone, TrafficStackedBarChartSpec,
+    TrafficStackedBarEntry, UiStrings, app_icon_tile, empty_state, format_bytes,
+    format_timestamp_hms, hac_icon, hairline_divider, hairline_divider_inset, prism_card,
+    prism_embedded_header, prism_group_label, prism_grouped_card, prism_pill_button,
+    prism_popover_menu, prism_segmented_control, prism_sticky_page_for, prism_toolbar,
+    prism_top_icon_button, search_pill, status_badge, status_dot, tiny_tag_pill,
+    traffic_split_bar_minimal, traffic_stacked_bar_chart,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -1334,7 +1335,26 @@ pub fn view_logs(
         prism_card(theme, rows)
     };
 
-    let count_sub = format!("{}", source.len());
+    let count_sub = if state.tools.log_paused {
+        let live_len = state.logs.entries().len();
+        let frozen_len = state.tools.frozen_logs.len();
+        let delta = live_len.saturating_sub(frozen_len);
+        if delta > 0 {
+            match s.locale {
+                ResolvedLocale::En => format!("{frozen_len} (Paused · +{delta} buffered)"),
+                ResolvedLocale::ZhTw => format!("{frozen_len}（已暫停 · +{delta} 條新日誌）"),
+                ResolvedLocale::ZhCn => format!("{frozen_len}（已暂停 · +{delta} 条新日志）"),
+            }
+        } else {
+            match s.locale {
+                ResolvedLocale::En => format!("{frozen_len} (Paused)"),
+                ResolvedLocale::ZhTw => format!("{frozen_len}（已暫停）"),
+                ResolvedLocale::ZhCn => format!("{frozen_len}（已暂停）"),
+            }
+        }
+    } else {
+        format!("{}", source.len())
+    };
     let hdr = if show_embed_hdr {
         prism_embedded_header(theme, s.nav_logs, Some(count_sub.as_str()), actions)
     } else {

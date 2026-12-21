@@ -10,6 +10,8 @@ import (
 	"strings"
 )
 
+const webdavPropfindBody = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>`
+
 type WebDAVConfig struct {
 	BaseURL  string
 	Username string
@@ -53,29 +55,115 @@ func webdavFileURL(cfg WebDAVConfig) (baseURL string, fileURL string, err error)
 }
 
 func applyWebDAVAuth(req *http.Request, cfg WebDAVConfig) {
-	req.Header.Set("User-Agent", "HacBox-CloudSync/1.0")
+	req.Header.Set("User-Agent", "HacBox-CloudSync/2.0")
 	if strings.TrimSpace(cfg.Username) != "" || cfg.Password != "" {
 		req.SetBasicAuth(strings.TrimSpace(cfg.Username), cfg.Password)
 	}
 }
 
-func ensureWebDAVDir(ctx context.Context, client *http.Client, cfg WebDAVConfig, baseURL string) error {
-	req, err := http.NewRequestWithContext(ctx, "MKCOL", baseURL+"/", nil)
+func formatWebDAVStatusError(op string, status int) error {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("WebDAV authentication failed (HTTP %d): verify username and third-party app password", status)
+	case http.StatusConflict:
+		return fmt.Errorf("WebDAV %s failed (HTTP 409): parent directory is missing or target path conflicts; use a subfolder such as /dav/HacBox", op)
+	case http.StatusLocked:
+		return fmt.Errorf("WebDAV %s failed (HTTP 423): remote file is locked by another client", op)
+	case http.StatusInsufficientStorage:
+		return fmt.Errorf("WebDAV %s failed (HTTP 507): remote WebDAV storage quota is full", op)
+	default:
+		return fmt.Errorf("WebDAV %s failed (HTTP %d)", op, status)
+	}
+}
+
+func webdavParentURL(rawURL string) (string, bool) {
+	parsed, err := url.Parse(strings.TrimRight(rawURL, "/"))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", false
+	}
+	cleanPath := strings.TrimRight(parsed.Path, "/")
+	if cleanPath == "" {
+		return "", false
+	}
+	idx := strings.LastIndex(cleanPath, "/")
+	if idx <= 0 {
+		return "", false
+	}
+	parsed.Path = cleanPath[:idx]
+	return strings.TrimRight(parsed.String(), "/"), true
+}
+
+func doMKCOL(ctx context.Context, client *http.Client, cfg WebDAVConfig, dirURL string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, "MKCOL", strings.TrimRight(dirURL, "/")+"/", nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	applyWebDAVAuth(req, cfg)
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	// 201 Created, 200 OK, 204 No Content, 405 Method Not Allowed (already exists), 301/302/409 (some servers)
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("WebDAV authentication failed (HTTP %d)", resp.StatusCode)
+	return resp.StatusCode, nil
+}
+
+func doPROPFIND(ctx context.Context, client *http.Client, cfg WebDAVConfig, dirURL string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, "PROPFIND", strings.TrimRight(dirURL, "/")+"/", strings.NewReader(webdavPropfindBody))
+	if err != nil {
+		return 0, err
 	}
-	return nil
+	req.Header.Set("Depth", "0")
+	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
+	applyWebDAVAuth(req, cfg)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+	return resp.StatusCode, nil
+}
+
+// ensureWebDAVDir creates baseURL (and any missing intermediate parent collections when a server
+// returns HTTP 409 Conflict for MKCOL on a nested path). Trying the leaf first avoids issuing
+// MKCOL against read-only DAV mount roots (such as Jianguoyun's /dav/).
+func ensureWebDAVDir(ctx context.Context, client *http.Client, cfg WebDAVConfig, baseURL string) error {
+	return ensureWebDAVDirDepth(ctx, client, cfg, baseURL, 0)
+}
+
+func ensureWebDAVDirDepth(ctx context.Context, client *http.Client, cfg WebDAVConfig, dirURL string, depth int) error {
+	const maxAncestorDepth = 8
+	code, err := doMKCOL(ctx, client, cfg, dirURL)
+	if err != nil {
+		return err
+	}
+	switch {
+	case code >= 200 && code < 300, code == http.StatusMethodNotAllowed, code == http.StatusMovedPermanently, code == http.StatusFound:
+		// 201 Created, 200/204 OK, 405 already exists
+		return nil
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return formatWebDAVStatusError("directory creation", code)
+	case code == http.StatusConflict && depth < maxAncestorDepth:
+		// Intermediate parent collection does not exist yet — create parent recursively, then retry leaf.
+		parent, ok := webdavParentURL(dirURL)
+		if !ok {
+			return formatWebDAVStatusError("directory creation", code)
+		}
+		if err := ensureWebDAVDirDepth(ctx, client, cfg, parent, depth+1); err != nil {
+			return err
+		}
+		retryCode, retryErr := doMKCOL(ctx, client, cfg, dirURL)
+		if retryErr != nil {
+			return retryErr
+		}
+		if (retryCode >= 200 && retryCode < 300) || retryCode == http.StatusMethodNotAllowed {
+			return nil
+		}
+		return formatWebDAVStatusError("directory creation", retryCode)
+	default:
+		return formatWebDAVStatusError("directory creation", code)
+	}
 }
 
 func WebDAVTest(ctx context.Context, client *http.Client, cfg WebDAVConfig) error {
@@ -83,48 +171,29 @@ func WebDAVTest(ctx context.Context, client *http.Client, cfg WebDAVConfig) erro
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, "PROPFIND", baseURL+"/", nil)
+	code, err := doPROPFIND(ctx, client, cfg, baseURL)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Depth", "0")
-	applyWebDAVAuth(req, cfg)
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		return formatWebDAVStatusError("connection test", code)
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("WebDAV authentication failed (HTTP %d)", resp.StatusCode)
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		// Directory does not exist yet — try creating it via MKCOL
-		mkReq, err := http.NewRequestWithContext(ctx, "MKCOL", baseURL+"/", nil)
-		if err != nil {
-			return err
+	// Many WebDAV providers (including Jianguoyun) return 404 or 409 when the target subfolder
+	// has not been created yet. Create it recursively and verify connectivity.
+	if code == http.StatusNotFound || code == http.StatusConflict {
+		if mkErr := ensureWebDAVDir(ctx, client, cfg, baseURL); mkErr != nil {
+			return fmt.Errorf("WebDAV directory not found and MKCOL failed: %w", mkErr)
 		}
-		applyWebDAVAuth(mkReq, cfg)
-		mkResp, err := client.Do(mkReq)
-		if err != nil {
-			return err
-		}
-		defer mkResp.Body.Close()
-		_, _ = io.Copy(io.Discard, io.LimitReader(mkResp.Body, 4096))
-		if mkResp.StatusCode >= 200 && mkResp.StatusCode < 300 || mkResp.StatusCode == http.StatusMethodNotAllowed {
-			return nil
-		}
-		return fmt.Errorf("WebDAV directory not found and MKCOL failed (HTTP %d)", mkResp.StatusCode)
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == 207 {
 		return nil
 	}
-	return fmt.Errorf("WebDAV server returned HTTP %d", resp.StatusCode)
+	if (code >= 200 && code < 300) || code == 207 {
+		return nil
+	}
+	return fmt.Errorf("WebDAV server returned HTTP %d", code)
 }
 
 func WebDAVDownload(ctx context.Context, client *http.Client, cfg WebDAVConfig) ([]byte, error) {
-	_, fileURL, err := webdavFileURL(cfg)
+	baseURL, fileURL, err := webdavFileURL(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -142,10 +211,33 @@ func WebDAVDownload(ctx context.Context, client *http.Client, cfg WebDAVConfig) 
 		return nil, ErrRemoteNotFound
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("WebDAV authentication failed (HTTP %d)", resp.StatusCode)
+		return nil, formatWebDAVStatusError("download", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusConflict {
+		// Strict WebDAV servers (notably Jianguoyun / Nutstore) return HTTP 409 Conflict instead of
+		// 404 when the parent collection (e.g. /dav/HacBox/) does not exist yet. Probe the parent
+		// directory via PROPFIND to distinguish a missing first-time directory from a real conflict.
+		probeCode, probeErr := doPROPFIND(ctx, client, cfg, baseURL)
+		if probeErr == nil {
+			if probeCode == http.StatusNotFound || probeCode == http.StatusConflict {
+				return nil, ErrRemoteNotFound
+			}
+			if probeCode == http.StatusUnauthorized || probeCode == http.StatusForbidden {
+				return nil, formatWebDAVStatusError("download", probeCode)
+			}
+			// Some Jianguoyun accounts return 409 on GET even when the folder exists but the file
+			// does not exist yet; verify with a Depth:0 PROPFIND directly on the file resource.
+			if (probeCode >= 200 && probeCode < 300) || probeCode == 207 {
+				fileProbeCode, fileProbeErr := doPROPFIND(ctx, client, cfg, fileURL)
+				if fileProbeErr == nil && (fileProbeCode == http.StatusNotFound || fileProbeCode == http.StatusConflict) {
+					return nil, ErrRemoteNotFound
+				}
+			}
+		}
+		return nil, formatWebDAVStatusError("download", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("WebDAV download failed (HTTP %d)", resp.StatusCode)
+		return nil, formatWebDAVStatusError("download", resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
 }
@@ -158,23 +250,41 @@ func WebDAVUpload(ctx context.Context, client *http.Client, cfg WebDAVConfig, da
 	if err := ensureWebDAVDir(ctx, client, cfg, baseURL); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, fileURL, bytes.NewReader(data))
+	putOnce := func() (int, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, fileURL, bytes.NewReader(data))
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		applyWebDAVAuth(req, cfg)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return resp.StatusCode, nil
+	}
+
+	code, err := putOnce()
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	applyWebDAVAuth(req, cfg)
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
+	if code == http.StatusConflict {
+		// Re-ensure directory hierarchy once in case a parent collection was removed concurrently.
+		if mkErr := ensureWebDAVDir(ctx, client, cfg, baseURL); mkErr != nil {
+			return mkErr
+		}
+		code, err = putOnce()
+		if err != nil {
+			return err
+		}
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("WebDAV authentication failed (HTTP %d)", resp.StatusCode)
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		return formatWebDAVStatusError("upload", code)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("WebDAV upload failed (HTTP %d)", resp.StatusCode)
+	if code < 200 || code >= 300 {
+		return formatWebDAVStatusError("upload", code)
 	}
 	return nil
 }

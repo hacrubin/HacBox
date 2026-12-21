@@ -145,8 +145,14 @@ fn view_sidebar(
     let down_speed = state.live_stats.down_speed.get();
     let up_speed = state.live_stats.up_speed.get();
 
+    let active_nav = if state.is_standalone_subpage() {
+        state.return_page.primary_nav()
+    } else {
+        state.page.primary_nav()
+    };
+
     let spec = PrismSidebarSpec {
-        active: state.page.primary_nav(),
+        active: active_nav,
         mode,
         top_inset: if cfg!(target_os = "macos") {
             44.0
@@ -189,11 +195,10 @@ fn view_titlebar(
     stage_w: f32,
     layer: &mut Vec<El>,
 ) -> El {
-    let is_standalone_settings = state.page == NavPage::Settings && state.settings_standalone;
-    let is_tool = state.page.is_tool_hub_member() && !is_standalone_settings;
+    let is_standalone = state.is_standalone_subpage();
+    let is_tool = state.page.is_tool_hub_member() && !is_standalone;
     let is_split_tools = stage_w >= PRISM_TOOLS_SPLIT_BREAKPOINT;
-    let show_back =
-        is_standalone_settings || (is_tool && !is_split_tools && state.tools_narrow_pushed);
+    let show_back = is_standalone || (is_tool && !is_split_tools && state.tools_narrow_pushed);
 
     let title_str = if is_tool && !show_back {
         s.nav_tools
@@ -644,7 +649,7 @@ fn view_titlebar(
         actions,
         Some(|st: &mut HacAppState| st.set_sidebar_mode(SidebarMode::Expanded)),
         Some(|st: &mut HacAppState| {
-            if st.page == NavPage::Settings && st.settings_standalone {
+            if st.is_standalone_subpage() {
                 st.go_back_from_standalone();
             } else {
                 st.tools_narrow_pushed = false;
@@ -701,7 +706,7 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
     let sidebar = view_sidebar(state, &theme, s, eff_mode);
 
     let is_bounded_viewport_page = (state.page.is_tool_hub_member()
-        && !(state.page == NavPage::Settings && state.settings_standalone))
+        && !(state.page == NavPage::Settings && state.is_standalone_subpage()))
         || matches!(state.page, NavPage::Proxies | NavPage::PolicyGroups);
     let page_content = if is_bounded_viewport_page {
         // Tools split workspace, Proxies (pinned toolbar + virtual viewport), and PolicyGroups
@@ -872,6 +877,15 @@ fn main() {
         resolved_app_version().to_string(),
         data_dir_str,
     );
+    // Register native OS app identity and brand icon (Windows taskbar/titlebar/Alt+Tab + Linux
+    // Wayland/X11 window icon) before `App::run` so OS surfaces never fall back to a default icon.
+    rune::set_app_id(SINGLE_INSTANCE_ID);
+    if let Err(err) = rune::set_app_icon(include_bytes!("../../../build/icon.png").to_vec()) {
+        eprintln!("[hacbox-desktop] set_app_icon warning: {err}");
+        #[cfg(target_os = "windows")]
+        rune::set_app_icon_resource(1);
+    }
+
     let mut spec = AppSpec::new("HacBox", (1120.0, 740.0), HacAppState::default, view_shell);
     spec.min_size = Some((540.0, 560.0));
 
@@ -885,6 +899,7 @@ fn main() {
         .reveal_fps(30.0)
         .unfocused_fps(30.0)
         .resize_sync(ResizeSync::On)
+        .trackpad_momentum(true)
         .trim_c_heap_at_rest(true)
         .virtual_row_cold_budget(4 << 20, 2048)
         .titlebar(
@@ -1093,6 +1108,10 @@ mod tests {
             ..Default::default()
         };
         assert!(st.apply_snapshot(s1));
+        assert_eq!(
+            st.singbox_api_origin().as_deref(),
+            Some("http://127.0.0.1:19090")
+        );
         assert_eq!(
             st.singbox_dashboard_url().as_deref(),
             Some("http://127.0.0.1:19090/dashboard/")
@@ -1350,6 +1369,7 @@ mod tests {
             profile_count: 14,
             rule_count: 8,
             size_bytes: 24_576,
+            ..Default::default()
         });
         st.sync_tool_edits_from_settings(true);
 
@@ -1463,7 +1483,7 @@ mod tests {
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::CloudSyncTest)));
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, AppCommand::CloudSyncDownload))
+                .any(|c| matches!(c, AppCommand::CloudSyncDownload { .. }))
         );
     }
 
@@ -3438,5 +3458,487 @@ mod tests {
         assert_eq!(rt.state.live_stats.active_connections.get().as_ref(), "42");
         assert!(rt.state.live_stats.down_speed.get().contains("MB/s"));
         assert!(rt.state.live_stats.up_speed.get().contains("KB/s"));
+    }
+
+    #[test]
+    fn headless_dashboard_local_proxy_standalone_dropdown_dividers_and_rulesets() {
+        use crate::app_state::{ActiveModal, NodeEditorDraft};
+        use hacbox_core_client::{ProxyConfig, ProxyProfile, RuleSetEntry, RuleSetsListResponse};
+        use hacbox_ui::{LatencyLevel, latency_level};
+
+        // Item 2: Unified latency color thresholds (<350ms green, <800ms amber, >=800ms red).
+        assert_eq!(latency_level(320), LatencyLevel::Good);
+        assert_eq!(latency_level(349), LatencyLevel::Good);
+        assert_eq!(latency_level(350), LatencyLevel::Moderate);
+        assert_eq!(latency_level(799), LatencyLevel::Moderate);
+        assert_eq!(latency_level(800), LatencyLevel::Slow);
+
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".into(),
+            "C:\\Temp\\hacbox-test".into(),
+        );
+        st.settings.mixed_port = 2080;
+        st.settings.allow_lan = false;
+        st.privilege.win_bridge_supported = Some(true);
+        st.privilege.win_bridge_available = true;
+        st.profiles = (1..=18)
+            .map(|i| ProxyProfile {
+                id: i,
+                group_id: 1,
+                name: format!("Node {i:02}"),
+                protocol: "VMESS".into(),
+                latency_ms: 320,
+                config: ProxyConfig {
+                    server: format!("node{i}.example.com"),
+                    server_port: 443,
+                    ..ProxyConfig::default()
+                },
+                ..ProxyProfile::default()
+            })
+            .collect();
+        st.settings.selected_profile_id = 1;
+        st.rule_sets = RuleSetsListResponse {
+            entries: vec![RuleSetEntry {
+                tag: "geosite-cn".into(),
+                name: "geosite-cn".into(),
+                source_type: "BUNDLED".into(),
+                format: "binary".into(),
+                ready: true,
+                file_size_bytes: 61195,
+                ..RuleSetEntry::default()
+            }],
+            catalog: Vec::new(),
+        };
+        st.navigate(NavPage::Dashboard);
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Item 4: Dashboard Local Proxy opens modal dialog instead of navigating to Settings.
+        click_key(&mut rt, "dash-kpi-local-proxy");
+        assert_eq!(rt.state.page, NavPage::Dashboard);
+        assert!(matches!(rt.state.modal, ActiveModal::LocalProxyDialog));
+        assert_eq!(rt.state.modal_edits.local_proxy_port.text, "2080");
+        assert!(rt.find("modal-local-proxy-port").is_some());
+        rt.update(|st, _| st.close_modal());
+        rt.frame(1.0 / 60.0);
+
+        // Item 5: Dashboard Traffic / Connections / Transparent Proxy / TUN open standalone
+        // full-stage subpages WITHOUT the Tools Master Rail, and Transparent Proxy routes to WinBridge.
+        for (trigger, expected_page) in [
+            ("dash-kpi-traffic", NavPage::TrafficStats),
+            ("dash-kpi-connections", NavPage::Connections),
+            ("dash-toggle-winbridge-label", NavPage::WinBridge),
+            ("dash-toggle-tun-label", NavPage::AppProxy),
+        ] {
+            click_key(&mut rt, trigger);
+            assert_eq!(
+                rt.state.page, expected_page,
+                "Dashboard `{trigger}` must open {expected_page:?}"
+            );
+            assert!(
+                rt.state.is_standalone_subpage(),
+                "`{trigger}` must open as a standalone subpage"
+            );
+            assert!(
+                rt.find("tools-master-rail").is_none(),
+                "Standalone `{trigger}` subpage must NOT show Tools Master Rail"
+            );
+            assert!(
+                rt.find("titlebar-back-btn").is_some(),
+                "Standalone `{trigger}` subpage must show TitleBar back button"
+            );
+            click_key(&mut rt, "titlebar-back-btn");
+            assert_eq!(rt.state.page, NavPage::Dashboard);
+            assert!(!rt.state.is_standalone_subpage());
+        }
+
+        // Item 6: Long dropdown popover (18 nodes + direct) caps height with bounded internal scroll.
+        rt.update(|st, _| {
+            st.open_node_editor(NodeEditorDraft {
+                group_id: 1,
+                name: "Test".into(),
+                protocol: "VLESS".into(),
+                server: "example.com".into(),
+                server_port: "443".into(),
+                ..Default::default()
+            });
+            st.active_popover = Some("modal-node-detour-select".into());
+        });
+        rt.frame(1.0 / 60.0);
+        let elems = rt.elements();
+        let menu_scroll = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("modal-node-detour-select-menu-scroll"))
+            .expect("long popover menu must mount bounded scroll viewport");
+        let menu_card = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("modal-node-detour-select-menu"))
+            .expect("popover menu card must be laid out");
+        assert!(
+            menu_scroll.rect[3] <= 265.0 && menu_card.rect[3] <= 280.0,
+            "long popover must stay bounded (scroll={}, card={})",
+            menu_scroll.rect[3],
+            menu_card.rect[3]
+        );
+        rt.update(|st, _| {
+            st.close_popover();
+            st.close_modal();
+        });
+
+        // Item 7 & Item 1: Tools rail dividers remain persistently mounted across selection changes.
+        rt.update(|st, _| st.navigate(NavPage::TrafficStats));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("tools-g1-div-0").is_some());
+        assert!(rt.find("tools-g1-div-1").is_some());
+        click_key(&mut rt, "tools-rail-connections");
+        assert!(
+            rt.find("tools-g1-div-0").is_some() && rt.find("tools-g1-div-1").is_some(),
+            "Selecting Connections must keep adjacent dividers stably mounted"
+        );
+
+        // Item 9: RuleSets modal displays active spinners for updating all and individual tags.
+        rt.update(|st, _| {
+            st.updating_all_rulesets = true;
+            st.updating_ruleset_tags.insert("geosite-cn".into());
+            st.open_rule_sets_dialog();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("modal-rs-update-all-spin").is_some());
+        assert!(rt.find("modal-rs-sync-spin-0").is_some());
+    }
+
+    #[test]
+    fn headless_six_item_v03_parity_and_modular_sync_regression() {
+        use crate::app_state::{ActiveModal, DashboardStyle, NodeEditorDraft, UpdateTab};
+        use crate::tray::{TrayNodeEntry, TraySnapshot, build_tray_menu};
+        use hacbox_core_client::{
+            CloudRemoteMeta, CoreLogEntry, CoreState, ProxyConfig, ProxyGroup, ProxyProfile,
+            RemoteModuleInfo,
+        };
+        use hacbox_platform::PlatformKind;
+        use hacbox_ui::hacbox_emblem_hero_svg;
+        use hacbox_updater::DesktopUpdatePhase;
+        use rune::{Env, Runtime};
+
+        let (tx, rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".into(),
+            "C:\\Users\\Test\\AppData\\Roaming\\HacBox".into(),
+        );
+        st.platform = PlatformKind::Windows;
+        st.privilege.tun_ready = false;
+        st.privilege.win_bridge_available = false;
+        st.settings.language = "ZH_CN".into();
+        st.settings.webdav_url = "https://dav.jianguoyun.com/dav/HacBox/".into();
+        st.settings.selected_group_id = 1;
+        st.settings.selected_profile_id = 1;
+        st.groups = vec![ProxyGroup {
+            id: 1,
+            name: "Main".into(),
+            ..Default::default()
+        }];
+        st.profiles = vec![ProxyProfile {
+            id: 1,
+            group_id: 1,
+            name: "HK-01".into(),
+            protocol: "VLESS".into(),
+            latency_ms: 88,
+            config: ProxyConfig {
+                server: "hk.example.com".into(),
+                server_port: 443,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        st.cloud_remote_meta = Some(CloudRemoteMeta {
+            exists: true,
+            encrypted: true,
+            schema_version: 1,
+            engine_version: 2,
+            updated_at_ms: 1_766_000_000_000,
+            device_name: "Pixel".into(),
+            platform: "android".into(),
+            group_count: 2,
+            profile_count: 14,
+            rule_count: 9,
+            size_bytes: 8192,
+            modules: vec![
+                RemoteModuleInfo {
+                    id: "subscriptions".into(),
+                    scope: "shared".into(),
+                    version: 1,
+                    present: true,
+                    compatible: true,
+                    item_count: 14,
+                    local_count: 1,
+                    changed: true,
+                    ..Default::default()
+                },
+                RemoteModuleInfo {
+                    id: "per_app".into(),
+                    scope: "platform".into(),
+                    version: 1,
+                    present: true,
+                    compatible: false,
+                    item_count: 5,
+                    local_count: 0,
+                    platform: "android".into(),
+                    ..Default::default()
+                },
+                RemoteModuleInfo {
+                    id: "appearance".into(),
+                    scope: "shared".into(),
+                    version: 1,
+                    present: true,
+                    compatible: true,
+                    item_count: 1,
+                    local_count: 1,
+                    changed: false,
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 900.0), env);
+
+        // 1. Transparent Proxy unauthorized banner uses bridge_need_win (never mentions "TUN").
+        rt.update(|s, _| s.open_standalone_subpage(NavPage::WinBridge));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wb-alert-priv").is_some());
+        assert!(!rt.state.strings().bridge_need_win.contains("TUN"));
+
+        // 2. Scrollable protocol dropdown with bottom item (WIREGUARD) selected mounts cleanly.
+        rt.update(|s, _| {
+            s.open_node_editor(NodeEditorDraft {
+                group_id: 1,
+                name: "WG-01".into(),
+                protocol: "WIREGUARD".into(),
+                server: "wg.example.com".into(),
+                server_port: "51820".into(),
+                ..Default::default()
+            });
+            s.active_popover = Some("modal-node-proto-select".into());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("modal-node-proto-select-menu-scroll").is_some());
+        rt.update(|s, _| {
+            s.close_popover();
+            s.close_modal();
+        });
+
+        // 3. System Tray menu includes Transparent Proxy, Quick Node Switcher, Copy Proxy Cmd, Quick Tools.
+        let tray_snap = TraySnapshot {
+            connected: true,
+            outbound_mode: "RULE".into(),
+            system_proxy_enabled: true,
+            win_bridge_supported: true,
+            win_bridge_available: true,
+            tun_ready: true,
+            mixed_port: 2080,
+            active_profile_id: 1,
+            active_profile_name: "HK-01".into(),
+            quick_nodes: vec![TrayNodeEntry {
+                id: 1,
+                name: "HK-01".into(),
+                latency_ms: 88,
+            }],
+            language: "ZH_CN".into(),
+            ..Default::default()
+        };
+        let tray_menu = build_tray_menu(&tray_snap);
+        assert!(tray_menu.len() >= 11);
+
+        // 4. v0.3 Update Page Hero emblem has NO offset shadow ghosting rect and shows open-log CTA on error.
+        let theme = rt.state.theme(true);
+        let hero_svg = hacbox_emblem_hero_svg(&theme);
+        assert!(
+            !hero_svg.contains("y=\"27\""),
+            "v0.3 hero emblem must not contain old offset shadow ghosting rect"
+        );
+        rt.update(|s, _| {
+            s.update_state.phase = DesktopUpdatePhase::Failed;
+            s.update_state.error = Some("mirror failed".into());
+            s.navigate(NavPage::Updates);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("updates-error-banner").is_some());
+        assert!(rt.find("updates-open-log-dir").is_some());
+
+        // 5a. Modular Cloud Sync toggles & selective RestoreConfirm (excludes incompatible android per_app).
+        rt.update(|s, _| s.navigate(NavPage::CloudSync));
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "sync-mod-appearance");
+        assert!(!rt.state.is_sync_module_selected("appearance"));
+        click_key(&mut rt, "sync-download");
+        assert!(matches!(
+            rt.state.modal,
+            ActiveModal::CloudSyncEditor(app_state::CloudSyncEditorKind::RestoreConfirm)
+        ));
+        assert!(
+            !rt.state
+                .tools
+                .sync_restore_modules
+                .iter()
+                .any(|m| m == "per_app"),
+            "cross-platform incompatible per_app must not be preselected for restore"
+        );
+        click_key(&mut rt, "modal-sync-rc-confirm");
+        let cmds = drain_commands(&rx);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::CloudSyncDownload { modules } if !modules.is_empty() && !modules.iter().any(|m| m == "per_app")
+        )));
+
+        // 5b. Custom Data Directory row is present in Settings and DataDirEditor dispatches ChangeDataDir.
+        rt.update(|s, _| s.open_standalone_settings());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-custom-data-dir").is_some());
+        rt.update(|s, _| s.open_data_dir_editor());
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.modal, ActiveModal::DataDirEditor));
+        assert!(rt.find("modal-data-dir-pick").is_some());
+        click_key(&mut rt, "modal-data-dir-save");
+        let cmds = drain_commands(&rx);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::ChangeDataDir {
+                target_dir: Some(_),
+                migrate: true
+            }
+        )));
+        rt.update(|s, _| s.close_modal());
+
+        // 5c. Core Logs pause survives tab switches (Logs -> Dashboard -> Connections -> Logs).
+        rt.update(|s, _| {
+            s.logs.push(CoreLogEntry {
+                id: 1,
+                timestamp_ms: 1_766_000_000_000,
+                level: 1,
+                message: "initial".into(),
+            });
+            s.navigate(NavPage::Logs);
+        });
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "logs-pause-toggle");
+        assert!(rt.state.tools.log_paused);
+        rt.update(|s, _| {
+            s.navigate(NavPage::Dashboard);
+            s.navigate(NavPage::Connections);
+            s.navigate(NavPage::Logs);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.tools.log_paused,
+            "logs pause must persist across tab switches"
+        );
+
+        // 6a. Standalone stack: Dashboard -> Settings -> Updates -> Back -> Settings -> Back -> Dashboard.
+        rt.update(|s, _| {
+            s.navigate(NavPage::Dashboard);
+            s.open_standalone_settings();
+            s.open_updates_tab(UpdateTab::App);
+        });
+        assert_eq!(rt.state.page, NavPage::Updates);
+        assert!(rt.state.is_standalone_subpage());
+        rt.update(|s, _| s.go_back_from_standalone());
+        assert_eq!(rt.state.page, NavPage::Settings);
+        assert!(rt.state.is_standalone_subpage());
+        rt.update(|s, _| s.go_back_from_standalone());
+        assert_eq!(rt.state.page, NavPage::Dashboard);
+        assert!(!rt.state.is_standalone_subpage());
+
+        // 6b. Focus & Compact layouts render unified latency ping buttons cleanly.
+        for (style, key) in [
+            (DashboardStyle::Focus, "dash-focus-ping-1"),
+            (DashboardStyle::Compact, "dash-compact-ping-1"),
+        ] {
+            rt.update(|s, _| {
+                s.status.state = CoreState::Running;
+                s.dashboard_style = style;
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find(key).is_some(),
+                "expected unified latency button `{key}` in {style:?} layout"
+            );
+        }
+
+        // 7. Refactored Tools rail (slimmed to 3 cohesive groups, no redundant core-ver / data-dir rows),
+        //    balanced 7-card Settings (with dedicated Data & Backup card), and sing-box API root copy URL.
+        rt.update(|s, _| {
+            s.status.state = CoreState::Running;
+            s.status.active_native_port = Some(19090);
+            s.status.native_dashboard_ready = Some(true);
+            s.settings.external_controller.native.enabled = true;
+            s.settings.external_controller.native.dashboard = true;
+            s.navigate(NavPage::TrafficStats);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("tools-rail-routing").is_some());
+        assert!(rt.find("tools-rail-win-bridge").is_some());
+        assert!(rt.find("tools-rail-app-proxy").is_some());
+        assert!(rt.find("tools-rail-tailscale").is_some());
+        assert!(rt.find("tools-rail-cloud-sync").is_some());
+        assert!(rt.find("tools-rail-settings").is_some());
+        assert!(rt.find("tools-rail-updates").is_some());
+        assert!(rt.find("tools-rail-sb-dash").is_some());
+        assert!(
+            rt.find("tools-rail-core-ver").is_none(),
+            "redundant tools-rail-core-ver must be removed"
+        );
+        assert!(
+            rt.find("tools-rail-data-dir").is_none(),
+            "external action tools-rail-data-dir must live in Settings Data & Backup card"
+        );
+
+        // Open Settings standalone so detail_w >= 820pt triggers the balanced two-column layout.
+        rt.update(|s, _| s.open_standalone_settings());
+        rt.frame(1.0 / 60.0);
+        let sec_app = rt
+            .find("settings-sec-appearance")
+            .expect("appearance card must render");
+        assert!(rt.find("settings-sec-system").is_some());
+        let sec_about = rt
+            .find("settings-sec-about")
+            .expect("about card must render");
+        let sec_core = rt.find("settings-sec-core").expect("core card must render");
+        let sec_data = rt.find("settings-sec-data").expect("data card must render");
+        assert!(rt.find("settings-open-data-dir").is_some());
+        assert!(rt.find("settings-custom-data-dir").is_some());
+        assert!(
+            (sec_data.0 - sec_app.0).abs() < 2.0
+                && (sec_about.0 - sec_app.0).abs() < 2.0
+                && sec_data.0 < sec_core.0,
+            "two-column Settings must place Data & Backup in the left column alongside Appearance/About for visual balance (app={}, data={}, about={}, core={})",
+            sec_app.0,
+            sec_data.0,
+            sec_about.0,
+            sec_core.0
+        );
+
+        // sing-box Dashboard page exposes API root origin (not /dashboard/) to prevent gRPC-Web 404/unimplemented.
+        assert_eq!(
+            rt.state.singbox_api_origin().as_deref(),
+            Some("http://127.0.0.1:19090")
+        );
+        rt.update(|s, _| s.navigate(NavPage::SingBoxDashboard));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sbdash-copy-url").is_some());
+        let before_toasts = rt.state.toasts.items().len();
+        click_key(&mut rt, "sbdash-copy-url");
+        assert!(
+            rt.state.toasts.items().len() > before_toasts,
+            "clicking sbdash-copy-url must copy API origin and emit toast feedback"
+        );
     }
 }

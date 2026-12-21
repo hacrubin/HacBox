@@ -1,6 +1,6 @@
 //! Routing screen: 1:1 Electron `RoutingPage.tsx` rebuild featuring:
 //! - Pure-typography embedded header (suppressing duplicate title when narrow pushed)
-//! - Policy-Mode `配置覆写` button, `规则集管理`, `更新规则集`, conditional `恢复默认` (hidden
+//! - Policy-Mode `配置覆写` button, `规则集管理`, conditional `恢复默认` (hidden
 //!   when active routing profile is owned by a full subscription), and primary `+ 新建规则`
 //! - Routing Profile card (`radius: 22`) with `当前订阅绑定` soft-primary pill, unified
 //!   `prism_select` switcher, and circular `Tune` button opening `ManageRoutingProfiles` modal
@@ -11,29 +11,102 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use hacbox_core_client::RoutingRule;
+use hacbox_core_client::{RoutingProfile, RoutingRule};
 use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, Placement, PrismButtonSize,
-    PrismButtonVariant, PrismSelectOption, StatusTone, UiStrings, empty_state, hac_icon,
-    hairline_divider_inset, prism_grouped_card, prism_pill_button, prism_select,
+    PrismButtonVariant, PrismMenuItem, StatusTone, UiStrings, empty_state, hac_icon,
+    hairline_divider_inset, prism_grouped_card, prism_pill_button, prism_popover_menu,
     prism_sticky_page_for, prism_switch, prism_top_icon_button, prism_top_scroll_fade_for,
     tiny_tag_pill,
 };
-use rune::{Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
 
 use super::{embedded_subheader, micro_icon_button};
 use crate::app_state::{ConfirmDialogState, HacAppState, OverridesDraft, RoutingRuleDraft};
 use crate::commands::AppCommand;
 
+fn routing_profile_id_matches(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    a == b || (a.eq_ignore_ascii_case("default") && b.eq_ignore_ascii_case("default"))
+}
+
+fn display_routing_profile_name(profile: &RoutingProfile, s: &UiStrings) -> String {
+    let trimmed = profile.name.trim();
+    if trimmed.is_empty()
+        || (profile.id.trim().eq_ignore_ascii_case("default")
+            && trimmed.eq_ignore_ascii_case("default"))
+    {
+        s.routing_profile_default.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn active_routing_profile_id(state: &HacAppState) -> String {
-    state
+    let raw = state
         .settings
         .active_routing_profile_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .unwrap_or("default")
-        .to_string()
+        .unwrap_or("default");
+
+    if state.routing_profiles.is_empty() {
+        return raw.to_string();
+    }
+
+    if let Some(found) = state
+        .routing_profiles
+        .iter()
+        .find(|p| routing_profile_id_matches(&p.id, raw))
+    {
+        return found.id.trim().to_string();
+    }
+
+    // Stale/dangling active_routing_profile_id: resolve to existing default profile if present,
+    // otherwise the first profile by order_index, never synthesizing a duplicate fallback entry.
+    if let Some(default_rp) = state
+        .routing_profiles
+        .iter()
+        .find(|p| p.id.trim().eq_ignore_ascii_case("default"))
+    {
+        return default_rp.id.trim().to_string();
+    }
+
+    state
+        .routing_profiles
+        .iter()
+        .min_by_key(|p| (p.order_index, p.id.as_str()))
+        .map(|p| p.id.trim().to_string())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn build_routing_profile_entries(state: &HacAppState, s: &UiStrings) -> Vec<(String, String)> {
+    if state.routing_profiles.is_empty() {
+        return vec![("default".to_string(), s.routing_profile_default.to_string())];
+    }
+
+    let mut sorted = state.routing_profiles.clone();
+    sorted.sort_by_key(|p| (p.order_index, p.id.clone()));
+
+    let mut entries: Vec<(String, String)> = Vec::with_capacity(sorted.len());
+    for p in sorted {
+        let id = p.id.trim();
+        let canonical_id = if id.is_empty() { "default" } else { id };
+        if entries
+            .iter()
+            .any(|(existing_id, _)| routing_profile_id_matches(existing_id, canonical_id))
+        {
+            continue;
+        }
+        let label = display_routing_profile_name(&p, s);
+        entries.push((canonical_id.to_string(), label));
+    }
+    if entries.is_empty() {
+        entries.push(("default".to_string(), s.routing_profile_default.to_string()));
+    }
+    entries
 }
 
 fn outbound_display(
@@ -118,8 +191,7 @@ fn dispatch_swap_rules(
         st.dispatch(AppCommand::SaveRoutingRule(Box::new(a)));
     } else {
         std::mem::swap(&mut a.order_index, &mut b.order_index);
-        st.dispatch(AppCommand::SaveRoutingRule(Box::new(a)));
-        st.dispatch(AppCommand::SaveRoutingRule(Box::new(b)));
+        st.dispatch(AppCommand::SwapRoutingRules(Box::new(a), Box::new(b)));
     }
 }
 
@@ -398,7 +470,7 @@ pub fn view_routing(
     let active_rp_is_sub_owned = state
         .routing_profiles
         .iter()
-        .find(|p| p.id == active_pid)
+        .find(|p| routing_profile_id_matches(&p.id, &active_pid))
         .and_then(|p| p.origin_group_id)
         .is_some_and(|gid| gid > 0);
 
@@ -407,7 +479,7 @@ pub fn view_routing(
         .iter()
         .find(|g| g.id == state.settings.selected_group_id)
         .and_then(|g| g.routing_profile_id.as_deref())
-        .is_some_and(|rp_id| rp_id.trim() == active_pid);
+        .is_some_and(|rp_id| routing_profile_id_matches(rp_id, &active_pid));
 
     let mut filtered_rules: Vec<RoutingRule> = state
         .rules
@@ -417,8 +489,8 @@ pub fn view_routing(
                 return true;
             }
             match r.profile_id.as_deref().map(str::trim) {
-                None | Some("") => active_pid == "default",
-                Some(pid) => pid == active_pid,
+                None | Some("") => active_pid.eq_ignore_ascii_case("default"),
+                Some(pid) => routing_profile_id_matches(pid, &active_pid),
             }
         })
         .cloned()
@@ -468,15 +540,6 @@ pub fn view_routing(
         false,
         |st: &mut HacAppState| st.open_rule_sets_dialog(),
     ));
-    header_actions.push(prism_top_icon_button(
-        theme,
-        "routing-update-rulesets",
-        HacGlyph::Sync,
-        s.update_rulesets,
-        false,
-        false,
-        |st: &mut HacAppState| st.dispatch(AppCommand::UpdateAllRuleSets),
-    ));
     if !active_rp_is_sub_owned {
         header_actions.push(prism_top_icon_button(
             theme,
@@ -517,8 +580,8 @@ pub fn view_routing(
     ));
 
     let vp_w = cx.window_width();
-    let is_narrow_pushed =
-        state.stage_width(vp_w) < PRISM_TOOLS_SPLIT_BREAKPOINT && state.tools_narrow_pushed;
+    let is_narrow_pushed = state.is_standalone_subpage()
+        || (state.stage_width(vp_w) < PRISM_TOOLS_SPLIT_BREAKPOINT && state.tools_narrow_pushed);
 
     let header = if is_narrow_pushed {
         row()
@@ -544,47 +607,80 @@ pub fn view_routing(
         embedded_subheader(theme, s.rules_title, Some(&subtitle), header_actions)
     };
 
-    // Routing profile bar (`radius: 22`) with bound badge + `prism_select` + `Tune` Manage Profiles
-    let mut profile_options: Vec<PrismSelectOption> = if state.routing_profiles.is_empty() {
-        vec![PrismSelectOption::new("default", s.routing_profile_default)]
-    } else {
-        let mut sorted = state.routing_profiles.clone();
-        sorted.sort_by_key(|p| (p.order_index, p.id.clone()));
-        sorted
-            .into_iter()
-            .map(|p| {
-                let label = if p.name.trim().is_empty() {
-                    s.routing_profile_default.to_string()
-                } else {
-                    p.name
-                };
-                PrismSelectOption::new(p.id, label)
+    // Routing profile bar (`radius: 22`) with bound badge + compact right-aligned Prism switcher +
+    // circular `Tune` Manage Profiles button (1:1 Electron `RoutingPage.tsx` inline switcher).
+    let profile_entries = build_routing_profile_entries(state, s);
+
+    let active_profile_label = profile_entries
+        .iter()
+        .find(|(id, _)| routing_profile_id_matches(id, &active_pid))
+        .map(|(_, lbl)| lbl.clone())
+        .unwrap_or_else(|| s.routing_profile_default.to_string());
+    let profile_menu_open = state.is_popover_open("routing-profile-select");
+
+    if profile_menu_open {
+        let menu_items: Vec<PrismMenuItem<HacAppState>> = profile_entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, label))| {
+                let target_id = id.clone();
+                PrismMenuItem::new(
+                    format!("routing-profile-select-opt-{idx}"),
+                    label.clone(),
+                    move |st: &mut HacAppState| {
+                        st.dispatch(AppCommand::SelectRoutingProfile(target_id.clone()));
+                    },
+                )
+                .selected(routing_profile_id_matches(id, &active_pid))
             })
-            .collect()
-    };
-    if !profile_options.iter().any(|o| o.value == active_pid) {
-        profile_options.insert(
-            0,
-            PrismSelectOption::new(active_pid.clone(), s.routing_profile_default),
+            .collect();
+        prism_popover_menu(
+            theme,
+            "routing-profile-select",
+            true,
+            Placement::BottomEnd,
+            menu_items,
+            |st: &mut HacAppState| st.close_popover(),
+            layer,
         );
     }
 
-    let profile_select = el().w(200.0).child(prism_select(
-        theme,
-        "routing-profile-select",
-        s.routing_profile_label,
-        &profile_options,
-        active_pid.as_str(),
-        state.is_popover_open("routing-profile-select"),
-        false,
-        Placement::BottomEnd,
-        |st: &mut HacAppState| st.toggle_popover("routing-profile-select"),
-        |st: &mut HacAppState, id: &str| {
-            st.dispatch(AppCommand::SelectRoutingProfile(id.to_string()));
-        },
-        |st: &mut HacAppState| st.close_popover(),
-        layer,
-    ));
+    let profile_select = row()
+        .key("routing-profile-select")
+        .role("combobox")
+        .label(s.routing_profile_label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(34.0)
+        .px(13.0)
+        .max_w(220.0)
+        .center_y()
+        .gap(6.0)
+        .radius(t.radii.pill)
+        .fill(if profile_menu_open {
+            t.primary_soft
+        } else {
+            t.block
+        })
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .on_press(|st: &mut HacAppState| st.toggle_popover("routing-profile-select"))
+        .child(
+            text(active_profile_label)
+                .font(theme.ty.caption_medium)
+                .color(if profile_menu_open { t.primary } else { t.text })
+                .truncate(),
+        )
+        .child(hac_icon(
+            HacGlyph::ChevronDown,
+            13.0,
+            if profile_menu_open {
+                t.primary
+            } else {
+                t.text_muted
+            },
+            false,
+        ));
 
     let manage_profiles_btn = prism_top_icon_button(
         theme,
@@ -597,6 +693,9 @@ pub fn view_routing(
     );
 
     let mut profile_left = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .center_y()
         .flex_wrap()
         .gap(8.0)
@@ -617,12 +716,11 @@ pub fn view_routing(
 
     let profile_card = row()
         .w_full()
-        .flex_wrap()
         .px(18.0)
-        .py(12.0)
+        .py(11.0)
         .center_y()
         .justify_between()
-        .gap(10.0)
+        .gap(12.0)
         .radius(22.0)
         .continuous_corners()
         .fill(t.card)
@@ -630,6 +728,7 @@ pub fn view_routing(
         .child(profile_left)
         .child(
             row()
+                .shrink_by(0.0)
                 .center_y()
                 .gap(8.0)
                 .child(profile_select)
@@ -765,4 +864,114 @@ pub fn view_routing(
         body,
         is_gpu,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use hacbox_core_client::RoutingProfile;
+    use hacbox_ui::{PaletteId, ResolvedAppearance, ResolvedLocale, strings_for};
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::app_state::LaunchOptions;
+    use crate::commands::CommandBus;
+
+    fn make_state() -> HacAppState {
+        let (tx, _rx) = mpsc::channel();
+        HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".to_string(),
+            "/tmp/hacbox".to_string(),
+        )
+    }
+
+    #[test]
+    fn routing_profile_entries_deduplicate_and_localize_default() {
+        let zh = strings_for(ResolvedLocale::ZhCn);
+        let en = strings_for(ResolvedLocale::En);
+
+        let mut st = make_state();
+        st.routing_profiles = vec![RoutingProfile {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            default_outbound: "proxy".to_string(),
+            order_index: 0,
+            origin_group_id: None,
+        }];
+
+        // Exact "default", uppercase "DEFAULT", stale deleted id, or None must NEVER produce
+        // duplicate ("默认方案" + "Default") entries.
+        for active in [
+            Some("default".to_string()),
+            Some("DEFAULT".to_string()),
+            Some("deleted-profile-id".to_string()),
+            None,
+        ] {
+            st.settings.active_routing_profile_id = active;
+            assert_eq!(active_routing_profile_id(&st), "default");
+            let entries_zh = build_routing_profile_entries(&st, zh);
+            assert_eq!(
+                entries_zh,
+                vec![(
+                    "default".to_string(),
+                    zh.routing_profile_default.to_string()
+                )]
+            );
+            let entries_en = build_routing_profile_entries(&st, en);
+            assert_eq!(
+                entries_en,
+                vec![(
+                    "default".to_string(),
+                    en.routing_profile_default.to_string()
+                )]
+            );
+        }
+
+        // Custom name on default profile is preserved verbatim; second profile appears after it.
+        st.routing_profiles[0].name = "主力分流".to_string();
+        st.routing_profiles.push(RoutingProfile {
+            id: "work".to_string(),
+            name: "Work".to_string(),
+            default_outbound: "direct".to_string(),
+            order_index: 1,
+            origin_group_id: None,
+        });
+        let entries = build_routing_profile_entries(&st, zh);
+        assert_eq!(
+            entries,
+            vec![
+                ("default".to_string(), "主力分流".to_string()),
+                ("work".to_string(), "Work".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn routing_header_omits_redundant_update_rulesets_button() {
+        let mut st = make_state();
+        st.routing_profiles = vec![RoutingProfile {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            default_outbound: "proxy".to_string(),
+            order_index: 0,
+            origin_group_id: None,
+        }];
+
+        fn routing_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_routing(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(col().w_full().h_full().child(ui), layer)
+        }
+
+        let mut rt = Runtime::new(st, routing_view, (1120.0, 740.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("routing-update-rulesets").is_none());
+        assert!(rt.find("routing-open-rulesets").is_some());
+        assert!(rt.find("routing-reset-defaults").is_some());
+        assert!(rt.find("routing-add-rule").is_some());
+    }
 }

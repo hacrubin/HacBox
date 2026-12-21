@@ -206,14 +206,8 @@ fn node_latency_display(
         return ("…".to_string(), t.text_faint);
     }
     if latency_ms > 0 {
-        let color = if latency_ms < 350 {
-            t.green
-        } else if latency_ms < 800 {
-            t.amber
-        } else {
-            t.red
-        };
-        (format!("{latency_ms}ms"), color)
+        let (fg, _) = hacbox_ui::latency_colors(t, latency_ms);
+        (hacbox_ui::format_latency_ms(latency_ms, timeout_label), fg)
     } else if latency_ms == 0 {
         (timeout_label.to_string(), t.text_faint)
     } else {

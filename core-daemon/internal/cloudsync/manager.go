@@ -93,7 +93,7 @@ func BuildPayload(
 		TunBypassBundles:    &bypassBundles,
 		TunProxyBundles:     &proxyBundles,
 	}
-	if plat == "windows" {
+	if plat == "windows" || plat == "linux" {
 		wbBundles := nonNilStrings(settings.WinBridgeBundles)
 		wbEntries := nonNilEntries(settings.WinBridgeEntries)
 		deskSnap.WinBridgeBundles = &wbBundles
@@ -113,32 +113,34 @@ func BuildPayload(
 		Rules:         append([]model.RoutingRule(nil), rules...),
 		PolicyGroups:  pgs,
 		SharedSettings: SharedSettings{
-			OutboundMode:         settings.OutboundMode,
-			AllowLan:             settings.AllowLan,
-			StrictRoute:          settings.StrictRoute,
-			Ipv6Mode:             settings.Ipv6Mode,
-			TunMtu:               settings.TunMtu,
-			TunStack:             settings.TunStack,
-			SniffEnabled:         settings.SniffEnabled,
-			ResolveDestination:   settings.ResolveDestination,
-			BypassLan:            settings.BypassLan,
-			BypassLanInCore:      settings.BypassLanInCore,
-			RuleSetSource:        settings.RuleSetSource,
-			RemoteDns:            settings.RemoteDns,
-			RemoteDnsStrategy:    settings.RemoteDnsStrategy,
-			DirectDns:            settings.DirectDns,
-			DirectDnsStrategy:    settings.DirectDnsStrategy,
-			ServerDomainStrategy: settings.ServerDomainStrategy,
-			EnableDnsRouting:     settings.EnableDnsRouting,
-			EnableFakeDns:        settings.EnableFakeDns,
-			UrlTestUrl:           settings.UrlTestUrl,
-			UrlTestConcurrency:   settings.UrlTestConcurrency,
-			ThemeMode:            settings.ThemeMode,
-			PureBlackDark:        settings.PureBlackDark,
-			SeedColorIndex:       settings.SeedColorIndex,
-			Language:             settings.Language,
-			ProxySortMode:        settings.ProxySortMode,
-			PolicyGroupsEnabled:  settings.PolicyGroupsEnabled,
+			OutboundMode:           settings.OutboundMode,
+			AllowLan:               settings.AllowLan,
+			StrictRoute:            settings.StrictRoute,
+			Ipv6Mode:               settings.Ipv6Mode,
+			TunMtu:                 settings.TunMtu,
+			TunStack:               settings.TunStack,
+			SniffEnabled:           settings.SniffEnabled,
+			ResolveDestination:     settings.ResolveDestination,
+			BypassLan:              settings.BypassLan,
+			BypassLanInCore:        settings.BypassLanInCore,
+			RuleSetSource:          settings.RuleSetSource,
+			RemoteDns:              settings.RemoteDns,
+			RemoteDnsStrategy:      settings.RemoteDnsStrategy,
+			DirectDns:              settings.DirectDns,
+			DirectDnsStrategy:      settings.DirectDnsStrategy,
+			ServerDomainStrategy:   settings.ServerDomainStrategy,
+			EnableDnsRouting:       settings.EnableDnsRouting,
+			EnableFakeDns:          settings.EnableFakeDns,
+			UrlTestUrl:             settings.UrlTestUrl,
+			UrlTestConcurrency:     settings.UrlTestConcurrency,
+			ThemeMode:              settings.ThemeMode,
+			PureBlackDark:          settings.PureBlackDark,
+			SeedColorIndex:         settings.SeedColorIndex,
+			Language:               settings.Language,
+			ProxySortMode:          settings.ProxySortMode,
+			DashboardStyle:         settings.DashboardStyle,
+			ProxyGridColumns:       settings.ProxyGridColumns,
+			PolicyGroupsEnabled:    settings.PolicyGroupsEnabled,
 			StripGroupEmojis:       &stripEmojis,
 			OverrideJson:           settings.OverrideJson,
 			ActiveRoutingProfileID: settings.ActiveRoutingProfileID,
@@ -206,6 +208,12 @@ func MergePayloadIntoSettings(local model.AppSettings, payload *SyncPayload) mod
 	}
 	if s.ProxySortMode != "" {
 		merged.ProxySortMode = s.ProxySortMode
+	}
+	if strings.TrimSpace(s.DashboardStyle) != "" {
+		merged.DashboardStyle = strings.TrimSpace(s.DashboardStyle)
+	}
+	if s.ProxyGridColumns >= 1 && s.ProxyGridColumns <= 4 {
+		merged.ProxyGridColumns = s.ProxyGridColumns
 	}
 	if len(payload.PolicyGroups) > 0 || s.PolicyGroupsEnabled {
 		merged.PolicyGroupsEnabled = s.PolicyGroupsEnabled
@@ -290,7 +298,7 @@ func MergePayloadIntoSettings(local model.AppSettings, payload *SyncPayload) mod
 			}
 
 			merged.PerAppDualInit = true
-			if runtime.GOOS == "windows" {
+			if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 				if ds.WinBridgeBundles != nil {
 					merged.WinBridgeBundles = cloneStrings(*ds.WinBridgeBundles)
 				}

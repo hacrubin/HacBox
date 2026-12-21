@@ -21,16 +21,16 @@ func TestDeduplicateProfilesPreservesSelectedAndRemapsRefs(t *testing.T) {
 	}
 
 	baseCfg := model.ProxyConfig{
-		Protocol:        model.ProtocolVLESS,
-		Server:          "Edge.Example.com",
-		ServerPort:      443,
-		UUID:            "11111111-1111-1111-1111-111111111111",
-		Transport:       "ws",
-		TransportPath:   "/ws",
-		TlsEnabled:      true,
-		Sni:             "edge.example.com",
-		SourceProvider:  "sub-a",
-		SourceName:      "orig-1",
+		Protocol:       model.ProtocolVLESS,
+		Server:         "Edge.Example.com",
+		ServerPort:     443,
+		UUID:           "11111111-1111-1111-1111-111111111111",
+		Transport:      "ws",
+		TransportPath:  "/ws",
+		TlsEnabled:     true,
+		Sni:            "edge.example.com",
+		SourceProvider: "sub-a",
+		SourceName:     "orig-1",
 	}
 	dupSameCfg := baseCfg
 	dupSameCfg.Server = "edge.example.com"

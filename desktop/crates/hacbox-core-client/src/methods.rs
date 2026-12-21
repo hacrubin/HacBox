@@ -56,8 +56,9 @@ pub mod rpc_method {
     pub const TAILSCALE_PING: &str = "tailscale/ping";
     pub const TAILSCALE_LOGOUT: &str = "tailscale/logout";
 
-    // Routing rules, routing profiles & rule-sets (12)
+    // Routing rules, routing profiles & rule-sets (13)
     pub const RULE_SAVE: &str = "rule/save";
+    pub const RULE_SWAP_ORDER: &str = "rule/swapOrder";
     pub const RULE_DELETE: &str = "rule/delete";
     pub const RULE_RESET_DEFAULTS: &str = "rule/resetDefaults";
     pub const ROUTING_PROFILE_SAVE: &str = "routingProfile/save";
@@ -107,7 +108,7 @@ pub mod rpc_method {
     pub const SYNC_PUSH: &str = "sync/push";
     pub const SYNC_PULL: &str = "sync/pull";
 
-    pub const ALL: [&str; 80] = [
+    pub const ALL: [&str; 81] = [
         CORE_PROBE_STATUS,
         AUTH,
         CORE_PREPARE_BACKGROUND,
@@ -148,6 +149,7 @@ pub mod rpc_method {
         TAILSCALE_PING,
         TAILSCALE_LOGOUT,
         RULE_SAVE,
+        RULE_SWAP_ORDER,
         RULE_DELETE,
         RULE_RESET_DEFAULTS,
         ROUTING_PROFILE_SAVE,
@@ -356,9 +358,9 @@ mod tests {
 
     #[test]
     fn all_80_rpc_methods_are_unique_and_include_ruleset_update_all() {
-        assert_eq!(rpc_method::ALL.len(), 80);
+        assert_eq!(rpc_method::ALL.len(), 81);
         let uniq: HashSet<&str> = rpc_method::ALL.iter().copied().collect();
-        assert_eq!(uniq.len(), 80);
+        assert_eq!(uniq.len(), 81);
         assert!(uniq.contains("ruleset/updateAll"));
         assert!(!uniq.contains("rules/updateRuleSets"));
         assert_eq!(

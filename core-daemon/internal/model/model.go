@@ -312,74 +312,75 @@ type PerAppEntry struct {
 }
 
 type AppSettings struct {
-	OutboundMode           string          `json:"outboundMode"` // RULE | GLOBAL | DIRECT
-	SystemProxyEnabled     bool            `json:"systemProxyEnabled"`
-	TunEnabled             bool            `json:"tunEnabled"`
-	WinBridgeEnabled       bool            `json:"winBridgeEnabled"` // Native per-app transparent proxy without TUN
-	MixedPort              int             `json:"mixedPort"`
-	AllowLan               bool            `json:"allowLan"`
-	StrictRoute            bool            `json:"strictRoute"`
-	Ipv6Mode               string          `json:"ipv6Mode"` // DISABLE | ENABLE | PREFER | ONLY
-	TunMtu                 int             `json:"tunMtu"`
-	TunStack               string          `json:"tunStack"` // gvisor | system | mixed
-	SniffEnabled           bool            `json:"sniffEnabled"`
-	ResolveDestination     bool            `json:"resolveDestination"`
-	BypassLan              bool            `json:"bypassLan"`
-	BypassLanInCore        bool            `json:"bypassLanInCore"`
-	RuleSetSource          string          `json:"ruleSetSource"` // JSDELIVR_FIRST | GITHUB_FIRST
-	RemoteDns              string          `json:"remoteDns"`
-	RemoteDnsStrategy      string          `json:"remoteDnsStrategy"` // AUTO | PREFER_IPV4 | PREFER_IPV6 | IPV4_ONLY | IPV6_ONLY
-	DirectDns              string          `json:"directDns"`
-	DirectDnsStrategy      string          `json:"directDnsStrategy"`
-	ServerDomainStrategy   string          `json:"serverDomainStrategy"`
-	EnableDnsRouting       bool            `json:"enableDnsRouting"`
-	EnableFakeDns          bool            `json:"enableFakeDns"`
-	PerAppEnabled          bool            `json:"perAppEnabled"`
-	PerAppBypassMode       bool            `json:"perAppBypassMode"` // TUN 分应用方向：true=绕过已选, false=仅代理已选
-	PerAppEntries          []PerAppEntry   `json:"perAppEntries"`    // TUN 当前激活模式的自定义/已选应用规则
-	PerAppBypassEntries    []PerAppEntry   `json:"perAppBypassEntries,omitempty"`
-	PerAppProxyEntries     []PerAppEntry   `json:"perAppProxyEntries,omitempty"`
-	TunAppBundles          []string        `json:"tunAppBundles"`    // TUN 当前激活模式的常用应用套件 ID
-	TunBypassBundles       []string        `json:"tunBypassBundles,omitempty"`
-	TunProxyBundles        []string        `json:"tunProxyBundles,omitempty"`
-	PerAppDualInit         bool            `json:"perAppDualInit,omitempty"`
-	WinBridgeBundles       []string        `json:"winBridgeBundles"` // Windows 无 TUN 透明代理（固定白名单）常用应用套件 ID
-	WinBridgeEntries       []PerAppEntry   `json:"winBridgeEntries"` // Windows 无 TUN 透明代理（固定白名单）自定义应用规则
-	UrlTestUrl             string          `json:"urlTestUrl"`
-	UrlTestConcurrency     int             `json:"urlTestConcurrency"`
-	ThemeMode              string          `json:"themeMode"` // SYSTEM | LIGHT | DARK
-	PureBlackDark          bool            `json:"pureBlackDark"`
-	SeedColorIndex         int             `json:"seedColorIndex"`
-	DashboardStyle         string          `json:"dashboardStyle,omitempty"` // landmark | classic | focus | compact
-	Language               string          `json:"language"` // SYSTEM | ZH_CN | ZH_TW | EN
+	OutboundMode            string          `json:"outboundMode"` // RULE | GLOBAL | DIRECT
+	SystemProxyEnabled      bool            `json:"systemProxyEnabled"`
+	TunEnabled              bool            `json:"tunEnabled"`
+	WinBridgeEnabled        bool            `json:"winBridgeEnabled"` // Native per-app transparent proxy without TUN
+	MixedPort               int             `json:"mixedPort"`
+	AllowLan                bool            `json:"allowLan"`
+	StrictRoute             bool            `json:"strictRoute"`
+	Ipv6Mode                string          `json:"ipv6Mode"` // DISABLE | ENABLE | PREFER | ONLY
+	TunMtu                  int             `json:"tunMtu"`
+	TunStack                string          `json:"tunStack"` // gvisor | system | mixed
+	SniffEnabled            bool            `json:"sniffEnabled"`
+	ResolveDestination      bool            `json:"resolveDestination"`
+	BypassLan               bool            `json:"bypassLan"`
+	BypassLanInCore         bool            `json:"bypassLanInCore"`
+	RuleSetSource           string          `json:"ruleSetSource"` // JSDELIVR_FIRST | GITHUB_FIRST
+	RemoteDns               string          `json:"remoteDns"`
+	RemoteDnsStrategy       string          `json:"remoteDnsStrategy"` // AUTO | PREFER_IPV4 | PREFER_IPV6 | IPV4_ONLY | IPV6_ONLY
+	DirectDns               string          `json:"directDns"`
+	DirectDnsStrategy       string          `json:"directDnsStrategy"`
+	ServerDomainStrategy    string          `json:"serverDomainStrategy"`
+	EnableDnsRouting        bool            `json:"enableDnsRouting"`
+	EnableFakeDns           bool            `json:"enableFakeDns"`
+	PerAppEnabled           bool            `json:"perAppEnabled"`
+	PerAppBypassMode        bool            `json:"perAppBypassMode"` // TUN 分应用方向：true=绕过已选, false=仅代理已选
+	PerAppEntries           []PerAppEntry   `json:"perAppEntries"`    // TUN 当前激活模式的自定义/已选应用规则
+	PerAppBypassEntries     []PerAppEntry   `json:"perAppBypassEntries,omitempty"`
+	PerAppProxyEntries      []PerAppEntry   `json:"perAppProxyEntries,omitempty"`
+	TunAppBundles           []string        `json:"tunAppBundles"` // TUN 当前激活模式的常用应用套件 ID
+	TunBypassBundles        []string        `json:"tunBypassBundles,omitempty"`
+	TunProxyBundles         []string        `json:"tunProxyBundles,omitempty"`
+	PerAppDualInit          bool            `json:"perAppDualInit,omitempty"`
+	WinBridgeBundles        []string        `json:"winBridgeBundles"` // Windows 无 TUN 透明代理（固定白名单）常用应用套件 ID
+	WinBridgeEntries        []PerAppEntry   `json:"winBridgeEntries"` // Windows 无 TUN 透明代理（固定白名单）自定义应用规则
+	UrlTestUrl              string          `json:"urlTestUrl"`
+	UrlTestConcurrency      int             `json:"urlTestConcurrency"`
+	ThemeMode               string          `json:"themeMode"` // SYSTEM | LIGHT | DARK
+	PureBlackDark           bool            `json:"pureBlackDark"`
+	SeedColorIndex          int             `json:"seedColorIndex"`
+	DashboardStyle          string          `json:"dashboardStyle,omitempty"` // landmark | classic | focus | compact
+	Language                string          `json:"language"`                 // SYSTEM | ZH_CN | ZH_TW | EN
 	SelectedProfileId       int64           `json:"selectedProfileId"`
 	SelectedGroupId         int64           `json:"selectedGroupId"`
 	ActiveRoutingProfileID  string          `json:"activeRoutingProfileId,omitempty"`
 	ResolvedDefaultOutbound string          `json:"-"` // Runtime-only resolved fallback outbound ("proxy" | "direct")
-	LastProfileByGroup     map[int64]int64 `json:"lastProfileByGroup,omitempty"`
-	ProxyGridColumns       int             `json:"proxyGridColumns"`
-	ProxySortMode          string          `json:"proxySortMode"` // DEFAULT | LATENCY_ASC | NAME_ASC
-	PolicyGroupsEnabled    bool            `json:"policyGroupsEnabled"`
-	ProxyViewMode          string          `json:"proxyViewMode"`
-	StripGroupEmojis       bool            `json:"stripGroupEmojis"`       // default true (UI display only)
-	OverrideJson           string          `json:"overrideJson,omitempty"` // Portable override.Config JSON surviving subscription updates
-	LaunchAtLogin          bool            `json:"launchAtLogin"`
-	StartMinimized         bool            `json:"startMinimized"`
-	AutoLightweight        bool            `json:"autoLightweight"`
-	LightweightMode        string          `json:"lightweightMode"` // TRAY | CORE
-	LightweightDelaySec    int             `json:"lightweightDelaySec"`
-	CloseToTray            bool            `json:"closeToTray"`
-	AutoConnect            bool            `json:"autoConnect"`
-	AutoCheckUpdate        bool            `json:"autoCheckUpdate"`
-	DismissedUpdateVersion string          `json:"dismissedUpdateVersion,omitempty"`
-	SyncProvider           string          `json:"syncProvider"` // NONE | WEBDAV
-	SyncFileName           string          `json:"syncFileName"`
-	SyncEncryptionPassword string          `json:"syncEncryptionPassword"`
-	SyncLastAtMs           int64           `json:"syncLastAtMs"`
-	SyncLastDevice         string          `json:"syncLastDevice"`
-	WebdavUrl              string          `json:"webdavUrl"`
-	WebdavUsername         string          `json:"webdavUsername"`
-	WebdavPassword         string          `json:"webdavPassword"`
+	LastProfileByGroup      map[int64]int64 `json:"lastProfileByGroup,omitempty"`
+	ProxyGridColumns        int             `json:"proxyGridColumns"`
+	ProxySortMode           string          `json:"proxySortMode"` // DEFAULT | LATENCY_ASC | NAME_ASC
+	PolicyGroupsEnabled     bool            `json:"policyGroupsEnabled"`
+	ProxyViewMode           string          `json:"proxyViewMode"`
+	StripGroupEmojis        bool            `json:"stripGroupEmojis"`       // default true (UI display only)
+	OverrideJson            string          `json:"overrideJson,omitempty"` // Portable override.Config JSON surviving subscription updates
+	LaunchAtLogin           bool            `json:"launchAtLogin"`
+	StartMinimized          bool            `json:"startMinimized"`
+	AutoLightweight         bool            `json:"autoLightweight"`
+	LightweightMode         string          `json:"lightweightMode"` // TRAY | CORE
+	LightweightDelaySec     int             `json:"lightweightDelaySec"`
+	CloseToTray             bool            `json:"closeToTray"`
+	AutoConnect             bool            `json:"autoConnect"`
+	AutoCheckUpdate         bool            `json:"autoCheckUpdate"`
+	DismissedUpdateVersion  string          `json:"dismissedUpdateVersion,omitempty"`
+	SyncProvider            string          `json:"syncProvider"` // NONE | WEBDAV
+	SyncFileName            string          `json:"syncFileName"`
+	SyncEncryptionPassword  string          `json:"syncEncryptionPassword"`
+	SyncModules             []string        `json:"syncModules,omitempty"`
+	SyncLastAtMs            int64           `json:"syncLastAtMs"`
+	SyncLastDevice          string          `json:"syncLastDevice"`
+	WebdavUrl               string          `json:"webdavUrl"`
+	WebdavUsername          string          `json:"webdavUsername"`
+	WebdavPassword          string          `json:"webdavPassword"`
 
 	ExternalController controller.Settings `json:"externalController"`
 	Tailscale          TailscaleConfig     `json:"tailscale"`
@@ -452,63 +453,63 @@ func DefaultTunMTU() int {
 
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
-		OutboundMode:         "RULE",
-		SystemProxyEnabled:   true,
-		TunEnabled:           false,
-		MixedPort:            2080,
-		ExternalController:   controller.Defaults(),
-		Tailscale:            DefaultTailscaleConfig(),
-		AllowLan:             false,
-		StrictRoute:          true,
-		Ipv6Mode:             "ENABLE",
-		TunMtu:               DefaultTunMTU(),
-		TunStack:             "gvisor",
-		SniffEnabled:         true,
-		ResolveDestination:   false,
-		BypassLan:            true,
-		BypassLanInCore:      true,
-		RuleSetSource:        "JSDELIVR_FIRST",
-		RemoteDns:            "https://1.1.1.1/dns-query",
-		RemoteDnsStrategy:    "AUTO",
-		DirectDns:            "https://223.5.5.5/dns-query",
-		DirectDnsStrategy:    "AUTO",
-		ServerDomainStrategy: "AUTO",
-		EnableDnsRouting:     true,
-		EnableFakeDns:        true,
-		PerAppEnabled:        false,
-		PerAppBypassMode:     true,
-		PerAppEntries:        []PerAppEntry{},
-		PerAppBypassEntries:  []PerAppEntry{},
-		PerAppProxyEntries:   []PerAppEntry{},
-		TunAppBundles:        []string{},
-		TunBypassBundles:     []string{},
-		TunProxyBundles:      []string{},
-		PerAppDualInit:       true,
-		WinBridgeBundles:     []string{},
-		WinBridgeEntries:     []PerAppEntry{},
-		UrlTestUrl:           "https://www.google.com/generate_204",
-		UrlTestConcurrency:   20,
-		ThemeMode:            "SYSTEM",
-		PureBlackDark:        false,
-		SeedColorIndex:       0,
-		Language:             "ZH_CN",
+		OutboundMode:           "RULE",
+		SystemProxyEnabled:     true,
+		TunEnabled:             false,
+		MixedPort:              2080,
+		ExternalController:     controller.Defaults(),
+		Tailscale:              DefaultTailscaleConfig(),
+		AllowLan:               false,
+		StrictRoute:            true,
+		Ipv6Mode:               "ENABLE",
+		TunMtu:                 DefaultTunMTU(),
+		TunStack:               "gvisor",
+		SniffEnabled:           true,
+		ResolveDestination:     false,
+		BypassLan:              true,
+		BypassLanInCore:        true,
+		RuleSetSource:          "JSDELIVR_FIRST",
+		RemoteDns:              "https://1.1.1.1/dns-query",
+		RemoteDnsStrategy:      "AUTO",
+		DirectDns:              "https://223.5.5.5/dns-query",
+		DirectDnsStrategy:      "AUTO",
+		ServerDomainStrategy:   "AUTO",
+		EnableDnsRouting:       true,
+		EnableFakeDns:          true,
+		PerAppEnabled:          false,
+		PerAppBypassMode:       true,
+		PerAppEntries:          []PerAppEntry{},
+		PerAppBypassEntries:    []PerAppEntry{},
+		PerAppProxyEntries:     []PerAppEntry{},
+		TunAppBundles:          []string{},
+		TunBypassBundles:       []string{},
+		TunProxyBundles:        []string{},
+		PerAppDualInit:         true,
+		WinBridgeBundles:       []string{},
+		WinBridgeEntries:       []PerAppEntry{},
+		UrlTestUrl:             "https://www.google.com/generate_204",
+		UrlTestConcurrency:     20,
+		ThemeMode:              "SYSTEM",
+		PureBlackDark:          false,
+		SeedColorIndex:         0,
+		Language:               "ZH_CN",
 		SelectedProfileId:      -1,
 		SelectedGroupId:        1,
 		ActiveRoutingProfileID: DefaultRoutingProfileID,
-		ProxyGridColumns:     3,
-		ProxySortMode:        "DEFAULT",
-		PolicyGroupsEnabled:  false,
-		ProxyViewMode:        "NODES",
-		StripGroupEmojis:     true,
-		LaunchAtLogin:        false,
-		StartMinimized:       false,
-		LightweightMode:      "TRAY",
-		LightweightDelaySec:  60,
-		CloseToTray:          true,
-		AutoConnect:          false,
-		AutoCheckUpdate:      true,
-		SyncProvider:         "NONE",
-		SyncFileName:         "hacbox-sync-v1.json",
+		ProxyGridColumns:       3,
+		ProxySortMode:          "DEFAULT",
+		PolicyGroupsEnabled:    false,
+		ProxyViewMode:          "NODES",
+		StripGroupEmojis:       true,
+		LaunchAtLogin:          false,
+		StartMinimized:         false,
+		LightweightMode:        "TRAY",
+		LightweightDelaySec:    60,
+		CloseToTray:            true,
+		AutoConnect:            false,
+		AutoCheckUpdate:        true,
+		SyncProvider:           "NONE",
+		SyncFileName:           "hacbox-sync-v1.json",
 	}
 }
 
@@ -659,17 +660,17 @@ type TrafficStatsResponse struct {
 }
 
 type RuleSetEntry struct {
-	Tag                   string `json:"tag"`
-	Name                  string `json:"name"`
-	SourceType            string `json:"sourceType"` // "BUNDLED" | "CATALOG" | "REMOTE_URL"
-	Format                string `json:"format"`     // "binary" | "source"
-	URL                   string `json:"url,omitempty"`
-	MirrorAware           bool   `json:"mirrorAware"`
-	AutoUpdateIntervalHr  int    `json:"autoUpdateIntervalHr"`
-	FileSizeBytes         int64  `json:"fileSizeBytes"`
-	LastUpdatedMs         int64  `json:"lastUpdatedMs"`
-	LastError             string `json:"lastError,omitempty"`
-	Ready                 bool   `json:"ready"`
+	Tag                  string `json:"tag"`
+	Name                 string `json:"name"`
+	SourceType           string `json:"sourceType"` // "BUNDLED" | "CATALOG" | "REMOTE_URL"
+	Format               string `json:"format"`     // "binary" | "source"
+	URL                  string `json:"url,omitempty"`
+	MirrorAware          bool   `json:"mirrorAware"`
+	AutoUpdateIntervalHr int    `json:"autoUpdateIntervalHr"`
+	FileSizeBytes        int64  `json:"fileSizeBytes"`
+	LastUpdatedMs        int64  `json:"lastUpdatedMs"`
+	LastError            string `json:"lastError,omitempty"`
+	Ready                bool   `json:"ready"`
 }
 
 type CoreLogEntry struct {
@@ -741,20 +742,20 @@ type PrivilegeStatus struct {
 }
 
 type StateSnapshot struct {
-	SnapshotRevision uint64                  `json:"snapshotRevision"`
-	ServerInstanceId string                  `json:"serverInstanceId,omitempty"`
-	Settings         AppSettings             `json:"settings"`
-	Groups           []ProxyGroup            `json:"groups"`
-	Profiles         []ProxyProfile          `json:"profiles"`
+	SnapshotRevision        uint64                  `json:"snapshotRevision"`
+	ServerInstanceId        string                  `json:"serverInstanceId,omitempty"`
+	Settings                AppSettings             `json:"settings"`
+	Groups                  []ProxyGroup            `json:"groups"`
+	Profiles                []ProxyProfile          `json:"profiles"`
 	Rules                   []RoutingRule           `json:"rules"`
 	RoutingProfiles         []RoutingProfile        `json:"routingProfiles,omitempty"`
 	EffectiveSysProxyBypass []string                `json:"effectiveSysProxyBypass"`
 	PolicyGroups            []PolicyGroup           `json:"policyGroups"`
-	RuntimeGroups    []OutboundGroupSnapshot `json:"runtimeGroups"`
-	Status           CoreStatus              `json:"status"`
-	TailscaleStatus  TailscaleStatusSnapshot `json:"tailscaleStatus"`
-	Privilege        PrivilegeStatus         `json:"privilege"`
-	Timestamp        int64                   `json:"timestamp"`
+	RuntimeGroups           []OutboundGroupSnapshot `json:"runtimeGroups"`
+	Status                  CoreStatus              `json:"status"`
+	TailscaleStatus         TailscaleStatusSnapshot `json:"tailscaleStatus"`
+	Privilege               PrivilegeStatus         `json:"privilege"`
+	Timestamp               int64                   `json:"timestamp"`
 }
 
 func NowMs() int64 {

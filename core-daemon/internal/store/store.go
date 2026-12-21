@@ -22,13 +22,13 @@ import (
 )
 
 type persistedData struct {
-	Version           int                  `json:"version"`
-	NextGroupID       int64                `json:"nextGroupId"`
-	NextProfileID     int64                `json:"nextProfileId"`
-	NextRuleID        int64                `json:"nextRuleId"`
-	NextPolicyGroupID int64                `json:"nextPolicyGroupId"`
-	Settings          model.AppSettings    `json:"settings"`
-	Groups            []model.ProxyGroup   `json:"groups"`
+	Version           int                    `json:"version"`
+	NextGroupID       int64                  `json:"nextGroupId"`
+	NextProfileID     int64                  `json:"nextProfileId"`
+	NextRuleID        int64                  `json:"nextRuleId"`
+	NextPolicyGroupID int64                  `json:"nextPolicyGroupId"`
+	Settings          model.AppSettings      `json:"settings"`
+	Groups            []model.ProxyGroup     `json:"groups"`
 	Profiles          []model.ProxyProfile   `json:"profiles"`
 	Rules             []model.RoutingRule    `json:"rules"`
 	RoutingProfiles   []model.RoutingProfile `json:"routingProfiles,omitempty"`
@@ -2403,14 +2403,16 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	return s.commitLocked(prev)
 }
 
-// ReplaceSyncedData atomically replaces groups, profiles, rules, policy groups, and merged settings from Cloud Sync.
-func (s *Store) ReplaceSyncedDataWithRoutingProfiles(
+// ReplaceSyncedState atomically applies a Cloud Sync restore across settings, subscriptions,
+// rules, routing profiles, policy groups, and custom rule-sets.
+func (s *Store) ReplaceSyncedState(
 	settings model.AppSettings,
 	groups []model.ProxyGroup,
 	profiles []model.ProxyProfile,
 	rules []model.RoutingRule,
 	policyGroups []model.PolicyGroup,
 	routingProfiles []model.RoutingProfile,
+	customRuleSets []model.RuleSetEntry,
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2425,8 +2427,23 @@ func (s *Store) ReplaceSyncedDataWithRoutingProfiles(
 	if len(routingProfiles) > 0 {
 		s.data.RoutingProfiles = append([]model.RoutingProfile(nil), routingProfiles...)
 	}
+	if customRuleSets != nil {
+		s.data.CustomRuleSets = append([]model.RuleSetEntry(nil), customRuleSets...)
+	}
 	s.normalizeLocked()
 	return s.commitLocked(prev)
+}
+
+// ReplaceSyncedDataWithRoutingProfiles atomically replaces groups, profiles, rules, policy groups, and merged settings from Cloud Sync.
+func (s *Store) ReplaceSyncedDataWithRoutingProfiles(
+	settings model.AppSettings,
+	groups []model.ProxyGroup,
+	profiles []model.ProxyProfile,
+	rules []model.RoutingRule,
+	policyGroups []model.PolicyGroup,
+	routingProfiles []model.RoutingProfile,
+) error {
+	return s.ReplaceSyncedState(settings, groups, profiles, rules, policyGroups, routingProfiles, nil)
 }
 
 func (s *Store) ReplaceSyncedData(

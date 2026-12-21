@@ -105,8 +105,9 @@ fn view_theme_mode_card(state: &HacAppState, theme: &HacTheme, s: &'static UiStr
             s.theme_light,
             false,
             is_light,
-            |st: &mut HacAppState| {
+            |st: &mut HacAppState, tx: &mut Tx| {
                 st.settings.theme_mode = "LIGHT".to_string();
+                tx.set_color_scheme(rune::ColorScheme::Light);
                 save_single_field(st, "themeMode", false);
             },
         ))
@@ -117,8 +118,9 @@ fn view_theme_mode_card(state: &HacAppState, theme: &HacTheme, s: &'static UiStr
             s.theme_dark,
             oled,
             is_dark,
-            |st: &mut HacAppState| {
+            |st: &mut HacAppState, tx: &mut Tx| {
                 st.settings.theme_mode = "DARK".to_string();
+                tx.set_color_scheme(rune::ColorScheme::Dark);
                 save_single_field(st, "themeMode", false);
             },
         ))
@@ -129,8 +131,9 @@ fn view_theme_mode_card(state: &HacAppState, theme: &HacTheme, s: &'static UiStr
             s.theme_system,
             oled,
             is_system,
-            |st: &mut HacAppState| {
+            |st: &mut HacAppState, tx: &mut Tx| {
                 st.settings.theme_mode = "SYSTEM".to_string();
+                tx.set_color_scheme(rune::ColorScheme::System);
                 save_single_field(st, "themeMode", false);
             },
         ));
@@ -187,15 +190,14 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
 
     match state.platform {
         PlatformKind::Windows => {
-            let service_ok = p.service_running || p.is_elevated;
-            let status_text = if service_ok {
-                s.settings_privilege_ready
-            } else if p.service_installed {
+            let service_ok = p.tun_ready || p.is_elevated;
+            // Ready state is conveyed by the uninstall button alone; only show amber when action is needed.
+            let status_text = if !service_ok && p.service_installed {
                 s.settings_privilege_needs_update
             } else {
-                s.settings_privilege_unauth
+                ""
             };
-            let status_color = if service_ok { t.green } else { t.amber };
+            let status_color = t.amber;
             let btn = if service_ok && p.service_installed {
                 prism_pill_button(
                     theme,
@@ -223,16 +225,16 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
                     |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
                 )
             };
-            let trailing = row()
-                .center_y()
-                .gap(10.0)
-                .child(
+            let mut trailing = row().center_y().gap(10.0);
+            if !status_text.is_empty() {
+                trailing = trailing.child(
                     text(status_text)
                         .font(theme.ty.caption_medium)
                         .color(status_color)
                         .single_line(),
-                )
-                .child(btn);
+                );
+            }
+            let trailing = trailing.child(btn);
             prism_setting_row_static(
                 theme,
                 &PrismSettingRowSpec::new("settings-priv-row", s.settings_privilege_service)
@@ -267,11 +269,11 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
                 _ => None,
             };
             let status_text = if is_ready {
-                s.settings_privilege_ready
+                ""
             } else {
                 s.settings_privilege_unauth
             };
-            let status_color = if is_ready { t.green } else { t.amber };
+            let status_color = t.amber;
             let btn = if is_ready && p.service_installed {
                 prism_pill_button(
                     theme,
@@ -301,16 +303,16 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
                     },
                 )
             };
-            let trailing = row()
-                .center_y()
-                .gap(10.0)
-                .child(
+            let mut trailing = row().center_y().gap(10.0);
+            if !status_text.is_empty() {
+                trailing = trailing.child(
                     text(status_text)
                         .font(theme.ty.caption_medium)
                         .color(status_color)
                         .single_line(),
-                )
-                .child(btn);
+                );
+            }
+            let trailing = trailing.child(btn);
             prism_setting_row_static(
                 theme,
                 &PrismSettingRowSpec::new("settings-priv-row", s.settings_privilege_service)
@@ -321,12 +323,8 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
         }
         PlatformKind::MacOS => {
             let ok = p.tun_ready || p.mac_setuid_granted || p.is_elevated;
-            let status_text = if ok {
-                s.settings_privilege_ready
-            } else {
-                s.settings_privilege_unauth
-            };
-            let status_color = if ok { t.green } else { t.amber };
+            let status_text = if ok { "" } else { s.settings_privilege_unauth };
+            let status_color = t.amber;
             let btn = if ok && p.mac_setuid_granted {
                 prism_pill_button(
                     theme,
@@ -350,16 +348,16 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
                     |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
                 )
             };
-            let trailing = row()
-                .center_y()
-                .gap(10.0)
-                .child(
+            let mut trailing = row().center_y().gap(10.0);
+            if !status_text.is_empty() {
+                trailing = trailing.child(
                     text(status_text)
                         .font(theme.ty.caption_medium)
                         .color(status_color)
                         .single_line(),
-                )
-                .child(btn);
+                );
+            }
+            let trailing = trailing.child(btn);
             prism_setting_row_static(
                 theme,
                 &PrismSettingRowSpec::new("settings-priv-row", s.settings_privilege_service)
@@ -474,7 +472,7 @@ pub fn view_settings(
     )
     .help(s.renderer_engine_desc);
 
-    let mut appearance_opts_rows = vec![
+    let appearance_opts_rows = vec![
         prism_switch_row(
             theme,
             "settings-oled-toggle",
@@ -490,67 +488,7 @@ pub fn view_settings(
         ),
         hairline_divider_inset(theme, 52.0, 18.0),
         lang_row,
-        hairline_divider_inset(theme, 52.0, 18.0),
-        renderer_row,
     ];
-    if state.renderer_recovered_notice {
-        appearance_opts_rows.push(
-            el().key("settings-renderer-recovered-wrap")
-                .w_full()
-                .px(18.0)
-                .pb(12.0)
-                .child(
-                    inline_alert_banner(
-                        theme,
-                        AlertTone::Warning,
-                        None,
-                        s.renderer_recovered_notice,
-                        None,
-                    )
-                    .key("settings-renderer-recovered"),
-                ),
-        );
-    }
-    if state.renderer_override.is_none() && state.saved_renderer != state.launch_renderer {
-        let t = &theme.tokens;
-        appearance_opts_rows.push(
-            el().key("settings-renderer-restart-wrap")
-                .w_full()
-                .px(18.0)
-                .pb(12.0)
-                .child(
-                    row()
-                        .key("settings-renderer-restart-bar")
-                        .w_full()
-                        .px(14.0)
-                        .py(10.0)
-                        .gap(12.0)
-                        .center_y()
-                        .radius(14.0)
-                        .continuous_corners()
-                        .fill(t.block)
-                        .child(
-                            text(s.renderer_restart_to_apply)
-                                .font(theme.ty.caption)
-                                .color(t.text_muted)
-                                .wrap()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                        )
-                        .child(prism_pill_button(
-                            theme,
-                            "settings-renderer-restart",
-                            s.renderer_restart_btn,
-                            Some(HacGlyph::Sync),
-                            PrismButtonVariant::Primary,
-                            PrismButtonSize::Sm,
-                            false,
-                            |st: &mut HacAppState| st.dispatch(AppCommand::RelaunchApp),
-                        )),
-                ),
-        );
-    }
 
     let appearance_opts_card = prism_grouped_card(theme, false, appearance_opts_rows);
 
@@ -563,39 +501,7 @@ pub fn view_settings(
         .child(view_palette_section(state, theme, s))
         .child(appearance_opts_card);
 
-    // --- GROUP 2: SYSTEM ---
-    let policy_mode_idx = usize::from(state.settings.policy_groups_enabled.unwrap_or(false));
-    let proxy_mode_row = prism_setting_row_static(
-        theme,
-        &PrismSettingRowSpec::new("settings-proxy-mode-row", s.settings_proxy_mode)
-            .glyph(HacGlyph::Route)
-            .show_chevron(false),
-        Some(prism_segmented_control(
-            theme,
-            "settings-proxy-mode-seg",
-            &[
-                SegmentOption::new(s.proxy_mode_node),
-                SegmentOption::new(s.proxy_mode_policy),
-            ],
-            policy_mode_idx,
-            false,
-            |st: &mut HacAppState, idx| {
-                let enabled = idx == 1;
-                if enabled == st.settings.policy_groups_enabled.unwrap_or(false) {
-                    return;
-                }
-                st.settings.policy_groups_enabled = Some(enabled);
-                if enabled && st.policy_groups.is_empty() {
-                    st.dispatch(AppCommand::ApplyDefaultPolicyGroups {
-                        language: st.settings.language.clone(),
-                    });
-                } else {
-                    save_single_field(st, "policyGroupsEnabled", true);
-                }
-            },
-        )),
-    );
-
+    // --- GROUP 2: SYSTEM & PERFORMANCE ---
     let auto_lw = state.settings.auto_lightweight.unwrap_or(false);
     let lw_behavior_idx = usize::from(
         state
@@ -612,8 +518,6 @@ pub fn view_settings(
     let lw_delay_display = format!("{lw_delay_val}s");
 
     let mut sys_rows: Vec<El> = vec![
-        proxy_mode_row,
-        hairline_divider_inset(theme, 52.0, 18.0),
         prism_switch_row(
             theme,
             "settings-autostart-toggle",
@@ -766,6 +670,67 @@ pub fn view_settings(
         if auto_lw { 18.0 } else { 52.0 },
         18.0,
     ));
+    sys_rows.push(renderer_row);
+    if state.renderer_recovered_notice {
+        sys_rows.push(
+            el().key("settings-renderer-recovered-wrap")
+                .w_full()
+                .px(18.0)
+                .pb(12.0)
+                .child(
+                    inline_alert_banner(
+                        theme,
+                        AlertTone::Warning,
+                        None,
+                        s.renderer_recovered_notice,
+                        None,
+                    )
+                    .key("settings-renderer-recovered"),
+                ),
+        );
+    }
+    if state.renderer_override.is_none() && state.saved_renderer != state.launch_renderer {
+        let t = &theme.tokens;
+        sys_rows.push(
+            el().key("settings-renderer-restart-wrap")
+                .w_full()
+                .px(18.0)
+                .pb(12.0)
+                .child(
+                    row()
+                        .key("settings-renderer-restart-bar")
+                        .w_full()
+                        .px(14.0)
+                        .py(10.0)
+                        .gap(12.0)
+                        .center_y()
+                        .radius(14.0)
+                        .continuous_corners()
+                        .fill(t.block)
+                        .child(
+                            text(s.renderer_restart_to_apply)
+                                .font(theme.ty.caption)
+                                .color(t.text_muted)
+                                .wrap()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(prism_pill_button(
+                            theme,
+                            "settings-renderer-restart",
+                            s.renderer_restart_btn,
+                            Some(HacGlyph::Sync),
+                            PrismButtonVariant::Primary,
+                            PrismButtonSize::Sm,
+                            false,
+                            |st: &mut HacAppState| st.dispatch(AppCommand::RelaunchApp),
+                        )),
+                ),
+        );
+    }
+
+    sys_rows.push(hairline_divider_inset(theme, 52.0, 18.0));
     sys_rows.push(view_privilege_compact_row(state, theme, s));
 
     let system_group = col()
@@ -774,7 +739,7 @@ pub fn view_settings(
         .child(prism_group_label(theme, s.settings_system))
         .child(prism_grouped_card(theme, false, sys_rows));
 
-    // --- GROUP 3: ABOUT & BACKUP ---
+    // --- GROUP 3: ABOUT & UPDATES (calm 3-row card) ---
     let upd_badge_str = if state.update_state.has_update {
         state
             .update_state
@@ -785,17 +750,11 @@ pub fn view_settings(
     } else {
         format!("v{}", state.app_version)
     };
-    let sb_ver_str = if state.status.sing_box_version.trim().is_empty() {
-        "sing-box".to_string()
-    } else {
-        format!("sing-box {}", state.status.sing_box_version)
-    };
-    let target_str = DesktopTarget::current().feed_key();
 
     let about_rows = vec![
         prism_setting_row(
             theme,
-            &PrismSettingRowSpec::new("settings-check-updates-row", s.check_updates_now)
+            &PrismSettingRowSpec::new("settings-check-updates-row", s.updates_title)
                 .glyph(HacGlyph::Update)
                 .value_text(&upd_badge_str)
                 .show_chevron(true),
@@ -826,43 +785,49 @@ pub fn view_settings(
             None,
             |st: &mut HacAppState| st.open_mode_guide(),
         ),
-        hairline_divider_inset(theme, 52.0, 18.0),
-        prism_setting_row_static(
-            theme,
-            &PrismSettingRowSpec::new("settings-about-core", s.settings_core_label)
-                .glyph(HacGlyph::Memory)
-                .value_text(&sb_ver_str)
-                .show_chevron(false),
-            None,
+    ];
+
+    let about_group = col()
+        .key("settings-sec-about")
+        .w_full()
+        .child(prism_group_label(theme, s.settings_about))
+        .child(prism_grouped_card(theme, false, about_rows));
+
+    // --- GROUP 7: DATA & BACKUP (dedicated right-column bottom card balancing 2-col layout) ---
+    let data_dir_row = prism_setting_row_static(
+        theme,
+        &PrismSettingRowSpec::new("settings-data-dir-row", s.settings_data_dir_label)
+            .glyph(HacGlyph::Folder)
+            .subtitle(&state.data_dir)
+            .show_chevron(false),
+        Some(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(prism_top_icon_button(
+                    theme,
+                    "settings-open-data-dir",
+                    HacGlyph::Folder,
+                    s.open_data_dir,
+                    false,
+                    false,
+                    |st: &mut HacAppState| st.dispatch(AppCommand::OpenDataDir),
+                ))
+                .child(prism_pill_button(
+                    theme,
+                    "settings-custom-data-dir",
+                    s.settings_data_dir_change,
+                    None,
+                    PrismButtonVariant::Secondary,
+                    PrismButtonSize::Sm,
+                    false,
+                    |st: &mut HacAppState| st.open_data_dir_editor(),
+                )),
         ),
-        hairline_divider_inset(theme, 52.0, 18.0),
-        prism_setting_row_static(
-            theme,
-            &PrismSettingRowSpec::new("settings-about-platform", s.settings_platform_label)
-                .glyph(HacGlyph::Info)
-                .value_text(target_str)
-                .show_chevron(false),
-            None,
-        ),
-        hairline_divider_inset(theme, 52.0, 18.0),
-        prism_setting_row(
-            theme,
-            &PrismSettingRowSpec::new("settings-open-data-dir", s.open_data_dir)
-                .glyph(HacGlyph::Folder)
-                .value_text(&state.data_dir)
-                .show_chevron(true),
-            None,
-            |st: &mut HacAppState| st.dispatch(AppCommand::OpenDataDir),
-        ),
-        hairline_divider_inset(theme, 52.0, 18.0),
-        prism_setting_row(
-            theme,
-            &PrismSettingRowSpec::new("settings-preview-config", s.preview_config_btn)
-                .glyph(HacGlyph::Code)
-                .show_chevron(true),
-            None,
-            |st: &mut HacAppState| st.open_config_preview(),
-        ),
+    );
+
+    let data_backup_rows = vec![
+        data_dir_row,
         hairline_divider_inset(theme, 52.0, 18.0),
         prism_setting_row(
             theme,
@@ -881,14 +846,55 @@ pub fn view_settings(
             None,
             |st: &mut HacAppState| st.open_backup_import(),
         ),
+        hairline_divider_inset(theme, 52.0, 18.0),
+        prism_setting_row(
+            theme,
+            &PrismSettingRowSpec::new("settings-preview-config", s.preview_config_btn)
+                .glyph(HacGlyph::Code)
+                .show_chevron(true),
+            None,
+            |st: &mut HacAppState| st.open_config_preview(),
+        ),
     ];
 
-    let about_group = col()
+    let data_backup_group = col()
+        .key("settings-sec-data")
         .w_full()
-        .child(prism_group_label(theme, s.settings_about))
-        .child(prism_grouped_card(theme, false, about_rows));
+        .child(prism_group_label(theme, s.settings_data_backup))
+        .child(prism_grouped_card(theme, false, data_backup_rows));
 
     // --- GROUP 4: CORE & NETWORK ---
+    let policy_mode_idx = usize::from(state.settings.policy_groups_enabled.unwrap_or(false));
+    let proxy_mode_row = prism_setting_row_static(
+        theme,
+        &PrismSettingRowSpec::new("settings-proxy-mode-row", s.settings_proxy_mode)
+            .glyph(HacGlyph::Route)
+            .show_chevron(false),
+        Some(prism_segmented_control(
+            theme,
+            "settings-proxy-mode-seg",
+            &[
+                SegmentOption::new(s.proxy_mode_node),
+                SegmentOption::new(s.proxy_mode_policy),
+            ],
+            policy_mode_idx,
+            false,
+            |st: &mut HacAppState, idx| {
+                let enabled = idx == 1;
+                if enabled == st.settings.policy_groups_enabled.unwrap_or(false) {
+                    return;
+                }
+                st.settings.policy_groups_enabled = Some(enabled);
+                if enabled && st.policy_groups.is_empty() {
+                    st.dispatch(AppCommand::ApplyDefaultPolicyGroups {
+                        language: st.settings.language.clone(),
+                    });
+                } else {
+                    save_single_field(st, "policyGroupsEnabled", true);
+                }
+            },
+        )),
+    );
     let mixed_port = if state.settings.mixed_port > 0 {
         state.settings.mixed_port
     } else {
@@ -944,6 +950,8 @@ pub fn view_settings(
             theme,
             false,
             vec![
+                proxy_mode_row,
+                hairline_divider_inset(theme, 52.0, 18.0),
                 prism_setting_row(
                     theme,
                     &PrismSettingRowSpec::new("settings-mixed-port-row", s.mixed_port_label)
@@ -1573,6 +1581,7 @@ pub fn view_settings(
             .gap(18.0)
             .child(appearance_group)
             .child(system_group)
+            .child(data_backup_group)
             .child(about_group);
 
         let right_col = col()
@@ -1581,8 +1590,8 @@ pub fn view_settings(
             .min_w(0.0)
             .gap(18.0)
             .child(core_group)
-            .child(controller_group)
-            .child(dns_group);
+            .child(dns_group)
+            .child(controller_group);
 
         row()
             .w_full()
@@ -1597,8 +1606,9 @@ pub fn view_settings(
             .child(appearance_group)
             .child(system_group)
             .child(core_group)
-            .child(controller_group)
             .child(dns_group)
+            .child(controller_group)
+            .child(data_backup_group)
             .child(about_group)
     };
 
@@ -2001,11 +2011,19 @@ pub fn view_updates(
                 prism_pill_button(
                     theme,
                     "updates-update-rulesets-btn",
-                    s.updates_update_rulesets_now,
+                    if state.updating_all_rulesets {
+                        if s.locale == ResolvedLocale::En {
+                            "Updating…"
+                        } else {
+                            "正在更新…"
+                        }
+                    } else {
+                        s.updates_update_rulesets_now
+                    },
                     Some(HacGlyph::Sync),
                     PrismButtonVariant::Secondary,
                     PrismButtonSize::Lg,
-                    false,
+                    state.updating_all_rulesets,
                     |st: &mut HacAppState| st.dispatch(AppCommand::UpdateAllRuleSets),
                 )
                 .w_full(),
@@ -2114,14 +2132,24 @@ pub fn view_updates(
             );
 
         if let Some(err) = upd.error.as_deref().filter(|e| !e.trim().is_empty()) {
+            let open_log_btn = prism_pill_button(
+                theme,
+                "updates-open-log-dir",
+                s.updates_open_log_dir,
+                Some(HacGlyph::Folder),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::OpenDataDir),
+            );
             floating_hero = floating_hero.child(
-                col().w_full().max_w(460.0).child(
+                col().w_full().max_w(480.0).child(
                     inline_alert_banner(
                         theme,
                         AlertTone::Danger,
                         Some(s.updates_error_title),
                         err,
-                        None,
+                        Some(open_log_btn),
                     )
                     .key("updates-error-banner"),
                 ),
@@ -2487,7 +2515,13 @@ pub fn view_singbox_dashboard(
                 PrismButtonVariant::Primary,
                 PrismButtonSize::Md,
                 false,
-                |st: &mut HacAppState| st.navigate(NavPage::Settings),
+                |st: &mut HacAppState| {
+                    if st.is_standalone_subpage() {
+                        st.open_standalone_subpage(NavPage::Settings);
+                    } else {
+                        st.navigate(NavPage::Settings);
+                    }
+                },
             )),
         )
     } else if matches!(
@@ -2532,7 +2566,13 @@ pub fn view_singbox_dashboard(
                 PrismButtonVariant::Secondary,
                 PrismButtonSize::Md,
                 false,
-                |st: &mut HacAppState| st.navigate(NavPage::Settings),
+                |st: &mut HacAppState| {
+                    if st.is_standalone_subpage() {
+                        st.open_standalone_subpage(NavPage::Settings);
+                    } else {
+                        st.navigate(NavPage::Settings);
+                    }
+                },
             )),
         )
     } else {
@@ -2573,18 +2613,19 @@ pub fn view_singbox_dashboard(
             .child(text(desc).font(theme.ty.caption).color(t.text_muted).wrap()),
     ];
 
-    if let Some(url) = dash_url {
-        let url_copy = url.clone();
+    if let Some(api_origin) = state.singbox_api_origin() {
+        let url_copy = api_origin.clone();
         let secret_copy = native_cfg.secret.clone();
         let mut info_rows = vec![prism_setting_row(
             theme,
-            &PrismSettingRowSpec::new("sbdash-copy-url", s.controller_address).show_chevron(false),
+            &PrismSettingRowSpec::new("sbdash-copy-url", s.sb_dash_api_url_label)
+                .show_chevron(false),
             Some(
                 row()
                     .center_y()
                     .gap(8.0)
                     .child(
-                        text(url.clone())
+                        text(api_origin)
                             .font(theme.ty.mono_sm)
                             .color(t.text_muted)
                             .single_line(),
@@ -2666,4 +2707,78 @@ pub fn view_singbox_dashboard(
             card_body,
             is_gpu,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::app_state::LaunchOptions;
+    use crate::commands::CommandBus;
+    use hacbox_ui::{Locale, PaletteId, ResolvedAppearance, strings};
+    use rune::{Env, Runtime};
+
+    fn settings_row_view(s: &HacAppState, _cx: &mut Cx<HacAppState>) -> El {
+        let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+        let ui = view_privilege_compact_row(s, &theme, strings(Locale::ZhCn));
+        rune_kit::root(
+            col().key("priv-test-root").w_full().h_full().child(ui),
+            vec![],
+        )
+    }
+
+    #[test]
+    fn windows_privilege_row_uses_tun_ready_and_omits_redundant_green_ready_text() {
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".to_string(),
+            "C:\\Temp\\hacbox".to_string(),
+        );
+        st.platform = PlatformKind::Windows;
+
+        // 1. Not installed -> primary "安装服务" button only, no status label.
+        st.privilege.service_installed = false;
+        st.privilege.service_running = false;
+        st.privilege.tun_ready = false;
+        st.privilege.is_elevated = false;
+        let mut rt = Runtime::new(st, settings_row_view, (640.0, 120.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("priv-install-btn").is_some());
+        assert!(rt.find("priv-uninstall-btn").is_none());
+        let texts_uninstalled: Vec<String> =
+            rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            !texts_uninstalled
+                .iter()
+                .any(|t| t.contains("已就绪") || t.contains("未授权"))
+        );
+
+        // 2. Installed & SCM running from another HacBox path, but preview core tun_ready == false
+        //    -> must NOT falsely report ready; must show amber "需更新" + primary update button!
+        rt.update(|s, _| {
+            s.privilege.service_installed = true;
+            s.privilege.service_running = true;
+            s.privilege.tun_ready = false;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("priv-install-btn").is_some());
+        assert!(rt.find("priv-uninstall-btn").is_none());
+        let texts_mismatch: Vec<String> =
+            rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts_mismatch.iter().any(|t| t == "需更新"));
+        assert!(!texts_mismatch.iter().any(|t| t == "已就绪"));
+
+        // 3. Connected & tun_ready == true -> danger "卸载服务" button ONLY, NO green "已就绪" text!
+        rt.update(|s, _| {
+            s.privilege.tun_ready = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("priv-uninstall-btn").is_some());
+        assert!(rt.find("priv-install-btn").is_none());
+        let texts_ready: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(!texts_ready.iter().any(|t| t == "已就绪"));
+    }
 }

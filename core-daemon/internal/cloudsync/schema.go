@@ -17,6 +17,7 @@ import (
 
 const (
 	SchemaVersion     = 1
+	EngineVersion     = 2
 	DefaultFileName   = "hacbox-sync-v1.json"
 	DefaultKDF        = "pbkdf2-sha256"
 	DefaultIterations = 120000
@@ -25,74 +26,109 @@ const (
 )
 
 var (
-	ErrRemoteNotFound  = errors.New("cloud sync file not found")
-	ErrPasswordNeeded  = errors.New("cloud backup is encrypted; enter your sync password to decrypt")
-	ErrDecryptFailed   = errors.New("failed to decrypt cloud backup; check your sync password")
+	ErrRemoteNotFound = errors.New("cloud sync file not found")
+	ErrPasswordNeeded = errors.New("cloud backup is encrypted; enter your sync password to decrypt")
+	ErrDecryptFailed  = errors.New("failed to decrypt cloud backup; check your sync password")
 )
 
+// ModuleEnvelope stores one independently versioned, decoupled sync domain.
+// Unknown future module IDs and unrecognized platforms are preserved untouched across partial pushes.
+type ModuleEnvelope struct {
+	Version     int             `json:"version"`
+	Scope       string          `json:"scope"` // "shared" | "platform"
+	UpdatedAtMs int64           `json:"updatedAtMs"`
+	DeviceName  string          `json:"deviceName"`
+	Platform    string          `json:"platform"`
+	Hash        string          `json:"hash,omitempty"`
+	ItemCount   int             `json:"itemCount,omitempty"`
+	Data        json.RawMessage `json:"data"`
+}
+
+// ModuleMeta carries non-sensitive per-module summary metadata on the outer Envelope
+// (zero node names, server addresses, or user secrets are ever exposed outside ciphertext).
+type ModuleMeta struct {
+	Version     int    `json:"version"`
+	Scope       string `json:"scope"`
+	UpdatedAtMs int64  `json:"updatedAtMs"`
+	DeviceName  string `json:"deviceName"`
+	Platform    string `json:"platform"`
+	Hash        string `json:"hash,omitempty"`
+	ItemCount   int    `json:"itemCount,omitempty"`
+}
+
 // Envelope is the outer wire document stored on WebDAV.
-// Identical JSON schema on Go (Windows/macOS) and Kotlin (Android).
+// SchemaVersion stays 1 for full backward compatibility with v0.2.x Android & Desktop clients,
+// while EngineVersion=2 + ModuleMetas unlock decoupled per-module sync in v0.3+.
 type Envelope struct {
-	SchemaVersion int             `json:"schemaVersion"`
-	Encrypted     bool            `json:"encrypted"`
-	KDF           string          `json:"kdf,omitempty"`
-	Iterations    int             `json:"iterations,omitempty"`
-	Salt          string          `json:"salt,omitempty"`
-	Nonce         string          `json:"nonce,omitempty"`
-	Ciphertext    string          `json:"ciphertext,omitempty"`
-	Payload       *SyncPayload    `json:"payload,omitempty"`
-	UpdatedAtMs   int64           `json:"updatedAtMs"`
-	DeviceName    string          `json:"deviceName"`
-	Platform      string          `json:"platform"` // android | windows | darwin | linux
-	GroupCount    int             `json:"groupCount"`
-	ProfileCount  int             `json:"profileCount"`
-	RuleCount     int             `json:"ruleCount"`
+	SchemaVersion int                   `json:"schemaVersion"`
+	EngineVersion int                   `json:"engineVersion,omitempty"`
+	Encrypted     bool                  `json:"encrypted"`
+	KDF           string                `json:"kdf,omitempty"`
+	Iterations    int                   `json:"iterations,omitempty"`
+	Salt          string                `json:"salt,omitempty"`
+	Nonce         string                `json:"nonce,omitempty"`
+	Ciphertext    string                `json:"ciphertext,omitempty"`
+	Payload       *SyncPayload          `json:"payload,omitempty"`
+	UpdatedAtMs   int64                 `json:"updatedAtMs"`
+	DeviceName    string                `json:"deviceName"`
+	Platform      string                `json:"platform"` // android | windows | darwin | linux
+	GroupCount    int                   `json:"groupCount"`
+	ProfileCount  int                   `json:"profileCount"`
+	RuleCount     int                   `json:"ruleCount"`
+	ModuleMetas   map[string]ModuleMeta `json:"moduleMetas,omitempty"`
 }
 
 // SyncPayload is the portable cross-platform configuration payload.
+// Top-level v1 fields remain projected in lockstep with v2 `Modules` so v0.2.x clients can still
+// restore v0.3 backups cleanly, while v0.3+ clients operate on decoupled per-module envelopes.
 type SyncPayload struct {
-	SchemaVersion     int                         `json:"schemaVersion"`
-	UpdatedAtMs       int64                       `json:"updatedAtMs"`
-	DeviceName        string                      `json:"deviceName"`
-	Platform          string                      `json:"platform"`
-	Groups            []model.ProxyGroup          `json:"groups"`
-	Profiles          []model.ProxyProfile        `json:"profiles"`
-	Rules             []model.RoutingRule         `json:"rules"`
-	RoutingProfiles   []model.RoutingProfile      `json:"routingProfiles,omitempty"`
-	PolicyGroups      []model.PolicyGroup         `json:"policyGroups,omitempty"`
-	SharedSettings    SharedSettings              `json:"sharedSettings"`
-	PlatformSnapshots map[string]json.RawMessage  `json:"platformSnapshots,omitempty"`
+	SchemaVersion     int                        `json:"schemaVersion"`
+	EngineVersion     int                        `json:"engineVersion,omitempty"`
+	UpdatedAtMs       int64                      `json:"updatedAtMs"`
+	DeviceName        string                     `json:"deviceName"`
+	Platform          string                     `json:"platform"`
+	Groups            []model.ProxyGroup         `json:"groups"`
+	Profiles          []model.ProxyProfile       `json:"profiles"`
+	Rules             []model.RoutingRule        `json:"rules"`
+	RoutingProfiles   []model.RoutingProfile     `json:"routingProfiles,omitempty"`
+	PolicyGroups      []model.PolicyGroup        `json:"policyGroups,omitempty"`
+	CustomRuleSets    []model.RuleSetEntry       `json:"customRuleSets,omitempty"`
+	SharedSettings    SharedSettings             `json:"sharedSettings"`
+	PlatformSnapshots map[string]json.RawMessage `json:"platformSnapshots,omitempty"`
+	Modules           map[string]ModuleEnvelope  `json:"modules,omitempty"`
 }
 
 // SharedSettings carries settings safe to synchronize across Android, Windows, and macOS.
 // Local transport/port/driver/sync-credential fields are intentionally excluded.
 type SharedSettings struct {
-	OutboundMode         string `json:"outboundMode"`
-	AllowLan             bool   `json:"allowLan"`
-	StrictRoute          bool   `json:"strictRoute"`
-	Ipv6Mode             string `json:"ipv6Mode"`
-	TunMtu               int    `json:"tunMtu"`
-	TunStack             string `json:"tunStack"`
-	SniffEnabled         bool   `json:"sniffEnabled"`
-	ResolveDestination   bool   `json:"resolveDestination"`
-	BypassLan            bool   `json:"bypassLan"`
-	BypassLanInCore      bool   `json:"bypassLanInCore"`
-	RuleSetSource        string `json:"ruleSetSource"`
-	RemoteDns            string `json:"remoteDns"`
-	RemoteDnsStrategy    string `json:"remoteDnsStrategy"`
-	DirectDns            string `json:"directDns"`
-	DirectDnsStrategy    string `json:"directDnsStrategy"`
-	ServerDomainStrategy string `json:"serverDomainStrategy"`
-	EnableDnsRouting     bool   `json:"enableDnsRouting"`
-	EnableFakeDns        bool   `json:"enableFakeDns"`
-	UrlTestUrl           string `json:"urlTestUrl"`
-	UrlTestConcurrency   int    `json:"urlTestConcurrency"`
-	ThemeMode            string `json:"themeMode"`
-	PureBlackDark        bool   `json:"pureBlackDark"`
-	SeedColorIndex       int    `json:"seedColorIndex"`
-	Language             string `json:"language"`
-	ProxySortMode        string `json:"proxySortMode"`
-	PolicyGroupsEnabled  bool   `json:"policyGroupsEnabled,omitempty"`
+	OutboundMode           string `json:"outboundMode"`
+	AllowLan               bool   `json:"allowLan"`
+	StrictRoute            bool   `json:"strictRoute"`
+	Ipv6Mode               string `json:"ipv6Mode"`
+	TunMtu                 int    `json:"tunMtu"`
+	TunStack               string `json:"tunStack"`
+	SniffEnabled           bool   `json:"sniffEnabled"`
+	ResolveDestination     bool   `json:"resolveDestination"`
+	BypassLan              bool   `json:"bypassLan"`
+	BypassLanInCore        bool   `json:"bypassLanInCore"`
+	RuleSetSource          string `json:"ruleSetSource"`
+	RemoteDns              string `json:"remoteDns"`
+	RemoteDnsStrategy      string `json:"remoteDnsStrategy"`
+	DirectDns              string `json:"directDns"`
+	DirectDnsStrategy      string `json:"directDnsStrategy"`
+	ServerDomainStrategy   string `json:"serverDomainStrategy"`
+	EnableDnsRouting       bool   `json:"enableDnsRouting"`
+	EnableFakeDns          bool   `json:"enableFakeDns"`
+	UrlTestUrl             string `json:"urlTestUrl"`
+	UrlTestConcurrency     int    `json:"urlTestConcurrency"`
+	ThemeMode              string `json:"themeMode"`
+	PureBlackDark          bool   `json:"pureBlackDark"`
+	SeedColorIndex         int    `json:"seedColorIndex"`
+	Language               string `json:"language"`
+	ProxySortMode          string `json:"proxySortMode"`
+	DashboardStyle         string `json:"dashboardStyle,omitempty"`
+	ProxyGridColumns       int    `json:"proxyGridColumns,omitempty"`
+	PolicyGroupsEnabled    bool   `json:"policyGroupsEnabled,omitempty"`
 	StripGroupEmojis       *bool  `json:"stripGroupEmojis,omitempty"`
 	OverrideJson           string `json:"overrideJson,omitempty"`
 	ActiveRoutingProfileID string `json:"activeRoutingProfileId,omitempty"`
@@ -111,16 +147,52 @@ type DesktopPlatformSnapshot struct {
 	WinBridgeEntries    *[]model.PerAppEntry `json:"winBridgeEntries,omitempty"`
 }
 
+type RemoteModuleInfo struct {
+	ID          string `json:"id"`
+	Scope       string `json:"scope"`
+	Version     int    `json:"version"`
+	Present     bool   `json:"present"`
+	Compatible  bool   `json:"compatible"`
+	ItemCount   int    `json:"itemCount"`
+	LocalCount  int    `json:"localCount"`
+	UpdatedAtMs int64  `json:"updatedAtMs"`
+	DeviceName  string `json:"deviceName"`
+	Platform    string `json:"platform"`
+	Changed     bool   `json:"changed"`
+}
+
 type RemoteMeta struct {
-	Exists       bool   `json:"exists"`
-	Encrypted    bool   `json:"encrypted"`
-	UpdatedAtMs  int64  `json:"updatedAtMs"`
-	DeviceName   string `json:"deviceName"`
-	Platform     string `json:"platform"`
-	GroupCount   int    `json:"groupCount"`
-	ProfileCount int    `json:"profileCount"`
-	RuleCount    int    `json:"ruleCount"`
-	SizeBytes    int64  `json:"sizeBytes"`
+	Exists        bool               `json:"exists"`
+	Encrypted     bool               `json:"encrypted"`
+	SchemaVersion int                `json:"schemaVersion,omitempty"`
+	EngineVersion int                `json:"engineVersion,omitempty"`
+	UpdatedAtMs   int64              `json:"updatedAtMs"`
+	DeviceName    string             `json:"deviceName"`
+	Platform      string             `json:"platform"`
+	GroupCount    int                `json:"groupCount"`
+	ProfileCount  int                `json:"profileCount"`
+	RuleCount     int                `json:"ruleCount"`
+	SizeBytes     int64              `json:"sizeBytes"`
+	Modules       []RemoteModuleInfo `json:"modules,omitempty"`
+}
+
+func buildEnvelopeModuleMetas(mods map[string]ModuleEnvelope) map[string]ModuleMeta {
+	if len(mods) == 0 {
+		return nil
+	}
+	out := make(map[string]ModuleMeta, len(mods))
+	for id, m := range mods {
+		out[id] = ModuleMeta{
+			Version:     m.Version,
+			Scope:       m.Scope,
+			UpdatedAtMs: m.UpdatedAtMs,
+			DeviceName:  m.DeviceName,
+			Platform:    m.Platform,
+			Hash:        m.Hash,
+			ItemCount:   m.ItemCount,
+		}
+	}
+	return out
 }
 
 func EncodeEnvelope(payload SyncPayload, passphrase string) ([]byte, error) {
@@ -129,12 +201,14 @@ func EncodeEnvelope(payload SyncPayload, passphrase string) ([]byte, error) {
 	}
 	env := Envelope{
 		SchemaVersion: SchemaVersion,
+		EngineVersion: payload.EngineVersion,
 		UpdatedAtMs:   payload.UpdatedAtMs,
 		DeviceName:    payload.DeviceName,
 		Platform:      payload.Platform,
 		GroupCount:    len(payload.Groups),
 		ProfileCount:  len(payload.Profiles),
 		RuleCount:     len(payload.Rules),
+		ModuleMetas:   buildEnvelopeModuleMetas(payload.Modules),
 	}
 
 	pass := strings.TrimSpace(passphrase)
@@ -188,15 +262,17 @@ func ParseRemoteMeta(raw []byte) (*RemoteMeta, error) {
 		return nil, fmt.Errorf("unsupported cloud sync schema version: %d", env.SchemaVersion)
 	}
 	meta := &RemoteMeta{
-		Exists:       true,
-		Encrypted:    env.Encrypted,
-		UpdatedAtMs:  env.UpdatedAtMs,
-		DeviceName:   env.DeviceName,
-		Platform:     env.Platform,
-		GroupCount:   env.GroupCount,
-		ProfileCount: env.ProfileCount,
-		RuleCount:    env.RuleCount,
-		SizeBytes:    int64(len(raw)),
+		Exists:        true,
+		Encrypted:     env.Encrypted,
+		SchemaVersion: env.SchemaVersion,
+		EngineVersion: env.EngineVersion,
+		UpdatedAtMs:   env.UpdatedAtMs,
+		DeviceName:    env.DeviceName,
+		Platform:      env.Platform,
+		GroupCount:    env.GroupCount,
+		ProfileCount:  env.ProfileCount,
+		RuleCount:     env.RuleCount,
+		SizeBytes:     int64(len(raw)),
 	}
 	if !env.Encrypted && env.Payload != nil {
 		if meta.GroupCount == 0 {

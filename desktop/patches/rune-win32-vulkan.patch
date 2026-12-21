@@ -1002,6 +1002,42 @@ index fc912ac16..5197fb5b7 100644
              _ => {
                  return Err(CreateSurfaceError::from_message(
                      "unsupported or mismatched display/window handle pair for Vulkan surface",
+diff --git a/crates/rune-host/src/platform/win32/direct_manipulation/native.rs b/crates/rune-host/src/platform/win32/direct_manipulation/native.rs
+index a65feab05..c834ac5cf 100644
+--- a/crates/rune-host/src/platform/win32/direct_manipulation/native.rs
++++ b/crates/rune-host/src/platform/win32/direct_manipulation/native.rs
+@@ -574,16 +574,26 @@ impl DirectManipulation {
+ 
+     /// Stops any active manipulation and returns queued + cancelled `Ended` steps.
+     #[doc(hidden)] pub fn cancel(&self) -> Vec<GestureStep> {
+-        let (viewport, steps) = {
++        let (viewport, update_manager, was_polling, steps) = {
+             let Ok(mut s) = self.shared.try_borrow_mut() else { return Vec::new() };
++            let was_polling = s.machine.should_poll() || !s.pending.is_empty();
+             s.wake_pending = false;
+             let _reset = s.apply_event(Event::Cancel);
+             let vp = s.com.as_ref().map(|c| c.guard(c.viewport.clone()));
+-            (vp, std::mem::take(&mut s.pending))
++            let um = s.com.as_ref().map(|c| c.guard(c.update_manager.clone()));
++            (vp, um, was_polling, std::mem::take(&mut s.pending))
+         };
+-        if let Some(vp) = viewport {
+-            // SAFETY: live STA COM viewport on this thread.
+-            let _ = unsafe { (vp.value.vtbl().Stop)(vp.value.as_raw()) };
++        if was_polling {
++            if let Some(vp) = viewport {
++                // SAFETY: live STA COM viewport on this thread.
++                let _ = unsafe { (vp.value.vtbl().Stop)(vp.value.as_raw()) };
++            }
++            if let Some(um) = update_manager {
++                // SAFETY: live STA COM update manager on this thread; flush the
++                // `Running/Inertia -> Ready` transition and transform reset immediately
++                // under `MANUALUPDATE` so the next touchpad contact starts cleanly.
++                let _ = unsafe { (um.value.vtbl().Update)(um.value.as_raw(), ptr::null_mut()) };
++            }
+         }
+         steps
+     }
 diff --git a/crates/rune-host/src/render/device.rs b/crates/rune-host/src/render/device.rs
 index aafa9f7ed..99909edaf 100644
 --- a/crates/rune-host/src/render/device.rs
@@ -1031,6 +1067,85 @@ index aafa9f7ed..99909edaf 100644
              let instance = crate::gpu::dx12_compiler::create_with_fxc_fallback(
                  Self::dx12_compiler(),
                  |compiler| {
+diff --git a/crates/rune-host/src/window/host/events/window/pointer.rs b/crates/rune-host/src/window/host/events/window/pointer.rs
+index 1dec31652..63f2aa909 100644
+--- a/crates/rune-host/src/window/host/events/window/pointer.rs
++++ b/crates/rune-host/src/window/host/events/window/pointer.rs
+@@ -304,6 +304,16 @@ impl Host {
+         if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
+             self.drain_frame_presented();
+         }
++        #[cfg(target_os = "windows")]
++        if state == ElementState::Pressed
++            && self
++                .win
++                .as_ref()
++                .and_then(|l| l.native.direct_manipulation.as_ref())
++                .is_some_and(|dm| dm.should_poll())
++        {
++            self.cancel_direct_manipulation();
++        }
+         let Some(l) = self.win.as_mut() else { return };
+         let app = &mut *self.app;
+         drain_wayland_serial(self.wayland, &l.window);
+diff --git a/crates/rune-host/src/window/host/events/window/pointer/gestures.rs b/crates/rune-host/src/window/host/events/window/pointer/gestures.rs
+index c3718c081..02bc1ecee 100644
+--- a/crates/rune-host/src/window/host/events/window/pointer/gestures.rs
++++ b/crates/rune-host/src/window/host/events/window/pointer/gestures.rs
+@@ -13,6 +13,19 @@ impl Host {
+         if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
+             self.drain_frame_presented();
+         }
++        // Physical mouse-wheel input (`WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`) must immediately halt
++        // any coasting Windows Precision Touchpad `IDirectManipulation` inertia so old inertia
++        // ticks cannot fight the mouse wheel, cancel its `WheelEase`, or keep `WheelLock` in
++        // `WheelPhase::Momentum`.
++        #[cfg(target_os = "windows")]
++        if self
++            .win
++            .as_ref()
++            .and_then(|l| l.native.direct_manipulation.as_ref())
++            .is_some_and(|dm| dm.should_poll())
++        {
++            self.cancel_direct_manipulation();
++        }
+         let Some(l) = self.win.as_mut() else { return };
+         #[cfg(target_os = "macos")]
+         let wheel_now = crate::time::now();
+@@ -99,6 +112,7 @@ impl Host {
+         use crate::platform::win32::direct_manipulation::GestureStep;
+         let mods = map_mods(self.mods);
+         let app = &mut *self.app;
++        app.rt_mut().set_host_trackpad_momentum(true);
+         let mut dispatched = false;
+         for step in steps {
+             match step {
+diff --git a/crates/rune-host/src/window/host/lifecycle/appearance.rs b/crates/rune-host/src/window/host/lifecycle/appearance.rs
+index 3d5a2c6dd..e0503359c 100644
+--- a/crates/rune-host/src/window/host/lifecycle/appearance.rs
++++ b/crates/rune-host/src/window/host/lifecycle/appearance.rs
+@@ -91,6 +91,10 @@ impl Host {
+     }
+ 
+     #[doc(hidden)] pub fn apply_window_color_scheme(&mut self) {
++        #[cfg(target_os = "windows")]
++        if self.win.as_ref().is_none_or(|w| w.window.has_focus()) {
++            self.sync_windows_menu_theme();
++        }
+         let target = self.window_theme();
+         let Some(w) = &self.win else { return };
+         let color_scheme = self.color_scheme;
+@@ -110,10 +114,6 @@ impl Host {
+             #[cfg(not(target_os = "macos"))]
+             let _ = color_scheme;
+         });
+-        #[cfg(target_os = "windows")]
+-        if self.win.as_ref().is_some_and(|w| w.window.has_focus()) {
+-            self.sync_windows_menu_theme();
+-        }
+         if changed {
+             let caption_dirty = self.app.rt_mut().dirty_caption_for_scheme_change();
+             if (caption_dirty || self.app.rt().help_tooltip().is_some())
 diff --git a/crates/rune-host/src/window/win32/handover/host.rs b/crates/rune-host/src/window/win32/handover/host.rs
 index 5bbd2295c..905aca322 100644
 --- a/crates/rune-host/src/window/win32/handover/host.rs
@@ -1046,6 +1161,40 @@ index 5bbd2295c..905aca322 100644
          w.surface = Some(surface);
          w.config = config;
          w.surface_ok = true;
+diff --git a/crates/rune-host/src/window/win32/post_frame.rs b/crates/rune-host/src/window/win32/post_frame.rs
+index d528fc377..e1a519ca9 100644
+--- a/crates/rune-host/src/window/win32/post_frame.rs
++++ b/crates/rune-host/src/window/win32/post_frame.rs
+@@ -207,13 +207,15 @@ impl Host {
+         let Some(w) = &mut self.win else {
+             return;
+         };
++        let mut installed_now = false;
+         if w.native.direct_manipulation.is_none() {
+             let begin = span_start();
+             w.native.direct_manipulation =
+                 crate::platform::win32::direct_manipulation::install(&w.window);
+             span_end(begin, DIRECT_MANIPULATION);
++            let ok = w.native.direct_manipulation.is_some();
++            installed_now = ok;
+             if begin.is_some() {
+-                let ok = w.native.direct_manipulation.is_some();
+                 span_note(
+                     "startup.hook.direct_manipulation",
+                     if ok { "installed" } else { "failed" },
+@@ -222,6 +224,12 @@ impl Host {
+         } else {
+             span_note("startup.hook.direct_manipulation", "present");
+         }
++        if installed_now {
++            // Windows `IDirectManipulation` supplies native OS inertia phases (`momentum = true`),
++            // so route phased touchpad deltas through `HostOverscroll` instead of double-coasting
++            // with synthesized Wayland-style momentum.
++            self.app.rt_mut().set_host_trackpad_momentum(true);
++        }
+     }
+ 
+     fn run_session_lock_hook(&mut self) {
 diff --git a/crates/rune-render-core/src/pipelines/vulkan_cache/fingerprint.rs b/crates/rune-render-core/src/pipelines/vulkan_cache/fingerprint.rs
 index 25375b123..885d8acf9 100644
 --- a/crates/rune-render-core/src/pipelines/vulkan_cache/fingerprint.rs
@@ -1136,6 +1285,145 @@ index 86fca849f..1fbb21205 100644
              if !self.paint.spatial.is_empty() || self.paint.spatial.prev_had_spatial {
                  self.paint.spatial.clear();
                  self.paint.keep.or_insert().off_once = true;
+diff --git a/crates/rune-runtime/src/runtime/scroll/x/lock.rs b/crates/rune-runtime/src/runtime/scroll/x/lock.rs
+index dd3b41359..34fd5f217 100644
+--- a/crates/rune-runtime/src/runtime/scroll/x/lock.rs
++++ b/crates/rune-runtime/src/runtime/scroll/x/lock.rs
+@@ -92,8 +92,15 @@ impl DeltaKind {
+         let notched = self.preview(now, whole, known);
+         *self = if notched {
+             DeltaKind::Notched { at: now }
+-        } else {
++        } else if !whole || known {
+             DeltaKind::Precise { at: now }
++        } else {
++            // Preserve the timestamp of the last actual fractional/precise delta so continuous
++            // whole-line mouse-wheel ticks cannot indefinitely extend an unphased `Precise` lock.
++            match *self {
++                DeltaKind::Precise { at } => DeltaKind::Precise { at },
++                _ => DeltaKind::Precise { at: now },
++            }
+         };
+         notched
+     }
+@@ -592,6 +599,12 @@ impl WheelLock {
+             if phased || ended || mods_changed {
+                 self.vertical = None;
+             }
++            if phased {
++                // Ending or timing out of a platform-phased trackpad/momentum gesture starts a
++                // fresh device run, so a follow-up unphased whole-line mouse wheel eases
++                // immediately instead of inheriting `DeltaKind::Precise` for `RUN_IDLE`.
++                self.kind = DeltaKind::Idle;
++            }
+             self.restart(pending);
+         }
+         self.mods = Some(mods);
+@@ -740,6 +753,7 @@ impl WheelLock {
+     #[doc(hidden)] pub fn lost(&mut self, pending: Option<Attempt>) {
+         self.restart(pending);
+         self.vertical = None;
++        self.kind = DeltaKind::Idle;
+     }
+ 
+     /// Records the wheel gestures remaining in a newly detached action-drain batch.
+@@ -794,3 +808,56 @@ impl WheelLock {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn phased_touchpad_end_immediately_allows_notched_mouse_wheel() {
++        let mut lock = WheelLock::default();
++        let mods = crate::Mods::default();
++
++        // Simulate a Precision Touchpad swipe + OS momentum coasting phase.
++        lock.began(1.0, false, false, None, true);
++        let _ = lock.delta(1.01, 0.0, -24.5, mods, None);
++        assert!(!lock.notched(1.01, false, false));
++        lock.ended_at(1.05, false);
++
++        // OS momentum begins immediately after finger lift.
++        lock.began(1.055, true, false, None, true);
++        assert!(lock.momentum());
++        let _ = lock.delta(1.07, 0.0, -18.0, mods, None);
++        assert!(!lock.notched(1.07, false, false));
++
++        // Physical mouse wheel interrupts / follows 10ms after cancellation (well inside RUN_IDLE).
++        lock.ended_at(1.08, true);
++        let _ = lock.delta(1.09, 0.0, -100.0, mods, None);
++        assert!(!lock.phased());
++        assert!(!lock.momentum());
++        assert!(
++            lock.notched(1.09, true, false),
++            "first whole-line mouse wheel notch after phased touchpad end must ease immediately"
++        );
++    }
++
++    #[test]
++    fn unphased_precise_does_not_extend_indefinitely_on_whole_line_mouse_wheel() {
++        let mut lock = WheelLock::default();
++
++        // Legacy unphased touchpad fractional swipe with an accidental 1.0 whole line mid-swipe.
++        assert!(!lock.notched(1.00, false, false));
++        assert!(!lock.notched(1.016, true, false));
++        assert!(!lock.notched(1.032, false, false));
++
++        // User switches to physical notched mouse wheel (continuous whole lines every 150ms):
++        // must NOT stay trapped in `Precise` forever once `RUN_IDLE` passes from last fraction.
++        assert!(!lock.notched(1.20, true, false));
++        assert!(!lock.notched(1.35, true, false));
++        assert!(!lock.notched(1.50, true, false));
++        assert!(
++            lock.notched(1.65, true, false),
++            "whole-line mouse wheel must recover to Notched once RUN_IDLE passes since last fractional delta"
++        );
++    }
++}
+diff --git a/crates/rune-shell/src/tray/win32.rs b/crates/rune-shell/src/tray/win32.rs
+index 84f4a3d59..3e8b8d3e9 100644
+--- a/crates/rune-shell/src/tray/win32.rs
++++ b/crates/rune-shell/src/tray/win32.rs
+@@ -143,6 +143,26 @@ impl Drop for OwnedPopup {
+     system_uses_light_theme_is_dark(val)
+ }
+ 
++/// Reads `HKCU\...\Themes\Personalize\AppsUseLightTheme` (`0` -> dark, `1` -> light),
++/// falling back to `fallback` when unavailable.
++#[doc(hidden)] pub fn apps_use_dark_theme(fallback: bool) -> bool {
++    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
++    let val = rune_core::win_reg::CURRENT_USER
++        .open(SUBKEY).ok().and_then(|k| win_com::read_u32_lossless(&k, "AppsUseLightTheme"));
++    match val {
++        Some(v) => v == 0,
++        None => fallback,
++    }
++}
++
++#[doc(hidden)] pub fn resolve_tray_menu_dark(taskbar_is_dark: bool) -> bool {
++    match rune_host::window::app_color_scheme() {
++        rune_host::window::ColorScheme::Dark => true,
++        rune_host::window::ColorScheme::Light => false,
++        rune_host::window::ColorScheme::System => apps_use_dark_theme(taskbar_is_dark),
++    }
++}
++
+ /// 32-bit BGRA icon with a 1-bit AND mask for transparent pixels; picks the bitmap best matching
+ /// `target_w × target_h` and auto-tints `template` icons for `dark` taskbars.
+ #[doc(hidden)] pub fn create_icon_for_size_tinted(icon: &TrayIcon, target_w: u32, target_h: u32, dark: bool) -> HICON {
+@@ -489,6 +509,8 @@ impl Drop for OwnedPopup {
+         // SAFETY: `hwnd` is this thread's live hidden top-level tray window.
+         || unsafe { SetForegroundWindow(hwnd) != 0 },
+         |menu, resolved_anchor| {
++            let menu_dark = resolve_tray_menu_dark(context.taskbar_dark.get());
++            let _menu_theme = dark_mode::scoped_popup_menus(menu_dark);
+             let plan = plan_win32_menu(menu);
+             let popup = build_popup_menu(&plan.entries)?;
+             let at = anchor_point(hwnd, resolved_anchor);
 diff --git a/crates/rune-vk-ffi/Cargo.toml b/crates/rune-vk-ffi/Cargo.toml
 index 5c2d75f02..65d41d498 100644
 --- a/crates/rune-vk-ffi/Cargo.toml

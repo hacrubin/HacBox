@@ -64,23 +64,25 @@ pub enum LatencyLevel {
     Unknown,
     /// Timed out or unreachable (`== 0`).
     Timeout,
-    /// Fast (`1..=200 ms`).
+    /// Fast (`1..350 ms`).
     Good,
-    /// Acceptable (`201..=500 ms`).
+    /// Acceptable (`350..800 ms`).
     Moderate,
-    /// High latency (`> 500 ms`).
+    /// High latency (`>= 800 ms`).
     Slow,
 }
 
 /// Classifies a node latency in milliseconds (`< 0` = untested, `0` = timeout).
+/// Uses the unified HacBox thresholds (`< 350ms` green, `< 800ms` amber, `>= 800ms` red)
+/// matching Electron `ProxiesPage` / `DashboardPage` and Android.
 pub fn latency_level(latency_ms: i64) -> LatencyLevel {
     if latency_ms < 0 {
         LatencyLevel::Unknown
     } else if latency_ms == 0 {
         LatencyLevel::Timeout
-    } else if latency_ms <= 200 {
+    } else if latency_ms < 350 {
         LatencyLevel::Good
-    } else if latency_ms <= 500 {
+    } else if latency_ms < 800 {
         LatencyLevel::Moderate
     } else {
         LatencyLevel::Slow

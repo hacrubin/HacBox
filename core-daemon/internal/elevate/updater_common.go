@@ -12,17 +12,29 @@ import (
 // WindowsUpdatePlan is written by HacBox Desktop to hand off in-place upgrade
 // execution to a native PE-stamped hacbox-core.exe binary (no PowerShell/VBS).
 type WindowsUpdatePlan struct {
-	PidToWait    int      `json:"pidToWait"`
-	SourceDir    string   `json:"sourceDir,omitempty"`
-	InstallDir   string   `json:"installDir"`
-	StageDir     string   `json:"stageDir,omitempty"`
-	PkgPath      string   `json:"pkgPath,omitempty"`
-	MsiPath      string   `json:"msiPath,omitempty"`
-	ExePath      string   `json:"exePath"`
-	LogPath      string   `json:"logPath,omitempty"`
-	EndpointPath string   `json:"endpointPath,omitempty"`
-	RelaunchArgs []string `json:"relaunchArgs,omitempty"`
-	KeepSource   bool     `json:"keepSource,omitempty"`
+	PidToWait     int      `json:"pidToWait"`
+	TargetVersion string   `json:"targetVersion,omitempty"`
+	SourceDir     string   `json:"sourceDir,omitempty"`
+	InstallDir    string   `json:"installDir"`
+	StageDir      string   `json:"stageDir,omitempty"`
+	PkgPath       string   `json:"pkgPath,omitempty"`
+	MsiPath       string   `json:"msiPath,omitempty"`
+	ExePath       string   `json:"exePath"`
+	LogPath       string   `json:"logPath,omitempty"`
+	ResultPath    string   `json:"resultPath,omitempty"`
+	EndpointPath  string   `json:"endpointPath,omitempty"`
+	RelaunchArgs  []string `json:"relaunchArgs,omitempty"`
+	KeepSource    bool     `json:"keepSource,omitempty"`
+}
+
+// UpdateApplyResult is written to `updates/last-apply-result.json` by the native updater
+// so the relaunched HacBox Desktop can immediately surface any rollback/error to the user.
+type UpdateApplyResult struct {
+	OK            bool   `json:"ok"`
+	TargetVersion string `json:"targetVersion,omitempty"`
+	Error         string `json:"error,omitempty"`
+	TimestampMs   int64  `json:"timestampMs"`
+	LogPath       string `json:"logPath,omitempty"`
 }
 
 // ExtractZip extracts a ZIP archive safely into destDir with Zip-Slip path guards.

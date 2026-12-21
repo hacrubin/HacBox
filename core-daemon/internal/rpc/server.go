@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -316,6 +317,7 @@ type Server struct {
 	activeWinBridgeEntries   []model.PerAppEntry
 	activeSysProxy           bool
 	activeSysProxyTarget     string
+	activeSysProxyBypass     []string
 	connectedSinceMs         int64
 	tunActive                bool
 	lastError                string
@@ -1975,6 +1977,38 @@ func (s *Server) startCoreLocked() error {
 	return s.startCoreWithOptionsLocked(nil, startCoreOptions{allowControllerFallback: true})
 }
 
+// canPreserveSysProxyOnReloadLocked returns true when the live core already holds the exact same
+// system proxy endpoint and bypass list as the target reload settings. Skipping disable+enable
+// across hot reloads prevents Windows from repeatedly broadcasting proxy-change notifications and
+// disrupting active browser sockets.
+func (s *Server) canPreserveSysProxyOnReloadLocked(srcStore *store.Store, settings model.AppSettings) bool {
+	if s.state != model.StateRunning || !s.activeSysProxy || !settings.SystemProxyEnabled || settings.MixedPort <= 0 {
+		return false
+	}
+	target := fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
+	if s.activeSysProxyTarget != target {
+		return false
+	}
+	if srcStore == nil {
+		srcStore = s.store
+	}
+	return slices.Equal(s.activeSysProxyBypass, s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings))
+}
+
+func (s *Server) clearPreservedSysProxyOnStartFailureLocked(preserved bool) {
+	if !preserved {
+		return
+	}
+	if s.manageSysProxyInCore() && s.activeSysProxy {
+		if err := s.sysProxyOps().disable(s.userSID); err != nil {
+			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
+		}
+	}
+	s.activeSysProxy = false
+	s.activeSysProxyTarget = ""
+	s.activeSysProxyBypass = nil
+}
+
 func runtimeProfiles(source *store.Store, built *config.RuntimeBuildOutput, activeID int64, clashEnabled bool) controller.RuntimeProfiles {
 	var result controller.RuntimeProfiles
 	if !built.MultiGroupMode {
@@ -2023,6 +2057,9 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		if err := s.sysProxyOps().disable(s.userSID); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
 		}
+		s.activeSysProxy = false
+		s.activeSysProxyTarget = ""
+		s.activeSysProxyBypass = nil
 	}
 	s.tunActive = false
 
@@ -2050,6 +2087,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 			}
 		}
 		if !hasProf {
+			s.clearPreservedSysProxyOnStartFailureLocked(opts.preserveSystemProxy)
 			s.state = model.StateStopped
 			s.lastError = "No proxy node selected. Please import a subscription or add a node first."
 			s.broadcastStatus(s.commitStatusLocked())
@@ -2060,6 +2098,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	useWinBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
 
 	if (settings.TunEnabled || (useWinBridge && runtime.GOOS == "windows")) && !elevate.IsElevated() {
+		s.clearPreservedSysProxyOnStartFailureLocked(opts.preserveSystemProxy)
 		s.state = model.StateStopped
 		if runtime.GOOS == "windows" {
 			s.lastError = "Requires HacBoxCoreService (Administrator). Click 'Enable Service Mode' first."
@@ -2102,6 +2141,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 	if !isDirect && built == nil && settings.PolicyGroupsEnabled && len(srcStore.Profiles()) > 0 {
 		if err := s.repairDanglingSelectorsForGroup(srcStore, s.activeRoutingGroupIDFromStore(srcStore, settings), nil, true); err != nil {
+			s.clearPreservedSysProxyOnStartFailureLocked(opts.preserveSystemProxy)
 			s.state = model.StateStopped
 			s.lastError = err.Error()
 			s.broadcastStatus(s.commitStatusLocked())
@@ -2121,6 +2161,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		var err error
 		built, err = s.buildRuntimeFromStore(srcStore, activeID, coreSettings, settings.OverrideJson)
 		if err != nil {
+			s.clearPreservedSysProxyOnStartFailureLocked(opts.preserveSystemProxy)
 			s.state = model.StateStopped
 			s.lastError = err.Error()
 			s.broadcastStatus(s.commitStatusLocked())
@@ -2191,6 +2232,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 	if startErr != nil {
 		err := tagControllerBindError(startErr, effectiveController)
+		s.clearPreservedSysProxyOnStartFailureLocked(opts.preserveSystemProxy)
 		s.state = model.StateStopped
 		s.activeController = controller.Settings{}
 		s.activeNativeDashReady = false
@@ -2230,6 +2272,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		})
 		if err != nil {
 			_ = s.engine.Stop()
+			s.clearPreservedSysProxyOnStartFailureLocked(opts.preserveSystemProxy)
 			s.state = model.StateStopped
 			s.lastError = err.Error()
 			s.winBridgeFailed = true
@@ -2240,16 +2283,21 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		}
 	}
 
+	var effectiveBypass []string
 	s.activeSysProxy = settings.SystemProxyEnabled
 	if settings.SystemProxyEnabled && settings.MixedPort > 0 {
 		s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
+		effectiveBypass = s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings)
+		s.activeSysProxyBypass = slices.Clone(effectiveBypass)
 	} else {
 		s.activeSysProxyTarget = ""
+		s.activeSysProxyBypass = nil
 	}
 	if settings.SystemProxyEnabled && !opts.preserveSystemProxy && s.manageSysProxyInCore() {
-		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings), s.userSID); err != nil {
+		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, effectiveBypass, s.userSID); err != nil {
 			s.activeSysProxy = false
 			s.activeSysProxyTarget = ""
+			s.activeSysProxyBypass = nil
 			warning := "system proxy enable warning: " + err.Error()
 			s.engine.LogHub().AppendSystem(3, warning)
 			controllerWarning = strings.TrimSpace(controllerWarning + "\n" + warning)
@@ -2334,6 +2382,7 @@ func (s *Server) stopCore() error {
 	if s.state == model.StateStopped {
 		s.activeSysProxy = false
 		s.activeSysProxyTarget = ""
+		s.activeSysProxyBypass = nil
 		var err error
 		if s.manageSysProxyInCore() {
 			err = s.sysProxyOps().disable(s.userSID)
@@ -2362,6 +2411,7 @@ func (s *Server) stopCore() error {
 	s.activeWinBridge = false
 	s.activeSysProxy = false
 	s.activeSysProxyTarget = ""
+	s.activeSysProxyBypass = nil
 	s.connectedSinceMs = 0
 	s.broadcastStatus(s.commitStatusLocked())
 	return err
@@ -2374,7 +2424,11 @@ func (s *Server) reloadCoreIfRunning() error {
 		return nil
 	}
 	s.resetRecoveryCycleLocked()
-	return s.startCoreLocked()
+	settings := s.store.Settings()
+	return s.startCoreWithOptionsLocked(nil, startCoreOptions{
+		allowControllerFallback: true,
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(s.store, settings),
+	})
 }
 
 // applyStagedRuntimeMutation runs mutate on an isolated Store clone, pre-validates the
@@ -2461,12 +2515,49 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 			return err
 		}
 
+		// Skip tearing down and restarting the live core when the staged mutation produces the
+		// exact same effective sing-box runtime config, controller, bridge, and sysproxy state
+		// (e.g. editing a disabled rule or a rule in an inactive routing profile).
+		stagedSettings := staged.Settings()
+		stagedDirect := strings.EqualFold(stagedSettings.OutboundMode, "DIRECT")
+		stagedActiveID := int64(-1)
+		if !stagedDirect {
+			if prof, ok := staged.GetProfile(stagedSettings.SelectedProfileId); ok {
+				stagedActiveID = prof.ID
+			} else if all := staged.Profiles(); len(all) > 0 {
+				stagedActiveID = all[0].ID
+			}
+		}
+		stagedUseWinBridge := winbridge.Supported() && stagedSettings.WinBridgeEnabled && !stagedSettings.TunEnabled && !stagedDirect
+		stagedSysProxySame := stagedSettings.SystemProxyEnabled == s.activeSysProxy &&
+			(!stagedSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(staged, stagedSettings))
+		if s.activeConfigJSON != "" &&
+			built.ConfigJSON == s.activeConfigJSON &&
+			reflect.DeepEqual(runtimeProfiles(staged, built, stagedActiveID, stagedSettings.ExternalController.Enabled), s.activeProfiles) &&
+			stagedSettings.ExternalController == s.activeController &&
+			stagedUseWinBridge == s.activeWinBridge &&
+			!stagedUseWinBridge &&
+			stagedSysProxySame {
+			if err := commit(); err != nil {
+				if errors.Is(err, store.ErrStagedRevisionConflict) && attempt < 2 {
+					continue
+				}
+				return err
+			}
+			s.engine.SetPrimaryTag(built.PrimaryTag)
+			if len(built.DesiredSelections) > 0 {
+				s.engine.ApplySelections(built.DesiredSelections)
+			}
+			return nil
+		}
+
 		// Start the candidate core from staged BEFORE committing to s.store so any late start
 		// failure (e.g. OS port conflict) never requires full-store rollback and never discards
 		// concurrent commits or traffic settled from the previous core.
 		s.resetRecoveryCycleLocked()
 		if startErr := s.startCoreWithOptionsLocked(built, startCoreOptions{
 			allowControllerFallback: true,
+			preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(staged, stagedSettings),
 			sourceStore:             staged,
 			builtPathsSeq:           builtPathsSeq,
 			hasBuiltPathsSeq:        true,
@@ -2514,8 +2605,10 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 				freshBuilt.PrimaryTag != built.PrimaryTag ||
 				!reflect.DeepEqual(freshBuilt.DesiredSelections, built.DesiredSelections) {
 				s.resetRecoveryCycleLocked()
+				freshSettings := freshStaged.Settings()
 				if startErr := s.startCoreWithOptionsLocked(freshBuilt, startCoreOptions{
 					allowControllerFallback: true,
+					preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(freshStaged, freshSettings),
 					sourceStore:             freshStaged,
 					builtPathsSeq:           freshPathsSeq,
 					hasBuiltPathsSeq:        true,
@@ -2591,7 +2684,10 @@ func (s *Server) validateAndReloadWithRollback(reason string, rollback func() er
 		return fmt.Errorf("%s validation failed: %w", reason, err)
 	}
 	s.resetRecoveryCycleLocked()
-	if startErr := s.startCoreLocked(); startErr != nil {
+	if startErr := s.startCoreWithOptionsLocked(built, startCoreOptions{
+		allowControllerFallback: true,
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(s.store, settings),
+	}); startErr != nil {
 		var rbErr error
 		if rollback != nil {
 			rbErr = rollback()
@@ -2614,6 +2710,72 @@ func (s *Server) validateAndReloadWithRollback(reason string, rollback func() er
 
 func (s *Server) validateAndReloadAfterRuleSetChange(rollback func() error) error {
 	return s.validateAndReloadWithRollback("rule-set update", rollback)
+}
+
+func ruleSetBackupBytesChanged(before, after engine.RuleSetFileBackup) bool {
+	if before.HasSrs != after.HasSrs || !bytes.Equal(before.SrsData, after.SrsData) {
+		return true
+	}
+	if before.HasJson != after.HasJson || !bytes.Equal(before.JsonData, after.JsonData) {
+		return true
+	}
+	return false
+}
+
+// isAnyRuleSetReferencedInActiveCore returns true when the running core's active sing-box config
+// (or any enabled rule in the active routing profile) actually references at least one tag in `tags`.
+func (s *Server) isAnyRuleSetReferencedInActiveCore(tags []string) bool {
+	if len(tags) == 0 {
+		return false
+	}
+	s.opMu.Lock()
+	running := s.state == model.StateRunning
+	activeCfg := s.activeConfigJSON
+	s.opMu.Unlock()
+	if !running {
+		return false
+	}
+	want := make(map[string]struct{}, len(tags))
+	for _, t := range tags {
+		norm := strings.ToLower(strings.TrimSpace(t))
+		if norm != "" {
+			want[norm] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return false
+	}
+	if activeCfg != "" {
+		lowerCfg := strings.ToLower(activeCfg)
+		for tag := range want {
+			if strings.Contains(lowerCfg, `"`+tag+`"`) {
+				return true
+			}
+		}
+	}
+	settings := s.store.Settings()
+	activeProfileID := strings.TrimSpace(settings.ActiveRoutingProfileID)
+	if activeProfileID == "" {
+		activeProfileID = model.DefaultRoutingProfileID
+	}
+	for _, r := range s.store.Rules() {
+		if !r.Enabled {
+			continue
+		}
+		rp := strings.TrimSpace(r.ProfileID)
+		if rp == "" {
+			rp = model.DefaultRoutingProfileID
+		}
+		if rp != activeProfileID {
+			continue
+		}
+		for _, tok := range config.SplitTokens(r.RuleSets) {
+			if _, ok := want[strings.ToLower(strings.TrimSpace(tok))]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) findRulesReferencingRuleSet(tag string) []string {
@@ -2912,6 +3074,7 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 	s.resetRecoveryCycleLocked()
 	startErr := s.startCoreWithOptionsLocked(nil, startCoreOptions{
 		allowControllerFallback: false,
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(s.store, next),
 		keepClashDegraded:       keepClashDegraded,
 		keepNativeDegraded:      keepNativeDegraded,
 		preservedWarning:        preservedWarning,
@@ -3046,7 +3209,10 @@ func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
 	if err := s.engine.CheckConfigWithController(built.ConfigJSON, settings.ExternalController); err != nil {
 		return false, fmt.Errorf("updated config validation failed: %w", err)
 	}
-	if err := s.startCoreLocked(); err != nil {
+	if err := s.startCoreWithOptionsLocked(built, startCoreOptions{
+		allowControllerFallback: true,
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(s.store, settings),
+	}); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -3086,6 +3252,7 @@ func (s *Server) applyPolicyTemplate(language string) error {
 	s.resetRecoveryCycleLocked()
 	err = s.startCoreWithOptionsLocked(built, startCoreOptions{
 		allowControllerFallback: true,
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(view, candidate),
 		sourceStore:             view,
 		builtPathsSeq:           builtPathsSeq,
 		hasBuiltPathsSeq:        true,
@@ -3438,8 +3605,10 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 				s.activeSysProxy = updated.SystemProxyEnabled
 				if updated.SystemProxyEnabled && updated.MixedPort > 0 {
 					s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", updated.MixedPort)
+					s.activeSysProxyBypass = slices.Clone(s.effectiveSysProxyBypassDomains(updated))
 				} else {
 					s.activeSysProxyTarget = ""
+					s.activeSysProxyBypass = nil
 				}
 			}
 			st := s.commitStatusLocked()
@@ -4139,6 +4308,27 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		}
 		return s.stateSnapshot(), nil
 
+	case "rule/swapOrder":
+		var p struct {
+			RuleA model.RoutingRule `json:"ruleA"`
+			RuleB model.RoutingRule `json:"ruleB"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := s.applyStagedRuntimeMutation("routing rule reorder", func(staged *store.Store) (bool, error) {
+			if _, err := staged.SaveRule(p.RuleA); err != nil {
+				return false, err
+			}
+			if _, err := staged.SaveRule(p.RuleB); err != nil {
+				return false, err
+			}
+			return true, nil
+		}); err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+
 	case "rule/delete":
 		var p struct {
 			RuleID int64 `json:"ruleId"`
@@ -4305,8 +4495,10 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			}
 			return nil
 		}
-		if err := s.validateAndReloadAfterRuleSetChange(rollback); err != nil {
-			return nil, err
+		if s.isAnyRuleSetReferencedInActiveCore([]string{tag}) {
+			if err := s.validateAndReloadAfterRuleSetChange(rollback); err != nil {
+				return nil, err
+			}
 		}
 		return saved, nil
 
@@ -4375,8 +4567,12 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			}
 			return nil
 		}
-		if err := s.validateAndReloadAfterRuleSetChange(rollback); err != nil {
-			return nil, err
+		afterBackup := s.rules.BackupLocalFiles(tag)
+		changed := afterBackup.Err() != nil || ruleSetBackupBytesChanged(prevBackup, afterBackup)
+		if changed && s.isAnyRuleSetReferencedInActiveCore([]string{tag}) {
+			if err := s.validateAndReloadAfterRuleSetChange(rollback); err != nil {
+				return nil, err
+			}
 		}
 		return updated, nil
 
@@ -4430,8 +4626,10 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			}
 			return nil
 		}
-		if err := s.validateAndReloadAfterRuleSetChange(rollback); err != nil {
-			return nil, err
+		if s.isAnyRuleSetReferencedInActiveCore([]string{tag}) {
+			if err := s.validateAndReloadAfterRuleSetChange(rollback); err != nil {
+				return nil, err
+			}
 		}
 		return map[string]any{"deleted": tag}, nil
 
@@ -4495,10 +4693,21 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			}
 			return nil, fmt.Errorf("save rule-set metadata failed: %s", strings.Join(metaErrs, "; "))
 		}
-		if reloadErr := s.validateAndReloadAfterRuleSetChange(rollbackAll); reloadErr != nil {
-			return nil, reloadErr
+		var changedTags []string
+		for _, bk := range backups {
+			after := s.rules.BackupLocalFiles(bk.Tag)
+			if after.Err() != nil || ruleSetBackupBytesChanged(bk, after) {
+				changedTags = append(changedTags, bk.Tag)
+			}
 		}
-		return map[string]any{"updated": count}, nil
+		reloaded := false
+		if len(changedTags) > 0 && s.isAnyRuleSetReferencedInActiveCore(changedTags) {
+			if reloadErr := s.validateAndReloadAfterRuleSetChange(rollbackAll); reloadErr != nil {
+				return nil, reloadErr
+			}
+			reloaded = true
+		}
+		return map[string]any{"updated": count, "changed": len(changedTags), "reloaded": reloaded}, nil
 
 	case "urltest/batch":
 		var p struct {
@@ -4935,10 +5144,22 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		return s.handleSyncInspect()
 
 	case "sync/push":
-		return s.handleSyncPush()
+		var p struct {
+			Modules []string `json:"modules"`
+		}
+		if len(rawParams) > 0 {
+			_ = json.Unmarshal(rawParams, &p)
+		}
+		return s.handleSyncPush(p.Modules)
 
 	case "sync/pull":
-		return s.handleSyncPull()
+		var p struct {
+			Modules []string `json:"modules"`
+		}
+		if len(rawParams) > 0 {
+			_ = json.Unmarshal(rawParams, &p)
+		}
+		return s.handleSyncPull(p.Modules)
 
 	default:
 		return nil, fmt.Errorf("unknown RPC method: %s", method)
@@ -4970,8 +5191,21 @@ func (s *Server) handleSyncTest() (any, error) {
 	}, nil
 }
 
+func (s *Server) currentSyncStateFromStore(st *store.Store) cloudsync.SyncState {
+	return cloudsync.SyncState{
+		Settings:        st.Settings(),
+		Groups:          st.Groups(),
+		Profiles:        st.Profiles(),
+		Rules:           st.Rules(),
+		RoutingProfiles: st.RoutingProfiles(),
+		PolicyGroups:    st.PolicyGroups(),
+		CustomRuleSets:  st.CustomRuleSets(),
+	}
+}
+
 func (s *Server) handleSyncInspect() (any, error) {
-	st := s.store.Settings()
+	local := s.currentSyncStateFromStore(s.store)
+	st := local.Settings
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	raw, err := cloudsync.DownloadRaw(ctx, &st, s.activeProxyDialer())
@@ -4981,41 +5215,40 @@ func (s *Server) handleSyncInspect() (any, error) {
 		}
 		return nil, err
 	}
-	return cloudsync.ParseRemoteMeta(raw)
+	return cloudsync.DefaultEngine().InspectWithLocal(raw, st.SyncEncryptionPassword, local, runtime.GOOS)
 }
 
-func (s *Server) handleSyncPush() (any, error) {
-	st := s.store.Settings()
+func (s *Server) handleSyncPush(requestedModules []string) (any, error) {
+	local := s.currentSyncStateFromStore(s.store)
+	st := local.Settings
+	modules := requestedModules
+	if len(modules) == 0 {
+		modules = st.SyncModules
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
-	// Preserve existing other-platform snapshots (e.g. Android per-app packages).
+	// Read existing remote document to preserve unselected modules, other-platform snapshots
+	// (e.g. Android per-app packages), and any unknown future v3+ modules.
 	// Only treat REMOTE_NOT_FOUND as an empty first-time remote; fail closed on network/auth/decrypt errors.
-	var existingSnapshots map[string]json.RawMessage
+	var prevPayload *cloudsync.SyncPayload
 	prevRaw, dlErr := cloudsync.DownloadRaw(ctx, &st, s.activeProxyDialer())
 	if dlErr != nil {
 		if !errors.Is(dlErr, cloudsync.ErrRemoteNotFound) {
 			return nil, fmt.Errorf("read existing remote snapshot before push: %w", dlErr)
 		}
 	} else {
-		prevPayload, decErr := cloudsync.DecodeEnvelope(prevRaw, st.SyncEncryptionPassword)
+		dec, decErr := cloudsync.DecodeEnvelope(prevRaw, st.SyncEncryptionPassword)
 		if decErr != nil {
 			return nil, fmt.Errorf("decode existing remote snapshot before push: %w", decErr)
 		}
-		if prevPayload != nil {
-			existingSnapshots = prevPayload.PlatformSnapshots
-		}
+		prevPayload = dec
 	}
 
-	payload := cloudsync.BuildPayload(
-		st,
-		s.store.Groups(),
-		s.store.Profiles(),
-		s.store.Rules(),
-		existingSnapshots,
-		s.store.PolicyGroups(),
-	)
-	payload.RoutingProfiles = s.store.RoutingProfiles()
+	payload, appliedModules, err := cloudsync.DefaultEngine().ComposePushPayload(local, prevPayload, modules, runtime.GOOS)
+	if err != nil {
+		return nil, err
+	}
 	encoded, err := cloudsync.EncodeEnvelope(payload, st.SyncEncryptionPassword)
 	if err != nil {
 		return nil, err
@@ -5028,6 +5261,9 @@ func (s *Server) handleSyncPush() (any, error) {
 		cur.SyncProvider = cloudsync.ProviderWebDAV
 		cur.SyncLastAtMs = payload.UpdatedAtMs
 		cur.SyncLastDevice = payload.DeviceName
+		if len(requestedModules) > 0 {
+			cur.SyncModules = appliedModules
+		}
 	}); err != nil {
 		return nil, err
 	}
@@ -5039,13 +5275,18 @@ func (s *Server) handleSyncPush() (any, error) {
 		"groupCount":   len(payload.Groups),
 		"profileCount": len(payload.Profiles),
 		"ruleCount":    len(payload.Rules),
+		"modules":      appliedModules,
 		"encrypted":    strings.TrimSpace(st.SyncEncryptionPassword) != "",
 		"state":        snap,
 	}, nil
 }
 
-func (s *Server) handleSyncPull() (any, error) {
+func (s *Server) handleSyncPull(requestedModules []string) (any, error) {
 	st := s.store.Settings()
+	modules := requestedModules
+	if len(modules) == 0 {
+		modules = st.SyncModules
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 	raw, err := cloudsync.DownloadRaw(ctx, &st, s.activeProxyDialer())
@@ -5056,9 +5297,23 @@ func (s *Server) handleSyncPull() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var appliedModules []string
 	if err := s.applyStagedRuntimeMutation("cloud sync pull", func(staged *store.Store) (bool, error) {
-		mergedSettings := cloudsync.MergePayloadIntoSettings(staged.Settings(), payload)
-		if err := staged.ReplaceSyncedDataWithRoutingProfiles(mergedSettings, payload.Groups, payload.Profiles, payload.Rules, payload.PolicyGroups, payload.RoutingProfiles); err != nil {
+		localStaged := s.currentSyncStateFromStore(staged)
+		merged, applied, applyErr := cloudsync.DefaultEngine().ApplyPullPayload(localStaged, payload, modules, runtime.GOOS)
+		if applyErr != nil {
+			return false, applyErr
+		}
+		appliedModules = applied
+		if err := staged.ReplaceSyncedState(
+			merged.Settings,
+			merged.Groups,
+			merged.Profiles,
+			merged.Rules,
+			merged.PolicyGroups,
+			merged.RoutingProfiles,
+			merged.CustomRuleSets,
+		); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -5075,6 +5330,7 @@ func (s *Server) handleSyncPull() (any, error) {
 		"groupCount":   len(payload.Groups),
 		"profileCount": len(payload.Profiles),
 		"ruleCount":    len(payload.Rules),
+		"modules":      appliedModules,
 		"state":        snap,
 	}, nil
 }
@@ -5914,6 +6170,7 @@ func (s *Server) stopRunningCoreOnlyLocked() {
 	s.activeWinBridgeEntries = nil
 	s.activeSysProxy = false
 	s.activeSysProxyTarget = ""
+	s.activeSysProxyBypass = nil
 	s.activeProfileID = -1
 	s.activeProfile = ""
 	s.activeConfigJSON = ""

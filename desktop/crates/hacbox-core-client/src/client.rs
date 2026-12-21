@@ -1423,6 +1423,18 @@ impl CoreClient {
         self.call_state_snapshot(rpc_method::RULE_SAVE, serde_json::to_value(rule)?, None)
     }
 
+    pub fn rule_swap_order(
+        self: &Arc<Self>,
+        rule_a: &RoutingRule,
+        rule_b: &RoutingRule,
+    ) -> CoreResult<StateSnapshot> {
+        self.call_state_snapshot(
+            rpc_method::RULE_SWAP_ORDER,
+            json!({ "ruleA": rule_a, "ruleB": rule_b }),
+            None,
+        )
+    }
+
     pub fn rule_delete(self: &Arc<Self>, rule_id: i64) -> CoreResult<StateSnapshot> {
         self.call_state_snapshot(rpc_method::RULE_DELETE, json!({ "ruleId": rule_id }), None)
     }
@@ -1690,12 +1702,20 @@ impl CoreClient {
         self.call(rpc_method::SYNC_INSPECT, json!({}), None)
     }
 
-    pub fn sync_push(self: &Arc<Self>) -> CoreResult<Value> {
-        self.call_raw(rpc_method::SYNC_PUSH, json!({}), None)
+    pub fn sync_push(self: &Arc<Self>, modules: Option<&[String]>) -> CoreResult<Value> {
+        let params = match modules {
+            Some(list) if !list.is_empty() => json!({ "modules": list }),
+            _ => json!({}),
+        };
+        self.call_raw(rpc_method::SYNC_PUSH, params, None)
     }
 
-    pub fn sync_pull(self: &Arc<Self>) -> CoreResult<Value> {
-        self.call_raw(rpc_method::SYNC_PULL, json!({}), None)
+    pub fn sync_pull(self: &Arc<Self>, modules: Option<&[String]>) -> CoreResult<Value> {
+        let params = match modules {
+            Some(list) if !list.is_empty() => json!({ "modules": list }),
+            _ => json!({}),
+        };
+        self.call_raw(rpc_method::SYNC_PULL, params, None)
     }
 
     pub fn core_probe_status(self: &Arc<Self>, token: &str) -> CoreResult<CoreStatus> {

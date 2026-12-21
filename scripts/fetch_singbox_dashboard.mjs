@@ -182,6 +182,79 @@ function lowerMediaRangesInDir(rootDir) {
   return loweredTotal
 }
 
+const DESKTOP_DASHBOARD_DEST = resolve(repoRoot, 'desktop', 'resources', 'sb-dashboard')
+const HACBOX_HANDOFF_SNIPPET = `    <script>
+      // HacBox one-time loopback handoff: exchanges a single-use nonce for API root + secret
+      // via a short-lived CORS-locked loopback listener (zero secret in URL or history).
+      (function () {
+        try {
+          if (window.location.hostname !== "127.0.0.1" && window.location.hostname !== "localhost") return;
+          var raw = "";
+          try {
+            var sp = new URLSearchParams(window.location.search || "");
+            if (sp.has("hacbox_handoff")) {
+              raw = sp.get("hacbox_handoff") || "";
+              sp.delete("hacbox_handoff");
+              var qs = sp.toString();
+              history.replaceState(null, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
+            }
+          } catch (e) {}
+          if (!raw) {
+            var h = window.location.hash || "";
+            if (h.indexOf("#hacbox-handoff=") === 0) {
+              raw = h.slice("#hacbox-handoff=".length);
+              try { history.replaceState(null, "", window.location.pathname + window.location.search); } catch (e) {}
+            }
+          }
+          var m = /^(\\d{1,5}):([0-9a-f]{32,128})$/i.exec(raw);
+          if (!m) return;
+          var port = Number(m[1]), nonce = m[2];
+          if (!(port >= 1024 && port <= 65535)) return;
+          fetch("http://127.0.0.1:" + port + "/bootstrap?nonce=" + encodeURIComponent(nonce), {
+            method: "GET", mode: "cors", cache: "no-store", credentials: "omit"
+          }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+            if (!d || typeof d.url !== "string" || !d.url) return;
+            var KEY = "sing-box-dashboard.servers", ID = "hacbox", st = null;
+            try { st = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
+            if (!st || typeof st !== "object" || Array.isArray(st)) st = {};
+            var list = Array.isArray(st.servers) ? st.servers : [], entry = null;
+            for (var i = 0; i < list.length; i++) { if (list[i] && list[i].id === ID) { entry = list[i]; break; } }
+            if (!entry) list.push({ id: ID, name: "HacBox", url: d.url, secret: d.secret || "" });
+            else { entry.name = "HacBox"; entry.url = d.url; entry.secret = d.secret || ""; }
+            st.servers = list; st.activeId = ID;
+            localStorage.setItem(KEY, JSON.stringify(st));
+            if (d.theme === "dark" || d.theme === "light") localStorage.setItem("sing-box-dashboard.theme", d.theme);
+            else if (d.theme === "system") localStorage.removeItem("sing-box-dashboard.theme");
+            if (d.lang === "zh-Hans" || d.lang === "zh-Hant" || d.lang === "en") localStorage.setItem("sing-box-dashboard.language", d.lang);
+            else if (d.lang === "system") localStorage.removeItem("sing-box-dashboard.language");
+            window.location.reload();
+          }).catch(function () {});
+        } catch (e) {}
+      })();
+    </script>\n`
+
+function patchDesktopDashboardHandoff(destDir) {
+  const indexPath = join(destDir, 'index.html')
+  const html = readFileSync(indexPath, 'utf8')
+  if (!html.includes('hacbox_handoff')) {
+    const marker = '    <script>'
+    const idx = html.indexOf(marker)
+    if (idx !== -1) {
+      writeFileSync(indexPath, html.slice(0, idx) + HACBOX_HANDOFF_SNIPPET + html.slice(idx), 'utf8')
+    }
+  }
+  writeFileSync(
+    join(destDir, 'registerSW.js'),
+    "if ('serviceWorker' in navigator) { window.addEventListener('load', function () { var h = window.location.hostname; if (h === '127.0.0.1' || h === 'localhost') { navigator.serviceWorker.getRegistrations().then(function (regs) { regs.forEach(function (r) { r.unregister(); }); }).catch(function () {}); return; } navigator.serviceWorker.register('./sw.js', { scope: './' }); }); }\n",
+    'utf8'
+  )
+  writeFileSync(
+    join(destDir, 'sw.js'),
+    "self.addEventListener('install', function () { self.skipWaiting(); });\nself.addEventListener('activate', function (event) { event.waitUntil((async function () { try { var keys = await caches.keys(); await Promise.all(keys.map(function (k) { return caches.delete(k); })); } catch (e) {} var clients = []; try { clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }); } catch (e) {} try { await self.registration.unregister(); } catch (e) {} for (var i = 0; i < clients.length; i++) { try { var c = clients[i]; if (c && c.url && (c.url.indexOf('hacbox_handoff=') !== -1 || c.url.indexOf('#hacbox-handoff=') !== -1)) c.navigate(c.url); } catch (e) {} } })()); });\n",
+    'utf8'
+  )
+}
+
 function sanitizeDashboardDir(rootDir) {
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -316,6 +389,9 @@ async function main() {
       rmSync(dest, { recursive: true, force: true })
       mkdirSync(dest, { recursive: true })
       cpSync(stage, dest, { recursive: true })
+      if (normalizePathKey(dest) === normalizePathKey(DESKTOP_DASHBOARD_DEST)) {
+        patchDesktopDashboardHandoff(dest)
+      }
       console.log(`[fetch-dashboard] Installed -> ${dest}`)
     }
   } finally {

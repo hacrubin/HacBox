@@ -1,3 +1,4 @@
+pub mod data_dir;
 pub mod linux;
 pub mod macos;
 pub mod target;
@@ -8,6 +9,10 @@ pub mod win32;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use data_dir::{
+    DATA_DIR_POINTER_FILE, default_os_data_dir, migrate_data_dir_contents, path_is_within,
+    paths_equal, read_custom_data_dir, validate_custom_data_dir, write_custom_data_dir,
+};
 pub use target::{CpuArch, DesktopTarget, PlatformKind, classify_desktop_asset_key};
 pub use traits::{
     AppPaths, AutostartHost, PlatformError, PlatformResult, PlatformServices, PrivilegeUiHost,

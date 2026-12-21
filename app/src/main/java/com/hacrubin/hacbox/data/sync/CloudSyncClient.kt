@@ -64,40 +64,64 @@ object CloudSyncTransport {
         return this
     }
 
-    fun webDavTest(client: OkHttpClient, cfg: WebDavConfig) {
-        val (baseUrl, _) = webDavUrls(cfg)
+    private fun parentCollectionUrl(rawUrl: String): String? {
+        val trimmed = rawUrl.trimEnd('/')
+        val schemeIdx = trimmed.indexOf("://")
+        if (schemeIdx < 0) return null
+        val pathStart = trimmed.indexOf('/', schemeIdx + 3)
+        if (pathStart < 0) return null
+        val lastSlash = trimmed.lastIndexOf('/')
+        if (lastSlash <= pathStart) return null
+        return trimmed.substring(0, lastSlash)
+    }
+
+    private fun doPropfind(client: OkHttpClient, cfg: WebDavConfig, targetUrl: String): Int {
         val req = Request.Builder()
-            .url("$baseUrl/")
+            .url(targetUrl)
             .method("PROPFIND", propfindBodyXml.toRequestBody(mediaTypeXml))
             .header("Depth", "0")
             .applyWebDavAuth(cfg)
             .build()
-        client.newCall(req).execute().use { resp ->
-            when {
-                resp.code == 401 || resp.code == 403 ->
-                    throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP ${resp.code})")
-                resp.code == 404 -> {
-                    val mkReq = Request.Builder()
-                        .url("$baseUrl/")
-                        .method("MKCOL", null)
-                        .applyWebDavAuth(cfg)
-                        .build()
-                    client.newCall(mkReq).execute().use { mkResp ->
-                        if (mkResp.code in 200..299 || mkResp.code == 405) return
-                        throw CloudSyncException(
-                            CloudSyncErrorCode.NETWORK_ERROR,
-                            "WebDAV directory not found and MKCOL failed (HTTP ${mkResp.code})",
-                        )
-                    }
-                }
-                resp.code in 200..299 || resp.code == 207 -> return
-                else -> throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV server returned HTTP ${resp.code}")
+        return client.newCall(req).execute().use { it.code }
+    }
+
+    private fun ensureWebDavDir(client: OkHttpClient, cfg: WebDavConfig, dirUrl: String, depth: Int = 0) {
+        val mkReq = Request.Builder()
+            .url("${dirUrl.trimEnd('/')}/")
+            .method("MKCOL", null)
+            .applyWebDavAuth(cfg)
+            .build()
+        val code = client.newCall(mkReq).execute().use { it.code }
+        when {
+            code in 200..299 || code == 405 || code == 301 || code == 302 -> return
+            code == 401 || code == 403 ->
+                throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP $code)")
+            code == 409 && depth < 8 -> {
+                val parent = parentCollectionUrl(dirUrl)
+                    ?: throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV MKCOL conflict (HTTP 409)")
+                ensureWebDavDir(client, cfg, parent, depth + 1)
+                val retryCode = client.newCall(mkReq).execute().use { it.code }
+                if (retryCode in 200..299 || retryCode == 405) return
+                throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV directory creation failed (HTTP $retryCode)")
             }
+            else -> throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV directory creation failed (HTTP $code)")
+        }
+    }
+
+    fun webDavTest(client: OkHttpClient, cfg: WebDavConfig) {
+        val (baseUrl, _) = webDavUrls(cfg)
+        val code = doPropfind(client, cfg, "$baseUrl/")
+        when {
+            code == 401 || code == 403 ->
+                throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP $code)")
+            code == 404 || code == 409 -> ensureWebDavDir(client, cfg, baseUrl)
+            code in 200..299 || code == 207 -> return
+            else -> throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV server returned HTTP $code")
         }
     }
 
     fun webDavDownload(client: OkHttpClient, cfg: WebDavConfig): ByteArray {
-        val (_, fileUrl) = webDavUrls(cfg)
+        val (baseUrl, fileUrl) = webDavUrls(cfg)
         val req = Request.Builder()
             .url(fileUrl)
             .get()
@@ -108,6 +132,25 @@ object CloudSyncTransport {
                 resp.code == 404 -> throw CloudSyncException(CloudSyncErrorCode.REMOTE_NOT_FOUND, "Cloud sync file not found")
                 resp.code == 401 || resp.code == 403 ->
                     throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP ${resp.code})")
+                resp.code == 409 -> {
+                    val parentCode = runCatching { doPropfind(client, cfg, "$baseUrl/") }.getOrNull()
+                    if (parentCode == 404 || parentCode == 409) {
+                        throw CloudSyncException(CloudSyncErrorCode.REMOTE_NOT_FOUND, "Cloud sync directory not created yet")
+                    }
+                    if (parentCode == 401 || parentCode == 403) {
+                        throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP $parentCode)")
+                    }
+                    if (parentCode != null && (parentCode in 200..299 || parentCode == 207)) {
+                        val fileProbe = runCatching { doPropfind(client, cfg, fileUrl) }.getOrNull()
+                        if (fileProbe == 404 || fileProbe == 409) {
+                            throw CloudSyncException(CloudSyncErrorCode.REMOTE_NOT_FOUND, "Cloud sync file not found")
+                        }
+                    }
+                    throw CloudSyncException(
+                        CloudSyncErrorCode.NETWORK_ERROR,
+                        "WebDAV download failed (HTTP 409): parent directory missing or invalid path",
+                    )
+                }
                 resp.code !in 200..299 ->
                     throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV download failed (HTTP ${resp.code})")
             }
@@ -117,33 +160,23 @@ object CloudSyncTransport {
 
     fun webDavUpload(client: OkHttpClient, cfg: WebDavConfig, data: ByteArray) {
         val (baseUrl, fileUrl) = webDavUrls(cfg)
-        val mkReq = Request.Builder()
-            .url("$baseUrl/")
-            .method("MKCOL", null)
-            .applyWebDavAuth(cfg)
-            .build()
-        runCatching {
-            client.newCall(mkReq).execute().use { mkResp ->
-                if (mkResp.code == 401 || mkResp.code == 403) {
-                    throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP ${mkResp.code})")
-                }
-            }
-        }.onFailure {
-            if (it is CloudSyncException) throw it
-        }
+        ensureWebDavDir(client, cfg, baseUrl)
 
         val putReq = Request.Builder()
             .url(fileUrl)
             .put(data.toRequestBody(mediaTypeJson))
             .applyWebDavAuth(cfg)
             .build()
-        client.newCall(putReq).execute().use { resp ->
-            when {
-                resp.code == 401 || resp.code == 403 ->
-                    throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP ${resp.code})")
-                resp.code !in 200..299 ->
-                    throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV upload failed (HTTP ${resp.code})")
-            }
+        var code = client.newCall(putReq).execute().use { it.code }
+        if (code == 409) {
+            ensureWebDavDir(client, cfg, baseUrl)
+            code = client.newCall(putReq).execute().use { it.code }
+        }
+        when {
+            code == 401 || code == 403 ->
+                throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP $code)")
+            code !in 200..299 ->
+                throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV upload failed (HTTP $code)")
         }
     }
 }
