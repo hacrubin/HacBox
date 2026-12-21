@@ -19,6 +19,7 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
+	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
 )
 
 const (
@@ -123,6 +124,7 @@ func Status(coreExecPath string) model.PrivilegeStatus {
 	elevated := IsElevated()
 	asService := IsRunningAsService()
 	installed, running := queryLinuxServiceState()
+	bridgeSupported := winbridge.KernelSupported()
 
 	st := model.PrivilegeStatus{
 		Platform:           "linux",
@@ -130,7 +132,8 @@ func Status(coreExecPath string) model.PrivilegeStatus {
 		ServiceInstalled:   installed,
 		ServiceRunning:     running,
 		TunReady:           elevated || asService,
-		WinBridgeAvailable: false,
+		WinBridgeSupported: &bridgeSupported,
+		WinBridgeAvailable: bridgeSupported && winbridge.Available(coreExecPath),
 		CoreExecutablePath: coreExecPath,
 	}
 
@@ -430,11 +433,13 @@ func renderSystemdUnit(binPath, dataDir, rulesetDir, userSID string) (string, er
 		"RestartSec=2s",
 		"RuntimeDirectory=hacbox",
 		"RuntimeDirectoryMode=0750",
-		"CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE",
+		"CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_BPF CAP_PERFMON",
 		"ProtectSystem=strict",
 		"ReadWritePaths=" + strings.Join(rwPaths, " "),
 		"PrivateTmp=yes",
 		"LimitNOFILE=65535",
+		// Older kernels charge BPF maps against the service's locked-memory limit.
+		"LimitMEMLOCK=64M",
 		"",
 		"[Install]",
 		"WantedBy=multi-user.target",

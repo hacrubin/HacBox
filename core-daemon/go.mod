@@ -3,6 +3,7 @@ module github.com/hacrubin/hacbox/core-daemon
 go 1.26.0
 
 require (
+	github.com/cilium/ebpf v0.16.0
 	github.com/coder/websocket v1.8.14
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/gofrs/uuid/v5 v5.5.1
@@ -18,6 +19,10 @@ require (
 )
 
 replace github.com/hacrubin/hacbox/core-shared => ../core-shared
+
+// Restls v0.1.9 reads the opposite direction's counters in debug arguments
+// during concurrent Read and Write. Keep the fix scoped to this version.
+replace github.com/metacubex/restls-client-go v0.1.9 => github.com/onesyue/restls-client-go v0.1.10-yueto.2
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect

@@ -1412,6 +1412,29 @@ impl Default for HacAppState {
 }
 
 impl HacAppState {
+    /// Keep the off switch reachable if a service update removes eBPF access.
+    pub(crate) fn bridge_supported(&self) -> bool {
+        match self.platform {
+            PlatformKind::Windows => true,
+            PlatformKind::Linux => {
+                self.privilege
+                    .win_bridge_supported
+                    .unwrap_or(self.privilege.service_installed)
+                    || self.privilege.win_bridge_available
+                    || self.settings.win_bridge_enabled
+            }
+            PlatformKind::MacOS => false,
+        }
+    }
+
+    /// An existing service can have TUN privileges but lack the BPF capabilities.
+    pub(crate) fn bridge_needs_service(&self) -> bool {
+        self.platform == PlatformKind::Linux
+            && self.bridge_supported()
+            && self.privilege.win_bridge_supported != Some(false)
+            && !self.privilege.win_bridge_available
+    }
+
     pub fn new(
         bus: CommandBus,
         launch: LaunchOptions,
@@ -2415,11 +2438,12 @@ impl HacAppState {
             }
             ActiveModal::Onboarding => {
                 self.modal_edits.onboarding_step = 0;
-                self.modal_edits.onboarding_preset = if self.platform == PlatformKind::Windows {
-                    OnboardingPreset::SysAndBridge
-                } else {
-                    OnboardingPreset::SysOnly
-                };
+                self.modal_edits.onboarding_preset =
+                    if self.bridge_supported() && !self.bridge_needs_service() {
+                        OnboardingPreset::SysAndBridge
+                    } else {
+                        OnboardingPreset::SysOnly
+                    };
             }
             ActiveModal::ModeGuide => {
                 self.modal_edits.mode_guide_tab = 0;

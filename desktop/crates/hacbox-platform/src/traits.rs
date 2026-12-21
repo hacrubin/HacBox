@@ -119,6 +119,7 @@ pub trait PrivilegeUiHost: Send + Sync {
     fn desktop_target(&self) -> DesktopTarget;
     fn service_display_name(&self) -> &'static str;
     fn elevation_mechanism(&self) -> &'static str;
+    /// Linux also needs the daemon’s runtime probe before exposing the switch.
     fn supports_win_bridge(&self) -> bool;
     fn supports_tun_service(&self) -> bool;
     fn requires_user_session_sysproxy(&self) -> bool;

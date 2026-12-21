@@ -1445,7 +1445,7 @@ func (s *Server) reconcileLateAppScanForGen(expectedRuntimeGen, targetSeq uint64
 
 	settings := s.store.Settings()
 	isDirect := strings.EqualFold(settings.OutboundMode, "DIRECT")
-	useWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
+	useWinBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
 
 	// 1. WinBridge transparent proxy: hot-swap matcher atomically when live; only fall back to
 	//    a rollback-protected restart if transitioning out of standby (0 prior entries).
@@ -1763,7 +1763,7 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 	}
 	winBridgeActive := s.isWinBridgeActive()
 	winBridgeStandby := s.isWinBridgeStandby()
-	wantWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !strings.EqualFold(settings.OutboundMode, "DIRECT")
+	wantWinBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !strings.EqualFold(settings.OutboundMode, "DIRECT")
 	winBridgeState := model.WinBridgeStateOff
 	winBridgeMsg := ""
 	if s.state == model.StateRunning && (wantWinBridge || s.activeWinBridge) {
@@ -2057,9 +2057,9 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		}
 	}
 
-	useWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
+	useWinBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
 
-	if (settings.TunEnabled || useWinBridge) && !elevate.IsElevated() {
+	if (settings.TunEnabled || (useWinBridge && runtime.GOOS == "windows")) && !elevate.IsElevated() {
 		s.state = model.StateStopped
 		if runtime.GOOS == "windows" {
 			s.lastError = "Requires HacBoxCoreService (Administrator). Click 'Enable Service Mode' first."
@@ -2091,7 +2091,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 
 	coreSettings := s.resolveTunPerAppWithInstalled(settings, coreInstalled)
 	if useWinBridge {
-		// WinDivert bridge handles per-app filtering in strict allowlist mode before forwarding to mixed-in;
+		// The native bridge handles per-app filtering in strict allowlist mode before forwarding to mixed-in;
 		// keep sing-box per-app rules off so loopback connections from hacbox-core.exe aren't double-filtered.
 		coreSettings.PerAppEnabled = false
 	}
@@ -2214,9 +2214,10 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 			activeBridgeEntries = s.resolveWinBridgeEntriesWithInstalled(settings, coreInstalled)
 		}
 		err := s.winBridge.Start(winbridge.Config{
+			OwnerSpec:    s.userSID,
 			CoreExecPath: s.execPath,
 			MixedPort:    settings.MixedPort,
-			ProxyDialer:  s.engine.ProxyDialer(),
+			ProxyDialer:  winbridge.MixedUDPDialer(settings.MixedPort),
 			BypassMode:   false, // Transparent Proxy is strictly Allowlist ("proxy selected apps only")
 			Entries:      activeBridgeEntries,
 			LogFunc:      s.logDiagnostic,
@@ -2233,6 +2234,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 			s.lastError = err.Error()
 			s.winBridgeFailed = true
 			s.winBridgeFailureMsg = err.Error()
+			s.logDiagnostic(2, "[winbridge] startup failed: "+err.Error())
 			s.broadcastStatus(s.commitStatusLocked())
 			return err
 		}
@@ -2409,7 +2411,7 @@ func (s *Server) buildAndCheckStagedRuntimeLocked(
 		}
 		activeID = prof.ID
 	}
-	useWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
+	useWinBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
 	var (
 		builtPathsSeq uint64
 		builtDegraded bool
@@ -2566,7 +2568,7 @@ func (s *Server) validateAndReloadWithRollback(reason string, rollback func() er
 		}
 		activeID = prof.ID
 	}
-	useWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
+	useWinBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
 	coreSettings := s.resolveTunPerApp(settings)
 	if useWinBridge {
 		coreSettings.PerAppEnabled = false
@@ -2944,7 +2946,7 @@ func (s *Server) buildCandidateFromStore(source *store.Store, settings model.App
 		}
 	}
 	eff := s.resolveTunPerApp(settings)
-	if runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect {
+	if winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect {
 		eff.PerAppEnabled = false
 	}
 	built, err := s.buildRuntimeFromStore(source, activeID, eff, overrideJson)
@@ -3007,7 +3009,7 @@ func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
 		}
 	}
 
-	useWinBridge := runtime.GOOS == "windows" && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
+	useWinBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
 	coreSettings := s.resolveTunPerApp(settings)
 	if useWinBridge {
 		coreSettings.PerAppEnabled = false
@@ -3229,7 +3231,7 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 				return nil, err
 			}
 		}
-		// Keep TUN and WinDivert non-TUN bridge mutually exclusive before validating candidate config.
+		// Keep TUN and the transparent bridge mutually exclusive before validating candidate config.
 		if !prev.WinBridgeEnabled && candidate.WinBridgeEnabled {
 			candidate.TunEnabled = false
 		} else if !prev.TunEnabled && candidate.TunEnabled {

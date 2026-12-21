@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -298,43 +299,47 @@ func TestStartBeforeCommitPreservesConcurrentDuplicateAndTraffic(t *testing.T) {
 		return false
 	}
 
-	// Phase 1: Late bind failure while trafficMu pauses reload right before traffic settlement.
-	s.accumulateProfileTraffic(baseProf.ID, 200, 300)
-	s.trafficMu.Lock()
-	selectDone := make(chan error, 1)
-	rawBlocked, _ := json.Marshal(map[string]int64{"profileId": blockedProf.ID})
-	go func() {
-		_, err := s.dispatch("profile/select", rawBlocked)
-		selectDone <- err
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for s.state != model.StateStarting && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if s.state != model.StateStarting {
-		s.trafficMu.Unlock()
-		t.Fatalf("expected reload to enter StateStarting while paused on trafficMu, got %s", s.state)
-	}
-	// Live store must NOT have been dirtied with the unstarted broken selection.
-	if s.store.Settings().SelectedProfileId != baseProf.ID {
-		s.trafficMu.Unlock()
-		t.Fatalf("store was mutated before candidate core started: selected=%d", s.store.Settings().SelectedProfileId)
-	}
-	dupErrCh := make(chan error, 1)
-	go func() {
-		_, e := s.dispatch("routingProfile/duplicate", json.RawMessage(`{"sourceId":"default","name":"Keep on failure"}`))
-		dupErrCh <- e
-	}()
-	for !hasProfileName(s.store, "Keep on failure") && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	s.trafficMu.Unlock()
+	// Pause the reload before traffic settlement. The switch holds opMu, so
+	// observe the published status and the live store while both RPCs overlap.
+	selectWithDuplicate := func(profileID int64, name string) error {
+		t.Helper()
+		selection, _ := json.Marshal(map[string]int64{"profileId": profileID})
+		duplicate, _ := json.Marshal(map[string]string{"sourceId": "default", "name": name})
+		var selectErr, duplicateErr error
+		func() {
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			s.trafficMu.Lock()
+			defer s.trafficMu.Unlock()
 
-	if err := <-selectDone; err == nil || !strings.Contains(err.Error(), "restored previous core") {
-		t.Fatalf("expected late bind failure with previous core restored, got %v", err)
+			wg.Go(func() {
+				_, selectErr = s.dispatch("profile/select", selection)
+			})
+			waitForCondition(t, 5*time.Second, "reload to enter STARTING", func() bool {
+				st := s.lastStatus.Load()
+				return st != nil && st.State == model.StateStarting
+			})
+			if got := s.store.Settings().SelectedProfileId; got != baseProf.ID {
+				t.Fatalf("store was mutated before candidate core started: selected=%d", got)
+			}
+
+			wg.Go(func() {
+				_, duplicateErr = s.dispatch("routingProfile/duplicate", duplicate)
+			})
+			waitForCondition(t, 5*time.Second, "concurrent routing profile "+name, func() bool {
+				return hasProfileName(s.store, name)
+			})
+		}()
+		if duplicateErr != nil {
+			t.Fatalf("concurrent routingProfile/duplicate failed: %v", duplicateErr)
+		}
+		return selectErr
 	}
-	if err := <-dupErrCh; err != nil {
-		t.Fatalf("concurrent duplicate failed: %v", err)
+
+	// Phase 1: Late bind failure must restore the previous core.
+	s.accumulateProfileTraffic(baseProf.ID, 200, 300)
+	if err := selectWithDuplicate(blockedProf.ID, "Keep on failure"); err == nil || !strings.Contains(err.Error(), "restored previous core") {
+		t.Fatalf("expected late bind failure with previous core restored, got %v", err)
 	}
 	if !s.engine.IsRunning() || s.store.Settings().SelectedProfileId != baseProf.ID {
 		t.Fatalf("expected previous core alive and selected=%d, got running=%v selected=%d", baseProf.ID, s.engine.IsRunning(), s.store.Settings().SelectedProfileId)
@@ -353,32 +358,8 @@ func TestStartBeforeCommitPreservesConcurrentDuplicateAndTraffic(t *testing.T) {
 
 	// Phase 2: Successful switch with concurrent routingProfile/duplicate + pending traffic.
 	s.accumulateProfileTraffic(baseProf.ID, 40, 60)
-	s.trafficMu.Lock()
-	okDone := make(chan error, 1)
-	rawGood, _ := json.Marshal(map[string]int64{"profileId": goodProf.ID})
-	go func() {
-		_, err := s.dispatch("profile/select", rawGood)
-		okDone <- err
-	}()
-	deadline = time.Now().Add(5 * time.Second)
-	for s.state != model.StateStarting && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	dupOkErrCh := make(chan error, 1)
-	go func() {
-		_, e := s.dispatch("routingProfile/duplicate", json.RawMessage(`{"sourceId":"default","name":"Keep on success"}`))
-		dupOkErrCh <- e
-	}()
-	for !hasProfileName(s.store, "Keep on success") && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	s.trafficMu.Unlock()
-
-	if err := <-okDone; err != nil {
+	if err := selectWithDuplicate(goodProf.ID, "Keep on success"); err != nil {
 		t.Fatalf("expected valid switch with concurrent duplicate to succeed via rebase, got %v", err)
-	}
-	if err := <-dupOkErrCh; err != nil {
-		t.Fatalf("concurrent duplicate during success failed: %v", err)
 	}
 	reopened2, err := store.Open(dir)
 	if err != nil {

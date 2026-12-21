@@ -1004,6 +1004,8 @@ pub struct PrivilegeStatus {
     pub tun_ready: bool,
     #[serde(default)]
     pub win_bridge_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_bridge_supported: Option<bool>,
     #[serde(default)]
     pub core_executable_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

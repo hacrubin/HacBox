@@ -1,5 +1,5 @@
 //! Unified Platform-Aware Per-App Scope screen (`PerAppScopeView.tsx` 1:1 rebuild):
-//! - Cleanly backs BOTH `NavPage::WinBridge` (Windows-only transparent proxy) AND
+//! - Cleanly backs BOTH `NavPage::WinBridge` (native transparent proxy) AND
 //!   `NavPage::AppProxy` (all-OS TUN Per-App proxy, strictly mode-scoped via
 //!   `state.active_tun_entries()` / `state.active_tun_bundles()`!).
 //! - Native file & folder pickers (`Tx::open_file` / `Tx::open_folder`) + `+ 手动添加` modal
@@ -40,7 +40,7 @@ use crate::app_state::{HacAppState, NavPage};
 use crate::commands::AppCommand;
 
 fn is_win_bridge_scope(state: &HacAppState) -> bool {
-    if state.platform != PlatformKind::Windows {
+    if !state.bridge_supported() {
         return false;
     }
     match state.page {
@@ -298,13 +298,22 @@ fn build_scope_control_card(
     if win_bridge {
         let wb_state = resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings));
         let (wb_tag, _wb_tone) = match wb_state {
-            WinBridgeState::Active => (s.win_bridge_ready_tag, StatusTone::Success),
+            WinBridgeState::Active => (
+                if state.platform == PlatformKind::Linux {
+                    "eBPF"
+                } else {
+                    s.win_bridge_ready_tag
+                },
+                StatusTone::Success,
+            ),
             WinBridgeState::Standby => (s.win_bridge_standby_tag, StatusTone::Neutral),
             WinBridgeState::WaitingNetwork => (s.win_bridge_waiting_tag, StatusTone::Warning),
             WinBridgeState::Recovering => (s.win_bridge_recovering_tag, StatusTone::Info),
             WinBridgeState::Failed => (s.win_bridge_failed_tag, StatusTone::Danger),
             WinBridgeState::Off => (
-                if state.privilege.win_bridge_available {
+                if state.bridge_needs_service() {
+                    s.tun_need_auth_tag
+                } else if state.privilege.win_bridge_available {
                     s.off_label
                 } else {
                     s.win_bridge_missing_tag
@@ -320,7 +329,8 @@ fn build_scope_control_card(
             s.win_bridge_mode,
             Some(wb_tag),
             state.settings.win_bridge_enabled,
-            state.settings.tun_enabled,
+            !state.settings.win_bridge_enabled
+                && (state.settings.tun_enabled || state.bridge_needs_service()),
             |st: &mut HacAppState| {
                 st.settings.win_bridge_enabled = !st.settings.win_bridge_enabled;
                 st.dispatch(AppCommand::ToggleWinBridge);
@@ -363,22 +373,41 @@ fn build_scope_control_card(
                         None,
                     )),
             );
-        } else if !state.privilege.tun_ready {
+        }
+        let linux_auth = state.bridge_needs_service();
+        if linux_auth || (state.platform == PlatformKind::Windows && !state.privilege.tun_ready) {
+            let (hint, label) = if linux_auth {
+                if state.privilege.service_installed {
+                    (s.bridge_update_linux, s.bridge_reinstall_linux)
+                } else {
+                    (s.bridge_auth_linux, s.priv_install_linux)
+                }
+            } else {
+                (s.priv_need_win, s.priv_install_win)
+            };
             children.push(el().key("wb-alert-priv").w_full().px(16.0).pb(14.0).child(
                 inline_alert_banner(
                     theme,
                     AlertTone::Warning,
                     Some(s.tun_need_auth_tag),
-                    s.priv_need_win,
+                    hint,
                     Some(prism_pill_button(
                         theme,
                         "app-proxy-win-install-svc",
-                        s.priv_install_win,
+                        label,
                         Some(HacGlyph::Key),
                         PrismButtonVariant::Primary,
                         PrismButtonSize::Sm,
                         false,
-                        |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
+                        move |st: &mut HacAppState| {
+                            st.dispatch(if linux_auth {
+                                AppCommand::AuthorizeBridge {
+                                    enable_after: false,
+                                }
+                            } else {
+                                AppCommand::InstallService
+                            })
+                        },
                     )),
                 ),
             ));

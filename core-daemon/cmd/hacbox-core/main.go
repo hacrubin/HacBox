@@ -66,6 +66,7 @@ func main() {
 	var (
 		stdioMode        = flag.Bool("stdio", false, "Run JSON-RPC 2.0 server over stdin/stdout")
 		serviceMode      = flag.Bool("service", false, "Run as Windows Service (or standalone local TCP daemon)")
+		requestService   = flag.Bool("request-install-service", false, "Request Linux service installation from the desktop session")
 		installService   = flag.Bool("install-service", false, "Install and start HacBoxCoreService (requires elevation)")
 		uninstallService = flag.Bool("uninstall-service", false, "Stop and uninstall HacBoxCoreService")
 		applyUpdate      = flag.String("apply-update", "", "Apply Windows desktop update plan JSON natively (no PowerShell)")
@@ -190,6 +191,20 @@ func main() {
 	resolvedRulesetDir := *rulesetDir
 	if resolvedRulesetDir == "" {
 		resolvedRulesetDir = defaultRulesetDir()
+	}
+
+	if *requestService {
+		// The existing systemd unit has a read-only system tree. Run the
+		// authorization request as the desktop user with the bundled binary.
+		if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+			fmt.Fprintln(os.Stderr, "service authorization requires a Linux desktop user")
+			os.Exit(1)
+		}
+		if err := elevate.RequestInstallService("", resolvedDataDir, resolvedRulesetDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	if *installService {

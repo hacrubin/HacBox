@@ -119,7 +119,7 @@ impl PrivilegeUiHost for LinuxPrivilegeUiHost {
     }
 
     fn supports_win_bridge(&self) -> bool {
-        false
+        true
     }
 
     fn supports_tun_service(&self) -> bool {

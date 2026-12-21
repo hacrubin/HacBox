@@ -3247,7 +3247,9 @@ pub(super) fn view_per_app_manual_rule_modal(
                 "/usr/bin/git"
             }
         }
-        "regex" => r".*\\cursor\\.*\.exe$",
+        "regex" if state.platform == PlatformKind::Windows => r".*\\cursor\\.*\.exe$",
+        "regex" => r".*/bin/git$",
+        _ if state.platform != PlatformKind::Windows => "git",
         _ => "git.exe",
     };
 

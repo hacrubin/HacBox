@@ -10,7 +10,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hacbox_core_client::{ActiveConnection, CoreLogEntry, PerAppEntry};
-use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     SegmentOption, StatusTone, ToastTone, TrafficStackedBarChartSpec, TrafficStackedBarEntry,
@@ -45,9 +44,8 @@ fn extract_domain_suffix(domain: &str) -> String {
 }
 
 fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
-    let use_winbridge = st.platform == PlatformKind::Windows
-        && st.settings.win_bridge_enabled
-        && !st.settings.tun_enabled;
+    let use_winbridge =
+        st.bridge_supported() && st.settings.win_bridge_enabled && !st.settings.tun_enabled;
     let proc_path = conn.process.trim();
     let proc_name = conn.process_name.trim();
     let (match_mode, pattern, display_name) = if !proc_path.is_empty() {
@@ -936,7 +934,7 @@ pub fn view_connections(
         ))],
     );
 
-    let use_winbridge = state.platform == PlatformKind::Windows
+    let use_winbridge = state.bridge_supported()
         && state.settings.win_bridge_enabled
         && !state.settings.tun_enabled;
     let add_app_label = if use_winbridge {

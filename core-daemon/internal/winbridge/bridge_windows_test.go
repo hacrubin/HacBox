@@ -45,7 +45,7 @@ func TestWinDivertAddressLayoutAndIPHelper(t *testing.T) {
 	}
 	defer ln.Close()
 	port := uint16(ln.Addr().(*net.TCPAddr).Port)
-	gotPID := findTCPOwnerPID(false, netip.MustParseAddr("127.0.0.1"), port)
+	gotPID := findTCPOwnerPID(ln.Addr().(*net.TCPAddr).AddrPort(), netip.AddrPort{})
 	if gotPID != uint32(os.Getpid()) {
 		t.Fatalf("findTCPOwnerPID(127.0.0.1:%d) = %d, want self PID %d", port, gotPID, os.Getpid())
 	}
@@ -70,11 +70,11 @@ func TestPeekTLSSNIAndHTTPHost(t *testing.T) {
 	// Build a minimal valid TLS 1.2/1.3 ClientHello with SNI = daily-cloudcode-pa.googleapis.com
 	sni := "daily-cloudcode-pa.googleapis.com"
 	sniExt := make([]byte, 0, 9+len(sni))
-	sniExt = append(sniExt, 0x00, 0x00)                                        // extension type: server_name
-	sniExt = append(sniExt, byte((len(sni)+5)>>8), byte((len(sni)+5)&0xff))    // extension len
-	sniExt = append(sniExt, byte((len(sni)+3)>>8), byte((len(sni)+3)&0xff))    // server_name_list len
-	sniExt = append(sniExt, 0x00)                                              // host_name type
-	sniExt = append(sniExt, byte(len(sni)>>8), byte(len(sni)&0xff))            // host_name len
+	sniExt = append(sniExt, 0x00, 0x00)                                     // extension type: server_name
+	sniExt = append(sniExt, byte((len(sni)+5)>>8), byte((len(sni)+5)&0xff)) // extension len
+	sniExt = append(sniExt, byte((len(sni)+3)>>8), byte((len(sni)+3)&0xff)) // server_name_list len
+	sniExt = append(sniExt, 0x00)                                           // host_name type
+	sniExt = append(sniExt, byte(len(sni)>>8), byte(len(sni)&0xff))         // host_name len
 	sniExt = append(sniExt, []byte(sni)...)
 
 	// Add a preceding dummy 1500-byte post-quantum key_share extension to verify multi-segment ClientHello handling
@@ -84,11 +84,11 @@ func TestPeekTLSSNIAndHTTPHost(t *testing.T) {
 	allExts := append(dummyExt, sniExt...)
 
 	body := make([]byte, 0, 64+len(allExts))
-	body = append(body, 0x03, 0x03)              // TLS 1.2 legacy version
-	body = append(body, make([]byte, 32)...)     // random
-	body = append(body, 0x00)                    // session id len = 0
-	body = append(body, 0x00, 0x02, 0x13, 0x01)  // cipher suites
-	body = append(body, 0x01, 0x00)              // compression
+	body = append(body, 0x03, 0x03)             // TLS 1.2 legacy version
+	body = append(body, make([]byte, 32)...)    // random
+	body = append(body, 0x00)                   // session id len = 0
+	body = append(body, 0x00, 0x02, 0x13, 0x01) // cipher suites
+	body = append(body, 0x01, 0x00)             // compression
 	body = append(body, byte(len(allExts)>>8), byte(len(allExts)&0xff))
 	body = append(body, allExts...)
 
@@ -165,7 +165,8 @@ func TestLiveWinBridgeSNIOverrideToAntigravity(t *testing.T) {
 		}
 		ra := srvConn.RemoteAddr().(*net.TCPAddr)
 		rip, _ := netip.AddrFromSlice(ra.IP)
-		key := natKey{remoteIP: rip.Unmap(), clientPort: uint16(ra.Port)}
+		local := srvConn.LocalAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+		key := natKey{localIP: local, remoteIP: rip.Unmap(), clientPort: uint16(ra.Port)}
 		ne := &tcpNatEntry{origDstPort: 443}
 		ne.lastSeen.Store(time.Now().Unix())
 		sess.natMu.Lock()
@@ -631,10 +632,10 @@ func TestBridgeSendFatalAndStreakCloseHandle(t *testing.T) {
 func TestBridgeOldSessionUDPCannotReinjectIntoNewSession(t *testing.T) {
 	b := New()
 	var (
-		nextHandle  atomic.Int64
-		mu          sync.Mutex
-		unblockers  = map[syscall.Handle]chan struct{}{}
-		sendsByHdl  = map[syscall.Handle]int{}
+		nextHandle atomic.Int64
+		mu         sync.Mutex
+		unblockers = map[syscall.Handle]chan struct{}{}
+		sendsByHdl = map[syscall.Handle]int{}
 	)
 
 	b.ops = &divertOps{
@@ -1016,7 +1017,9 @@ func (f *fakePacketConn) Close() error {
 	}
 	return nil
 }
-func (f *fakePacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345} }
+func (f *fakePacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+}
 func (f *fakePacketConn) SetDeadline(_ time.Time) error      { return nil }
 func (f *fakePacketConn) SetReadDeadline(_ time.Time) error  { return nil }
 func (f *fakePacketConn) SetWriteDeadline(_ time.Time) error { return nil }
@@ -1037,6 +1040,9 @@ func (d *slowBurstUDPDialer) ListenPacket(_ context.Context, _ M.Socksaddr) (net
 		close(d.started)
 	}
 	<-d.release
+	if d.conn == nil {
+		return nil, net.ErrClosed
+	}
 	return d.conn, nil
 }
 
@@ -1069,7 +1075,8 @@ func TestBridgeUDPStartBurstSingleflight(t *testing.T) {
 		payload := []byte("pkt-" + strconv.Itoa(i))
 		go func() {
 			defer wg.Done()
-			sess.forwardUDP(false, srcIP, 55555, dstIP, 53, 9, 0, payload)
+			key := udpKey{src: netip.AddrPortFrom(srcIP, 55555), dst: netip.AddrPortFrom(dstIP, 53)}
+			sess.dispatchUDP(key, 9, 0, payload)
 		}()
 	}
 
@@ -1078,6 +1085,7 @@ func TestBridgeUDPStartBurstSingleflight(t *testing.T) {
 	close(dialer.release)
 	wg.Wait()
 	_ = dialer.conn.Close()
+	sess.relayWG.Wait()
 
 	if got := dialer.calls.Load(); got != 1 {
 		t.Fatalf("32 burst UDP packets triggered %d ListenPacket calls, want 1", got)
@@ -1231,7 +1239,8 @@ func TestBridgeUDPFlushPreservesFIFOOrder(t *testing.T) {
 	}
 
 	send := func(payload string) {
-		sess.forwardUDP(false, netip.MustParseAddr("192.0.2.1"), 54555, netip.MustParseAddr("198.51.100.1"), 53, 1, 0, []byte(payload))
+		key := udpKey{src: netip.MustParseAddrPort("192.0.2.1:54555"), dst: netip.MustParseAddrPort("198.51.100.1:53")}
+		sess.dispatchUDP(key, 1, 0, []byte(payload))
 	}
 
 	firstDone := make(chan struct{})
@@ -1256,6 +1265,8 @@ func TestBridgeUDPFlushPreservesFIFOOrder(t *testing.T) {
 	close(conn.release)
 	<-firstDone
 	<-thirdDone
+	_ = conn.Close()
+	sess.relayWG.Wait()
 
 	conn.orderMu.Lock()
 	got := conn.order
@@ -1300,14 +1311,19 @@ func TestBridgeUDPReceiveDispatchPreservesOrder(t *testing.T) {
 		fakePacketConn: fakePacketConn{closed: make(chan struct{})},
 		sent:           make(chan byte, 8),
 	}
-	key := udpKey{srcIP: netip.MustParseAddr("192.0.2.1"), srcPort: 54555}
-	sess := &udpSession{key: key, conn: conn}
+	key := udpKey{src: netip.MustParseAddrPort("192.0.2.1:54555"), dst: netip.MustParseAddrPort("8.8.8.8:53"), pid: 101}
+	b := New()
+	b.ops = &divertOps{lookupOwner: func(flowKey) uint32 { return key.pid }}
+	b.pidCache[key.pid] = pidCacheItem{execPath: "selected.exe", expireAt: 2}
 	bs := &bridgeSession{
-		ctx:       context.Background(),
-		cfg:       Config{ProxyDialer: &slowBurstUDPDialer{}},
-		udpSesses: map[udpKey]*udpSession{key: sess},
+		ctx:    context.Background(),
+		bridge: b,
+		cfg:    Config{ProxyDialer: &slowBurstUDPDialer{}},
 	}
+	key = bs.udpOwner(key.src, key.dst)
+	bs.udpSesses = map[udpKey]*udpSession{key: {key: key, conn: conn}}
 
+	bs.matcher.Store(newProcessMatcher(true, nil))
 	const input = "ABCDEFGH"
 	for i := 0; i < len(input); i++ {
 		pkt := buildTestIPv4Packet(17, "192.0.2.1", "8.8.8.8", 54555, 53)
@@ -1337,7 +1353,7 @@ func TestBridgeUDPReadExitCancelsChildContext(t *testing.T) {
 	conn := &fakePacketConn{closed: make(chan struct{})}
 	_ = conn.Close()
 
-	key := udpKey{srcIP: netip.MustParseAddr("192.0.2.1"), srcPort: 54556}
+	key := udpKey{src: netip.MustParseAddrPort("192.0.2.1:54556")}
 	sess := &udpSession{
 		key:    key,
 		conn:   conn,

@@ -393,8 +393,8 @@ func (e *Engine) SetOutboundDelay(outboundTag string, delayMs int) {
 	coreruntime.SetOutboundDelay(boxCtx, inst, outboundTag, delayMs)
 }
 
-// ProxyDialer returns the active primary proxy outbound (or WireGuard endpoint) dialer so internal
-// diagnostics (such as Egress IP inspection) and WinBridge UDP always traverse the true proxy exit.
+// ProxyDialer selects the primary proxy outbound for diagnostics such as
+// egress IP inspection. Transparent traffic must use the routing engine.
 func (e *Engine) ProxyDialer() N.Dialer {
 	return e.DialerForTag("")
 }

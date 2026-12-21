@@ -289,7 +289,7 @@ fn view_onboarding_modal(
 ) {
     let t = &theme.tokens;
     let is_en = s.locale == ResolvedLocale::En;
-    let is_windows = state.platform == PlatformKind::Windows;
+    let has_bridge = state.bridge_supported();
     let step = state.modal_edits.onboarding_step.min(1);
 
     let step_dots = row()
@@ -333,11 +333,11 @@ fn view_onboarding_modal(
                 "为浏览器及支持系统代理的软件配置本地端口，无需驱动、零额外开销。"
             },
         )];
-        if is_windows {
+        if has_bridge {
             cards.push((
                 HacGlyph::Apps,
                 s.win_bridge_mode,
-                if is_en { "Recommended Pair" } else { "Windows 推荐搭配" },
+                if is_en { "Recommended Pair" } else { "推荐搭配" },
                 if is_en {
                     "Transparently captures only the apps you choose (Git, CLI, IDEs) alongside System Proxy."
                 } else {
@@ -435,7 +435,7 @@ fn view_onboarding_modal(
     } else {
         let selected = state.modal_edits.onboarding_preset;
         let mut presets: Vec<(OnboardingPreset, &str, &str, &str, bool)> = Vec::new();
-        if is_windows {
+        if has_bridge {
             presets.push((
                 OnboardingPreset::SysAndBridge,
                 if is_en {
@@ -558,13 +558,21 @@ fn view_onboarding_modal(
             );
         }
 
-        let require_auth = needs_elev && !state.privilege.tun_ready;
+        let bridge_auth =
+            selected == OnboardingPreset::SysAndBridge && state.bridge_needs_service();
+        let require_auth = bridge_auth
+            || (needs_elev
+                && !state.privilege.tun_ready
+                && !(selected == OnboardingPreset::SysAndBridge
+                    && state.platform == PlatformKind::Linux));
         if require_auth {
             body.push(inline_alert_banner(
                 theme,
                 AlertTone::Warning,
                 None,
-                if is_en {
+                if bridge_auth && state.privilege.service_installed {
+                    s.bridge_update_linux
+                } else if is_en {
                     "This preset requires core elevation. Clicking Start will request one-time authorization."
                 } else {
                     "该方案需要核心系统权限，点击下方按钮将申请一次性授权并完成配置。"
@@ -605,7 +613,7 @@ fn view_onboarding_modal(
                     match chosen {
                         OnboardingPreset::SysAndBridge => {
                             st.settings.system_proxy_enabled = true;
-                            st.settings.win_bridge_enabled = st.platform == PlatformKind::Windows;
+                            st.settings.win_bridge_enabled = st.bridge_supported() && !bridge_auth;
                             st.settings.tun_enabled = false;
                         }
                         OnboardingPreset::SysOnly => {
@@ -628,7 +636,9 @@ fn view_onboarding_modal(
                         ],
                         reload_if_running: true,
                     });
-                    if require_auth {
+                    if bridge_auth {
+                        st.dispatch(AppCommand::AuthorizeBridge { enable_after: true });
+                    } else if require_auth {
                         st.dispatch(AppCommand::InstallService);
                     }
                     st.close_modal();

@@ -9,21 +9,21 @@ import (
 )
 
 const (
-	sleepWallGapThreshold     = 20 * time.Second
-	resumeRecoveryMinGap      = 10 * time.Second
-	resumeSettleDelay         = 1500 * time.Millisecond
-	resumeNetworkWaitMax      = 12 * time.Second
-	resumeNetworkPollInterval = 500 * time.Millisecond
-	pendingPollFastInterval   = 2 * time.Second
-	pendingPollSlowInterval   = 5 * time.Second
-	pendingPollFastWindow     = 60 * time.Second
-	pendingLogRepeatInterval  = 60 * time.Second
-	stuckPausePollInterval    = 2 * time.Second
-	stuckPauseTriggerStreak   = 3 // >= 6s continuous IPv4 route with core still NetworkPaused
-	stuckPauseRecoverCooldown = 30 * time.Second
-	bridgeHealMinGap          = 10 * time.Second
-	bridgeHealMaxRetries      = 3
-	bridgeHealBudgetWindow    = 5 * time.Minute
+	sleepWallGapThreshold       = 20 * time.Second
+	resumeRecoveryMinGap        = 10 * time.Second
+	resumeSettleDelay           = 1500 * time.Millisecond
+	resumeNetworkWaitMax        = 12 * time.Second
+	resumeNetworkPollInterval   = 500 * time.Millisecond
+	pendingPollFastInterval     = 2 * time.Second
+	pendingPollSlowInterval     = 5 * time.Second
+	pendingPollFastWindow       = 60 * time.Second
+	pendingLogRepeatInterval    = 60 * time.Second
+	stuckPausePollInterval      = 2 * time.Second
+	stuckPauseTriggerStreak     = 3 // >= 6s continuous IPv4 route with core still NetworkPaused
+	stuckPauseRecoverCooldown   = 30 * time.Second
+	bridgeHealMinGap            = 10 * time.Second
+	bridgeHealMaxRetries        = 3
+	bridgeHealBudgetWindow      = 5 * time.Minute
 	bridgeHealDelay             = 1200 * time.Millisecond
 	recoveryAttempt2Backoff     = 3 * time.Second
 	recoveryDelayedRetryMax     = 2
@@ -215,16 +215,16 @@ type pendingHealState struct {
 }
 
 type powerTimingOverrides struct {
-	settleDelay        time.Duration
-	networkWaitMax     time.Duration
-	networkPollStep    time.Duration
-	pendingFastStep    time.Duration
-	pendingSlowStep    time.Duration
-	pendingFastWindow  time.Duration
-	stuckPauseStep     time.Duration
-	stuckPauseCooldown time.Duration
-	bridgeHealDelay    time.Duration
-	healMinGap         time.Duration
+	settleDelay         time.Duration
+	networkWaitMax      time.Duration
+	networkPollStep     time.Duration
+	pendingFastStep     time.Duration
+	pendingSlowStep     time.Duration
+	pendingFastWindow   time.Duration
+	stuckPauseStep      time.Duration
+	stuckPauseCooldown  time.Duration
+	bridgeHealDelay     time.Duration
+	healMinGap          time.Duration
 	healBudgetWindow    time.Duration
 	attempt2Backoff     time.Duration
 	delayedRetryBackoff time.Duration
@@ -649,7 +649,7 @@ func (s *Server) recoverAfterResumeTarget(
 	}
 
 	// Atomically inspect running state, record recoveringGen, take ownership of pending recovery,
-	// and release WinDivert under opMu so we never stop a concurrently reloaded bridge instance.
+	// and release the bridge under opMu so we never stop a concurrently reloaded bridge instance.
 	var (
 		wasRunning      bool
 		origSince       int64
@@ -1200,7 +1200,7 @@ func (s *Server) scheduleBridgeRecoveryForGenAt(ownerGen uint64, reason string, 
 		st := s.commitStatusLocked()
 		s.opMu.Unlock()
 		s.broadcastStatus(st)
-		s.logDiagnostic(2, fmt.Sprintf("[winbridge] auto-recovery paused after %d retries within %v (%s); WinDivert handle closed safely", bridgeHealMaxRetries, window, reason))
+		s.logDiagnostic(2, fmt.Sprintf("[winbridge] auto-recovery paused after %d retries within %v (%s); transparent bridge stopped", bridgeHealMaxRetries, window, reason))
 		return
 	}
 
@@ -1560,7 +1560,7 @@ func sleepWithCancel(stopCh <-chan struct{}, cancelCh <-chan struct{}, d time.Du
 
 // waitForUsableNetwork polls network readiness up to maxWait and returns (lastProbe, ready, cancelled).
 // Unlike the legacy v0.2.3 helper, timeout returns ready=false so callers enter pending recovery
-// rather than blindly reopening WinDivert while the network is still down.
+// rather than blindly reopening the bridge while the network is still down.
 func (s *Server) waitForUsableNetwork(
 	expectedGen uint64,
 	expectedPowerEpoch uint64,

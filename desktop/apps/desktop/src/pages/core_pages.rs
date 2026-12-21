@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn slice_a_pages_render_and_platform_guards_hide_winbridge_on_linux_and_macos() {
+    fn slice_a_pages_render_and_gate_winbridge_by_platform_and_capabilities() {
         let (mut st, _rx) = make_state_with_bus();
         seed_rich_state(&mut st);
 
@@ -394,9 +394,12 @@ mod tests {
         assert!(rt.find("app-proxy-winbridge-master").is_none());
         assert!(rt.find("app-proxy-tun-master").is_some());
 
-        // Linux MUST hide Windows-only WinBridge controls cleanly even if WinBridge page is forced.
+        // Linux must honor the daemon probe even when the page is opened directly.
         rt.update(|s, _| {
             s.platform = PlatformKind::Linux;
+            s.privilege.win_bridge_supported = Some(false);
+            s.privilege.win_bridge_available = false;
+            s.settings.win_bridge_enabled = false;
             s.app_proxy_scope = "win_bridge".to_string();
             s.page = NavPage::WinBridge;
         });
@@ -404,7 +407,31 @@ mod tests {
         assert!(rt.find("app-proxy-winbridge-master").is_none());
         assert!(rt.find("app-proxy-tun-master").is_some());
 
-        // macOS MUST also hide Windows-only WinBridge controls.
+        rt.update(|s, _| {
+            s.privilege.win_bridge_supported = Some(true);
+            s.privilege.service_installed = false;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("app-proxy-winbridge-master").is_some());
+        assert!(rt.find("app-proxy-win-install-svc").is_some());
+        rt.update(|s, _| {
+            s.privilege.service_installed = true;
+            s.privilege.tun_ready = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("app-proxy-win-install-svc").is_some());
+
+        // A previous service version may not report the discovery flag yet.
+        rt.update(|s, _| s.privilege.win_bridge_supported = None);
+        rt.frame(0.0);
+        assert!(rt.find("app-proxy-win-install-svc").is_some());
+        rt.update(|s, _| s.privilege.win_bridge_available = true);
+        rt.frame(0.0);
+        assert!(rt.find("app-proxy-win-install-svc").is_none());
+        assert!(rt.find("app-proxy-winbridge-master").is_some());
+        assert!(rt.find("app-proxy-tun-master").is_none());
+
+        // macOS must ignore capabilities from a stale snapshot.
         rt.update(|s, _| {
             s.platform = PlatformKind::MacOS;
             s.page = NavPage::AppProxy;

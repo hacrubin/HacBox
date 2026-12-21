@@ -4,7 +4,7 @@
 //! - Borderless Prism error/degraded notices only (zero privilege/update clutter banners)
 //! - Pure-CPU smooth cubic-Bezier `TrafficChart` spline with vertical gradient fill
 //! - Spring-animated sliding-capsule `prism_segmented_control`
-//! - Exact intake order: System Proxy -> WinBridge [Proxy N] > (Windows) -> TUN Mode >
+//! - Exact intake order: System Proxy -> WinBridge [Proxy N] > -> TUN Mode >
 //! - Expandable `EgressExpandedDrawer` (`state.dashboard_egress_expanded`)
 //! - Sculpted `164×164` Dual-Squircle HacBox Prism Orb in Focus sanctuary
 //!
@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hacbox_core_client::{
     CoreState, EgressIpInfo, SystemProxyCheck, WinBridgeState, resolve_win_bridge_runtime_state,
 };
+#[cfg(test)]
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, ProxyHealthBadge,
@@ -154,7 +155,7 @@ fn intake_summary_label(state: &HacAppState, s: &'static UiStrings) -> String {
     }
     if state.settings.tun_enabled {
         parts.push("TUN");
-    } else if state.platform == PlatformKind::Windows && state.settings.win_bridge_enabled {
+    } else if state.bridge_supported() && state.settings.win_bridge_enabled {
         parts.push(s.win_bridge_mode);
     }
     if parts.is_empty() {
@@ -278,8 +279,8 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
         ));
     }
 
-    // Windows WinBridge degraded state notice (strictly Windows-only)
-    if state.platform == PlatformKind::Windows {
+    // Keep recovery visible on every supported backend.
+    if state.bridge_supported() {
         let wb = resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings));
         match wb {
             WinBridgeState::WaitingNetwork => {
@@ -1153,7 +1154,7 @@ fn intake_control_row<M1, M2>(
 
 /// Exact Electron intake order:
 /// 1. System Proxy (`系统代理`)
-/// 2. WinBridge (`透明代理 [代理 N] >`, strictly Windows-only)
+/// 2. WinBridge (`透明代理 [代理 N] >`, native backend)
 /// 3. TUN Mode (`TUN 模式 >`, with inline amber badge when unprivileged)
 fn build_intake_rows(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> Vec<El> {
     build_intake_rows_styled(state, theme, s, false)
@@ -1203,8 +1204,7 @@ fn build_intake_rows_styled(
         },
     )];
 
-    // Strictly Windows-only WinBridge second (matching Electron Images 1/3/4/5)
-    if state.platform == PlatformKind::Windows {
+    if state.bridge_supported() {
         let wb_state = resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings));
         let wb_app_count = state
             .settings
@@ -1222,6 +1222,9 @@ fn build_intake_rows_styled(
             }
             WinBridgeState::Failed => {
                 Some((s.win_bridge_failed_tag.to_string(), StatusTone::Danger))
+            }
+            _ if state.bridge_needs_service() => {
+                Some((s.tun_need_auth_tag.to_string(), StatusTone::Warning))
             }
             _ if !state.privilege.win_bridge_available => {
                 Some((s.win_bridge_missing_tag.to_string(), StatusTone::Warning))
@@ -1249,6 +1252,10 @@ fn build_intake_rows_styled(
                 st.navigate(NavPage::AppProxy);
             }),
             |st: &mut HacAppState| {
+                if st.bridge_needs_service() && !st.settings.win_bridge_enabled {
+                    st.navigate(NavPage::WinBridge);
+                    return;
+                }
                 st.settings.win_bridge_enabled = !st.settings.win_bridge_enabled;
                 st.dispatch(AppCommand::ToggleWinBridge);
             },

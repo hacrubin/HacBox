@@ -1,39 +1,35 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package winbridge
 
 import (
 	"errors"
-
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
-	N "github.com/sagernet/sing/common/network"
 )
 
-type Config struct {
-	CoreExecPath  string
-	MixedPort     int
-	ProxyDialer   N.Dialer
-	BypassMode    bool
-	Entries       []model.PerAppEntry
-	LogFunc       func(level int, msg string)
-	OnFatalError  func(reason string)
-	OnStateChange func(active bool, reason string)
-}
-
+// Bridge reserves the same lifecycle for a future macOS NETransparentProxyProvider.
+// The provider must own the flow lifetime and report failures to the starting generation.
 type Bridge struct{}
 
+// New creates an inactive platform stub.
 func New() *Bridge { return &Bridge{} }
 
-func Available(_ string) bool { return false }
+// Available stays false until the platform can intercept applications.
+func Available(string) bool { return false }
 
-func (b *Bridge) IsActive() bool { return false }
+// IsActive reports whether traffic is being redirected.
+func (*Bridge) IsActive() bool { return false }
 
-func (b *Bridge) IsStandby() bool { return false }
+// IsStandby distinguishes a supported empty allowlist from an unsupported platform.
+func (*Bridge) IsStandby() bool { return false }
 
-func (b *Bridge) Start(_ Config) error {
-	return errors.New("WinDivert transparent bridge is only supported on Windows")
+// Start explicitly rejects unsupported configurations.
+func (*Bridge) Start(Config) error {
+	return errors.New("transparent proxy unavailable on this platform")
 }
 
-func (b *Bridge) UpdateMatcher(_ bool, _ []model.PerAppEntry) bool { return false }
+// UpdateMatcher cannot publish rules to an absent provider.
+func (*Bridge) UpdateMatcher(bool, []model.PerAppEntry) bool { return false }
 
-func (b *Bridge) Stop() {}
+// Stop is idempotent even after failed startup.
+func (*Bridge) Stop() {}

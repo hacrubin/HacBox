@@ -1591,6 +1591,26 @@ impl CoreClient {
         self.call(rpc_method::PRIVILEGE_INSTALL, json!({}), None)
     }
 
+    /// The protected systemd unit cannot replace itself. Launch the bundled
+    /// core as the desktop user and follow the normal privilege handoff so a
+    /// detached background core cannot take precedence over the new service.
+    pub fn install_linux_service(&self) -> CoreResult<()> {
+        let output = Command::new(&self.config.core_binary_path)
+            .arg("--request-install-service")
+            .arg("--data-dir")
+            .arg(&self.config.data_dir)
+            .arg("--ruleset-dir")
+            .arg(&self.config.ruleset_dir)
+            .output()?;
+        if !output.status.success() {
+            return Err(CoreClientError::Transport(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        self.state.lock().unwrap().privilege_changed = true;
+        Ok(())
+    }
+
     pub fn privilege_uninstall(self: &Arc<Self>) -> CoreResult<PrivilegeStatus> {
         self.call(rpc_method::PRIVILEGE_UNINSTALL, json!({}), None)
     }

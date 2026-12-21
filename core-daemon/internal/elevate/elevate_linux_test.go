@@ -40,6 +40,9 @@ func TestRenderSystemdUnitAndValidation(t *testing.T) {
 		"Environment=HACBOX_SYSTEMD_SERVICE=1",
 		`ExecStart="/usr/local/libexec/hacbox/hacbox-core" --service --data-dir "/home/alice/.config/HacBox" --ruleset-dir "/usr/local/libexec/hacbox/rulesets" --user-sid "1000:1000"`,
 		"CAP_NET_ADMIN",
+		"CAP_BPF",
+		"CAP_PERFMON",
+		"LimitMEMLOCK=64M",
 		"RuntimeDirectory=hacbox",
 	} {
 		if !strings.Contains(unit, want) {

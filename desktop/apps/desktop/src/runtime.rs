@@ -1235,6 +1235,30 @@ impl RuntimeController {
         });
     }
 
+    fn authorize_bridge(self: &Arc<Self>, enable_after: bool) -> Result<(), String> {
+        self.core
+            .install_linux_service()
+            .map_err(|err| err.to_string())?;
+        self.core.reconnect().map_err(|err| err.to_string())?;
+        let snap = self.core.get_state().map_err(|err| err.to_string())?;
+        let ready = snap.privilege.win_bridge_available;
+        let mut settings = snap.settings.clone();
+        self.publish_snapshot(snap);
+        if !ready {
+            self.app_handle.update(|st, _| {
+                st.push_toast(ToastTone::Error, st.strings().win_bridge_missing_tag);
+            });
+        } else if enable_after && !settings.tun_enabled && !settings.win_bridge_enabled {
+            settings.win_bridge_enabled = true;
+            let snap = self
+                .core
+                .settings_update(&settings, Some(&["winBridgeEnabled"]), None, true)
+                .map_err(|err| err.to_string())?;
+            self.publish_snapshot(snap);
+        }
+        Ok(())
+    }
+
     fn handle_command(self: &Arc<Self>, cmd: AppCommand) {
         match cmd {
             AppCommand::ReconnectCore => {
@@ -2283,6 +2307,17 @@ impl RuntimeController {
                     Ok(snap) => self.publish_snapshot(snap),
                     Err(e) => self.toast(ToastTone::Error, e.to_string()),
                 }
+            }
+            AppCommand::AuthorizeBridge { enable_after } => {
+                if PlatformKind::current() != PlatformKind::Linux || self.isolated_run {
+                    return;
+                }
+                let this = Arc::clone(self);
+                thread::spawn(move || {
+                    if let Err(err) = this.authorize_bridge(enable_after) {
+                        this.toast(ToastTone::Error, err);
+                    }
+                });
             }
             AppCommand::InstallService => {
                 let this = Arc::clone(self);

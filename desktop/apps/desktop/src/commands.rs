@@ -214,6 +214,9 @@ pub enum AppCommand {
     ToggleSystemProxy,
     ToggleTun,
     ToggleWinBridge,
+    AuthorizeBridge {
+        enable_after: bool,
+    },
     InstallService,
     UninstallService,
     RefreshPrivilegeStatus,

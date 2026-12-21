@@ -7,15 +7,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,10 +20,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/hacrubin/hacbox/core-daemon/internal/config"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sys/windows"
 )
 
@@ -86,87 +80,29 @@ func (a *WinDivertAddress) ifIdx() uint32 {
 	return binary.LittleEndian.Uint32(a.Data[0:4])
 }
 
-type Config struct {
-	CoreExecPath  string
-	MixedPort     int
-	ProxyDialer   N.Dialer
-	BypassMode    bool // false = intercept ONLY matched apps (ProxyBridge default), true = intercept all EXCEPT matched apps
-	Entries       []model.PerAppEntry
-	LogFunc       func(level int, msg string)
-	OnFatalError  func(reason string)
-	OnStateChange func(active bool, reason string)
-}
-
-type processMatcher struct {
-	bypassMode bool
-	regexes    []*regexp.Regexp
-	names      map[string]bool
-}
-
-func newProcessMatcher(bypassMode bool, entries []model.PerAppEntry) *processMatcher {
-	pm := &processMatcher{
-		bypassMode: bypassMode,
-		names:      make(map[string]bool),
-	}
-	for _, e := range entries {
-		if !e.Enabled {
-			continue
-		}
-		rx, pn := config.CompilePerAppEntryRegex(e)
-		if rx != "" {
-			if compiled, err := regexp.Compile(rx); err == nil {
-				pm.regexes = append(pm.regexes, compiled)
-			}
-		}
-		if pn != "" {
-			pm.names[strings.ToLower(pn)] = true
-		}
-	}
-	return pm
-}
-
-func (pm *processMatcher) isEmpty() bool {
-	return len(pm.regexes) == 0 && len(pm.names) == 0
-}
-
-func (pm *processMatcher) shouldIntercept(execPath string) bool {
-	if execPath == "" {
-		return pm.bypassMode
-	}
-	matched := false
-	base := strings.ToLower(filepath.Base(execPath))
-	if pm.names[base] {
-		matched = true
-	} else {
-		for _, rx := range pm.regexes {
-			if rx.MatchString(execPath) {
-				matched = true
-				break
-			}
-		}
-	}
-	if pm.bypassMode {
-		return !matched
-	}
-	return matched
-}
-
+// The reflected socket retains the client's local address. Different
+// interfaces may reuse a source port for the same remote peer.
 type natKey struct {
+	localIP    netip.Addr
 	remoteIP   netip.Addr
 	clientPort uint16
 }
 
 type tcpNatEntry struct {
 	origDstPort uint16
-	pid         uint32
-	execPath    string
+	initialSeq  uint32
+	accepted    atomic.Bool
 	lastSeen    atomic.Int64
 	activeConns atomic.Int32
 }
 
+// A source port can outlive its owner and serve several remote peers.
+// Include the socket identity in both the dial queue and the live session.
 type udpKey struct {
-	srcIP   netip.Addr
-	srcPort uint16
+	src, dst netip.AddrPort
+	pid      uint32
+	endpoint uint64
+	fallback uint64
 }
 
 type udpSession struct {
@@ -178,19 +114,15 @@ type udpSession struct {
 	cancel     context.CancelFunc
 	lastActive atomic.Int64
 
-	writeMu sync.Mutex
-	writeQ  []udpQueuedPacket
-	writing bool
-}
-
-type udpQueuedPacket struct {
-	dstIP   netip.Addr
-	dstPort uint16
-	payload []byte
+	closeOnce sync.Once
+	writeMu   sync.Mutex
+	writeQ    [][]byte
+	writing   bool
 }
 
 type udpPendingCreate struct {
-	queued []udpQueuedPacket
+	queued [][]byte
+	cancel context.CancelFunc
 }
 
 type pidCacheItem struct {
@@ -199,25 +131,32 @@ type pidCacheItem struct {
 }
 
 type divertOps struct {
+	recvBatch     func(syscall.Handle, []byte, []WinDivertAddress) (uint32, uint32, error)
+	sendBatch     func(syscall.Handle, []byte, []WinDivertAddress) (uint32, error)
+	openEvents    func() (syscall.Handle, error)
+	lookupOwner   func(flowKey) uint32
 	open          func(filterBytes []byte) (syscall.Handle, error)
 	recv          func(h syscall.Handle, pkt []byte, addr *WinDivertAddress) (uint32, error)
 	send          func(h syscall.Handle, pkt []byte, addr *WinDivertAddress) (uint32, error)
 	shutdown      func(h syscall.Handle, how uint32) error
 	close         func(h syscall.Handle) error
 	setParam      func(h syscall.Handle, param uint32, val uint64) error
-	calcChecksums func(pkt []byte, addr *WinDivertAddress)
+	calcChecksums func(pkt []byte, addr *WinDivertAddress) bool
 }
 
 type bridgeSession struct {
-	bridge      *Bridge
-	gen         uint64
-	cfg         Config
-	matcher     atomic.Pointer[processMatcher]
-	relayPort   uint16
-	tcpLn       net.Listener
-	ctx         context.Context
-	cancel      context.CancelFunc
-	loopWG           sync.WaitGroup
+	bridge    *Bridge
+	gen       uint64
+	cfg       Config
+	matcher   atomic.Pointer[processMatcher]
+	relayPort uint16
+	tcpLn     net.Listener
+	ctx       context.Context
+	cancel    context.CancelFunc
+	// Only receive calls borrow the raw network handle. Senders use
+	// handleMu, so a stalled outbound dial cannot pin the driver.
+	networkWG        sync.WaitGroup
+	relayWG          sync.WaitGroup
 	done             chan struct{}
 	shutdownFailedCh chan struct{}
 	standbyOnly      bool
@@ -229,7 +168,11 @@ type bridgeSession struct {
 	closeOnce          sync.Once
 	fatalOnce          sync.Once
 
-	handleMu     sync.Mutex
+	eventHandle  syscall.Handle
+	eventDone    chan struct{}
+	owners       ownerCache
+	now          atomic.Int64
+	handleMu     sync.RWMutex
 	handle       syscall.Handle
 	handleClosed bool
 
@@ -251,6 +194,7 @@ type bridgeSession struct {
 	errLastFlush time.Time
 }
 
+// Bridge serializes native generations. Lock order is lifecycleMu then stateMu.
 type Bridge struct {
 	lifecycleMu           sync.Mutex // serializes Start/Stop so prior handle Close completes before new Open
 	stateMu               sync.Mutex // guards session, gen, closingDone, unconfirmedReleaseErr
@@ -260,8 +204,9 @@ type Bridge struct {
 	unconfirmedReleaseErr error
 	stopWaitTimeout       time.Duration // zero => defaultStopWaitTimeout
 
-	selfPID uint32
-	ops     *divertOps
+	eventsBusy atomic.Bool // At most one active or draining metadata listener.
+	selfPID    uint32
+	ops        *divertOps
 
 	dll               *syscall.LazyDLL
 	procOpen          *syscall.LazyProc
@@ -283,6 +228,7 @@ var (
 	firewallRuleEnsured sync.Once
 )
 
+// New leaves all driver handles unopened until a rule requires interception.
 func New() *Bridge {
 	return &Bridge{
 		selfPID:  uint32(os.Getpid()),
@@ -328,6 +274,7 @@ func resolveWinDivertPaths(coreExecPath string) (string, string) {
 	return "", ""
 }
 
+// IsActive excludes standby and sessions already draining.
 func (b *Bridge) IsActive() bool {
 	b.stateMu.Lock()
 	s := b.session
@@ -335,6 +282,7 @@ func (b *Bridge) IsActive() bool {
 	return s != nil && !s.standbyOnly && !s.shuttingDown.Load()
 }
 
+// IsStandby reports an empty allowlist without an open driver handle.
 func (b *Bridge) IsStandby() bool {
 	b.stateMu.Lock()
 	s := b.session
@@ -372,6 +320,7 @@ func (b *Bridge) loadDLL(coreExecPath string) error {
 		b.procCalcChecksums = dll.NewProc("WinDivertHelperCalcChecksums")
 	}
 	b.ops = &divertOps{
+		openEvents: b.openEvents,
 		open: func(filterBytes []byte) (syscall.Handle, error) {
 			h, _, openErr := b.procOpen.Call(
 				uintptr(unsafe.Pointer(&filterBytes[0])),
@@ -390,7 +339,7 @@ func (b *Bridge) loadDLL(coreExecPath string) error {
 			var recvLen uint32
 			ret, _, callErr := b.procRecv.Call(
 				uintptr(h),
-				uintptr(unsafe.Pointer(&pkt[0])),
+				uintptr(unsafe.Pointer(unsafe.SliceData(pkt))),
 				uintptr(len(pkt)),
 				uintptr(unsafe.Pointer(&recvLen)),
 				uintptr(unsafe.Pointer(addr)),
@@ -435,15 +384,17 @@ func (b *Bridge) loadDLL(coreExecPath string) error {
 			}
 			return nil
 		},
-		calcChecksums: func(pkt []byte, addr *WinDivertAddress) {
-			_, _, _ = b.procCalcChecksums.Call(
+		calcChecksums: func(pkt []byte, addr *WinDivertAddress) bool {
+			ok, _, _ := b.procCalcChecksums.Call(
 				uintptr(unsafe.Pointer(&pkt[0])),
 				uintptr(len(pkt)),
 				uintptr(unsafe.Pointer(addr)),
 				0,
 			)
+			return ok != 0
 		},
 	}
+	b.bindBatch()
 	return nil
 }
 
@@ -679,6 +630,7 @@ func (b *Bridge) stopActiveLocked() error {
 	}
 }
 
+// Start waits for the previous generation before opening any new handle.
 func (b *Bridge) Start(cfg Config) error {
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
@@ -707,10 +659,6 @@ func (b *Bridge) Start(cfg Config) error {
 	}
 	if unconfirmed != nil {
 		return fmt.Errorf("cannot start WinDivert bridge after unconfirmed handle release: %w", unconfirmed)
-	}
-
-	if err := b.loadDLL(cfg.CoreExecPath); err != nil {
-		return err
 	}
 
 	matcher := newProcessMatcher(cfg.BypassMode, cfg.Entries)
@@ -747,11 +695,18 @@ func (b *Bridge) Start(cfg Config) error {
 		return nil
 	}
 
+	if err := b.loadDLL(cfg.CoreExecPath); err != nil {
+		return err
+	}
 	if b.dll != nil {
 		ensureInboundFirewallRule(cfg.CoreExecPath)
 	}
 
-	ln, err := net.Listen("tcp", ":0")
+	listen := ":0"
+	if b.dll == nil {
+		listen = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		return fmt.Errorf("winbridge listen tcp relay: %w", err)
 	}
@@ -767,11 +722,18 @@ func (b *Bridge) Start(cfg Config) error {
 		return openErr
 	}
 
-	// Tune WinDivert queue for smooth high-throughput desktop traffic
+	// At 1 Gbit/s, 16 MiB covers ~130 ms. Raise only the descriptor
+	// limit for small packets, keeping the nonpaged byte budget fixed.
 	if b.ops.setParam != nil {
-		_ = b.ops.setParam(handle, winDivertParamQueueLength, 8192)
-		_ = b.ops.setParam(handle, winDivertParamQueueTime, 4000)
-		_ = b.ops.setParam(handle, winDivertParamQueueSize, 16*1024*1024)
+		for param, value := range [...]uint64{
+			winDivertParamQueueLength: 16384,
+			winDivertParamQueueTime:   4000,
+			winDivertParamQueueSize:   16 << 20,
+		} {
+			if err := b.ops.setParam(handle, uint32(param), value); err != nil {
+				cfg.warn(fmt.Errorf("queue parameter %d: %w", param, err))
+			}
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -799,10 +761,22 @@ func (b *Bridge) Start(cfg Config) error {
 	b.session = sess
 	b.stateMu.Unlock()
 
-	sess.loopWG.Add(3)
+	sess.now.Store(time.Now().Unix())
+	if b.ops.openEvents != nil && b.eventsBusy.CompareAndSwap(false, true) {
+		h, err := b.ops.openEvents()
+		if err != nil {
+			b.eventsBusy.Store(false)
+			cfg.warn(fmt.Errorf("socket events unavailable, using IP Helper: %w", err))
+		} else {
+			sess.eventHandle = h
+			sess.eventDone = make(chan struct{})
+			go sess.eventLoop()
+		}
+	}
+	sess.networkWG.Add(1)
+	sess.relayWG.Go(sess.acceptLoop)
+	sess.relayWG.Go(sess.cleanupLoop)
 	go sess.packetLoop(handle)
-	go sess.acceptLoop()
-	go sess.cleanupLoop()
 
 	if cfg.LogFunc != nil {
 		mode := "allowlist"
@@ -833,6 +807,7 @@ func (b *Bridge) UpdateMatcher(bypassMode bool, entries []model.PerAppEntry) boo
 	return true
 }
 
+// Stop bounds the caller wait. A slow finalizer still pins the generation.
 func (b *Bridge) Stop() {
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
@@ -864,12 +839,7 @@ func (b *Bridge) teardownFatalSession(s *bridgeSession, reason string) {
 	}
 
 	if wasCurrent {
-		if s.cfg.OnStateChange != nil {
-			s.cfg.OnStateChange(false, reason)
-		}
-		if s.cfg.OnFatalError != nil {
-			s.cfg.OnFatalError(reason)
-		}
+		s.cfg.reportFailure(reason)
 	}
 }
 
@@ -910,6 +880,10 @@ func (s *bridgeSession) beginShutdown() {
 				}
 			}
 			if shutErr != nil {
+				// Do not close a handle underneath a blocked sender or receiver.
+				if s.bridge.dll != nil {
+					s.cfg.warn(windows.CancelIoEx(windows.Handle(h), nil))
+				}
 				s.closeErrMu.Lock()
 				s.shutdownErr = shutErr
 				s.closeErrMu.Unlock()
@@ -922,20 +896,9 @@ func (s *bridgeSession) beginShutdown() {
 			}
 		}
 
-		s.udpMu.Lock()
-		for k, sess := range s.udpSesses {
-			if sess.cancel != nil {
-				sess.cancel()
-			}
-			if sess.conn != nil {
-				_ = sess.conn.Close()
-			}
-			delete(s.udpSesses, k)
-		}
-		for k := range s.udpInflight {
-			delete(s.udpInflight, k)
-		}
-		s.udpMu.Unlock()
+		// Socket teardown belongs to this generation even if an outbound
+		// implementation takes longer than the driver to finish closing.
+		s.relayWG.Go(s.closeDatagrams)
 	})
 }
 
@@ -944,7 +907,7 @@ func (s *bridgeSession) startFinalizer() {
 		go func() {
 			defer close(s.done)
 			s.beginShutdown()
-			s.loopWG.Wait()
+			s.networkWG.Wait()
 			s.flushReinjectErrs(true)
 
 			var (
@@ -965,7 +928,9 @@ func (s *bridgeSession) startFinalizer() {
 				s.handleClosed = true
 			}
 			s.handleMu.Unlock()
-
+			if s.eventHandle != 0 {
+				s.stopEvents()
+			}
 			s.natMu.Lock()
 			s.tcpNat = make(map[natKey]*tcpNatEntry)
 			s.natMu.Unlock()
@@ -1034,6 +999,9 @@ func (s *bridgeSession) recordReinjectErr(err error) {
 	if s.errCounts == nil {
 		s.errCounts = make(map[string]int64)
 	}
+	if len(s.errCounts) >= 64 && s.errCounts[key] == 0 {
+		key = "other"
+	}
 	s.errCounts[key]++
 	shouldFlush := s.errLastFlush.IsZero() || now.Sub(s.errLastFlush) >= reinjectErrFlushInterval
 	s.errLogMu.Unlock()
@@ -1073,7 +1041,7 @@ func (s *bridgeSession) flushReinjectErrs(force bool) {
 	if total > 0 && s.cfg.LogFunc != nil {
 		// Sort keys for deterministic diagnostic output.
 		sortStrings(parts)
-		s.cfg.LogFunc(3, fmt.Sprintf("[winbridge] session #%d reinject failures (total=%d): %s", s.gen, total, strings.Join(parts, ", ")))
+		s.cfg.LogFunc(3, fmt.Sprintf("[winbridge] session #%d forwarding failures (total=%d): %s", s.gen, total, strings.Join(parts, ", ")))
 	}
 	if (qDrops > 0 || iDrops > 0) && s.cfg.LogFunc != nil {
 		s.cfg.LogFunc(3, fmt.Sprintf("[winbridge] session #%d UDP burst drops: queueFull=%d inflightCap=%d", s.gen, qDrops, iDrops))
@@ -1119,259 +1087,7 @@ func isTransientRouteErr(err error) bool {
 	}
 }
 
-func (s *bridgeSession) packetLoop(handle syscall.Handle) {
-	defer s.loopWG.Done()
-	pkt := make([]byte, 65535)
-	var addr WinDivertAddress
-	recvFailStreak := 0
-
-	for {
-		if s.ctx.Err() != nil || s.shuttingDown.Load() {
-			return
-		}
-		recvLen, callErr := s.bridge.ops.recv(handle, pkt, &addr)
-		if callErr != nil || recvLen == 0 {
-			if s.ctx.Err() != nil || s.shuttingDown.Load() {
-				return
-			}
-			recvFailStreak++
-			if recvFailStreak == 1 && s.cfg.LogFunc != nil {
-				s.cfg.LogFunc(3, fmt.Sprintf("[winbridge] session #%d WinDivertRecv error: %v", s.gen, callErr))
-			}
-			if isFatalWinDivertErr(callErr) || recvFailStreak >= 8 {
-				s.triggerFatal(fmt.Sprintf("WinDivertRecv failed %d times: %v", recvFailStreak, callErr))
-				return
-			}
-			backoff := time.Duration(recvFailStreak) * 25 * time.Millisecond
-			if backoff > 200*time.Millisecond {
-				backoff = 200 * time.Millisecond
-			}
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-time.After(backoff):
-			}
-			continue
-		}
-		recvFailStreak = 0
-		s.handleOutboundPacket(pkt[:recvLen], &addr)
-	}
-}
-
-func (s *bridgeSession) reinject(pkt []byte, addr *WinDivertAddress, recalcChecksums bool) {
-	if s.shuttingDown.Load() || s.ctx.Err() != nil {
-		return
-	}
-	if recalcChecksums {
-		addr.Flags &^= (addrFlagIPChecksum | addrFlagTCPChecksum | addrFlagUDPChecksum)
-		if s.bridge.ops != nil && s.bridge.ops.calcChecksums != nil {
-			s.bridge.ops.calcChecksums(pkt, addr)
-		}
-	}
-	s.handleMu.Lock()
-	if s.handleClosed || s.handle == 0 || s.handle == syscall.InvalidHandle {
-		s.handleMu.Unlock()
-		return
-	}
-	h := s.handle
-	_, callErr := s.bridge.ops.send(h, pkt, addr)
-	s.handleMu.Unlock()
-	if callErr == nil {
-		s.sendFailStreak.Store(0)
-		return
-	}
-	if s.shuttingDown.Load() || s.ctx.Err() != nil {
-		return
-	}
-	s.recordReinjectErr(callErr)
-	if isFatalWinDivertErr(callErr) {
-		s.triggerFatal(fmt.Sprintf("WinDivertSend fatal error: %v", callErr))
-		return
-	}
-	if !isTransientRouteErr(callErr) {
-		if streak := s.sendFailStreak.Add(1); streak >= 32 {
-			s.triggerFatal(fmt.Sprintf("WinDivertSend failed %d consecutive times: %v", streak, callErr))
-		}
-	}
-}
-
-func (s *bridgeSession) handleOutboundPacket(pkt []byte, addr *WinDivertAddress) {
-	if len(pkt) < 20 {
-		s.reinject(pkt, addr, false)
-		return
-	}
-	ver := pkt[0] >> 4
-	var (
-		isV6   bool
-		proto  uint8
-		hdrLen int
-		srcIP  netip.Addr
-		dstIP  netip.Addr
-	)
-	if ver == 4 {
-		ihl := int(pkt[0]&0x0f) * 4
-		if ihl < 20 || len(pkt) < ihl {
-			s.reinject(pkt, addr, false)
-			return
-		}
-		hdrLen = ihl
-		proto = pkt[9]
-		srcIP = netip.AddrFrom4([4]byte{pkt[12], pkt[13], pkt[14], pkt[15]})
-		dstIP = netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]})
-	} else if ver == 6 {
-		if len(pkt) < 40 {
-			s.reinject(pkt, addr, false)
-			return
-		}
-		isV6 = true
-		hdrLen = 40
-		proto = pkt[6]
-		var s6, d6 [16]byte
-		copy(s6[:], pkt[8:24])
-		copy(d6[:], pkt[24:40])
-		srcIP = netip.AddrFrom16(s6)
-		dstIP = netip.AddrFrom16(d6)
-	} else {
-		s.reinject(pkt, addr, false)
-		return
-	}
-
-	if proto == 6 { // TCP
-		if len(pkt) < hdrLen+20 {
-			s.reinject(pkt, addr, false)
-			return
-		}
-		srcPort := binary.BigEndian.Uint16(pkt[hdrLen : hdrLen+2])
-		dstPort := binary.BigEndian.Uint16(pkt[hdrLen+2 : hdrLen+4])
-		tcpFlags := pkt[hdrLen+13]
-
-		// 1. Reply packet emitted by our local TCP relay back to the intercepted App
-		if srcPort == s.relayPort {
-			key := natKey{remoteIP: dstIP, clientPort: dstPort}
-			s.natMu.RLock()
-			entry := s.tcpNat[key]
-			s.natMu.RUnlock()
-			if entry == nil {
-				return // drop stale relay packet
-			}
-			entry.lastSeen.Store(time.Now().Unix())
-			swapIPAddrs(pkt, isV6)
-			binary.BigEndian.PutUint16(pkt[hdrLen:hdrLen+2], entry.origDstPort)
-			addr.Flags &^= addrFlagOutbound
-			s.reinject(pkt, addr, true)
-			return
-		}
-
-		// 2. Always bypass LAN / private / loopback / multicast destinations
-		if isBypassDestination(dstIP) {
-			s.reinject(pkt, addr, false)
-			return
-		}
-
-		// 3. Fast path for already-tracked TCP flow
-		key := natKey{remoteIP: dstIP, clientPort: srcPort}
-		s.natMu.RLock()
-		existing := s.tcpNat[key]
-		s.natMu.RUnlock()
-		if existing != nil {
-			existing.lastSeen.Store(time.Now().Unix())
-			swapIPAddrs(pkt, isV6)
-			binary.BigEndian.PutUint16(pkt[hdrLen+2:hdrLen+4], s.relayPort)
-			addr.Flags &^= addrFlagOutbound
-			s.reinject(pkt, addr, true)
-			return
-		}
-
-		// 4. Only inspect process ownership on fresh SYN packets
-		isSyn := (tcpFlags&0x02) != 0 && (tcpFlags&0x10) == 0
-		if !isSyn {
-			s.reinject(pkt, addr, false)
-			return
-		}
-
-		pid := findTCPOwnerPID(isV6, srcIP, srcPort)
-		if pid == 0 || pid == s.bridge.selfPID {
-			s.reinject(pkt, addr, false)
-			return
-		}
-		execPath := s.bridge.resolvePIDPath(pid)
-		if m := s.matcher.Load(); isProtectedBridgePeer(execPath) || m == nil || !m.shouldIntercept(execPath) {
-			s.reinject(pkt, addr, false)
-			return
-		}
-
-		natEnt := &tcpNatEntry{
-			origDstPort: dstPort,
-			pid:         pid,
-			execPath:    execPath,
-		}
-		natEnt.lastSeen.Store(time.Now().Unix())
-		s.natMu.Lock()
-		s.tcpNat[key] = natEnt
-		s.natMu.Unlock()
-
-		swapIPAddrs(pkt, isV6)
-		binary.BigEndian.PutUint16(pkt[hdrLen+2:hdrLen+4], s.relayPort)
-		addr.Flags &^= addrFlagOutbound
-		s.reinject(pkt, addr, true)
-		return
-	}
-
-	if proto == 17 { // UDP
-		if len(pkt) < hdrLen+8 {
-			s.reinject(pkt, addr, false)
-			return
-		}
-		if isBypassDestination(dstIP) {
-			s.reinject(pkt, addr, false)
-			return
-		}
-		srcPort := binary.BigEndian.Uint16(pkt[hdrLen : hdrLen+2])
-		dstPort := binary.BigEndian.Uint16(pkt[hdrLen+2 : hdrLen+4])
-		payload := pkt[hdrLen+8:]
-
-		// Fast path for already-established or in-flight intercepted UDP flow
-		ukey := udpKey{srcIP: srcIP, srcPort: srcPort}
-		s.udpMu.Lock()
-		hasUDP := s.udpSesses[ukey] != nil || s.udpInflight[ukey] != nil
-		s.udpMu.Unlock()
-
-		if !hasUDP {
-			pid := findUDPOwnerPID(isV6, srcIP, srcPort)
-			if pid == 0 || pid == s.bridge.selfPID {
-				s.reinject(pkt, addr, false)
-				return
-			}
-			execPath := s.bridge.resolvePIDPath(pid)
-			if m := s.matcher.Load(); isProtectedBridgePeer(execPath) || m == nil || !m.shouldIntercept(execPath) {
-				s.reinject(pkt, addr, false)
-				return
-			}
-		}
-
-		// Drop QUIC (UDP 443) for intercepted apps so Chromium/Electron/gRPC immediately fall back
-		// to TCP 443, where our TLS SNI sniffer overrides GFW-poisoned / IPv6 destinations cleanly.
-		if dstPort == 443 {
-			return
-		}
-
-		// Divert remaining UDP datagrams directly through sing-box proxy outbound.
-		// Enqueue synchronously in packetLoop arrival order (non-blocking) so steady-state
-		// UDP flows avoid per-packet goroutine allocation and preserve per-flow FIFO order.
-		if s.cfg.ProxyDialer != nil {
-			payloadCopy := append([]byte(nil), payload...)
-			ifIdx := addr.ifIdx()
-			subIdx := binary.LittleEndian.Uint32(addr.Data[4:8])
-			s.dispatchUDP(isV6, srcIP, srcPort, dstIP, dstPort, ifIdx, subIdx, payloadCopy)
-			return
-		}
-	}
-
-	s.reinject(pkt, addr, false)
-}
-
 func (s *bridgeSession) acceptLoop() {
-	defer s.loopWG.Done()
 	for {
 		conn, err := s.tcpLn.Accept()
 		if err != nil {
@@ -1380,7 +1096,7 @@ func (s *bridgeSession) acceptLoop() {
 			}
 			continue
 		}
-		go s.handleTCPConn(conn)
+		s.relayWG.Go(func() { s.handleTCPConn(conn) })
 	}
 }
 
@@ -1389,376 +1105,56 @@ func (s *bridgeSession) handleTCPConn(clientConn net.Conn) {
 	if s.ctx.Err() != nil || s.shuttingDown.Load() {
 		return
 	}
-	if tc, ok := clientConn.(*net.TCPConn); ok {
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(30 * time.Second)
-	}
-	stopClientClose := context.AfterFunc(s.ctx, func() {
-		_ = clientConn.Close()
-	})
-	defer stopClientClose()
-
 	ra, ok := clientConn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
 		return
 	}
-	remoteIP, ok := netip.AddrFromSlice(ra.IP)
+	la, ok := clientConn.LocalAddr().(*net.TCPAddr)
 	if !ok {
 		return
 	}
-	remoteIP = remoteIP.Unmap()
-	key := natKey{remoteIP: remoteIP, clientPort: uint16(ra.Port)}
+	remoteIP := ra.AddrPort().Addr().Unmap()
+	key := natKey{localIP: la.AddrPort().Addr().Unmap(), remoteIP: remoteIP, clientPort: uint16(ra.Port)}
 
 	s.natMu.RLock()
 	entry := s.tcpNat[key]
+	if entry != nil {
+		entry.activeConns.Add(1)
+		entry.accepted.Store(true)
+	}
 	s.natMu.RUnlock()
 	if entry == nil {
 		return
 	}
-	entry.activeConns.Add(1)
 	defer func() {
-		entry.lastSeen.Store(time.Now().Unix())
+		entry.lastSeen.Store(s.now.Load())
 		entry.activeConns.Add(-1)
 	}()
 
-	// Peek initial TLS ClientHello SNI or HTTP Host header (SendDomainToProxy parity with ProxyBridge)
-	// so GFW-poisoned local DNS IPs and IPv6 addresses on IPv4-only VPSes are bypassed cleanly.
-	// 500ms accommodates multi-segment TLS ClientHello records (e.g. Go 1.24+ ML-KEM768 hybrid key shares).
-	sniffedHost, initialData := peekClientDomain(clientConn, 500*time.Millisecond)
-	targetHost := remoteIP.String()
-	if sniffedHost != "" {
-		targetHost = sniffedHost
-	}
-
-	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(entry.origDstPort)))
-	upstream, err := dialSOCKS5(s.ctx, fmt.Sprintf("127.0.0.1:%d", s.cfg.MixedPort), targetAddr)
-	if err != nil {
-		return
-	}
-	defer upstream.Close()
-	if tc, ok := upstream.(*net.TCPConn); ok {
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(30 * time.Second)
-	}
-	stopUpstreamClose := context.AfterFunc(s.ctx, func() {
-		_ = upstream.Close()
-	})
-	defer stopUpstreamClose()
-
-	if len(initialData) > 0 {
-		if _, err := upstream.Write(initialData); err != nil {
-			return
-		}
-	}
-
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(upstream, clientConn)
-		if tc, ok := upstream.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(clientConn, upstream)
-		if tc, ok := clientConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-		done <- struct{}{}
-	}()
-	<-done
-	<-done
-}
-
-func (sess *udpSession) enqueueAsync(s *bridgeSession, pkts ...udpQueuedPacket) {
-	if len(pkts) == 0 || sess.conn == nil || s.ctx.Err() != nil || s.shuttingDown.Load() {
-		return
-	}
-	sess.writeMu.Lock()
-	for _, qp := range pkts {
-		if len(sess.writeQ) >= maxUDPQueuedPerKey {
-			s.udpQueueDrops.Add(1)
-			continue
-		}
-		sess.writeQ = append(sess.writeQ, qp)
-	}
-	startDrainer := !sess.writing && len(sess.writeQ) > 0
-	if startDrainer {
-		sess.writing = true
-	}
-	sess.writeMu.Unlock()
-
-	if startDrainer {
-		go sess.drainWriteQueue(s)
+	if err := relayTCP(s.ctx, clientConn, netip.AddrPortFrom(remoteIP, entry.origDstPort), s.cfg.MixedPort); err != nil && s.ctx.Err() == nil {
+		s.recordReinjectErr(errRelay)
 	}
 }
 
-func (sess *udpSession) enqueueAndDrain(s *bridgeSession, pkts ...udpQueuedPacket) {
-	if len(pkts) == 0 || sess.conn == nil {
-		return
-	}
-	sess.writeMu.Lock()
-	for _, qp := range pkts {
-		if len(sess.writeQ) >= maxUDPQueuedPerKey {
-			s.udpQueueDrops.Add(1)
-			continue
-		}
-		sess.writeQ = append(sess.writeQ, qp)
-	}
-	if sess.writing {
-		sess.writeMu.Unlock()
-		return
-	}
-	sess.writing = true
-	sess.writeMu.Unlock()
-
-	sess.drainWriteQueue(s)
-}
-
-func (sess *udpSession) drainWriteQueue(s *bridgeSession) {
-	for {
-		sess.writeMu.Lock()
-		if len(sess.writeQ) == 0 || s.ctx.Err() != nil || s.shuttingDown.Load() {
-			sess.writeQ = nil
-			sess.writing = false
-			sess.writeMu.Unlock()
-			return
-		}
-		qp := sess.writeQ[0]
-		sess.writeQ[0] = udpQueuedPacket{}
-		sess.writeQ = sess.writeQ[1:]
-		if len(sess.writeQ) == 0 {
-			sess.writeQ = nil
-		}
-		conn := sess.conn
-		sess.writeMu.Unlock()
-
-		if conn != nil {
-			_, _ = conn.WriteTo(qp.payload, &net.UDPAddr{IP: qp.dstIP.AsSlice(), Port: int(qp.dstPort)})
-		}
-	}
-}
-
-// dispatchUDP enqueues a UDP datagram without blocking packetLoop, preserving per-flow
-// arrival order while spawning at most one goroutine per new flow or idle drainer.
-func (s *bridgeSession) dispatchUDP(
-	isV6 bool,
-	srcIP netip.Addr,
-	srcPort uint16,
-	dstIP netip.Addr,
-	dstPort uint16,
-	ifIdx uint32,
-	subIdx uint32,
-	payload []byte,
-) {
-	if s.ctx.Err() != nil || s.shuttingDown.Load() {
-		return
-	}
-	ukey := udpKey{srcIP: srcIP, srcPort: srcPort}
-	qp := udpQueuedPacket{dstIP: dstIP, dstPort: dstPort, payload: payload}
-
-	s.udpMu.Lock()
-	if sess := s.udpSesses[ukey]; sess != nil {
-		sess.lastActive.Store(time.Now().Unix())
-		s.udpMu.Unlock()
-		sess.enqueueAsync(s, qp)
-		return
-	}
-	if s.udpInflight == nil {
-		s.udpInflight = make(map[udpKey]*udpPendingCreate)
-	}
-	if pend := s.udpInflight[ukey]; pend != nil {
-		if len(pend.queued) < maxUDPQueuedPerKey {
-			pend.queued = append(pend.queued, qp)
-		} else {
-			s.udpQueueDrops.Add(1)
-		}
-		s.udpMu.Unlock()
-		return
-	}
-	if len(s.udpInflight) >= maxUDPInflightCreates {
-		s.udpInflightDrops.Add(1)
-		s.udpMu.Unlock()
-		return
-	}
-	pend := &udpPendingCreate{queued: []udpQueuedPacket{qp}}
-	s.udpInflight[ukey] = pend
-	s.udpMu.Unlock()
-
-	go s.createAndDrainUDP(ukey, pend, isV6, dstIP, dstPort, ifIdx, subIdx)
-}
-
-func (s *bridgeSession) createAndDrainUDP(
-	ukey udpKey,
-	pend *udpPendingCreate,
-	isV6 bool,
-	dstIP netip.Addr,
-	dstPort uint16,
-	ifIdx uint32,
-	subIdx uint32,
-) {
-	sCtx, sCancel := context.WithCancel(s.ctx)
-	dstAddr := M.SocksaddrFrom(dstIP, dstPort)
-	pConn, err := s.cfg.ProxyDialer.ListenPacket(sCtx, dstAddr)
-
-	s.udpMu.Lock()
-	if curPend, ok := s.udpInflight[ukey]; ok && curPend == pend {
-		delete(s.udpInflight, ukey)
-	}
-	queued := pend.queued
-	pend.queued = nil
-
-	if err != nil || s.ctx.Err() != nil || s.shuttingDown.Load() {
-		s.udpMu.Unlock()
-		sCancel()
-		if pConn != nil {
-			_ = pConn.Close()
-		}
-		return
-	}
-
-	var (
-		targetSess     *udpSession
-		drainNewlyMade bool
-	)
-	if existing := s.udpSesses[ukey]; existing != nil {
-		existing.lastActive.Store(time.Now().Unix())
-		targetSess = existing
-		s.udpMu.Unlock()
-		sCancel()
-		_ = pConn.Close()
-	} else {
-		// Seed writeQ with initial packets and mark writing=true BEFORE publishing sess into
-		// s.udpSesses so newly arriving packets append strictly behind queued packets (FIFO).
-		sess := &udpSession{
-			key:        ukey,
-			origIfIdx:  ifIdx,
-			origSubIdx: subIdx,
-			isV6:       isV6,
-			conn:       pConn,
-			cancel:     sCancel,
-			writeQ:     queued,
-			writing:    len(queued) > 0,
-		}
-		sess.lastActive.Store(time.Now().Unix())
-		s.udpSesses[ukey] = sess
-		targetSess = sess
-		drainNewlyMade = len(queued) > 0
-		s.udpMu.Unlock()
-		go s.udpReadLoop(sCtx, sess)
-	}
-
-	if drainNewlyMade {
-		targetSess.drainWriteQueue(s)
-	} else if targetSess != nil {
-		targetSess.enqueueAndDrain(s, queued...)
-	}
-}
-
-func (s *bridgeSession) forwardUDP(
-	isV6 bool,
-	srcIP netip.Addr,
-	srcPort uint16,
-	dstIP netip.Addr,
-	dstPort uint16,
-	ifIdx uint32,
-	subIdx uint32,
-	payload []byte,
-) {
-	if s.ctx.Err() != nil || s.shuttingDown.Load() {
-		return
-	}
-	ukey := udpKey{srcIP: srcIP, srcPort: srcPort}
-	qp := udpQueuedPacket{dstIP: dstIP, dstPort: dstPort, payload: payload}
-
-	s.udpMu.Lock()
-	if sess := s.udpSesses[ukey]; sess != nil {
-		sess.lastActive.Store(time.Now().Unix())
-		s.udpMu.Unlock()
-		if s.ctx.Err() == nil && !s.shuttingDown.Load() {
-			sess.enqueueAndDrain(s, qp)
-		}
-		return
-	}
-	if s.udpInflight == nil {
-		s.udpInflight = make(map[udpKey]*udpPendingCreate)
-	}
-	if pend := s.udpInflight[ukey]; pend != nil {
-		if len(pend.queued) < maxUDPQueuedPerKey {
-			pend.queued = append(pend.queued, qp)
-		} else {
-			s.udpQueueDrops.Add(1)
-		}
-		s.udpMu.Unlock()
-		return
-	}
-	if len(s.udpInflight) >= maxUDPInflightCreates {
-		s.udpInflightDrops.Add(1)
-		s.udpMu.Unlock()
-		return
-	}
-	pend := &udpPendingCreate{queued: []udpQueuedPacket{qp}}
-	s.udpInflight[ukey] = pend
-	s.udpMu.Unlock()
-
-	s.createAndDrainUDP(ukey, pend, isV6, dstIP, dstPort, ifIdx, subIdx)
-}
-
-func (s *bridgeSession) udpReadLoop(ctx context.Context, sess *udpSession) {
-	buf := make([]byte, 65535)
-	for {
-		_ = sess.conn.SetReadDeadline(time.Now().Add(45 * time.Second))
-		n, from, err := sess.conn.ReadFrom(buf)
-		if err != nil {
-			break
-		}
-		if ctx.Err() != nil || s.shuttingDown.Load() || n == 0 {
-			break
-		}
-		sess.lastActive.Store(time.Now().Unix())
-		fromAddr := M.SocksaddrFromNet(from)
-		if !fromAddr.IsValid() || !fromAddr.Addr.IsValid() {
-			continue
-		}
-		fromIP := fromAddr.Addr.Unmap()
-		if fromIP.Is6() != sess.isV6 {
-			continue
-		}
-		pkt := buildUDPPacket(sess.isV6, fromIP, fromAddr.Port, sess.key.srcIP, sess.key.srcPort, buf[:n])
-		if len(pkt) == 0 {
-			continue
-		}
-		var addr WinDivertAddress
-		if sess.isV6 {
-			addr.Flags |= addrFlagIPv6
-		}
-		binary.LittleEndian.PutUint32(addr.Data[0:4], sess.origIfIdx)
-		binary.LittleEndian.PutUint32(addr.Data[4:8], sess.origSubIdx)
-		s.reinject(pkt, &addr, true)
-	}
-
-	s.udpMu.Lock()
-	if cur := s.udpSesses[sess.key]; cur == sess {
-		delete(s.udpSesses, sess.key)
-	}
-	s.udpMu.Unlock()
-	if sess.cancel != nil {
-		sess.cancel()
-	}
-	_ = sess.conn.Close()
-}
+var errRelay = errors.New("TCP mixed relay")
 
 func (s *bridgeSession) cleanupLoop() {
-	defer s.loopWG.Done()
-	ticker := time.NewTicker(20 * time.Second)
+	ticker := time.NewTicker(time.Second)
+	lastSweep := s.now.Load()
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case tick := <-ticker.C:
+			now := tick.Unix()
+			s.now.Store(now)
+			if now >= lastSweep && now-lastSweep < 10 {
+				continue
+			}
+			lastSweep = now
+			s.owners.expire(now)
 			s.flushReinjectErrs(false)
-			now := time.Now().Unix()
 			s.natMu.Lock()
 			for k, e := range s.tcpNat {
 				if e.activeConns.Load() <= 0 && now-e.lastSeen.Load() > 120 {
@@ -1767,19 +1163,18 @@ func (s *bridgeSession) cleanupLoop() {
 			}
 			s.natMu.Unlock()
 
+			var expired []*udpSession
 			s.udpMu.Lock()
 			for k, u := range s.udpSesses {
-				if now-u.lastActive.Load() > 60 {
-					if u.cancel != nil {
-						u.cancel()
-					}
-					if u.conn != nil {
-						_ = u.conn.Close()
-					}
+				if now-u.lastActive.Load() > udpIdleSeconds {
+					expired = append(expired, u)
 					delete(s.udpSesses, k)
 				}
 			}
 			s.udpMu.Unlock()
+			for _, u := range expired {
+				u.close()
+			}
 
 			s.bridge.pidMu.Lock()
 			for pid, item := range s.bridge.pidCache {
@@ -1792,8 +1187,7 @@ func (s *bridgeSession) cleanupLoop() {
 	}
 }
 
-func (b *Bridge) resolvePIDPath(pid uint32) string {
-	now := time.Now().Unix()
+func (b *Bridge) resolvePIDPath(pid uint32, now int64) string {
 	b.pidMu.RLock()
 	if item, ok := b.pidCache[pid]; ok && now < item.expireAt {
 		b.pidMu.RUnlock()
@@ -1813,478 +1207,15 @@ func (b *Bridge) resolvePIDPath(pid uint32) string {
 	}
 	p := windows.UTF16ToString(buf[:sz])
 	b.pidMu.Lock()
-	b.pidCache[pid] = pidCacheItem{execPath: p, expireAt: now + 30}
+	if len(b.pidCache) >= maxPIDPaths {
+		for victim := range b.pidCache {
+			delete(b.pidCache, victim)
+			break
+		}
+	}
+	b.pidCache[pid] = pidCacheItem{execPath: p, expireAt: now + 5}
 	b.pidMu.Unlock()
 	return p
-}
-
-func swapIPAddrs(pkt []byte, isV6 bool) {
-	if !isV6 {
-		var tmp [4]byte
-		copy(tmp[:], pkt[12:16])
-		copy(pkt[12:16], pkt[16:20])
-		copy(pkt[16:20], tmp[:])
-	} else {
-		var tmp [16]byte
-		copy(tmp[:], pkt[8:24])
-		copy(pkt[8:24], pkt[24:40])
-		copy(pkt[24:40], tmp[:])
-	}
-}
-
-func buildUDPPacket(isV6 bool, srcIP netip.Addr, srcPort uint16, dstIP netip.Addr, dstPort uint16, payload []byte) []byte {
-	udpLen := 8 + len(payload)
-	if !isV6 {
-		if !srcIP.Is4() || !dstIP.Is4() {
-			return nil
-		}
-		totalLen := 20 + udpLen
-		if totalLen > 65535 {
-			return nil
-		}
-		pkt := make([]byte, totalLen)
-		pkt[0] = 0x45
-		binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
-		pkt[8] = 64 // TTL
-		pkt[9] = 17 // UDP
-		s4 := srcIP.As4()
-		d4 := dstIP.As4()
-		copy(pkt[12:16], s4[:])
-		copy(pkt[16:20], d4[:])
-		binary.BigEndian.PutUint16(pkt[20:22], srcPort)
-		binary.BigEndian.PutUint16(pkt[22:24], dstPort)
-		binary.BigEndian.PutUint16(pkt[24:26], uint16(udpLen))
-		copy(pkt[28:], payload)
-		return pkt
-	}
-	if !srcIP.Is6() || !dstIP.Is6() {
-		return nil
-	}
-	totalLen := 40 + udpLen
-	if totalLen > 65535 {
-		return nil
-	}
-	pkt := make([]byte, totalLen)
-	pkt[0] = 0x60
-	binary.BigEndian.PutUint16(pkt[4:6], uint16(udpLen))
-	pkt[6] = 17 // UDP
-	pkt[7] = 64 // HopLimit
-	s16 := srcIP.As16()
-	d16 := dstIP.As16()
-	copy(pkt[8:24], s16[:])
-	copy(pkt[24:40], d16[:])
-	binary.BigEndian.PutUint16(pkt[40:42], srcPort)
-	binary.BigEndian.PutUint16(pkt[42:44], dstPort)
-	binary.BigEndian.PutUint16(pkt[44:46], uint16(udpLen))
-	copy(pkt[48:], payload)
-	return pkt
-}
-
-func isBypassDestination(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	if ip.Is4() {
-		b := ip.As4()
-		if b[0] == 255 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) {
-			return true
-		}
-	}
-	return false
-}
-
-// RFC 1928 minimal SOCKS5 TCP CONNECT client to sing-box local mixed inbound.
-func dialSOCKS5(ctx context.Context, socksAddr, targetAddr string) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", socksAddr)
-	if err != nil {
-		return nil, err
-	}
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-
-	// Method negotiation: VER=5, NMETHODS=1, NO AUTH(0)
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	var mResp [2]byte
-	if _, err := io.ReadFull(conn, mResp[:]); err != nil || mResp[0] != 0x05 || mResp[1] != 0x00 {
-		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 auth failed")
-	}
-
-	host, portStr, err := net.SplitHostPort(targetAddr)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	portNum, err := strconv.Atoi(portStr)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-
-	req := make([]byte, 0, 22)
-	req = append(req, 0x05, 0x01, 0x00) // VER, CMD=CONNECT, RSV
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if ip.Is4() {
-			a4 := ip.As4()
-			req = append(req, 0x01)
-			req = append(req, a4[:]...)
-		} else {
-			a16 := ip.As16()
-			req = append(req, 0x04)
-			req = append(req, a16[:]...)
-		}
-	} else {
-		req = append(req, 0x03, byte(len(host)))
-		req = append(req, host...)
-	}
-	req = append(req, byte(portNum>>8), byte(portNum&0xff))
-
-	if _, err := conn.Write(req); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-
-	var hdr [4]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[1] != 0x00 {
-		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 connect rejected (rep=%d)", hdr[1])
-	}
-	var skipLen int
-	switch hdr[3] {
-	case 0x01:
-		skipLen = 4 + 2
-	case 0x04:
-		skipLen = 16 + 2
-	case 0x03:
-		var lb [1]byte
-		if _, err := io.ReadFull(conn, lb[:]); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		skipLen = int(lb[0]) + 2
-	}
-	if skipLen > 0 {
-		discard := make([]byte, skipLen)
-		if _, err := io.ReadFull(conn, discard); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-	}
-	_ = conn.SetDeadline(time.Time{})
-	return conn, nil
-}
-
-// Synchronous Windows IP Helper API PID lookups (zero race condition on first SYN / UDP packet).
-func findTCPOwnerPID(isV6 bool, localIP netip.Addr, localPort uint16) uint32 {
-	family := uintptr(afInet)
-	if isV6 {
-		family = uintptr(afInet6)
-	}
-	var size uint32
-	_, _, _ = procGetExtTcpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, family, tcpTableOwnerPIDAll, 0)
-	if size == 0 {
-		return 0
-	}
-	buf := make([]byte, size+256)
-	size = uint32(len(buf))
-	ret, _, _ := procGetExtTcpTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, family, tcpTableOwnerPIDAll, 0)
-	if ret != 0 || size < 4 {
-		return 0
-	}
-	count := int(binary.LittleEndian.Uint32(buf[0:4]))
-	if !isV6 {
-		// MIB_TCPROW_OWNER_PID: State(4), LocalAddr(4), LocalPort(4, net-order in low 16), RemoteAddr(4), RemotePort(4), OwningPid(4) = 24 bytes
-		const rowSize = 24
-		l4 := localIP.As4()
-		for i := 0; i < count; i++ {
-			off := 4 + i*rowSize
-			if off+rowSize > len(buf) {
-				break
-			}
-			port := binary.BigEndian.Uint16(buf[off+8 : off+10])
-			if port != localPort {
-				continue
-			}
-			if buf[off+4] == l4[0] && buf[off+5] == l4[1] && buf[off+6] == l4[2] && buf[off+7] == l4[3] {
-				return binary.LittleEndian.Uint32(buf[off+20 : off+24])
-			}
-		}
-		// Fallback match by port alone if bound on 0.0.0.0
-		for i := 0; i < count; i++ {
-			off := 4 + i*rowSize
-			if off+rowSize > len(buf) {
-				break
-			}
-			if binary.BigEndian.Uint16(buf[off+8:off+10]) == localPort {
-				return binary.LittleEndian.Uint32(buf[off+20 : off+24])
-			}
-		}
-		return 0
-	}
-	// MIB_TCP6ROW_OWNER_PID: LocalAddr(16), LocalScope(4), LocalPort(4), RemoteAddr(16), RemoteScope(4), RemotePort(4), State(4), OwningPid(4) = 56 bytes
-	const row6Size = 56
-	l16 := localIP.As16()
-	var fallback6 uint32
-	for i := 0; i < count; i++ {
-		off := 4 + i*row6Size
-		if off+row6Size > len(buf) {
-			break
-		}
-		if binary.BigEndian.Uint16(buf[off+20:off+22]) != localPort {
-			continue
-		}
-		pid := binary.LittleEndian.Uint32(buf[off+52 : off+56])
-		match := true
-		for k := 0; k < 16; k++ {
-			if buf[off+k] != l16[k] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return pid
-		}
-		if fallback6 == 0 {
-			fallback6 = pid
-		}
-	}
-	return fallback6
-}
-
-func isProtectedBridgePeer(execPath string) bool {
-	if execPath == "" {
-		return false
-	}
-	base := strings.ToLower(filepath.Base(execPath))
-	return base == "proxybridgesvc.exe" || base == "proxybridge.exe"
-}
-
-// peekClientDomain reads the initial TLS ClientHello (including multi-segment post-quantum ML-KEM hellos)
-// or HTTP/1.x request from clientConn to extract the target domain name before dialing SOCKS5.
-func peekClientDomain(conn net.Conn, timeout time.Duration) (string, []byte) {
-	if timeout <= 0 {
-		timeout = 150 * time.Millisecond
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
-
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if n <= 0 {
-		return "", nil
-	}
-	data := make([]byte, n)
-	copy(data, buf[:n])
-
-	// If this looks like a TLS Handshake record (0x16, version 0x03 0x00..0x04), ensure we read
-	// the complete ClientHello record (post-quantum X25519MLKEM768 ClientHellos often span 2 TCP segments).
-	if len(data) >= 5 && data[0] == 0x16 && data[1] == 0x03 && data[2] <= 0x04 {
-		recLen := 5 + int(binary.BigEndian.Uint16(data[3:5]))
-		if recLen > len(data) && recLen <= 16384 && err == nil {
-			full := make([]byte, recLen)
-			copy(full, data)
-			got := len(data)
-			for got < recLen {
-				m, rerr := conn.Read(full[got:])
-				if m > 0 {
-					got += m
-				}
-				if rerr != nil {
-					break
-				}
-			}
-			data = full[:got]
-		}
-		if sni := extractTLSSNI(data); isValidDomainName(sni) {
-			return sni, data
-		}
-		return "", data
-	}
-
-	if host := extractHTTPHost(data); isValidDomainName(host) {
-		return host, data
-	}
-	return "", data
-}
-
-// extractTLSSNI parses RFC 5246 / RFC 8446 TLS ClientHello Server Name Indication (extension 0x0000).
-func extractTLSSNI(data []byte) string {
-	// TLS record header (5) + Handshake header (4) + Version (2) + Random (32) = 43 bytes minimum
-	if len(data) < 44 || data[0] != 0x16 || data[5] != 0x01 {
-		return ""
-	}
-	recEnd := 5 + int(binary.BigEndian.Uint16(data[3:5]))
-	if recEnd > len(data) {
-		recEnd = len(data)
-	}
-	pos := 5 + 4 + 2 + 32 // skip record hdr, handshake hdr, client_version, random
-	if pos >= recEnd {
-		return ""
-	}
-	// Session ID
-	sessLen := int(data[pos])
-	pos += 1 + sessLen
-	if pos+2 > recEnd {
-		return ""
-	}
-	// Cipher Suites
-	csLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
-	pos += 2 + csLen
-	if pos+1 > recEnd {
-		return ""
-	}
-	// Compression Methods
-	compLen := int(data[pos])
-	pos += 1 + compLen
-	if pos+2 > recEnd {
-		return ""
-	}
-	// Extensions
-	extTotalLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
-	pos += 2
-	extEnd := pos + extTotalLen
-	if extEnd > recEnd {
-		extEnd = recEnd
-	}
-	for pos+4 <= extEnd {
-		extType := binary.BigEndian.Uint16(data[pos : pos+2])
-		extLen := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
-		pos += 4
-		if pos+extLen > extEnd {
-			break
-		}
-		if extType == 0x0000 { // server_name
-			if extLen < 5 {
-				return ""
-			}
-			listLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
-			sPos := pos + 2
-			sEnd := sPos + listLen
-			if sEnd > pos+extLen {
-				sEnd = pos + extLen
-			}
-			for sPos+3 <= sEnd {
-				nameType := data[sPos]
-				nameLen := int(binary.BigEndian.Uint16(data[sPos+1 : sPos+3]))
-				sPos += 3
-				if sPos+nameLen > sEnd {
-					break
-				}
-				if nameType == 0x00 && nameLen > 0 {
-					return strings.TrimSpace(string(data[sPos : sPos+nameLen]))
-				}
-				sPos += nameLen
-			}
-			return ""
-		}
-		pos += extLen
-	}
-	return ""
-}
-
-func extractHTTPHost(data []byte) string {
-	s := string(data)
-	// Fast prefix check for standard HTTP methods
-	isHTTP := false
-	for _, m := range []string{"GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "CONNECT "} {
-		if strings.HasPrefix(s, m) {
-			isHTTP = true
-			break
-		}
-	}
-	if !isHTTP {
-		return ""
-	}
-	for _, line := range strings.Split(s, "\r\n") {
-		if line == "" {
-			break
-		}
-		if len(line) > 5 && strings.EqualFold(line[:5], "host:") {
-			val := strings.TrimSpace(line[5:])
-			if h, _, err := net.SplitHostPort(val); err == nil {
-				return h
-			}
-			return strings.Trim(val, "[]")
-		}
-	}
-	return ""
-}
-
-func isValidDomainName(host string) bool {
-	h := strings.TrimSpace(host)
-	if len(h) == 0 || len(h) > 253 || !strings.Contains(h, ".") {
-		return false
-	}
-	if _, err := netip.ParseAddr(h); err == nil {
-		return false
-	}
-	for i := 0; i < len(h); i++ {
-		c := h[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
-		if !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func findUDPOwnerPID(isV6 bool, localIP netip.Addr, localPort uint16) uint32 {
-	family := uintptr(afInet)
-	if isV6 {
-		family = uintptr(afInet6)
-	}
-	var size uint32
-	_, _, _ = procGetExtUdpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, family, udpTableOwnerPID, 0)
-	if size == 0 {
-		return 0
-	}
-	buf := make([]byte, size+256)
-	size = uint32(len(buf))
-	ret, _, _ := procGetExtUdpTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, family, udpTableOwnerPID, 0)
-	if ret != 0 || size < 4 {
-		return 0
-	}
-	count := int(binary.LittleEndian.Uint32(buf[0:4]))
-	if !isV6 {
-		// MIB_UDPROW_OWNER_PID: LocalAddr(4), LocalPort(4), OwningPid(4) = 12 bytes
-		const rowSize = 12
-		var fallback uint32
-		l4 := localIP.As4()
-		for i := 0; i < count; i++ {
-			off := 4 + i*rowSize
-			if off+rowSize > len(buf) {
-				break
-			}
-			if binary.BigEndian.Uint16(buf[off+4:off+6]) != localPort {
-				continue
-			}
-			pid := binary.LittleEndian.Uint32(buf[off+8 : off+12])
-			if buf[off] == l4[0] && buf[off+1] == l4[1] && buf[off+2] == l4[2] && buf[off+3] == l4[3] {
-				return pid
-			}
-			if fallback == 0 {
-				fallback = pid
-			}
-		}
-		return fallback
-	}
-	// MIB_UDP6ROW_OWNER_PID: LocalAddr(16), LocalScope(4), LocalPort(4), OwningPid(4) = 28 bytes
-	const row6Size = 28
-	for i := 0; i < count; i++ {
-		off := 4 + i*row6Size
-		if off+row6Size > len(buf) {
-			break
-		}
-		if binary.BigEndian.Uint16(buf[off+20:off+22]) == localPort {
-			return binary.LittleEndian.Uint32(buf[off+24 : off+28])
-		}
-	}
-	return 0
 }
 
 func ensureInboundFirewallRule(coreExecPath string) {

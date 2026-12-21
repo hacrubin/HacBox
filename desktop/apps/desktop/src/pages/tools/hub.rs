@@ -6,7 +6,6 @@
 //!   inner headers) when `tools_narrow_pushed` is true.
 
 use hacbox_core_client::{CoreState, WinBridgeState, resolve_win_bridge_runtime_state};
-use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TOOLS_SPLIT_BREAKPOINT, PrismSettingRowSpec, ResolvedLocale,
     UiStrings, hairline_divider_inset, prism_grouped_card, prism_setting_row,
@@ -278,7 +277,7 @@ fn build_master_rail(
         ));
     }
 
-    // Group 2: Routing, Tailscale, [Win] WinBridge, TUN Per-App, Settings
+    // Group 2: Routing, Tailscale, Transparent proxy, TUN Per-App, Settings
     let enabled_rules = state.rules.iter().filter(|r| r.enabled).count().to_string();
     let ts_val = format_tailscale_summary(state, s);
     let tun_val = format_tun_per_app_summary(state, s);
@@ -314,7 +313,7 @@ fn build_master_rail(
         ),
     ];
 
-    if state.platform == PlatformKind::Windows {
+    if state.bridge_supported() {
         let wb_val = format_winbridge_summary(state, s);
         group2.push((
             active == NavPage::WinBridge,

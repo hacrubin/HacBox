@@ -315,7 +315,7 @@ type AppSettings struct {
 	OutboundMode           string          `json:"outboundMode"` // RULE | GLOBAL | DIRECT
 	SystemProxyEnabled     bool            `json:"systemProxyEnabled"`
 	TunEnabled             bool            `json:"tunEnabled"`
-	WinBridgeEnabled       bool            `json:"winBridgeEnabled"` // Windows non-TUN transparent per-app proxy (WinDivert)
+	WinBridgeEnabled       bool            `json:"winBridgeEnabled"` // Native per-app transparent proxy without TUN
 	MixedPort              int             `json:"mixedPort"`
 	AllowLan               bool            `json:"allowLan"`
 	StrictRoute            bool            `json:"strictRoute"`
@@ -735,6 +735,7 @@ type PrivilegeStatus struct {
 	MacSetuidGranted   bool   `json:"macSetuidGranted"`
 	TunReady           bool   `json:"tunReady"`
 	WinBridgeAvailable bool   `json:"winBridgeAvailable"`
+	WinBridgeSupported *bool  `json:"winBridgeSupported,omitempty"`
 	CoreExecutablePath string `json:"coreExecutablePath"`
 	Message            string `json:"message,omitempty"`
 }

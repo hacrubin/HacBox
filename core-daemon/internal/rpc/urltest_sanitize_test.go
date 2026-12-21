@@ -1,11 +1,11 @@
 package rpc
 
 import (
-	"bytes"
 	"encoding/json"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
@@ -51,8 +51,9 @@ func TestUrlTestResultEventDoesNotLeakAddressOrNodeName(t *testing.T) {
 		t.Fatalf("AddProfiles failed: %v", err)
 	}
 
-	var outBuf bytes.Buffer
+	var outBuf lockedBuffer
 	cc := &clientConn{writer: &outBuf, authed: true}
+	defer cc.closeAsync()
 	srv := &Server{
 		store:   st,
 		engine:  engine.New(dataDir, t.TempDir()),
@@ -63,7 +64,13 @@ func TestUrlTestResultEventDoesNotLeakAddressOrNodeName(t *testing.T) {
 		t.Fatalf("runUrlTestBatch failed: %v", err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
+	// The batch can finish before the client drains its notification queue.
+	var output string
+	waitForCondition(t, 2*time.Second, "event/urlTestResult", func() bool {
+		output = outBuf.String()
+		return strings.Contains(output, "event/urlTestResult")
+	})
+	lines := strings.Split(strings.TrimSpace(output), "\n")
 	var foundEvent bool
 	for _, line := range lines {
 		var notif struct {
@@ -88,7 +95,7 @@ func TestUrlTestResultEventDoesNotLeakAddressOrNodeName(t *testing.T) {
 		}
 	}
 	if !foundEvent {
-		t.Fatalf("did not capture event/urlTestResult in output: %q", outBuf.String())
+		t.Fatalf("did not capture event/urlTestResult in output: %q", output)
 	}
 }
 

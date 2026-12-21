@@ -21,7 +21,6 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use hacbox_core_client::{CoreState, SystemProxyCheck};
-use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     HacGlyph, HacTheme, PRISM_TITLEBAR_HEIGHT, PRISM_TOOLS_SPLIT_BREAKPOINT, Placement,
     PrimaryNavItem, PrismButtonSize, PrismButtonVariant, PrismMenuItem, PrismSidebarSpec,
@@ -106,8 +105,12 @@ fn view_sidebar(
 
     let intake_label = if state.settings.tun_enabled {
         "TUN"
-    } else if state.platform == PlatformKind::Windows && state.settings.win_bridge_enabled {
-        "WinBridge"
+    } else if state.bridge_supported() && state.settings.win_bridge_enabled {
+        if state.platform == hacbox_platform::PlatformKind::Linux {
+            "eBPF"
+        } else {
+            "WinBridge"
+        }
     } else if state.settings.system_proxy_enabled {
         s.system_proxy
     } else {
