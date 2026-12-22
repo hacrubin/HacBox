@@ -14,6 +14,7 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
@@ -43,6 +44,7 @@ type Engine struct {
 	pauseMgr   pause.Manager
 	trimTimer  *time.Timer
 	tracker    *TrafficTracker
+	recent     agentmcp.Ring
 	logHub     *LogHub
 	primaryTag string
 	tsGen      uint64
@@ -98,7 +100,7 @@ func (e *Engine) newBaseContext() context.Context {
 		include.InboundRegistry(),
 		outboundgroup.NewOutboundRegistry(),
 		outboundgroup.NewEndpointRegistry(),
-		coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry()),
+		agentmcp.DNSRegistry{DNSTransportRegistry: coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry())},
 		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),
 	)
@@ -220,6 +222,7 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	}
 
 	tracker := NewTrafficTracker()
+	tracker.recent = &e.recent
 	tracker.activeProfileID = profiles.ActiveID
 	instance.Router().AppendTracker(tracker)
 
@@ -303,6 +306,21 @@ func (e *Engine) stopLocked() error {
 	runtime.GC()
 	debug.FreeOSMemory()
 	return firstErr
+}
+
+// AgentRuntime captures one generation without keeping the engine lock over I/O.
+// Cancellation of this context also stops work bound to a retired runtime.
+func (e *Engine) AgentRuntime() (context.Context, *box.Box) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.box == nil {
+		return context.Background(), nil
+	}
+	return e.ctx, e.box
+}
+
+func (e *Engine) RecentConnections(limit int, failures bool) []agentmcp.ClosedConnectionSummary {
+	return e.recent.List(limit, failures)
 }
 
 func (e *Engine) IsRunning() bool {

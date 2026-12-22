@@ -168,6 +168,13 @@ fn offline_schema_and_argument_errors() {
             "65536",
         ],
         &["diag", "logs", "--limit", "0"],
+        &["diag", "recent", "--limit", "-1"],
+        &["diag", "recent", "--failures-only", "1"],
+        &["diag", "dns"],
+        &["diag", "udp", "--host", "example.org"],
+        &["tailscale", "exit-node-set"],
+        &["app-proxy", "installed", "--offset", "0"],
+        &["app-proxy", "mode-set", "global"],
         &["core", "stop", "--headless"],
         &["core", "start", "--dryrun"],
         &["--data-dir"],
@@ -286,6 +293,7 @@ fn stdio_mcp_exposes_only_intents_and_readonly_resources() {
             json!({"action":"add","app":"demo","mode":"tun","dryRun":true}),
             json!({"valid":true}),
         ),
+        ("agent/diag/recent", json!({"failuresOnly":true}), json!([])),
     ]);
     let mut child = temp
         .command()
@@ -325,6 +333,15 @@ fn stdio_mcp_exposes_only_intents_and_readonly_resources() {
         ),
         ("resources/read", json!({"uri":"hacbox://private"})),
         ("backup/export", json!({})),
+        ("resources/read", json!({"uri":"hacbox://recent-failures"})),
+        (
+            "tools/call",
+            json!({"name":"hacbox_tailscale","arguments":{"action":"exit-node-set","peer":"demo"}}),
+        ),
+        (
+            "tools/call",
+            json!({"name":"hacbox_diagnostics","arguments":{"action":"recent-connections","method":"agent/remote/copy"}}),
+        ),
     ];
     for (id, (method, params)) in requests.iter().enumerate() {
         writeln!(
@@ -358,7 +375,7 @@ fn stdio_mcp_exposes_only_intents_and_readonly_resources() {
     }
     assert_eq!(replies[0]["result"], json!({}));
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     for tool in tools {
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object");
@@ -374,7 +391,7 @@ fn stdio_mcp_exposes_only_intents_and_readonly_resources() {
     }
     assert_eq!(
         replies[2]["result"]["resources"].as_array().unwrap().len(),
-        2
+        3
     );
     assert_eq!(replies[3]["result"]["isError"], false);
     assert_eq!(
@@ -386,12 +403,71 @@ fn stdio_mcp_exposes_only_intents_and_readonly_resources() {
     assert_eq!(replies[7]["result"]["isError"], true);
     assert_eq!(replies[8]["error"]["code"], -32002);
     assert_eq!(replies[9]["error"]["code"], -32601);
+    assert_eq!(replies[10]["result"]["contents"][0]["text"], "[]");
+    assert_eq!(replies[11]["error"]["code"], -32602);
+    assert_eq!(replies[12]["error"]["code"], -32602);
 }
 
 #[test]
 fn cli_and_mcp_route_profile_and_admin_commands_through_typed_methods() {
     let temp = TempDir::new();
     let cases = [
+        (
+            "diag recent --limit 5 --failures-only true",
+            "hacbox_diagnostics",
+            "recent-connections",
+            "agent/diag/recent",
+            json!({"limit":5,"failuresOnly":true}),
+        ),
+        (
+            "diag dns example.org",
+            "hacbox_diagnostics",
+            "dns-lookup",
+            "agent/diag/dns",
+            json!({"domain":"example.org"}),
+        ),
+        (
+            "diag udp --outbound proxy",
+            "hacbox_diagnostics",
+            "udp-test",
+            "agent/diag/udp",
+            json!({"outbound":"proxy"}),
+        ),
+        (
+            "tailscale status",
+            "hacbox_tailscale",
+            "status",
+            "agent/tailscale/status",
+            json!({}),
+        ),
+        (
+            "tailscale ping demo",
+            "hacbox_tailscale",
+            "ping",
+            "agent/tailscale/ping",
+            json!({"peer":"demo"}),
+        ),
+        (
+            "tailscale exit-node-set none",
+            "hacbox_tailscale",
+            "exit-node-set",
+            "agent/tailscale/exitNodeSet",
+            json!({"id":"none"}),
+        ),
+        (
+            "app-proxy mode-set tun",
+            "hacbox_app_proxy",
+            "mode-set",
+            "agent/appProxy/update",
+            json!({"mode":"tun"}),
+        ),
+        (
+            "app-proxy installed demo --offset 1 --limit 2",
+            "hacbox_app_proxy",
+            "installed",
+            "agent/appProxy/installed",
+            json!({"keyword":"demo","offset":1,"limit":2}),
+        ),
         (
             "group list",
             "hacbox_nodes",
@@ -446,7 +522,19 @@ fn cli_and_mcp_route_profile_and_admin_commands_through_typed_methods() {
     let mut requests = Vec::new();
     for (cmd, tool, action, method, args) in &cases {
         let mut params = args.clone();
-        if *action != "group-list" {
+        if *method == "agent/appProxy/update" {
+            params["action"] = json!(action);
+        }
+        if !matches!(
+            *action,
+            "group-list"
+                | "recent-connections"
+                | "dns-lookup"
+                | "udp-test"
+                | "status"
+                | "ping"
+                | "installed"
+        ) {
             params["dryRun"] = json!(true);
         }
         let exchange = (*method, params, json!({"valid":true}));
@@ -559,15 +647,23 @@ fn every_remote_verb_parses_before_discovery() {
         "rule remove 7",
         "rule toggle 7 off",
         "app-proxy list",
+        "app-proxy installed demo",
+        "app-proxy mode-set tun",
         "app-proxy add demo --mode tun",
         "app-proxy remove demo --mode transparent",
         "settings get",
         "settings set mixedPort=1080 sniffEnabled=true",
         "diag logs --level warn --limit 5",
         "diag connections",
+        "diag recent",
+        "diag dns example.org",
+        "diag udp",
         "diag close-conn all",
         "diag egress",
         "diag traffic",
+        "tailscale status",
+        "tailscale ping demo",
+        "tailscale exit-node-set none",
         "rollback list",
         "rollback apply",
         "audit --limit 3",

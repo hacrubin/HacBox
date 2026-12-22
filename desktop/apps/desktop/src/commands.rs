@@ -5,10 +5,50 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use hacbox_core_client::{
-    AppSettings, PerAppEntry, PolicyGroup, ProxyGroup, ProxyProfile, RoutingProfile, RoutingRule,
-    RuleSetEntry, TailscaleConfig,
+    AgentPermission, AppSettings, PerAppEntry, PolicyGroup, ProxyGroup, ProxyProfile,
+    RoutingProfile, RoutingRule, RuleSetEntry, TailscaleConfig,
 };
 use hacbox_updater::AutoCheckTrigger;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTransport {
+    Local,
+    Tailnet,
+    Funnel,
+}
+
+impl McpTransport {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Tailnet => "tailnet",
+            Self::Funnel => "funnel",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteMcpUpdate {
+    Enable(McpTransport, bool),
+    Port(McpTransport, u16),
+    Permission(AgentPermission),
+    Lease(u16),
+}
+
+impl RemoteMcpUpdate {
+    pub fn params(self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::Enable(McpTransport::Funnel, true) => {
+                json!({"funnelEnabled": true, "confirmFunnel": true})
+            }
+            Self::Enable(target, enabled) => json!({(format!("{}Enabled",target.name())):enabled}),
+            Self::Port(target, port) => json!({(format!("{}Port",target.name())):port}),
+            Self::Permission(level) => json!({"permission":level,"leaseMinutes":0}),
+            Self::Lease(minutes) => json!({"permission":"readonly","leaseMinutes":minutes}),
+        }
+    }
+}
 
 /// Every user- or lifecycle-initiated asynchronous action executed off the Rune UI thread.
 #[derive(Debug, Clone)]
@@ -224,6 +264,10 @@ pub enum AppCommand {
         json: String,
     },
 
+    RefreshRemoteMcp,
+    UpdateRemoteMcp(RemoteMcpUpdate),
+    RotateRemoteMcp(&'static str),
+    CopyRemoteMcp(&'static str),
     RefreshAgentStatus,
     RotateAgentToken,
     RefreshAgentAudit,

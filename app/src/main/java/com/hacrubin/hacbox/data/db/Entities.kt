@@ -9,6 +9,7 @@ import com.hacrubin.hacbox.data.model.GroupType
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 
 @Entity(tableName = "proxy_groups")
+@kotlinx.serialization.Serializable
 data class ProxyGroupEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val name: String,
@@ -44,6 +45,7 @@ data class ProxyGroupEntity(
     ],
     indices = [Index(value = ["groupId"])],
 )
+@kotlinx.serialization.Serializable
 data class ProxyProfileEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val groupId: Long,
@@ -63,6 +65,7 @@ data class ProxyProfileEntity(
 }
 
 @Entity(tableName = "routing_rules")
+@kotlinx.serialization.Serializable
 data class RoutingRuleEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val name: String,
@@ -90,6 +93,7 @@ data class RoutingRuleEntity(
     tableName = "policy_groups",
     indices = [Index(value = ["tag", "originGroupId"], unique = true)],
 )
+@kotlinx.serialization.Serializable
 data class PolicyGroupEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val tag: String,
@@ -174,6 +178,7 @@ data class RoutingProfileEntity(
 }
 
 @Entity(tableName = "custom_rule_sets")
+@kotlinx.serialization.Serializable
 data class CustomRuleSetEntity(
     @PrimaryKey val tag: String,
     val name: String = "",

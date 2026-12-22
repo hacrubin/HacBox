@@ -1,0 +1,159 @@
+package com.hacrubin.hacbox.service
+
+import com.hacrubin.hacbox.HacBoxApp
+import com.hacrubin.hacbox.data.db.RoutingProfileEntity
+import com.hacrubin.hacbox.data.db.RoutingRuleEntity
+import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.repo.EgressIpInspector
+import com.hacrubin.hacbox.data.repo.belongsToPolicyScope
+import com.hacrubin.hacbox.data.repo.resolveRoutingProfileId
+import com.hacrubin.hacbox.data.repo.validateCandidateConfig
+import kotlinx.serialization.json.*
+
+internal class AgentViews(private val app: HacBoxApp, private val audit: AgentAuditStore) {
+    private val repo get() = app.repository
+    private val controller get() = app.coreController
+
+    suspend fun group(id: String): Long {
+        val groups = repo.getAllGroups()
+        return groups.firstOrNull { it.id.toString() == id }?.id
+            ?: groups.byAgentName(id) { it.name }.id
+    }
+
+    suspend fun profile(selector: String): RoutingProfileEntity {
+        val profiles = repo.getAllRoutingProfiles()
+        return profiles.firstOrNull { it.id == selector }
+            ?: profiles.byAgentName(selector) { it.name }
+    }
+
+    suspend fun activeGroup(s: AppSettings) = repo.getProfile(s.selectedProfileId)?.groupId ?: s.selectedGroupId
+
+    suspend fun ruleScope(s: AppSettings): Pair<Long, String> {
+        val group = repo.getGroup(activeGroup(s))
+        if (s.policyGroupsEnabled && group != null && group.importMode.equals("FULL_CONFIG", true) &&
+            (group.finalOutbound.isNotBlank() || app.database.routingRuleDao().getByOriginGroup(group.id).isNotEmpty())
+        ) return group.id to RoutingRuleEntity.USER_SUB_OVERRIDE_PROFILE_ID
+        return 0L to resolveRoutingProfileId(repo.getAllRoutingProfiles(), group?.routingProfileId, s.activeRoutingProfileId)
+    }
+
+    private suspend fun route(s: AppSettings): JsonObject {
+        val config = Json.parseToJsonElement(repo.validateCandidateConfig(app, s).checkedAgentConfig()).jsonObject
+        val (origin, profile) = ruleScope(s)
+        val name = if (origin > 0L) repo.getGroup(origin)?.name else profile(profile).name
+        fun filter(key: String, vararg fields: String) = JsonArray(config[key]?.jsonArray.orEmpty().map { row ->
+            JsonObject(row.jsonObject.filterKeys { it in fields })
+        })
+        return buildJsonObject {
+            put("outboundMode", s.outboundMode.name)
+            put("profileId", if (origin > 0) origin.toString() else profile)
+            put("profileName", agentLabel(name.orEmpty()))
+            putJsonObject("config") {
+                put("inbounds", filter("inbounds", "type", "route_exclude_address"))
+                put("outbounds", filter("outbounds", "type", "tag", "default", "outbounds"))
+                put("route", JsonObject(config.getValue("route").jsonObject.filterKeys { it == "final" || it == "rules" }))
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun installed(p: AgentParams): JsonArray {
+        require(p.keyword.isNotBlank() && p.keyword.length <= 100)
+        val pm = app.packageManager
+        val matches = pm.getInstalledApplications(0).asSequence().sortedBy { it.packageName }.mapNotNull { info ->
+            val pkg = agentLabel(info.packageName)
+            val label = agentLabel(info.loadLabel(pm).toString())
+            if (!pkg.contains(p.keyword, true) && !label.contains(p.keyword, true)) return@mapNotNull null
+            buildJsonObject { put("name", label); put("packageName", pkg) }
+        }
+        return JsonArray(matches.drop(p.offset.coerceAtLeast(0)).take(p.limit.coerceIn(1, 50)).toList())
+    }
+
+    private suspend fun routing(p: AgentParams, settings: AppSettings): JsonObject {
+        val (origin, profile) = if (p.profile.isNotBlank()) 0L to profile(p.profile).id else ruleScope(settings)
+        val profiles = repo.getAllRoutingProfiles()
+        val rules = app.database.routingRuleDao().getByOriginGroup(origin).filter { it.belongsToPolicyScope(origin, profile) }
+        return buildJsonObject {
+            put("profileId", agentLabel(profile))
+            put("originGroupId", origin)
+            putJsonArray("profiles") {
+                profiles.forEach {
+                    addJsonObject { put("id", agentLabel(it.id)); put("name", agentLabel(it.name)) }
+                }
+            }
+            put("rules", JsonArray(rules.take(500).map { it.agentRuleView() }))
+            put("total", rules.size)
+        }
+    }
+
+    suspend fun read(method: String, p: AgentParams, s: AppSettings): JsonElement? = when (method) {
+        "agent/status" -> buildJsonObject {
+            put("state", controller.coreState.value.name)
+            put("outboundMode", s.outboundMode.name)
+            put("permission", p.scope)
+            put("activeProfileId", controller.activeProfileId.value)
+            put("selectedProfileId", s.selectedProfileId)
+            put("selectedGroupId", s.selectedGroupId)
+            put("connectedSinceMs", controller.connectedSinceMs.value)
+            put("mixedPort", s.mixedPort)
+            put("serviceMode", s.serviceMode.name)
+            put("policyGroupsEnabled", s.policyGroupsEnabled)
+            put("primaryGroup", agentLabel(controller.runtimeGroups.value.firstOrNull()?.tag.orEmpty()))
+        }
+        "agent/diag/egress" -> {
+            val info = EgressIpInspector.inspect(
+                proxyPort = if (s.outboundMode == com.hacrubin.hacbox.data.model.OutboundMode.DIRECT) null else s.mixedPort,
+            ).getOrThrow()
+            buildJsonObject {
+                put("ipMasked", EgressIpInspector.maskIp(info.ip).takeIf { '*' in it || '•' in it }.orEmpty())
+                put("countryCode", info.countryCode.takeIf { it.matches(Regex("[A-Z]{2}")) }.orEmpty())
+                put("isDirect", info.isDirect)
+                put("quality", info.quality.name)
+                put("checkedAtMs", info.checkedAtMs)
+            }
+        }
+        "agent/mode/get" -> buildJsonObject { put("outboundMode", s.outboundMode.name) }
+        "agent/nodes/list" -> {
+            val nodes = if (p.group.isBlank()) repo.getAllProfiles() else repo.getProfilesInGroup(group(p.group))
+            JsonArray(nodes.asSequence().filter { agentLabel(it.name).contains(p.search, true) }
+                .map { node ->
+                    buildJsonObject {
+                        put("id", node.id)
+                        put("groupId", node.groupId)
+                        put("name", agentLabel(node.name))
+                        put("protocol", node.protocolEnum.name)
+                        put("latencyMs", node.latencyMs)
+                        put("selected", node.id == s.selectedProfileId)
+                    }
+                }.toList())
+        }
+        "agent/groups/list" -> JsonArray(repo.getAllGroups().map { group ->
+            buildJsonObject {
+                put("id", group.id)
+                put("name", agentLabel(group.name))
+                put("type", group.groupType.name)
+                put("lastUpdatedMs", group.lastUpdatedMs)
+            }
+        })
+        "agent/policy/list" -> JsonArray(CoreBridge.getOutboundGroups().map { group ->
+            buildJsonObject {
+                put("tag", agentLabel(group.tag))
+                put("type", agentLabel(group.type))
+                put("selected", agentLabel(group.selected))
+                put("delayMs", group.delayMs)
+                put("members", Json.encodeToJsonElement(group.all.map(::agentLabel)))
+            }
+        })
+        "agent/route/explain" -> route(s)
+        "agent/routing/get" -> routing(p, s)
+        "agent/appProxy/installed" -> installed(p)
+        "agent/appProxy/list" -> buildJsonObject {
+            put("enabled", s.perAppEnabled)
+            put("mode", if (s.perAppBypassMode) "bypass" else "proxy")
+            put("packages", Json.encodeToJsonElement(s.perAppPackages.sorted().map(::agentLabel)))
+        }
+        "agent/settings/get" -> s.agentSettingsView()
+        "agent/rollback/list" -> Json.encodeToJsonElement(audit.list(p.scope).take(p.limit.coerceIn(1, 20)))
+        "agent/audit/list" -> Json.encodeToJsonElement(audit.audit().take(p.limit.coerceIn(1, 200)))
+        else -> null
+    }
+}

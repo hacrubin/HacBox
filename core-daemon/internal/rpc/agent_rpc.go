@@ -14,6 +14,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 )
 
 type agentParams struct {
@@ -152,7 +153,7 @@ func (s *Server) agentRequest(ep *agentEndpoint, method string, raw json.RawMess
 		return nil, &RPCError{Code: -32006, Message: errAgentNeedsDesktop.Error()}
 	case errors.Is(err, agent.ErrDenied):
 		return nil, &RPCError{Code: -32003, Message: agent.ErrDenied.Error()}
-	case errors.Is(err, agent.ErrInvalid):
+	case errors.Is(err, agent.ErrInvalid), errors.Is(err, agentmcp.ErrInvalid):
 		return nil, &RPCError{Code: -32602, Message: agent.ErrInvalid.Error()}
 	case errors.Is(err, agent.ErrConfig):
 		return nil, &RPCError{Code: -32005, Message: agent.ErrConfig.Error()}
@@ -165,6 +166,10 @@ func (s *Server) history() agent.History { return agent.History{Dir: s.dataDir, 
 
 func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope string) (any, error) {
 	switch method {
+	case "agent/mode/get":
+		return map[string]any{"outboundMode": s.store.Settings().OutboundMode}, nil
+	case "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping":
+		return s.agentDiagnostics(method, raw)
 	case "agent/ping":
 		return map[string]any{"pong": true, "protocolVersion": 1, "permission": scope}, nil
 	case "agent/audit/list", "agent/rollback/list":
@@ -174,7 +179,11 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 	case "agent/diag/logs":
 		return agent.RedactLogs(s.engine.LogHub().Recent(), raw)
 	case "agent/diag/connections":
-		return agent.RedactConnections(s.engine.Connections()), nil
+		items := s.engine.Connections()
+		if limit > 0 && limit < len(items) {
+			items = items[:limit]
+		}
+		return agent.RedactConnections(items), nil
 	case "agent/diag/egress":
 		v, err := s.dispatch("egress/inspect", nil)
 		if err != nil {
@@ -196,8 +205,10 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 	switch method {
 	case "agent/status":
 		s.opMu.Lock()
-		snap.Status = s.currentStatusWithSettings(snap.Settings)
+		// Agent status does not expose service installation privileges.
+		snap.Status = s.statusWithPrivilege(snap.Settings, s.stateRev.Load(), model.PrivilegeStatus{})
 		s.opMu.Unlock()
+		return s.agentStatus(snap, scope), nil
 	case "agent/route/explain":
 		built, _, _ = s.previewBuilder().buildCandidate(source, snap.Settings, snap.Settings.OverrideJson)
 		fallthrough
@@ -231,6 +242,9 @@ func snapshotField(key string) bool {
 
 func (s *Server) agentCheck(view *store.Store, allowEmpty bool) error {
 	st := view.Settings()
+	if s.checkRemotePort(st) != nil {
+		return agent.ErrPortConflict
+	}
 	if st.ExternalController.Validate(st.MixedPort) != nil {
 		return agent.ErrConfig
 	}
@@ -251,7 +265,8 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		return nil, agent.ErrDenied
 	}
 	history := s.history()
-	runtimeOnly := strings.HasPrefix(method, "agent/core/") || method == "agent/diag/closeConnection" || method == "agent/nodes/test" || method == "agent/policy/test"
+	remote := ep != nil && ep.remote != nil
+	runtimeOnly := method == "agent/tailscale/exitNodeSet" || strings.HasPrefix(method, "agent/core/") || method == "agent/diag/closeConnection" || method == "agent/nodes/test" || method == "agent/policy/test"
 	ruleset := strings.HasPrefix(method, "agent/ruleset/")
 	sub := strings.HasPrefix(method, "agent/subscription/")
 	dry := p.DryRun || method == "agent/routing/dryRun"
@@ -361,6 +376,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		return nil, agent.ErrInvalid
 	}
 	reload := !runtimeOnly || method == "agent/core/reload"
+	var hot *agentSelection
 	var trafficRemap map[int64]int64
 	if sub && !dry {
 		trafficRemap = make(map[int64]int64)
@@ -435,6 +451,14 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				return false, err
 			}
 		}
+		if remote && s.engine.IsRunning() {
+			hot = s.agentHotSelection(view, method, p)
+			if hot == nil && !dry {
+				if _, _, _, err := s.buildAndCheckStagedRuntimeLocked(action.Summary, view); err != nil {
+					return false, agent.ErrConfig
+				}
+			}
+		}
 		if dry {
 			return false, nil
 		}
@@ -462,7 +486,9 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				return false, err
 			}
 		}
-		return reload, nil
+		// Remote writes publish the validated store first. The live core
+		// changes only after its HTTP response has left this instance.
+		return reload && !remote, nil
 	}
 	result := map[string]any{"valid": true, "warnings": []string{}, "diffSummary": p.summary(action), "wouldReload": reload && s.engine.IsRunning()}
 	if runtimeOnly {
@@ -479,6 +505,9 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		if _, err = mutate(view); err != nil {
 			return nil, err
 		}
+		if hot != nil {
+			result["wouldReload"] = false
+		}
 		if ruleset && method != "agent/rollback/apply" {
 			result["warnings"] = []string{"Remote rule-set contents are validated on download."}
 		}
@@ -486,6 +515,16 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	} else {
 		s.opMu.Lock()
 		err = s.commitStagedLocked(action.Summary, mutate, stagedOptions{endpoint: ep, trafficRemap: trafficRemap, restoreFiles: restoreFiles})
+		if err == nil && remote && s.state == model.StateRunning {
+			if hot != nil && s.engine.SelectOutbound(hot.group, hot.target) == nil {
+				if hot.profileID > 0 {
+					s.activeProfileID, s.activeProfile = hot.profileID, hot.name
+				}
+				result["wouldReload"] = false
+			} else {
+				s.deferRemoteOperationLocked(ep, "", result)
+			}
+		}
 		if err != nil && restoreFiles != nil {
 			err = errors.Join(err, restoreFiles())
 		}
@@ -567,10 +606,17 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 	if !s.agentActive(ep) {
 		return agent.ErrDenied
 	}
+	if method == "agent/tailscale/exitNodeSet" {
+		return s.agentExitNode(ep, p.ID, dry)
+	}
 	if method == "agent/policy/test" && !s.engine.IsRunning() {
 		return errAgentCoreStopped
 	}
 	if dry {
+		return nil
+	}
+	if ep != nil && ep.remote != nil && (method == "agent/core/stop" || method == "agent/core/reload") {
+		s.deferRemoteOperationLocked(ep, method, result)
 		return nil
 	}
 	switch method {

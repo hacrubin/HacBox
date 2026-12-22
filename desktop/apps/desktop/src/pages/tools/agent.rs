@@ -1,4 +1,7 @@
-//! Local agent controls and the corresponding audit history.
+//! Local and remote agent access and their shared audit history.
+
+#[path = "agent/remote.rs"]
+mod remote;
 
 use hacbox_core_client::AgentPermission;
 use hacbox_ui::{
@@ -295,6 +298,8 @@ pub(super) fn view_group(
         );
     }
 
+    remote::append_rows(state, theme, s, layer, &mut card_rows);
+
     let help_btn = el()
         .key("agent-help-btn")
         .role("button")
@@ -368,7 +373,9 @@ pub(super) fn view_help(theme: &HacTheme, s: &'static UiStrings, layer: &mut Vec
         .child(item(s.agent_connect_label, s.agent_connect_hint, false))
         .child(item(s.agent_headless, s.agent_headless_hint, false))
         .child(item(s.agent_notify, s.agent_notify_hint, false))
-        .child(item(s.agent_rotate_label, s.agent_rotate_hint, false));
+        .child(item(s.agent_rotate_label, s.agent_rotate_hint, false))
+        .child(item(s.mcp_title, s.mcp_permission_hint, false))
+        .child(item(s.mcp_funnel, s.mcp_funnel_warning, true));
 
     let body = vec![
         text(s.agent_collapsed_hint)

@@ -6,14 +6,13 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/config"
-	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 	"github.com/sagernet/sing-box/log"
 )
 
@@ -54,73 +53,12 @@ func ReadView(method string, params json.RawMessage, state model.StateSnapshot, 
 	}
 }
 
-// Labels can contain connection links, credentials or provider metadata.
-// Keep unstructured tokens masked even when embedded in an otherwise safe name.
-var (
-	unsafeLabel    = regexp.MustCompile(`(?i)://|[\\?=\x00-\x1f\x7f]|-----begin |\bbearer\s+|\b(?:password|secret|token)\s*:|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}`)
-	bandwidthLabel = regexp.MustCompile(`(?i)^[^@:/]+@[0-9]+(?:\.[0-9]+)?[kmgt]?bps$`)
-	longToken      = regexp.MustCompile(`[a-zA-Z0-9_+/-]{32,}`)
-	namePart       = regexp.MustCompile(`^(?:[A-Z]?[a-z]+(?:[A-Z][a-z]+)*|[A-Z]{1,12}|[0-9]{1,4}[A-Za-z]{0,6})[0-9]{0,4}$`)
-	domainPart     = regexp.MustCompile(`^[\pL\pN_](?:[\pL\pN_-]{0,61}[\pL\pN_])?$`)
-)
-
-// Human-readable hyphenated names have word, region and speed components.
-// Preserve a single long word only in a validated domain or rule-set tag.
-func opaqueToken(token string, rule bool) bool {
-	parts := strings.Split(strings.ReplaceAll(token, "_", "-"), "-")
-	if len(parts) == 1 && !rule {
-		return true
-	}
-	for _, part := range parts {
-		if !namePart.MatchString(part) || len(part) >= 32 && !rule {
-			return true
-		}
-	}
-	return false
-}
-
-func safeLabel(s string, rule bool) string {
-	if unsafeLabel.MatchString(s) || strings.HasPrefix(s, "/") || (strings.Contains(s, "@") && !bandwidthLabel.MatchString(s)) {
-		return "[redacted]"
-	}
-	for _, token := range longToken.FindAllString(s, -1) {
-		if opaqueToken(token, rule) {
-			return "[redacted]"
-		}
-	}
-	return s
-}
-
-func label(s string) string { return safeLabel(s, false) }
+func label(s string) string        { return agentmcp.Label(s) }
+func domainLabel(s string) string  { return agentmcp.DomainLabel(s) }
+func ruleSetLabel(s string) string { return agentmcp.RuleSetLabel(s) }
 
 // VisibleLabel reports whether s is emitted unchanged in redacted agent views.
 func VisibleLabel(s string) bool { return label(s) == s }
-
-func domainLabel(s string) string {
-	host := strings.TrimSuffix(s, ".")
-	for _, prefix := range []string{"*.", "+.", "."} {
-		if rest, ok := strings.CutPrefix(host, prefix); ok {
-			host = rest
-			break
-		}
-	}
-	if len(host) > 253 {
-		return "[redacted]"
-	}
-	for _, part := range strings.Split(host, ".") {
-		if !domainPart.MatchString(part) {
-			return "[redacted]"
-		}
-	}
-	return safeLabel(s, true)
-}
-
-func ruleSetLabel(tag string) string {
-	if _, err := engine.ValidateRuleSetTag(tag); err != nil {
-		return "[redacted]"
-	}
-	return safeLabel(tag, true)
-}
 
 func projectLabels(values []string, project func(string) string) []string {
 	out := make([]string, len(values))
@@ -221,38 +159,13 @@ func RedactGroups(groups []model.ProxyGroup) []map[string]any {
 	return out
 }
 
-func redactDNS(raw string) string {
-	value, _, _ := strings.Cut(strings.TrimSpace(raw), "#")
-	if value == "" || value == "local" {
-		return value
-	}
-	if addr, err := netip.ParseAddr(value); err == nil {
-		return addr.String()
-	}
-	u, err := url.Parse(value)
-	if err != nil || u.Hostname() == "" {
-		return "[redacted]"
-	}
-	switch u.Scheme {
-	case "https", "h3", "tls", "tcp", "quic", "udp":
-		safe := u.Scheme + "://" + u.Host
-		if u.Path == "/dns-query" {
-			safe += u.Path
-		} else if u.Path != "" {
-			safe += "/(redacted)"
-		}
-		return safe
-	}
-	return "[redacted]"
-}
-
 func RedactSettings(s model.AppSettings) map[string]any {
 	return map[string]any{
 		"outboundMode": s.OutboundMode, "systemProxyEnabled": s.SystemProxyEnabled, "tunEnabled": s.TunEnabled,
 		"winBridgeEnabled": s.WinBridgeEnabled, "mixedPort": s.MixedPort, "allowLan": s.AllowLan, "strictRoute": s.StrictRoute,
 		"ipv6Mode": s.Ipv6Mode, "tunMtu": s.TunMtu, "tunStack": s.TunStack, "sniffEnabled": s.SniffEnabled,
 		"resolveDestination": s.ResolveDestination, "bypassLan": s.BypassLan, "bypassLanInCore": s.BypassLanInCore,
-		"remoteDns": redactDNS(s.RemoteDns), "directDns": redactDNS(s.DirectDns),
+		"remoteDns": agentmcp.RedactDNS(s.RemoteDns), "directDns": agentmcp.RedactDNS(s.DirectDns),
 		"remoteDnsStrategy": s.RemoteDnsStrategy, "directDnsStrategy": s.DirectDnsStrategy, "serverDomainStrategy": s.ServerDomainStrategy,
 		"enableDnsRouting": s.EnableDnsRouting, "enableFakeDns": s.EnableFakeDns, "perAppEnabled": s.PerAppEnabled,
 		"perAppBypassMode": s.PerAppBypassMode, "urlTestConcurrency": s.UrlTestConcurrency,
@@ -432,7 +345,7 @@ func RedactLogs(logs []model.CoreLogEntry, params json.RawMessage) (any, error) 
 		// Emit only fixed vocabulary. A remote peer can inject arbitrary text,
 		// including credentials and fake address fields, into a log line.
 		message := strings.ToLower(entry.Message)
-		code, summary := logReason(message)
+		code, summary := agentmcp.LogReason(message)
 		component := "core"
 		for _, name := range []string{"dns", "inbound", "outbound", "router", "proxy"} {
 			if strings.Contains(message, name) {
@@ -444,24 +357,6 @@ func RedactLogs(logs []model.CoreLogEntry, params json.RawMessage) (any, error) 
 			"message": summary, "reasonCode": code, "component": component})
 	}
 	return out, nil
-}
-
-func logReason(message string) (string, string) {
-	for _, reason := range []struct{ text, code string }{
-		{"address already in use", "address_in_use"}, {"permission denied", "permission_denied"},
-		{"no such host", "dns_not_found"}, {"nxdomain", "dns_not_found"},
-		{"certificate", "tls_certificate"}, {"tls handshake", "tls_handshake"},
-		{"authentication", "authentication"}, {"connection refused", "connection_refused"},
-		{"connection reset", "connection_reset"}, {"unreachable", "unreachable"},
-		{"timeout", "timeout"}, {"deadline exceeded", "timeout"},
-		{"dns", "dns"}, {"inbound", "inbound"}, {"outbound", "outbound"},
-		{"connection", "connection"}, {"proxy", "proxy"},
-	} {
-		if strings.Contains(message, reason.text) {
-			return reason.code, reason.text
-		}
-	}
-	return "core_event", "core event"
 }
 
 // sing-box's rule description may include hostnames, process paths, and

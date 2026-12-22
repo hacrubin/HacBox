@@ -359,6 +359,39 @@ data class TailscalePingResult(
     val error: String = "",
 )
 
+@Serializable
+data class RemoteMcpSettings(
+    val local: Boolean = false,
+    val tailnet: Boolean = false,
+    val funnel: Boolean = false,
+    val localPort: Int = 19890,
+    val tailnetPort: Int = 443,
+    val funnelPort: Int = 8443,
+    val permission: String = "readonly",
+    val writeLeaseLevel: String = "control",
+    val writeLeaseUntilMs: Long = 0L,
+    val allowRemoteStop: Boolean = false,
+    val notifyOnWrite: Boolean = true,
+) {
+    val enabled: Boolean get() = local || tailnet || funnel
+    val loopbackPort: Int? get() = localPort.takeIf { local }
+
+    fun validate(settings: AppSettings) {
+        val controller = settings.externalController
+        require(permission in setOf("readonly", "control", "admin"))
+        require(writeLeaseLevel == "control" && writeLeaseUntilMs >= 0)
+        require(localPort in 1024..65535)
+        if (local) {
+            require(localPort != settings.mixedPort)
+            require(!controller.enabled || localPort != controller.port)
+            require(!controller.native.enabled || localPort != controller.native.port)
+        }
+        val ports = setOf(443, 8443, 10000)
+        require(tailnetPort in ports && funnelPort in ports)
+        require(!tailnet || !funnel || tailnetPort != funnelPort)
+    }
+}
+
 data class AppSettings(
     val outboundMode: OutboundMode = OutboundMode.RULE,
     val serviceMode: ServiceMode = ServiceMode.VPN,
@@ -423,6 +456,7 @@ data class AppSettings(
     val webdavUrl: String = "",
     val webdavUsername: String = "",
     val webdavPassword: String = "",
+    val remoteMcp: RemoteMcpSettings = RemoteMcpSettings(),
 ) {
     val ipv6Enabled: Boolean
         get() = ipv6Mode != Ipv6Mode.DISABLE

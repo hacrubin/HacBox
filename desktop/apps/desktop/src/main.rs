@@ -1511,6 +1511,237 @@ mod tests {
         );
     }
 
+    fn remote_mcp_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "localEnabled":true,"localState":"ready","localPort":19890,
+            "tailnetEnabled":true,"tailnetState":"waiting","tailnetPort":443,
+            "funnelEnabled":false,"funnelState":"off","funnelPort":8443,
+            "permission":"readonly","writeLeaseUntilMs":0,
+            "funnelAllowed":false,"activeRequests":1,"totalRequests":9
+        })
+    }
+
+    #[test]
+    fn remote_mcp_keeps_ports_disjoint_and_private_status_out_of_settings() {
+        use crate::app_state::ActiveModal;
+        use crate::commands::{McpTransport, RemoteMcpUpdate};
+        use hacbox_core_client::{RemoteMcpStatus, StateSnapshot};
+        use serde_json::json;
+
+        let (tx, rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            String::new(),
+            String::new(),
+        );
+        let mut status = remote_mcp_fixture();
+        status["bearerToken"] = json!("transient-only-marker");
+        status["funnelPathSlug"] = json!("transient-only-marker");
+        let projected: RemoteMcpStatus = serde_json::from_value(status).unwrap();
+        assert!(!format!("{projected:?}").contains("transient-only-marker"));
+        st.remote_mcp = Some(projected.clone());
+        let mut snap = StateSnapshot::default();
+        snap.settings.mixed_port = 2080;
+        snap.settings.external_controller.port = projected.local_port;
+        snap.settings.external_controller.native.port = projected.local_port;
+        assert!(st.apply_snapshot(snap));
+        assert_eq!(st.remote_mcp.as_ref(), Some(&projected));
+        let settings = serde_json::to_value(&st.settings).unwrap();
+        for key in [
+            "remoteMcp",
+            "bearerToken",
+            "funnelPathSlug",
+            "localEnabled",
+            "writeLeaseUntilMs",
+        ] {
+            assert!(settings.get(key).is_none());
+        }
+
+        st.open_standalone_settings();
+        let mut rt = Runtime::new(st, view_shell, (1220.0, 2700.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        click_key(&mut rt, "agent-remote");
+        rt.frame(0.5);
+        drain_commands(&rx);
+        click_key(&mut rt, "settings-ctrl-enable");
+        click_key(&mut rt, "settings-native-api-enable");
+        assert!(!rt.state.settings.external_controller.enabled);
+        assert!(!rt.state.settings.external_controller.native.enabled);
+        assert!(
+            drain_commands(&rx)
+                .iter()
+                .all(|cmd| matches!(cmd, AppCommand::ScheduleToastDismiss { .. }))
+        );
+
+        for (key, port) in [
+            ("settings-mixed-port-row", "19890"),
+            ("mcp-port-local", "2080"),
+            ("mcp-port-funnel", "443"),
+            ("mcp-port-tailnet", "9000"),
+        ] {
+            click_key(&mut rt, key);
+            rt.update(|st, _| {
+                st.modal_edits
+                    .settings_modal_value
+                    .replace_text(port.to_string())
+            });
+            rt.frame(0.5);
+            click_key(&mut rt, "modal-settings-text-save");
+            assert!(
+                matches!(&rt.state.modal,ActiveModal::SettingsTextEditor(d) if d.error.is_some()),
+                "invalid port accepted by {key}"
+            );
+            assert_eq!(rt.state.settings.mixed_port, 2080);
+            assert!(drain_commands(&rx).is_empty());
+            click_key(&mut rt, "modal-settings-text-cancel");
+            rt.frame(0.5);
+        }
+        click_key(&mut rt, "mcp-port-tailnet");
+        rt.update(|st, _| {
+            st.modal_edits
+                .settings_modal_value
+                .replace_text("10000".to_string())
+        });
+        rt.frame(0.5);
+        click_key(&mut rt, "modal-settings-text-save");
+        assert!(matches!(
+            drain_commands(&rx).as_slice(),
+            [AppCommand::UpdateRemoteMcp(RemoteMcpUpdate::Port(
+                McpTransport::Tailnet,
+                10000
+            ))]
+        ));
+    }
+
+    #[test]
+    fn remote_mcp_controls_require_funnel_consent_and_never_save_cli_settings() {
+        use crate::app_state::ActiveModal;
+        use crate::commands::{McpTransport, RemoteMcpUpdate};
+        use hacbox_core_client::{AgentPermission, RemoteMcpStatus};
+        use rune::{RenderTier, RendererKind};
+        use serde_json::json;
+
+        let (tx, rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            String::new(),
+            String::new(),
+        );
+        st.open_standalone_settings();
+        let mut data = remote_mcp_fixture();
+        st.remote_mcp = Some(serde_json::from_value::<RemoteMcpStatus>(data.clone()).unwrap());
+        let mut rt = Runtime::new(st, view_shell, (1220.0, 2700.0), Env::new(false, 1.0));
+        rt.set_renderer_kind(RendererKind::Cpu);
+        rt.set_render_tier(Some(RenderTier::SoftwareCpu));
+        rt.frame(0.0);
+        assert!(rt.find("agent-remote-controls").is_none());
+        click_key(&mut rt, "agent-remote");
+        rt.frame(0.5);
+        assert!(rt.find("mcp-audit").is_some());
+        assert!(rt.find("mcp-copy-token").is_some());
+        assert!(rt.find("mcp-rotate-path").is_none());
+        assert!(rt.find("mcp-config-funnel").is_none());
+        assert!(rt.find("agent-copy-mcp").is_none());
+        assert!(
+            drain_commands(&rx)
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::RefreshRemoteMcp))
+        );
+        click_key(&mut rt, "mcp-switch-funnel");
+        click_key(&mut rt, "mcp-copy-tailnet");
+        click_key(&mut rt, "mcp-config-tailnet");
+        assert!(matches!(rt.state.modal, ActiveModal::None));
+        assert!(drain_commands(&rx).is_empty());
+
+        click_key(&mut rt, "mcp-copy-local");
+        click_key(&mut rt, "mcp-config-local");
+        click_key(&mut rt, "mcp-copy-token");
+        click_key(&mut rt, "mcp-rotate-token");
+        click_key(&mut rt, "mcp-lease-15");
+        click_key(&mut rt, "mcp-lease-60");
+        click_key(&mut rt, "mcp-switch-local");
+        click_key(&mut rt, "mcp-permission");
+        click_key(&mut rt, "mcp-permission-opt-1");
+        assert!(matches!(
+            drain_commands(&rx).as_slice(),
+            [
+                AppCommand::CopyRemoteMcp("local"),
+                AppCommand::CopyRemoteMcp("config-local"),
+                AppCommand::CopyRemoteMcp("token"),
+                AppCommand::RotateRemoteMcp("token"),
+                AppCommand::UpdateRemoteMcp(RemoteMcpUpdate::Lease(15)),
+                AppCommand::UpdateRemoteMcp(RemoteMcpUpdate::Lease(60)),
+                AppCommand::UpdateRemoteMcp(RemoteMcpUpdate::Enable(McpTransport::Local, false)),
+                AppCommand::UpdateRemoteMcp(RemoteMcpUpdate::Permission(AgentPermission::Control)),
+            ]
+        ));
+
+        data["funnelAllowed"] = json!(true);
+        rt.update(|st, _| st.remote_mcp = Some(serde_json::from_value(data.clone()).unwrap()));
+        rt.frame(0.5);
+        click_key(&mut rt, "mcp-switch-funnel");
+        assert!(matches!(rt.state.modal, ActiveModal::Confirm(_)));
+        assert!(drain_commands(&rx).is_empty());
+        click_key(&mut rt, "modal-confirm-cancel");
+        assert!(drain_commands(&rx).is_empty());
+        click_key(&mut rt, "mcp-switch-funnel");
+        click_key(&mut rt, "modal-confirm-confirm");
+        let commands = drain_commands(&rx);
+        let [AppCommand::UpdateRemoteMcp(update)] = commands.as_slice() else {
+            panic!("Funnel confirmation should send one scoped update");
+        };
+        assert_eq!(
+            update.params(),
+            json!({"funnelEnabled":true,"confirmFunnel":true})
+        );
+
+        data["tailnetState"] = json!("ready");
+        data["funnelEnabled"] = json!(true);
+        data["funnelState"] = json!("ready");
+        data["funnelAllowed"] = json!(false);
+        data["writeLeaseUntilMs"] = json!(i64::MAX);
+        for lang in ["ZH_CN", "ZH_TW", "EN"] {
+            rt.update(|st, _| {
+                st.settings.language = lang.into();
+                st.remote_mcp = Some(serde_json::from_value(data.clone()).unwrap());
+            });
+            rt.frame(0.5);
+            let labels = rt.state.strings();
+            let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(texts.contains(&labels.mcp_requests(1, 9)));
+            assert!(texts.iter().any(|v| v == labels.mcp_revoke));
+            assert_eq!(rt.state.settings.agent_control, Default::default());
+            assert!(rt.capture_subtree_pixels("agent-remote-controls").is_ok());
+        }
+        click_key(&mut rt, "mcp-config-tailnet");
+        click_key(&mut rt, "mcp-copy-funnel");
+        click_key(&mut rt, "mcp-config-funnel");
+        click_key(&mut rt, "mcp-rotate-path");
+        click_key(&mut rt, "mcp-revoke");
+        click_key(&mut rt, "mcp-switch-funnel");
+        assert!(matches!(
+            drain_commands(&rx).as_slice(),
+            [
+                AppCommand::CopyRemoteMcp("config-tailnet"),
+                AppCommand::CopyRemoteMcp("funnel"),
+                AppCommand::CopyRemoteMcp("config-funnel"),
+                AppCommand::RotateRemoteMcp("path"),
+                AppCommand::UpdateRemoteMcp(RemoteMcpUpdate::Lease(0)),
+                AppCommand::UpdateRemoteMcp(RemoteMcpUpdate::Enable(McpTransport::Funnel, false)),
+            ]
+        ));
+        assert_eq!(
+            RemoteMcpUpdate::Lease(0).params(),
+            json!({"permission":"readonly","leaseMinutes":0})
+        );
+        assert_eq!(
+            RemoteMcpUpdate::Port(McpTransport::Tailnet, 10000).params(),
+            json!({"tailnetPort":10000})
+        );
+    }
+
     #[test]
     fn headless_slice_b_telemetry_and_services_pages_interact_cleanly() {
         use hacbox_core_client::{

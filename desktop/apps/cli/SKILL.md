@@ -7,6 +7,8 @@ Start with `hacbox-cli status --json`. If the endpoint is unavailable, ask the u
 
 Use `hacbox-cli schema --brief` to discover commands and `hacbox-cli schema rule add` to inspect arguments. For a routing question run `hacbox-cli route explain --host example.org --port 443 --proto tcp --json`. Report any warnings about unevaluated rule sets.
 
+For network diagnostics, inspect `hacbox-cli diag recent --failures-only true --limit 10`. Use `hacbox-cli diag dns example.org` and `hacbox-cli diag udp` to test the running core. Inspect `hacbox-cli tailscale status` before testing an online peer with `hacbox-cli tailscale ping <peer>`. Changing the exit node affects live traffic.
+
 Before changes, verify the user's intent and run the command with `--dry-run --json`. Check `ok` and `data.valid`, then apply without `--dry-run`. Save `data.snapshotId` only when `data.canUndo` is true. Use `hacbox-cli rollback list --json` and `hacbox-cli rollback apply <snapshot-id> --json` to restore configuration. Closing connections and other live network effects cannot be undone by restoring settings.
 
 Find profile IDs with `hacbox-cli rule list --json` and select one with `hacbox-cli routing profile-select <profile>`. If a name is ambiguous, use its ID.

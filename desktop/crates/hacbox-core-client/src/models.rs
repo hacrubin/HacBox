@@ -468,6 +468,40 @@ pub struct AgentStatusSummary {
     pub permission: AgentPermission,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpListenerState {
+    Off,
+    Waiting,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteMcpStatus {
+    pub local_enabled: bool,
+    pub tailnet_enabled: bool,
+    pub funnel_enabled: bool,
+    pub local_port: u16,
+    pub tailnet_port: u16,
+    pub funnel_port: u16,
+    pub permission: AgentPermission,
+    pub write_lease_until_ms: i64,
+    pub local_state: McpListenerState,
+    pub tailnet_state: McpListenerState,
+    pub funnel_state: McpListenerState,
+    pub active_requests: u64,
+    pub total_requests: u64,
+    pub funnel_allowed: bool,
+}
+
+impl RemoteMcpStatus {
+    pub fn enabled(&self) -> bool {
+        self.local_enabled || self.tailnet_enabled || self.funnel_enabled
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAction {

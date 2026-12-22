@@ -5,9 +5,14 @@ use crate::{Error, Result, invoke};
 use hacbox_core_client::agent::AgentClient;
 use serde_json::{Value, json};
 
-const RESOURCES: [(&str, &str, &str); 2] = [
+const RESOURCES: [(&str, &str, &str); 3] = [
     ("hacbox://status", "Status", "agent/status"),
     ("hacbox://routing", "Routing", "agent/routing/get"),
+    (
+        "hacbox://recent-failures",
+        "Recent connection failures",
+        "agent/diag/recent",
+    ),
 ];
 
 fn call(client: &mut AgentClient, params: &Value, dry_run: bool) -> Result<Value> {
@@ -75,8 +80,13 @@ fn dispatch(
                 .iter()
                 .find(|(uri, _, _)| params["uri"] == *uri)
                 .ok_or((-32002, "Resource not found"))?;
+            let args = if *uri == "hacbox://recent-failures" {
+                json!({"failuresOnly": true})
+            } else {
+                json!({})
+            };
             let value = client
-                .call(rpc, &json!({}))
+                .call(rpc, &args)
                 .map_err(|_| (-32000, "Cannot read local resource"))?;
             Ok(
                 json!({"contents":[{"uri":uri,"mimeType":"application/json","text":value.to_string()}]}),

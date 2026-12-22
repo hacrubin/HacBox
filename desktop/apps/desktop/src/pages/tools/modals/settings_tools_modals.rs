@@ -1,5 +1,5 @@
 //! Level-3 Settings & Tools modals (1:1 Electron Prism rebuild):
-//! - `SettingsTextEditor` (7 validated numeric/URL targets)
+//! - `SettingsTextEditor` (validated numeric/URL targets)
 //! - `ControllerEditor` (Clash API Host/Port/Secret/Panel + sing-box API Port/Secret + Go error parsing)
 //! - `ConfigPreview`, `BackupImport`, `LinuxManualPrivilege`
 //! - `CloudSyncEditor` (WebDAV w/ 坚果云/Nextcloud/Alist presets, Passphrase, Filename, RestoreConfirm)
@@ -27,7 +27,7 @@ use crate::app_state::{
     ALL_SYNC_MODULES, ActiveModal, CloudSyncEditorKind, ConfigPreviewDraft, ControllerEditorDraft,
     ControllerEditorKind, HacAppState, SettingsTextEditorDraft, SettingsTextTarget,
 };
-use crate::commands::AppCommand;
+use crate::commands::{AppCommand, McpTransport, RemoteMcpUpdate};
 
 fn is_loopback_host(host: &str) -> bool {
     let h = host
@@ -230,11 +230,44 @@ pub(super) fn view_settings_text_editor_modal(
                 let is_en = st.strings().locale == ResolvedLocale::En;
 
                 let err_msg: Option<String> = match target {
+                    SettingsTextTarget::RemoteMcpPort(target) => {
+                        let cfg = &st.settings;
+                        let remote = st.remote_mcp.as_ref();
+                        let port = raw.parse::<u16>().ok().filter(|&p| match target {
+                            McpTransport::Local => {
+                                p >= 1024
+                                    && p != cfg.mixed_port
+                                    && !(cfg.external_controller.enabled
+                                        && p == cfg.external_controller.port)
+                                    && !(cfg.external_controller.native.enabled
+                                        && p == cfg.external_controller.native.port)
+                            }
+                            McpTransport::Tailnet | McpTransport::Funnel => {
+                                matches!(p, 443 | 8443 | 10000)
+                                    && remote.is_some_and(|r| match target {
+                                        McpTransport::Tailnet => {
+                                            !r.funnel_enabled || p != r.funnel_port
+                                        }
+                                        _ => !r.tailnet_enabled || p != r.tailnet_port,
+                                    })
+                            }
+                        });
+                        if let Some(port) = port {
+                            st.dispatch(AppCommand::UpdateRemoteMcp(RemoteMcpUpdate::Port(
+                                target, port,
+                            )));
+                            None
+                        } else {
+                            Some(st.strings().mcp_port_error.to_owned())
+                        }
+                    }
                     SettingsTextTarget::MixedPort => match raw.parse::<u16>() {
                         Ok(p) if p >= 1024 => {
                             let clash_p = st.settings.external_controller.port;
                             let native_p = st.settings.external_controller.native.port;
-                            if st.settings.external_controller.enabled && p == clash_p {
+                            if st.mcp_uses_port(p) {
+                                Some(st.strings().mcp_port_conflict.to_owned())
+                            } else if st.settings.external_controller.enabled && p == clash_p {
                                 Some(if is_en {
                                     format!("Conflicts with Clash API port {clash_p}.")
                                 } else {
@@ -698,7 +731,9 @@ pub(super) fn view_controller_editor_modal(
                     };
                     match st.modal_edits.ctrl_modal_port.text.trim().parse::<u16>() {
                         Ok(p) if p >= 1024 => {
-                            if p == mixed_p {
+                            if st.mcp_uses_port(p) {
+                                Some(st.strings().mcp_port_conflict.to_owned())
+                            } else if p == mixed_p {
                                 Some(if is_en {
                                     format!("Conflicts with Mixed Port {mixed_p}.")
                                 } else {
@@ -728,7 +763,9 @@ pub(super) fn view_controller_editor_modal(
                 ControllerEditorKind::NativePort => {
                     match st.modal_edits.ctrl_modal_port.text.trim().parse::<u16>() {
                         Ok(p) if p >= 1024 => {
-                            if p == mixed_p {
+                            if st.mcp_uses_port(p) {
+                                Some(st.strings().mcp_port_conflict.to_owned())
+                            } else if p == mixed_p {
                                 Some(if is_en {
                                     format!("Conflicts with Mixed Port {mixed_p}.")
                                 } else {
@@ -2194,12 +2231,15 @@ pub(super) fn view_local_proxy_modal(
         .map(|p| p as u16);
 
     let api = &state.settings.external_controller;
+    let has_mcp_conflict = parsed_port.is_some_and(|p| state.mcp_uses_port(p));
     let has_controller_conflict = parsed_port.is_some_and(|p| {
         (api.enabled && api.port == p) || (api.native.enabled && api.native.port == p)
     });
 
     let inline_error: Option<String> = if parsed_port.is_none() {
         Some(s.controller_port_error.to_string())
+    } else if has_mcp_conflict {
+        Some(s.mcp_port_conflict.to_owned())
     } else if has_controller_conflict {
         Some(s.controller_conflict.to_string())
     } else {
@@ -2310,7 +2350,7 @@ pub(super) fn view_local_proxy_modal(
         ));
     }
 
-    let can_save = parsed_port.is_some() && !has_controller_conflict;
+    let can_save = parsed_port.is_some() && !has_controller_conflict && !has_mcp_conflict;
     let footer = vec![
         prism_pill_button(
             theme,

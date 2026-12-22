@@ -15,6 +15,7 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/agent"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 )
 
 type agentEndpointFile struct {
@@ -26,6 +27,7 @@ type agentEndpointFile struct {
 
 type agentEndpoint struct {
 	rpcEndpoint
+	remote       *agentmcp.Call
 	token, scope string
 	clients      map[*clientConn]bool
 }
@@ -297,6 +299,29 @@ func (s *Server) serveAgent(ep *agentEndpoint, cc *clientConn, c net.Conn) {
 	}
 }
 
+// Serialize only publication with token replacement and MCP port changes.
+// Lease expiry and revocation can still intervene during downloads or validation.
+func (s *Server) publishAgentMutation(ep *agentEndpoint, commit func() error) error {
+	if ep != nil && ep.remote == nil {
+		s.agent.reset.Lock()
+		defer s.agent.reset.Unlock()
+		if s.agent.ep != ep {
+			return agent.ErrDenied
+		}
+		select {
+		case <-s.stopCh:
+			return agent.ErrDenied
+		default:
+		}
+	}
+	s.remote.commit.Lock()
+	defer s.remote.commit.Unlock()
+	if ep != nil && ep.remote != nil && !s.agentActive(ep) {
+		return agent.ErrDenied
+	}
+	return commit()
+}
+
 func (s *Server) agentActive(ep *agentEndpoint) bool {
 	if ep == nil {
 		return true // Trusted desktop management RPC.
@@ -305,6 +330,9 @@ func (s *Server) agentActive(ep *agentEndpoint) bool {
 	case <-s.stopCh:
 		return false
 	default:
+	}
+	if ep.remote != nil {
+		return !s.remote.updating.Load() && ep.remote.Valid() && s.store.CheckCurrent() == nil
 	}
 	cfg := s.store.Settings().AgentControl
 	if !cfg.Enabled || cfg.Permission != ep.scope {
@@ -326,6 +354,7 @@ func (s *Server) agentActive(ep *agentEndpoint) bool {
 }
 
 func (s *Server) startAgent() {
+	s.startRemote()
 	if s.resetAgent(false) == nil {
 		return
 	}
@@ -450,5 +479,6 @@ func (s *Server) ServeHeadless(guard *CoreGuard) error {
 	if err := guard.allowHandoff(); err != nil {
 		return err
 	}
+	s.startRemote()
 	return s.serveListeners(ln, ul, nil, true)
 }

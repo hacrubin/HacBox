@@ -801,6 +801,7 @@ class HacBoxRepository(
             val latest = checkNotNull(db.groupDao().getById(groupId))
             db.groupDao().update(latest.copy(importMode = "FULL_CONFIG", hostsJson = hostsJson, finalOutbound = finalOutbound))
             if (isRefresh) validateSubscriptionCandidate(groupId, finalProfileIdMap, activeChainOrDetourAffected)
+            verifyBeforeWrite?.invoke()
             finalProfileIdMap
         }
         publishOverrideRemap(finalProfileIdMap)
@@ -1114,7 +1115,10 @@ class HacBoxRepository(
     suspend fun refreshSubscription(group: ProxyGroupEntity): Result<Int> =
         refreshSubscriptionDetailed(group).map { it.nodeCount }
 
-    suspend fun refreshSubscriptionDetailed(group: ProxyGroupEntity): Result<RefreshOutcome> =
+    suspend fun refreshSubscriptionDetailed(
+        group: ProxyGroupEntity,
+        beforeCommit: () -> Unit = {},
+    ): Result<RefreshOutcome> =
         withContext(Dispatchers.IO) {
             if (!inFlightRefreshIds.add(group.id)) {
                 return@withContext Result.failure(IllegalStateException("Subscription is already refreshing"))
@@ -1176,7 +1180,7 @@ class HacBoxRepository(
                             prevSelectedEntity = prevSelectedEntity,
                             prevSelectedWasInThisGroup = prevSelectedWasInThisGroup,
                             isRefresh = true,
-                            verifyBeforeWrite = { assertGroupUnchanged() },
+                            verifyBeforeWrite = { beforeCommit(); assertGroupUnchanged() },
                         )
                         if (fullRes != null) {
                             appliedFullConfig = true
@@ -1189,6 +1193,8 @@ class HacBoxRepository(
                     if (!appliedFullConfig) {
                         require(fetched.parsed.isNotEmpty()) { "No valid proxy nodes found in subscription" }
                         replaceSubscriptionProfiles {
+                            beforeCommit()
+                            assertGroupUnchanged()
                             val oldGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
                             val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
                             db.profileDao().deleteByGroup(currentGroup.id)
@@ -1226,6 +1232,7 @@ class HacBoxRepository(
                                 }
                             }
                             validateSubscriptionCandidate(currentGroup.id, profileIdRemap, activeChainOrDetourAffected)
+                            beforeCommit()
                             profileIdRemap
                         }
                         publishOverrideRemap(profileIdRemap)
@@ -2038,6 +2045,26 @@ class HacBoxRepository(
 
     // A monitor may flush the old core's last batch after the subscription
     // commits. Serialize the handoff without exposing redirects on rollback.
+    internal suspend fun restoreAgentConfiguration(
+        restored: List<ProxyProfileEntity>?,
+        restore: suspend () -> Unit,
+    ) {
+        if (restored == null) {
+            db.withTransaction { restore() }
+            return
+        }
+        // Traffic samples can arrive between the commit and the deferred live reload.
+        replaceSubscriptionProfiles {
+            val current = getAllProfiles().groupBy { it.groupId }
+            val ids = mutableMapOf<Long, Long>()
+            restored.groupBy { it.groupId }.forEach { (group, nodes) ->
+                ids.putAll(buildProfileIdRemap(current[group].orEmpty(), nodes))
+            }
+            restore()
+            ids
+        }
+    }
+
     private suspend fun replaceSubscriptionProfiles(replace: suspend () -> Map<Long, Long>) {
         nodeTrafficMutex.withLock {
             val remap = db.withTransaction {

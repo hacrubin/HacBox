@@ -590,6 +590,7 @@ private fun LocalProxyQuickDialog(
             val port = parsedPort!!
             settings.externalController.usesPort(port) ||
                 ExternalControllerSettings.effectiveSettingsConflictError(
+                    mcpPort = settings.remoteMcp.loopbackPort,
                     overrideJson = settings.overrideJson,
                     policyGroupsEnabled = settings.policyGroupsEnabled,
                     mixedPort = port,

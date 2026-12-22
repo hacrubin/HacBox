@@ -238,7 +238,7 @@ fn is_local_data_entry(name: &str) -> bool {
 
 /// Non-destructively copies persistent state and assets (`hacbox-state.json`, `hacbox-traffic.json`,
 /// `rulesets/`, `runtime/`, `updates/`, `app-icons/`, etc.) from `src` to `dst`, skipping transient
-/// lock/socket/endpoint files and agent history. Returns the number of files copied.
+/// lock/socket/endpoint files, agent credentials and history. Returns the number of files copied.
 pub fn migrate_data_dir_contents(src: &Path, dst: &Path) -> PlatformResult<usize> {
     if !src.exists() {
         fs::create_dir_all(dst)?;
@@ -263,6 +263,7 @@ fn copy_dir_filtered(src: &Path, dst: &Path, is_root: bool) -> PlatformResult<us
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
         if (is_root && is_local_data_entry(&name_str))
+            || name_str.eq_ignore_ascii_case("agent-remote-secrets.json")
             || name_str.eq_ignore_ascii_case("agent-audit.jsonl")
             || name_str.starts_with(".agent-")
         {
@@ -356,12 +357,15 @@ mod tests {
     }
 
     #[test]
-    fn migrate_leaves_agent_endpoint_and_history_in_place() {
+    fn migrate_leaves_agent_endpoint_credentials_and_history_in_place() {
         let base = unique_tmp_dir("agent-migration");
         let src = base.join("src");
         let dst = base.join("dst");
         let private = [
             "agent-endpoint.json",
+            "agent-remote-secrets.json",
+            "nested/Agent-Remote-Secrets.json",
+            "agent-remote.lock",
             "agent-snapshots/snapshot.json",
             "agent.lock",
             "core.lock",

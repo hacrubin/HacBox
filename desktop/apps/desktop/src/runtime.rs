@@ -17,9 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hacbox_core_client::{
     AgentAction, AgentStatusSummary, CoreClient, CoreClientConfig, CoreEvent, CoreState,
-    CoreStatsSnapshot, CoreStatus, EgressIpInfo, SnapshotVersionGuard, StateSnapshot,
-    SystemProxyCheck, VersionedPayloadMeta, decode_state_snapshot_envelope, extract_snapshot_meta,
-    extract_status_meta, rpc_method,
+    CoreStatsSnapshot, CoreStatus, EgressIpInfo, RemoteMcpStatus, SnapshotVersionGuard,
+    StateSnapshot, SystemProxyCheck, VersionedPayloadMeta, decode_state_snapshot_envelope,
+    extract_snapshot_meta, extract_status_meta, rpc_method,
 };
 use hacbox_platform::{
     AppPaths, AutostartHost, PlatformKind, PlatformServices, SystemProxyWatcher, UpdateApplier,
@@ -1274,6 +1274,9 @@ impl RuntimeController {
             CoreEvent::TailscaleStatus(ts) => {
                 self.app_handle.update(move |st, _| {
                     st.tailscale_status = *ts;
+                    if st.page == NavPage::Settings && st.remote_mcp_expanded {
+                        st.dispatch(AppCommand::RefreshRemoteMcp);
+                    }
                 });
             }
             CoreEvent::NetworkResumed(_) => {
@@ -1293,8 +1296,11 @@ impl RuntimeController {
                         st.core_connected = true;
                         st.core_mode = mode;
                         st.core_error = None;
-                        if st.page == NavPage::Settings && st.settings.agent_control.enabled {
-                            st.dispatch(AppCommand::RefreshAgentStatus);
+                        if st.page == NavPage::Settings {
+                            if st.settings.agent_control.enabled {
+                                st.dispatch(AppCommand::RefreshAgentStatus);
+                            }
+                            st.dispatch(AppCommand::RefreshRemoteMcp);
                         }
                     });
                 });
@@ -1313,6 +1319,7 @@ impl RuntimeController {
                 self.app_handle.update(move |st, _| {
                     st.core_connected = false;
                     st.agent_status = AgentStatusSummary::default();
+                    st.remote_mcp = None;
                     st.core_error = Some(message);
                 });
             }
@@ -2614,6 +2621,73 @@ impl RuntimeController {
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
 
+            AppCommand::CopyRemoteMcp(target) => {
+                // Only a direct user action may fetch a secret. Never retain it in app state.
+                let result = self.core.call::<String>(
+                    rpc_method::REMOTE_MCP_COPY,
+                    serde_json::json!({"target":target}),
+                    None,
+                );
+                self.app_handle.update(move |st, tx| match result {
+                    Ok(value) if !value.is_empty() => st.copy_text_with_toast(tx, value),
+                    _ => {
+                        st.push_toast(ToastTone::Error, st.strings().mcp_failed);
+                    }
+                });
+            }
+            AppCommand::RefreshRemoteMcp
+            | AppCommand::UpdateRemoteMcp(_)
+            | AppCommand::RotateRemoteMcp(_) => {
+                let (method, params) = match cmd {
+                    AppCommand::UpdateRemoteMcp(change) => {
+                        (rpc_method::REMOTE_MCP_UPDATE, change.params())
+                    }
+                    AppCommand::RotateRemoteMcp(target) => (
+                        rpc_method::REMOTE_MCP_ROTATE,
+                        serde_json::json!({"target":target}),
+                    ),
+                    _ => (rpc_method::REMOTE_MCP_STATUS, serde_json::json!({})),
+                };
+                let result = self.core.call::<RemoteMcpStatus>(method, params, None);
+                let handle = self.app_handle.clone();
+                self.app_handle.update(move |st, _| match result {
+                    Ok(status) => {
+                        // One UI refresh at expiry. The daemon checks the lease on every request.
+                        let until = status.write_lease_until_ms;
+                        if until > 0
+                            && st
+                                .remote_mcp
+                                .as_ref()
+                                .is_none_or(|prev| prev.write_lease_until_ms != until)
+                            && let Some(end) =
+                                UNIX_EPOCH.checked_add(Duration::from_millis(until as u64))
+                            && let Ok(delay) = end.duration_since(SystemTime::now())
+                        {
+                            let _ = rune::task::spawn_after("mcp-lease", delay, move || {
+                                handle.update(move |st, _| {
+                                    if st.page == NavPage::Settings
+                                        && st
+                                            .remote_mcp
+                                            .as_ref()
+                                            .is_some_and(|v| v.write_lease_until_ms == until)
+                                    {
+                                        st.dispatch(AppCommand::RefreshRemoteMcp);
+                                    }
+                                });
+                            });
+                        }
+                        st.remote_mcp = Some(status);
+                        if method == rpc_method::REMOTE_MCP_ROTATE {
+                            st.push_toast(ToastTone::Success, st.strings().mcp_rotated);
+                        }
+                    }
+                    Err(_) if method == rpc_method::REMOTE_MCP_STATUS => st.remote_mcp = None,
+                    Err(_) => {
+                        st.push_toast(ToastTone::Error, st.strings().mcp_failed);
+                        st.dispatch(AppCommand::RefreshRemoteMcp);
+                    }
+                });
+            }
             AppCommand::RefreshAgentStatus | AppCommand::RotateAgentToken => {
                 let rotate = matches!(cmd, AppCommand::RotateAgentToken);
                 let method = if rotate {
@@ -2734,8 +2808,14 @@ impl RuntimeController {
                         });
                     }
                     Err(e) => {
-                        if agent_changed {
+                        let ports_changed = fields
+                            .iter()
+                            .any(|f| matches!(f.as_str(), "mixedPort" | "externalController"));
+                        if agent_changed || ports_changed {
                             let _ = self.bus.send(AppCommand::RefreshState);
+                        }
+                        if ports_changed {
+                            let _ = self.bus.send(AppCommand::RefreshRemoteMcp);
                         }
                         let raw = e.to_string();
                         self.app_handle.update(move |st, _| {

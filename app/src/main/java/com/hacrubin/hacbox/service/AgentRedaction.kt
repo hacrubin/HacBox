@@ -1,0 +1,107 @@
+package com.hacrubin.hacbox.service
+
+import com.hacrubin.hacbox.data.db.RoutingRuleEntity
+import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
+import com.hacrubin.hacbox.data.repo.RuleSetManager
+import kotlinx.serialization.json.*
+import java.net.URI
+
+private const val REDACTED = "[redacted]"
+private val unsafe = Regex(
+    """(?i)://|[\\?=\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|token|password|authkey|psk|uuid|secret)\s*:|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}""",
+)
+private val bandwidthLabel = Regex("""(?i)^[^@:/]+@[0-9]+(?:\.[0-9]+)?[kmgt]?bps$""")
+private val longToken = Regex("""[a-zA-Z0-9_+/-]{32,}""")
+private val namePart = Regex("""(?:[A-Z]?[a-z]+(?:[A-Z][a-z]+)*|[A-Z]{1,12}|[0-9]{1,4}[A-Za-z]{0,6})[0-9]{0,4}""")
+private val domainPart = Regex("""[\p{L}\p{N}_](?:[\p{L}\p{N}_-]{0,61}[\p{L}\p{N}_])?""")
+
+// Keep the same distinction as agentmcp between structured words and opaque tokens.
+private fun safeLabel(text: String, rule: Boolean): String {
+    if (text.length > 512 || text.encodeToByteArray().size > 512 || text.startsWith('/') ||
+        unsafe.containsMatchIn(text) || ('@' in text && !bandwidthLabel.matches(text))
+    ) return REDACTED
+    for (match in longToken.findAll(text)) {
+        val parts = match.value.split('-', '_')
+        if (!rule && parts.size == 1) return REDACTED
+        if (parts.any { (!rule && it.length >= 32) || !namePart.matches(it) }) return REDACTED
+    }
+    return text
+}
+
+internal fun agentLabel(text: String): String = safeLabel(text, rule = false)
+
+private fun domainLabel(text: String): String {
+    val host = text.removeSuffix(".").let {
+        when {
+            it.startsWith("*.") || it.startsWith("+.") -> it.drop(2)
+            else -> it.removePrefix(".")
+        }
+    }
+    if (host.length > 253 || host.encodeToByteArray().size > 253 || !host.split('.').all(domainPart::matches)) return REDACTED
+    return safeLabel(text, rule = true)
+}
+
+private fun ruleSetLabel(tag: String): String =
+    if (RuleSetManager.validateTag(tag) == null) REDACTED else safeLabel(tag, rule = true)
+
+private val dnsSchemes = setOf("https", "h3", "tls", "tcp", "quic", "udp", "dhcp")
+
+// DNS URLs are allowed only in the two DNS fields. Never resolve a host during projection.
+internal fun agentDns(raw: String): String {
+    val value = raw.trim()
+    if (value.isEmpty() || value == "local") return value
+    if (value.length > 300 || value.any { it in "?#%" }) return REDACTED
+    if (':' in value && value.all { it in "0123456789abcdefABCDEF:." }) {
+        return if (runCatching { URI("tcp://[$value]").host }.getOrNull() != null) value else REDACTED
+    }
+    if (value.count { it == '.' } == 3 && value.split('.').all {
+            it.length in 1..3 && (it.length == 1 || it.first() != '0') &&
+                it.all { c -> c in '0'..'9' } && it.toIntOrNull() in 0..255
+        }
+    ) return value
+    val uri = runCatching { URI(value) }.getOrNull() ?: return REDACTED
+    val host = uri.host ?: return REDACTED
+    val scheme = uri.scheme?.lowercase()
+    if (scheme !in dnsSchemes || uri.rawUserInfo != null || uri.rawAuthority.endsWith(':') ||
+        (uri.port != -1 && uri.port !in 1..65535)
+    ) return REDACTED
+    if (uri.rawPath != "" && uri.rawPath != "/" &&
+        (uri.rawPath != "/dns-query" || (scheme != "https" && scheme != "h3"))
+    ) return REDACTED
+    if (!host.startsWith('[') && domainLabel(host) != host) return REDACTED
+    return value
+}
+
+// Keep DNS read-only. The mutable settings and backup allowlist is deliberately narrower.
+internal fun AppSettings.agentSettingsView() = buildJsonObject {
+    agentSettings().forEach { (key, value) -> put(key, value) }
+    put("remoteDns", agentDns(remoteDns))
+    put("directDns", agentDns(directDns))
+}
+
+internal fun RoutingRuleEntity.agentRuleView(): JsonObject {
+    fun labels(raw: String, project: (String) -> String = ::agentLabel) =
+        JsonArray(SingBoxConfigBuilder.splitTokens(raw).map { JsonPrimitive(project(it)) })
+
+    return buildJsonObject {
+        put("id", id)
+        put("name", agentLabel(name))
+        put("enabled", enabled)
+        put("orderIndex", orderIndex)
+        put("profileId", agentLabel(profileId))
+        put("originGroupId", originGroupId)
+        put("outbound", agentLabel(outbound))
+        put("domains", labels(domains, ::domainLabel))
+        put("domainSuffixes", labels(domainSuffixes, ::domainLabel))
+        put("domainKeywords", labels(domainKeywords))
+        put("ipCidrs", labels(ipCidrs))
+        put("ports", labels(ports))
+        put("network", agentLabel(network))
+        put("ruleSets", labels(ruleSets, ::ruleSetLabel))
+        val apps = labels(packages) { if (validPackage(it)) agentLabel(it) else REDACTED }
+        put("packages", apps)
+        put("processNames", apps)
+        put("hasProcessPaths", false)
+    }
+}

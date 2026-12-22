@@ -115,7 +115,16 @@ pub mod rpc_method {
     pub const AGENT_AUDIT: &str = "agent/audit/list";
     pub const AGENT_ROLLBACK: &str = "agent/rollback/apply";
 
-    pub const ALL: [&str; 88] = [
+    pub const REMOTE_MCP_STATUS: &str = "agent/remote/status";
+    pub const REMOTE_MCP_UPDATE: &str = "agent/remote/update";
+    pub const REMOTE_MCP_ROTATE: &str = "agent/remote/rotate";
+    pub const REMOTE_MCP_COPY: &str = "agent/remote/copy";
+
+    pub const ALL: [&str; 92] = [
+        REMOTE_MCP_STATUS,
+        REMOTE_MCP_UPDATE,
+        REMOTE_MCP_ROTATE,
+        REMOTE_MCP_COPY,
         AGENT_STATUS,
         AGENT_ROTATE,
         AGENT_AUDIT,
@@ -210,13 +219,17 @@ pub mod rpc_method {
 pub const DEFAULT_RPC_TIMEOUT_MS: u64 = 35_000;
 pub const LONG_RUNNING_RPC_TIMEOUT_MS: u64 = 90_000;
 
-/// Methods reserved exclusively for the desktop lifecycle shell (blocked from raw UI RPC).
+/// Lifecycle and remote access management are reserved for trusted desktop code.
 pub fn is_reserved_desktop_method(method: &str) -> bool {
     matches!(
         method,
         rpc_method::CORE_PREPARE_BACKGROUND
             | rpc_method::CORE_CANCEL_BACKGROUND
             | rpc_method::CORE_EXIT_BACKGROUND
+            | rpc_method::REMOTE_MCP_STATUS
+            | rpc_method::REMOTE_MCP_UPDATE
+            | rpc_method::REMOTE_MCP_ROTATE
+            | rpc_method::REMOTE_MCP_COPY
     )
 }
 

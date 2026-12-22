@@ -144,6 +144,7 @@ private fun ApiSection(
 
     fun effectiveConflict(next: ExternalControllerSettings): String? =
         ExternalControllerSettings.effectiveSettingsConflictError(
+            mcpPort = settings.remoteMcp.loopbackPort,
             overrideJson = settings.overrideJson,
             policyGroupsEnabled = settings.policyGroupsEnabled,
             mixedPort = settings.mixedPort,

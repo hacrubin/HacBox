@@ -145,10 +145,12 @@ private enum class TopTab {
 
 class MainActivity : ComponentActivity() {
     companion object {
+        const val ACTION_AGENT_AUDIT = "com.hacrubin.hacbox.AGENT_AUDIT"
         const val ACTION_SHORTCUT_SCAN_QR = "com.hacrubin.hacbox.ACTION_SHORTCUT_SCAN_QR"
         const val ACTION_SHORTCUT_CONNECTIONS = "com.hacrubin.hacbox.ACTION_SHORTCUT_CONNECTIONS"
     }
 
+    private var openAgentAuditRequest by mutableStateOf(0)
     private var openUpdatesRequest by mutableStateOf(0)
     private var openScanQrRequest by mutableStateOf(0)
     private var openConnectionsRequest by mutableStateOf(0)
@@ -160,6 +162,10 @@ class MainActivity : ComponentActivity() {
             openUpdatesRequest++
         }
         when (incoming.action) {
+            ACTION_AGENT_AUDIT -> {
+                incoming.action = null
+                openAgentAuditRequest++
+            }
             ACTION_SHORTCUT_SCAN_QR -> {
                 incoming.action = null
                 openScanQrRequest++
@@ -182,6 +188,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             HacBoxRoot(
                 app = app,
+                openAgentAuditRequest = openAgentAuditRequest,
                 openUpdatesRequest = openUpdatesRequest,
                 openScanQrRequest = openScanQrRequest,
                 openConnectionsRequest = openConnectionsRequest,
@@ -257,6 +264,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun HacBoxRoot(
     app: HacBoxApp,
+    openAgentAuditRequest: Int = 0,
     openUpdatesRequest: Int = 0,
     openScanQrRequest: Int = 0,
     openConnectionsRequest: Int = 0,
@@ -265,6 +273,9 @@ private fun HacBoxRoot(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val navController = rememberNavController()
+    LaunchedEffect(openAgentAuditRequest) {
+        if (openAgentAuditRequest > 0) navController.navigate("agent-audit") { launchSingleTop = true }
+    }
     LaunchedEffect(openUpdatesRequest) {
         if (openUpdatesRequest > 0) {
             navController.navigate("updates/app") {
@@ -1208,6 +1219,7 @@ private fun HacBoxRoot(
                                         onOpenRouting = { navigateSingleTop("routing") },
                                         onOpenRuleSets = { navigateSingleTop("rule_sets") },
                                         onOpenAppProxy = { navigateSingleTop("app_proxy") },
+                                        onOpenAgent = { navigateSingleTop("agent") },
                                         onOpenTailscale = { navigateSingleTop("tailscale") },
                                         onOpenSettings = { navigateSingleTop("settings") },
                                         onOpenCloudSync = { navigateSingleTop("cloud_sync") },
@@ -1347,6 +1359,18 @@ private fun HacBoxRoot(
                         }
                     }
 
+                    listOf("agent", "agent-audit").forEach { route ->
+                        composable(route) { entry ->
+                            PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
+                                com.hacrubin.hacbox.ui.screens.AgentMcpScreen(
+                                    app, settings.remoteMcp, coreStateRoot, route == "agent-audit",
+                                    onAudit = { navigateSingleTop("agent-audit") },
+                                    onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                    onBack = { navController.popBackStack() },
+                                )
+                            }
+                        }
+                    }
                     composable("tailscale") { entry ->
                         PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
                             com.hacrubin.hacbox.ui.screens.TailscaleScreen(

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
 	"github.com/hacrubin/hacbox/core-shared/override"
@@ -381,7 +382,7 @@ func newContextWithDirectIPv6Gate(enableAdaptiveDirectIPv6 bool) (context.Contex
 		tunInboundRegistry{include.InboundRegistry()},
 		outboundRegistry,
 		outboundgroup.NewEndpointRegistry(),
-		dnsRegistry,
+		agentmcp.DNSRegistry{DNSTransportRegistry: dnsRegistry},
 		coreruntime.WrapServiceRegistry(include.ServiceRegistry()),
 		include.CertificateProviderRegistry(),
 	), directV6Pool
@@ -555,6 +556,7 @@ func Stop() error {
 func stopLocked(resetDirectIPv6 bool) error {
 	var firstErr error
 	coreRunning.Store(false)
+	CloseRemoteMcp()
 	// Cancel context before acquiring instanceMu.Lock so any concurrent ResetNetwork exits promptly.
 	if mainCancel != nil {
 		mainCancel()

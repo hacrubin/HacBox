@@ -9,41 +9,18 @@ import (
 	"path/filepath"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 )
 
 const (
-	Read    = 1
-	Control = 2
-	Admin   = 3
+	Read    = agentmcp.Read
+	Control = agentmcp.Control
+	Admin   = agentmcp.Admin
 )
 
-func Level(permission string) int {
-	switch permission {
-	case "admin":
-		return Admin
-	case "control":
-		return Control
-	default:
-		return Read
-	}
-}
+func Level(permission string) int { return agentmcp.Level(permission) }
 
-func Required(method string) int {
-	switch method {
-	case "agent/ping", "agent/status", "agent/nodes/list", "agent/groups/list", "agent/policy/list",
-		"agent/routing/get", "agent/route/explain", "agent/appProxy/list", "agent/settings/get",
-		"agent/diag/logs", "agent/diag/connections", "agent/diag/egress", "agent/diag/traffic", "agent/rollback/list", "agent/audit/list":
-		return Read
-	case "agent/core/start", "agent/core/stop", "agent/core/reload", "agent/core/resetNetwork",
-		"agent/mode/set", "agent/nodes/select", "agent/nodes/test", "agent/policy/select", "agent/policy/test",
-		"agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle", "agent/routing/profileSelect", "agent/routing/dryRun",
-		"agent/appProxy/update", "agent/settings/update", "agent/diag/closeConnection", "agent/rollback/apply":
-		return Control
-	case "agent/subscription/add", "agent/subscription/refresh", "agent/subscription/refreshAll", "agent/subscription/importText", "agent/ruleset/update", "agent/ruleset/updateAll":
-		return Admin
-	}
-	return 0
-}
+func Required(method string) int { return agentmcp.Required(method) }
 
 func Lock(path string, exclusive bool) (*os.File, error) {
 	return userfile.Lock(path, exclusive)

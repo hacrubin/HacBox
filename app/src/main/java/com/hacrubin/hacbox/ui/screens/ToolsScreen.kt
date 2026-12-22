@@ -69,6 +69,7 @@ fun ToolsScreen(
     onOpenRuleSets: () -> Unit = {},
     onOpenAppProxy: () -> Unit,
     onOpenTailscale: () -> Unit = {},
+    onOpenAgent: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenCloudSync: () -> Unit = {},
     onOpenAppUpdates: () -> Unit = {},
@@ -192,6 +193,13 @@ fun ToolsScreen(
                             glyph = HacGlyph.Tailscale,
                             valueText = tailscaleSummary,
                             onClick = onOpenTailscale,
+                        )
+                        PrismHairlineDivider(startIndent = 52.dp)
+                        PrismSettingRow(
+                            title = strings.mcp.title,
+                            glyph = HacGlyph.Code,
+                            valueText = if (settings.remoteMcp.enabled) "MCP" else strings.mcp.off,
+                            onClick = onOpenAgent,
                         )
                     }
                 }

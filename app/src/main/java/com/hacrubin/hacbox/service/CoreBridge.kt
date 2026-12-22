@@ -249,6 +249,7 @@ object CoreBridge {
     }
 
     fun stop(): Result<Unit> = runCatching {
+        RemoteMcp.stopped()
         if (!libcoreInitialized) return@runCatching
         Libcore.stop()
     }

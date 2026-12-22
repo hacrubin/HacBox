@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	"github.com/sagernet/sing-box/adapter"
 	tun "github.com/sagernet/sing-tun"
@@ -45,6 +46,7 @@ type trackedConnection struct {
 	remoteMu     sync.Mutex
 	remoteCloser io.Closer
 	ownerChecked bool
+	failure      atomic.Pointer[agentmcp.ConnectionFailure]
 	startTimeMs  int64
 	upload       *atomic.Int64
 	download     *atomic.Int64
@@ -263,6 +265,7 @@ func (t *trafficTracker) removeEntry(entry *trackedConnection) {
 		t.recordEntryDeltaLocked(entry)
 		delete(t.active, entry.id)
 	}
+	process := entry.process // lazy owner resolution also writes under t.mu
 	t.mu.Unlock()
 	// Release io.Closer references promptly so closed sockets and TLS buffers are never
 	// pinned by retained trackedConnection wrappers.
@@ -270,6 +273,11 @@ func (t *trafficTracker) removeEntry(entry *trackedConnection) {
 	if existed {
 		up := entry.upload.Load()
 		down := entry.download.Load()
+		if a := remote.current.Load(); a != nil {
+			a.manager.Recent().Record(entry.network, entry.rule, entry.outbound, time.UnixMilli(entry.startTimeMs), up, down, agentmcp.ConnectionDetails{
+				Destination: entry.destinationString(), Domain: entry.domain, Process: process, Failure: entry.failure.Load(),
+			})
+		}
 		if entry.isDirect || isDirectOutbound(entry.outbound) {
 			t.closedDirectUpload.Add(up)
 			t.closedDirectDown.Add(down)
@@ -696,6 +704,19 @@ func (c *trackedConn) ConnHandshakeSuccess(remoteConn net.Conn) error {
 	return N.ReportConnHandshakeSuccess(c.ExtendedConn, remoteConn)
 }
 
+func (c *trackedConn) HandshakeFailure(err error) error {
+	if remote.current.Load() != nil {
+		c.entry.failure.Store(agentmcp.HandshakeFailure(err))
+	}
+	if reporter, ok := common.Cast[N.HandshakeFailure](c.ExtendedConn); ok {
+		return reporter.HandshakeFailure(err)
+	}
+	if tcp, ok := common.Cast[interface{ SetLinger(int) error }](c.ExtendedConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	return nil
+}
+
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
 		c.tracker.removeEntry(c.entry)
@@ -723,6 +744,19 @@ func (c *trackedPacketConn) PacketConnHandshakeSuccess(remotePacketConn net.Pack
 		}
 	}
 	return N.ReportPacketConnHandshakeSuccess(c.PacketConn, remotePacketConn)
+}
+
+func (c *trackedPacketConn) HandshakeFailure(err error) error {
+	if remote.current.Load() != nil {
+		c.entry.failure.Store(agentmcp.HandshakeFailure(err))
+	}
+	if reporter, ok := common.Cast[N.HandshakeFailure](c.PacketConn); ok {
+		return reporter.HandshakeFailure(err)
+	}
+	if tcp, ok := common.Cast[interface{ SetLinger(int) error }](c.PacketConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	return nil
 }
 
 func (c *trackedPacketConn) Close() error {
@@ -753,8 +787,8 @@ func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) {
 	}
 	f.handle = handle
 	f.attached = true
-	f.mu.Unlock()
 	f.tracker.addEntry(f.entry)
+	f.mu.Unlock()
 }
 
 func (f *trackedFlow) CountForward(n int) {
@@ -772,6 +806,9 @@ func (f *trackedFlow) CloseFlow(reason tun.FlowCloseReason) {
 	if f.closed {
 		f.mu.Unlock()
 		return
+	}
+	if reason == tun.FlowCloseReset {
+		f.entry.failure.Store(agentmcp.ResetFailure())
 	}
 	wasAttached := f.attached
 	f.closed = true

@@ -287,6 +287,7 @@ func (c *clientConn) drainLoop(serverStop <-chan struct{}) {
 
 type Server struct {
 	agent       agentManager
+	remote      remoteAccess
 	dataDir     string
 	rulesetDir  string
 	userSID     string
@@ -480,6 +481,7 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
+		s.closeRemote()
 		if s.store != nil {
 			_ = s.resetAgent(false)
 		}
@@ -2096,7 +2098,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		s.winBridge.Stop()
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
-	_ = s.engine.Stop()
+	_ = s.stopAgentRuntimeLocked()
 	if !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().disable(s.userSID); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
@@ -2315,7 +2317,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 			},
 		})
 		if err != nil {
-			_ = s.engine.Stop()
+			_ = s.stopAgentRuntimeLocked()
 			s.clearPreservedSysProxyOnStartFailureLocked(opts.preserveSystemProxy)
 			s.state = model.StateStopped
 			s.lastError = err.Error()
@@ -2350,6 +2352,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 
 	s.claimBootstrap()
 	s.state = model.StateRunning
+	s.attachRemoteRuntime()
 	s.wantRunningAfterRecovery = false
 	s.recoveryOrigSince = 0
 	s.recoveryWantBridge = false
@@ -2452,7 +2455,7 @@ func (s *Server) stopCoreLocked() error {
 		proxyErr = s.sysProxyOps().disable(s.userSID)
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
-	err := errors.Join(proxyErr, s.engine.Stop())
+	err := errors.Join(proxyErr, s.stopAgentRuntimeLocked())
 	s.state = model.StateStopped
 	s.tunActive = false
 	s.activeConfigJSON = ""
@@ -2569,21 +2572,14 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			view, commit = s.store.PrepareSubscription()
 		}
 		publish := func() error {
-			if opts.endpoint != nil {
-				// Serialize only the final publication with token replacement. The
-				// store revision check also rejects concurrent permission changes.
-				s.agent.reset.Lock()
-				defer s.agent.reset.Unlock()
-				if s.agent.ep != opts.endpoint {
-					return agent.ErrDenied
+			return s.publishAgentMutation(opts.endpoint, func() error {
+				if s.remote.port.Load() != 0 {
+					if err := s.checkRemotePort(view.Settings()); err != nil {
+						return err
+					}
 				}
-				select {
-				case <-s.stopCh:
-					return agent.ErrDenied
-				default:
-				}
-			}
-			return commit()
+				return commit()
+			})
 		}
 		if opts.trafficRemap != nil {
 			return view, func() error { return s.commitSubscription(publish, opts.trafficRemap) }
@@ -2605,6 +2601,11 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			return err
 		}
 
+		if s.remote.port.Load() != 0 {
+			if err := s.checkRemotePort(staged.Settings()); err != nil {
+				return err
+			}
+		}
 		if !needReload || s.state != model.StateRunning {
 			if err := commit(); err != nil {
 				if errors.Is(err, store.ErrStagedRevisionConflict) && attempt < 2 {
@@ -3397,6 +3398,8 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		defer s.rulesMu.Unlock()
 	}
 	switch method {
+	case "agent/remote/status", "agent/remote/update", "agent/remote/rotate", "agent/remote/copy":
+		return s.remoteCommand(method, rawParams)
 	case "agent/statusSummary":
 		return s.agentSummary(), nil
 	case "agent/rotateToken":
@@ -3572,6 +3575,9 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		external.SuppressCustom = false
 		external.Native.SuppressCustom = false
 		candidate.ExternalController = external
+		if err := s.checkRemotePort(candidate); err != nil {
+			return nil, err
+		}
 		if err := external.Validate(candidate.MixedPort); err != nil {
 			return nil, err
 		}
@@ -6329,7 +6335,7 @@ func (s *Server) stopRunningCoreOnlyLocked() {
 		s.winBridge.Stop()
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
-	_ = s.engine.Stop()
+	_ = s.stopAgentRuntimeLocked()
 	if s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().disable(s.userSID); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())

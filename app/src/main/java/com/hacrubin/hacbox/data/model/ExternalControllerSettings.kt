@@ -442,7 +442,9 @@ data class ExternalControllerSettings(
         ): String? {
             validateOverrideStructure(candidateSettings.overrideJson)?.let { return it }
             if (compiledConfigJson.isNullOrBlank()) return null
-            return configEffectiveConflictError(compiledConfigJson, candidateSettings.externalController)
+            return configEffectiveConflictError(
+                compiledConfigJson, candidateSettings.externalController, candidateSettings.remoteMcp.loopbackPort,
+            )
         }
 
         /**
@@ -458,6 +460,7 @@ data class ExternalControllerSettings(
             mixedPort: Int,
             allowLan: Boolean,
             external: ExternalControllerSettings,
+            mcpPort: Int? = null,
         ): String? {
             if (external.enabled && external.native.enabled && external.port == external.native.port &&
                 listenAddrOverlapsLoopbackV4(external.effectiveHost, true)
@@ -480,7 +483,7 @@ data class ExternalControllerSettings(
                     rawListeners.addAll(collectDocTcpListeners(doc))
                 }
             }
-            return checkEffectiveListenerList(rawListeners, external)
+            return checkEffectiveListenerList(rawListeners, external, mcpPort)
         }
 
         /**
@@ -490,6 +493,7 @@ data class ExternalControllerSettings(
         fun configEffectiveConflictError(
             configJson: String,
             external: ExternalControllerSettings,
+            mcpPort: Int? = null,
         ): String? {
             if (external.enabled && external.native.enabled && external.port == external.native.port &&
                 listenAddrOverlapsLoopbackV4(external.effectiveHost, true)
@@ -498,14 +502,19 @@ data class ExternalControllerSettings(
             }
             val doc = runCatching { lenientJson.parseToJsonElement(configJson) as? JsonObject }.getOrNull()
                 ?: return null
-            return checkEffectiveListenerList(collectDocTcpListeners(doc), external)
+            return checkEffectiveListenerList(collectDocTcpListeners(doc), external, mcpPort)
         }
 
         private fun checkEffectiveListenerList(
             rawListeners: List<DocTcpListener>,
             external: ExternalControllerSettings,
+            mcpPort: Int?,
         ): String? {
-            val effective = ArrayList<DocTcpListener>(rawListeners.size + 2)
+            val effective = ArrayList<DocTcpListener>(rawListeners.size + 3)
+            if (mcpPort != null) {
+                if (external.usesPort(mcpPort)) return "controller_port_busy:mcp:$mcpPort"
+                effective.add(DocTcpListener(kind = "mcp", managed = true, addr = "127.0.0.1", emptyMeansLoopback = true, port = mcpPort))
+            }
             if (external.enabled) {
                 effective.add(DocTcpListener(kind = "clash", managed = true, addr = external.effectiveHost, emptyMeansLoopback = true, port = external.port))
             }

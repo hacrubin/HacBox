@@ -1198,6 +1198,11 @@ pub fn view_settings(
         clash_on,
         |st: &mut HacAppState| {
             let next = !st.settings.external_controller.enabled;
+            let port = st.settings.external_controller.port;
+            if next && st.mcp_uses_port(if port < 1024 { 9090 } else { port }) {
+                st.push_toast(ToastTone::Error, st.strings().mcp_port_conflict);
+                return;
+            }
             st.settings.external_controller.enabled = next;
             if next {
                 if st.settings.external_controller.port < 1024 {
@@ -1318,6 +1323,11 @@ pub fn view_settings(
             native_on,
             |st: &mut HacAppState| {
                 let next = !st.settings.external_controller.native.enabled;
+                let port = st.settings.external_controller.native.port;
+                if next && st.mcp_uses_port(if port < 1024 { 9091 } else { port }) {
+                    st.push_toast(ToastTone::Error, st.strings().mcp_port_conflict);
+                    return;
+                }
                 st.settings.external_controller.native.enabled = next;
                 if next {
                     if st.settings.external_controller.native.port < 1024 {

@@ -12,6 +12,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
+	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
@@ -62,10 +63,7 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 		if err != nil || !strings.EqualFold(types[p.Group], topology.GroupTypeSelector) {
 			return agent.ErrInvalid
 		}
-		target := strings.TrimPrefix(p.Target, "pg:")
-		if n, err := strconv.ParseInt(strings.TrimPrefix(target, "node:"), 10, 64); err == nil {
-			target = topology.NodeTag(n)
-		}
+		target := agentTarget(p.Target)
 		if !slices.Contains(members[p.Group], target) {
 			return agent.ErrInvalid
 		}
@@ -162,6 +160,20 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 		_, err := view.SaveRule(r)
 		return err
 	case "agent/appProxy/update":
+		if p.Action == "mode-set" {
+			switch p.Mode {
+			case "tun":
+				st.TunEnabled, st.PerAppEnabled, st.WinBridgeEnabled = true, true, false
+			case "transparent":
+				if !winbridge.Supported() {
+					return agent.ErrConfig
+				}
+				st.TunEnabled, st.WinBridgeEnabled = false, true
+			default:
+				return agent.ErrInvalid
+			}
+			break
+		}
 		entries := &st.WinBridgeEntries
 		if p.Mode == "tun" {
 			entries = &st.PerAppEntries
@@ -206,6 +218,14 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 	}
 	_, err := view.UpdateSettings(func(dst *model.AppSettings) { *dst = st })
 	return err
+}
+
+func agentTarget(raw string) string {
+	target := strings.TrimPrefix(raw, "pg:")
+	if n, err := strconv.ParseInt(strings.TrimPrefix(target, "node:"), 10, 64); err == nil {
+		return topology.NodeTag(n)
+	}
+	return target
 }
 
 func validAgentOutbound(view *store.Store, target string) bool {

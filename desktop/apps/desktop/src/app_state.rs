@@ -801,6 +801,7 @@ pub struct QuickRouteDraft {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTextTarget {
     MixedPort,
+    RemoteMcpPort(crate::commands::McpTransport),
     TunMtu,
     LightweightDelay,
     RemoteDns,
@@ -1384,6 +1385,8 @@ pub struct HacAppState {
     pub core_error: Option<String>,
     pub settings: AppSettings,
     pub agent_status: AgentStatusSummary,
+    pub remote_mcp_expanded: bool,
+    pub remote_mcp: Option<hacbox_core_client::RemoteMcpStatus>,
     pub groups: Vec<ProxyGroup>,
     pub profiles: Vec<ProxyProfile>,
     pub rules: Vec<RoutingRule>,
@@ -1581,6 +1584,8 @@ impl HacAppState {
             core_error: None,
             settings,
             agent_status: AgentStatusSummary::default(),
+            remote_mcp_expanded: false,
+            remote_mcp: None,
             groups: Vec::new(),
             profiles: Vec::new(),
             rules: Vec::new(),
@@ -1912,8 +1917,11 @@ impl HacAppState {
                 self.dispatch(AppCommand::SetLogStream(true));
                 self.dispatch(AppCommand::RefreshRecentLogs);
             }
-            NavPage::Settings if self.settings.agent_control.enabled => {
-                self.dispatch(AppCommand::RefreshAgentStatus);
+            NavPage::Settings => {
+                if self.settings.agent_control.enabled {
+                    self.dispatch(AppCommand::RefreshAgentStatus);
+                }
+                self.dispatch(AppCommand::RefreshRemoteMcp);
             }
             NavPage::Connections => self.dispatch(AppCommand::RefreshConnections),
             NavPage::TrafficStats => {
@@ -2768,9 +2776,16 @@ impl HacAppState {
 
     /// Opens the 1:1 Electron / Android Quick Local Proxy Settings dialog from Dashboard.
     pub fn open_local_proxy_dialog(&mut self) {
+        self.dispatch(AppCommand::RefreshRemoteMcp);
         self.close_popover();
         self.modal = ActiveModal::LocalProxyDialog;
         self.sync_modal_edits_from_active();
+    }
+
+    pub fn mcp_uses_port(&self, port: u16) -> bool {
+        self.remote_mcp
+            .as_ref()
+            .is_some_and(|r| r.local_enabled && r.local_port == port)
     }
 
     pub fn open_per_app_manual_rule(&mut self, scope: impl Into<String>) {

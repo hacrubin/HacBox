@@ -23,7 +23,7 @@ func TestAgentAccessIsDeviceLocal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, key := range []string{"agentControl", "allowHeadlessStart", "notifyGuiOnWrite", "maxSnapshots", "agent-endpoint.json", "agent-snapshots", "agent-audit.jsonl", "agentToken"} {
+		for _, key := range []string{"agentControl", "allowHeadlessStart", "notifyGuiOnWrite", "maxSnapshots", "agent-endpoint.json", "agent-snapshots", "agent-audit.jsonl", "agentToken", "agent-remote-secrets.json", "remoteMcp", "bearerToken", "funnelPathSlug", "writeLeaseUntilMs"} {
 			if strings.Contains(string(raw), key) {
 				t.Fatalf("local-only field in sync payload: %s", key)
 			}

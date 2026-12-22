@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -412,6 +413,9 @@ func (t *adaptiveDirectIPv6Transport) Exchange(ctx context.Context, message *mDN
 	if err != nil {
 		return nil, err
 	}
+	if remote.current.Load() != nil {
+		agentmcp.ObserveDNS(ctx, t.Tag(), message, resp)
+	}
 	return t.sanitizeReply(message, resp), nil
 }
 
@@ -424,6 +428,9 @@ func (t *adaptiveDirectIPv6Transport) ExchangeAsync(ctx context.Context, message
 		if err != nil {
 			callback(nil, err)
 			return
+		}
+		if remote.current.Load() != nil {
+			agentmcp.ObserveDNS(ctx, t.Tag(), message, resp)
 		}
 		callback(t.sanitizeReply(message, resp), nil)
 	})

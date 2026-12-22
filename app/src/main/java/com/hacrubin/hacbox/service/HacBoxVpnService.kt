@@ -952,6 +952,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             initialRuntimeGroups = initialRuntimeGroups,
             appliedNativeSecret = if (activeController.native.enabled) activeController.native.secret else "",
         )
+        RemoteMcp.started(app)
         controllerWarning?.let { controller.onServiceError(it) }
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(activeProfileId)
@@ -1206,6 +1207,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             initialRuntimeGroups = restoredRuntimeGroups,
             appliedNativeSecret = if (lastGood.activeController.native.enabled) lastGood.activeController.native.secret else "",
         )
+        RemoteMcp.started(app)
         controller.onServiceError(failureMessage)
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(lastGood.activeProfileId)

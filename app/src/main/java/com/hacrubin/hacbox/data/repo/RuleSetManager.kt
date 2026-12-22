@@ -287,6 +287,7 @@ object RuleSetManager {
         context: Context,
         entry: CustomRuleSetEntity,
         source: RuleSetSource = RuleSetSource.JSDELIVR_FIRST,
+        beforeCommit: () -> Unit = {},
     ): Result<CustomRuleSetEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val tag = validateTag(entry.tag) ?: error("Invalid rule-set tag")
@@ -324,6 +325,12 @@ object RuleSetManager {
             if (coreErr != null) {
                 tmp.delete()
                 error(coreErr)
+            }
+            try {
+                beforeCommit()
+            } catch (error: Throwable) {
+                tmp.delete()
+                throw error
             }
             val backup = if (dest.exists()) File(dir, "$tag.${System.nanoTime()}$ext.bak") else null
             if (backup != null && !dest.renameTo(backup)) {

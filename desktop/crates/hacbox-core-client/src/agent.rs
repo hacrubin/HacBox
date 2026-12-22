@@ -167,7 +167,7 @@ impl AgentClient {
 
     /// Never replay a mutation after a transport error, even when a new endpoint appears.
     pub fn call(&mut self, method: &str, params: &Value) -> CoreResult<Value> {
-        if !method.starts_with("agent/") {
+        if !method.starts_with("agent/") || method.starts_with("agent/remote/") {
             return Err(invalid());
         }
         self.connect()?;

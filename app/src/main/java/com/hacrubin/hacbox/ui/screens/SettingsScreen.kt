@@ -452,6 +452,7 @@ fun SettingsScreen(
                                     raw.toIntOrNull()?.coerceIn(1024, 65535)?.let { port ->
                                         val conflict = settings.externalController.usesPort(port) ||
                                             com.hacrubin.hacbox.data.model.ExternalControllerSettings.effectiveSettingsConflictError(
+                                                mcpPort = settings.remoteMcp.loopbackPort,
                                                 overrideJson = settings.overrideJson,
                                                 policyGroupsEnabled = settings.policyGroupsEnabled,
                                                 mixedPort = port,
@@ -480,6 +481,7 @@ fun SettingsScreen(
                             onCheckedChange = { v ->
                                 val conflict = v &&
                                     com.hacrubin.hacbox.data.model.ExternalControllerSettings.effectiveSettingsConflictError(
+                                        mcpPort = settings.remoteMcp.loopbackPort,
                                         overrideJson = settings.overrideJson,
                                         policyGroupsEnabled = settings.policyGroupsEnabled,
                                         mixedPort = settings.mixedPort,

@@ -13,9 +13,11 @@ import (
 
 	"github.com/gofrs/uuid/v5"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	"github.com/sagernet/sing-box/adapter"
 	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -40,10 +42,12 @@ type trackedConnection struct {
 	download    *atomic.Int64
 	drainedUp   atomic.Int64
 	drainedDown atomic.Int64
+	failure     atomic.Pointer[agentmcp.ConnectionFailure]
 	closer      io.Closer
 }
 
 type TrafficTracker struct {
+	recent             *agentmcp.Ring
 	activeProfileID    int64
 	mu                 sync.RWMutex
 	active             map[string]*trackedConnection
@@ -269,6 +273,11 @@ func (t *TrafficTracker) removeEntry(entry *trackedConnection) {
 	if existed {
 		up := entry.upload.Load()
 		down := entry.download.Load()
+		if t.recent != nil {
+			t.recent.Record(entry.network, entry.rule, entry.outbound, time.UnixMilli(entry.startTimeMs), up, down, agentmcp.ConnectionDetails{
+				Destination: entry.destination, Domain: entry.domain, Process: entry.processName, Failure: entry.failure.Load(),
+			})
+		}
 		if entry.isDirect || isDirectOutbound(entry.outbound) {
 			t.closedDirectUpload.Add(up)
 			t.closedDirectDown.Add(down)
@@ -400,6 +409,23 @@ type trackedConn struct {
 	once    sync.Once
 }
 
+// Preserve the upstream handshake response and TCP-reset behavior of
+// network.CloseOnHandshakeFailure. Never retain the error or its operands.
+func (e *trackedConnection) handshakeFailure(upstream any, err error) error {
+	e.failure.Store(agentmcp.HandshakeFailure(err))
+	if next, ok := common.Cast[N.HandshakeFailure](upstream); ok {
+		return next.HandshakeFailure(err)
+	}
+	if tcp, ok := common.Cast[interface{ SetLinger(int) error }](upstream); ok {
+		_ = tcp.SetLinger(0)
+	}
+	return nil
+}
+
+func (c *trackedConn) HandshakeFailure(err error) error {
+	return c.entry.handshakeFailure(c.ExtendedConn, err)
+}
+
 func (c *trackedConn) Close() error {
 	c.once.Do(func() { c.tracker.removeEntry(c.entry) })
 	return c.ExtendedConn.Close()
@@ -414,6 +440,10 @@ type trackedPacketConn struct {
 	tracker *TrafficTracker
 	entry   *trackedConnection
 	once    sync.Once
+}
+
+func (c *trackedPacketConn) HandshakeFailure(err error) error {
+	return c.entry.handshakeFailure(c.PacketConn, err)
 }
 
 func (c *trackedPacketConn) Close() error {
@@ -442,17 +472,20 @@ func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) {
 	}
 	f.handle = handle
 	f.attached = true
-	f.mu.Unlock()
 	f.tracker.addEntry(f.entry)
+	f.mu.Unlock()
 }
 func (f *trackedFlow) CountForward(n int) { f.entry.upload.Add(int64(n)) }
 func (f *trackedFlow) CountReverse(n int) { f.entry.download.Add(int64(n)) }
 func (f *trackedFlow) FlowEstablished()   {}
-func (f *trackedFlow) CloseFlow(tun.FlowCloseReason) {
+func (f *trackedFlow) CloseFlow(reason tun.FlowCloseReason) {
 	f.mu.Lock()
 	if f.closed {
 		f.mu.Unlock()
 		return
+	}
+	if reason == tun.FlowCloseReset {
+		f.entry.failure.Store(agentmcp.ResetFailure())
 	}
 	wasAttached := f.attached
 	f.closed = true

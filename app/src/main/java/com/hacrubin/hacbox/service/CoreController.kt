@@ -727,6 +727,45 @@ class CoreController(
     internal fun consumeAppTrafficClearRequest(): Boolean =
         appTrafficClearRequested.getAndSet(false)
 
+    internal suspend fun selectAgentNode(
+        context: Context,
+        expected: com.hacrubin.hacbox.data.model.AppSettings,
+        target: ProxyProfileEntity,
+        dryRun: Boolean,
+        authorize: () -> Unit,
+        beforeCommit: suspend (Triple<String, String, Long>?) -> Unit,
+    ): Boolean = settingsWriteMutex.withLock {
+        val current = repository.settings.current()
+        require(current == expected && current.outboundMode != OutboundMode.DIRECT)
+        val candidate = current.copy(
+            selectedProfileId = target.id,
+            selectedGroupId = target.groupId,
+            lastProfileByGroup = current.lastProfileByGroup + (target.groupId to target.id),
+        )
+        val sync = resolvePrimarySelectorSyncTarget(candidate, target, target.groupId, forceSelect = true).getOrThrow()
+        val group = repository.getProfile(current.selectedProfileId)?.groupId ?: current.selectedGroupId
+        val canSwitch = group == target.groupId && sync != null &&
+            CoreBridge.getOutboundGroups().any { it.tag == sync.first && "node_${target.id}" in it.all }
+        if (!canSwitch) {
+            validateAndBuildCandidateConfig(
+                context, candidate, requireNodeForPreview = true, overridePolicySelection = sync,
+            ).checkedAgentConfig()
+        }
+        if (dryRun) return@withLock !canSwitch
+        beforeCommit(sync)
+        if (canSwitch) check(tryHotSwitchPrimaryNode(target, group, authorize))
+        else if (sync != null) repository.updatePolicyGroupSelection(sync.first, sync.second, sync.third)
+        repository.settings.update { latest ->
+            latest.copy(
+                selectedProfileId = target.id,
+                selectedGroupId = target.groupId,
+                lastProfileByGroup = latest.lastProfileByGroup + (target.groupId to target.id),
+            )
+        }
+        settingsCommitSeq.incrementAndGet()
+        !canSwitch
+    }
+
     fun selectProfile(context: Context, profileId: Long, groupId: Long) {
         val appCtx = context.applicationContext
         scope.launch(settingsWriteDispatcher) {
@@ -1166,11 +1205,11 @@ class CoreController(
         }
     }
 
-    fun testGroupProfiles(groupId: Long) {
+    fun testGroupProfiles(groupId: Long?) {
         groupTestJob?.cancel()
         CoreBridge.cancelUrlTestBatch()
         groupTestJob = scope.launch {
-            val profiles = repository.getProfilesInGroup(groupId)
+            val profiles = if (groupId == null) repository.getAllProfiles() else repository.getProfilesInGroup(groupId)
             if (profiles.isEmpty()) return@launch
             val settings = repository.settings.current()
             val concurrency = settings.urlTestConcurrency.coerceIn(1, 64)
@@ -1663,6 +1702,7 @@ class CoreController(
         targetTag: String,
         subGroupId: Long = -1L,
         context: Context? = null,
+        beforeCommit: () -> Unit = {},
     ): Result<Unit> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val persistedRef = when {
             targetTag.startsWith("node_") -> targetTag.removePrefix("node_").toLongOrNull()?.let { "node:$it" } ?: targetTag
@@ -1739,6 +1779,7 @@ class CoreController(
                 return@withLock
             }
 
+            beforeCommit()
             // Same-subscription selection serialized inside settingsWriteMutex:
             val preRes = selectionCoordinator.trySelectLiveBeforePersist(
                 groupTag = groupTag,
@@ -1925,6 +1966,7 @@ class CoreController(
     suspend fun tryHotSwitchPrimaryNode(
         profile: ProxyProfileEntity,
         expectedActiveGroupId: Long = profile.groupId,
+        beforeCommit: () -> Unit = {},
     ): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         if (!CoreBridge.isRunning()) return@withContext false
         if (expectedActiveGroupId <= 0L || profile.groupId != expectedActiveGroupId) return@withContext false
@@ -1941,6 +1983,7 @@ class CoreController(
             effectiveGroups.minWithOrNull(compareBy({ it.orderIndex }, { it.id }))
         } ?: return@withContext false
         if (!primary.type.equals("selector", ignoreCase = true)) return@withContext false
+        beforeCommit()
         val ok = selectionCoordinator.trySelectLiveBeforePersist(
             groupTag = primary.tag,
             targetTag = "node_${profile.id}",
@@ -2105,9 +2148,10 @@ class CoreController(
         }
     }
 
-    suspend fun setTailscaleExitNode(stableId: String, exitNodeValue: String): Result<Unit> =
+    suspend fun setTailscaleExitNode(stableId: String, exitNodeValue: String, beforeCommit: () -> Unit = {}): Result<Unit> =
         withContext(Dispatchers.IO) {
             val status = CoreBridge.getTailscaleStatus()
+            beforeCommit()
             if (status.running && status.endpointActive) {
                 val live = CoreBridge.setTailscaleExitNode(stableId)
                 if (live.isFailure) return@withContext live

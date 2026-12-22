@@ -9,10 +9,11 @@ const ROUTING: &str = "hacbox_routing";
 const PROXY: &str = "hacbox_proxy_control";
 const APP: &str = "hacbox_app_proxy";
 const DIAG: &str = "hacbox_diagnostics";
+const TAILSCALE: &str = "hacbox_tailscale";
 const SETTINGS: &str = "hacbox_settings";
 const ROLLBACK: &str = "hacbox_rollback";
 
-pub const TOOLS: [(&str, &str); 8] = [
+pub const TOOLS: [(&str, &str); 9] = [
     (STATUS, "Inspect local proxy status and active mode."),
     (
         NODES,
@@ -28,11 +29,15 @@ pub const TOOLS: [(&str, &str); 8] = [
     ),
     (
         APP,
-        "List, add or remove per-application proxy entries. The default mode is transparent.",
+        "Find installed applications by keyword, list or edit entries and switch between transparent and tun modes.",
     ),
     (
         DIAG,
-        "Read sanitized diagnostics or close one connection by id or all connections with id 'all'.",
+        "Read sanitized diagnostics, test DNS or UDP, or close one connection by id or all with id 'all'. Recent history holds up to 200 entries.",
+    ),
+    (
+        TAILSCALE,
+        "Check Tailscale, ping a peer or set the exit node by ID. Use id 'none' to clear it.",
     ),
     (
         SETTINGS,
@@ -112,6 +117,7 @@ impl Operation {
     fn flag(name: &str) -> &str {
         match name {
             "matchType" => "match-type",
+            "failuresOnly" => "failures-only",
             "protocol" => "proto",
             other => other,
         }
@@ -125,6 +131,8 @@ impl Operation {
                 "enabled" => " <on|off>".into(),
                 "groupId" => " <group-id>".into(),
                 "snapshotId" => " [<snapshot-id>]".into(),
+                "mode" if self.tool == APP => " <transparent|tun>".into(),
+                "id" if self.tool == TAILSCALE => " <id|none>".into(),
                 "mode" => " <rule|global|direct>".into(),
                 _ => format!(" <{name}>"),
             });
@@ -198,12 +206,13 @@ impl Operation {
                 return Err(Error::Args);
             }
             data[key] = match key {
+                "failuresOnly" => json!(value.parse::<bool>().map_err(|_| Error::Args)?),
                 "enabled" => json!(match value.as_str() {
                     "on" => true,
                     "off" => false,
                     _ => return Err(Error::Args),
                 }),
-                "limit" | "port" | "groupId" => {
+                "offset" | "limit" | "port" | "groupId" => {
                     json!(value.parse::<u64>().map_err(|_| Error::Args)?)
                 }
                 _ => json!(value),
@@ -243,11 +252,12 @@ impl Operation {
                     }
                     !values.is_empty()
                 }
-                "dryRun" | "enabled" => v.is_boolean(),
+                "dryRun" | "enabled" | "failuresOnly" => v.is_boolean(),
                 "port" => v.as_u64().is_some_and(|p| (1..=65535).contains(&p)),
                 "groupId" => v
                     .as_i64()
                     .is_some_and(|id| (1..=MAX_SAFE_INTEGER).contains(&id)),
+                "offset" => v.as_u64().is_some_and(|n| n <= i32::MAX as u64),
                 "limit" => v.as_u64().is_some_and(|n| n > 0 && n <= i32::MAX as u64),
                 "ip" => v
                     .as_str()
@@ -365,6 +375,22 @@ pub const OPERATIONS: &[Operation] = &[
         .args(&["id", "enabled"])
         .modifies(),
     Operation::new("app-proxy list", APP, "list", "agent/appProxy/list"),
+    Operation::new(
+        "app-proxy installed",
+        APP,
+        "installed",
+        "agent/appProxy/installed",
+    )
+    .args(&["keyword"])
+    .optional(&["offset", "limit"]),
+    Operation::new(
+        "app-proxy mode-set",
+        APP,
+        "mode-set",
+        "agent/appProxy/update",
+    )
+    .args(&["mode"])
+    .modifies(),
     Operation::new("app-proxy add", APP, "add", "agent/appProxy/update")
         .args(&["app"])
         .optional(&["mode"])
@@ -383,7 +409,17 @@ pub const OPERATIONS: &[Operation] = &[
         DIAG,
         "connections",
         "agent/diag/connections",
-    ),
+    )
+    .optional(&["limit"]),
+    Operation::new(
+        "diag recent",
+        DIAG,
+        "recent-connections",
+        "agent/diag/recent",
+    )
+    .optional(&["limit", "failuresOnly"]),
+    Operation::new("diag dns", DIAG, "dns-lookup", "agent/diag/dns").args(&["domain"]),
+    Operation::new("diag udp", DIAG, "udp-test", "agent/diag/udp").optional(&["outbound"]),
     Operation::new(
         "diag close-conn",
         DIAG,
@@ -394,7 +430,22 @@ pub const OPERATIONS: &[Operation] = &[
     .modifies(),
     Operation::new("diag egress", DIAG, "egress", "agent/diag/egress"),
     Operation::new("diag traffic", DIAG, "traffic", "agent/diag/traffic"),
-    Operation::new("rollback list", ROLLBACK, "list", "agent/rollback/list"),
+    Operation::new(
+        "tailscale status",
+        TAILSCALE,
+        "status",
+        "agent/tailscale/status",
+    ),
+    Operation::new("tailscale ping", TAILSCALE, "ping", "agent/tailscale/ping").args(&["peer"]),
+    Operation::new(
+        "tailscale exit-node-set",
+        TAILSCALE,
+        "exit-node-set",
+        "agent/tailscale/exitNodeSet",
+    )
+    .args(&["id"])
+    .modifies(),
+    Operation::new("rollback list", ROLLBACK, "list", "agent/rollback/list").optional(&["limit"]),
     Operation::new("rollback apply", ROLLBACK, "apply", "agent/rollback/apply")
         .args(&["snapshotId"])
         .modifies(),
@@ -481,8 +532,9 @@ fn property(tool: &str, k: &str) -> Value {
         "groupId" => {
             json!({"type":"integer","minimum":1,"maximum":MAX_SAFE_INTEGER,"description":"Use the numeric ID of a subscription from group-list."})
         }
+        "offset" => json!({"type":"integer","minimum":0,"maximum":i32::MAX}),
         "limit" => json!({"type":"integer","minimum":1,"maximum":i32::MAX}),
-        "enabled" => json!({"type":"boolean"}),
+        "enabled" | "failuresOnly" => json!({"type":"boolean"}),
         "dryRun" => {
             json!({"type":"boolean","description":"Validate only. Do not apply the change."})
         }

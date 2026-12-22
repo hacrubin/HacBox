@@ -1,6 +1,9 @@
 package com.hacrubin.hacbox.data.prefs
 
 import android.content.Context
+import com.hacrubin.hacbox.data.model.RemoteMcpSettings
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
@@ -36,6 +39,7 @@ private val Context.hacBoxDataStore: DataStore<Preferences> by preferencesDataSt
 class SettingsRepository(private val context: Context) {
 
     private object Keys {
+        val REMOTE_MCP = stringPreferencesKey("remote_mcp")
         val OUTBOUND_MODE = stringPreferencesKey("outbound_mode")
         val SERVICE_MODE = stringPreferencesKey("service_mode")
         val MIXED_PORT = intPreferencesKey("mixed_port")
@@ -148,6 +152,9 @@ class SettingsRepository(private val context: Context) {
         controllerStore.data,
     ) { prefs, controller ->
         AppSettings(
+            remoteMcp = controller[Keys.REMOTE_MCP]?.let {
+                runCatching { Json.decodeFromString<RemoteMcpSettings>(it) }.getOrNull()
+            } ?: RemoteMcpSettings(),
             outboundMode = prefs[Keys.OUTBOUND_MODE]
                 ?.let { runCatching { OutboundMode.valueOf(it) }.getOrNull() }
                 ?: OutboundMode.RULE,
@@ -314,8 +321,12 @@ class SettingsRepository(private val context: Context) {
         val updated = transform(previous)
         val controller = updated.externalController
         val authKeyChanged = updated.tailscale.authKey.trim() != previous.tailscale.authKey.trim()
-        if (controller != previous.externalController || authKeyChanged) {
+        if (updated.remoteMcp != previous.remoteMcp || updated.remoteMcp.enabled) {
+            updated.remoteMcp.validate(updated)
+        }
+        if (controller != previous.externalController || authKeyChanged || updated.remoteMcp != previous.remoteMcp) {
             controllerStore.edit { prefs ->
+                prefs[Keys.REMOTE_MCP] = Json.encodeToString(updated.remoteMcp)
                 prefs[Keys.CONTROLLER_ENABLED] = controller.enabled
                 prefs[Keys.CONTROLLER_HOST] = controller.effectiveHost
                 prefs[Keys.CONTROLLER_PORT] = controller.port
@@ -328,6 +339,7 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.TAILSCALE_AUTH_KEY] = updated.tailscale.authKey.trim()
             }
             if (previous.copy(
+                    remoteMcp = updated.remoteMcp,
                     externalController = controller,
                     tailscale = previous.tailscale.copy(authKey = updated.tailscale.authKey.trim()),
                 ) == updated
