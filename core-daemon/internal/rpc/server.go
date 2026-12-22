@@ -3421,6 +3421,41 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		return s.stateSnapshot(), nil
 
+	case "core/reclaimSystemProxy":
+		s.opMu.Lock()
+		running := s.engine.IsRunning()
+		settings := s.store.Settings()
+		if !settings.SystemProxyEnabled {
+			updated, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.SystemProxyEnabled = true
+			})
+			if err != nil {
+				s.opMu.Unlock()
+				return nil, err
+			}
+			settings = updated
+		}
+		var applyErr error
+		if running && s.manageSysProxyInCore() && settings.MixedPort > 0 {
+			bypass := s.effectiveSysProxyBypassDomains(settings)
+			if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, bypass, s.userSID); err != nil {
+				s.lastError = err.Error()
+				applyErr = err
+			} else {
+				s.activeSysProxy = true
+				s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
+				s.activeSysProxyBypass = slices.Clone(bypass)
+				s.lastError = ""
+			}
+		}
+		st := s.commitStatusLocked()
+		s.opMu.Unlock()
+		s.broadcastStatus(st)
+		if applyErr != nil {
+			return s.stateSnapshot(), applyErr
+		}
+		return s.stateSnapshot(), nil
+
 	case "core/resetNetwork":
 		s.engine.ResetNetwork()
 		return map[string]any{"ok": true}, nil

@@ -138,6 +138,43 @@ func TestSystemProxyToggleRollsBackOnDriverFailure(t *testing.T) {
 	}
 }
 
+func TestReclaimSystemProxyReappliesWhenAlreadyEnabled(t *testing.T) {
+	s := newIsolatedRPCServer(t)
+	var enableCalls int
+	var lastHost string
+	var lastPort int
+	s.sysProxy = &sysProxyDriver{
+		isActive: func() bool { return enableCalls > 0 },
+		enable: func(host string, port int, _ []string, _ string) error {
+			enableCalls++
+			lastHost = host
+			lastPort = port
+			return nil
+		},
+	}
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.SystemProxyEnabled = true
+		st.MixedPort = 2080
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.engine.Start(`{"outbounds":[{"type":"direct","tag":"direct"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	defer s.engine.Stop()
+	s.state = model.StateRunning
+
+	if _, err := s.dispatch("core/reclaimSystemProxy", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("core/reclaimSystemProxy failed: %v", err)
+	}
+	if enableCalls != 1 || lastHost != "127.0.0.1" || lastPort != 2080 {
+		t.Fatalf("expected active reclaim enable(127.0.0.1:2080), got calls=%d host=%q port=%d", enableCalls, lastHost, lastPort)
+	}
+	if !s.activeSysProxy || s.activeSysProxyTarget != "127.0.0.1:2080" {
+		t.Fatalf("unexpected active sysproxy state: active=%v target=%q", s.activeSysProxy, s.activeSysProxyTarget)
+	}
+}
+
 func TestCombinedPerAppModeAndListUpdateSurvivesCloudSync(t *testing.T) {
 	s := newIsolatedRPCServer(t)
 	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {

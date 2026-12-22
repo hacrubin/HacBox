@@ -630,37 +630,50 @@ pub fn prism_title_bar<S: 'static>(
         spec.gutter_x.max(spec.trailing_inset)
     };
 
-    let mut left_group = row().grow(1.0).shrink().min_w(0.0).center_y().gap(10.0);
+    let mut left_group = row()
+        .key("prism-titlebar-left")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .gap(10.0);
 
     if spec.sidebar_hidden
         && let Some(reveal) = on_reveal_sidebar
     {
-        left_group = left_group.child(el().no_window_drag().child(prism_top_icon_button(
-            theme,
-            "titlebar-reveal-sidebar",
-            HacGlyph::Sidebar,
-            "Show Sidebar",
-            false,
-            false,
-            reveal,
-        )));
+        left_group = left_group.child(
+            el().key("prism-titlebar-reveal-wrap")
+                .no_window_drag()
+                .child(prism_top_icon_button(
+                    theme,
+                    "titlebar-reveal-sidebar",
+                    HacGlyph::Sidebar,
+                    "Show Sidebar",
+                    false,
+                    false,
+                    reveal,
+                )),
+        );
     }
 
     if spec.show_back
         && let Some(back) = on_back
     {
-        left_group = left_group.child(el().no_window_drag().child(prism_top_icon_button(
-            theme,
-            "titlebar-back-btn",
-            HacGlyph::Back,
-            "Back",
-            false,
-            false,
-            back,
-        )));
+        left_group = left_group.child(el().key("prism-titlebar-back-wrap").no_window_drag().child(
+            prism_top_icon_button(
+                theme,
+                "titlebar-back-btn",
+                HacGlyph::Back,
+                "Back",
+                false,
+                false,
+                back,
+            ),
+        ));
     }
 
     let mut title_row = row()
+        .key("prism-titlebar-title")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -668,6 +681,7 @@ pub fn prism_title_bar<S: 'static>(
         .gap(10.0)
         .child(
             text(spec.title.to_owned())
+                .key("prism-titlebar-heading")
                 .font(theme.ty.page_title)
                 .color(t.text)
                 .single_line(),
@@ -675,6 +689,7 @@ pub fn prism_title_bar<S: 'static>(
     if let Some(sub) = spec.subtitle.filter(|s| !s.trim().is_empty()) {
         title_row = title_row.child(
             text(sub.to_owned())
+                .key("prism-titlebar-subtitle")
                 .font(theme.ty.caption)
                 .color(t.text_muted)
                 .single_line()
@@ -697,11 +712,21 @@ pub fn prism_title_bar<S: 'static>(
         .child(left_group);
 
     if !actions.is_empty() {
-        bar = bar.child(row().no_window_drag().center_y().gap(8.0).children(actions));
+        bar = bar.child(
+            row()
+                .key("prism-titlebar-actions")
+                .no_window_drag()
+                .center_y()
+                .gap(8.0)
+                .children(actions),
+        );
     }
 
     if spec.show_window_controls {
-        bar = bar.child(window_caption_controls(theme, spec.is_maximized, on_close));
+        bar = bar.child(
+            window_caption_controls(theme, spec.is_maximized, on_close)
+                .key("prism-titlebar-window-controls"),
+        );
     }
 
     bar

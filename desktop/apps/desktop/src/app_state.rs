@@ -886,10 +886,14 @@ pub enum ActiveModal {
     SettingsTextEditor(SettingsTextEditorDraft),
     ControllerEditor(ControllerEditorDraft),
     AgentAudit(AgentAudit),
+    AgentHelp,
     ConfigPreview(ConfigPreviewDraft),
     BackupImport,
     LinuxManualPrivilege {
         command: String,
+    },
+    PrivilegePrompt {
+        for_winbridge: bool,
     },
     CloudSyncEditor(CloudSyncEditorKind),
     DataDirEditor,
@@ -1478,6 +1482,27 @@ impl HacAppState {
             && self.bridge_supported()
             && self.privilege.win_bridge_supported != Some(false)
             && !self.privilege.win_bridge_available
+    }
+
+    /// True whenever enabling Transparent Proxy needs privileged core-service
+    /// authorization first (Windows WinDivert or Linux eBPF).
+    pub(crate) fn win_bridge_needs_auth(&self) -> bool {
+        if self.bridge_needs_service() {
+            return true;
+        }
+        self.platform == PlatformKind::Windows
+            && self.bridge_supported()
+            && !self.privilege.tun_ready
+    }
+
+    pub fn open_privilege_prompt(&mut self, for_winbridge: bool) {
+        self.close_popover();
+        self.modal = ActiveModal::PrivilegePrompt { for_winbridge };
+    }
+
+    pub fn open_agent_help(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::AgentHelp;
     }
 
     pub fn new(
@@ -2595,7 +2620,9 @@ impl HacAppState {
             | ActiveModal::QuickRoute(_)
             | ActiveModal::ConfigPreview(_)
             | ActiveModal::AgentAudit(_)
+            | ActiveModal::AgentHelp
             | ActiveModal::LinuxManualPrivilege { .. }
+            | ActiveModal::PrivilegePrompt { .. }
             | ActiveModal::TailscalePeerDetail(_)
             | ActiveModal::StartupUpdate
             | ActiveModal::StylePicker

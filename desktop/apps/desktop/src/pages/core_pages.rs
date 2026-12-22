@@ -500,14 +500,8 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
 
-        let cmd = rx
-            .try_recv()
-            .expect("expected SaveSettings reclaim command");
-        assert!(matches!(
-            cmd,
-            AppCommand::SaveSettings { ref settings, reload_if_running: true, .. }
-            if settings.system_proxy_enabled
-        ));
+        let cmd = rx.try_recv().expect("expected ReclaimSystemProxy command");
+        assert!(matches!(cmd, AppCommand::ReclaimSystemProxy));
     }
 
     #[test]
@@ -1000,5 +994,304 @@ mod tests {
                 .any(|t| t.contains("secret-sub.example.com")),
             "raw subscription_url must never render on profile card face"
         );
+    }
+
+    #[test]
+    fn full_card_node_click_connections_gating_and_symmetric_tun_bridge_toggles() {
+        use crate::app_state::ActiveModal;
+        use hacbox_core_client::ActiveConnection;
+
+        let (mut st, rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        st.platform = PlatformKind::Windows;
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 820.0), Env::new(true, 1.0));
+
+        // 1. Proxies full-card click: clicking bottom-left area of node card selects the node,
+        // while clicking latency badge (`node-ping-2`) only tests latency without switching node.
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(false);
+            s.page = NavPage::Proxies;
+        });
+        rt.frame(0.0);
+        let card_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("node-select-2"))
+            .expect("node-select-2 card")
+            .rect;
+        // Click near bottom-left interior (well below title row, on protocol/empty space).
+        let click_x = card_rect[0] + 18.0;
+        let click_y = card_rect[1] + card_rect[3] - 12.0;
+        rt.pointer_down(click_x, click_y);
+        rt.pointer_up(click_x, click_y);
+        rt.frame(0.0);
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            cmds.iter().any(|c| matches!(c, AppCommand::SelectNode(2))),
+            "clicking lower card area must select node 2, got {cmds:?}"
+        );
+
+        // Clicking latency pill must ONLY dispatch TestNode(2), never SelectNode(2).
+        let (px, py) = rt.find("node-ping-2").expect("node-ping-2");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::TestNode(2))));
+        assert!(!cmds.iter().any(|c| matches!(c, AppCommand::SelectNode(_))));
+
+        // 2. Connections page `+ 加入透明代理` / `+ 加入分应用` visibility gating.
+        rt.update(|s, _| {
+            s.page = NavPage::Connections;
+            s.settings.win_bridge_enabled = false;
+            s.settings.tun_enabled = false;
+            s.settings.per_app_enabled = false;
+            s.connections = vec![ActiveConnection {
+                id: "c1".into(),
+                domain: "example.com".into(),
+                destination: "93.184.216.34:443".into(),
+                network: "tcp".into(),
+                outbound: "PROXY".into(),
+                process: r"C:\App\browser.exe".into(),
+                process_name: "browser.exe".into(),
+                rule: "geosite-cn".into(),
+                download: 1024,
+                upload: 512,
+                ..Default::default()
+            }];
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("conn-add-app-0").is_none(),
+            "quick-add button must stay hidden when neither Transparent Proxy nor TUN Per-App is active"
+        );
+
+        rt.update(|s, _| {
+            s.settings.win_bridge_enabled = true;
+            s.settings.tun_enabled = false;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("conn-add-app-0").is_some());
+
+        rt.update(|s, _| {
+            s.settings.win_bridge_enabled = false;
+            s.settings.tun_enabled = true;
+            s.settings.per_app_enabled = false;
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("conn-add-app-0").is_none(),
+            "TUN enabled without Per-App must NOT show + 加入分应用"
+        );
+
+        rt.update(|s, _| {
+            s.settings.per_app_enabled = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("conn-add-app-0").is_some());
+
+        // 3. Dashboard unauthorized click opens PrivilegePrompt modal (no WinDivert crash / flash).
+        rt.update(|s, _| {
+            s.page = NavPage::Dashboard;
+            s.settings.tun_enabled = false;
+            s.settings.win_bridge_enabled = false;
+            s.privilege.tun_ready = false;
+            s.privilege.win_bridge_available = true;
+            s.modal = ActiveModal::None;
+        });
+        rt.frame(0.0);
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        let (wx, wy) = rt.find("dash-toggle-winbridge").expect("winbridge switch");
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state.modal,
+            ActiveModal::PrivilegePrompt {
+                for_winbridge: true
+            }
+        ));
+        assert!(!rt.state.settings.win_bridge_enabled);
+        assert!(rx.try_recv().is_err());
+
+        // 4. Disconnected + armed System Proxy shows Standby badge & clicking optimistically
+        // enters Starting (zero Standby bounce!) and dispatches SetSystemProxy { auto_connect: true }.
+        rt.update(|s, _| {
+            s.modal = ActiveModal::None;
+            s.status.state = CoreState::Stopped;
+            s.settings.system_proxy_enabled = true;
+            s.settings.tun_enabled = false;
+            s.settings.win_bridge_enabled = false;
+        });
+        rt.frame(0.0);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        let standby = rt.state.strings().win_bridge_standby_tag;
+        assert!(
+            texts.iter().any(|t| t == standby),
+            "disconnected armed System Proxy must display Standby badge"
+        );
+        let (sx, sy) = rt.find("dash-toggle-sysproxy").expect("sysproxy switch");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.status.state,
+            CoreState::Starting,
+            "clicking disconnected System Proxy must optimistically enter Starting (no Standby flash)"
+        );
+        let starting_texts: Vec<String> =
+            rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            !starting_texts.iter().any(|t| t == standby),
+            "Standby badge must vanish immediately during Starting"
+        );
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::SetSystemProxy {
+                    enabled: true,
+                    auto_connect: true,
+                    disconnect_if_last: false,
+                }
+            )),
+            "clicking disconnected armed System Proxy must enable+auto_connect, got {cmds:?}"
+        );
+
+        // 5. Running + ONLY System Proxy ON -> turning OFF System Proxy must optimistically enter
+        // Stopping and dispatch SetSystemProxy { enabled: false, disconnect_if_last: true }!
+        rt.update(|s, _| {
+            s.status.state = CoreState::Running;
+            s.settings.system_proxy_enabled = true;
+            s.settings.tun_enabled = false;
+            s.settings.win_bridge_enabled = false;
+        });
+        rt.frame(0.0);
+        let (sx, sy) = rt.find("dash-toggle-sysproxy").expect("sysproxy switch");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert_eq!(
+            rt.state.status.state,
+            CoreState::Stopping,
+            "turning off the last active intake switch (System Proxy) must disconnect core"
+        );
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::SetSystemProxy {
+                    enabled: false,
+                    auto_connect: false,
+                    disconnect_if_last: true,
+                }
+            )),
+            "expected SetSystemProxy disconnect_if_last=true, got {cmds:?}"
+        );
+
+        // 6. Running + System Proxy + WinBridge ON -> turning OFF System Proxy keeps Running
+        // (does NOT enter Stopping because WinBridge is still active).
+        rt.update(|s, _| {
+            s.status.state = CoreState::Running;
+            s.privilege.tun_ready = true;
+            s.settings.system_proxy_enabled = true;
+            s.settings.win_bridge_enabled = true;
+            s.settings.tun_enabled = false;
+        });
+        rt.frame(0.0);
+        let (sx, sy) = rt.find("dash-toggle-sysproxy").expect("sysproxy switch");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert_eq!(
+            rt.state.status.state,
+            CoreState::Running,
+            "turning off System Proxy while WinBridge is active must stay Running"
+        );
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        // 7. Authorized Running + TUN ON -> clicking Transparent Proxy MUST NOT be disabled; switches cleanly.
+        rt.update(|s, _| {
+            s.modal = ActiveModal::None;
+            s.status.state = CoreState::Running;
+            s.privilege.tun_ready = true;
+            s.settings.system_proxy_enabled = false;
+            s.settings.tun_enabled = true;
+            s.settings.win_bridge_enabled = false;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("dash-root").is_some());
+        assert!(rt.find("dash-body").is_some());
+
+        let (wx, wy) = rt.find("dash-toggle-winbridge").expect("winbridge switch");
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(0.0);
+        assert!(rt.state.settings.win_bridge_enabled);
+        assert!(!rt.state.settings.tun_enabled);
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::SetWinBridge {
+                    enabled: true,
+                    auto_connect: false,
+                    disconnect_if_last: false,
+                }
+            )),
+            "switching from TUN -> Transparent Proxy while running must dispatch SetWinBridge, got {cmds:?}"
+        );
+
+        // 8. Turning OFF WinBridge (now the ONLY active switch) disconnects core; also verify
+        // zero Checking badge flash and zero panic across all 4 Dashboard styles and states.
+        let (wx, wy) = rt.find("dash-toggle-winbridge").expect("winbridge switch");
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(0.0);
+        assert!(!rt.state.settings.win_bridge_enabled);
+        assert_eq!(rt.state.status.state, CoreState::Stopping);
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SetWinBridge {
+                enabled: false,
+                auto_connect: false,
+                disconnect_if_last: true,
+            }
+        )));
+
+        for style in [
+            DashboardStyle::Landmark,
+            DashboardStyle::Classic,
+            DashboardStyle::Focus,
+            DashboardStyle::Compact,
+        ] {
+            for st_val in [
+                CoreState::Stopped,
+                CoreState::Starting,
+                CoreState::Running,
+                CoreState::Stopping,
+                CoreState::Stopped,
+            ] {
+                rt.update(|s, _| {
+                    s.dashboard_style = style;
+                    s.status.state = st_val;
+                    s.settings.system_proxy_enabled = st_val != CoreState::Stopped;
+                    s.sys_proxy_status = hacbox_core_client::SystemProxyCheck::Checking;
+                });
+                rt.frame(1.0 / 60.0);
+                let checking_tag = rt.state.strings().proxy_checking_tag;
+                let frame_texts: Vec<String> =
+                    rt.elements().into_iter().filter_map(|e| e.text).collect();
+                assert!(
+                    !frame_texts.iter().any(|t| t == checking_tag),
+                    "transient Checking badge must never flash in {style:?}/{st_val:?}"
+                );
+            }
+        }
     }
 }

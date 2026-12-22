@@ -1,6 +1,7 @@
 pub mod autostart;
 pub mod heap;
 pub mod service;
+pub mod sysproxy_watch;
 pub mod tray_host;
 pub mod updater_apply;
 
@@ -15,6 +16,7 @@ pub use service::{
     LINUX_UNIT_PATH, LinuxEndpointTransport, LinuxPrivilegeEnvironment, LinuxPrivilegeHint,
     evaluate_linux_privilege_hint, select_linux_endpoint_transport,
 };
+pub use sysproxy_watch::{LinuxSystemProxyWatcher, is_kde_proxy_config_filename};
 pub use tray_host::{
     LinuxDesktopEnvironment, TrayHostDiagnostic, detect_desktop_environment, evaluate_sni_tray_host,
 };

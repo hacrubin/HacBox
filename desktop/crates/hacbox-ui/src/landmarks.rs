@@ -6,8 +6,12 @@
 //! cache + `SurfaceFit::Fill` anchored `(Align::Center, Align::End)` (exact `xMidYMax slice`).
 
 use std::collections::HashMap;
+#[cfg(not(test))]
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::{LazyLock, Mutex};
+#[cfg(not(test))]
+use std::thread;
 
 use rune::tok::type_;
 use rune::{
@@ -1670,11 +1674,84 @@ const MAX_LANDMARK_CACHE: usize = 8;
 static LANDMARK_CACHE: LazyLock<Mutex<HashMap<LandmarkCacheKey, Pixels>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(not(test))]
+static LANDMARK_PREWARM_INFLIGHT: LazyLock<Mutex<HashSet<LandmarkCacheKey>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn insert_landmark_cache(
+    cache: &mut HashMap<LandmarkCacheKey, Pixels>,
+    key: LandmarkCacheKey,
+    pixels: Pixels,
+) {
+    if !cache.contains_key(&key) && cache.len() >= MAX_LANDMARK_CACHE {
+        // Evict one entry from a different scene first so we never discard the companion
+        // connected/disconnected bitmap of the currently displayed skyline.
+        let victim = cache
+            .keys()
+            .find(|k| k.scene != key.scene)
+            .or_else(|| cache.keys().find(|k| **k != key))
+            .copied();
+        if let Some(v) = victim {
+            cache.remove(&v);
+        }
+    }
+    cache.insert(key, pixels);
+}
+
+#[cfg(not(test))]
+fn prewarm_companion_landmark(
+    theme: &HacTheme,
+    scene_key: &'static str,
+    companion_connected: bool,
+) {
+    let companion_key = LandmarkCacheKey {
+        scene: scene_key,
+        appearance: theme.appearance,
+        palette: theme.palette,
+        connected: companion_connected,
+    };
+    {
+        let cache = LANDMARK_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.contains_key(&companion_key) {
+            return;
+        }
+    }
+    {
+        let mut inflight = LANDMARK_PREWARM_INFLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inflight.insert(companion_key) {
+            return;
+        }
+    }
+    let svg = panoramic_landmark_svg(theme, scene_key, companion_connected);
+    let _ = thread::Builder::new()
+        .name("hacbox-landmark-prewarm".into())
+        .spawn(move || {
+            let decoded = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(2100))
+                .ok()
+                .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
+            if let Some(px) = decoded {
+                let mut cache = LANDMARK_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                insert_landmark_cache(&mut cache, companion_key, px);
+            }
+            let mut inflight = LANDMARK_PREWARM_INFLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inflight.remove(&companion_key);
+        });
+}
+
 /// Renders an authentic multi-layered panoramic SVG landmark skyline (1:1 port of
 /// `CountryLandmarkArt.tsx`), anchored `xMidYMax slice` (`SurfaceFit::Fill` + `Align::Center, Align::End`).
 ///
 /// Rasterized once per `(country, appearance, palette, connected)` into a bounded CPU `Pixels`
-/// cache (max 8 entries) with zero GPU init under `CpuFirst::Only`.
+/// cache (max 8 entries) with zero GPU init under `CpuFirst::Only`. Automatically pre-warms the
+/// opposite `connected` bitmap off the UI thread so connect/disconnect flips hit cache in 0 ms.
 pub fn panoramic_landmark_art(
     theme: &HacTheme,
     country_code: &str,
@@ -1701,24 +1778,26 @@ pub fn panoramic_landmark_art(
                 .ok()
                 .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
             if let Some(ref p) = decoded {
-                if cache.len() >= MAX_LANDMARK_CACHE {
-                    cache.clear();
-                }
-                cache.insert(key, p.clone());
+                insert_landmark_cache(&mut cache, key, p.clone());
             }
             decoded
         }
     };
 
+    #[cfg(not(test))]
+    prewarm_companion_landmark(theme, scene.key, !connected);
+
     let h = height.max(48.0);
     if let Some(px) = pixels {
-        el().w_full()
+        el().key("dash-landmark-skyline-art")
+            .w_full()
             .h(h)
             .pixels_fit(&px, SurfaceFit::Fill)
             .surface_anchor(Align::Center, Align::End)
             .a11y_hidden()
     } else {
-        el().w_full()
+        el().key("dash-landmark-skyline-art")
+            .w_full()
             .h(h)
             .gradient(
                 theme

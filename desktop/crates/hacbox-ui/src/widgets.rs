@@ -350,21 +350,21 @@ pub fn status_dot(color: Color, size: f32) -> El {
 }
 
 /// Status indicator with soft outer halo ring when `active` (1:1 Electron `PulsingStatusDot`,
-/// 100% pure CPU with zero GPU shaders).
+/// 100% pure CPU with zero GPU shaders). Always keeps a constant 2-node hierarchy so flipping
+/// `active` never remounts sibling elements or causes a 1-frame flicker.
 pub fn pulsing_status_dot(color: Color, active: bool) -> El {
-    let mut holder = el().size(16.0, 16.0).center().a11y_hidden();
-    if active {
-        holder = holder.child(
-            el().size(15.0, 15.0)
-                .radius(7.5)
-                .fill(color.alpha(0.24))
-                .center()
-                .child(status_dot(color, 9.0)),
-        );
+    let halo = if active {
+        color.alpha(0.24)
     } else {
-        holder = holder.child(status_dot(color, 9.0));
-    }
-    holder
+        Color::TRANSPARENT
+    };
+    el().size(16.0, 16.0).center().a11y_hidden().child(
+        el().size(15.0, 15.0)
+            .radius(7.5)
+            .fill(halo)
+            .center()
+            .child(status_dot(color, 9.0)),
+    )
 }
 
 /// Semantic status pill built on `rune_kit::Badge` with optional status dot.
@@ -695,10 +695,14 @@ pub fn prism_setting_row<M>(
         .hover_fill(hover)
         .press_fill(t.pressed)
         .on_press(on_press);
+    let wrap = el()
+        .key(format!("{}-wrap", spec.key))
+        .w_full()
+        .child(row_el);
     if spec.detached {
-        el().w_full().px(6.0).py(4.0).child(row_el)
+        wrap.px(6.0).py(4.0)
     } else {
-        row_el
+        wrap
     }
 }
 
@@ -709,10 +713,14 @@ pub fn prism_setting_row_static(
     trailing: Option<El>,
 ) -> El {
     let row_el = build_setting_row_shell(theme, spec, false, trailing);
+    let wrap = el()
+        .key(format!("{}-wrap", spec.key))
+        .w_full()
+        .child(row_el);
     if spec.detached {
-        el().w_full().px(6.0).py(4.0).child(row_el)
+        wrap.px(6.0).py(4.0)
     } else {
-        row_el
+        wrap
     }
 }
 
@@ -848,6 +856,7 @@ pub fn hero_power_capsule<M>(
     let key_str = key.into();
     let label_str = label.into();
 
+    let icon_key = format!("{key_str}-icon");
     if is_running {
         let p = t.primary;
         let fill_bg = p.alpha(if theme.is_dark() { 0.22 } else { 0.14 });
@@ -863,7 +872,10 @@ pub fn hero_power_capsule<M>(
             .hover_brightness(if theme.is_dark() { 1.08 } else { 0.96 })
             .on_press(on_press)
             .center()
-            .child(hac_icon(HacGlyph::Stop, 15.0, p, true));
+            .child(
+                el().key(icon_key)
+                    .child(hac_icon(HacGlyph::Stop, 15.0, p, true)),
+            );
     }
 
     if is_transitioning {
@@ -876,7 +888,10 @@ pub fn hero_power_capsule<M>(
             .radius(t.radii.pill)
             .fill(t.primary.alpha(if theme.is_dark() { 0.20 } else { 0.14 }))
             .center()
-            .child(hac_icon(HacGlyph::Sync, 16.0, t.primary, false));
+            .child(
+                el().key(icon_key)
+                    .child(hac_icon(HacGlyph::Sync, 16.0, t.primary, false)),
+            );
     }
 
     el().key(key_str)
@@ -890,7 +905,10 @@ pub fn hero_power_capsule<M>(
         .hover_brightness(0.92)
         .on_press(on_press)
         .center()
-        .child(hac_icon(HacGlyph::Play, 17.0, t.on_primary, true))
+        .child(
+            el().key(icon_key)
+                .child(hac_icon(HacGlyph::Play, 17.0, t.on_primary, true)),
+        )
 }
 
 const MAX_FOCUS_ORB_CACHE: usize = 32;
@@ -1014,8 +1032,10 @@ pub fn hero_connect_orb<M>(
         t.text_muted
     };
 
+    let key_str = key.into();
+    let glyph_key = format!("{key_str}-glyph");
     let mut btn = el()
-        .key(key.into())
+        .key(key_str)
         .role("button")
         .label(label.into())
         .size(outer, outer)
@@ -1028,16 +1048,17 @@ pub fn hero_connect_orb<M>(
     }
 
     btn = btn.child(
-        el().pin(
-            Some((center_x - icon_sz * 0.5).round()),
-            Some((center_y - icon_sz * 0.5).round()),
-            None,
-            None,
-        )
-        .size(icon_sz, icon_sz)
-        .center()
-        .child(hac_icon(glyph, icon_sz, icon_color, !is_transitioning))
-        .a11y_hidden(),
+        el().key(glyph_key)
+            .pin(
+                Some((center_x - icon_sz * 0.5).round()),
+                Some((center_y - icon_sz * 0.5).round()),
+                None,
+                None,
+            )
+            .size(icon_sz, icon_sz)
+            .center()
+            .child(hac_icon(glyph, icon_sz, icon_color, !is_transitioning))
+            .a11y_hidden(),
     );
 
     if is_transitioning {

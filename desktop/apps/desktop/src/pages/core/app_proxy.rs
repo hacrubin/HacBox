@@ -311,7 +311,7 @@ fn build_scope_control_card(
             WinBridgeState::Recovering => (s.win_bridge_recovering_tag, StatusTone::Info),
             WinBridgeState::Failed => (s.win_bridge_failed_tag, StatusTone::Danger),
             WinBridgeState::Off => (
-                if state.bridge_needs_service() {
+                if state.win_bridge_needs_auth() {
                     s.tun_need_auth_tag
                 } else if state.privilege.win_bridge_available {
                     s.off_label
@@ -329,10 +329,17 @@ fn build_scope_control_card(
             s.win_bridge_mode,
             Some(wb_tag),
             state.settings.win_bridge_enabled,
-            !state.settings.win_bridge_enabled
-                && (state.settings.tun_enabled || state.bridge_needs_service()),
+            false,
             |st: &mut HacAppState| {
-                st.settings.win_bridge_enabled = !st.settings.win_bridge_enabled;
+                let next = !st.settings.win_bridge_enabled;
+                if next && st.win_bridge_needs_auth() {
+                    st.open_privilege_prompt(true);
+                    return;
+                }
+                st.settings.win_bridge_enabled = next;
+                if next {
+                    st.settings.tun_enabled = false;
+                }
                 st.dispatch(AppCommand::ToggleWinBridge);
             },
         )];

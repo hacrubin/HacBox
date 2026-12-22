@@ -2,12 +2,13 @@
 
 use hacbox_core_client::AgentPermission;
 use hacbox_ui::{
-    AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, PrismSettingRowSpec,
-    SegmentOption, UiStrings, format_timestamp_datetime, hairline_divider_inset,
-    inline_alert_banner, prism_group_label, prism_grouped_card, prism_pill_button,
-    prism_segmented_control, prism_setting_row, prism_switch_row,
+    HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismSelectOption,
+    PrismSettingRowSpec, UiStrings, format_timestamp_datetime, hac_icon, prism_group_label,
+    prism_grouped_card, prism_inset_subcard_rows, prism_pill_button, prism_select_on_block,
+    prism_setting_row, prism_setting_row_static, prism_switch_row, prism_switch_row_detached,
+    tiny_tag_pill,
 };
-use rune::{El, Tx, col, row, text};
+use rune::{Cursor, El, Tx, col, el, row, text};
 
 use super::modals::prism_modal_sheet;
 use super::settings::save_single_field;
@@ -83,159 +84,322 @@ fn cli_guide_keeps_shell_metacharacters_literal() {
     assert!(command.ends_with("hacbox-cli.exe') skill print\""));
 }
 
-pub(super) fn view_group(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
+fn permission_value(permission: AgentPermission) -> &'static str {
+    match permission {
+        AgentPermission::Readonly => "readonly",
+        AgentPermission::Control => "control",
+        AgentPermission::Admin => "admin",
+    }
+}
+
+fn permission_from_value(value: &str) -> AgentPermission {
+    match value {
+        "control" => AgentPermission::Control,
+        "admin" => AgentPermission::Admin,
+        _ => AgentPermission::Readonly,
+    }
+}
+
+pub(super) fn view_group(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) -> El {
+    let t = &theme.tokens;
     let config = &state.settings.agent_control;
     let status = &state.agent_status;
-    let ready = config.enabled && status.enabled && status.ready;
-    let subtitle = if ready {
-        format!(
-            "{} · {} {}",
-            s.agent_ready, s.active_connections, status.connections
-        )
-    } else if config.enabled {
-        s.agent_waiting.into()
+    let enabled = config.enabled;
+    let ready = enabled && status.enabled && status.ready;
+    let live_subtitle = if ready {
+        if status.connections > 0 {
+            Some(s.agent_active_sessions(status.connections))
+        } else {
+            Some(s.agent_ready.to_string())
+        }
+    } else if enabled {
+        Some(s.agent_waiting.to_string())
     } else {
-        s.off_label.into()
+        None
     };
-    let enable = prism_switch_row(
-        theme,
-        "settings-agent-enable",
-        Some(HacGlyph::Code),
-        s.agent_enable,
-        Some(&subtitle),
-        config.enabled,
-        false,
-        |st: &mut HacAppState| {
-            st.settings.agent_control.enabled = !st.settings.agent_control.enabled;
-            st.agent_status = Default::default();
-            save_single_field(st, "agentControl.enabled", false);
-        },
-    );
-    let permissions = [
-        AgentPermission::Readonly,
-        AgentPermission::Control,
-        AgentPermission::Admin,
+
+    let mut card_rows: Vec<El> = vec![
+        prism_switch_row_detached(
+            theme,
+            "settings-agent-enable",
+            Some(HacGlyph::Code),
+            s.agent_enable,
+            live_subtitle.as_deref(),
+            enabled,
+            false,
+            enabled,
+            |st: &mut HacAppState| {
+                st.settings.agent_control.enabled = !st.settings.agent_control.enabled;
+                st.agent_status = Default::default();
+                save_single_field(st, "agentControl.enabled", false);
+            },
+        )
+        .help(s.agent_collapsed_hint),
     ];
-    let selected = permissions
-        .iter()
-        .position(|p| *p == config.permission)
-        .unwrap_or_default();
-    let mut controls = col()
-        .w_full()
-        .px(16.0)
-        .pb(12.0)
-        .gap(10.0)
-        .child(prism_segmented_control(
+
+    if enabled {
+        let perm_opts = [
+            PrismSelectOption::new("readonly", s.agent_readonly),
+            PrismSelectOption::new("control", s.agent_control),
+            PrismSelectOption::new("admin", s.agent_admin),
+        ];
+        let perm_tip = match config.permission {
+            AgentPermission::Readonly => s.agent_readonly_desc,
+            AgentPermission::Control => s.agent_control_desc,
+            AgentPermission::Admin => s.agent_risk,
+        };
+        let mut perm_trailing = row().center_y().gap(8.0);
+        if config.permission == AgentPermission::Admin {
+            perm_trailing = perm_trailing.child(
+                tiny_tag_pill(theme, s.agent_admin_tag, Some(t.amber)).key("agent-admin-warning"),
+            );
+        }
+        perm_trailing = perm_trailing.child(prism_select_on_block(
             theme,
             "settings-agent-permission",
-            &[
-                SegmentOption::new(s.agent_readonly),
-                SegmentOption::new(s.agent_control),
-                SegmentOption::new(s.agent_admin),
-            ],
-            selected,
-            true,
-            move |st: &mut HacAppState, idx| {
-                if st.settings.agent_control.permission != permissions[idx] {
-                    st.settings.agent_control.permission = permissions[idx];
+            s.agent_permission_label,
+            &perm_opts,
+            permission_value(config.permission),
+            state.is_popover_open("settings-agent-permission"),
+            Placement::BottomEnd,
+            |st: &mut HacAppState| st.toggle_popover("settings-agent-permission"),
+            |st: &mut HacAppState, v: &str| {
+                let next = permission_from_value(v);
+                if st.settings.agent_control.permission != next {
+                    st.settings.agent_control.permission = next;
                     save_single_field(st, "agentControl.permission", false);
                 }
             },
+            |st: &mut HacAppState| st.close_popover(),
+            layer,
         ));
-    if config.permission == AgentPermission::Admin {
-        controls = controls.child(
-            inline_alert_banner(theme, AlertTone::Warning, None, s.agent_risk, None)
-                .key("agent-admin-warning"),
+        let perm_row = prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("agent-permission-row", s.agent_permission_label)
+                .show_chevron(false),
+            Some(perm_trailing),
+        )
+        .help(perm_tip);
+
+        let connect_row = prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("agent-connect-row", s.agent_connect_label)
+                .show_chevron(false),
+            Some(
+                row()
+                    .key("agent-copy-shortcuts")
+                    .center_y()
+                    .gap(6.0)
+                    .child(prism_pill_button(
+                        theme,
+                        "agent-copy-mcp",
+                        s.agent_copy_mcp,
+                        Some(HacGlyph::Copy),
+                        PrismButtonVariant::Secondary,
+                        PrismButtonSize::Sm,
+                        false,
+                        |st: &mut HacAppState, tx: &mut Tx| {
+                            st.copy_text_with_toast(tx, mcp_config(st))
+                        },
+                    ))
+                    .child(prism_pill_button(
+                        theme,
+                        "agent-copy-cli",
+                        s.agent_copy_cli,
+                        Some(HacGlyph::Code),
+                        PrismButtonVariant::Secondary,
+                        PrismButtonSize::Sm,
+                        false,
+                        |st: &mut HacAppState, tx: &mut Tx| {
+                            st.copy_text_with_toast(tx, skill_command())
+                        },
+                    )),
+            ),
+        )
+        .help(s.agent_connect_hint);
+
+        let headless_row = prism_switch_row(
+            theme,
+            "settings-agent-headless",
+            None,
+            s.agent_headless,
+            None,
+            config.allow_headless_start,
+            false,
+            |st: &mut HacAppState| {
+                let cfg = &mut st.settings.agent_control;
+                cfg.allow_headless_start = !cfg.allow_headless_start;
+                save_single_field(st, "agentControl.allowHeadlessStart", false);
+            },
+        )
+        .help(s.agent_headless_hint);
+
+        let notify_row = prism_switch_row(
+            theme,
+            "settings-agent-notify",
+            None,
+            s.agent_notify,
+            None,
+            config.notify_gui_on_write,
+            false,
+            |st: &mut HacAppState| {
+                let cfg = &mut st.settings.agent_control;
+                cfg.notify_gui_on_write = !cfg.notify_gui_on_write;
+                save_single_field(st, "agentControl.notifyGuiOnWrite", false);
+            },
+        )
+        .help(s.agent_notify_hint);
+
+        let audit_row = prism_setting_row(
+            theme,
+            &PrismSettingRowSpec::new("agent-open-audit", s.agent_audit).show_chevron(true),
+            None,
+            |st: &mut HacAppState| st.open_agent_audit(),
+        )
+        .help(s.agent_audit_hint);
+
+        let rotate_row = prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("agent-rotate-row", s.agent_rotate_label).show_chevron(false),
+            Some(prism_pill_button(
+                theme,
+                "agent-rotate",
+                s.agent_rotate,
+                Some(HacGlyph::Key),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
+                !ready,
+                |st: &mut HacAppState| st.dispatch(AppCommand::RotateAgentToken),
+            )),
+        )
+        .help(s.agent_rotate_hint);
+
+        card_rows.push(
+            prism_inset_subcard_rows(
+                theme,
+                vec![
+                    perm_row,
+                    connect_row,
+                    headless_row,
+                    notify_row,
+                    audit_row,
+                    rotate_row,
+                ],
+            )
+            .key("settings-agent-subcard"),
         );
     }
-    controls = controls.child(
-        row()
-            .w_full()
-            .key("agent-copy-shortcuts")
-            .equal_columns(2)
-            .gap(8.0)
-            .child(prism_pill_button(
-                theme,
-                "agent-copy-mcp",
-                s.agent_copy_mcp,
-                Some(HacGlyph::Copy),
-                PrismButtonVariant::Ghost,
-                PrismButtonSize::Sm,
-                false,
-                |st: &mut HacAppState, tx: &mut Tx| st.copy_text_with_toast(tx, mcp_config(st)),
-            ))
-            .child(prism_pill_button(
-                theme,
-                "agent-copy-cli",
-                s.agent_copy_cli,
-                Some(HacGlyph::Code),
-                PrismButtonVariant::Ghost,
-                PrismButtonSize::Sm,
-                false,
-                |st: &mut HacAppState, tx: &mut Tx| st.copy_text_with_toast(tx, skill_command()),
-            )),
-    );
-    let headless_row = prism_switch_row(
-        theme,
-        "settings-agent-headless",
-        Some(HacGlyph::Bolt),
-        s.agent_headless,
-        None,
-        config.allow_headless_start,
-        false,
-        |st: &mut HacAppState| {
-            let cfg = &mut st.settings.agent_control;
-            cfg.allow_headless_start = !cfg.allow_headless_start;
-            save_single_field(st, "agentControl.allowHeadlessStart", false);
-        },
-    );
-    let notify_row = prism_switch_row(
-        theme,
-        "settings-agent-notify",
-        Some(HacGlyph::Info),
-        s.agent_notify,
-        None,
-        config.notify_gui_on_write,
-        false,
-        |st: &mut HacAppState| {
-            let cfg = &mut st.settings.agent_control;
-            cfg.notify_gui_on_write = !cfg.notify_gui_on_write;
-            save_single_field(st, "agentControl.notifyGuiOnWrite", false);
-        },
-    );
-    let audit = prism_setting_row(
-        theme,
-        &PrismSettingRowSpec::new("agent-open-audit", s.agent_audit).glyph(HacGlyph::Logs),
-        Some(prism_pill_button(
-            theme,
-            "agent-rotate",
-            s.agent_rotate,
-            Some(HacGlyph::Key),
-            PrismButtonVariant::Ghost,
-            PrismButtonSize::Sm,
-            !ready,
-            |st: &mut HacAppState| st.dispatch(AppCommand::RotateAgentToken),
-        )),
-        |st: &mut HacAppState| st.open_agent_audit(),
-    );
+
+    let help_btn = el()
+        .key("agent-help-btn")
+        .role("button")
+        .label(s.agent_help_tip)
+        .help(s.agent_help_tip)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .center()
+        .on_press(|st: &mut HacAppState| st.open_agent_help())
+        .child(hac_icon(HacGlyph::Help, 13.5, t.text_faint, false));
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .pr(6.0)
+        .child(prism_group_label(theme, s.agent_title))
+        .child(help_btn);
+
     col()
         .w_full()
         .key("settings-sec-agent")
-        .child(prism_group_label(theme, s.agent_title))
-        .child(prism_grouped_card(
-            theme,
-            false,
-            vec![
-                enable,
-                controls,
-                hairline_divider_inset(theme, 52.0, 18.0),
-                headless_row,
-                hairline_divider_inset(theme, 52.0, 18.0),
-                notify_row,
-                hairline_divider_inset(theme, 52.0, 18.0),
-                audit,
-            ],
-        ))
+        .child(header)
+        .child(prism_grouped_card(theme, false, card_rows))
+}
+
+pub(super) fn view_help(theme: &HacTheme, s: &'static UiStrings, layer: &mut Vec<El>) {
+    let t = &theme.tokens;
+    let item = |title: &'static str, desc: &'static str, warn: bool| {
+        col()
+            .w_full()
+            .gap(3.0)
+            .child(text(title).font(theme.ty.body_medium).color(if warn {
+                t.amber
+            } else {
+                t.text
+            }))
+            .child(
+                text(desc)
+                    .font(theme.ty.caption)
+                    .color(t.text_muted)
+                    .wrap()
+                    .w_full(),
+            )
+    };
+
+    let perms_box = col()
+        .w_full()
+        .px(14.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(t.block)
+        .child(item(s.agent_readonly, s.agent_readonly_desc, false))
+        .child(item(s.agent_control, s.agent_control_desc, false))
+        .child(item(s.agent_admin, s.agent_risk, true));
+
+    let opts_box = col()
+        .w_full()
+        .px(14.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(t.block)
+        .child(item(s.agent_connect_label, s.agent_connect_hint, false))
+        .child(item(s.agent_headless, s.agent_headless_hint, false))
+        .child(item(s.agent_notify, s.agent_notify_hint, false))
+        .child(item(s.agent_rotate_label, s.agent_rotate_hint, false));
+
+    let body = vec![
+        text(s.agent_collapsed_hint)
+            .font(theme.ty.body)
+            .color(t.text_muted)
+            .wrap()
+            .w_full(),
+        perms_box,
+        opts_box,
+    ];
+    let footer = vec![prism_pill_button(
+        theme,
+        "agent-help-close",
+        s.done,
+        None,
+        PrismButtonVariant::Primary,
+        PrismButtonSize::Md,
+        false,
+        |st: &mut HacAppState| st.close_modal(),
+    )];
+    prism_modal_sheet(
+        theme,
+        "modal-agent-help",
+        s.agent_help_title,
+        None,
+        460.0,
+        Some(560.0),
+        body,
+        footer,
+        layer,
+    );
 }
 
 pub(super) fn view_audit(

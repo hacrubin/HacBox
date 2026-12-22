@@ -57,14 +57,19 @@ static RUNTIME_CTRL: OnceLock<Arc<RuntimeController>> = OnceLock::new();
 static LAST_VIEW_IS_GPU: AtomicBool = AtomicBool::new(false);
 
 fn proxy_health_badge(state: &HacAppState) -> ProxyHealthBadge {
+    if !state.is_running() || !state.settings.system_proxy_enabled {
+        return ProxyHealthBadge::Ok;
+    }
     if state.status.system_proxy_waiting.unwrap_or(false) {
         return ProxyHealthBadge::WaitingNetwork;
     }
     match state.sys_proxy_status {
-        SystemProxyCheck::Checking => ProxyHealthBadge::Checking,
         SystemProxyCheck::External => ProxyHealthBadge::ExternalTakeover,
         SystemProxyCheck::Failed => ProxyHealthBadge::Failed,
-        SystemProxyCheck::Active | SystemProxyCheck::Off => ProxyHealthBadge::Ok,
+        // Suppress transient Checking probes from shifting TitleBar icons on every connect.
+        SystemProxyCheck::Checking | SystemProxyCheck::Active | SystemProxyCheck::Off => {
+            ProxyHealthBadge::Ok
+        }
     }
 }
 
@@ -182,7 +187,17 @@ fn view_sidebar(
         &spec,
         |st: &mut HacAppState, item: PrimaryNavItem| st.navigate_primary(item),
         move |st: &mut HacAppState| st.cycle_sidebar_mode_effective(eff_folded),
-        |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
+        |st: &mut HacAppState| {
+            if matches!(st.status.state, CoreState::Starting | CoreState::Stopping) {
+                return;
+            }
+            st.status.state = if st.is_running() {
+                CoreState::Stopping
+            } else {
+                CoreState::Starting
+            };
+            st.dispatch(AppCommand::ToggleConnect);
+        },
     )
 }
 
@@ -212,14 +227,14 @@ fn view_titlebar(
 
     let mut actions: Vec<El> = Vec::new();
     if let Some(proxy_msg) = s.system_proxy_badge(proxy_health_badge(state)) {
-        actions.push(status_badge(theme, proxy_msg, StatusTone::Warning));
+        actions
+            .push(status_badge(theme, proxy_msg, StatusTone::Warning).key("titlebar-proxy-badge"));
     }
     if state.linux_tray_host_missing {
-        actions.push(status_badge(
-            theme,
-            s.linux_tray_unavailable_hint,
-            StatusTone::Info,
-        ));
+        actions.push(
+            status_badge(theme, s.linux_tray_unavailable_hint, StatusTone::Info)
+                .key("titlebar-linux-tray-badge"),
+        );
     }
     if state.page == NavPage::Dashboard {
         actions.push(prism_top_icon_button(
@@ -1198,24 +1213,101 @@ mod tests {
         rt.set_render_tier(Some(RenderTier::SoftwareCpu));
         rt.frame(0.0);
         assert!(!rt.state.settings.agent_control.enabled);
-        let (_, left) = rt.find("settings-mode-guide-btn").unwrap();
-        let (_, right) = rt.find("settings-preview-config").unwrap();
-        assert!((left - right).abs() < 120.0);
-        click_key(&mut rt, "settings-agent-permission-0");
+        // Collapsed when OFF: inner permission dropdown / copy / audit / rotate controls must stay hidden.
+        assert!(rt.find("settings-agent-permission").is_none());
+        assert!(rt.find("agent-copy-mcp").is_none());
+        assert!(rt.find("agent-rotate").is_none());
+        assert!(rt.find("agent-help-btn").is_some());
+
+        // Verify fixed 2-column Settings spatial stability: toggling Clash API, sing-box API,
+        // or AI Agent must NEVER move any section to the opposite column!
+        let section_keys = [
+            "settings-sec-appearance",
+            "settings-sec-system",
+            "settings-sec-data",
+            "settings-sec-about",
+            "settings-sec-core",
+            "settings-sec-dns",
+            "settings-sec-controller",
+            "settings-sec-agent",
+        ];
+        let baseline_xs: Vec<f32> = {
+            let elems = rt.elements();
+            section_keys
+                .iter()
+                .map(|k| {
+                    elems
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(*k))
+                        .unwrap_or_else(|| panic!("missing section {k}"))
+                        .rect[0]
+                })
+                .collect()
+        };
+        for clash_on in [false, true] {
+            for native_on in [false, true] {
+                for agent_on in [false, true] {
+                    rt.update(|st, _| {
+                        st.settings.external_controller.enabled = clash_on;
+                        st.settings.external_controller.native.enabled = native_on;
+                        st.settings.agent_control.enabled = agent_on;
+                    });
+                    rt.frame(0.0);
+                    let elems = rt.elements();
+                    for (idx, k) in section_keys.iter().enumerate() {
+                        let x = elems
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some(*k))
+                            .unwrap_or_else(|| panic!("missing section {k}"))
+                            .rect[0];
+                        assert!(
+                            (x - baseline_xs[idx]).abs() < 1.0,
+                            "section {k} jumped columns for clash={clash_on} native={native_on} agent={agent_on}: baseline_x={:.1} now={:.1}",
+                            baseline_xs[idx],
+                            x
+                        );
+                    }
+                }
+            }
+        }
+
+        // Reset to clean OFF state and exercise expand -> dropdown permission -> collapse -> expand flow.
+        rt.update(|st, _| {
+            st.settings.external_controller.enabled = false;
+            st.settings.external_controller.native.enabled = false;
+            st.settings.agent_control.enabled = false;
+        });
+        rt.frame(0.0);
+        let _ = drain_commands(&rx);
+
+        click_key(&mut rt, "settings-agent-enable");
+        // Advance past Rune's spring layout expansion animation on the newly opened subcard.
+        rt.frame(0.5);
+        assert!(rt.state.settings.agent_control.enabled);
+        assert!(rt.find("settings-agent-permission").is_some());
+        click_key(&mut rt, "settings-agent-permission");
+        assert_eq!(
+            rt.state.active_popover.as_deref(),
+            Some("settings-agent-permission")
+        );
+        click_key(&mut rt, "settings-agent-permission-opt-0");
         assert_eq!(
             rt.state.settings.agent_control.permission,
             AgentPermission::Readonly
         );
-        click_key(&mut rt, "settings-agent-enable");
-        assert!(rt.state.settings.agent_control.enabled);
-        click_key(&mut rt, "settings-agent-enable");
-        click_key(&mut rt, "settings-agent-permission-2");
-        assert!(!rt.state.settings.agent_control.enabled);
+        click_key(&mut rt, "settings-agent-permission");
+        click_key(&mut rt, "settings-agent-permission-opt-2");
         assert_eq!(
             rt.state.settings.agent_control.permission,
             AgentPermission::Admin
         );
         click_key(&mut rt, "settings-agent-enable");
+        rt.frame(0.5);
+        assert!(!rt.state.settings.agent_control.enabled);
+        assert!(rt.find("settings-agent-permission").is_none());
+        click_key(&mut rt, "settings-agent-enable");
+        rt.frame(0.5);
+        assert!(rt.state.settings.agent_control.enabled);
         click_key(&mut rt, "settings-agent-headless");
         click_key(&mut rt, "settings-agent-notify");
         assert!(!rt.state.settings.agent_control.allow_headless_start);
@@ -1242,19 +1334,19 @@ mod tests {
                 .map(|(field, _)| field.as_str())
                 .collect::<Vec<_>>(),
             [
-                "agentControl.permission",
-                "agentControl.enabled",
                 "agentControl.enabled",
                 "agentControl.permission",
+                "agentControl.permission",
+                "agentControl.enabled",
                 "agentControl.enabled",
                 "agentControl.allowHeadlessStart",
                 "agentControl.notifyGuiOnWrite"
             ]
         );
-        assert_eq!(saves[0].1.permission, AgentPermission::Readonly);
-        assert!(saves[1].1.enabled);
-        assert!(!saves[2].1.enabled);
-        assert_eq!(saves[3].1.permission, AgentPermission::Admin);
+        assert!(saves[0].1.enabled);
+        assert_eq!(saves[1].1.permission, AgentPermission::Readonly);
+        assert_eq!(saves[2].1.permission, AgentPermission::Admin);
+        assert!(!saves[3].1.enabled);
         assert!(saves[4].1.enabled);
         for lang in ["ZH_CN", "ZH_TW", "EN"] {
             rt.update(|st, _| {
@@ -1262,24 +1354,57 @@ mod tests {
                 st.agent_status = AgentStatusSummary {
                     ready: true,
                     enabled: true,
-                    connections: 3,
+                    connections: 0,
                     permission: AgentPermission::Admin,
                 };
             });
             rt.frame(1.0 / 60.0);
             let labels = rt.state.strings();
-            let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            let idle_texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(idle_texts.iter().any(|t| t == labels.agent_ready));
             assert!(
-                texts
-                    .iter()
-                    .any(|t| t.contains(labels.agent_ready) && t.contains('3'))
+                !idle_texts.iter().any(|t| t.contains(" · ")),
+                "Settings/Agent status must never use AI-style middot concatenation ({lang})"
             );
-            assert!(texts.iter().any(|t| t.contains(labels.agent_risk)));
+
+            rt.update(|st, _| {
+                st.agent_status.connections = 3;
+            });
+            rt.frame(1.0 / 60.0);
+            let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            let expected_sessions = labels.agent_active_sessions(3);
+            assert!(
+                texts.iter().any(|t| t == &expected_sessions),
+                "expected active session text `{expected_sessions}` for {lang}, got {texts:?}"
+            );
+            assert!(!texts.iter().any(|t| t.contains(" · ")));
+            // Pure single-line Prism card: ZERO explanatory small-print subtitles on card face.
+            assert!(!texts.iter().any(|t| t.contains(labels.agent_headless_hint)));
+            assert!(!texts.iter().any(|t| t.contains(labels.agent_notify_hint)));
+            assert!(!texts.iter().any(|t| t.contains(labels.agent_rotate_hint)));
+            assert!(rt.find("agent-admin-warning").is_some());
             assert!(texts.iter().any(|t| t.contains(labels.agent_headless)));
             assert!(texts.iter().any(|t| t.contains(labels.agent_notify)));
             assert!(rt.find("agent-copy-mcp").is_some() && rt.find("agent-copy-cli").is_some());
             assert!(rt.capture_subtree_pixels("kit-root").is_ok());
         }
+        // Clicking the subtle `?` icon opens the AgentHelp modal with full permission docs.
+        click_key(&mut rt, "agent-help-btn");
+        assert!(matches!(rt.state.modal, ActiveModal::AgentHelp));
+        let help_texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        let help_labels = rt.state.strings();
+        assert!(
+            help_texts
+                .iter()
+                .any(|t| t.contains(help_labels.agent_risk))
+        );
+        assert!(
+            help_texts
+                .iter()
+                .any(|t| t.contains(help_labels.agent_readonly_desc))
+        );
+        click_key(&mut rt, "agent-help-close");
+        assert!(matches!(rt.state.modal, ActiveModal::None));
         click_key(&mut rt, "agent-rotate");
         assert!(
             drain_commands(&rx)

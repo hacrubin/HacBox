@@ -12,7 +12,8 @@ use std::sync::Arc;
 use crate::target::{CpuArch, DesktopTarget, PlatformKind};
 use crate::traits::{
     AppPaths, AutostartHost, PlatformError, PlatformResult, PrivilegeUiHost, SessionEndHost,
-    SystemProxyCheckState, SystemProxyHost, UpdateApplier, UpdateApplyOutcome, UpdateApplyRequest,
+    SystemProxyCheckState, SystemProxyHost, SystemProxyWatcher, UpdateApplier, UpdateApplyOutcome,
+    UpdateApplyRequest,
 };
 
 /// Resolves canonical macOS paths (`~/Library/Application Support/HacBox`).
@@ -106,6 +107,14 @@ impl SystemProxyHost for MacOsPlatformStub {
     fn clear_sync(&self) {}
 }
 
+impl SystemProxyWatcher for MacOsPlatformStub {
+    fn start(&self, _on_change: Arc<dyn Fn() + Send + Sync>) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn stop(&self) {}
+}
+
 impl SessionEndHost for MacOsPlatformStub {
     fn start(&self, _on_session_end: Arc<dyn Fn() + Send + Sync>) -> PlatformResult<()> {
         Ok(())
@@ -147,8 +156,10 @@ mod tests {
             })
         ));
         assert_eq!(stub.state(), SystemProxyCheckState::Off);
-        stub.start(Arc::new(|| {})).unwrap();
-        stub.stop();
+        SessionEndHost::start(&stub, Arc::new(|| {})).unwrap();
+        SessionEndHost::stop(&stub);
+        SystemProxyWatcher::start(&stub, Arc::new(|| {})).unwrap();
+        SystemProxyWatcher::stop(&stub);
 
         let paths = resolve_macos_paths(
             Some(Path::new("/Users/alice")),

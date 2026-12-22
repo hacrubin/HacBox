@@ -98,6 +98,7 @@ func main() {
 		extractZip       = flag.String("extract-zip", "", "Extract a ZIP archive natively into --extract-dest")
 		extractDest      = flag.String("extract-dest", "", "Destination directory for --extract-zip")
 		syncSysProxy     = flag.String("sync-sysproxy", "", "Check or restore a local proxy (host:port) in the current Windows session")
+		checkSysProxy    = flag.String("check-sysproxy", "", "Read-only check whether OS system proxy matches local target (host:port) and exit")
 		setSysProxy      = flag.String("set-sysproxy", "", "Enable OS system proxy (host:port) in current user session and exit")
 		sysProxyBypass   = flag.String("sysproxy-bypass", "", "Extra semicolon-separated bypass domains for --set-sysproxy")
 		clearSysProxy    = flag.Bool("clear-sysproxy", false, "Disable OS system proxy in current user session and exit")
@@ -144,6 +145,16 @@ func main() {
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "recover-sysproxy failed:", err)
+			os.Exit(sysproxy.HelperExitCode(err))
+		}
+		return
+	}
+
+	if *checkSysProxy != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := sysproxy.CheckUserProxy(ctx, *checkSysProxy)
+		cancel()
+		if err != nil {
 			os.Exit(sysproxy.HelperExitCode(err))
 		}
 		return

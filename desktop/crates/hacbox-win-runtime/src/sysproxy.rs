@@ -13,6 +13,7 @@ use crate::bypass::extract_direct_bypass_arg;
 pub const VERIFY_DELAY_MS: u64 = 2_500;
 pub const RETRY_DELAYS_MS: [u64; 2] = [1_000, 3_000];
 pub const PROXY_CHANGED_EXIT_CODE: i32 = 3;
+pub const PROXY_NOT_APPLIED_EXIT_CODE: i32 = 5;
 pub const PROXY_RECOVERY_DEFERRED_EXIT_CODE: i32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +272,59 @@ impl SysProxyEngine {
 
     pub fn force_resync(&mut self, snap: &StateSnapshot) -> Vec<SysProxyCommand> {
         self.sync_snapshot(snap, true)
+    }
+
+    /// Actively reclaims the Windows user-session proxy (`--set-sysproxy`, `restore = false`)
+    /// after an explicit user click on "Reclaim". Unlike `force_resync`, this overwrites a
+    /// third-party proxy or re-enables an externally disabled proxy.
+    pub fn reclaim(&mut self, snap: &StateSnapshot) -> Vec<SysProxyCommand> {
+        let mut cmds = Vec::new();
+        if !self.enabled_on_platform || self.shutting_down {
+            return cmds;
+        }
+        let next_proxy = ProxyTarget::from_snapshot(snap);
+        if next_proxy.target.is_none() {
+            return cmds;
+        }
+        cmds.extend(self.cancel_pending());
+        let next = self.alloc_desired(next_proxy);
+        self.desired = Some(next.clone());
+        self.report(SystemProxyCheckState::Checking, &mut cmds);
+        self.enqueue(
+            QueuedTask {
+                desired: next,
+                restore: false,
+                attempt: 0,
+                verify: true,
+                allow_stale_recovery: false,
+                disabled_port_target: None,
+            },
+            &mut cmds,
+        );
+        cmds
+    }
+
+    /// Incorporates an asynchronous read-only watcher check (`--check-sysproxy`) ONLY if the
+    /// engine is currently idle and still targeting `target`. Stale checks racing with an
+    /// in-flight write or target transition are dropped safely.
+    pub fn note_external_check(
+        &mut self,
+        target: &str,
+        check: SystemProxyCheckState,
+    ) -> Vec<SysProxyCommand> {
+        let mut cmds = Vec::new();
+        if !self.enabled_on_platform || self.shutting_down || !self.is_idle() {
+            return cmds;
+        }
+        let current_target = self
+            .desired
+            .as_ref()
+            .and_then(|d| d.proxy.target.as_deref());
+        if current_target != Some(target) {
+            return cmds;
+        }
+        self.report(check, &mut cmds);
+        cmds
     }
 
     pub fn recover_stale(&mut self) -> Vec<SysProxyCommand> {
@@ -994,6 +1048,24 @@ impl UserSessionSysProxy {
     pub fn force_resync(self: &Arc<Self>, snap: &StateSnapshot) {
         let cmds = self.engine.lock().unwrap().force_resync(snap);
         self.execute_commands(cmds);
+    }
+
+    pub fn reclaim(self: &Arc<Self>, snap: &StateSnapshot) {
+        let cmds = self.engine.lock().unwrap().reclaim(snap);
+        self.execute_commands(cmds);
+    }
+
+    pub fn note_external_check(self: &Arc<Self>, target: &str, check: SystemProxyCheckState) {
+        let cmds = self
+            .engine
+            .lock()
+            .unwrap()
+            .note_external_check(target, check);
+        self.execute_commands(cmds);
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.engine.lock().unwrap().is_idle()
     }
 
     pub fn observe_core_status(self: &Arc<Self>, status: &CoreStatus) {
@@ -1887,5 +1959,49 @@ mod tests {
                 .iter()
                 .any(|c| c[0] == "--set-sysproxy" && c[1] == "127.0.0.1:7890")
         );
+    }
+
+    #[test]
+    fn t29_reclaim_uses_set_sysproxy_and_note_external_check_respects_idle_and_target() {
+        let mut h = Harness::new();
+        let running_on = snap(CoreState::Running, true, 2080, false);
+        h.sync(&running_on);
+        h.finish(Ok(()));
+        // Complete the initial 2.5s verify timer so engine is completely idle.
+        h.advance(VERIFY_DELAY_MS);
+        h.finish(Ok(()));
+        assert!(h.eng.is_idle());
+        assert_eq!(h.eng.state(), SystemProxyCheckState::Active);
+
+        // Wrong target must be ignored.
+        let cmds = h
+            .eng
+            .note_external_check("127.0.0.1:9999", SystemProxyCheckState::External);
+        assert!(cmds.is_empty());
+        assert_eq!(h.eng.state(), SystemProxyCheckState::Active);
+
+        // Matching target while idle reports External immediately.
+        let cmds = h
+            .eng
+            .note_external_check("127.0.0.1:2080", SystemProxyCheckState::External);
+        h.apply(cmds);
+        assert_eq!(h.eng.state(), SystemProxyCheckState::External);
+
+        // Explicit reclaim MUST issue `--set-sysproxy` (not `--sync-sysproxy`) to take back ownership.
+        let cmds = h.eng.reclaim(&running_on);
+        h.apply(cmds);
+        assert_eq!(h.eng.state(), SystemProxyCheckState::Checking);
+        assert_eq!(h.async_calls.last().unwrap()[0], "--set-sysproxy");
+        assert_eq!(h.async_calls.last().unwrap()[1], "127.0.0.1:2080");
+
+        // While reclaim write is in-flight, stale external checks must be dropped.
+        assert!(!h.eng.is_idle());
+        let stale = h
+            .eng
+            .note_external_check("127.0.0.1:2080", SystemProxyCheckState::Failed);
+        assert!(stale.is_empty());
+
+        h.finish(Ok(()));
+        assert_eq!(h.eng.state(), SystemProxyCheckState::Active);
     }
 }

@@ -189,31 +189,7 @@ fn build_candidate_card(
         }
     };
 
-    let mut card_select = col()
-        .key(format!("pg-cand-{group_tag}-{member_tag}"))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(6.0);
-
-    if selectable {
-        let g_tag = group_tag.to_string();
-        let m_tag = member_tag.to_string();
-        card_select = card_select
-            .role("button")
-            .label(member_tag.to_string())
-            .a11y_selected(active)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut HacAppState| {
-                st.close_popover();
-                st.dispatch(AppCommand::SelectGroupMember {
-                    group_tag: g_tag.clone(),
-                    target_tag: m_tag.clone(),
-                    sub_group_id,
-                });
-            });
-    }
+    let mut card_body = col().grow(1.0).shrink().min_w(0.0).gap(6.0);
 
     let more_btn = profile_id.map(|pid| {
         let more_key = format!("pg-cand-more-{group_tag}-{pid}");
@@ -289,9 +265,10 @@ fn build_candidate_card(
         )
         .child(right_indicator);
 
-    card_select = card_select.child(row_top_inner).child(row_bottom);
+    card_body = card_body.child(row_top_inner).child(row_bottom);
 
     let mut card = row()
+        .key(format!("pg-cand-{group_tag}-{member_tag}"))
         .w_full()
         .px(12.0)
         .py(10.0)
@@ -300,8 +277,29 @@ fn build_candidate_card(
         .radius(16.0)
         .continuous_corners()
         .fill(bg)
-        .hover_fill(if active { bg } else { t.hover })
-        .child(card_select);
+        .hover_fill(if active { bg } else { t.hover });
+
+    if selectable {
+        let g_tag = group_tag.to_string();
+        let m_tag = member_tag.to_string();
+        card = card
+            .role("button")
+            .label(member_tag.to_string())
+            .a11y_selected(active)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .press_fill(if active { bg } else { t.pressed })
+            .on_press(move |st: &mut HacAppState| {
+                st.close_popover();
+                st.dispatch(AppCommand::SelectGroupMember {
+                    group_tag: g_tag.clone(),
+                    target_tag: m_tag.clone(),
+                    sub_group_id,
+                });
+            });
+    }
+
+    card = card.child(card_body);
 
     if let Some(btn) = more_btn {
         card = card.child(btn);

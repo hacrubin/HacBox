@@ -47,6 +47,10 @@ fn extract_domain_suffix(domain: &str) -> String {
 fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
     let use_winbridge =
         st.bridge_supported() && st.settings.win_bridge_enabled && !st.settings.tun_enabled;
+    let use_tun_per_app = st.settings.tun_enabled && st.settings.per_app_enabled;
+    if !use_winbridge && !use_tun_per_app {
+        return;
+    }
     let proc_path = conn.process.trim();
     let proc_name = conn.process_name.trim();
     let (match_mode, pattern, display_name) = if !proc_path.is_empty() {
@@ -938,10 +942,13 @@ pub fn view_connections(
     let use_winbridge = state.bridge_supported()
         && state.settings.win_bridge_enabled
         && !state.settings.tun_enabled;
+    let use_tun_per_app = state.settings.tun_enabled && state.settings.per_app_enabled;
     let add_app_label = if use_winbridge {
-        s.conn_add_winbridge
+        Some(s.conn_add_winbridge)
+    } else if use_tun_per_app {
+        Some(s.conn_add_app_proxy)
     } else {
-        s.conn_add_app_proxy
+        None
     };
 
     let list_el = if filtered.is_empty() {
@@ -1051,8 +1058,11 @@ pub fn view_connections(
                 ));
             }
 
-            // 2. `[+ 透明代理 / + TUN 分应用]` quick-add pill
-            if !conn.process.trim().is_empty() || !conn.process_name.trim().is_empty() {
+            // 2. `[+ 加入透明代理 / + 加入分应用]` quick-add pill — only when the
+            // corresponding app-level intake mode is actually enabled.
+            if let Some(label) = add_app_label
+                && (!conn.process.trim().is_empty() || !conn.process_name.trim().is_empty())
+            {
                 let conn_clone = (*conn).clone();
                 let tip = if !conn.process.trim().is_empty() {
                     conn.process.clone()
@@ -1063,7 +1073,7 @@ pub fn view_connections(
                     prism_pill_button(
                         theme,
                         format!("conn-add-app-{idx}"),
-                        add_app_label,
+                        label,
                         Some(HacGlyph::Add),
                         PrismButtonVariant::Ghost,
                         PrismButtonSize::Sm,

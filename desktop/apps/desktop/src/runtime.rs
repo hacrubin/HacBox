@@ -9,23 +9,21 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "windows")]
-use hacbox_core_client::SystemProxyCheck;
 use hacbox_core_client::{
     AgentAction, AgentStatusSummary, CoreClient, CoreClientConfig, CoreEvent, CoreState,
     CoreStatsSnapshot, CoreStatus, EgressIpInfo, SnapshotVersionGuard, StateSnapshot,
-    VersionedPayloadMeta, decode_state_snapshot_envelope, extract_snapshot_meta,
+    SystemProxyCheck, VersionedPayloadMeta, decode_state_snapshot_envelope, extract_snapshot_meta,
     extract_status_meta, rpc_method,
 };
 use hacbox_platform::{
-    AppPaths, AutostartHost, PlatformKind, PlatformServices, UpdateApplier, UpdateApplyOutcome,
-    default_platform_services,
+    AppPaths, AutostartHost, PlatformKind, PlatformServices, SystemProxyWatcher, UpdateApplier,
+    UpdateApplyOutcome, default_platform_services,
 };
 #[cfg(target_os = "windows")]
 use hacbox_platform::{SessionEndHost, SystemProxyHost};
@@ -33,10 +31,10 @@ use hacbox_ui::{ResolvedLocale, ToastTone, decode_qr_first_from_bytes};
 use hacbox_updater::{AutoCheckTrigger, CheckOptions, DesktopUpdater, DesktopUpdaterConfig};
 use hacbox_win_runtime::{
     LightweightAction, LightweightController, LightweightMode, LightweightResult,
-    WindowsNativeUpdateApplier,
+    PROXY_CHANGED_EXIT_CODE, PROXY_NOT_APPLIED_EXIT_CODE, WindowsNativeUpdateApplier,
 };
 #[cfg(target_os = "windows")]
-use hacbox_win_runtime::{UserSessionSysProxy, Win32SessionEndWatcher};
+use hacbox_win_runtime::{UserSessionSysProxy, Win32SessionEndWatcher, Win32SystemProxyWatcher};
 use rune::AppHandle;
 use serde_json::Value;
 
@@ -677,6 +675,24 @@ impl SnapshotPublication {
     }
 }
 
+/// Scoped guard that suppresses transient `CoreState::Stopped` status events emitted by
+/// `settings/update` while an intake auto-connect sequence (`settings/update` -> `core/start`)
+/// is in flight, preventing the UI from bouncing `Starting -> Stopped -> Starting`.
+struct SuppressStoppedGuard(Arc<AtomicUsize>);
+
+impl SuppressStoppedGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for SuppressStoppedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Shared handle to the background runtime so OS hooks (`on_quit`, `WM_ENDSESSION`)
 /// can trigger synchronous, idempotent shutdown cleanly from any thread.
 pub struct RuntimeController {
@@ -691,6 +707,9 @@ pub struct RuntimeController {
     sys_proxy: Arc<UserSessionSysProxy>,
     #[cfg(target_os = "windows")]
     session_watcher: Arc<Win32SessionEndWatcher>,
+    sys_proxy_watcher: Arc<dyn SystemProxyWatcher>,
+    sys_proxy_check_inflight: AtomicBool,
+    sys_proxy_check_pending: AtomicBool,
     lightweight: Arc<Mutex<LightweightController>>,
     started_at: Instant,
     isolated_run: bool,
@@ -700,6 +719,8 @@ pub struct RuntimeController {
     detached_for_core_mode: AtomicBool,
     startup_autoconnect_done: AtomicBool,
     last_synced_start_minimized: Mutex<Option<bool>>,
+    last_applied_color_scheme: Mutex<Option<rune::ColorScheme>>,
+    suppress_stopped_status_events: Arc<AtomicUsize>,
     apps_seq: AtomicU64,
     procs_seq: AtomicU64,
     bundles_seq: AtomicU64,
@@ -782,6 +803,7 @@ impl RuntimeController {
 
         let autostart: Arc<dyn AutostartHost> = build_platform_autostart(&services);
         let applier: Option<Arc<dyn UpdateApplier>> = build_platform_applier();
+        let sys_proxy_watcher: Arc<dyn SystemProxyWatcher> = build_platform_sys_proxy_watcher();
 
         let latest_snapshot: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
         let snap_for_proxy = Arc::clone(&latest_snapshot);
@@ -859,6 +881,9 @@ impl RuntimeController {
             sys_proxy: Arc::clone(&sys_proxy),
             #[cfg(target_os = "windows")]
             session_watcher: Arc::clone(&session_watcher),
+            sys_proxy_watcher: Arc::clone(&sys_proxy_watcher),
+            sys_proxy_check_inflight: AtomicBool::new(false),
+            sys_proxy_check_pending: AtomicBool::new(false),
             lightweight: Arc::new(Mutex::new(lw_ctrl)),
             started_at: Instant::now(),
             isolated_run,
@@ -868,6 +893,8 @@ impl RuntimeController {
             detached_for_core_mode: AtomicBool::new(false),
             startup_autoconnect_done: AtomicBool::new(false),
             last_synced_start_minimized: Mutex::new(None),
+            last_applied_color_scheme: Mutex::new(None),
+            suppress_stopped_status_events: Arc::new(AtomicUsize::new(0)),
             apps_seq: AtomicU64::new(0),
             procs_seq: AtomicU64::new(0),
             bundles_seq: AtomicU64::new(0),
@@ -901,6 +928,19 @@ impl RuntimeController {
         }
         #[cfg(not(target_os = "windows"))]
         let _ = &launch;
+
+        // Start event-driven read-only OS system proxy watcher across all supported
+        // platforms (Win32 RegNotifyChangeKeyValue, Linux gsettings/kioslaverc inotify,
+        // macOS extension stub). Always safe even in `--data-dir` preview mode because
+        // checks are strictly read-only.
+        {
+            let ctrl_watch = Arc::clone(&controller);
+            if let Err(err) = sys_proxy_watcher.start(Arc::new(move || {
+                ctrl_watch.schedule_readonly_sys_proxy_check();
+            })) {
+                eprintln!("[hacbox-desktop] failed to start SystemProxyWatcher: {err}");
+            }
+        }
 
         // Wire core daemon push notifications -> UI state + Tray + Windows sysproxy.
         let ctrl_ev = Arc::clone(&controller);
@@ -1037,6 +1077,15 @@ impl RuntimeController {
         #[cfg(not(target_os = "windows"))]
         let _ = force_resync;
 
+        if self.uses_core_managed_sys_proxy() {
+            if Self::expected_sys_proxy_target(&snap).is_some() {
+                self.schedule_readonly_sys_proxy_check();
+            } else if !snap.settings.system_proxy_enabled || snap.status.state == CoreState::Stopped
+            {
+                self.report_sys_proxy_check(SystemProxyCheck::Off);
+            }
+        }
+
         // Keep OS login autostart `--silent` flag synchronized with `settings.start_minimized`.
         if !self.isolated_run {
             let want_silent = snap.settings.start_minimized;
@@ -1065,14 +1114,7 @@ impl RuntimeController {
 
         let theme_mode = snap.settings.theme_mode.clone();
         let snap_for_ui = snap;
-        self.app_handle
-            .set_color_scheme(if theme_mode.eq_ignore_ascii_case("DARK") {
-                rune::ColorScheme::Dark
-            } else if theme_mode.eq_ignore_ascii_case("LIGHT") {
-                rune::ColorScheme::Light
-            } else {
-                rune::ColorScheme::System
-            });
+        self.sync_color_scheme(&theme_mode);
         self.app_handle.update(move |st, _| {
             st.apply_snapshot(snap_for_ui);
         });
@@ -1100,21 +1142,52 @@ impl RuntimeController {
                 self.publish_snapshot(*snap);
             }
             CoreEvent::CoreState(status) => {
+                if status.state == CoreState::Stopped
+                    && self.suppress_stopped_status_events.load(Ordering::Acquire) > 0
+                {
+                    return;
+                }
                 self.publication
                     .publish(extract_status_meta(Some(&status)), || {
                         #[cfg(target_os = "windows")]
                         if !self.isolated_run {
                             self.sys_proxy.observe_core_status(&status);
                         }
-                        let egress_trigger = {
-                            if let Some(ref mut cached) = *self.latest_snapshot.lock().unwrap() {
+                        let (egress_trigger, core_managed_check) = {
+                            let mut guard = self.latest_snapshot.lock().unwrap();
+                            if let Some(ref mut cached) = *guard {
                                 cached.status = status.clone();
                             }
-                            self.egress_core.lock().unwrap().on_core_status(&status)
+                            let check_action = if self.uses_core_managed_sys_proxy() {
+                                if let Some(ref cached) = *guard {
+                                    if Self::expected_sys_proxy_target(cached).is_some() {
+                                        Some(true)
+                                    } else if !cached.settings.system_proxy_enabled
+                                        || cached.status.state == CoreState::Stopped
+                                    {
+                                        Some(false)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            (
+                                self.egress_core.lock().unwrap().on_core_status(&status),
+                                check_action,
+                            )
                         };
                         self.app_handle.update(move |st, _| {
                             st.apply_status(status);
                         });
+                        match core_managed_check {
+                            Some(true) => self.schedule_readonly_sys_proxy_check(),
+                            Some(false) => self.report_sys_proxy_check(SystemProxyCheck::Off),
+                            None => {}
+                        }
                         if let Some(trig) = egress_trigger {
                             self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
                         }
@@ -2507,14 +2580,7 @@ impl RuntimeController {
                         .iter()
                         .any(|f| f.eq_ignore_ascii_case("themeMode") || f == "theme_mode")
                 {
-                    let scheme = if settings.theme_mode.eq_ignore_ascii_case("DARK") {
-                        rune::ColorScheme::Dark
-                    } else if settings.theme_mode.eq_ignore_ascii_case("LIGHT") {
-                        rune::ColorScheme::Light
-                    } else {
-                        rune::ColorScheme::System
-                    };
-                    self.app_handle.set_color_scheme(scheme);
+                    self.sync_color_scheme(&settings.theme_mode);
                 }
                 let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
                 let fields_opt = if field_refs.is_empty() {
@@ -2581,75 +2647,102 @@ impl RuntimeController {
                 }
             }
             AppCommand::ToggleSystemProxy => {
-                let Some(mut settings) = self
+                let Some(next) = self
                     .latest_snapshot
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|s| s.settings.clone())
+                    .map(|s| !s.settings.system_proxy_enabled)
                 else {
                     return;
                 };
-                settings.system_proxy_enabled = !settings.system_proxy_enabled;
-                match self.core.settings_update(
-                    &settings,
-                    Some(&["systemProxyEnabled"]),
-                    None,
-                    true,
-                ) {
-                    Ok(snap) => self.publish_snapshot(snap),
-                    Err(e) => self.toast(ToastTone::Error, e.to_string()),
+                self.apply_system_proxy_setting(next, false, false);
+            }
+            AppCommand::SetSystemProxy {
+                enabled,
+                auto_connect,
+                disconnect_if_last,
+            } => {
+                self.apply_system_proxy_setting(enabled, auto_connect, disconnect_if_last);
+            }
+            AppCommand::ReclaimSystemProxy => {
+                #[cfg(target_os = "windows")]
+                if !self.isolated_run {
+                    let current = self.latest_snapshot.lock().unwrap().clone();
+                    let Some(mut snap) = current else {
+                        return;
+                    };
+                    if !snap.settings.system_proxy_enabled {
+                        snap.settings.system_proxy_enabled = true;
+                        match self.core.settings_update(
+                            &snap.settings,
+                            Some(&["systemProxyEnabled"]),
+                            None,
+                            false,
+                        ) {
+                            Ok(updated) => {
+                                snap = updated.clone();
+                                self.publish_snapshot(updated);
+                            }
+                            Err(e) => {
+                                self.toast(ToastTone::Error, e.to_string());
+                                return;
+                            }
+                        }
+                    }
+                    self.sys_proxy.reclaim(&snap);
+                    return;
+                }
+                match self.core.core_reclaim_system_proxy() {
+                    Ok(snap) => {
+                        self.publish_snapshot(snap);
+                        self.schedule_readonly_sys_proxy_check();
+                    }
+                    Err(e) => {
+                        self.toast(ToastTone::Error, e.to_string());
+                        if let Ok(snap) = self.core.get_state() {
+                            self.publish_snapshot(snap);
+                        }
+                    }
                 }
             }
             AppCommand::ToggleTun => {
-                let Some(mut settings) = self
+                let Some(next) = self
                     .latest_snapshot
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|s| s.settings.clone())
+                    .map(|s| !s.settings.tun_enabled)
                 else {
                     return;
                 };
-                settings.tun_enabled = !settings.tun_enabled;
-                let fields: &[&str] = if settings.tun_enabled && settings.win_bridge_enabled {
-                    settings.win_bridge_enabled = false;
-                    &["tunEnabled", "winBridgeEnabled"]
-                } else {
-                    &["tunEnabled"]
-                };
-                match self
-                    .core
-                    .settings_update(&settings, Some(fields), None, true)
-                {
-                    Ok(snap) => self.publish_snapshot(snap),
-                    Err(e) => self.toast(ToastTone::Error, e.to_string()),
-                }
+                self.apply_tun_setting(next, false, false);
+            }
+            AppCommand::SetTun {
+                enabled,
+                auto_connect,
+                disconnect_if_last,
+            } => {
+                self.apply_tun_setting(enabled, auto_connect, disconnect_if_last);
             }
             AppCommand::ToggleWinBridge => {
-                let Some(mut settings) = self
+                let Some(next) = self
                     .latest_snapshot
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|s| s.settings.clone())
+                    .map(|s| !s.settings.win_bridge_enabled)
                 else {
                     return;
                 };
-                settings.win_bridge_enabled = !settings.win_bridge_enabled;
-                let fields: &[&str] = if settings.win_bridge_enabled && settings.tun_enabled {
-                    settings.tun_enabled = false;
-                    &["winBridgeEnabled", "tunEnabled"]
-                } else {
-                    &["winBridgeEnabled"]
-                };
-                match self
-                    .core
-                    .settings_update(&settings, Some(fields), None, true)
-                {
-                    Ok(snap) => self.publish_snapshot(snap),
-                    Err(e) => self.toast(ToastTone::Error, e.to_string()),
-                }
+                self.apply_win_bridge_setting(next, false, false);
+            }
+            AppCommand::SetWinBridge {
+                enabled,
+                auto_connect,
+                disconnect_if_last,
+            } => {
+                self.apply_win_bridge_setting(enabled, auto_connect, disconnect_if_last);
             }
             AppCommand::AuthorizeBridge { enable_after } => {
                 if PlatformKind::current() != PlatformKind::Linux || self.isolated_run {
@@ -3400,6 +3493,7 @@ impl RuntimeController {
             return;
         }
         self.stop_qr_camera_scan();
+        self.sys_proxy_watcher.stop();
         self.toast_timer.shutdown();
         self.egress_probe_seq.fetch_add(1, Ordering::AcqRel);
         let detached = self.detached_for_core_mode.load(Ordering::Acquire);
@@ -3424,6 +3518,533 @@ impl RuntimeController {
             st.navigate(page);
         });
         self.app_handle.open();
+    }
+
+    /// Deduplicates Win32 `set_color_scheme` calls so routine snapshots (connect, disconnect,
+    /// switch toggles) never trigger redundant `FlushMenuThemes` window flashes.
+    fn sync_color_scheme(&self, theme_mode: &str) {
+        let scheme = if theme_mode.eq_ignore_ascii_case("DARK") {
+            rune::ColorScheme::Dark
+        } else if theme_mode.eq_ignore_ascii_case("LIGHT") {
+            rune::ColorScheme::Light
+        } else {
+            rune::ColorScheme::System
+        };
+        let changed = {
+            let mut prev = self.last_applied_color_scheme.lock().unwrap();
+            let diff = *prev != Some(scheme);
+            *prev = Some(scheme);
+            diff
+        };
+        if changed {
+            self.app_handle.set_color_scheme(scheme);
+        }
+    }
+
+    fn apply_system_proxy_setting(
+        self: &Arc<Self>,
+        enabled: bool,
+        auto_connect: bool,
+        disconnect_if_last: bool,
+    ) {
+        let Some((mut settings, was_running, is_transitioning)) =
+            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
+                (
+                    s.settings.clone(),
+                    s.status.state == CoreState::Running,
+                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
+                )
+            })
+        else {
+            return;
+        };
+        let bridge_supported = matches!(
+            PlatformKind::current(),
+            PlatformKind::Windows | PlatformKind::Linux
+        );
+        let other_intake_active =
+            settings.tun_enabled || (bridge_supported && settings.win_bridge_enabled);
+        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
+        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
+
+        if will_disconnect {
+            if let Err(e) = self.core.core_stop() {
+                self.toast(ToastTone::Error, e.to_string());
+                if let Ok(snap) = self.core.get_state() {
+                    self.publish_snapshot(snap);
+                }
+                return;
+            }
+            settings.system_proxy_enabled = false;
+            match self
+                .core
+                .settings_update(&settings, Some(&["systemProxyEnabled"]), None, false)
+            {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+            return;
+        }
+
+        if will_auto_connect {
+            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
+            if !settings.system_proxy_enabled {
+                settings.system_proxy_enabled = true;
+                match self.core.settings_update(
+                    &settings,
+                    Some(&["systemProxyEnabled"]),
+                    None,
+                    false,
+                ) {
+                    Ok(snap) => {
+                        *self.latest_snapshot.lock().unwrap() = Some(snap);
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        self.toast(ToastTone::Error, e.to_string());
+                        if let Ok(snap) = self.core.get_state() {
+                            self.publish_snapshot(snap);
+                        }
+                        return;
+                    }
+                }
+            }
+            let res = self.core.core_start();
+            drop(guard);
+            match res {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+            return;
+        }
+
+        if settings.system_proxy_enabled != enabled {
+            settings.system_proxy_enabled = enabled;
+            // Always pass `reload_if_running = false`: Go handles live SystemProxy updates in
+            // place without restarting sing-box, avoiding ~500ms stalls and full dashboard flashes.
+            match self
+                .core
+                .settings_update(&settings, Some(&["systemProxyEnabled"]), None, false)
+            {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_tun_setting(
+        self: &Arc<Self>,
+        enabled: bool,
+        auto_connect: bool,
+        disconnect_if_last: bool,
+    ) {
+        let Some((mut settings, was_running, is_transitioning)) =
+            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
+                (
+                    s.settings.clone(),
+                    s.status.state == CoreState::Running,
+                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
+                )
+            })
+        else {
+            return;
+        };
+        let bridge_supported = matches!(
+            PlatformKind::current(),
+            PlatformKind::Windows | PlatformKind::Linux
+        );
+        let other_intake_active =
+            settings.system_proxy_enabled || (bridge_supported && settings.win_bridge_enabled);
+        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
+        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
+
+        if will_disconnect {
+            if let Err(e) = self.core.core_stop() {
+                self.toast(ToastTone::Error, e.to_string());
+                if let Ok(snap) = self.core.get_state() {
+                    self.publish_snapshot(snap);
+                }
+                return;
+            }
+            settings.tun_enabled = false;
+            match self
+                .core
+                .settings_update(&settings, Some(&["tunEnabled"]), None, false)
+            {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+            return;
+        }
+
+        let need_clear_wb = enabled && settings.win_bridge_enabled;
+        if will_auto_connect {
+            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
+            if settings.tun_enabled != enabled || need_clear_wb {
+                settings.tun_enabled = enabled;
+                let fields: &[&str] = if need_clear_wb {
+                    settings.win_bridge_enabled = false;
+                    &["tunEnabled", "winBridgeEnabled"]
+                } else {
+                    &["tunEnabled"]
+                };
+                match self
+                    .core
+                    .settings_update(&settings, Some(fields), None, false)
+                {
+                    Ok(snap) => {
+                        *self.latest_snapshot.lock().unwrap() = Some(snap);
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        self.toast(ToastTone::Error, e.to_string());
+                        if let Ok(snap) = self.core.get_state() {
+                            self.publish_snapshot(snap);
+                        }
+                        return;
+                    }
+                }
+            }
+            let res = self.core.core_start();
+            drop(guard);
+            match res {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+            return;
+        }
+
+        if settings.tun_enabled != enabled || need_clear_wb {
+            settings.tun_enabled = enabled;
+            let fields: &[&str] = if need_clear_wb {
+                settings.win_bridge_enabled = false;
+                &["tunEnabled", "winBridgeEnabled"]
+            } else {
+                &["tunEnabled"]
+            };
+            match self
+                .core
+                .settings_update(&settings, Some(fields), None, was_running)
+            {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_win_bridge_setting(
+        self: &Arc<Self>,
+        enabled: bool,
+        auto_connect: bool,
+        disconnect_if_last: bool,
+    ) {
+        let Some((mut settings, was_running, is_transitioning)) =
+            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
+                (
+                    s.settings.clone(),
+                    s.status.state == CoreState::Running,
+                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
+                )
+            })
+        else {
+            return;
+        };
+        let other_intake_active = settings.system_proxy_enabled || settings.tun_enabled;
+        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
+        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
+
+        if will_disconnect {
+            if let Err(e) = self.core.core_stop() {
+                self.toast(ToastTone::Error, e.to_string());
+                if let Ok(snap) = self.core.get_state() {
+                    self.publish_snapshot(snap);
+                }
+                return;
+            }
+            settings.win_bridge_enabled = false;
+            match self
+                .core
+                .settings_update(&settings, Some(&["winBridgeEnabled"]), None, false)
+            {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+            return;
+        }
+
+        let need_clear_tun = enabled && settings.tun_enabled;
+        if will_auto_connect {
+            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
+            if settings.win_bridge_enabled != enabled || need_clear_tun {
+                settings.win_bridge_enabled = enabled;
+                let fields: &[&str] = if need_clear_tun {
+                    settings.tun_enabled = false;
+                    &["winBridgeEnabled", "tunEnabled"]
+                } else {
+                    &["winBridgeEnabled"]
+                };
+                match self
+                    .core
+                    .settings_update(&settings, Some(fields), None, false)
+                {
+                    Ok(snap) => {
+                        *self.latest_snapshot.lock().unwrap() = Some(snap);
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        self.toast(ToastTone::Error, e.to_string());
+                        if let Ok(snap) = self.core.get_state() {
+                            self.publish_snapshot(snap);
+                        }
+                        return;
+                    }
+                }
+            }
+            let res = self.core.core_start();
+            drop(guard);
+            match res {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+            return;
+        }
+
+        if settings.win_bridge_enabled != enabled || need_clear_tun {
+            settings.win_bridge_enabled = enabled;
+            let fields: &[&str] = if need_clear_tun {
+                settings.tun_enabled = false;
+                &["winBridgeEnabled", "tunEnabled"]
+            } else {
+                &["winBridgeEnabled"]
+            };
+            match self
+                .core
+                .settings_update(&settings, Some(fields), None, was_running)
+            {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => {
+                    self.toast(ToastTone::Error, e.to_string());
+                    if let Ok(snap) = self.core.get_state() {
+                        self.publish_snapshot(snap);
+                    }
+                }
+            }
+        }
+    }
+
+    fn uses_core_managed_sys_proxy(&self) -> bool {
+        !cfg!(target_os = "windows") || self.isolated_run
+    }
+
+    fn expected_sys_proxy_target(snap: &StateSnapshot) -> Option<String> {
+        if snap.status.state != CoreState::Running
+            || !snap.settings.system_proxy_enabled
+            || snap.status.system_proxy_waiting.unwrap_or(false)
+        {
+            return None;
+        }
+        let port = if snap.status.mixed_port > 0 {
+            snap.status.mixed_port
+        } else {
+            snap.settings.mixed_port
+        };
+        if port == 0 {
+            return None;
+        }
+        Some(format!("127.0.0.1:{port}"))
+    }
+
+    fn report_sys_proxy_check(&self, check: SystemProxyCheck) {
+        self.tray.update_sys_proxy_check(check);
+        self.app_handle.update(move |st, _| {
+            st.sys_proxy_status = check;
+        });
+    }
+
+    /// Runs a serialized, single-in-flight read-only `--check-sysproxy` verification off the UI
+    /// thread whenever the OS system proxy watcher detects a change (or when core enters Running
+    /// in core-managed mode).
+    fn schedule_readonly_sys_proxy_check(self: &Arc<Self>) {
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .sys_proxy_check_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.sys_proxy_check_pending.store(true, Ordering::Release);
+            return;
+        }
+        let this = Arc::clone(self);
+        thread::spawn(move || {
+            loop {
+                this.sys_proxy_check_pending.store(false, Ordering::Release);
+                if this.shutdown_started.load(Ordering::Acquire) {
+                    break;
+                }
+                let expected = {
+                    let guard = this.latest_snapshot.lock().unwrap();
+                    guard.as_ref().and_then(Self::expected_sys_proxy_target)
+                };
+                if let Some(target) = expected {
+                    // On Windows production mode, wait briefly for our own UserSessionSysProxy
+                    // write queue to drain before reading back OS state.
+                    #[cfg(target_os = "windows")]
+                    if !this.isolated_run {
+                        let wait_start = Instant::now();
+                        while !this.sys_proxy.is_idle()
+                            && !this.shutdown_started.load(Ordering::Acquire)
+                            && wait_start.elapsed() < Duration::from_millis(1_500)
+                        {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        if !this.sys_proxy.is_idle()
+                            || this.shutdown_started.load(Ordering::Acquire)
+                        {
+                            // Still writing or shutting down; skip stale check.
+                            if !this.sys_proxy_check_pending.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+
+                    if let Some(check) =
+                        run_readonly_sys_proxy_check(&this.paths.core_binary_path, &target)
+                    {
+                        // Re-verify expected target after the subprocess finishes (TOCTOU guard)
+                        // so a concurrent stop/port switch never publishes a stale status.
+                        let still_matches = {
+                            let guard = this.latest_snapshot.lock().unwrap();
+                            guard
+                                .as_ref()
+                                .and_then(Self::expected_sys_proxy_target)
+                                .as_deref()
+                                == Some(target.as_str())
+                        };
+                        if still_matches && !this.shutdown_started.load(Ordering::Acquire) {
+                            #[cfg(target_os = "windows")]
+                            if !this.isolated_run {
+                                this.sys_proxy.note_external_check(&target, check);
+                            } else {
+                                this.report_sys_proxy_check(check);
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            this.report_sys_proxy_check(check);
+                        }
+                    }
+                } else if this.uses_core_managed_sys_proxy() {
+                    let should_clear = {
+                        let guard = this.latest_snapshot.lock().unwrap();
+                        guard.as_ref().is_some_and(|s| {
+                            !s.settings.system_proxy_enabled || s.status.state == CoreState::Stopped
+                        })
+                    };
+                    if should_clear {
+                        this.report_sys_proxy_check(SystemProxyCheck::Off);
+                    }
+                }
+
+                if !this.sys_proxy_check_pending.load(Ordering::Acquire)
+                    || this.shutdown_started.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            this.sys_proxy_check_inflight
+                .store(false, Ordering::Release);
+            // Close the race window if a new event set `pending` right before `inflight = false`.
+            if this.sys_proxy_check_pending.swap(false, Ordering::AcqRel)
+                && !this.shutdown_started.load(Ordering::Acquire)
+            {
+                this.schedule_readonly_sys_proxy_check();
+            }
+        });
+    }
+}
+
+fn build_platform_sys_proxy_watcher() -> Arc<dyn SystemProxyWatcher> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(Win32SystemProxyWatcher::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(hacbox_linux_runtime::LinuxSystemProxyWatcher::new())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Arc::new(hacbox_platform::NoopSystemProxyWatcher)
+    }
+}
+
+fn run_readonly_sys_proxy_check(
+    core_bin: &std::path::Path,
+    target: &str,
+) -> Option<SystemProxyCheck> {
+    if !core_bin.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(core_bin);
+    cmd.arg("--check-sysproxy")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = cmd.status().ok()?;
+    match status.code()? {
+        0 => Some(SystemProxyCheck::Active),
+        code if code == PROXY_CHANGED_EXIT_CODE => Some(SystemProxyCheck::External),
+        code if code == PROXY_NOT_APPLIED_EXIT_CODE => Some(SystemProxyCheck::Failed),
+        _ => None,
     }
 }
 

@@ -253,21 +253,7 @@ fn build_node_card(
     };
 
     // Row 1: optional selected dot + verbatim node name | `•••` popover button (1:1 Electron)
-    let mut title_left = row()
-        .key(format!("node-select-{pid}"))
-        .role("button")
-        .label(profile.name.clone())
-        .a11y_selected(selected)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .center_y()
-        .gap(6.0)
-        .on_press(move |st: &mut HacAppState| {
-            st.dispatch(AppCommand::SelectNode(pid));
-        });
+    let mut title_left = row().grow(1.0).shrink().min_w(0.0).center_y().gap(6.0);
 
     if selected {
         title_left = title_left.child(status_dot(t.primary, 6.0));
@@ -389,22 +375,43 @@ fn build_node_card(
         )
         .child(latency_btn);
 
-    let mut card = col()
-        .w(cell_w)
-        .h(cell_h)
+    // Full-card clickable interior (`node-select-{pid}` preserved under `virtual_grid` wrapper).
+    // Child `more_btn` (`•••`) and `latency_btn` declare their own `on_press` and stop propagation.
+    let mut card_hit = col()
+        .key(format!("node-select-{pid}"))
+        .role("button")
+        .label(profile.name.clone())
+        .a11y_selected(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h_full()
         .px(16.0)
         .py(12.0)
         .justify_between()
         .radius(t.radii.node)
         .continuous_corners()
-        .fill(fill)
-        .border(1.0, t.card_border)
+        .hover_fill(if selected { fill } else { t.hover })
+        .press_fill(if selected { fill } else { t.pressed })
+        .on_press(move |st: &mut HacAppState| {
+            st.close_popover();
+            st.dispatch(AppCommand::SelectNode(pid));
+        })
         .child(row_top);
 
     if let Some(detail) = detail_line {
-        card = card.child(detail);
+        card_hit = card_hit.child(detail);
     }
-    card = card.child(row_bottom);
+    card_hit = card_hit.child(row_bottom);
+
+    let mut card = el()
+        .w(cell_w)
+        .h(cell_h)
+        .radius(t.radii.node)
+        .continuous_corners()
+        .fill(fill)
+        .border(1.0, t.card_border)
+        .child(card_hit);
 
     if is_direct {
         card = card.opacity(0.68);

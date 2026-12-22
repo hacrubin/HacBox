@@ -222,8 +222,24 @@ pub enum AppCommand {
     },
     SetOutboundMode(String),
     ToggleSystemProxy,
+    SetSystemProxy {
+        enabled: bool,
+        auto_connect: bool,
+        disconnect_if_last: bool,
+    },
+    ReclaimSystemProxy,
     ToggleTun,
+    SetTun {
+        enabled: bool,
+        auto_connect: bool,
+        disconnect_if_last: bool,
+    },
     ToggleWinBridge,
+    SetWinBridge {
+        enabled: bool,
+        auto_connect: bool,
+        disconnect_if_last: bool,
+    },
     AuthorizeBridge {
         enable_after: bool,
     },

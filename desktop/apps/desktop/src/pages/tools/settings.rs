@@ -374,7 +374,7 @@ pub fn view_settings(
     theme: &HacTheme,
     s: &'static UiStrings,
     cx: &mut Cx<HacAppState>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
 ) -> El {
     let is_gpu = cx.renderer_kind().is_gpu();
     let vp_w = cx.window_width();
@@ -441,12 +441,14 @@ pub fn view_settings(
         },
     };
     let renderer_subtitle = match state.renderer_override {
-        Some(RendererOverride::Env(_)) => {
-            format!("{renderer_status} · {}", s.renderer_override_env)
-        }
-        Some(RendererOverride::Flag(_)) => {
-            format!("{renderer_status} · {}", s.renderer_override_cli)
-        }
+        Some(RendererOverride::Env(_)) => match s.locale {
+            ResolvedLocale::En => format!("{renderer_status} ({})", s.renderer_override_env),
+            _ => format!("{renderer_status}（{}）", s.renderer_override_env),
+        },
+        Some(RendererOverride::Flag(_)) => match s.locale {
+            ResolvedLocale::En => format!("{renderer_status} ({})", s.renderer_override_cli),
+            _ => format!("{renderer_status}（{}）", s.renderer_override_cli),
+        },
         None => renderer_status.to_string(),
     };
     let renderer_row = prism_setting_row_static(
@@ -1210,193 +1212,206 @@ pub fn view_settings(
     )];
 
     if clash_on {
-        ctrl_rows.push(prism_inset_subcard_rows(
-            theme,
-            vec![
-                prism_setting_row(
-                    theme,
-                    &PrismSettingRowSpec::new("settings-clash-addr-row", s.controller_address)
-                        .value_text(&clash_addr)
-                        .show_chevron(true),
-                    None,
-                    |st: &mut HacAppState| {
-                        let host = st
-                            .settings
-                            .external_controller
-                            .host
-                            .clone()
-                            .filter(|h| !h.trim().is_empty())
-                            .unwrap_or_else(|| "127.0.0.1".to_string());
-                        let port = if st.settings.external_controller.port > 0 {
-                            st.settings.external_controller.port
-                        } else {
-                            9090
-                        };
-                        st.open_controller_editor(ControllerEditorDraft {
-                            kind: ControllerEditorKind::ClashPort,
-                            host,
-                            port: port.to_string(),
-                            secret: st.settings.external_controller.secret.clone(),
-                            panel_url: st.settings.external_controller.panel_url.clone(),
-                            secret_revealed: false,
-                            error: None,
-                        });
-                    },
-                ),
-                prism_setting_row(
-                    theme,
-                    &PrismSettingRowSpec::new("settings-clash-secret-row", s.controller_secret)
-                        .value_text(clash_secret_mask)
-                        .show_chevron(true),
-                    None,
-                    |st: &mut HacAppState| {
-                        st.open_controller_editor(ControllerEditorDraft {
-                            kind: ControllerEditorKind::ClashSecret,
-                            host: st
+        ctrl_rows.push(
+            prism_inset_subcard_rows(
+                theme,
+                vec![
+                    prism_setting_row(
+                        theme,
+                        &PrismSettingRowSpec::new("settings-clash-addr-row", s.controller_address)
+                            .value_text(&clash_addr)
+                            .show_chevron(true),
+                        None,
+                        |st: &mut HacAppState| {
+                            let host = st
                                 .settings
                                 .external_controller
                                 .host
                                 .clone()
-                                .unwrap_or_else(|| "127.0.0.1".to_string()),
-                            port: st.settings.external_controller.port.to_string(),
-                            secret: st.settings.external_controller.secret.clone(),
-                            panel_url: st.settings.external_controller.panel_url.clone(),
-                            secret_revealed: false,
-                            error: None,
-                        });
-                    },
-                ),
-                prism_setting_row(
-                    theme,
-                    &PrismSettingRowSpec::new(
-                        "settings-clash-panel-row",
-                        s.settings_clash_panel_url,
-                    )
-                    .value_text(&clash_panel_summary)
-                    .show_chevron(true),
-                    None,
-                    |st: &mut HacAppState| {
-                        st.open_controller_editor(ControllerEditorDraft {
-                            kind: ControllerEditorKind::ClashPanel,
-                            host: st
-                                .settings
-                                .external_controller
-                                .host
-                                .clone()
-                                .unwrap_or_else(|| "127.0.0.1".to_string()),
-                            port: st.settings.external_controller.port.to_string(),
-                            secret: st.settings.external_controller.secret.clone(),
-                            panel_url: st.settings.external_controller.panel_url.clone(),
-                            secret_revealed: false,
-                            error: None,
-                        });
-                    },
-                ),
-            ],
-        ));
+                                .filter(|h| !h.trim().is_empty())
+                                .unwrap_or_else(|| "127.0.0.1".to_string());
+                            let port = if st.settings.external_controller.port > 0 {
+                                st.settings.external_controller.port
+                            } else {
+                                9090
+                            };
+                            st.open_controller_editor(ControllerEditorDraft {
+                                kind: ControllerEditorKind::ClashPort,
+                                host,
+                                port: port.to_string(),
+                                secret: st.settings.external_controller.secret.clone(),
+                                panel_url: st.settings.external_controller.panel_url.clone(),
+                                secret_revealed: false,
+                                error: None,
+                            });
+                        },
+                    ),
+                    prism_setting_row(
+                        theme,
+                        &PrismSettingRowSpec::new("settings-clash-secret-row", s.controller_secret)
+                            .value_text(clash_secret_mask)
+                            .show_chevron(true),
+                        None,
+                        |st: &mut HacAppState| {
+                            st.open_controller_editor(ControllerEditorDraft {
+                                kind: ControllerEditorKind::ClashSecret,
+                                host: st
+                                    .settings
+                                    .external_controller
+                                    .host
+                                    .clone()
+                                    .unwrap_or_else(|| "127.0.0.1".to_string()),
+                                port: st.settings.external_controller.port.to_string(),
+                                secret: st.settings.external_controller.secret.clone(),
+                                panel_url: st.settings.external_controller.panel_url.clone(),
+                                secret_revealed: false,
+                                error: None,
+                            });
+                        },
+                    ),
+                    prism_setting_row(
+                        theme,
+                        &PrismSettingRowSpec::new(
+                            "settings-clash-panel-row",
+                            s.settings_clash_panel_url,
+                        )
+                        .value_text(&clash_panel_summary)
+                        .show_chevron(true),
+                        None,
+                        |st: &mut HacAppState| {
+                            st.open_controller_editor(ControllerEditorDraft {
+                                kind: ControllerEditorKind::ClashPanel,
+                                host: st
+                                    .settings
+                                    .external_controller
+                                    .host
+                                    .clone()
+                                    .unwrap_or_else(|| "127.0.0.1".to_string()),
+                                port: st.settings.external_controller.port.to_string(),
+                                secret: st.settings.external_controller.secret.clone(),
+                                panel_url: st.settings.external_controller.panel_url.clone(),
+                                secret_revealed: false,
+                                error: None,
+                            });
+                        },
+                    ),
+                ],
+            )
+            .key("settings-clash-subcard"),
+        );
     }
 
-    ctrl_rows.push(hairline_divider_inset(
-        theme,
-        if clash_on { 18.0 } else { 52.0 },
-        18.0,
-    ));
+    ctrl_rows.push(
+        hairline_divider_inset(theme, if clash_on { 18.0 } else { 52.0 }, 18.0)
+            .key("settings-ctrl-divider"),
+    );
 
-    ctrl_rows.push(prism_switch_row_detached(
-        theme,
-        "settings-native-api-enable",
-        Some(HacGlyph::Code),
-        s.settings_singbox_api,
-        None,
-        native_on,
-        false,
-        native_on,
-        |st: &mut HacAppState| {
-            let next = !st.settings.external_controller.native.enabled;
-            st.settings.external_controller.native.enabled = next;
-            if next {
-                if st.settings.external_controller.native.port < 1024 {
-                    st.settings.external_controller.native.port = 9091;
+    ctrl_rows.push(
+        prism_switch_row_detached(
+            theme,
+            "settings-native-api-enable",
+            Some(HacGlyph::Code),
+            s.settings_singbox_api,
+            None,
+            native_on,
+            false,
+            native_on,
+            |st: &mut HacAppState| {
+                let next = !st.settings.external_controller.native.enabled;
+                st.settings.external_controller.native.enabled = next;
+                if next {
+                    if st.settings.external_controller.native.port < 1024 {
+                        st.settings.external_controller.native.port = 9091;
+                    }
+                    if st
+                        .settings
+                        .external_controller
+                        .native
+                        .secret
+                        .trim()
+                        .is_empty()
+                    {
+                        st.settings.external_controller.native.secret =
+                            generate_controller_secret_32();
+                    }
                 }
-                if st
-                    .settings
-                    .external_controller
-                    .native
-                    .secret
-                    .trim()
-                    .is_empty()
-                {
-                    st.settings.external_controller.native.secret = generate_controller_secret_32();
-                }
-            }
-            save_single_field(st, "externalController", true);
-        },
-    ));
+                save_single_field(st, "externalController", true);
+            },
+        )
+        .key("settings-native-api-row"),
+    );
 
     if native_on {
-        ctrl_rows.push(prism_inset_subcard_rows(
-            theme,
-            vec![
-                prism_setting_row(
-                    theme,
-                    &PrismSettingRowSpec::new("settings-native-port-row", s.controller_port)
-                        .value_text(&native_addr)
-                        .show_chevron(true),
-                    None,
-                    |st: &mut HacAppState| {
-                        let port = if st.settings.external_controller.native.port > 0 {
-                            st.settings.external_controller.native.port
-                        } else {
-                            9091
-                        };
-                        st.open_controller_editor(ControllerEditorDraft {
-                            kind: ControllerEditorKind::NativePort,
-                            host: "127.0.0.1".to_string(),
-                            port: port.to_string(),
-                            secret: st.settings.external_controller.native.secret.clone(),
-                            panel_url: String::new(),
-                            secret_revealed: false,
-                            error: None,
-                        });
-                    },
-                ),
-                prism_setting_row(
-                    theme,
-                    &PrismSettingRowSpec::new("settings-native-secret-row", s.controller_secret)
+        ctrl_rows.push(
+            prism_inset_subcard_rows(
+                theme,
+                vec![
+                    prism_setting_row(
+                        theme,
+                        &PrismSettingRowSpec::new("settings-native-port-row", s.controller_port)
+                            .value_text(&native_addr)
+                            .show_chevron(true),
+                        None,
+                        |st: &mut HacAppState| {
+                            let port = if st.settings.external_controller.native.port > 0 {
+                                st.settings.external_controller.native.port
+                            } else {
+                                9091
+                            };
+                            st.open_controller_editor(ControllerEditorDraft {
+                                kind: ControllerEditorKind::NativePort,
+                                host: "127.0.0.1".to_string(),
+                                port: port.to_string(),
+                                secret: st.settings.external_controller.native.secret.clone(),
+                                panel_url: String::new(),
+                                secret_revealed: false,
+                                error: None,
+                            });
+                        },
+                    ),
+                    prism_setting_row(
+                        theme,
+                        &PrismSettingRowSpec::new(
+                            "settings-native-secret-row",
+                            s.controller_secret,
+                        )
                         .value_text(native_secret_mask)
                         .show_chevron(true),
-                    None,
-                    |st: &mut HacAppState| {
-                        st.open_controller_editor(ControllerEditorDraft {
-                            kind: ControllerEditorKind::NativeSecret,
-                            host: "127.0.0.1".to_string(),
-                            port: st.settings.external_controller.native.port.to_string(),
-                            secret: st.settings.external_controller.native.secret.clone(),
-                            panel_url: String::new(),
-                            secret_revealed: false,
-                            error: None,
-                        });
-                    },
-                ),
-                prism_switch_row(
-                    theme,
-                    "settings-native-dashboard-toggle",
-                    None,
-                    s.settings_native_dashboard,
-                    None,
-                    state.settings.external_controller.native.dashboard,
-                    false,
-                    |st: &mut HacAppState| {
-                        st.settings.external_controller.native.dashboard =
-                            !st.settings.external_controller.native.dashboard;
-                        save_single_field(st, "externalController", true);
-                    },
-                ),
-            ],
-        ));
+                        None,
+                        |st: &mut HacAppState| {
+                            st.open_controller_editor(ControllerEditorDraft {
+                                kind: ControllerEditorKind::NativeSecret,
+                                host: "127.0.0.1".to_string(),
+                                port: st.settings.external_controller.native.port.to_string(),
+                                secret: st.settings.external_controller.native.secret.clone(),
+                                panel_url: String::new(),
+                                secret_revealed: false,
+                                error: None,
+                            });
+                        },
+                    ),
+                    prism_switch_row(
+                        theme,
+                        "settings-native-dashboard-toggle",
+                        None,
+                        s.settings_native_dashboard,
+                        None,
+                        state.settings.external_controller.native.dashboard,
+                        false,
+                        |st: &mut HacAppState| {
+                            st.settings.external_controller.native.dashboard =
+                                !st.settings.external_controller.native.dashboard;
+                            save_single_field(st, "externalController", true);
+                        },
+                    ),
+                ],
+            )
+            .key("settings-native-subcard"),
+        );
     }
 
     let controller_group = col()
+        .key("settings-sec-controller")
         .w_full()
         .child(prism_group_label(theme, s.controller_title))
         .child(prism_grouped_card(theme, false, ctrl_rows));
@@ -1438,6 +1453,7 @@ pub fn view_settings(
     };
 
     let dns_group = col()
+        .key("settings-sec-dns")
         .w_full()
         .child(prism_group_label(theme, dns_group_label))
         .child(prism_grouped_card(
@@ -1573,39 +1589,38 @@ pub fn view_settings(
             ],
         ));
 
-    let agent_group = super::agent::view_group(state, theme, s);
+    let agent_group = super::agent::view_group(state, theme, s, layer);
     let body = if two_col {
-        let mut left_col = col()
+        // Fixed 2-column assignment (1:1 Electron SettingsPage spatial stability):
+        // expanding Clash API, sing-box API, Auto-Lightweight, or AI Agent grows smoothly
+        // within its own column and NEVER teleports cards across columns.
+        let left_col = col()
+            .key("settings-col-left")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
             .gap(18.0)
             .child(appearance_group)
             .child(system_group)
-            .child(agent_group);
+            .child(data_backup_group)
+            .child(about_group);
 
-        let mut right_col = col()
+        let right_col = col()
+            .key("settings-col-right")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
             .gap(18.0)
             .child(core_group)
             .child(dns_group)
-            .child(controller_group);
-
-        // Balance columns as controller sections expand: when any controller
-        // panel is expanded, move Data & Backup left so both columns stay even.
-        if clash_on || native_on {
-            left_col = left_col.child(data_backup_group);
-        } else {
-            right_col = right_col.child(data_backup_group);
-        }
+            .child(controller_group)
+            .child(agent_group);
 
         row()
             .w_full()
             .gap(18.0)
             .items_start()
-            .child(left_col.child(about_group))
+            .child(left_col)
             .child(right_col)
     } else {
         col()

@@ -229,3 +229,30 @@ func SyncUserProxy(ctx context.Context, target string, bypass []string, clear bo
 	}
 	return nil
 }
+
+// CheckUserProxy performs a strictly read-only inspection of the active Windows
+// user-session proxy state against target (127.0.0.1:<port>). It never writes
+// registry keys, ownership records, or WinINet notifications.
+func CheckUserProxy(ctx context.Context, target string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	host, rawPort, err := net.SplitHostPort(target)
+	port, portErr := strconv.Atoi(rawPort)
+	if err != nil || host != "127.0.0.1" || portErr != nil || port < 1 || port > 65535 {
+		return errors.New("invalid local proxy target")
+	}
+	state, err := activeOwnDriver.readUser()
+	if err != nil {
+		return err
+	}
+	if state.matches(target) {
+		return nil
+	}
+	if state.changedOwner(target) {
+		return ErrProxyChanged
+	}
+	return errProxyNotApplied
+}

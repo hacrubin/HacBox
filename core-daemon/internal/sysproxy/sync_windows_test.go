@@ -3,6 +3,7 @@
 package sysproxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -67,5 +68,49 @@ func TestClearPreservesAutomaticProxySettings(t *testing.T) {
 		if _, ok := lan.withoutProxy(target); ok {
 			t.Fatal("rewrote an already disabled manual proxy")
 		}
+	}
+}
+
+func TestCheckUserProxyDetectsActiveExternalAndDisabled(t *testing.T) {
+	const target = "127.0.0.1:2080"
+	const other = "127.0.0.1:7897"
+
+	orig := activeOwnDriver
+	t.Cleanup(func() { activeOwnDriver = orig })
+
+	var state userProxyState
+	writes := 0
+	activeOwnDriver = ownershipDriver{
+		readUser: func() (userProxyState, error) {
+			return state, nil
+		},
+		applyWinINet: func(uintptr, string, string) error {
+			writes++
+			return nil
+		},
+	}
+
+	state = userProxyState{enabled: true, server: target, current: target}
+	if err := CheckUserProxy(context.Background(), target); err != nil {
+		t.Fatalf("expected Active (nil), got %v", err)
+	}
+
+	state = userProxyState{enabled: true, server: other, current: other}
+	if err := CheckUserProxy(context.Background(), target); !errors.Is(err, ErrProxyChanged) {
+		t.Fatalf("expected ErrProxyChanged on external takeover, got %v", err)
+	}
+
+	state = userProxyState{pac: true, server: target, current: target}
+	if err := CheckUserProxy(context.Background(), target); !errors.Is(err, ErrProxyChanged) {
+		t.Fatalf("expected ErrProxyChanged on PAC takeover, got %v", err)
+	}
+
+	state = userProxyState{enabled: false, server: target, current: ""}
+	if err := CheckUserProxy(context.Background(), target); !errors.Is(err, errProxyNotApplied) {
+		t.Fatalf("expected errProxyNotApplied when disabled externally, got %v", err)
+	}
+
+	if writes != 0 {
+		t.Fatalf("CheckUserProxy must be strictly read-only, saw %d writes", writes)
 	}
 }

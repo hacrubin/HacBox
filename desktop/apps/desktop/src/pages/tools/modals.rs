@@ -111,6 +111,9 @@ pub fn view_active_modal(
         ActiveModal::AgentAudit(audit) => {
             super::agent::view_audit(audit, theme, s, &mut modal_layer)
         }
+        ActiveModal::AgentHelp => {
+            super::agent::view_help(theme, s, &mut modal_layer);
+        }
         ActiveModal::QrImport(draft) => {
             proxies_modals::view_qr_import_modal(state, draft, theme, s, &mut modal_layer);
         }
@@ -202,6 +205,9 @@ pub fn view_active_modal(
                 s,
                 &mut modal_layer,
             );
+        }
+        ActiveModal::PrivilegePrompt { for_winbridge } => {
+            view_privilege_prompt_modal(state, *for_winbridge, theme, s, &mut modal_layer);
         }
         ActiveModal::CloudSyncEditor(kind) => {
             settings_tools_modals::view_cloud_sync_editor_modal(
@@ -1198,6 +1204,93 @@ fn view_mode_guide_modal(
         vec![mode_cards, tip_box, footer_row],
         vec![],
         |st: &mut HacAppState| st.close_modal(),
+        layer,
+    );
+}
+
+fn view_privilege_prompt_modal(
+    state: &HacAppState,
+    for_winbridge: bool,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let is_linux = state.platform == PlatformKind::Linux;
+    let desc = if is_linux {
+        if for_winbridge {
+            if state.privilege.service_installed {
+                s.bridge_update_linux
+            } else {
+                s.priv_prompt_linux_bridge
+            }
+        } else {
+            s.priv_prompt_linux_tun
+        }
+    } else if state.privilege.service_installed {
+        s.priv_mismatch_win
+    } else if for_winbridge {
+        s.priv_prompt_win_bridge
+    } else {
+        s.priv_prompt_win_tun
+    };
+
+    let cta_label = if is_linux {
+        if for_winbridge && state.privilege.service_installed {
+            s.bridge_reinstall_linux
+        } else {
+            s.priv_install_linux
+        }
+    } else if state.privilege.service_installed {
+        s.priv_update_win
+    } else {
+        s.priv_install_win
+    };
+
+    let body = vec![
+        text(desc)
+            .font(theme.ty.body)
+            .color(theme.tokens.text_muted)
+            .wrap()
+            .w_full(),
+    ];
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "modal-priv-cancel",
+            s.cancel,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+        prism_pill_button(
+            theme,
+            "modal-priv-install",
+            cta_label,
+            Some(HacGlyph::Key),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            false,
+            move |st: &mut HacAppState| {
+                st.close_modal();
+                if st.platform == PlatformKind::Linux && for_winbridge {
+                    st.dispatch(AppCommand::AuthorizeBridge { enable_after: true });
+                } else {
+                    st.dispatch(AppCommand::InstallService);
+                }
+            },
+        ),
+    ];
+    prism_modal_sheet(
+        theme,
+        "modal-privilege-prompt",
+        s.priv_prompt_title,
+        None,
+        430.0,
+        None,
+        body,
+        footer,
         layer,
     );
 }

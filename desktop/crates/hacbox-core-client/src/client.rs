@@ -1188,6 +1188,10 @@ impl CoreClient {
         self.call_state_snapshot(rpc_method::CORE_RELOAD, json!({}), None)
     }
 
+    pub fn core_reclaim_system_proxy(self: &Arc<Self>) -> CoreResult<StateSnapshot> {
+        self.call_state_snapshot(rpc_method::CORE_RECLAIM_SYSTEM_PROXY, json!({}), None)
+    }
+
     pub fn core_reset_network(self: &Arc<Self>) -> CoreResult<Value> {
         self.call_raw(rpc_method::CORE_RESET_NETWORK, json!({}), None)
     }

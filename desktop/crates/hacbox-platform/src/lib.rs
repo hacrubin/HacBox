@@ -15,9 +15,9 @@ pub use data_dir::{
 };
 pub use target::{CpuArch, DesktopTarget, PlatformKind, classify_desktop_asset_key};
 pub use traits::{
-    AppPaths, AutostartHost, PlatformError, PlatformResult, PlatformServices, PrivilegeUiHost,
-    SessionEndHost, SystemProxyCheckState, SystemProxyHost, UpdateApplier, UpdateApplyOutcome,
-    UpdateApplyRequest,
+    AppPaths, AutostartHost, NoopSystemProxyWatcher, PlatformError, PlatformResult,
+    PlatformServices, PrivilegeUiHost, SessionEndHost, SystemProxyCheckState, SystemProxyHost,
+    SystemProxyWatcher, UpdateApplier, UpdateApplyOutcome, UpdateApplyRequest,
 };
 pub use version::{AppVersion, VersionParseError, compare_semver, is_prerelease_tag};
 

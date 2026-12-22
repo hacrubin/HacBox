@@ -142,3 +142,31 @@ func SyncUserProxy(ctx context.Context, target string, bypass []string, clear bo
 	}
 	return nil
 }
+
+// CheckUserProxy performs a strictly read-only check of the active Linux desktop
+// proxy configuration against target (127.0.0.1:<port>). It never mutates DE
+// settings or ownership records.
+func CheckUserProxy(ctx context.Context, target string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	host, rawPort, err := net.SplitHostPort(target)
+	port, portErr := strconv.Atoi(rawPort)
+	if err != nil || host != "127.0.0.1" || portErr != nil || port < 1 || port > 65535 {
+		return errors.New("invalid local proxy target")
+	}
+	state, err := activeOwnDriver.readState(ctx)
+	if err != nil {
+		return err
+	}
+	if state.matches(target, nil) {
+		return nil
+	}
+	if state.changedOwner(target) {
+		return ErrProxyChanged
+	}
+	return errProxyNotApplied
+}

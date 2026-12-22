@@ -61,6 +61,29 @@ pub trait SystemProxyHost: Send + Sync {
     fn clear_sync(&self);
 }
 
+/// Event-driven OS system proxy change watcher.
+///
+/// Implementations must be strictly read-only and zero-CPU while idle (e.g.
+/// Win32 `RegNotifyChangeKeyValue`, Linux `gsettings monitor` / `inotify` on
+/// `kioslaverc`, macOS `SCDynamicStore`). Rapid bursts of OS writes should be
+/// coalesced before invoking `on_change`.
+pub trait SystemProxyWatcher: Send + Sync {
+    fn start(&self, on_change: Arc<dyn Fn() + Send + Sync>) -> PlatformResult<()>;
+    fn stop(&self);
+}
+
+/// No-op [`SystemProxyWatcher`] fallback for platforms without an active watcher backend.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSystemProxyWatcher;
+
+impl SystemProxyWatcher for NoopSystemProxyWatcher {
+    fn start(&self, _on_change: Arc<dyn Fn() + Send + Sync>) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn stop(&self) {}
+}
+
 /// OS shutdown / logoff session-end watcher (e.g. Win32 `WM_QUERYENDSESSION`/`WM_ENDSESSION`).
 pub trait SessionEndHost: Send + Sync {
     /// Starts watching OS session termination. Must NOT perform destructive cleanup

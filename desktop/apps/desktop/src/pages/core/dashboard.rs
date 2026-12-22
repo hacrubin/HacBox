@@ -175,13 +175,9 @@ fn effective_mixed_port(state: &HacAppState) -> u16 {
 }
 
 fn reclaim_system_proxy(st: &mut HacAppState) {
-    let mut next = st.settings.clone();
-    next.system_proxy_enabled = true;
-    st.dispatch(AppCommand::SaveSettings {
-        settings: Box::new(next),
-        fields: vec!["systemProxyEnabled".to_string()],
-        reload_if_running: true,
-    });
+    st.settings.system_proxy_enabled = true;
+    st.sys_proxy_status = SystemProxyCheck::Checking;
+    st.dispatch(AppCommand::ReclaimSystemProxy);
 }
 
 fn outbound_mode_index(mode: &str) -> usize {
@@ -215,6 +211,18 @@ fn is_transitioning(state: &HacAppState) -> bool {
     )
 }
 
+fn trigger_toggle_connect(st: &mut HacAppState) {
+    if is_transitioning(st) {
+        return;
+    }
+    st.status.state = if st.is_running() {
+        CoreState::Stopping
+    } else {
+        CoreState::Starting
+    };
+    st.dispatch(AppCommand::ToggleConnect);
+}
+
 /// Only surfaces genuine error / degraded states in borderless Prism notice cards
 /// (matches Electron `DashboardPage.tsx` & Android `DashboardScreen.kt`: zero privilege or
 /// update-available clutter boxes above Dashboard!).
@@ -222,61 +230,74 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
     let mut notices = Vec::new();
 
     if let Some(err) = state.core_error.as_deref().filter(|m| !m.trim().is_empty()) {
-        notices.push(inline_alert_banner(
-            theme,
-            AlertTone::Danger,
-            Some("Core"),
-            err.to_string(),
-            Some(prism_pill_button(
+        notices.push(
+            inline_alert_banner(
                 theme,
-                "dash-reconnect-core",
-                s.refresh,
-                Some(HacGlyph::Sync),
-                PrismButtonVariant::Danger,
-                PrismButtonSize::Sm,
-                false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::ReconnectCore),
-            )),
-        ));
+                AlertTone::Danger,
+                Some("Core"),
+                err.to_string(),
+                Some(prism_pill_button(
+                    theme,
+                    "dash-reconnect-core",
+                    s.refresh,
+                    Some(HacGlyph::Sync),
+                    PrismButtonVariant::Danger,
+                    PrismButtonSize::Sm,
+                    false,
+                    |st: &mut HacAppState| st.dispatch(AppCommand::ReconnectCore),
+                )),
+            )
+            .key("dash-notice-core-error"),
+        );
     }
 
     // System proxy external takeover notice with one-click reclaim (keeps `dash-reclaim-sysproxy` key)
-    if state.sys_proxy_status == SystemProxyCheck::External {
-        notices.push(inline_alert_banner(
-            theme,
-            AlertTone::Warning,
-            Some(s.system_proxy),
-            s.proxy_external_tag,
-            Some(prism_pill_button(
-                theme,
-                "dash-reclaim-sysproxy",
-                s.refresh,
-                Some(HacGlyph::Sync),
-                PrismButtonVariant::Primary,
-                PrismButtonSize::Sm,
-                false,
-                reclaim_system_proxy,
-            )),
-        ));
-    } else if state.sys_proxy_status == SystemProxyCheck::Failed
+    if state.is_running()
         && state.settings.system_proxy_enabled
+        && state.sys_proxy_status == SystemProxyCheck::External
     {
-        notices.push(inline_alert_banner(
-            theme,
-            AlertTone::Danger,
-            Some(s.system_proxy),
-            s.proxy_failed_tag,
-            Some(prism_pill_button(
+        notices.push(
+            inline_alert_banner(
                 theme,
-                "dash-retry-sysproxy",
-                s.refresh,
-                Some(HacGlyph::Sync),
-                PrismButtonVariant::Danger,
-                PrismButtonSize::Sm,
-                false,
-                reclaim_system_proxy,
-            )),
-        ));
+                AlertTone::Warning,
+                Some(s.system_proxy),
+                s.proxy_external_tag,
+                Some(prism_pill_button(
+                    theme,
+                    "dash-reclaim-sysproxy",
+                    s.sysproxy_reclaim_btn,
+                    Some(HacGlyph::Sync),
+                    PrismButtonVariant::Primary,
+                    PrismButtonSize::Sm,
+                    false,
+                    reclaim_system_proxy,
+                )),
+            )
+            .key("dash-notice-sysproxy-external"),
+        );
+    } else if state.is_running()
+        && state.settings.system_proxy_enabled
+        && state.sys_proxy_status == SystemProxyCheck::Failed
+    {
+        notices.push(
+            inline_alert_banner(
+                theme,
+                AlertTone::Danger,
+                Some(s.system_proxy),
+                s.proxy_failed_tag,
+                Some(prism_pill_button(
+                    theme,
+                    "dash-retry-sysproxy",
+                    s.sysproxy_reclaim_btn,
+                    Some(HacGlyph::Sync),
+                    PrismButtonVariant::Danger,
+                    PrismButtonSize::Sm,
+                    false,
+                    reclaim_system_proxy,
+                )),
+            )
+            .key("dash-notice-sysproxy-failed"),
+        );
     }
 
     // Keep recovery visible on every supported backend.
@@ -284,44 +305,50 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
         let wb = resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings));
         match wb {
             WinBridgeState::WaitingNetwork => {
-                notices.push(inline_alert_banner(
-                    theme,
-                    AlertTone::Warning,
-                    Some(s.win_bridge_mode),
-                    state
-                        .status
-                        .win_bridge_message
-                        .as_deref()
-                        .filter(|m| !m.trim().is_empty())
-                        .unwrap_or(s.win_bridge_waiting_hint),
-                    None,
-                ));
+                notices.push(
+                    inline_alert_banner(
+                        theme,
+                        AlertTone::Warning,
+                        Some(s.win_bridge_mode),
+                        state
+                            .status
+                            .win_bridge_message
+                            .as_deref()
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or(s.win_bridge_waiting_hint),
+                        None,
+                    )
+                    .key("dash-notice-wb-waiting"),
+                );
             }
             WinBridgeState::Failed => {
-                notices.push(inline_alert_banner(
-                    theme,
-                    AlertTone::Danger,
-                    Some(s.win_bridge_mode),
-                    state
-                        .status
-                        .win_bridge_message
-                        .as_deref()
-                        .filter(|m| !m.trim().is_empty())
-                        .unwrap_or(s.win_bridge_failed_hint),
-                    Some(prism_pill_button(
+                notices.push(
+                    inline_alert_banner(
                         theme,
-                        "dash-open-winbridge",
-                        s.nav_win_bridge,
-                        Some(HacGlyph::Bolt),
-                        PrismButtonVariant::Secondary,
-                        PrismButtonSize::Sm,
-                        false,
-                        |st: &mut HacAppState| {
-                            st.app_proxy_scope = "win_bridge".to_string();
-                            st.open_standalone_subpage(NavPage::WinBridge);
-                        },
-                    )),
-                ));
+                        AlertTone::Danger,
+                        Some(s.win_bridge_mode),
+                        state
+                            .status
+                            .win_bridge_message
+                            .as_deref()
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or(s.win_bridge_failed_hint),
+                        Some(prism_pill_button(
+                            theme,
+                            "dash-open-winbridge",
+                            s.nav_win_bridge,
+                            Some(HacGlyph::Bolt),
+                            PrismButtonVariant::Secondary,
+                            PrismButtonSize::Sm,
+                            false,
+                            |st: &mut HacAppState| {
+                                st.app_proxy_scope = "win_bridge".to_string();
+                                st.open_standalone_subpage(NavPage::WinBridge);
+                            },
+                        )),
+                    )
+                    .key("dash-notice-wb-failed"),
+                );
             }
             _ => {}
         }
@@ -334,13 +361,10 @@ fn build_notices(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -
             .as_deref()
             .filter(|m| !m.trim().is_empty())
             .unwrap_or(s.linux_tray_unavailable_hint);
-        notices.push(inline_alert_banner(
-            theme,
-            AlertTone::Info,
-            None,
-            guidance,
-            None,
-        ));
+        notices.push(
+            inline_alert_banner(theme, AlertTone::Info, None, guidance, None)
+                .key("dash-notice-linux-tray"),
+        );
     }
 
     notices
@@ -396,9 +420,13 @@ fn landmark_connect_pill(
         .radius(t.radii.pill)
         .fill(bg)
         .border(1.0, border)
-        .child(hac_icon(glyph, 12.0, icon_color, true))
+        .child(
+            el().key(format!("{key}-icon"))
+                .child(hac_icon(glyph, 12.0, icon_color, true)),
+        )
         .child(
             text(label)
+                .key(format!("{key}-label"))
                 .font(theme.ty.body_medium)
                 .color(fg)
                 .single_line(),
@@ -409,7 +437,7 @@ fn landmark_connect_pill(
     }
 
     if busy {
-        btn.disabled(true).opacity(0.65)
+        btn.disabled(true).opacity(0.84)
     } else {
         let interactive = btn.focusable(true).cursor(Cursor::Pointer);
         let interactive = if running {
@@ -417,7 +445,7 @@ fn landmark_connect_pill(
         } else {
             interactive.hover_brightness(0.92)
         };
-        interactive.on_press(|st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect))
+        interactive.on_press(trigger_toggle_connect)
     }
 }
 
@@ -583,7 +611,11 @@ fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static 
         (!info.is_direct).then_some(t.primary),
     );
 
-    let mut sub_tags = row().center_y().flex_wrap().gap(6.0);
+    let mut sub_tags = row()
+        .key("dash-classic-egress-tags")
+        .center_y()
+        .flex_wrap()
+        .gap(6.0);
     let mut has_sub_tags = false;
     if let Some(type_lbl) = ip_type_label(info, s.locale) {
         sub_tags = sub_tags.child(tiny_tag_pill(theme, type_lbl, None));
@@ -654,7 +686,10 @@ fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static 
         }
     };
 
-    let mut zone = col().w_full().gap(10.0).child(top_row);
+    let mut zone = col()
+        .w_full()
+        .gap(10.0)
+        .child(top_row.key("dash-classic-egress-top"));
     if !org_summary.is_empty() {
         let expand_glyph = if state.dashboard_egress_expanded {
             HacGlyph::ArrowUp
@@ -1040,13 +1075,22 @@ fn intake_control_row<M1, M2>(
     on_toggle: impl rune::IntoPressHandler<M2>,
 ) -> El {
     let t = &theme.tokens;
-    let active_tint = checked && !disabled;
+    let degraded_accent = if checked && !disabled {
+        badge.as_ref().and_then(|(_, tone)| {
+            matches!(tone, StatusTone::Warning | StatusTone::Danger)
+                .then(|| tone.accent_color(theme))
+        })
+    } else {
+        None
+    };
+    let active_tint = checked && !disabled && degraded_accent.is_none();
 
     // 1:1 Electron IntakeSwitchTile & DesktopIntakeControlRow:
     // - Classic standalone cards: pure neutral `t.card` + `t.card_border` + dark `t.text`
     //   (NEVER blue fill, NEVER blue border, NEVER blue title — ONLY icon well + Switch accent!)
     // - Embedded rows (Landmark/Focus/Compact): borderless `t.block` OFF / ultra-soft
-    //   borderless `over(primary 6%, card)` ON, dark `t.text`, ZERO colored border.
+    //   borderless `over(primary 6%, card)` ON (or neutral `t.block` + warning/danger icon well
+    //   when degraded, e.g. system proxy externally overridden).
     let row_bg = if standalone_card {
         t.card
     } else if active_tint {
@@ -1054,17 +1098,27 @@ fn intake_control_row<M1, M2>(
     } else {
         t.block
     };
-    let well_bg = if active_tint {
+    let well_bg = if let Some(accent) = degraded_accent {
+        accent.alpha(0.14)
+    } else if active_tint {
         t.primary.alpha(0.13)
     } else if standalone_card {
         t.block
     } else {
         t.card
     };
+    let icon_color = if let Some(accent) = degraded_accent {
+        accent
+    } else if active_tint {
+        t.primary
+    } else {
+        t.text_muted
+    };
     let well_sz = if standalone_card { 32.0 } else { 28.0 };
     let well_rad = if standalone_card { 10.0 } else { 9.0 };
 
     let icon_well = el()
+        .key(format!("{switch_key}-icon"))
         .size(well_sz, well_sz)
         .radius(well_rad)
         .continuous_corners()
@@ -1073,12 +1127,13 @@ fn intake_control_row<M1, M2>(
         .child(hac_icon(
             glyph,
             if standalone_card { 16.0 } else { 15.0 },
-            if active_tint { t.primary } else { t.text_muted },
-            active_tint,
+            icon_color,
+            active_tint || degraded_accent.is_some(),
         ))
         .a11y_hidden();
 
     let mut label_row = row()
+        .key(format!("{switch_key}-title-row"))
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -1086,6 +1141,7 @@ fn intake_control_row<M1, M2>(
         .gap(7.0)
         .child(
             text(title)
+                .key(format!("{switch_key}-title"))
                 .font(if standalone_card || active_tint {
                     theme.ty.body_medium
                 } else {
@@ -1095,11 +1151,14 @@ fn intake_control_row<M1, M2>(
                 .truncate(),
         );
     if let Some((tag, tone)) = badge {
-        label_row = label_row.child(tiny_tag_pill(
-            theme,
-            tag,
-            (!matches!(tone, StatusTone::Neutral)).then(|| tone.accent_color(theme)),
-        ));
+        label_row = label_row.child(
+            tiny_tag_pill(
+                theme,
+                tag,
+                (!matches!(tone, StatusTone::Neutral)).then(|| tone.accent_color(theme)),
+            )
+            .key(format!("{switch_key}-badge")),
+        );
     }
 
     let leading = if let Some(handler) = on_label_click {
@@ -1120,6 +1179,7 @@ fn intake_control_row<M1, M2>(
             .child(hac_icon(HacGlyph::ChevronRight, 13.0, t.text_faint, false))
     } else {
         row()
+            .key(format!("{switch_key}-label"))
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -1130,6 +1190,7 @@ fn intake_control_row<M1, M2>(
     };
 
     let mut container = row()
+        .key(format!("{switch_key}-row"))
         .w_full()
         .px(if standalone_card { 15.0 } else { 12.0 })
         .py(if standalone_card { 11.0 } else { 9.0 })
@@ -1167,27 +1228,47 @@ fn build_intake_rows_styled(
     s: &'static UiStrings,
     standalone_cards: bool,
 ) -> Vec<El> {
-    let sys_badge_state = if state.status.system_proxy_waiting.unwrap_or(false) {
-        ProxyHealthBadge::WaitingNetwork
-    } else {
-        match state.sys_proxy_status {
-            SystemProxyCheck::Checking => ProxyHealthBadge::Checking,
-            SystemProxyCheck::External => ProxyHealthBadge::ExternalTakeover,
-            SystemProxyCheck::Failed => ProxyHealthBadge::Failed,
-            SystemProxyCheck::Active | SystemProxyCheck::Off => ProxyHealthBadge::Ok,
-        }
-    };
-    let sys_badge = s.system_proxy_badge(sys_badge_state).map(|label| {
-        let tone = match sys_badge_state {
-            ProxyHealthBadge::ExternalTakeover | ProxyHealthBadge::WaitingNetwork => {
-                StatusTone::Warning
+    let is_running = state.status.state == CoreState::Running;
+    let is_stopped = state.status.state == CoreState::Stopped;
+
+    // Unified mental model & zero-flicker transitions:
+    // - While stopped (`is_stopped`): all 3 switches render OFF (gray, zero blue fill),
+    //   remembered presets show a quiet neutral `待机 / Standby` tag, and toggling any switch
+    //   optimistically enters `Starting` and auto-connects the core in one clean glide.
+    // - While running or transitioning (`!is_stopped`): switches stay crisp (never grayed-out
+    //   by `disabled = is_busy`) and mirror live/target intake state without bouncing during
+    //   hot-reloads; turning OFF the last active intake switch cleanly disconnects the core.
+    let sys_armed = is_stopped && state.settings.system_proxy_enabled;
+    let sys_checked = !is_stopped && state.settings.system_proxy_enabled;
+    let sys_badge = if is_running && state.settings.system_proxy_enabled {
+        let sys_badge_state = if state.status.system_proxy_waiting.unwrap_or(false) {
+            ProxyHealthBadge::WaitingNetwork
+        } else {
+            match state.sys_proxy_status {
+                SystemProxyCheck::External => ProxyHealthBadge::ExternalTakeover,
+                SystemProxyCheck::Failed => ProxyHealthBadge::Failed,
+                // Suppress transient Checking probes so enabling System Proxy never flashes a badge.
+                SystemProxyCheck::Checking | SystemProxyCheck::Active | SystemProxyCheck::Off => {
+                    ProxyHealthBadge::Ok
+                }
             }
-            ProxyHealthBadge::Failed => StatusTone::Danger,
-            ProxyHealthBadge::Checking => StatusTone::Info,
-            ProxyHealthBadge::Ok => StatusTone::Neutral,
         };
-        (label.to_string(), tone)
-    });
+        s.system_proxy_badge(sys_badge_state).map(|label| {
+            let tone = match sys_badge_state {
+                ProxyHealthBadge::ExternalTakeover | ProxyHealthBadge::WaitingNetwork => {
+                    StatusTone::Warning
+                }
+                ProxyHealthBadge::Failed => StatusTone::Danger,
+                ProxyHealthBadge::Checking => StatusTone::Info,
+                ProxyHealthBadge::Ok => StatusTone::Neutral,
+            };
+            (label.to_string(), tone)
+        })
+    } else if sys_armed {
+        Some((s.win_bridge_standby_tag.to_string(), StatusTone::Neutral))
+    } else {
+        None
+    };
 
     let mut rows = vec![intake_control_row(
         theme,
@@ -1195,13 +1276,40 @@ fn build_intake_rows_styled(
         HacGlyph::LocalProxy,
         s.system_proxy,
         sys_badge,
-        state.settings.system_proxy_enabled,
+        sys_checked,
         false,
         standalone_cards,
         None::<fn(&mut HacAppState)>,
         |st: &mut HacAppState| {
-            st.settings.system_proxy_enabled = !st.settings.system_proxy_enabled;
-            st.dispatch(AppCommand::ToggleSystemProxy);
+            if is_transitioning(st) {
+                return;
+            }
+            let running = st.status.state == CoreState::Running;
+            if running && st.settings.system_proxy_enabled {
+                let will_disconnect = !st.settings.tun_enabled
+                    && !(st.bridge_supported() && st.settings.win_bridge_enabled);
+                st.settings.system_proxy_enabled = false;
+                st.sys_proxy_status = SystemProxyCheck::Off;
+                if will_disconnect {
+                    st.status.state = CoreState::Stopping;
+                }
+                st.dispatch(AppCommand::SetSystemProxy {
+                    enabled: false,
+                    auto_connect: false,
+                    disconnect_if_last: true,
+                });
+            } else {
+                st.settings.system_proxy_enabled = true;
+                st.sys_proxy_status = SystemProxyCheck::Off;
+                if !running {
+                    st.status.state = CoreState::Starting;
+                }
+                st.dispatch(AppCommand::SetSystemProxy {
+                    enabled: true,
+                    auto_connect: !running,
+                    disconnect_if_last: false,
+                });
+            }
         },
     )];
 
@@ -1214,30 +1322,65 @@ fn build_intake_rows_styled(
             .filter(|e| e.enabled)
             .count()
             + state.settings.win_bridge_bundles.len();
-        let wb_badge = match wb_state {
-            WinBridgeState::WaitingNetwork => {
-                Some((s.win_bridge_waiting_tag.to_string(), StatusTone::Warning))
+        let wb_armed = is_stopped && state.settings.win_bridge_enabled;
+        let wb_checked = !is_stopped && state.settings.win_bridge_enabled;
+        let wb_badge = if is_running {
+            match wb_state {
+                WinBridgeState::WaitingNetwork => {
+                    Some((s.win_bridge_waiting_tag.to_string(), StatusTone::Warning))
+                }
+                WinBridgeState::Recovering => {
+                    Some((s.win_bridge_recovering_tag.to_string(), StatusTone::Info))
+                }
+                WinBridgeState::Failed => {
+                    Some((s.win_bridge_failed_tag.to_string(), StatusTone::Danger))
+                }
+                WinBridgeState::Standby => {
+                    Some((s.win_bridge_standby_tag.to_string(), StatusTone::Neutral))
+                }
+                _ if state.win_bridge_needs_auth() => {
+                    Some((s.tun_need_auth_tag.to_string(), StatusTone::Warning))
+                }
+                _ if !state.privilege.win_bridge_available => {
+                    Some((s.win_bridge_missing_tag.to_string(), StatusTone::Warning))
+                }
+                _ if wb_app_count > 0 => {
+                    let tag = match s.locale {
+                        ResolvedLocale::En => format!("Proxy {wb_app_count}"),
+                        _ => format!("代理 {wb_app_count}"),
+                    };
+                    Some((
+                        tag,
+                        if wb_checked {
+                            StatusTone::Accent
+                        } else {
+                            StatusTone::Neutral
+                        },
+                    ))
+                }
+                _ => None,
             }
-            WinBridgeState::Recovering => {
-                Some((s.win_bridge_recovering_tag.to_string(), StatusTone::Info))
-            }
-            WinBridgeState::Failed => {
-                Some((s.win_bridge_failed_tag.to_string(), StatusTone::Danger))
-            }
-            _ if state.bridge_needs_service() => {
-                Some((s.tun_need_auth_tag.to_string(), StatusTone::Warning))
-            }
-            _ if !state.privilege.win_bridge_available => {
-                Some((s.win_bridge_missing_tag.to_string(), StatusTone::Warning))
-            }
-            _ if wb_app_count > 0 => {
-                let tag = match s.locale {
-                    ResolvedLocale::En => format!("Proxy {wb_app_count}"),
-                    _ => format!("代理 {wb_app_count}"),
-                };
-                Some((tag, StatusTone::Accent))
-            }
-            _ => None,
+        } else if state.win_bridge_needs_auth() {
+            Some((s.tun_need_auth_tag.to_string(), StatusTone::Warning))
+        } else if !state.privilege.win_bridge_available {
+            Some((s.win_bridge_missing_tag.to_string(), StatusTone::Warning))
+        } else if wb_armed {
+            Some((s.win_bridge_standby_tag.to_string(), StatusTone::Neutral))
+        } else if wb_app_count > 0 {
+            let tag = match s.locale {
+                ResolvedLocale::En => format!("Proxy {wb_app_count}"),
+                _ => format!("代理 {wb_app_count}"),
+            };
+            Some((
+                tag,
+                if wb_checked {
+                    StatusTone::Accent
+                } else {
+                    StatusTone::Neutral
+                },
+            ))
+        } else {
+            None
         };
         rows.push(intake_control_row(
             theme,
@@ -1245,28 +1388,57 @@ fn build_intake_rows_styled(
             HacGlyph::Apps,
             s.win_bridge_mode,
             wb_badge,
-            state.settings.win_bridge_enabled,
-            state.settings.tun_enabled,
+            wb_checked,
+            false,
             standalone_cards,
             Some(|st: &mut HacAppState| {
                 st.app_proxy_scope = "win_bridge".to_string();
                 st.open_standalone_subpage(NavPage::WinBridge);
             }),
             |st: &mut HacAppState| {
-                if st.bridge_needs_service() && !st.settings.win_bridge_enabled {
-                    st.app_proxy_scope = "win_bridge".to_string();
-                    st.open_standalone_subpage(NavPage::WinBridge);
+                if is_transitioning(st) {
                     return;
                 }
-                st.settings.win_bridge_enabled = !st.settings.win_bridge_enabled;
-                st.dispatch(AppCommand::ToggleWinBridge);
+                let running = st.status.state == CoreState::Running;
+                if running && st.settings.win_bridge_enabled {
+                    let will_disconnect =
+                        !st.settings.system_proxy_enabled && !st.settings.tun_enabled;
+                    st.settings.win_bridge_enabled = false;
+                    if will_disconnect {
+                        st.status.state = CoreState::Stopping;
+                    }
+                    st.dispatch(AppCommand::SetWinBridge {
+                        enabled: false,
+                        auto_connect: false,
+                        disconnect_if_last: true,
+                    });
+                } else {
+                    if st.win_bridge_needs_auth() {
+                        st.open_privilege_prompt(true);
+                        return;
+                    }
+                    st.settings.win_bridge_enabled = true;
+                    st.settings.tun_enabled = false;
+                    if !running {
+                        st.status.state = CoreState::Starting;
+                    }
+                    st.dispatch(AppCommand::SetWinBridge {
+                        enabled: true,
+                        auto_connect: !running,
+                        disconnect_if_last: false,
+                    });
+                }
             },
         ));
     }
 
     // TUN Mode third (inline amber badge only when unprivileged; label opens AppProxy TUN tab)
+    let tun_armed = is_stopped && state.settings.tun_enabled;
+    let tun_checked = !is_stopped && state.settings.tun_enabled;
     let tun_badge = if !state.privilege.tun_ready {
         Some((s.tun_need_auth_tag.to_string(), StatusTone::Warning))
+    } else if tun_armed {
+        Some((s.win_bridge_standby_tag.to_string(), StatusTone::Neutral))
     } else {
         let tun_app_count = state
             .settings
@@ -1281,7 +1453,14 @@ fn build_intake_rows_styled(
                 ResolvedLocale::ZhTw => format!("分應用 {tun_app_count}"),
                 ResolvedLocale::ZhCn => format!("分应用 {tun_app_count}"),
             };
-            Some((tag, StatusTone::Accent))
+            Some((
+                tag,
+                if tun_checked {
+                    StatusTone::Accent
+                } else {
+                    StatusTone::Neutral
+                },
+            ))
         } else {
             None
         }
@@ -1292,7 +1471,7 @@ fn build_intake_rows_styled(
         HacGlyph::Bolt,
         s.tun_mode,
         tun_badge,
-        state.settings.tun_enabled,
+        tun_checked,
         false,
         standalone_cards,
         Some(|st: &mut HacAppState| {
@@ -1300,8 +1479,38 @@ fn build_intake_rows_styled(
             st.open_standalone_subpage(NavPage::AppProxy);
         }),
         |st: &mut HacAppState| {
-            st.settings.tun_enabled = !st.settings.tun_enabled;
-            st.dispatch(AppCommand::ToggleTun);
+            if is_transitioning(st) {
+                return;
+            }
+            let running = st.status.state == CoreState::Running;
+            if running && st.settings.tun_enabled {
+                let will_disconnect = !st.settings.system_proxy_enabled
+                    && !(st.bridge_supported() && st.settings.win_bridge_enabled);
+                st.settings.tun_enabled = false;
+                if will_disconnect {
+                    st.status.state = CoreState::Stopping;
+                }
+                st.dispatch(AppCommand::SetTun {
+                    enabled: false,
+                    auto_connect: false,
+                    disconnect_if_last: true,
+                });
+            } else {
+                if !st.privilege.tun_ready {
+                    st.open_privilege_prompt(false);
+                    return;
+                }
+                st.settings.tun_enabled = true;
+                st.settings.win_bridge_enabled = false;
+                if !running {
+                    st.status.state = CoreState::Starting;
+                }
+                st.dispatch(AppCommand::SetTun {
+                    enabled: true,
+                    auto_connect: !running,
+                    disconnect_if_last: false,
+                });
+            }
         },
     ));
 
@@ -1336,6 +1545,7 @@ fn build_outbound_and_intake_card(
     );
 
     let intake_stack = col()
+        .key("dash-intake-stack")
         .w_full()
         .gap(8.0)
         .children(build_intake_rows(state, theme, s));
@@ -1873,18 +2083,23 @@ fn build_landmark_layout(
     let sky_top = rune_kit::over(sky_top_tint, t.card);
     let sky_bot = rune_kit::over(sky_bot_tint, t.card);
 
-    let mut status_sub = row().center_y().gap(10.0).child(
-        row()
-            .center_y()
-            .gap(6.0)
-            .child(pulsing_status_dot(dot_color, running))
-            .child(
-                text(status_text)
-                    .font(theme.ty.caption_medium)
-                    .color(t.text_muted)
-                    .single_line(),
-            ),
-    );
+    let mut status_sub = row()
+        .key("dash-landmark-status-sub")
+        .center_y()
+        .gap(10.0)
+        .child(
+            row()
+                .key("dash-landmark-status-pill")
+                .center_y()
+                .gap(6.0)
+                .child(pulsing_status_dot(dot_color, running))
+                .child(
+                    text(status_text)
+                        .font(theme.ty.caption_medium)
+                        .color(t.text_muted)
+                        .single_line(),
+                ),
+        );
     if !is_direct_mode(state)
         && let Some(p) = active_profile
     {
@@ -2047,6 +2262,7 @@ fn build_landmark_layout(
     };
 
     let mut dock_section = col()
+        .key("dash-landmark-dock")
         .w_full()
         .px(22.0)
         .py(13.0)
@@ -2054,7 +2270,7 @@ fn build_landmark_layout(
         .corners([22.0, 22.0, 0.0, 0.0])
         .continuous_corners()
         .fill(t.card)
-        .child(dock_top);
+        .child(dock_top.key("dash-dock-top"));
     if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
         dock_section = dock_section.child(drawer);
     }
@@ -2066,7 +2282,8 @@ fn build_landmark_layout(
         .w_full()
         .pt(146.0)
         .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+            el().key("dash-landmark-art")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
                 .h(174.0)
                 .child(panoramic_landmark_art(theme, &cc, running, 174.0)),
         )
@@ -2157,15 +2374,16 @@ fn build_classic_bento_layout(
         intake_summary_label(state, s)
     };
 
-    let mut sub_meta_row =
-        row()
-            .pl(24.0)
-            .center_y()
-            .gap(8.0)
-            .child(tiny_tag_pill(theme, status_chip_text, None));
+    let mut sub_meta_row = row()
+        .key("dash-classic-meta-row")
+        .pl(24.0)
+        .center_y()
+        .gap(8.0)
+        .child(tiny_tag_pill(theme, status_chip_text, None).key("dash-classic-intake-chip"));
     if running {
         sub_meta_row = sub_meta_row.child(
             text(duration_str)
+                .key("dash-classic-duration")
                 .font(theme.ty.mono_sm)
                 .color(t.text_muted)
                 .single_line(),
@@ -2215,7 +2433,7 @@ fn build_classic_bento_layout(
                     } else {
                         s.dashboard_action_connect
                     },
-                    |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
+                    trigger_toggle_connect,
                 )),
         )
         .child(build_classic_egress_zone(state, theme, s));
@@ -2275,6 +2493,7 @@ fn build_classic_bento_layout(
 
     // Middle: 3-column pure white/dark neutral-border intake cards (1:1 Electron Classic)
     let intake_strip = row()
+        .key("dash-classic-intake-strip")
         .w_full()
         .flex_wrap()
         .gap(14.0)
@@ -2441,7 +2660,11 @@ fn build_focus_minimal_layout(
         .pt(14.0)
         .gap(10.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.divider)
-        .child(build_inline_egress(state, theme, s, true));
+        .child(
+            el().key("dash-focus-sanctuary-egress")
+                .w_full()
+                .child(build_inline_egress(state, theme, s, true)),
+        );
     if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
         sanctuary_footer = sanctuary_footer.child(drawer);
     }
@@ -2496,7 +2719,7 @@ fn build_focus_minimal_layout(
                             } else {
                                 s.tap_to_connect
                             },
-                            |st: &mut HacAppState| st.dispatch(AppCommand::ToggleConnect),
+                            trigger_toggle_connect,
                         ))
                         .child(
                             text(if running {
@@ -2603,6 +2826,7 @@ fn build_focus_minimal_layout(
                 )
                 .child(
                     col()
+                        .key("dash-focus-intake-stack")
                         .w_full()
                         .gap(8.0)
                         .children(build_intake_rows(state, theme, s)),
@@ -2720,6 +2944,7 @@ fn build_compact_layout(
     }
     top_left = top_left.child(
         text(duration_val.clone())
+            .key("dash-compact-duration")
             .font(theme.ty.mono_sm)
             .color(t.text_muted)
             .single_line(),
@@ -2780,7 +3005,11 @@ fn build_compact_layout(
         .pt(14.0)
         .gap(10.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.divider)
-        .child(build_inline_egress(state, theme, s, false));
+        .child(
+            el().key("dash-compact-egress-inline")
+                .w_full()
+                .child(build_inline_egress(state, theme, s, false)),
+        );
     if let Some(drawer) = build_egress_expanded_drawer(state, theme, s) {
         left_egress = left_egress.child(drawer);
     }
@@ -2916,6 +3145,7 @@ fn build_compact_layout(
         .justify_between()
         .child(
             col()
+                .key("dash-compact-intake-stack")
                 .w_full()
                 .padding(18.0)
                 .gap(8.0)
@@ -2965,11 +3195,19 @@ pub fn view_dashboard(
         DashboardStyle::Compact => build_compact_layout(state, theme, s, wide, is_gpu),
     };
 
-    let mut root = col().w_full().gap(12.0);
+    // Keep stable keys on both the optional notices container and dashboard body so
+    // appearing/disappearing notices never shift child indices and remount `body` (zero flicker).
+    let mut root = col().key("dash-root").w_full().gap(12.0);
     if !notices.is_empty() {
-        root = root.child(col().w_full().gap(8.0).children(notices));
+        root = root.child(
+            col()
+                .key("dash-notices")
+                .w_full()
+                .gap(8.0)
+                .children(notices),
+        );
     }
-    root.child(body)
+    root.child(el().key("dash-body").w_full().child(body))
 }
 
 #[cfg(test)]

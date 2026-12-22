@@ -22,6 +22,7 @@ pub mod rpc_method {
     pub const CORE_START: &str = "core/start";
     pub const CORE_STOP: &str = "core/stop";
     pub const CORE_RELOAD: &str = "core/reload";
+    pub const CORE_RECLAIM_SYSTEM_PROXY: &str = "core/reclaimSystemProxy";
     pub const CORE_RESET_NETWORK: &str = "core/resetNetwork";
     pub const CORE_POWER_EVENT: &str = "core/powerEvent";
     pub const CORE_CHECK_CONFIG: &str = "core/checkConfig";
@@ -112,7 +113,7 @@ pub mod rpc_method {
     pub const AGENT_AUDIT: &str = "agent/audit/list";
     pub const AGENT_ROLLBACK: &str = "agent/rollback/apply";
 
-    pub const ALL: [&str; 85] = [
+    pub const ALL: [&str; 86] = [
         AGENT_STATUS,
         AGENT_ROTATE,
         AGENT_AUDIT,
@@ -128,6 +129,7 @@ pub mod rpc_method {
         CORE_START,
         CORE_STOP,
         CORE_RELOAD,
+        CORE_RECLAIM_SYSTEM_PROXY,
         CORE_RESET_NETWORK,
         CORE_POWER_EVENT,
         CORE_CHECK_CONFIG,
