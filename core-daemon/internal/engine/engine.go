@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -337,6 +338,23 @@ func (e *Engine) SelectOutbound(groupTag, targetTag string) error {
 	return coreruntime.SelectOutbound(inst, groupTag, targetTag)
 }
 
+// HasGroupMember checks only the requested selector, without collecting
+// latency history for every group before a live selection.
+func (e *Engine) HasGroupMember(groupTag, targetTag string) bool {
+	e.mu.Lock()
+	inst := e.box
+	e.mu.Unlock()
+	if inst == nil || inst.Outbound() == nil {
+		return false
+	}
+	ob, ok := inst.Outbound().Outbound(groupTag)
+	if !ok {
+		return false
+	}
+	group, ok := ob.(adapter.OutboundGroup)
+	return ok && slices.Contains(group.All(), targetTag)
+}
+
 func (e *Engine) OutboundGroups() []model.OutboundGroupSnapshot {
 	e.mu.Lock()
 	inst := e.box
@@ -391,6 +409,13 @@ func (e *Engine) SetOutboundDelay(outboundTag string, delayMs int) {
 	boxCtx := e.ctx
 	e.mu.Unlock()
 	coreruntime.SetOutboundDelay(boxCtx, inst, outboundTag, delayMs)
+}
+
+func (e *Engine) ClearOutboundDelays(tags []string) {
+	e.mu.Lock()
+	inst, ctx := e.box, e.ctx
+	e.mu.Unlock()
+	coreruntime.ClearOutboundDelays(ctx, inst, tags)
 }
 
 // ProxyDialer selects the primary proxy outbound for diagnostics such as

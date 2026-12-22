@@ -2562,9 +2562,9 @@ pub(super) fn view_import_modal(
                         let m = if d.import_mode.eq_ignore_ascii_case("full")
                             && st.settings.policy_groups_enabled.unwrap_or(false)
                         {
-                            "full".to_string()
+                            "FULL_CONFIG".to_string()
                         } else {
-                            "nodes".to_string()
+                            "NODES_ONLY".to_string()
                         };
                         (d.group_id, m, d.auto_update)
                     }
@@ -2606,7 +2606,7 @@ pub(super) fn view_import_modal(
                         let looks_raw_sub = raw.starts_with('{')
                             || raw.contains("\nproxies:")
                             || raw.starts_with("proxies:");
-                        if looks_raw_sub {
+                        if looks_raw_sub && d_gid <= 0 {
                             st.dispatch(AppCommand::ImportRawSubscription {
                                 name: if gname.is_empty() {
                                     "Imported".to_string()
@@ -2633,7 +2633,7 @@ pub(super) fn view_import_modal(
                         st.dispatch(AppCommand::SaveGroup(Box::new(ProxyGroup {
                             id: 0,
                             name: gname,
-                            group_type: "LOCAL".to_string(),
+                            group_type: "MANUAL".to_string(),
                             ..Default::default()
                         })));
                         st.close_modal();
@@ -2907,9 +2907,9 @@ pub(super) fn view_group_editor_modal(
                 let ua = st.modal_edits.group_edit_ua.text.trim().to_string();
                 group.user_agent = (!ua.is_empty()).then_some(ua);
                 group.import_mode = Some(if d.import_mode.eq_ignore_ascii_case("full") {
-                    "full".to_string()
+                    "FULL_CONFIG".to_string()
                 } else {
-                    "nodes".to_string()
+                    "NODES_ONLY".to_string()
                 });
                 group.auto_update = d.auto_update;
                 group.auto_update_interval_hr = st

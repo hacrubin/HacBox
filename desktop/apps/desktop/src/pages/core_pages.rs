@@ -19,6 +19,9 @@ mod routing;
 pub use app_proxy::view_app_proxy;
 pub use dashboard::view_dashboard;
 pub use policy_groups::view_policy_groups;
+pub(crate) use policy_groups::{
+    PolicyProjectionCache, RuntimeGroups, primary_test_group, request_group_test,
+};
 pub use profiles::view_profiles;
 pub use proxies::view_proxies;
 pub use routing::view_routing;
@@ -210,7 +213,7 @@ mod tests {
             member_refs: vec!["🇯🇵 Tokyo-01".to_string(), "🇺🇸 US-West".to_string()],
             ..Default::default()
         }];
-        st.runtime_groups = vec![OutboundGroupSnapshot {
+        st.set_runtime_groups(vec![OutboundGroupSnapshot {
             tag: "Proxy".to_string(),
             group_type: "selector".to_string(),
             selected: "🇯🇵 Tokyo-01".to_string(),
@@ -220,7 +223,7 @@ mod tests {
             all: vec!["🇯🇵 Tokyo-01".to_string(), "🇺🇸 US-West".to_string()],
             delays: Some(delays),
             ..Default::default()
-        }];
+        }]);
         st.routing_profiles = vec![RoutingProfile {
             id: "default".to_string(),
             name: "Default".to_string(),
@@ -721,7 +724,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("node-select-1").is_none());
         assert!(rt.find("pg-subtab-seg").is_none());
-        assert!(rt.find("titlebar-pg-add").is_some());
+        assert!(rt.find("titlebar-proxies-add-menu").is_some());
         assert!(rt.find("pg-card-Proxy").is_some());
     }
 
@@ -868,7 +871,7 @@ mod tests {
             member_refs: vec!["[新加坡] SS-01".to_string()],
             ..Default::default()
         }];
-        st.runtime_groups = vec![OutboundGroupSnapshot {
+        st.set_runtime_groups(vec![OutboundGroupSnapshot {
             tag: "Proxy".to_string(),
             group_type: "selector".to_string(),
             selected: "[新加坡] SS-01".to_string(),
@@ -877,7 +880,7 @@ mod tests {
             selectable: true,
             all: vec!["[新加坡] SS-01".to_string()],
             ..Default::default()
-        }];
+        }]);
         // Point 8: Single unlimited subscription group must stay 1/3 width and never leak URL.
         st.groups = vec![ProxyGroup {
             id: 10,
@@ -1293,5 +1296,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn profiles_active_badge_follows_running_profile_and_allows_activating_new_group() {
+        let (mut st, rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        // Simulate a connected session running group 10 (profile 1) when a newly imported
+        // group 20 exists and selected_group_id drifted to 20.
+        st.page = NavPage::Profiles;
+        st.settings.selected_group_id = 20;
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(
+            rt.find("prof-active-10").is_some(),
+            "running outbound group 10 must carry the active badge"
+        );
+        assert!(
+            rt.find("prof-active-20").is_none(),
+            "inactive group 20 must not falsely show the active badge"
+        );
+
+        let (x, y) = rt
+            .find("profile-card-select-20")
+            .expect("group 20 card trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::ActivateGroup(20))),
+            "clicking newly imported group 20 must dispatch ActivateGroup(20), got {cmds:?}"
+        );
     }
 }

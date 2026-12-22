@@ -102,6 +102,9 @@ import com.hacrubin.hacbox.ui.screens.ToolsScreen
 import com.hacrubin.hacbox.ui.screens.TrafficStatsScreen
 import com.hacrubin.hacbox.ui.screens.UpdateScreen
 import com.hacrubin.hacbox.ui.screens.UpdateTab
+import com.hacrubin.hacbox.ui.screens.isEnglishLanguage
+import com.hacrubin.hacbox.ui.screens.rememberGroupFileActions
+import com.hacrubin.hacbox.ui.screens.rememberPolicyGroupModels
 import com.hacrubin.hacbox.ui.theme.HacBoxTheme
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
@@ -288,7 +291,6 @@ private fun HacBoxRoot(
     val policyGroups = remember(policyGroupEntities) {
         policyGroupEntities.map(app.repository::decodePolicyGroup)
     }
-    val runtimeGroups by app.coreController.runtimeGroups.collectAsStateWithLifecycle()
     val allRules by app.repository.rulesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val resolvedDashActiveGroupId = remember(groups, allProfiles, settings.selectedProfileId, settings.selectedGroupId) {
         val outboundGroup = allProfiles.firstOrNull { it.id == settings.selectedProfileId }
@@ -303,7 +305,7 @@ private fun HacBoxRoot(
         if (!settings.policyGroupsEnabled) return@remember 0L
         val grp = groups.firstOrNull { it.id == resolvedDashActiveGroupId }
         if (grp != null && grp.importMode.equals("FULL_CONFIG", ignoreCase = true) &&
-            (policyGroups.any { it.originGroupId == grp.id } || allRules.any { it.originGroupId == grp.id })
+            (policyGroups.any { it.originGroupId == grp.id } || allRules.any { it.originGroupId == grp.id } || grp.finalOutbound.isNotBlank())
         ) {
             grp.id
         } else {
@@ -314,7 +316,7 @@ private fun HacBoxRoot(
         if (!settings.policyGroupsEnabled) return@remember 0L
         val grp = groups.firstOrNull { it.id == resolvedDashActiveGroupId }
         if (grp != null && grp.importMode.equals("FULL_CONFIG", ignoreCase = true) &&
-            allRules.any { it.originGroupId == grp.id }
+            (allRules.any { it.originGroupId == grp.id } || grp.finalOutbound.isNotBlank())
         ) {
             grp.id
         } else {
@@ -428,33 +430,18 @@ private fun HacBoxRoot(
         }
     }
 
-    val dashboardPolicyModels: List<com.hacrubin.hacbox.ui.screens.PolicyGroupDisplayModel> = remember(
-        settings.policyGroupsEnabled,
-        settings.stripGroupEmojis,
-        settings.language,
-        resolvedDashActiveGroupId,
-        activeScopedPolicyGroups,
-        runtimeGroups,
-        allProfiles,
-    ) {
-        if (!settings.policyGroupsEnabled) {
-            emptyList()
-        } else {
-            val isEn = com.hacrubin.hacbox.ui.screens.isEnglishLanguage(settings.language)
-            com.hacrubin.hacbox.ui.screens.buildPolicyGroupDisplayModels(
-                persistedGroups = activeScopedPolicyGroups,
-                runtimeGroups = runtimeGroups,
-                profiles = allProfiles,
-                decodeConfig = app.repository::decodeConfig,
-                stripEmojis = settings.stripGroupEmojis,
-                isEnglish = isEn,
-                activeSubGroupId = resolvedDashActiveGroupId,
-            )
-        }
-    }
-
     val strings = remember(settings.language) { resolveStrings(settings.language) }
 
+    val groupFileActions = rememberGroupFileActions(
+        app.repository, settings.policyGroupsEnabled, strings, snackbarHostState,
+    ) { groupId ->
+        val affectsLiveGroups = activeScopedPolicyGroups.any { policy ->
+            val sources = policy.sourceGroupIds
+            (sources.isEmpty() && policy.includeAllNodes) ||
+                groupId in sources || (-1L in sources && resolvedDashActiveGroupId == groupId)
+        }
+        if (affectsLiveGroups) app.coreController.reloadIfRunning(context)
+    }
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -795,8 +782,22 @@ private fun HacBoxRoot(
                                         coreController = app.coreController,
                                         settings = settings,
                                         selectedProfile = selectedProfile,
-                                        policyModels = dashboardPolicyModels,
+                                        policyModels = if (settings.policyGroupsEnabled) {
+                                            rememberPolicyGroupModels(
+                                                persistedGroups = activeScopedPolicyGroups,
+                                                runtimeGroups = app.coreController.runtimeGroups.collectAsStateWithLifecycle().value,
+                                                profiles = allProfiles,
+                                                decodeConfig = app.repository::decodeConfig,
+                                                stripEmojis = settings.stripGroupEmojis,
+                                                isEnglish = isEnglishLanguage(settings.language),
+                                                activeSubGroupId = resolvedDashActiveGroupId,
+                                                includeCandidates = false,
+                                            ).orEmpty()
+                                        } else {
+                                            emptyList()
+                                        },
                                         onOpenPolicyGroup = { rawTag ->
+                                            viewingGroupId = activeGroupId
                                             focusedPolicyGroupTag = rawTag
                                             tabTransitionSeq++
                                             currentTab = TopTab.PROXIES
@@ -847,6 +848,7 @@ private fun HacBoxRoot(
 
                                     TopTab.PROXIES -> ProxiesScreen(
                                         groups = groups,
+                                        fileActions = groupFileActions,
                                         selectedGroupId = effectiveViewingGroupId,
                                         activeSubGroupId = activeGroupId,
                                         profiles = allProfiles,
@@ -999,6 +1001,7 @@ private fun HacBoxRoot(
 
                                     TopTab.PROFILES -> ProfilesScreen(
                                         groups = groups,
+                                        fileActions = groupFileActions,
                                         routingProfiles = routingProfiles,
                                         selectedGroupId = activeGroupId,
                                         nodeCountByGroup = nodeCountByGroup,
@@ -1158,15 +1161,7 @@ private fun HacBoxRoot(
                                                 val res = app.repository.importRawFullConfig(name, rawContent, importMode)
                                                 val msg = res.fold(
                                                     onSuccess = { s ->
-                                                        if (s.groupCount > 0 || s.ruleCount > 0) {
-                                                            if (com.hacrubin.hacbox.ui.screens.isEnglishLanguage(settings.language)) {
-                                                                "${s.groupName}: ${s.nodeCount} nodes, ${s.groupCount} groups, ${s.ruleCount} rules"
-                                                            } else {
-                                                                "${s.groupName}：已导入 ${s.nodeCount} 节点 / ${s.groupCount} 策略组 / ${s.ruleCount} 规则"
-                                                            }
-                                                        } else {
-                                                            strings.subscriptionAddedNamed(s.groupName, s.nodeCount)
-                                                        }
+                                                        strings.groupFileImported(s.nodeCount, s.groupCount, s.ruleCount)
                                                     },
                                                     onFailure = { strings.subscriptionFailed(it.message ?: "") },
                                                 )
@@ -1456,7 +1451,7 @@ private fun HacBoxRoot(
                                             val activeGrp = if (resolvedGrpId > 0L) app.repository.getGroup(resolvedGrpId) else null
                                             val effectiveProfileId = activeGrp?.routingProfileId?.trim()?.takeIf { it.isNotEmpty() }
                                                 ?: settings.activeRoutingProfileId.ifBlank { "default" }
-                                            if (rp.id == effectiveProfileId) {
+                                            if (rp.id == effectiveProfileId && activeRuleOriginGroupId == 0L) {
                                                 val (curRules, _) = app.repository.effectiveRoutingForGroup(
                                                     subGroupId = resolvedGrpId,
                                                     policyMode = settings.policyGroupsEnabled,

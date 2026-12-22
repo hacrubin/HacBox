@@ -563,7 +563,9 @@ impl GroupEditorDraft {
             _ => "custom".to_string(),
         };
         let import_mode = match g.import_mode.as_deref().map(str::trim) {
-            Some(m) if m.eq_ignore_ascii_case("full") => "full".to_string(),
+            Some(m) if m.eq_ignore_ascii_case("full") || m.eq_ignore_ascii_case("FULL_CONFIG") => {
+                "full".to_string()
+            }
             _ => "nodes".to_string(),
         };
         Self {
@@ -659,19 +661,38 @@ pub struct PolicyGroupDraft {
 }
 
 impl PolicyGroupDraft {
+    fn source_mode(include_all: bool, ids: &[i64]) -> &'static str {
+        match ids {
+            [] if !include_all => "manual",
+            [] => "all",
+            [-1] => "current_sub",
+            _ => "sub",
+        }
+    }
+
+    // An empty dynamic selector means all subscriptions. A specific selection
+    // that has been cleared must never silently acquire that meaning.
+    pub fn sources(&self) -> Option<(bool, Vec<i64>)> {
+        match self.node_source.as_str() {
+            "manual" => Some((false, Vec::new())),
+            "all" => Some((true, Vec::new())),
+            "current_sub" => Some((true, vec![-1])),
+            "sub" if self.source_group_ids.iter().any(|&id| id > 0) => {
+                Some((self.include_all_nodes, self.source_group_ids.clone()))
+            }
+            _ => None,
+        }
+    }
+
     pub fn from_policy_group(pg: &PolicyGroup, rules: &[RoutingRule]) -> Self {
-        let node_source = if !pg.include_all_nodes {
-            "manual".to_string()
-        } else if pg.source_group_ids.contains(&-1) {
-            "all".to_string()
-        } else if !pg.source_group_ids.is_empty() {
-            "sub".to_string()
-        } else {
-            "current_sub".to_string()
-        };
+        let node_source = Self::source_mode(pg.include_all_nodes, &pg.source_group_ids).into();
         let bound_rule_ids = rules
             .iter()
-            .filter(|r| r.outbound == pg.tag)
+            .filter(|r| {
+                r.origin_group_id.unwrap_or_default() == pg.origin_group_id.unwrap_or_default()
+                    && (r.outbound == pg.tag
+                        || r.outbound.strip_prefix("pg:") == Some(pg.tag.as_str()))
+            })
             .map(|r| r.id)
             .collect();
         let filter_info_nodes = pg.exclude_regex.contains("剩余流量")
@@ -1341,9 +1362,9 @@ pub struct HacAppState {
     pub active_popover: Option<String>,
     /// Preferred node grid column count (`0` = auto 4 cols at 1280px, `1..=4` = explicit).
     pub proxy_grid_columns: usize,
-    /// Collapsible Policy Group accordion state (first group auto-expanded on initial load).
-    pub expanded_policy_groups: HashSet<String>,
-    pub policy_groups_initialized: bool,
+    /// Each policy origin has its own accordion. An empty set means explicitly collapsed.
+    pub expanded_policy_groups: BTreeMap<i64, HashSet<String>>,
+    pub(crate) policy_projection: crate::pages::core_pages::PolicyProjectionCache,
     pub toasts: ToastQueue,
     pub window_visible: bool,
     pub select_states: SelectStates,
@@ -1368,7 +1389,7 @@ pub struct HacAppState {
     pub rules: Vec<RoutingRule>,
     pub routing_profiles: Vec<RoutingProfile>,
     pub policy_groups: Vec<PolicyGroup>,
-    pub runtime_groups: Vec<OutboundGroupSnapshot>,
+    pub(crate) runtime_groups: crate::pages::core_pages::RuntimeGroups,
     pub status: CoreStatus,
     pub privilege: PrivilegeStatus,
     pub stats: CoreStatsSnapshot,
@@ -1543,8 +1564,8 @@ impl HacAppState {
             modal: ActiveModal::None,
             active_popover: None,
             proxy_grid_columns: 0,
-            expanded_policy_groups: HashSet::new(),
-            policy_groups_initialized: false,
+            expanded_policy_groups: BTreeMap::new(),
+            policy_projection: Default::default(),
             toasts: ToastQueue::default(),
             window_visible: initial_window_visible,
             select_states: SelectStates::default(),
@@ -1565,7 +1586,7 @@ impl HacAppState {
             rules: Vec::new(),
             routing_profiles: Vec::new(),
             policy_groups: Vec::new(),
-            runtime_groups: Vec::new(),
+            runtime_groups: Default::default(),
             status: CoreStatus::default(),
             privilege: PrivilegeStatus::default(),
             stats: CoreStatsSnapshot::default(),
@@ -2041,6 +2062,22 @@ impl HacAppState {
         self.groups.first().map(|g| g.id).unwrap_or(0)
     }
 
+    /// Full configurations without owned groups still use the global policy list.
+    pub fn policy_origin_for_group(&self, id: i64) -> Option<i64> {
+        (id > 0
+            && self.groups.iter().any(|g| {
+                g.id == id
+                    && g.import_mode
+                        .as_deref()
+                        .is_some_and(|mode| mode.eq_ignore_ascii_case("FULL_CONFIG"))
+            })
+            && self
+                .policy_groups
+                .iter()
+                .any(|pg| pg.origin_group_id == Some(id)))
+        .then_some(id)
+    }
+
     /// Resolves the currently viewed Proxies group tab (auto-falling back to active outbound group
     /// or `groups[0]` when `proxy_group_filter` is `0` or stale — no synthetic "All" tab).
     pub fn effective_proxy_group_id(&self) -> i64 {
@@ -2079,6 +2116,17 @@ impl HacAppState {
             .map(|origin| format!("{origin}/dashboard/"))
     }
 
+    pub(crate) fn set_runtime_groups(&mut self, groups: Vec<OutboundGroupSnapshot>) {
+        self.runtime_groups = groups.into();
+    }
+
+    pub(crate) fn apply_policy_latencies(
+        &mut self,
+        latencies: &std::collections::HashMap<i64, i64>,
+    ) {
+        self.runtime_groups.update_delays(latencies);
+    }
+
     /// Applies an incoming `StateSnapshot` iff accepted by `SnapshotVersionGuard`.
     pub fn apply_snapshot(&mut self, snap: StateSnapshot) -> bool {
         if !self.snapshot_guard.accept_snapshot(Some(&snap)) {
@@ -2103,18 +2151,10 @@ impl HacAppState {
         if let Some(pg) = snap.policy_groups {
             self.policy_groups = pg;
         }
-        if let Some(rg) = snap.runtime_groups {
-            self.runtime_groups = rg;
-        }
-        if !self.policy_groups_initialized
-            && let Some(first_tag) = self
-                .runtime_groups
-                .first()
-                .map(|g| g.tag.clone())
-                .or_else(|| self.policy_groups.first().map(|g| g.tag.clone()))
-        {
-            self.expanded_policy_groups.insert(first_tag);
-            self.policy_groups_initialized = true;
+        if snap.status.state == CoreState::Stopped {
+            self.set_runtime_groups(Vec::new());
+        } else if let Some(rg) = snap.runtime_groups {
+            self.set_runtime_groups(rg);
         }
         if let Some(ts) = snap.tailscale_status {
             self.tailscale_status = ts;
@@ -2699,15 +2739,9 @@ impl HacAppState {
     pub fn open_policy_group_editor(&mut self, mut draft: PolicyGroupDraft) {
         self.close_popover();
         if draft.node_source.is_empty() {
-            draft.node_source = if !draft.include_all_nodes {
-                "manual".to_string()
-            } else if draft.source_group_ids.contains(&-1) {
-                "all".to_string()
-            } else if !draft.source_group_ids.is_empty() {
-                "sub".to_string()
-            } else {
-                "current_sub".to_string()
-            };
+            draft.node_source =
+                PolicyGroupDraft::source_mode(draft.include_all_nodes, &draft.source_group_ids)
+                    .into();
         }
         self.modal = ActiveModal::PolicyGroupEditor(draft);
         self.sync_modal_edits_from_active();
@@ -3067,6 +3101,9 @@ impl HacAppState {
         }
         self.core_connected = true;
         self.core_error = status.last_error.clone();
+        if status.state == CoreState::Stopped {
+            self.set_runtime_groups(Vec::new());
+        }
         self.status = status;
         true
     }
@@ -3127,18 +3164,5 @@ impl HacAppState {
 
     pub fn finish_tool_sync(&mut self, id: &str) {
         self.syncing_tools.remove(id);
-    }
-
-    pub fn apply_url_test_result(&mut self, payload: &serde_json::Value) {
-        if let Some(pid) = payload.get("profileId").and_then(|v| v.as_i64()) {
-            let latency = payload
-                .get("latencyMs")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            self.testing_profile_ids.remove(&pid);
-            if let Some(p) = self.profiles.iter_mut().find(|p| p.id == pid) {
-                p.latency_ms = latency;
-            }
-        }
     }
 }

@@ -53,6 +53,9 @@ interface ProxyProfileDao {
     @Query("SELECT * FROM proxy_profiles WHERE groupId = :groupId ORDER BY orderIndex ASC, id ASC")
     suspend fun getByGroup(groupId: Long): List<ProxyProfileEntity>
 
+    @Query("SELECT COALESCE(MAX(orderIndex) + 1, 0) FROM proxy_profiles WHERE groupId = :groupId")
+    suspend fun nextOrderIndex(groupId: Long): Int
+
     @Query("SELECT * FROM proxy_profiles WHERE id = :id")
     suspend fun getById(id: Long): ProxyProfileEntity?
 

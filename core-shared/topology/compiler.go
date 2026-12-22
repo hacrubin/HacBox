@@ -333,7 +333,80 @@ func StripLeadingEmoji(raw string) string {
 	return cleaned
 }
 
+type dynamicMatch struct {
+	indices []int
+	err     error
+}
+
+// Matching is independent of the recursion stack. Cycle checks must still run
+// for each caller, including fallbacks in a different subscription.
+func (st *compilerState) dynamicMembers(pg PolicyGroupInput) ([]int, error) {
+	if !pg.IncludeAllNodes && len(pg.SourceGroupIds) == 0 {
+		return nil, nil
+	}
+	key := pgStackKey(pg)
+	if match, ok := st.matches[key]; ok {
+		return match.indices, match.err
+	}
+	if st.matches == nil {
+		st.matches = make(map[string]dynamicMatch)
+	}
+	indices, err := st.matchDynamicMembers(pg)
+	st.matches[key] = dynamicMatch{indices, err}
+	return indices, err
+}
+
+func (st *compilerState) matchDynamicMembers(pg PolicyGroupInput) ([]int, error) {
+	var includeRe, excludeRe *regexp.Regexp
+	var err error
+	if strings.TrimSpace(pg.IncludeRegex) != "" {
+		includeRe, err = regexp.Compile(strings.TrimSpace(pg.IncludeRegex))
+		if err != nil {
+			return nil, fmt.Errorf("invalid include regex in group %q: %w", pg.Tag, err)
+		}
+	}
+	if strings.TrimSpace(pg.ExcludeRegex) != "" {
+		excludeRe, err = regexp.Compile(strings.TrimSpace(pg.ExcludeRegex))
+		if err != nil {
+			return nil, fmt.Errorf("invalid exclude regex in group %q: %w", pg.Tag, err)
+		}
+	}
+	scopeGroupID := pg.OriginGroupID
+	if scopeGroupID <= 0 {
+		scopeGroupID = st.req.ActiveGroupID
+	}
+	allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
+	for _, gid := range pg.SourceGroupIds {
+		if gid == -1 && scopeGroupID > 0 {
+			allowedGroups[scopeGroupID] = true
+		} else if gid > 0 {
+			allowedGroups[gid] = true
+		}
+	}
+	var indices []int
+	for i := range st.orderedProfiles {
+		p := &st.orderedProfiles[i]
+		if isCustomProtocol(*p) {
+			continue
+		}
+		if len(allowedGroups) > 0 && !allowedGroups[p.GroupID] {
+			continue
+		}
+		matchName := dynamicFilterName(pg, *p)
+		if includeRe != nil && !includeRe.MatchString(matchName) {
+			continue
+		}
+		if excludeRe != nil && excludeRe.MatchString(matchName) {
+			continue
+		}
+		indices = append(indices, i)
+	}
+	return indices, nil
+}
+
 type compilerState struct {
+	matches         map[string]dynamicMatch
+	leafTags        map[int64]string
 	req             CompileRequest
 	profilesByID    map[int64]ProfileInput
 	orderedProfiles []ProfileInput
@@ -433,14 +506,7 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 	primaryTag := st.orderedGroups[0].Tag
 	res.MultiGroupMode = true
 	res.PrimaryTag = primaryTag
-	res.FinalOutbound = primaryTag
-	for _, g := range st.orderedGroups {
-		cleaned := strings.ToLower(StripLeadingEmoji(g.Tag))
-		if cleaned == "final" || cleaned == "match" || cleaned == "漏网之鱼" || cleaned == "漏網之魚" {
-			res.FinalOutbound = g.Tag
-			break
-		}
-	}
+	res.FinalOutbound = DefaultFinalTag(st.orderedGroups)
 
 	// Compile all defined policy groups (in order so SnapshotGroups reflects user order)
 	// and only the nodes/chains actually referenced by them or by enabled routing rules.
@@ -754,6 +820,20 @@ func newCompilerState(req CompileRequest) *compilerState {
 	return st
 }
 
+// DefaultFinalTag returns the implicit rule-mode fallback in policy order.
+func DefaultFinalTag(groups []PolicyGroupInput) string {
+	if len(groups) == 0 {
+		return ""
+	}
+	for _, g := range groups {
+		cleaned := strings.ToLower(StripLeadingEmoji(g.Tag))
+		if cleaned == "final" || cleaned == "match" || cleaned == "漏网之鱼" || cleaned == "漏網之魚" {
+			return g.Tag
+		}
+	}
+	return groups[0].Tag
+}
+
 func dynamicFilterName(pg PolicyGroupInput, p ProfileInput) string {
 	if pg.OriginGroupID > 0 {
 		if raw := strings.TrimSpace(p.Config.SourceName); raw != "" {
@@ -833,47 +913,13 @@ func (st *compilerState) computeGroundedDynamic() {
 		if !pg.IncludeAllNodes && len(pg.SourceGroupIds) == 0 {
 			continue
 		}
-		var incRe, excRe *regexp.Regexp
-		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
-			var err error
-			if incRe, err = regexp.Compile(rawInc); err != nil {
-				continue
-			}
-		}
-		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
-			var err error
-			if excRe, err = regexp.Compile(rawExc); err != nil {
-				continue
-			}
-		}
-		scopeGroupID := pg.OriginGroupID
-		if scopeGroupID <= 0 {
-			scopeGroupID = st.req.ActiveGroupID
-		}
-		allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
-		for _, gid := range pg.SourceGroupIds {
-			if gid == -1 && scopeGroupID > 0 {
-				allowedGroups[scopeGroupID] = true
-			} else if gid > 0 {
-				allowedGroups[gid] = true
-			}
+		indices, err := st.dynamicMembers(pg)
+		if err != nil {
+			continue
 		}
 		gk := pgStackKey(pg)
-		for _, cand := range st.orderedProfiles {
-			if isCustomProtocol(cand) {
-				continue
-			}
-			if len(allowedGroups) > 0 && !allowedGroups[cand.GroupID] {
-				continue
-			}
-			matchName := dynamicFilterName(pg, cand)
-			if incRe != nil && !incRe.MatchString(matchName) {
-				continue
-			}
-			if excRe != nil && excRe.MatchString(matchName) {
-				continue
-			}
-			rawDynamic[gk] = append(rawDynamic[gk], cand.ID)
+		for _, i := range indices {
+			rawDynamic[gk] = append(rawDynamic[gk], st.orderedProfiles[i].ID)
 		}
 	}
 
@@ -1110,6 +1156,20 @@ func (st *compilerState) checkProfileCycleWithStack(p ProfileInput, stack []stri
 	if len(stack) == 0 {
 		return "", false
 	}
+	// A leaf cannot lead back to an ancestor group. It can still be
+	// referenced recursively by a chain, so retain the node check.
+	if p.Config.DetourRef == "" && len(p.Config.ChainHops) == 0 {
+		hasNode := false
+		for _, entry := range stack {
+			if strings.HasPrefix(entry, "node:") {
+				hasNode = true
+				break
+			}
+		}
+		if !hasNode {
+			return "", false
+		}
+	}
 	stackSet := make(map[string]bool, len(stack))
 	for _, entry := range stack {
 		if strings.HasPrefix(entry, "node:") {
@@ -1237,6 +1297,10 @@ func (st *compilerState) compilePolicyGroup(
 	// selection dependencies must fail instead of changing their destination.
 	skipped := false
 	addProfile := func(p ProfileInput) error {
+		if tag, ok := st.leafTags[p.ID]; ok {
+			addMember(tag)
+			return nil
+		}
 		if err := CompatibilityError(p.Config); err != nil {
 			if selected, ok := parseNodeRefOrTag(pg.Selected); ok && selected == p.ID {
 				return fmt.Errorf("selected node %d: %w", p.ID, err)
@@ -1248,6 +1312,12 @@ func (st *compilerState) compilePolicyGroup(
 		tag, err := st.compileProfileCanonical(p, nextStack)
 		if err != nil {
 			return err
+		}
+		if p.Config.DetourRef == "" && len(p.Config.ChainHops) == 0 {
+			if st.leafTags == nil {
+				st.leafTags = make(map[int64]string)
+			}
+			st.leafTags[p.ID] = tag
 		}
 		addMember(tag)
 		return nil
@@ -1291,48 +1361,14 @@ func (st *compilerState) compilePolicyGroup(
 
 	// 2. Dynamic matching via SourceGroupIds / IncludeAllNodes + regex filters
 	if pg.IncludeAllNodes || len(pg.SourceGroupIds) > 0 {
-		var includeRe, excludeRe *regexp.Regexp
-		var err error
-		if strings.TrimSpace(pg.IncludeRegex) != "" {
-			includeRe, err = regexp.Compile(strings.TrimSpace(pg.IncludeRegex))
-			if err != nil {
-				return fmt.Errorf("invalid include regex in group %q: %w", pg.Tag, err)
-			}
+		indices, err := st.dynamicMembers(pg)
+		if err != nil {
+			return err
 		}
-		if strings.TrimSpace(pg.ExcludeRegex) != "" {
-			excludeRe, err = regexp.Compile(strings.TrimSpace(pg.ExcludeRegex))
-			if err != nil {
-				return fmt.Errorf("invalid exclude regex in group %q: %w", pg.Tag, err)
-			}
-		}
-		scopeGroupID := pg.OriginGroupID
-		if scopeGroupID <= 0 {
-			scopeGroupID = st.req.ActiveGroupID
-		}
-		allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
-		for _, gid := range pg.SourceGroupIds {
-			if gid == -1 && scopeGroupID > 0 {
-				allowedGroups[scopeGroupID] = true
-			} else if gid > 0 {
-				allowedGroups[gid] = true
-			}
-		}
-		for _, p := range st.orderedProfiles {
-			if isCustomProtocol(p) {
-				continue
-			}
-			if len(allowedGroups) > 0 && !allowedGroups[p.GroupID] {
-				continue
-			}
-			matchName := dynamicFilterName(pg, p)
-			if includeRe != nil && !includeRe.MatchString(matchName) {
-				continue
-			}
-			if excludeRe != nil && excludeRe.MatchString(matchName) {
-				continue
-			}
+		for _, i := range indices {
+			p := &st.orderedProfiles[i]
 			// Avoid compiling an invalid cycle if a node inside this dynamic filter detours back into pg.
-			if err := addProfile(p); err != nil {
+			if err := addProfile(*p); err != nil {
 				if strings.Contains(err.Error(), "cycle detected") {
 					st.warnings = append(st.warnings, fmt.Sprintf("skipped %q from group %q to avoid cycle", p.Name, pg.Tag))
 					continue
@@ -1724,21 +1760,9 @@ func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []s
 	nextStack := append(append([]string{}, stack...), key)
 
 	// 1. Validate regex filters upfront identically to compilePolicyGroup.
-	var incRe, excRe *regexp.Regexp
-	if pg.IncludeAllNodes || len(pg.SourceGroupIds) > 0 {
-		var err error
-		if strings.TrimSpace(pg.IncludeRegex) != "" {
-			incRe, err = regexp.Compile(strings.TrimSpace(pg.IncludeRegex))
-			if err != nil {
-				return "", fmt.Errorf("invalid include regex in group %q: %w", pg.Tag, err)
-			}
-		}
-		if strings.TrimSpace(pg.ExcludeRegex) != "" {
-			excRe, err = regexp.Compile(strings.TrimSpace(pg.ExcludeRegex))
-			if err != nil {
-				return "", fmt.Errorf("invalid exclude regex in group %q: %w", pg.Tag, err)
-			}
-		}
+	indices, err := st.dynamicMembers(pg)
+	if err != nil {
+		return "", err
 	}
 
 	// 2. Compute the group's current effective explicit & dynamic candidate sets.
@@ -1781,39 +1805,13 @@ func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []s
 
 	validDynamic := make(map[int64]bool)
 	var dynamicCandidates []ProfileInput
-	if pg.IncludeAllNodes || len(pg.SourceGroupIds) > 0 {
-		scopeGroupID := pg.OriginGroupID
-		if scopeGroupID <= 0 {
-			scopeGroupID = st.req.ActiveGroupID
+	for _, i := range indices {
+		p := st.orderedProfiles[i]
+		if _, hasCycle := st.checkProfileCycleWithStack(p, nextStack); hasCycle {
+			continue
 		}
-		allowedGroups := make(map[int64]bool, len(pg.SourceGroupIds))
-		for _, gid := range pg.SourceGroupIds {
-			if gid == -1 && scopeGroupID > 0 {
-				allowedGroups[scopeGroupID] = true
-			} else if gid > 0 {
-				allowedGroups[gid] = true
-			}
-		}
-		for _, p := range st.orderedProfiles {
-			if isCustomProtocol(p) {
-				continue
-			}
-			if len(allowedGroups) > 0 && !allowedGroups[p.GroupID] {
-				continue
-			}
-			matchName := dynamicFilterName(pg, p)
-			if incRe != nil && !incRe.MatchString(matchName) {
-				continue
-			}
-			if excRe != nil && excRe.MatchString(matchName) {
-				continue
-			}
-			if _, hasCycle := st.checkProfileCycleWithStack(p, nextStack); hasCycle {
-				continue
-			}
-			validDynamic[p.ID] = true
-			dynamicCandidates = append(dynamicCandidates, p)
-		}
+		validDynamic[p.ID] = true
+		dynamicCandidates = append(dynamicCandidates, p)
 	}
 
 	// 3. Honor pg.Selected ONLY if it still belongs to pg's current effective member set.

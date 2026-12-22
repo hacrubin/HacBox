@@ -43,6 +43,17 @@ pub enum AppCommand {
     DeduplicateNodes(i64),
     BatchExportNodes(i64),
     ExportSingleNode(i64),
+    ImportGroupFile {
+        path: PathBuf,
+        target_group_id: i64,
+        import_mode: &'static str,
+    },
+    ExportGroupFile {
+        group_id: i64,
+        format: &'static str,
+        path: PathBuf,
+        include_policies: bool,
+    },
     ImportLinks {
         text: String,
         group_id: i64,
@@ -86,7 +97,10 @@ pub enum AppCommand {
 
     // Policy groups
     RefreshPolicyGroups,
-    SavePolicyGroup(Box<PolicyGroup>),
+    SavePolicyGroup {
+        group: Box<PolicyGroup>,
+        rule_outbounds: Vec<(i64, String)>,
+    },
     DeletePolicyGroup(i64),
     ReorderPolicyGroups(Vec<i64>),
     ApplyDefaultPolicyGroups {
@@ -100,6 +114,7 @@ pub enum AppCommand {
     TestPolicyGroup {
         group_tag: String,
         timeout_ms: u32,
+        offline_ids: Option<Vec<i64>>,
     },
 
     // Routing rules, profiles & rule-sets

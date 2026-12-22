@@ -70,6 +70,19 @@ interface HacBoxStrings {
     val noNodesYet: String
     val noNodesHint: String
     val importFromClipboard: String
+    val importLocalFile: String
+    val importFileToGroup: String
+    val exportTxtFile: String
+    val exportYamlFile: String
+    val documentPickerUnavailable: String
+    val groupFileTooLarge: String
+    val groupFileInvalid: String
+    val groupFileDependency: String
+    val groupImportFailed: String
+    val groupExportFailed: String
+    val groupYamlUnsupportedRule: String
+    val groupFileImported: (Int, Int, Int) -> String
+    val groupFileExported: (Int, Int) -> String
     val sortMenuTitle: String
     val nodeManageMenuTitle: String
     val sortByLatency: String
@@ -750,6 +763,23 @@ object StringsZhCn : HacBoxStrings {
     override val noNodesYet = "暂无节点"
     override val noNodesHint = "在配置页导入订阅或添加节点"
     override val importFromClipboard = "从剪贴板导入"
+    override val importLocalFile = "从本地文件导入"
+    override val importFileToGroup = "从文件导入到此分组"
+    override val exportTxtFile = "导出为 TXT 文件"
+    override val exportYamlFile = "导出为 YAML 文件"
+    override val documentPickerUnavailable = "找不到文件选择器"
+    override val groupFileTooLarge = "文件大小不能超过 16 MiB"
+    override val groupFileInvalid = "请选择非空的 UTF-8 文本文件"
+    override val groupFileDependency = "无法解析节点或策略组引用，请检查依赖或将完整配置导入新分组"
+    override val groupImportFailed = "导入失败，请检查文件内容和目标分组"
+    override val groupExportFailed = "导出失败，请检查分组和保存位置"
+    override val groupYamlUnsupportedRule = "此配置包含无法导出为 YAML 的路由条件"
+    override val groupFileImported: (Int, Int, Int) -> String = { nodes, groups, rules ->
+        "已导入 $nodes 个节点、$groups 个策略组、$rules 条规则"
+    }
+    override val groupFileExported: (Int, Int) -> String = { exported, skipped ->
+        "已导出 $exported 个节点，跳过 $skipped 个"
+    }
     override val sortMenuTitle = "排序方式"
     override val nodeManageMenuTitle = "节点管理"
     override val sortByLatency = "按延迟排序"
@@ -1367,6 +1397,23 @@ object StringsZhTw : HacBoxStrings {
     override val noNodesYet = "尚無節點"
     override val noNodesHint = "在設定檔頁匯入訂閱或新增節點"
     override val importFromClipboard = "從剪貼簿匯入"
+    override val importLocalFile = "從本機檔案匯入"
+    override val importFileToGroup = "從檔案匯入此群組"
+    override val exportTxtFile = "匯出為 TXT 檔案"
+    override val exportYamlFile = "匯出為 YAML 檔案"
+    override val documentPickerUnavailable = "找不到檔案選擇器"
+    override val groupFileTooLarge = "檔案大小不得超過 16 MiB"
+    override val groupFileInvalid = "請選擇非空白的 UTF-8 文字檔"
+    override val groupFileDependency = "無法解析節點或策略群組參照，請檢查相依性或將完整設定匯入新群組"
+    override val groupImportFailed = "匯入失敗，請檢查檔案內容與目標群組"
+    override val groupExportFailed = "匯出失敗，請檢查群組與儲存位置"
+    override val groupYamlUnsupportedRule = "此設定包含無法匯出為 YAML 的路由條件"
+    override val groupFileImported: (Int, Int, Int) -> String = { nodes, groups, rules ->
+        "已匯入 $nodes 個節點、$groups 個策略群組、$rules 條規則"
+    }
+    override val groupFileExported: (Int, Int) -> String = { exported, skipped ->
+        "已匯出 $exported 個節點，略過 $skipped 個"
+    }
     override val sortMenuTitle = "排序方式"
     override val nodeManageMenuTitle = "節點管理"
     override val sortByLatency = "依延遲排序"
@@ -1984,6 +2031,23 @@ object StringsEn : HacBoxStrings {
     override val noNodesYet = "No nodes"
     override val noNodesHint = "Import a subscription or add nodes in Profiles"
     override val importFromClipboard = "Import from Clipboard"
+    override val importLocalFile = "Import from File"
+    override val importFileToGroup = "Import File into Group"
+    override val exportTxtFile = "Export as TXT"
+    override val exportYamlFile = "Export as YAML"
+    override val documentPickerUnavailable = "No file picker available"
+    override val groupFileTooLarge = "File exceeds the 16 MiB limit"
+    override val groupFileInvalid = "Choose a nonempty UTF-8 text file"
+    override val groupFileDependency = "Unresolved node or policy group. Check references or import the full configuration into a new group."
+    override val groupImportFailed = "Import failed. Check the file and target group."
+    override val groupExportFailed = "Export failed. Check the group and save location."
+    override val groupYamlUnsupportedRule = "A routing condition in this configuration cannot be exported to YAML."
+    override val groupFileImported: (Int, Int, Int) -> String = { nodes, groups, rules ->
+        "Imported $nodes nodes, $groups groups and $rules rules"
+    }
+    override val groupFileExported: (Int, Int) -> String = { exported, skipped ->
+        "Exported $exported nodes, skipped $skipped"
+    }
     override val sortMenuTitle = "Sort"
     override val nodeManageMenuTitle = "Node Management"
     override val sortByLatency = "Sort by Latency"

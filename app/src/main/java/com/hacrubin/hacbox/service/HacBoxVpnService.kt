@@ -43,6 +43,8 @@ import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.SingBoxDashboardAssets
+import com.hacrubin.hacbox.data.repo.isTopologyTarget
+import com.hacrubin.hacbox.data.repo.routingTargets
 import com.hacrubin.hacbox.libcore.AndroidPlatform
 import com.hacrubin.hacbox.ui.i18n.resolveStrings
 import kotlinx.coroutines.CancellationException
@@ -633,10 +635,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             emptyList()
         }
         val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
-        val hasCustomRuleTargets = rules.any { r ->
-            val ob = r.outbound.trim().lowercase()
-            ob.startsWith("pg:") || ob.startsWith("node:")
-        }
+        val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode)
+        val hasCustomRuleTargets = targets.any { it.isTopologyTarget() }
         val needsTopologyCompiler = !isDirectMode && (
             usePolicyGroups ||
                 config.protocol == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN ||
@@ -695,7 +695,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         policyGroups = policyGroups,
                         allPolicyGroups = allPolicyGroups,
                         policyGroupsEnabled = usePolicyGroups,
-                        ruleOutbounds = rules.map { it.outbound },
+                        ruleOutbounds = targets,
                         serverDomainStrategy = effectiveSettings.serverDomainStrategy.singBoxValue,
                         defaultUrlTestUrl = effectiveSettings.urlTestUrl,
                         outboundMode = effectiveSettings.outboundMode.name,

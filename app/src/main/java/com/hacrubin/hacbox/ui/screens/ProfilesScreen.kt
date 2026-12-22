@@ -125,6 +125,7 @@ import kotlin.math.roundToInt
 @Composable
 fun ProfilesScreen(
     groups: List<ProxyGroupEntity>,
+    fileActions: GroupFileActions,
     routingProfiles: List<RoutingProfileEntity> = emptyList(),
     selectedGroupId: Long,
     nodeCountByGroup: Map<Long, Int>,
@@ -767,6 +768,7 @@ fun ProfilesScreen(
                                         },
                                     ),
                                 )
+                                addAll(fileActions.menuItems(strings))
                                 if (policyGroupsEnabled) {
                                     add(
                                         PrismMenuAction(
@@ -835,6 +837,13 @@ fun ProfilesScreen(
                     ),
                 )
             }
+            addAll(
+                fileActions.menuItems(
+                    strings,
+                    targetGroup,
+                    includePolicies = targetGroup.importMode.equals("FULL_CONFIG", ignoreCase = true),
+                ),
+            )
             add(
                 PrismMenuAction(
                     title = strings.edit,

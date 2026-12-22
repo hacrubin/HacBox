@@ -2,6 +2,7 @@ package com.hacrubin.hacbox.data.repo
 
 import com.hacrubin.hacbox.data.db.RoutingProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
+import com.hacrubin.hacbox.data.model.OutboundMode
 
 internal fun resolveRoutingProfileId(
     profiles: List<RoutingProfileEntity>,
@@ -19,3 +20,16 @@ internal fun resolveRoutingProfileId(
 internal fun RoutingRuleEntity.belongsToPolicyScope(originId: Long, profileId: String): Boolean =
     originGroupId == originId &&
         (originId > 0L || this.profileId.ifBlank { RoutingProfileEntity.DEFAULT_ID } == profileId)
+
+internal fun String.isTopologyTarget(): Boolean =
+    trim().startsWith("pg:", ignoreCase = true) || trim().startsWith("node:", ignoreCase = true)
+
+// Preview and runtime must compile the final target even in a MATCH-only document.
+internal fun routingTargets(
+    rules: List<RoutingRuleEntity>,
+    finalOutbound: String,
+    mode: OutboundMode,
+): List<String> = buildList {
+    rules.forEach { add(it.outbound) }
+    if (mode == OutboundMode.RULE && finalOutbound.isTopologyTarget()) add(finalOutbound)
+}

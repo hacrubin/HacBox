@@ -181,11 +181,32 @@ func SnapshotGroups(instance *box.Box, ctx context.Context) []GroupSnapshot {
 		history = service.PtrFromContext[urltest.HistoryStorage](ctx)
 	}
 
+	return snapshotGroups(om, history)
+}
+
+func snapshotGroups(om adapter.OutboundManager, history *urltest.HistoryStorage) []GroupSnapshot {
 	outbounds := om.Outbounds()
 	result := make([]GroupSnapshot, 0)
+	// Endpoints need not occur in Outbounds. Cache misses too, so a shared
+	// endpoint incurs only one history lookup across all groups.
+	delayByTag := make(map[string]int, len(outbounds))
+	delayFor := func(tag string) int {
+		if d, ok := delayByTag[tag]; ok {
+			return d
+		}
+		d := -1
+		if h := history.LoadURLTestHistory(tag); h != nil {
+			d = int(h.Delay)
+		}
+		delayByTag[tag] = d
+		return d
+	}
 	for _, ob := range outbounds {
 		og, ok := ob.(adapter.OutboundGroup)
 		if !ok {
+			if ob != nil && history != nil {
+				delayFor(ob.Tag())
+			}
 			continue
 		}
 		_, isSel := ob.(*group.Selector)
@@ -216,38 +237,36 @@ func SnapshotGroups(instance *box.Box, ctx context.Context) []GroupSnapshot {
 			cur = nextGroup.Selected(N.NetworkTCP)
 		}
 
-		delayMs := -1
-		delays := make(map[string]int, len(allCopy))
-		if history != nil {
-			if resolvedTag != "" {
-				if h := history.LoadURLTestHistory(resolvedTag); h != nil {
-					delayMs = int(h.Delay)
-				}
-			}
-			for _, memberTag := range allCopy {
-				lookupTag := memberTag
-				if mOb, loaded := om.Outbound(memberTag); loaded && mOb != nil {
-					if _, isNested := mOb.(adapter.OutboundGroup); isNested {
-						lookupTag = group.RealTag(mOb, N.NetworkTCP)
-					}
-				}
-				if h := history.LoadURLTestHistory(lookupTag); h != nil {
-					delays[memberTag] = int(h.Delay)
-				}
-			}
-		}
-
 		result = append(result, GroupSnapshot{
 			Tag:        og.Tag(),
 			Type:       og.Type(),
 			Selected:   selectedTag,
 			Resolved:   resolvedTag,
 			Chain:      chain,
-			DelayMs:    delayMs,
+			DelayMs:    -1,
 			Selectable: isSel,
 			All:        allCopy,
-			Delays:     delays,
 		})
+	}
+	if history != nil {
+		// Resolve aliases from the same selection captured for the UI. Only
+		// populating the per-group result maps scales with total membership.
+		for i := range result {
+			g := &result[i]
+			if g.Resolved != "" {
+				g.DelayMs = delayFor(g.Resolved)
+			}
+			delayByTag[g.Tag] = g.DelayMs
+		}
+		for i := range result {
+			g := &result[i]
+			g.Delays = make(map[string]int, len(g.All))
+			for _, tag := range g.All {
+				if d := delayFor(tag); d >= 0 {
+					g.Delays[tag] = d
+				}
+			}
+		}
 	}
 	return result
 }
@@ -547,6 +566,22 @@ func SetOutboundDelay(boxCtx context.Context, instance *box.Box, outboundTag str
 			Delay: uint16(d),
 		})
 	} else {
+		history.DeleteURLTestHistory(tag)
+	}
+	refreshAutoGroups(instance.Outbound(), history)
+}
+
+// ClearOutboundDelays removes a batch from live history before reevaluating
+// automatic groups once, so they never see a partially cleared subscription.
+func ClearOutboundDelays(boxCtx context.Context, instance *box.Box, tags []string) {
+	if boxCtx == nil || instance == nil || len(tags) == 0 {
+		return
+	}
+	history := service.PtrFromContext[urltest.HistoryStorage](boxCtx)
+	if history == nil {
+		return
+	}
+	for _, tag := range tags {
 		history.DeleteURLTestHistory(tag)
 	}
 	refreshAutoGroups(instance.Outbound(), history)

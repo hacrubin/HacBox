@@ -43,6 +43,7 @@ use crate::app_state::{
     TRAFFIC_HISTORY_CAPACITY, TrafficTick,
 };
 use crate::commands::{AppCommand, CommandBus};
+use crate::group_files::FileError;
 use crate::tray::TrayController;
 
 /// Pure decision gate for whether synchronous shutdown should clear the Windows WinINet proxy.
@@ -668,6 +669,20 @@ impl SnapshotPublication {
         true
     }
 
+    fn publish_latency_clear(
+        &self,
+        snap: StateSnapshot,
+        group_id: i64,
+        batch: &TestBatcher,
+        apply: impl FnOnce(StateSnapshot),
+    ) -> bool {
+        self.publish(extract_snapshot_meta(Some(&snap)), || {
+            // A newer StateSync can win the race with this reply.
+            batch.discard(group_id, &snap);
+            apply(snap);
+        })
+    }
+
     fn reconnect(&self, reset_ui: impl FnOnce()) {
         let mut order = self.0.lock().unwrap();
         order.reset();
@@ -696,6 +711,7 @@ impl Drop for SuppressStoppedGuard {
 /// Shared handle to the background runtime so OS hooks (`on_quit`, `WM_ENDSESSION`)
 /// can trigger synchronous, idempotent shutdown cleanly from any thread.
 pub struct RuntimeController {
+    test_batcher: TestBatcher,
     app_handle: AppHandle<HacAppState>,
     bus: CommandBus,
     core: Arc<CoreClient>,
@@ -890,6 +906,21 @@ impl RuntimeController {
             publication: SnapshotPublication::default(),
             latest_snapshot,
             shutdown_started: AtomicBool::new(false),
+            test_batcher: {
+                let handle = app_handle.clone();
+                TestBatcher::start(move |latencies| {
+                    handle.update(move |st, _| {
+                        st.apply_policy_latencies(&latencies);
+                        st.testing_profile_ids
+                            .retain(|id| !latencies.contains_key(id));
+                        for profile in &mut st.profiles {
+                            if let Some(ms) = latencies.get(&profile.id) {
+                                profile.latency_ms = *ms;
+                            }
+                        }
+                    });
+                })
+            },
             detached_for_core_mode: AtomicBool::new(false),
             startup_autoconnect_done: AtomicBool::new(false),
             last_synced_start_minimized: Mutex::new(None),
@@ -1139,6 +1170,7 @@ impl RuntimeController {
     fn handle_core_event(self: &Arc<Self>, event: CoreEvent) {
         match event {
             CoreEvent::StateSync(snap) => {
+                self.test_batcher.flush();
                 self.publish_snapshot(*snap);
             }
             CoreEvent::CoreState(status) => {
@@ -1225,11 +1257,7 @@ impl RuntimeController {
                     st.logs.push(entry);
                 });
             }
-            CoreEvent::UrlTestResult(payload) => {
-                self.app_handle.update(move |st, _| {
-                    st.apply_url_test_result(&payload);
-                });
-            }
+            CoreEvent::UrlTestResult(payload) => self.test_batcher.push(&payload),
             CoreEvent::EgressIp(info) => {
                 let snap = self.latest_snapshot.lock().unwrap().clone();
                 let accepted = self
@@ -1555,7 +1583,12 @@ impl RuntimeController {
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
             AppCommand::ClearLatencies(gid) => match self.core.profiles_clear_latencies(gid) {
-                Ok(snap) => self.publish_snapshot(snap),
+                Ok(snap) => {
+                    self.publication
+                        .publish_latency_clear(snap, gid, &self.test_batcher, |snap| {
+                            self.apply_current_snapshot(snap, false);
+                        });
+                }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
             AppCommand::ResetProfileTraffic => match self.core.profiles_reset_traffic() {
@@ -1570,6 +1603,56 @@ impl RuntimeController {
                 Ok(val) => self.maybe_publish_nested_state(&val),
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
+            AppCommand::ImportGroupFile {
+                path,
+                target_group_id,
+                import_mode,
+            } => {
+                let result = crate::group_files::read_text(&path).and_then(|text| {
+                    let file_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    let mut response = self
+                        .core
+                        .group_import_file(file_name, &text, target_group_id, import_mode)
+                        .map_err(|e| FileError::rpc(e, false))?;
+                    let counts = file_counts(&response, "count")?;
+                    if let Some(state) = response.get_mut("state")
+                        && let Ok(snapshot) = serde_json::from_value::<StateSnapshot>(state.take())
+                    {
+                        self.publish_snapshot(snapshot);
+                    } else if let Ok(snapshot) = self.core.get_state() {
+                        self.publish_snapshot(snapshot);
+                    }
+                    Ok(counts)
+                });
+                self.file_feedback(false, result);
+            }
+            AppCommand::ExportGroupFile {
+                group_id,
+                format,
+                path,
+                include_policies,
+            } => {
+                let result = self
+                    .core
+                    .group_export_file(group_id, format, include_policies)
+                    .map_err(|e| FileError::rpc(e, true))
+                    .and_then(|response| {
+                        let counts = file_counts(&response, "exported")?;
+                        if counts.0 > 0 {
+                            let text = response
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                                .ok_or(FileError::Export)?;
+                            crate::group_files::save_text(&path, text)?;
+                        }
+                        Ok(counts)
+                    });
+                self.file_feedback(true, result);
+            }
             AppCommand::BatchExportNodes(gid) => match self.core.profiles_export_links(gid) {
                 Ok(val) => {
                     if let Some(links) = val.get("links").and_then(Value::as_str)
@@ -1801,6 +1884,7 @@ impl RuntimeController {
             }
             AppCommand::CancelUrlTests => {
                 let _ = self.core.urltest_cancel();
+                self.test_batcher.flush();
                 self.app_handle.update(|st, _| {
                     st.testing_profile_ids.clear();
                     st.testing_groups.clear();
@@ -1818,13 +1902,42 @@ impl RuntimeController {
                     let policy_groups = resp.policy_groups;
                     self.app_handle.update(move |st, _| {
                         st.policy_groups = policy_groups;
-                        st.runtime_groups = runtime_groups;
+                        st.set_runtime_groups(runtime_groups);
                     });
                 }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
-            AppCommand::SavePolicyGroup(group) => match self.core.policy_save(&group) {
-                Ok(snap) => self.publish_snapshot(snap),
+            AppCommand::SavePolicyGroup {
+                group,
+                rule_outbounds,
+            } => match self.core.policy_save(&group) {
+                Ok(mut snap) => {
+                    // A rejected policy must leave its rules untouched. Apply only
+                    // outbound changes to rules returned by the successful save.
+                    for (id, outbound) in rule_outbounds {
+                        let Some(mut rule) = snap
+                            .rules
+                            .iter()
+                            .find(|rule| {
+                                rule.id == id
+                                    && rule.origin_group_id.unwrap_or_default()
+                                        == group.origin_group_id.unwrap_or_default()
+                            })
+                            .cloned()
+                        else {
+                            continue;
+                        };
+                        rule.outbound = outbound;
+                        match self.core.rule_save(&rule) {
+                            Ok(updated) => snap = updated,
+                            Err(err) => {
+                                self.toast(ToastTone::Error, err.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    self.publish_snapshot(snap);
+                }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
             AppCommand::DeletePolicyGroup(id) => match self.core.policy_delete(id) {
@@ -1865,6 +1978,7 @@ impl RuntimeController {
             AppCommand::TestPolicyGroup {
                 group_tag,
                 timeout_ms,
+                offline_ids,
             } => {
                 let this = Arc::clone(self);
                 let tag_ui = group_tag.clone();
@@ -1872,10 +1986,19 @@ impl RuntimeController {
                     st.testing_groups.insert(tag_ui);
                 });
                 thread::spawn(move || {
-                    let res = this.core.policy_test_group(&group_tag, timeout_ms);
+                    let res = match &offline_ids {
+                        Some(ids) => this.core.urltest_batch(ids),
+                        None => this.core.policy_test_group(&group_tag, timeout_ms),
+                    };
+                    this.test_batcher.flush();
                     let tag_done = group_tag.clone();
                     this.app_handle.update(move |st, _| {
                         st.testing_groups.remove(&tag_done);
+                        if let Some(ids) = offline_ids {
+                            for id in ids {
+                                st.testing_profile_ids.remove(&id);
+                            }
+                        }
                     });
                     match res {
                         Ok(val) => this.maybe_publish_nested_state(&val),
@@ -3265,6 +3388,27 @@ impl RuntimeController {
         }
     }
 
+    fn file_feedback(&self, export: bool, result: Result<(usize, usize), FileError>) {
+        self.app_handle.update(move |st, _| {
+            let s = st.strings();
+            match result {
+                Ok((count, skipped)) => {
+                    st.push_toast(
+                        if count == 0 {
+                            ToastTone::Warning
+                        } else {
+                            ToastTone::Success
+                        },
+                        s.file_node_counts(export, count, skipped),
+                    );
+                }
+                Err(err) => {
+                    st.push_toast(ToastTone::Error, err.message(s));
+                }
+            }
+        });
+    }
+
     fn spawn_url_test(self: &Arc<Self>, ids: Vec<i64>) {
         let ids_ui = ids.clone();
         self.app_handle.update(move |st, _| {
@@ -3275,6 +3419,7 @@ impl RuntimeController {
         let this = Arc::clone(self);
         thread::spawn(move || {
             let res = this.core.urltest_batch(&ids);
+            this.test_batcher.flush();
             this.app_handle.update(move |st, _| {
                 for id in ids {
                     st.testing_profile_ids.remove(&id);
@@ -3494,6 +3639,7 @@ impl RuntimeController {
         }
         self.stop_qr_camera_scan();
         self.sys_proxy_watcher.stop();
+        self.test_batcher.shutdown();
         self.toast_timer.shutdown();
         self.egress_probe_seq.fetch_add(1, Ordering::AcqRel);
         let detached = self.detached_for_core_mode.load(Ordering::Acquire);
@@ -4206,6 +4352,137 @@ fn build_platform_applier() -> Option<Arc<dyn UpdateApplier>> {
     }
 }
 
+fn file_counts(response: &Value, key: &str) -> Result<(usize, usize), FileError> {
+    let count = response
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or(FileError::Core)?;
+    let skipped = response.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+    Ok((count as usize, skipped as usize))
+}
+
+type Latencies = HashMap<i64, i64>;
+enum TestUpdate {
+    Result(i64, i64),
+    Flush(std::sync::mpsc::Sender<()>),
+    Discard(Option<Vec<i64>>, std::sync::mpsc::Sender<()>),
+    Stop,
+}
+
+struct TestBatcher {
+    tx: std::sync::mpsc::SyncSender<TestUpdate>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl TestBatcher {
+    fn start(mut publish: impl FnMut(Latencies) + Send + 'static) -> Self {
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        const CAP: usize = 2048;
+        let (tx, rx) = sync_channel(CAP);
+        let worker = thread::Builder::new()
+            .name("hacbox-latency".into())
+            .spawn(move || {
+                let mut pending = Latencies::new();
+                let mut deadline = Instant::now();
+                loop {
+                    let message = if pending.is_empty() {
+                        rx.recv().ok()
+                    } else if pending.len() >= CAP || Instant::now() >= deadline {
+                        publish(std::mem::take(&mut pending));
+                        continue;
+                    } else {
+                        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                            Ok(value) => Some(value),
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => None,
+                        }
+                    };
+                    match message {
+                        Some(TestUpdate::Result(id, ms)) => {
+                            if pending.is_empty() {
+                                deadline = Instant::now() + Duration::from_millis(64)
+                            }
+                            pending.insert(id, ms);
+                        }
+                        Some(TestUpdate::Flush(ack)) => {
+                            if !pending.is_empty() {
+                                publish(std::mem::take(&mut pending));
+                            }
+                            let _ = ack.send(());
+                        }
+                        Some(TestUpdate::Discard(ids, ack)) => {
+                            if let Some(ids) = ids {
+                                for id in ids {
+                                    pending.remove(&id);
+                                }
+                            } else {
+                                pending.clear();
+                            }
+                            let _ = ack.send(());
+                        }
+                        Some(TestUpdate::Stop) | None => {
+                            if !pending.is_empty() {
+                                publish(pending);
+                            }
+                            return;
+                        }
+                    }
+                }
+            })
+            .expect("latency worker");
+        Self {
+            tx,
+            worker: Mutex::new(Some(worker)),
+        }
+    }
+
+    fn push(&self, payload: &Value) {
+        if let Some(id) = payload.get("profileId").and_then(Value::as_i64) {
+            let ms = payload
+                .get("latencyMs")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            let _ = self.tx.send(TestUpdate::Result(id, ms));
+        }
+    }
+
+    // Queue the final UI update before the completion marker or authoritative snapshot.
+    fn flush(&self) {
+        self.sync(TestUpdate::Flush);
+    }
+
+    fn discard(&self, group_id: i64, snap: &StateSnapshot) {
+        let ids = (group_id > 0).then(|| {
+            snap.profiles
+                .iter()
+                .filter(|profile| profile.group_id == group_id)
+                .map(|profile| profile.id)
+                .collect()
+        });
+        self.sync(|ack| TestUpdate::Discard(ids, ack));
+    }
+
+    // Wait for any in-flight timer publication to enqueue its UI update first.
+    fn sync(&self, command: impl FnOnce(std::sync::mpsc::Sender<()>) -> TestUpdate) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(command(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Some(thread) = self.worker.lock().unwrap().take() {
+            let _ = self.tx.send(TestUpdate::Stop);
+            let _ = thread.join();
+        }
+    }
+}
+impl Drop for TestBatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4587,5 +4864,68 @@ mod tests {
             closed,
             "handoff listener must close immediately after serving one valid bootstrap"
         );
+    }
+    #[test]
+    fn url_test_clear_drops_old_results_only_for_the_cleared_group() {
+        let shown = Arc::new(Mutex::new(Latencies::new()));
+        let ui = Arc::clone(&shown);
+        let batch = TestBatcher::start(move |updates| ui.lock().unwrap().extend(updates));
+        let order = SnapshotPublication::default();
+        let mut snap = make_snap(CoreState::Stopped, "RULE", false, 1);
+        snap.snapshot_revision = Some(8);
+        snap.profiles = [(1, 10), (2, 20)]
+            .into_iter()
+            .map(|(id, group_id)| hacbox_core_client::ProxyProfile {
+                id,
+                group_id,
+                latency_ms: -1,
+                ..Default::default()
+            })
+            .collect();
+        batch.push(&serde_json::json!({"profileId":1,"latencyMs":13}));
+        batch.push(&serde_json::json!({"profileId":2,"latencyMs":23}));
+        assert!(order.publish_latency_clear(snap.clone(), 10, &batch, |_| {
+            shown.lock().unwrap().remove(&1);
+        }));
+        batch.flush();
+        assert_eq!(*shown.lock().unwrap(), Latencies::from([(2, 23)]));
+
+        batch.push(&serde_json::json!({"profileId":1,"latencyMs":17}));
+        batch.push(&serde_json::json!({"profileId":2,"latencyMs":29}));
+        snap.snapshot_revision = Some(9);
+        assert!(order.publish_latency_clear(snap.clone(), 0, &batch, |_| {
+            shown.lock().unwrap().clear();
+        }));
+        batch.flush();
+        assert!(shown.lock().unwrap().is_empty());
+
+        // A late clear response cannot erase results after a newer StateSync.
+        batch.push(&serde_json::json!({"profileId":1,"latencyMs":19}));
+        snap.snapshot_revision = Some(8);
+        assert!(!order.publish_latency_clear(snap, 10, &batch, |_| panic!("stale clear applied")));
+        batch.flush();
+        assert_eq!(*shown.lock().unwrap(), Latencies::from([(1, 19)]));
+    }
+
+    #[test]
+    fn url_test_batches_coalesce_flush_and_join() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let batch = TestBatcher::start(move |pending| tx.send(pending).unwrap());
+        for id in 1..=1500 {
+            batch.push(&serde_json::json!({"profileId":id,"latencyMs":10}));
+        }
+        batch.push(&serde_json::json!({"profileId":1,"latencyMs":17}));
+        batch.flush();
+        let updates: Vec<_> = rx.try_iter().collect();
+        assert!(updates.len() < 10);
+        let combined: Latencies = updates.into_iter().flatten().collect();
+        assert_eq!(combined.len(), 1500);
+        assert_eq!(combined[&1], 17);
+        batch.push(&serde_json::json!({"profileId":2,"latencyMs":29}));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap()[&2], 29);
+        batch.push(&serde_json::json!({"profileId":3,"latencyMs":0}));
+        batch.shutdown();
+        assert_eq!(rx.recv().unwrap()[&3], 0);
+        assert!(rx.recv().is_err());
     }
 }

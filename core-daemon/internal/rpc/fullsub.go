@@ -256,6 +256,18 @@ func (s runtimeBuilder) applyFullBundle(
 		groupTags[pg.Tag] = true
 	}
 
+	resolveFinal := func(names map[string]int64) string {
+		raw := strings.TrimSpace(bundle.FinalOutbound)
+		if raw == "" {
+			return ""
+		}
+		ref := subscription.NormalizeTargetRef(raw, groupTags, names)
+		if ref == "proxy" && !strings.EqualFold(raw, "proxy") {
+			return "block"
+		}
+		return ref
+	}
+
 	if isRefresh && len(existingProfiles) > 0 {
 		var ownedPGs []model.PolicyGroup
 		for _, pg := range source.PolicyGroups() {
@@ -310,7 +322,7 @@ func (s runtimeBuilder) applyFullBundle(
 					ownedRules = append(ownedRules, r)
 				}
 			}
-			if fullConfigArtifactsEqual(ownedPGs, candPGs, ownedRules, candRules, grp.HostsJson, candHosts) {
+			if grp.FinalOutbound == resolveFinal(existingNameToID) && fullConfigArtifactsEqual(ownedPGs, candPGs, ownedRules, candRules, grp.HostsJson, candHosts) {
 				return len(existingProfiles), len(ownedPGs), len(ownedRules), bundle.Warnings, true, nil
 			}
 		}
@@ -359,6 +371,16 @@ func (s runtimeBuilder) applyFullBundle(
 	}
 
 	importedPGs := buildImportedPolicyGroups(grp.ID, bundle.PolicyGroups, groupTags, nameToID, added)
+	if !isRefresh {
+		// A cached selection for the same tag in a different subscription
+		// must not override the first choice in this file.
+		for i := range importedPGs {
+			pg := &importedPGs[i]
+			if pg.Type == "selector" && len(pg.MemberRefs) > 0 {
+				pg.Selected = pg.MemberRefs[0]
+			}
+		}
+	}
 	importedRules := buildImportedRules(grp.ID, bundle.Rules, groupTags, nameToID)
 	hostsJson := marshalHostsJSON(bundle.Hosts)
 
@@ -371,7 +393,7 @@ func (s runtimeBuilder) applyFullBundle(
 		}
 	}
 
-	if err := candidate.ReplaceSubscriptionFullConfig(grp.ID, importedPGs, importedRules, hostsJson); err != nil {
+	if err := candidate.ReplaceSubscriptionFullConfig(grp.ID, importedPGs, importedRules, hostsJson, resolveFinal(nameToID)); err != nil {
 		return len(added), 0, 0, bundle.Warnings, true, err
 	}
 	if isRefresh {
@@ -434,7 +456,7 @@ func (s runtimeBuilder) validateSubscription(view *store.Store, groupID int64, p
 }
 
 func (s *Server) hasSubscriptionPolicies(grp model.ProxyGroup) bool {
-	if strings.TrimSpace(grp.HostsJson) != "" {
+	if grp.FinalOutbound != "" || strings.TrimSpace(grp.HostsJson) != "" {
 		return true
 	}
 	for _, pg := range s.store.PolicyGroups() {
@@ -468,8 +490,7 @@ func formatDetourSourceLabel(provider string) string {
 // existing proxy's same-named dialer-proxy / detour reference across sources (e.g. from its
 // own provider to another provider or inline config when its original entry disappears) or
 // silently switching between a node and a policy group, preserving the last working state.
-// First-time imports, newly added nodes, explicit name changes, and explicit pg:/node: refs
-// continue to work normally.
+// Explicit changes to the referenced name are still allowed.
 func validateRefreshDetourStability(
 	existingProfiles []model.ProxyProfile,
 	allProfiles []model.ProxyProfile,
@@ -520,8 +541,7 @@ func validateRefreshDetourStability(
 			rawTarget := strings.TrimSpace(bp.DialerProxyName)
 			if rawTarget == "" ||
 				strings.EqualFold(rawTarget, "DIRECT") || strings.EqualFold(rawTarget, "PASS") ||
-				strings.EqualFold(rawTarget, "REJECT") || strings.EqualFold(rawTarget, "REJECT-DROP") || strings.EqualFold(rawTarget, "BLOCK") ||
-				strings.HasPrefix(rawTarget, "pg:") || strings.HasPrefix(rawTarget, "node:") {
+				strings.EqualFold(rawTarget, "REJECT") || strings.EqualFold(rawTarget, "REJECT-DROP") || strings.EqualFold(rawTarget, "BLOCK") {
 				continue
 			}
 
@@ -638,8 +658,7 @@ func validateRefreshDetourStability(
 				m := strings.TrimSpace(rawMember)
 				if m == "" || groupTags[m] ||
 					strings.EqualFold(m, "DIRECT") || strings.EqualFold(m, "PASS") ||
-					strings.EqualFold(m, "REJECT") || strings.EqualFold(m, "REJECT-DROP") || strings.EqualFold(m, "BLOCK") ||
-					strings.HasPrefix(m, "pg:") || strings.HasPrefix(m, "node:") {
+					strings.EqualFold(m, "REJECT") || strings.EqualFold(m, "REJECT-DROP") || strings.EqualFold(m, "BLOCK") {
 					continue
 				}
 				prevProvs := oldProvsByRaw[m]

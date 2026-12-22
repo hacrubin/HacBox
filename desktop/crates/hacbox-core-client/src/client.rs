@@ -1354,6 +1354,38 @@ impl CoreClient {
         )
     }
 
+    pub fn group_import_file(
+        self: &Arc<Self>,
+        file_name: &str,
+        content: &str,
+        target_group_id: i64,
+        import_mode: &str,
+    ) -> CoreResult<Value> {
+        self.call_raw(
+            rpc_method::GROUP_IMPORT_FILE,
+            json!({
+                "fileName": file_name,
+                "content": content,
+                "targetGroupId": target_group_id,
+                "importMode": import_mode,
+            }),
+            None,
+        )
+    }
+
+    pub fn group_export_file(
+        self: &Arc<Self>,
+        group_id: i64,
+        format: &str,
+        include_policies: bool,
+    ) -> CoreResult<Value> {
+        self.call_raw(
+            rpc_method::GROUP_EXPORT_FILE,
+            json!({"groupId":group_id,"format":format,"includePolicies":include_policies}),
+            None,
+        )
+    }
+
     pub fn subscription_import_raw(
         self: &Arc<Self>,
         name: &str,

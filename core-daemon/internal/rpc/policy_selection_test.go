@@ -12,7 +12,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 )
 
-func newPolicySelectionServer(t *testing.T, exclude string) (*Server, model.PolicyGroup, model.ProxyProfile, model.ProxyProfile) {
+func newPolicySelectionServer(t testing.TB, exclude string) (*Server, model.PolicyGroup, model.ProxyProfile, model.ProxyProfile) {
 	t.Helper()
 	s := newTestRPCServer(t)
 	s.state = model.StateStopped
@@ -155,5 +155,146 @@ func TestPolicySelectionBackgroundRefresh(t *testing.T) {
 				t.Fatal("background refresh changed the active subscription or global profile")
 			}
 		})
+	}
+}
+
+func TestConcurrentPolicySelectionSnapshot(t *testing.T) {
+	s, pg, first, second := newPolicySelectionServer(t, "")
+	s.store.SetOnMutate(func() { s.stateRev.Add(1) })
+	if err := s.startCore(); err != nil {
+		t.Fatal(err)
+	}
+	generation := s.runtimeGen
+	const n = 12
+	results := make(chan uint64, n)
+	for i := range n {
+		id := []int64{first.ID, second.ID}[i%2]
+		go func() {
+			tag := fmt.Sprintf("node_%d", id)
+			raw, _ := json.Marshal(map[string]any{"groupTag": pg.Tag, "targetTag": tag, "subGroupId": first.GroupID})
+			v, err := s.dispatch("policy/select", raw)
+			if err != nil {
+				t.Error(err)
+				results <- 0
+				return
+			}
+			snap := v.(model.StateSnapshot)
+			if len(snap.RuntimeGroups) != 1 || snap.RuntimeGroups[0].Selected != tag || len(snap.PolicyGroups) != 1 || snap.PolicyGroups[0].Selected != fmt.Sprintf("node:%d", id) || snap.SnapshotRevision != snap.Status.StatusRevision {
+				t.Error("selection crossed snapshot revisions")
+			}
+			results <- snap.SnapshotRevision
+		}()
+	}
+	seen := make(map[uint64]bool, n)
+	for range n {
+		rev := <-results
+		if rev == 0 || seen[rev] {
+			t.Errorf("unexpected snapshot revision %d", rev)
+		}
+		seen[rev] = true
+	}
+	if s.runtimeGen != generation {
+		t.Error("same-group selection restarted the core")
+	}
+}
+
+func BenchmarkPolicy1500x20(b *testing.B) {
+	s, _, first, second := newPolicySelectionServer(b, "")
+	extra := make([]model.ProxyProfile, 1498)
+	for i := range extra {
+		extra[i] = model.ProxyProfile{Name: fmt.Sprintf("edge-%d", i), Protocol: first.Protocol, Config: first.Config}
+	}
+	if _, err := s.store.AddProfiles(first.GroupID, extra); err != nil {
+		b.Fatal(err)
+	}
+	for i := range 19 {
+		if _, err := s.store.SavePolicyGroup(model.PolicyGroup{Tag: fmt.Sprintf("group-%d", i), Type: "selector", IncludeAllNodes: true, SourceGroupIds: []int64{-1}, IncludeRegex: ".+", ExcludeRegex: "expired"}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	s.store.SetOnMutate(func() { s.stateRev.Add(1) })
+	if err := s.startCore(); err != nil {
+		b.Fatal(err)
+	}
+	gen := s.runtimeGen
+	b.Run("StateSnapshot", func(b *testing.B) {
+		for b.Loop() {
+			snap := s.stateSnapshot()
+			if len(snap.Profiles) != 1500 || len(snap.RuntimeGroups) != 20 {
+				b.Fatal(len(snap.Profiles), len(snap.RuntimeGroups))
+			}
+		}
+	})
+	b.Run("Select", func(b *testing.B) {
+		ids := []int64{first.ID, second.ID}
+		i := 0
+		for b.Loop() {
+			i++
+			raw, _ := json.Marshal(map[string]any{"groupTag": "Main", "targetTag": fmt.Sprintf("node_%d", ids[i%2]), "subGroupId": first.GroupID})
+			before := s.stateRev.Load()
+			value, err := s.dispatch("policy/select", raw)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if s.runtimeGen != gen || value.(model.StateSnapshot).SnapshotRevision <= before {
+				b.Fatal("unexpected restart or stale revision")
+			}
+		}
+	})
+}
+
+func TestClearLatenciesLiveHistory(t *testing.T) {
+	s, pg, first, _ := newPolicySelectionServer(t, "")
+	other, err := s.store.CreateGroup(model.ProxyGroup{Name: "Other", Type: model.GroupManual})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := s.store.SaveProfile(model.ProxyProfile{Name: "Other", GroupID: other.ID, Protocol: model.ProtocolSOCKS5, Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "node.invalid", ServerPort: 1080}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg.MemberRefs = append(pg.MemberRefs, fmt.Sprintf("node:%d", foreign.ID))
+	if _, err = s.store.SavePolicyGroup(pg); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.startCore(); err != nil {
+		t.Fatal(err)
+	}
+	tag := func(id int64) string { return fmt.Sprintf("node_%d", id) }
+	for _, id := range []int64{first.ID, foreign.ID} {
+		if err = s.store.UpdateProfileLatency(id, 27); err != nil {
+			t.Fatal(err)
+		}
+		s.engine.SetOutboundDelay(tag(id), 27)
+	}
+	if groups := s.engine.OutboundGroups(); len(groups) != 1 || groups[0].DelayMs != 27 || groups[0].Delays[tag(foreign.ID)] != 27 {
+		t.Fatal("fixture missing history")
+	}
+	if _, err := s.dispatch("profiles/clearLatencies", json.RawMessage("{\"groupId\":\"invalid\"}")); err == nil {
+		t.Fatal("invalid scope cleared all latencies")
+	}
+	for _, gid := range []int64{first.GroupID, 0} {
+		raw, _ := json.Marshal(map[string]any{"groupId": gid})
+		res, err := s.dispatch("profiles/clearLatencies", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := res.(model.StateSnapshot)
+		for _, p := range snap.Profiles {
+			want := -1
+			if gid > 0 && p.ID == foreign.ID {
+				want = 27
+			}
+			if p.LatencyMs != want {
+				t.Error("profile latency scope mismatch")
+			}
+		}
+		live := snap.RuntimeGroups[0]
+		if _, exists := live.Delays[tag(first.ID)]; exists || live.DelayMs != -1 {
+			t.Error("live history restored a cleared latency")
+		}
+		if _, exists := live.Delays[tag(foreign.ID)]; exists != (gid > 0) {
+			t.Error("wrong scope for other subscription")
+		}
 	}
 }

@@ -38,6 +38,8 @@ pub mod rpc_method {
     pub const PROFILES_RESET_TRAFFIC: &str = "profiles/resetTraffic";
     pub const PROFILES_DELETE_TIMED_OUT: &str = "profiles/deleteTimedOut";
     pub const PROFILES_DEDUPLICATE: &str = "profiles/deduplicate";
+    pub const GROUP_IMPORT_FILE: &str = "group/importFile";
+    pub const GROUP_EXPORT_FILE: &str = "group/exportFile";
     pub const PROFILES_EXPORT_LINKS: &str = "profiles/exportLinks";
     pub const SUBSCRIPTION_REFRESH_ALL: &str = "subscription/refreshAll";
     pub const PROFILE_EXPORT_LINK: &str = "profile/exportLink";
@@ -113,7 +115,7 @@ pub mod rpc_method {
     pub const AGENT_AUDIT: &str = "agent/audit/list";
     pub const AGENT_ROLLBACK: &str = "agent/rollback/apply";
 
-    pub const ALL: [&str; 86] = [
+    pub const ALL: [&str; 88] = [
         AGENT_STATUS,
         AGENT_ROTATE,
         AGENT_AUDIT,
@@ -143,6 +145,8 @@ pub mod rpc_method {
         PROFILES_RESET_TRAFFIC,
         PROFILES_DELETE_TIMED_OUT,
         PROFILES_DEDUPLICATE,
+        GROUP_IMPORT_FILE,
+        GROUP_EXPORT_FILE,
         PROFILES_EXPORT_LINKS,
         SUBSCRIPTION_REFRESH_ALL,
         PROFILE_EXPORT_LINK,
@@ -221,6 +225,9 @@ pub fn default_timeout_ms(method: &str) -> u64 {
     match method {
         rpc_method::POLICY_TEST_GROUP
         | rpc_method::URLTEST_BATCH
+        | rpc_method::GROUP_IMPORT_FILE
+        | rpc_method::GROUP_EXPORT_FILE
+        | rpc_method::SUBSCRIPTION_IMPORT_RAW
         | rpc_method::SUBSCRIPTION_ADD
         | rpc_method::SUBSCRIPTION_REFRESH
         | rpc_method::SUBSCRIPTION_REFRESH_ALL

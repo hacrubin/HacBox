@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -50,10 +51,14 @@ func IsElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
-func IsRunningAsService() bool {
+// The process launch context cannot change during its lifetime. Probing it
+// for each snapshot would enumerate the process tree on the selector path.
+var serviceProcess = sync.OnceValue(func() bool {
 	ok, err := svc.IsWindowsService()
 	return err == nil && ok
-}
+})
+
+func IsRunningAsService() bool { return serviceProcess() }
 
 func Status(coreExecPath string) model.PrivilegeStatus {
 	elevated := IsElevated()

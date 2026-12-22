@@ -17,6 +17,7 @@ hacbox-ui = { path = "../../crates/hacbox-ui" }
 hacbox-updater = { path = "../../crates/hacbox-updater", default-features = false }
 hacbox-win-runtime = { path = "../../crates/hacbox-win-runtime" }
 procwatch = { workspace = true }
+regex = "1"
 rune = { workspace = true }
 rune-kit = { workspace = true }
 rune-shell = { workspace = true }

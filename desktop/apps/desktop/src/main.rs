@@ -10,6 +10,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod app_state;
 pub mod commands;
+mod group_files;
 pub mod memory_reclaim;
 pub mod pages;
 pub mod renderer;
@@ -271,7 +272,11 @@ fn view_titlebar(
     } else if matches!(state.page, NavPage::Proxies | NavPage::PolicyGroups) {
         let is_policy_mode = state.page == NavPage::PolicyGroups
             || state.settings.policy_groups_enabled.unwrap_or(false);
-        let active_group_id = state.effective_proxy_group_id();
+        let active_group_id = if is_policy_mode {
+            state.active_outbound_group_id()
+        } else {
+            state.effective_proxy_group_id()
+        };
         let visible_count = if active_group_id > 0 {
             state
                 .profiles
@@ -284,88 +289,94 @@ fn view_titlebar(
         let is_en = s.locale == ResolvedLocale::En;
         let is_tw = s.locale == ResolvedLocale::ZhTw;
 
-        // 1. QR Code Import (opens 1:1 Electron QR Import sheet)
+        let add_key = "titlebar-proxies-add-menu";
+        let add_open = state.is_popover_open(add_key);
         actions.push(prism_top_icon_button(
             theme,
-            "titlebar-proxies-import-qr",
-            HacGlyph::QrCode,
-            s.import_qr_code,
+            add_key,
+            HacGlyph::Add,
+            s.add_import,
+            add_open,
             false,
-            false,
-            move |st: &mut HacAppState| {
-                st.open_qr_import(active_group_id.max(0));
-            },
+            move |st: &mut HacAppState| st.toggle_popover(add_key),
         ));
-        // 2. Direct Clipboard Import (reads clipboard immediately without opening ImportDialog)
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-proxies-import-uri",
-            HacGlyph::Clipboard,
-            s.import_clipboard,
-            false,
-            false,
-            move |st: &mut HacAppState, tx: &mut Tx| {
-                st.import_clipboard_text_direct(tx, active_group_id.max(0));
-            },
-        ));
-        // 3. Add Node / New Policy Group
-        if is_policy_mode {
-            actions.push(prism_top_icon_button(
+        if add_open {
+            let mut items = Vec::new();
+            if is_policy_mode {
+                items.push(
+                    PrismMenuItem::new(
+                        "proxies-add-policy",
+                        s.policy_group_add,
+                        move |st: &mut HacAppState| {
+                            st.open_policy_group_editor(PolicyGroupDraft {
+                                group_type: "selector".into(),
+                                include_all_nodes: true,
+                                source_group_ids: vec![-1],
+                                origin_group_id: st.policy_origin_for_group(active_group_id),
+                                ..Default::default()
+                            });
+                        },
+                    )
+                    .glyph(HacGlyph::Add),
+                );
+            }
+            items.extend([
+                PrismMenuItem::new(
+                    "proxies-add-node",
+                    s.add_node,
+                    move |st: &mut HacAppState| {
+                        st.open_node_editor(NodeEditorDraft {
+                            group_id: active_group_id,
+                            protocol: "VLESS".into(),
+                            server_port: "443".into(),
+                            ..Default::default()
+                        });
+                    },
+                )
+                .glyph(HacGlyph::Edit),
+                PrismMenuItem::new(
+                    "proxies-add-chain",
+                    s.add_chain,
+                    move |st: &mut HacAppState| {
+                        st.open_chain_editor(ChainEditorDraft {
+                            group_id: active_group_id,
+                            ..Default::default()
+                        });
+                    },
+                )
+                .glyph(HacGlyph::Link),
+                group_files::import_item(
+                    "proxies-add-file",
+                    s.local_file,
+                    if is_policy_mode { 0 } else { active_group_id },
+                )
+                .divider_before(true),
+                PrismMenuItem::new_tx(
+                    "proxies-add-clipboard",
+                    s.import_clipboard,
+                    move |st: &mut HacAppState, tx| {
+                        st.import_clipboard_text_direct(tx, active_group_id)
+                    },
+                )
+                .glyph(HacGlyph::Clipboard),
+                PrismMenuItem::new(
+                    "proxies-add-qr",
+                    s.import_qr_code,
+                    move |st: &mut HacAppState| st.open_qr_import(active_group_id),
+                )
+                .glyph(HacGlyph::QrCode),
+            ]);
+            prism_popover_menu(
                 theme,
-                "titlebar-pg-add",
-                HacGlyph::Add,
-                s.policy_group_add,
-                false,
-                false,
-                |st: &mut HacAppState| {
-                    st.open_policy_group_editor(PolicyGroupDraft {
-                        group_type: "selector".to_string(),
-                        include_all_nodes: true,
-                        ..Default::default()
-                    });
-                },
-            ));
-        } else {
-            actions.push(prism_top_icon_button(
-                theme,
-                "titlebar-proxies-add-node",
-                HacGlyph::Add,
-                s.add_node,
-                false,
-                false,
-                move |st: &mut HacAppState| {
-                    st.open_node_editor(NodeEditorDraft {
-                        group_id: active_group_id.max(0),
-                        protocol: "VLESS".to_string(),
-                        server_port: "443".to_string(),
-                        ..Default::default()
-                    });
-                },
-            ));
+                add_key,
+                true,
+                Placement::BottomEnd,
+                items,
+                |st: &mut HacAppState| st.close_popover(),
+                layer,
+            );
         }
-        // 4. New Chain Proxy
-        let chain_tip = if is_en {
-            "New Chain Proxy"
-        } else if is_tw {
-            "新建鏈式代理"
-        } else {
-            "新建链式代理"
-        };
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-proxies-add-chain",
-            HacGlyph::Link,
-            chain_tip,
-            false,
-            false,
-            move |st: &mut HacAppState| {
-                st.open_chain_editor(ChainEditorDraft {
-                    group_id: active_group_id.max(0),
-                    ..Default::default()
-                });
-            },
-        ));
-        // 5. Dynamic Grid Columns Cycle (Node Mode only)
+
         if !is_policy_mode {
             let eff_cols = state.effective_proxy_grid_columns();
             let next_cols = if eff_cols >= 4 { 1 } else { eff_cols + 1 };
@@ -395,7 +406,6 @@ fn view_titlebar(
                 },
             ));
         }
-        // 6. More (`•••`) Popover Menu
         let more_key = "titlebar-proxies-more";
         let more_open = state.is_popover_open(more_key);
         let more_tip = if is_en {
@@ -430,19 +440,22 @@ fn view_titlebar(
                     "恢复默认模板"
                 };
                 vec![
-                    PrismMenuItem::new(
-                        "proxies-more-add-node",
-                        s.add_node,
-                        move |st: &mut HacAppState| {
-                            st.open_node_editor(NodeEditorDraft {
-                                group_id: active_group_id.max(0),
-                                protocol: "VLESS".to_string(),
-                                server_port: "443".to_string(),
-                                ..Default::default()
-                            });
-                        },
+                    group_files::export_item(
+                        "proxies-more-yaml",
+                        s.save_policy_yaml,
+                        active_group_id,
+                        "yaml",
+                        true,
                     )
-                    .glyph(HacGlyph::Edit),
+                    .disabled(visible_count == 0),
+                    group_files::export_item(
+                        "proxies-more-txt",
+                        s.save_nodes_txt,
+                        active_group_id,
+                        "txt",
+                        false,
+                    )
+                    .disabled(visible_count == 0),
                     PrismMenuItem::new(
                         "proxies-more-strip-emoji",
                         strip_label,
@@ -455,7 +468,8 @@ fn view_titlebar(
                             });
                         },
                     )
-                    .selected(strip_emojis),
+                    .selected(strip_emojis)
+                    .divider_before(true),
                     PrismMenuItem::new(
                         "proxies-more-reset-preset",
                         reset_label,
@@ -465,14 +479,29 @@ fn view_titlebar(
                             });
                         },
                     )
-                    .glyph(HacGlyph::Sync)
-                    .divider_before(true),
+                    .glyph(HacGlyph::Sync),
                 ]
             } else {
                 vec![
+                    group_files::export_item(
+                        "proxies-more-txt",
+                        s.save_txt,
+                        active_group_id,
+                        "txt",
+                        false,
+                    )
+                    .disabled(visible_count == 0),
+                    group_files::export_item(
+                        "proxies-more-yaml",
+                        s.save_yaml,
+                        active_group_id,
+                        "yaml",
+                        false,
+                    )
+                    .disabled(visible_count == 0),
                     PrismMenuItem::new(
                         "proxies-more-export",
-                        s.export_all_nodes,
+                        s.copy_nodes,
                         move |st: &mut HacAppState| {
                             st.dispatch(AppCommand::BatchExportNodes(active_group_id));
                         },
@@ -493,6 +522,7 @@ fn view_titlebar(
                         },
                     )
                     .glyph(HacGlyph::Deduplicate)
+                    .divider_before(true)
                     .disabled(visible_count < 2),
                     PrismMenuItem::new(
                         "proxies-more-clear",
@@ -533,24 +563,19 @@ fn view_titlebar(
             );
         }
 
-        // 7. Primary Pill: `[⚡ 并发测速]` (1:1 Electron: stays Primary + disabled `测速中…`, NEVER red!)
-        let first_runtime_tag = if is_policy_mode && state.is_running() {
-            state.runtime_groups.first().map(|g| g.tag.clone())
+        let first_policy_tag = if is_policy_mode {
+            pages::core_pages::primary_test_group(state)
         } else {
             None
         };
-        let is_testing = if first_runtime_tag.is_some() {
-            !state.testing_groups.is_empty()
-        } else {
-            !state.testing_profile_ids.is_empty()
-        };
-        let test_disabled = if is_testing {
-            true
-        } else if first_runtime_tag.is_some() {
-            false
-        } else {
-            visible_count == 0
-        };
+        let is_testing = !state.testing_profile_ids.is_empty()
+            || (is_policy_mode && !state.testing_groups.is_empty());
+        let test_disabled = is_testing
+            || if is_policy_mode {
+                first_policy_tag.is_none()
+            } else {
+                visible_count == 0
+            };
         actions.push(prism_pill_button(
             theme,
             "titlebar-proxies-test-all",
@@ -561,13 +586,9 @@ fn view_titlebar(
             test_disabled,
             move |st: &mut HacAppState| {
                 st.close_popover();
-                if let Some(ref tag) = first_runtime_tag {
-                    st.testing_groups.insert(tag.clone());
-                    st.dispatch(AppCommand::TestPolicyGroup {
-                        group_tag: tag.clone(),
-                        timeout_ms: 5000,
-                    });
-                } else {
+                if let Some(ref tag) = first_policy_tag {
+                    pages::core_pages::request_group_test(st, tag);
+                } else if !is_policy_mode {
                     let ids: Vec<i64> = st
                         .profiles
                         .iter()
@@ -580,10 +601,12 @@ fn view_titlebar(
             },
         ));
     } else if state.page == NavPage::Profiles {
-        let has_subs = state
-            .groups
-            .iter()
-            .any(|g| g.group_type.eq_ignore_ascii_case("SUBSCRIPTION"));
+        let has_subs = state.groups.iter().any(|g| {
+            g.group_type.eq_ignore_ascii_case("SUBSCRIPTION")
+                || g.subscription_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+        });
         let is_policy_mode = state.settings.policy_groups_enabled.unwrap_or(false);
 
         if has_subs {
@@ -611,41 +634,60 @@ fn view_titlebar(
                 },
             ));
         }
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-profiles-import-qr",
-            HacGlyph::QrCode,
-            s.import_qr_code,
-            false,
-            false,
-            |st: &mut HacAppState| st.open_qr_import(0),
-        ));
-        actions.push(prism_top_icon_button(
-            theme,
-            "titlebar-profiles-import-paste",
-            HacGlyph::Clipboard,
-            s.import_clipboard,
-            false,
-            false,
-            |st: &mut HacAppState, tx: &mut Tx| {
-                st.import_clipboard_text_direct(tx, 0);
-            },
-        ));
+        let key = "titlebar-profiles-add-menu";
         actions.push(prism_pill_button(
             theme,
-            "titlebar-profiles-add-sub",
+            key,
             s.add_subscription,
             Some(HacGlyph::Add),
             PrismButtonVariant::Primary,
             PrismButtonSize::Sm,
             false,
-            |st: &mut HacAppState| {
-                st.open_import_dialog(ImportDraft {
-                    initial_tab: Some(0),
-                    ..Default::default()
-                });
-            },
+            move |st: &mut HacAppState| st.toggle_popover(key),
         ));
+        if state.is_popover_open(key) {
+            let dialog = |tab| {
+                move |st: &mut HacAppState| {
+                    st.open_import_dialog(ImportDraft {
+                        initial_tab: Some(tab),
+                        auto_update: true,
+                        auto_update_interval_hr: 24,
+                        import_mode: if is_policy_mode { "full" } else { "nodes" }.into(),
+                        ..Default::default()
+                    });
+                }
+            };
+            let items = vec![
+                PrismMenuItem::new("profiles-add-link", s.add_config_link, dialog(0))
+                    .glyph(HacGlyph::Link),
+                group_files::import_item("profiles-add-file", s.local_file, 0),
+                PrismMenuItem::new_tx(
+                    "profiles-add-clipboard",
+                    s.import_clipboard,
+                    |st: &mut HacAppState, tx| st.import_clipboard_text_direct(tx, 0),
+                )
+                .glyph(HacGlyph::Clipboard),
+                PrismMenuItem::new(
+                    "profiles-add-qr",
+                    s.import_qr_code,
+                    |st: &mut HacAppState| st.open_qr_import(0),
+                )
+                .glyph(HacGlyph::QrCode),
+                PrismMenuItem::new("profiles-add-paste", s.paste_config, dialog(1))
+                    .glyph(HacGlyph::Edit),
+                PrismMenuItem::new("profiles-add-local", s.new_local_group, dialog(2))
+                    .glyph(HacGlyph::Add),
+            ];
+            prism_popover_menu(
+                theme,
+                key,
+                true,
+                Placement::BottomEnd,
+                items,
+                |st: &mut HacAppState| st.close_popover(),
+                layer,
+            );
+        }
     }
 
     let mut spec = PrismTitleBarSpec::new(title_str)
@@ -758,7 +800,13 @@ pub fn view_shell(state: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
                     .pr(gutter)
                     .pt(6.0)
                     .pb(28.0)
-                    .child(col().w_full().max_w(1600.0).child(page_el)),
+                    .child(
+                        col()
+                            .key(format!("page-content-{}", state.page.key()))
+                            .w_full()
+                            .max_w(1600.0)
+                            .child(page_el),
+                    ),
             )
     };
 
@@ -2070,7 +2118,7 @@ mod tests {
         );
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, AppCommand::SavePolicyGroup(_)))
+                .any(|c| matches!(c, AppCommand::SavePolicyGroup { .. }))
         );
         assert!(
             cmds.iter()
@@ -2439,7 +2487,7 @@ mod tests {
             include_all_nodes: true,
             ..Default::default()
         }];
-        st.runtime_groups = vec![OutboundGroupSnapshot {
+        st.set_runtime_groups(vec![OutboundGroupSnapshot {
             tag: "Proxy".into(),
             group_type: "selector".into(),
             selected: "JP Tokyo IEPL 01".into(),
@@ -2453,7 +2501,7 @@ mod tests {
                 "US San Jose 04".into(),
             ],
             ..Default::default()
-        }];
+        }]);
         st.rules = vec![
             RoutingRule {
                 id: 1,
@@ -3278,6 +3326,268 @@ mod tests {
     }
 
     #[test]
+    fn new_policy_saves_in_active_subscription_with_scoped_sources_and_refs() {
+        use hacbox_core_client::PolicyGroup;
+
+        let (tx, rx) = mpsc::channel();
+        let mut state = build_qa_showcase_state();
+        state.bus = CommandBus::new(tx);
+        state.settings.policy_groups_enabled = Some(true);
+        state.navigate(NavPage::PolicyGroups);
+        let gid = state.active_outbound_group_id();
+        state
+            .groups
+            .iter_mut()
+            .find(|g| g.id == gid)
+            .unwrap()
+            .import_mode = Some("FULL_CONFIG".into());
+        state.policy_groups = vec![
+            PolicyGroup {
+                id: 1,
+                tag: "Pool".into(),
+                origin_group_id: Some(gid),
+                ..Default::default()
+            },
+            PolicyGroup {
+                id: 2,
+                tag: "Pool".into(),
+                ..Default::default()
+            },
+        ];
+        let mut rt = Runtime::new(state, view_shell, (1280.0, 1000.0), Env::new(false, 1.0));
+        rt.enable_key_warnings();
+        rt.frame(0.0);
+        click_key(&mut rt, "titlebar-proxies-add-menu");
+        click_key(&mut rt, "proxies-add-policy");
+        rt.update(|s, _| s.modal_edits.pg_tag.text = "Extra".into());
+        rt.frame(0.05);
+        let shows_foreign_group = rt.find("modal-pg-ref-grp-2").is_some();
+        click_key(&mut rt, "modal-pg-ref-grp-1");
+        click_key(&mut rt, "modal-pg-save");
+        let saved = drain_commands(&rx)
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::SavePolicyGroup {
+                    group,
+                    rule_outbounds,
+                } => {
+                    assert!(rule_outbounds.is_empty());
+                    Some(group)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(saved.source_group_ids, [-1]);
+        assert_eq!(saved.origin_group_id, Some(gid));
+        assert_eq!(saved.member_refs, ["pg:Pool"]);
+        assert!(!shows_foreign_group);
+        assert_eq!(
+            PolicyGroupDraft::from_policy_group(&saved, &[]).node_source,
+            "current_sub"
+        );
+        assert!(rt.key_warnings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn policy_rule_changes_travel_with_the_save_and_stay_in_scope() {
+        use hacbox_core_client::{PolicyGroup, RoutingRule};
+
+        let (tx, rx) = mpsc::channel();
+        let mut state = build_qa_showcase_state();
+        state.bus = CommandBus::new(tx);
+        let gid = state.active_outbound_group_id();
+        let group = PolicyGroup {
+            id: 1,
+            tag: "Pool".into(),
+            origin_group_id: Some(gid),
+            ..Default::default()
+        };
+        state.policy_groups = vec![group.clone()];
+        state.rules = vec![
+            RoutingRule {
+                id: 1,
+                outbound: "pg:Pool".into(),
+                origin_group_id: Some(gid),
+                ..Default::default()
+            },
+            RoutingRule {
+                id: 2,
+                outbound: "Pool".into(),
+                ..Default::default()
+            },
+            RoutingRule {
+                id: 3,
+                outbound: "PROXY".into(),
+                origin_group_id: Some(gid),
+                ..Default::default()
+            },
+        ];
+        let mut draft = PolicyGroupDraft::from_policy_group(&group, &state.rules);
+        assert_eq!(draft.bound_rule_ids, [1]);
+        draft.bound_rule_ids = vec![3];
+        state.open_policy_group_editor(draft);
+        let mut rt = Runtime::new(state, view_shell, (1280.0, 1000.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        click_key(&mut rt, "modal-pg-save");
+        let commands = drain_commands(&rx);
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::SaveRoutingRule(_)))
+        );
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            AppCommand::SavePolicyGroup { rule_outbounds, .. }
+            if rule_outbounds == &[(1, "PROXY".into()), (3, "Pool".into())]
+        )));
+    }
+
+    #[test]
+    fn group_file_menus_dispatch_scoped_commands() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = build_qa_showcase_state();
+        state.bus = CommandBus::new(tx);
+        state.settings.policy_groups_enabled = Some(false);
+        state.navigate(NavPage::Proxies);
+        let gid = state.effective_proxy_group_id();
+        let group = state.groups.iter_mut().find(|g| g.id == gid).unwrap();
+        group.name = "Test: Config".into();
+        group.import_mode = Some("FULL_CONFIG".into());
+        let mut rt = Runtime::new(state, view_shell, (1280.0, 1000.0), Env::new(false, 1.0));
+        rt.enable_key_warnings();
+        rt.frame(0.0);
+        click_key(&mut rt, "titlebar-proxies-add-menu");
+        for k in [
+            "proxies-add-node",
+            "proxies-add-chain",
+            "proxies-add-qr",
+            "proxies-add-clipboard",
+        ] {
+            assert!(rt.find(k).is_some(), "{k}");
+        }
+        assert!(rt.find("proxies-add-policy").is_none());
+        rt.capture_subtree_pixels("kit-root").expect("CPU add menu");
+        click_key(&mut rt, "proxies-add-file");
+        let (_, opts) = rt.file_dialog().unwrap();
+        assert_eq!(
+            opts.filters[0].1,
+            ["txt", "yaml", "yml", "json", "conf", "ovpn"]
+        );
+        assert!(!opts.add_to_recent);
+        rt.resolve_file_dialog(Some("example.yaml".into())).unwrap();
+        rt.frame(0.05);
+        assert!(drain_commands(&rx).iter().any(|cmd|matches!(cmd,AppCommand::ImportGroupFile{target_group_id,import_mode:"NODES_ONLY",..} if *target_group_id==gid)));
+        click_key(&mut rt, "titlebar-proxies-more");
+        assert!(rt.find("proxies-more-export").is_some());
+        click_key(&mut rt, "proxies-more-txt");
+        assert_eq!(
+            rt.file_dialog().unwrap().1.file_name.as_deref(),
+            Some("Test_ Config.txt")
+        );
+        rt.resolve_file_dialog(Some("nodes.txt".into())).unwrap();
+        rt.frame(0.05);
+        assert!(drain_commands(&rx).iter().any(|cmd|matches!(cmd,AppCommand::ExportGroupFile{group_id,format:"txt",include_policies:false,..} if *group_id==gid)));
+        click_key(&mut rt, "titlebar-proxies-more");
+        click_key(&mut rt, "proxies-more-yaml");
+        rt.resolve_file_dialog(Some("nodes.yaml".into())).unwrap();
+        rt.frame(0.05);
+        assert!(drain_commands(&rx).iter().any(|cmd|matches!(cmd,AppCommand::ExportGroupFile{group_id,format:"yaml",include_policies:false,..} if *group_id==gid)));
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(true);
+            s.navigate(NavPage::PolicyGroups);
+        });
+        rt.frame(0.05);
+        assert!(rt.find("titlebar-proxies-grid-cols").is_none());
+        click_key(&mut rt, "titlebar-proxies-add-menu");
+        assert!(rt.find("proxies-add-policy").is_some());
+        click_key(&mut rt, "proxies-add-file");
+        rt.resolve_file_dialog(Some("policy.yaml".into())).unwrap();
+        rt.frame(0.05);
+        assert!(drain_commands(&rx).iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ImportGroupFile {
+                target_group_id: 0,
+                import_mode: "FULL_CONFIG",
+                ..
+            }
+        )));
+        click_key(&mut rt, "titlebar-proxies-more");
+        assert!(rt.find("proxies-more-strip-emoji").is_some());
+        click_key(&mut rt, "proxies-more-yaml");
+        rt.resolve_file_dialog(Some("config.yaml".into())).unwrap();
+        rt.frame(0.05);
+        assert!(drain_commands(&rx).iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ExportGroupFile {
+                format: "yaml",
+                include_policies: true,
+                ..
+            }
+        )));
+        rt.update(|s, _| s.navigate(NavPage::Profiles));
+        rt.frame(0.05);
+        for (tab, key) in [
+            "profiles-add-link",
+            "profiles-add-paste",
+            "profiles-add-local",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            click_key(&mut rt, "titlebar-profiles-add-menu");
+            assert!(rt.find("profiles-add-qr").is_some());
+            click_key(&mut rt, key);
+            assert!(matches!(rt.state.modal, ActiveModal::ImportDialog(_)));
+            assert_eq!(rt.state.modal_edits.import_tab, tab);
+            rt.update(|s, _| s.close_modal());
+            rt.frame(0.1);
+        }
+        click_key(&mut rt, "titlebar-profiles-add-menu");
+        rt.capture_subtree_pixels("kit-root")
+            .expect("CPU profile menu");
+        click_key(&mut rt, "profiles-add-file");
+        rt.resolve_file_dialog(Some("config.YML".into())).unwrap();
+        rt.frame(0.05);
+        assert!(drain_commands(&rx).iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ImportGroupFile {
+                target_group_id: 0,
+                import_mode: "FULL_CONFIG",
+                ..
+            }
+        )));
+        click_key(&mut rt, &format!("prof-more-{gid}"));
+        assert!(rt.find(&format!("prof-menu-file-{gid}")).is_some());
+        assert!(rt.find(&format!("prof-menu-txt-{gid}")).is_some());
+        click_key(&mut rt, &format!("prof-menu-yaml-{gid}"));
+        rt.resolve_file_dialog(Some("configuration.yaml".into()))
+            .unwrap();
+        rt.frame(0.05);
+        assert!(drain_commands(&rx).iter().any(|cmd|matches!(cmd,AppCommand::ExportGroupFile{group_id,format:"yaml",include_policies:true,..} if *group_id==gid)));
+        rt.update(|s, _| {
+            s.groups.clear();
+            s.profiles.clear();
+            s.settings.policy_groups_enabled = Some(false);
+        });
+        rt.frame(0.05);
+        assert!(rt.find("titlebar-profiles-refresh-all").is_none());
+        assert!(rt.find("titlebar-profiles-overrides").is_none());
+        click_key(&mut rt, "profiles-empty-add");
+        click_key(&mut rt, "profiles-add-file");
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.05);
+        assert!(
+            !drain_commands(&rx)
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::ImportGroupFile { .. }))
+        );
+        assert!(
+            rt.key_warnings().unwrap().is_empty(),
+            "{:?}",
+            rt.key_warnings()
+        );
+    }
+
+    #[test]
     fn headless_proxies_titlebar_popovers_and_settings_proxy_mode_work() {
         let (tx, rx) = mpsc::channel();
         let mut st = build_qa_showcase_state();
@@ -3289,12 +3599,8 @@ mod tests {
         let mut rt = Runtime::new(st, view_shell, (1280.0, 1400.0), Env::new(false, 1.0));
         rt.frame(0.0);
 
-        // 1. Proxies TitleBar exposes exact 6 circular icons + Test All pill in Node Mode
         for key in [
-            "titlebar-proxies-import-qr",
-            "titlebar-proxies-import-uri",
-            "titlebar-proxies-add-node",
-            "titlebar-proxies-add-chain",
+            "titlebar-proxies-add-menu",
             "titlebar-proxies-grid-cols",
             "titlebar-proxies-more",
             "titlebar-proxies-test-all",
@@ -3339,23 +3645,21 @@ mod tests {
         click_key(&mut rt, "settings-ipv6-seg-2");
         assert_eq!(rt.state.settings.ipv6_mode, "PREFER");
 
-        // 5. Profiles TitleBar exposes 5 actions in Policy Mode with subscriptions + Ctrl/Cmd+B toggles sidebar
         rt.update(|s, _| s.navigate(NavPage::Profiles));
         rt.frame(1.0 / 60.0);
         for key in [
             "titlebar-profiles-refresh-all",
             "titlebar-profiles-overrides",
-            "titlebar-profiles-import-qr",
-            "titlebar-profiles-import-paste",
-            "titlebar-profiles-add-sub",
+            "titlebar-profiles-add-menu",
         ] {
             assert!(
                 rt.find(key).is_some(),
                 "expected Profiles TitleBar control '{key}' to be laid out"
             );
         }
-        // Point 6A: Profiles TitleBar Clipboard button reads clipboard directly (NEVER opens ImportDialog)
-        click_key(&mut rt, "titlebar-profiles-import-paste");
+        click_key(&mut rt, "titlebar-profiles-add-menu");
+        rt.frame(0.05);
+        click_key(&mut rt, "profiles-add-clipboard");
         assert!(
             matches!(rt.state.modal, ActiveModal::None),
             "Clipboard import button must import directly without opening ImportDialog"

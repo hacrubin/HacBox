@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -111,7 +112,7 @@ func (b *ParsedBundle) HasFullConfig() bool {
 	if b == nil {
 		return false
 	}
-	return len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0
+	return len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0 || b.FinalOutbound != ""
 }
 
 // ErrNotFullConfig lets callers try a node list without hiding validation failures.
@@ -347,7 +348,7 @@ func mergeProviderProxiesDetailed(bundle *ParsedBundle, spec ProxyProviderSpec, 
 			effectiveDNS = mergeClashDNSConfig(bundle.dnsCfg, extractClashDNSConfig(map[string]any{"dns": doc.DNS}))
 		}
 		for _, m := range doc.Proxies {
-			if node, ok := parseClashProxyMap(m, effectiveDNS); ok {
+			if node, ok := ParseClashProxy(m, effectiveDNS); ok {
 				entries = append(entries, node)
 			}
 		}
@@ -385,6 +386,40 @@ func filterMatchName(p ParsedProxy) string {
 	return p.Name
 }
 
+// ResolveNodeDetours binds a node-only import to this document, never to
+// an unrelated profile ID or policy group already present in the store.
+func ResolveNodeDetours(bundle *ParsedBundle) error {
+	if bundle == nil {
+		return nil
+	}
+	if err := ResolveBundleDetours(bundle); err != nil {
+		return errors.New("ambiguous upstream proxy in file")
+	}
+	// Each proxy has at most one upstream. Revisiting the current walk
+	// means a cycle, while a previous walk is already known to terminate.
+	visited := make([]int, len(bundle.Proxies))
+	for start := range bundle.Proxies {
+		for i := start; ; {
+			if visited[i] == start+1 {
+				return errors.New("upstream proxy cycle in file")
+			}
+			if visited[i] != 0 {
+				break
+			}
+			visited[i] = start + 1
+			p := &bundle.Proxies[i]
+			if p.DialerProxyIndex == nil {
+				if target := strings.TrimSpace(p.DialerProxyName); target != "" && !isBuiltinDetourTarget(target) {
+					return errors.New("node-only import requires all upstream proxies in the file")
+				}
+				break
+			}
+			i = *p.DialerProxyIndex
+		}
+	}
+	return nil
+}
+
 // ResolveBundleDetours resolves per-proxy dialer-proxy / detour references to concrete
 // bundle.Proxies indices when referencing a node, preferring a unique match within the proxy's
 // own source (same provider or inline) so name collisions from unrelated sources never hijack chains.
@@ -419,8 +454,7 @@ func ResolveBundleDetours(bundle *ParsedBundle) error {
 		p.DialerProxyIndex = nil
 		target := strings.TrimSpace(p.DialerProxyName)
 		if target == "" || isBuiltinDetourTarget(target) ||
-			strings.EqualFold(target, "REJECT") || strings.EqualFold(target, "REJECT-DROP") || strings.EqualFold(target, "BLOCK") ||
-			strings.HasPrefix(target, "pg:") || strings.HasPrefix(target, "node:") {
+			strings.EqualFold(target, "REJECT") || strings.EqualFold(target, "REJECT-DROP") || strings.EqualFold(target, "BLOCK") {
 			continue
 		}
 		// Policy groups explicitly declared in the subscription take precedence over
@@ -758,6 +792,20 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 		}
 	}
 
+	// Older files can spell a group as pg:<tag>. Literal names take
+	// precedence, and aliases are confined to groups in this document.
+	localTarget := func(raw string) string {
+		name := strings.TrimSpace(raw)
+		if tag, prefixed := strings.CutPrefix(name, "pg:"); prefixed {
+			_, literalNode := nodeByName[name]
+			_, literalGroup := groupByTag[name]
+			if _, ok := groupByTag[tag]; ok && !literalNode && !literalGroup {
+				return tag
+			}
+		}
+		return name
+	}
+
 	// Phase 1: Full 3-color DFS across ALL explicit edges (proxy -> detour, group -> explicit member).
 	// Never short-circuit on a valid sibling: sing-box compiles every explicit edge.
 	const (
@@ -772,16 +820,11 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 		if strings.HasPrefix(vertex, "P:") {
 			pName := strings.TrimPrefix(vertex, "P:")
 			if bp, ok := nodeByName[pName]; ok {
-				target := strings.TrimSpace(bp.DialerProxyName)
+				target := localTarget(bp.DialerProxyName)
 				if target != "" && !isBuiltinDetourTarget(target) {
 					next := ""
 					if bp.DialerProxyIndex != nil && *bp.DialerProxyIndex >= 0 && *bp.DialerProxyIndex < len(bundle.Proxies) {
 						next = "P:" + bundle.Proxies[*bp.DialerProxyIndex].Name
-					} else if strings.HasPrefix(target, "pg:") {
-						tag := strings.TrimPrefix(target, "pg:")
-						if _, exists := groupByTag[tag]; exists {
-							next = "G:" + tag
-						}
 					} else if _, exists := groupByTag[target]; exists {
 						next = "G:" + target
 					} else if _, exists := nodeByName[target]; exists {
@@ -807,18 +850,13 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 					explicitCount = 0
 				}
 				for _, rawMember := range pg.Members[:explicitCount] {
-					m := strings.TrimSpace(rawMember)
+					m := localTarget(rawMember)
 					if m == "" || isBuiltinDetourTarget(m) ||
 						strings.EqualFold(m, "REJECT") || strings.EqualFold(m, "REJECT-DROP") || strings.EqualFold(m, "BLOCK") {
 						continue
 					}
 					next := ""
-					if strings.HasPrefix(m, "pg:") {
-						subTag := strings.TrimPrefix(m, "pg:")
-						if _, exists := groupByTag[subTag]; exists {
-							next = "G:" + subTag
-						}
-					} else if _, exists := groupByTag[m]; exists {
+					if _, exists := groupByTag[m]; exists {
 						next = "G:" + m
 					} else if _, exists := nodeByName[m]; exists {
 						next = "P:" + m
@@ -891,18 +929,12 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 			explicitCount = 0
 		}
 		for _, rawMember := range pg.Members[:explicitCount] {
-			m := strings.TrimSpace(rawMember)
+			m := localTarget(rawMember)
 			if m == "" {
 				continue
 			}
 			if isBuiltinDetourTarget(m) {
 				return true
-			}
-			if strings.HasPrefix(m, "pg:") {
-				if groupHasResolvableTarget(strings.TrimPrefix(m, "pg:"), ancestors, blockedGroups) {
-					return true
-				}
-				continue
 			}
 			if _, isGroup := groupByTag[m]; isGroup {
 				if groupHasResolvableTarget(m, ancestors, blockedGroups) {
@@ -954,7 +986,7 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 	}
 
 	proxyResolvesCleanly = func(bp ParsedProxy, ancestors map[string]bool, blockedGroups map[string]bool) bool {
-		target := strings.TrimSpace(bp.DialerProxyName)
+		target := localTarget(bp.DialerProxyName)
 		if target == "" || isBuiltinDetourTarget(target) {
 			return true
 		}
@@ -971,9 +1003,6 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 			}
 			return proxyResolvesCleanly(nextProxy, ancestors, blockedGroups)
 		}
-		if strings.HasPrefix(target, "pg:") {
-			return groupHasResolvableTarget(strings.TrimPrefix(target, "pg:"), ancestors, blockedGroups)
-		}
 		if _, isGroup := groupByTag[target]; isGroup {
 			return groupHasResolvableTarget(target, ancestors, blockedGroups)
 		}
@@ -987,7 +1016,7 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 	}
 
 	for _, p := range bundle.Proxies {
-		target := strings.TrimSpace(p.DialerProxyName)
+		target := localTarget(p.DialerProxyName)
 		if target == "" || isBuiltinDetourTarget(target) {
 			continue
 		}
@@ -996,16 +1025,6 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 			nextProxy := bundle.Proxies[*p.DialerProxyIndex]
 			if !proxyResolvesCleanly(nextProxy, ancestors, make(map[string]bool)) {
 				return fmt.Errorf("unresolved detour dependency: proxy %q chain through %q has no valid target", p.Name, target)
-			}
-			continue
-		}
-		if strings.HasPrefix(target, "pg:") {
-			tag := strings.TrimPrefix(target, "pg:")
-			if _, exists := groupByTag[tag]; !exists {
-				return fmt.Errorf("unresolved detour dependency: proxy %q requires missing policy group %q", p.Name, tag)
-			}
-			if !groupHasResolvableTarget(tag, ancestors, make(map[string]bool)) {
-				return fmt.Errorf("unresolved detour dependency: proxy %q requires policy group %q with no valid members", p.Name, tag)
 			}
 			continue
 		}
@@ -1041,14 +1060,18 @@ func NormalizeTargetRef(raw string, groupTags map[string]bool, nodeNameToID map[
 	case "PASS":
 		return "direct"
 	}
-	if strings.HasPrefix(t, "pg:") || strings.HasPrefix(t, "node:") {
-		return t
-	}
 	if groupTags[t] {
 		return "pg:" + t
 	}
 	if id, ok := nodeNameToID[t]; ok && id > 0 {
 		return fmt.Sprintf("node:%d", id)
+	}
+	if tag, ok := strings.CutPrefix(t, "pg:"); ok && groupTags[tag] {
+		return t
+	}
+	// A file cannot refer to a host database ID or another subscription.
+	if strings.HasPrefix(t, "pg:") || strings.HasPrefix(t, "node:") {
+		return "block"
 	}
 	return "proxy"
 }
@@ -1152,7 +1175,7 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			if !ok {
 				continue
 			}
-			p, ok := parseClashProxyMap(m, dnsCfg)
+			p, ok := ParseClashProxy(m, dnsCfg)
 			if !ok {
 				if pType := strings.TrimSpace(strVal(m["type"])); pType != "" {
 					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid %s proxy %q", pType, strings.TrimSpace(strVal(m["name"]))))
@@ -1280,19 +1303,30 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 	// 5. Rules (order-preserving contiguous aggregation by target outbound)
 	if rl, ok := raw["rules"].([]any); ok {
 		var atoms []ParsedRuleAtom
+		flush := func() {
+			var rules []ParsedRule
+			rules, bundle.Warnings = compactMihomoRuleAtoms(atoms, bundle.Warnings)
+			bundle.Rules = append(bundle.Rules, rules...)
+			atoms = atoms[:0]
+		}
 		for _, item := range rl {
 			line := strVal(item)
+			if rule, ok := parseCombinedRule(line); ok {
+				flush()
+				bundle.Rules = append(bundle.Rules, rule)
+				continue
+			}
 			atom, ok := ParseMihomoRuleLine(line)
 			if !ok {
 				continue
 			}
 			if atom.Kind == "MATCH" {
 				bundle.FinalOutbound = atom.Outbound
-				continue
+				break
 			}
 			atoms = append(atoms, atom)
 		}
-		bundle.Rules, bundle.Warnings = compactMihomoRuleAtoms(atoms, bundle.Warnings)
+		flush()
 	}
 
 	// 6. Static hosts
@@ -1508,6 +1542,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		}
 	}
 
+	aliases := make(map[string]string)
 	for _, item := range outbounds {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -1516,7 +1551,12 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		t := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
 		tag := strings.TrimSpace(strVal(m["tag"]))
 		switch t {
-		case "direct", "block", "dns":
+		case "direct", "block":
+			if tag != "" {
+				aliases[tag] = strings.ToUpper(t)
+			}
+			continue
+		case "dns":
 			continue
 		case "selector", "urltest", "fallback":
 			if tag == "" {
@@ -1529,6 +1569,9 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 				URL:         strVal(m["url"]),
 				IntervalSec: parseDurationSeconds(strVal(m["interval"]), 600),
 				ToleranceMs: intVal(m["tolerance"], 50),
+			}
+			if t == "selector" {
+				moveMemberFirst(pg.Members, strings.TrimSpace(strVal(m["default"])))
 			}
 			bundle.PolicyGroups = append(bundle.PolicyGroups, pg)
 		default:
@@ -1584,6 +1627,26 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		}
 	}
 
+	// sing-box names its direct and block outbounds independently of their type.
+	if len(aliases) > 0 {
+		resolve := func(name *string) {
+			if builtin, ok := aliases[*name]; ok {
+				*name = builtin
+			}
+		}
+		resolve(&bundle.FinalOutbound)
+		for i := range bundle.Proxies {
+			resolve(&bundle.Proxies[i].DialerProxyName)
+		}
+		for i := range bundle.Rules {
+			resolve(&bundle.Rules[i].Outbound)
+		}
+		for _, pg := range bundle.PolicyGroups {
+			for i := range pg.Members {
+				resolve(&pg.Members[i])
+			}
+		}
+	}
 	if dnsObj, ok := root["dns"].(map[string]any); ok {
 		if servers, ok := dnsObj["servers"].([]any); ok {
 			for _, item := range servers {
@@ -1631,7 +1694,8 @@ func SingBoxTCPOnly(value any) bool {
 	return strings.EqualFold(strings.TrimSpace(strVal(value)), "tcp")
 }
 
-func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool) {
+// ParseClashProxy shares protocol defaults and transport options across both import modes.
+func ParseClashProxy(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool) {
 	t := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
 	name := strings.TrimSpace(strVal(m["name"]))
 	server := strings.TrimSpace(strVal(m["server"]))
@@ -1639,8 +1703,12 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 	if port <= 0 {
 		port = parseFirstPort(firstNonEmpty(strVal(m["ports"]), strVal(m["port-range"])))
 	}
-	if name == "" || server == "" || port <= 0 {
+	if server == "" || port <= 0 {
 		return ParsedProxy{}, false
+	}
+	// Resolve upstreams against the same nodes accepted by nodes-only imports.
+	if name == "" {
+		name = fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port)
 	}
 
 	cfg := topology.ProxyConfig{
@@ -1682,6 +1750,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		cfg.UUID = strVal(m["uuid"])
 		cfg.AlterID = intVal(m["alterId"], 0)
 		cfg.Security = firstNonEmpty(strVal(m["cipher"]), "auto")
+		cfg.PacketEncoding = firstNonEmpty(strVal(m["packet-encoding"]), "xudp")
 		cfg.TlsEnabled = boolVal(m["tls"])
 		cfg.Sni = firstNonEmpty(strVal(m["servername"]), strVal(m["sni"]))
 		if ro, ok := m["reality-opts"].(map[string]any); ok {
@@ -1723,7 +1792,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		cfg.HopInterval = strVal(m["hop-interval"])
 	case "hysteria":
 		cfg.Protocol = "HYSTERIA"
-		cfg.Password = firstNonEmpty(strVal(m["auth-str"]), strVal(m["auth_str"]), strVal(m["auth"]))
+		cfg.Password = cmp.Or(strVal(m["auth-str"]), strVal(m["auth_str"]), strVal(m["auth"]))
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
 		cfg.ObfsPassword = strVal(m["obfs"])
@@ -1771,7 +1840,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		cfg.Username = firstNonEmpty(strVal(m["username"]), strVal(m["user"]), "root")
 		cfg.Password = strVal(m["password"])
 		cfg.SshPrivateKey = firstNonEmpty(strVal(m["private-key"]), strVal(m["private_key"]))
-		cfg.SshPrivateKeyPassphrase = firstNonEmpty(strVal(m["private-key-passphrase"]), strVal(m["private_key_passphrase"]))
+		cfg.SshPrivateKeyPassphrase = cmp.Or(strVal(m["private-key-passphrase"]), strVal(m["private_key_passphrase"]))
 		cfg.SshHostKey = anyToStringSlice(m["host-key"])
 		cfg.SshClientVersion = strVal(m["client-version"])
 	case "snell":
@@ -1800,6 +1869,15 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		cfg.WgPeerPublicKey = strVal(m["public-key"])
 		cfg.WgPreSharedKey = strVal(m["pre-shared-key"])
 		cfg.WgMtu = intVal(m["mtu"], 1280)
+		if raw, ok := m["reserved"].([]any); ok && len(raw) == 3 {
+			for _, value := range raw {
+				n := intVal(value, -1)
+				if n < 0 || n > 255 {
+					return ParsedProxy{}, false
+				}
+				cfg.WgReserved = append(cfg.WgReserved, n)
+			}
+		}
 		var addrs []string
 		if ip := strVal(m["ip"]); ip != "" {
 			if !strings.Contains(ip, "/") {
@@ -1822,6 +1900,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		cfg.Password = strVal(m["password"])
 		cfg.NaiveQuic = boolVal(m["quic"])
 		cfg.NaiveUot = boolVal(m["udp"]) || boolVal(m["udp-over-tcp"])
+		cfg.NaiveInsecureConcurrency = intVal(m["insecure-concurrency"], 0)
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
 	case "ssr", "shadowsocksr":
@@ -1850,6 +1929,14 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		cfg.MieruHandshakeMode = strVal(m["handshake-mode"])
 		cfg.MieruTrafficPattern = strVal(m["traffic-pattern"])
 		cfg.MieruMtu = intVal(m["mtu"], 0)
+		if d, ok := m["dialer"].(map[string]any); ok {
+			cfg.MieruDialerProtocol = strVal(d["protocol"])
+			cfg.MieruDialerHost = strVal(d["host"])
+			cfg.MieruDialerPort = intVal(d["port"], 0)
+			cfg.MieruDialerUdpAssociate = boolVal(d["socks5-udp-associate"])
+			cfg.MieruDialerUsername = strVal(d["username"])
+			cfg.MieruDialerPassword = strVal(d["password"])
+		}
 	case "trusttunnel":
 		cfg.Protocol = "TRUSTTUNNEL"
 		cfg.Username = strVal(m["username"])

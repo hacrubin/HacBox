@@ -1074,7 +1074,10 @@ pub(super) fn view_policy_group_modal(
                 .as_deref()
                 .filter(|id| !id.trim().is_empty())
                 .unwrap_or("default");
-            if r_pid != active_rp {
+            let origin = draft.origin_group_id.unwrap_or_default();
+            if r.origin_group_id.unwrap_or_default() != origin
+                || (origin == 0 && r_pid != active_rp)
+            {
                 continue;
             }
             let rid = r.id;
@@ -1250,6 +1253,9 @@ pub(super) fn view_policy_group_modal(
                 |st: &mut HacAppState| st.toggle_popover("modal-pg-source-select"),
                 |st: &mut HacAppState, val: &str| {
                     if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                        if val == "sub" && d.node_source != val {
+                            d.source_group_ids.retain(|&id| id > 0);
+                        }
                         d.node_source = val.to_string();
                         d.include_all_nodes = val != "manual";
                     }
@@ -1360,21 +1366,25 @@ pub(super) fn view_policy_group_modal(
         ),
     ];
     for pg in &state.policy_groups {
-        if pg.id == draft.id || pg.tag == draft.tag {
+        if pg.id == draft.id
+            || pg.tag == draft.tag
+            || pg.origin_group_id.unwrap_or_default() != draft.origin_group_id.unwrap_or_default()
+        {
             continue;
         }
-        let gref = format!("group:{}", pg.tag);
-        let active = draft.member_refs.contains(&gref);
+        let target = pg.tag.clone();
+        let gref = format!("pg:{target}");
+        let active = draft.member_refs.iter().any(|r| r == &gref || r == &target);
         outbound_chips.push(filter_chip(
             theme,
             format!("modal-pg-ref-grp-{}", pg.id),
-            format!("{} · {}", s.pg_member_group, pg.tag),
+            format!("{} {}", s.pg_member_group, pg.tag),
             None,
             active,
             move |st: &mut HacAppState| {
                 if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
-                    if let Some(pos) = d.member_refs.iter().position(|r| r == &gref) {
-                        d.member_refs.remove(pos);
+                    if active {
+                        d.member_refs.retain(|r| r != &gref && r != &target);
                     } else {
                         d.member_refs.push(gref.clone());
                     }
@@ -1617,7 +1627,7 @@ pub(super) fn view_policy_group_modal(
             Some(HacGlyph::Check),
             PrismButtonVariant::Primary,
             PrismButtonSize::Md,
-            false,
+            draft.sources().is_none(),
             |st: &mut HacAppState| {
                 let ActiveModal::PolicyGroupEditor(d) = st.modal.clone() else {
                     return;
@@ -1635,39 +1645,27 @@ pub(super) fn view_policy_group_modal(
                     return;
                 }
 
-                // P0 Bug #3 fix: clone existing PolicyGroup by id before mutating
-                // so `selected`, `hidden`, `order_index`, `origin_group_id` are never lost!
+                let Some((include_all, source_gids)) = d.sources() else {
+                    return;
+                };
                 let mut pg = if d.id > 0 {
-                    st.policy_groups
-                        .iter()
-                        .find(|g| g.id == d.id)
-                        .cloned()
-                        .unwrap_or_else(|| PolicyGroup {
-                            id: d.id,
-                            ..Default::default()
-                        })
+                    let Some(existing) = st.policy_groups.iter().find(|g| {
+                        g.id == d.id
+                            && g.origin_group_id.unwrap_or_default()
+                                == d.origin_group_id.unwrap_or_default()
+                    }) else {
+                        st.push_toast(ToastTone::Warning, st.strings().file_missing);
+                        return;
+                    };
+                    existing.clone()
                 } else {
                     PolicyGroup {
+                        origin_group_id: d.origin_group_id,
                         order_index: st.policy_groups.len() as i64,
                         ..Default::default()
                     }
                 };
                 let old_tag = pg.tag.clone();
-
-                let (include_all, source_gids) = match d.node_source.as_str() {
-                    "manual" => (false, Vec::new()),
-                    "all" => (true, vec![-1]),
-                    "sub" => {
-                        let gids: Vec<i64> = d
-                            .source_group_ids
-                            .iter()
-                            .copied()
-                            .filter(|&id| id > 0)
-                            .collect();
-                        (true, gids)
-                    }
-                    _ => (true, Vec::new()),
-                };
 
                 pg.tag = tag.clone();
                 pg.group_type = if d.group_type.trim().is_empty() {
@@ -1707,22 +1705,32 @@ pub(super) fn view_policy_group_modal(
                     .clamp(60, 86_400);
                 pg.interrupt_exist_connections = d.interrupt_exist_connections;
 
-                st.dispatch(AppCommand::SavePolicyGroup(Box::new(pg)));
-
-                // Reconcile bound routing rules
-                let bound_set: HashSet<i64> = d.bound_rule_ids.iter().copied().collect();
-                let rules_snapshot = st.rules.clone();
-                for mut rule in rules_snapshot {
+                let bound_set: HashSet<_> = d.bound_rule_ids.into_iter().collect();
+                let mut rule_outbounds = Vec::new();
+                for rule in &st.rules {
+                    if rule.origin_group_id.unwrap_or_default()
+                        != pg.origin_group_id.unwrap_or_default()
+                    {
+                        continue;
+                    }
+                    let was_bound = !old_tag.is_empty()
+                        && (rule.outbound == old_tag
+                            || rule.outbound.strip_prefix("pg:") == Some(old_tag.as_str()));
                     let want_bound = bound_set.contains(&rule.id);
-                    if want_bound && rule.outbound != tag {
-                        rule.outbound = tag.clone();
-                        st.dispatch(AppCommand::SaveRoutingRule(Box::new(rule)));
-                    } else if !want_bound && !old_tag.is_empty() && rule.outbound == old_tag {
-                        rule.outbound = "PROXY".to_string();
-                        st.dispatch(AppCommand::SaveRoutingRule(Box::new(rule)));
+                    // The core updates unchanged bindings as part of a rename.
+                    if was_bound != want_bound {
+                        let outbound = if want_bound {
+                            tag.clone()
+                        } else {
+                            "PROXY".into()
+                        };
+                        rule_outbounds.push((rule.id, outbound));
                     }
                 }
-
+                st.dispatch(AppCommand::SavePolicyGroup {
+                    group: Box::new(pg),
+                    rule_outbounds,
+                });
                 st.close_modal();
             },
         ),

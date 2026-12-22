@@ -474,10 +474,11 @@ pub fn view_routing(
         .and_then(|p| p.origin_group_id)
         .is_some_and(|gid| gid > 0);
 
+    let active_group_id = state.active_outbound_group_id();
     let is_bound_to_active_sub = state
         .groups
         .iter()
-        .find(|g| g.id == state.settings.selected_group_id)
+        .find(|g| g.id == active_group_id)
         .and_then(|g| g.routing_profile_id.as_deref())
         .is_some_and(|rp_id| routing_profile_id_matches(rp_id, &active_pid));
 

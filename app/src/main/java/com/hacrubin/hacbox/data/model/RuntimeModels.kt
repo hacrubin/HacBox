@@ -135,6 +135,22 @@ data class TopologyProfileInputDto(
 )
 
 @Serializable
+internal data class GroupYamlRequest(
+    val profiles: List<TopologyProfileInputDto>,
+    val policyGroups: List<PolicyGroupDto> = emptyList(),
+    val rules: List<ParsedFullRuleDto> = emptyList(),
+    val finalOutbound: String = "",
+    val hosts: Map<String, List<String>> = emptyMap(),
+)
+
+@Serializable
+internal data class GroupFileExport(
+    val content: String,
+    val exported: Int,
+    val skipped: Int,
+)
+
+@Serializable
 data class TopologyCompileRequestDto(
     val activeProfileId: Long,
     val activeGroupId: Long,
@@ -242,7 +258,8 @@ data class FullSubscriptionBundleDto(
     val dependencyError: String = "",
 ) {
     val hasFullConfig: Boolean
-        get() = policyGroups.isNotEmpty() || rules.isNotEmpty() || hosts.isNotEmpty() || proxyProviders.isNotEmpty()
+        get() = policyGroups.isNotEmpty() || rules.isNotEmpty() || hosts.isNotEmpty() ||
+            proxyProviders.isNotEmpty() || finalOutbound.isNotBlank()
 }
 
 @Serializable

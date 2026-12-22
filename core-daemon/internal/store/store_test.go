@@ -1,8 +1,10 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
@@ -306,7 +308,7 @@ func TestFullSubRefreshPreservesManualQuickRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	feed := []model.RoutingRule{{Name: "feed", Enabled: true, Domains: "news.example", Outbound: "proxy"}}
-	if err := s.ReplaceSubscriptionFullConfig(grp.ID, nil, feed, ""); err != nil {
+	if err := s.ReplaceSubscriptionFullConfig(grp.ID, nil, feed, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.SaveRule(model.RoutingRule{
@@ -319,7 +321,7 @@ func TestFullSubRefreshPreservesManualQuickRules(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReplaceSubscriptionFullConfig(grp.ID, nil, feed, ""); err != nil {
+	if err := s.ReplaceSubscriptionFullConfig(grp.ID, nil, feed, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	eff, _ := s.EffectiveRoutingForGroup(grp.ID, true, "default")
@@ -407,5 +409,151 @@ func TestR5StoreRegressions(t *testing.T) {
 	got, ok := s.GetProfile(oldProf.ID)
 	if !ok || got.RxBytes != 18 || got.LatencyMs != 55 {
 		t.Fatalf("expected replaced endpoint to keep synced metrics (18, 55), got (%d, %d)", got.RxBytes, got.LatencyMs)
+	}
+}
+
+func TestFullConfigFinalOutboundLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := s.CreateGroup(model.ProxyGroup{Name: "Plan", Type: model.GroupManual, ImportMode: "FULL_CONFIG"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := model.ProxyProfile{Name: "exit", Protocol: model.ProtocolSOCKS5, Config: model.ProxyConfig{
+		Protocol: model.ProtocolSOCKS5, Server: "example.invalid", ServerPort: 1080,
+	}}
+	profiles, err := s.AddProfiles(group.ID, []model.ProxyProfile{node, node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := func(id int64) string { return fmt.Sprintf("node:%d", id) }
+	check := func(want string) {
+		t.Helper()
+		rules, final := s.EffectiveRoutingForGroup(group.ID, true, model.DefaultRoutingProfileID)
+		if len(rules) != 0 || final != want {
+			t.Fatalf("expected only final %q, got %d rules and %q", want, len(rules), final)
+		}
+	}
+	if err := s.ReplaceSubscriptionFullConfig(group.ID, nil, nil, "", ref(profiles[1].ID)); err != nil {
+		t.Fatal(err)
+	}
+	// Metadata updates from older clients omit the imported target.
+	group.Name = "Renamed"
+	if _, err := s.UpdateGroup(group); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(ref(profiles[1].ID))
+	if _, final := s.EffectiveRoutingForGroup(group.ID, false, ""); final == ref(profiles[1].ID) {
+		t.Fatal("nodes-only mode applied a subscription route")
+	}
+	removed, _, changed, err := s.DeduplicateProfiles(group.ID)
+	if err != nil || removed != 1 || !changed {
+		t.Fatal("deduplication did not update routing")
+	}
+	check(ref(profiles[0].ID))
+	next, err := s.ReplaceGroupProfiles(group.ID, []model.ProxyProfile{node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(ref(next[0].ID))
+	if err := s.DeleteProfile(next[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	check("block")
+	group.ImportMode = "NODES_ONLY"
+	got, err := s.UpdateGroup(group)
+	if err != nil || got.FinalOutbound != "" {
+		t.Fatal("downgraded group retained an imported route")
+	}
+}
+
+func TestRenamePolicyGroupRespectsSubscriptionScope(t *testing.T) {
+	s := &Store{staged: true}
+	for _, origin := range []int64{0, 1, 2} {
+		id := origin + 1
+		groupID := origin
+		group := model.ProxyGroup{ID: origin, ImportMode: "FULL_CONFIG", FinalOutbound: "pg:shared"}
+		if origin == 0 {
+			groupID = 3
+			group = model.ProxyGroup{ID: groupID, ImportMode: "NODES_ONLY"}
+		}
+		s.data.Groups = append(s.data.Groups, group)
+		s.data.PolicyGroups = append(s.data.PolicyGroups,
+			model.PolicyGroup{ID: id, OriginGroupId: origin, Tag: "shared"},
+			model.PolicyGroup{ID: id + 3, OriginGroupId: origin, Tag: "select", Selected: "shared", MemberRefs: []string{"pg:shared"}})
+		s.data.Rules = append(s.data.Rules, model.RoutingRule{ID: id, OriginGroupId: origin, Outbound: "pg:shared"})
+		s.data.Profiles = append(s.data.Profiles, model.ProxyProfile{ID: id, GroupID: groupID, Config: model.ProxyConfig{DetourRef: "pg:shared", ChainHops: []string{"pg:shared"}}})
+	}
+	for _, rename := range []struct {
+		id  int64
+		tag string
+	}{{2, "local"}, {1, "global"}} {
+		pg := s.data.PolicyGroups[(rename.id-1)*2]
+		pg.Tag = rename.tag
+		if _, err := s.SavePolicyGroup(pg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, want := range []string{"pg:global", "pg:local", "pg:shared"} {
+		pg := s.data.PolicyGroups[2*i+1]
+		cfg := s.data.Profiles[i].Config
+		if pg.MemberRefs[0] != want || strings.TrimPrefix(pg.Selected, "pg:") != strings.TrimPrefix(want, "pg:") ||
+			s.data.Rules[i].Outbound != want || cfg.DetourRef != want || cfg.ChainHops[0] != want ||
+			(i != 0 && s.data.Groups[i].FinalOutbound != want) {
+			t.Fatalf("policy rename changed references outside origin %d", i)
+		}
+	}
+	if err := s.DeletePolicyGroup(2); err != nil {
+		t.Fatal(err)
+	}
+	if s.data.Groups[1].FinalOutbound != "block" || s.data.Groups[2].FinalOutbound != "pg:shared" {
+		t.Fatal("deleting a policy group changed a different subscription's final route")
+	}
+}
+
+func TestFinalOutboundWaitsForOwnedPolicySync(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := s.Settings()
+	state.PolicyGroupsEnabled = true
+	const target = "pg:shared"
+	const groupID = 5
+	group := model.ProxyGroup{ID: groupID, Name: "Plan", Type: model.GroupSubscription, ImportMode: "FULL_CONFIG", FinalOutbound: target}
+	foreign := model.PolicyGroup{ID: 1, Tag: "shared"}
+	if err := s.ReplaceSyncedState(state, []model.ProxyGroup{group}, nil, nil, []model.PolicyGroup{foreign}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, final := s.EffectiveRoutingForGroup(groupID, true, ""); final != "block" {
+		t.Fatal("missing subscription policy resolved to an unrelated global policy")
+	}
+	if g, _ := s.GetGroup(groupID); g.FinalOutbound != target {
+		t.Fatal("partial sync destroyed a pending final route")
+	}
+	owned := model.PolicyGroup{ID: 2, Tag: "shared", OriginGroupId: groupID}
+	if err := s.ReplaceSyncedState(state, s.Groups(), nil, nil, []model.PolicyGroup{owned}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, final := s.EffectiveRoutingForGroup(groupID, true, ""); final != target {
+		t.Fatal("owned policy sync did not restore the subscription route")
+	}
+	if err := s.DeletePolicyGroup(owned.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, final := s.EffectiveRoutingForGroup(groupID, s.Settings().PolicyGroupsEnabled, ""); final != "block" {
+		t.Fatal("removing the last policy group bypassed the final route")
 	}
 }

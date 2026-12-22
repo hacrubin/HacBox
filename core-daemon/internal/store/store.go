@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -479,6 +480,43 @@ func (s *Store) normalizeLocked() {
 	}
 }
 
+// A subscription and its policy groups can arrive in separate sync modules.
+// Block an unresolved final without overwriting the reference waiting for sync.
+func (s *Store) effectiveFinalLocked(g model.ProxyGroup) string {
+	switch g.FinalOutbound {
+	case "", "proxy", "direct", "block":
+		return g.FinalOutbound
+	}
+	if tag, ok := strings.CutPrefix(g.FinalOutbound, "pg:"); ok {
+		for i := range s.data.PolicyGroups {
+			pg := &s.data.PolicyGroups[i]
+			if pg.OriginGroupId == g.ID && pg.Tag == tag {
+				return g.FinalOutbound
+			}
+		}
+	} else if raw, ok := strings.CutPrefix(g.FinalOutbound, "node:"); ok {
+		if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id > 0 {
+			for i := range s.data.Profiles {
+				p := &s.data.Profiles[i]
+				if p.GroupID == g.ID && p.ID == id {
+					return g.FinalOutbound
+				}
+			}
+		}
+	}
+	return "block"
+}
+
+// A deliberate local deletion is permanent, even if the same tag is later reused.
+func (s *Store) blockDeletedFinalLocked(groupID int64, ref string) {
+	for i := range s.data.Groups {
+		g := &s.data.Groups[i]
+		if g.ID == groupID && g.FinalOutbound == ref {
+			g.FinalOutbound = "block"
+		}
+	}
+}
+
 // ErrStagedRevisionConflict is returned when a staged store view tries to commit after
 // another concurrent configuration change has already committed to the live store.
 var ErrStagedRevisionConflict = errors.New("configuration changed during staged validation; retry")
@@ -835,11 +873,14 @@ func (s *Store) UpdateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
 		if s.data.Groups[i].ID == g.ID {
 			prevData := clonePersistedData(s.data)
 			prev := s.data.Groups[i]
+			// Imported routing data is updated only with the full document.
+			g.FinalOutbound = prev.FinalOutbound
 			downgradedFromFull := strings.EqualFold(prev.ImportMode, "FULL_CONFIG") &&
 				!strings.EqualFold(g.ImportMode, "FULL_CONFIG")
 			if downgradedFromFull {
 				g.ImportMode = "NODES_ONLY"
 				g.HostsJson = ""
+				g.FinalOutbound = ""
 				nextPGs := make([]model.PolicyGroup, 0, len(s.data.PolicyGroups))
 				for _, pg := range s.data.PolicyGroups {
 					if pg.OriginGroupId != g.ID {
@@ -1010,6 +1051,9 @@ func (s *Store) SaveProfile(p model.ProxyProfile) (model.ProxyProfile, error) {
 		for i := range s.data.Profiles {
 			if s.data.Profiles[i].ID == p.ID {
 				p.CreatedAt = s.data.Profiles[i].CreatedAt
+				if prevGroup := s.data.Profiles[i].GroupID; p.GroupID != prevGroup {
+					s.blockDeletedFinalLocked(prevGroup, "node:"+strconv.FormatInt(p.ID, 10))
+				}
 				s.data.Profiles[i] = cloneProxyProfile(p)
 				updated = true
 				break
@@ -1072,6 +1116,12 @@ func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.Pr
 	remap := BuildProfileIDRemap(oldGroup, added)
 	if len(remap) > 0 {
 		s.remapNodeRefsLocked(remap)
+	}
+	for i := range s.data.Groups {
+		g := &s.data.Groups[i]
+		if g.ID == groupID && strings.HasPrefix(g.FinalOutbound, "node:") {
+			g.FinalOutbound = s.effectiveFinalLocked(*g)
+		}
 	}
 	if oldSelectedWasInGroup {
 		if matchedNewID := remap[oldSelectedID]; matchedNewID > 0 {
@@ -1397,6 +1447,9 @@ func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
 			pg.MemberRefs = refs
 		}
 	}
+	for i := range s.data.Groups {
+		s.data.Groups[i].FinalOutbound = rewrite(s.data.Groups[i].FinalOutbound)
+	}
 	for i := range s.data.Rules {
 		s.data.Rules[i].Outbound = rewrite(s.data.Rules[i].Outbound)
 	}
@@ -1435,6 +1488,16 @@ func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
 }
 
 func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, error) {
+	return s.AddProfilesWithDetours(groupID, profiles, nil)
+}
+
+// AddProfilesWithDetours binds file-local indices only to IDs reserved by this append.
+func (s *Store) AddProfilesWithDetours(groupID int64, profiles []model.ProxyProfile, detours map[int]int) ([]model.ProxyProfile, error) {
+	for i, target := range detours {
+		if i < 0 || target < 0 || i >= len(profiles) || target >= len(profiles) || target == i {
+			return nil, errors.New("invalid upstream index")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
@@ -1442,7 +1505,11 @@ func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]mod
 	baseOrder := s.countProfilesInGroupLocked(groupID)
 	now := model.NowMs()
 	added := make([]model.ProxyProfile, 0, len(profiles))
+	firstID := s.data.NextProfileID
 	for i, p := range profiles {
+		if target, ok := detours[i]; ok {
+			p.Config.DetourRef = fmt.Sprintf("node:%d", firstID+int64(target))
+		}
 		p.ID = s.data.NextProfileID
 		s.data.NextProfileID++
 		p.GroupID = groupID
@@ -1472,6 +1539,8 @@ func (s *Store) DeleteProfile(id int64) error {
 	for _, p := range s.data.Profiles {
 		if p.ID != id {
 			next = append(next, p)
+		} else {
+			s.blockDeletedFinalLocked(p.GroupID, "node:"+strconv.FormatInt(id, 10))
 		}
 	}
 	s.data.Profiles = next
@@ -1519,16 +1588,23 @@ func (s *Store) Flush() error {
 	return s.saveLocked()
 }
 
-func (s *Store) ClearGroupLatencies(groupID int64) error {
+// ClearGroupLatencies returns the same set of IDs for clearing live history,
+// including nodes that have only been measured by an automatic group.
+func (s *Store) ClearGroupLatencies(groupID int64) ([]int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
+	var ids []int64
 	for i := range s.data.Profiles {
 		if groupID <= 0 || s.data.Profiles[i].GroupID == groupID {
 			s.data.Profiles[i].LatencyMs = -1
+			ids = append(ids, s.data.Profiles[i].ID)
 		}
 	}
-	return s.saveOrRollbackLocked(prev)
+	if err := s.saveOrRollbackLocked(prev); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
@@ -1536,9 +1612,19 @@ func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
 	removed := 0
+	finals := make(map[int64]*model.ProxyGroup)
+	for i := range s.data.Groups {
+		g := &s.data.Groups[i]
+		if strings.HasPrefix(g.FinalOutbound, "node:") {
+			finals[g.ID] = g
+		}
+	}
 	kept := s.data.Profiles[:0]
 	for _, p := range s.data.Profiles {
 		if (groupID <= 0 || p.GroupID == groupID) && p.LatencyMs == 0 {
+			if g := finals[p.GroupID]; g != nil && g.FinalOutbound == "node:"+strconv.FormatInt(p.ID, 10) {
+				g.FinalOutbound = "block"
+			}
 			removed++
 			continue
 		}
@@ -1833,6 +1919,12 @@ func (s *Store) DeduplicateProfiles(groupID int64) (int, map[int64]int64, bool, 
 				pg.MemberRefs = nextRefs
 				changedRuntime = true
 			}
+		}
+	}
+	for i := range s.data.Groups {
+		if final, changed := remapNodeRefString(s.data.Groups[i].FinalOutbound, remapped); changed {
+			s.data.Groups[i].FinalOutbound = final
+			changedRuntime = true
 		}
 	}
 	for i := range s.data.Rules {
@@ -2634,6 +2726,9 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 		g.SourceGroupIds = []int64{}
 	}
 	for _, existing := range s.data.PolicyGroups {
+		if existing.ID == g.ID && existing.OriginGroupId != g.OriginGroupId {
+			return model.PolicyGroup{}, errors.New("cannot change policy group origin")
+		}
 		if existing.Tag == g.Tag && existing.OriginGroupId == g.OriginGroupId && existing.ID != g.ID {
 			return model.PolicyGroup{}, errors.New("policy group with this name already exists")
 		}
@@ -2654,7 +2749,7 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 				s.data.PolicyGroups[i] = g
 				// Keep references aligned if renamed
 				if oldTag != g.Tag {
-					s.renamePolicyGroupRefsLocked(oldTag, g.Tag)
+					s.renamePolicyGroupRefsLocked(g.OriginGroupId, oldTag, g.Tag)
 				}
 				found = true
 				break
@@ -2670,21 +2765,49 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 	return g, nil
 }
 
-func (s *Store) renamePolicyGroupRefsLocked(oldTag, newTag string) {
+func (s *Store) renamePolicyGroupRefsLocked(origin int64, oldTag, newTag string) {
 	oldRef, newRef := "pg:"+oldTag, "pg:"+newTag
-	for i := range s.data.PolicyGroups {
-		if s.data.PolicyGroups[i].Selected == oldRef || s.data.PolicyGroups[i].Selected == oldTag {
-			s.data.PolicyGroups[i].Selected = newRef
+	rewrite := func(ref string) string {
+		if ref == oldRef || (ref == oldTag && ref != "proxy" && !strings.HasPrefix(ref, "node:") && !strings.HasPrefix(ref, "pg:")) {
+			return newRef
 		}
-		for j, ref := range s.data.PolicyGroups[i].MemberRefs {
-			if ref == oldRef || ref == oldTag {
-				s.data.PolicyGroups[i].MemberRefs[j] = newRef
+		return ref
+	}
+	// A node resolves a private group first and otherwise uses the global tag.
+	shadowed := make(map[int64]bool)
+	for i := range s.data.PolicyGroups {
+		pg := &s.data.PolicyGroups[i]
+		if pg.OriginGroupId != origin {
+			if origin == 0 && pg.Tag == oldTag {
+				shadowed[pg.OriginGroupId] = true
 			}
+			continue
+		}
+		pg.Selected = rewrite(pg.Selected)
+		for j, ref := range pg.MemberRefs {
+			pg.MemberRefs[j] = rewrite(ref)
 		}
 	}
 	for i := range s.data.Rules {
-		if s.data.Rules[i].Outbound == oldRef || s.data.Rules[i].Outbound == oldTag {
-			s.data.Rules[i].Outbound = newRef
+		r := &s.data.Rules[i]
+		if r.OriginGroupId == origin {
+			r.Outbound = rewrite(r.Outbound)
+		}
+	}
+	for i := range s.data.Groups {
+		g := &s.data.Groups[i]
+		if g.ID == origin && g.FinalOutbound == oldRef {
+			g.FinalOutbound = newRef
+		}
+	}
+	for i := range s.data.Profiles {
+		p := &s.data.Profiles[i]
+		if (origin != 0 && p.GroupID != origin) || shadowed[p.GroupID] {
+			continue
+		}
+		p.Config.DetourRef = rewrite(p.Config.DetourRef)
+		for j, ref := range p.Config.ChainHops {
+			p.Config.ChainHops[j] = rewrite(ref)
 		}
 	}
 }
@@ -2697,10 +2820,14 @@ func (s *Store) DeletePolicyGroup(id int64) error {
 	for _, g := range s.data.PolicyGroups {
 		if g.ID != id {
 			next = append(next, g)
+		} else {
+			s.blockDeletedFinalLocked(g.OriginGroupId, "pg:"+g.Tag)
 		}
 	}
 	s.data.PolicyGroups = next
-	if len(s.data.PolicyGroups) == 0 {
+	if len(s.data.PolicyGroups) == 0 && !slices.ContainsFunc(s.data.Groups, func(g model.ProxyGroup) bool {
+		return strings.EqualFold(g.ImportMode, "FULL_CONFIG") && g.FinalOutbound != ""
+	}) {
 		s.data.Settings.PolicyGroupsEnabled = false
 	}
 	return s.commitLocked(prev)
@@ -2772,7 +2899,7 @@ func (s *Store) ReplaceSubscriptionFullConfig(
 	groupID int64,
 	policyGroups []model.PolicyGroup,
 	rules []model.RoutingRule,
-	hostsJson string,
+	hostsJson, finalOutbound string,
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2844,6 +2971,8 @@ func (s *Store) ReplaceSubscriptionFullConfig(
 	for i := range s.data.Groups {
 		if s.data.Groups[i].ID == groupID {
 			s.data.Groups[i].HostsJson = hostsJson
+			s.data.Groups[i].FinalOutbound = strings.TrimSpace(finalOutbound)
+			s.data.Groups[i].FinalOutbound = s.effectiveFinalLocked(s.data.Groups[i])
 			break
 		}
 	}
@@ -2973,10 +3102,15 @@ func (s *Store) EffectivePolicyGroupsForSub(groupID int64) ([]model.PolicyGroup,
 }
 
 // EffectiveRoutingForGroup resolves the active RoutingProfile (group-bound override, else global active,
-// else built-in "default") and returns its ordered rules plus default fallback outbound ("proxy" | "direct").
-// When policyMode is enabled and groupID is a FULL_CONFIG subscription owning imported rules, those rules take precedence.
+// else built-in "default") and returns its ordered rules plus the fallback outbound.
+// A full configuration can specify just a final target without any preceding rules.
 func (s *Store) EffectiveRoutingForGroup(groupID int64, policyMode bool, globalProfileID string) ([]model.RoutingRule, string) {
 	grp, _ := s.GetGroup(groupID)
+	if policyMode && grp.FinalOutbound != "" {
+		s.mu.RLock()
+		grp.FinalOutbound = s.effectiveFinalLocked(grp)
+		s.mu.RUnlock()
+	}
 	rules, profile := ResolveRouting(grp, s.Rules(), s.RoutingProfiles(), policyMode, globalProfileID)
 	return rules, profile.DefaultOutbound
 }
@@ -2991,8 +3125,11 @@ func ResolveRouting(grp model.ProxyGroup, all []model.RoutingRule, rps []model.R
 				owned = append(owned, r)
 			}
 		}
-		if len(owned) > 0 {
-			return owned, model.RoutingProfile{Name: grp.Name, OriginGroupId: grp.ID, DefaultOutbound: "proxy"}
+		if final := strings.TrimSpace(grp.FinalOutbound); len(owned) > 0 || final != "" {
+			if final == "" {
+				final = "proxy"
+			}
+			return owned, model.RoutingProfile{Name: grp.Name, OriginGroupId: grp.ID, DefaultOutbound: final}
 		}
 	}
 	byID := make(map[string]model.RoutingProfile, len(rps))

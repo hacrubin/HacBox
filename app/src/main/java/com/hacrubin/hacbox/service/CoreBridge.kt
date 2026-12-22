@@ -8,7 +8,10 @@ import com.hacrubin.hacbox.data.model.CoreLogEntry
 import com.hacrubin.hacbox.data.model.CoreStatsSnapshot
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.model.FullSubscriptionBundleDto
+import com.hacrubin.hacbox.data.model.GroupFileExport
+import com.hacrubin.hacbox.data.model.GroupYamlRequest
 import com.hacrubin.hacbox.data.model.OutboundGroupSnapshot
+import com.hacrubin.hacbox.data.model.ParsedFullProxyDto
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
@@ -571,6 +574,16 @@ object CoreBridge {
     fun setOutboundDelay(outboundTag: String, delayMs: Int) {
         if (!libcoreInitialized) return
         runCatching { Libcore.setOutboundDelay(outboundTag, delayMs) }
+    }
+
+    internal fun exportGroupYaml(request: GroupYamlRequest): GroupFileExport {
+        ensureInitialized()
+        return json.decodeFromString<GroupFileExport>(Libcore.exportGroupYamlJson(json.encodeToString(request)))
+    }
+
+    internal fun parseGroupNodes(rawContent: String): List<ParsedFullProxyDto> {
+        ensureInitialized()
+        return json.decodeFromString<List<ParsedFullProxyDto>>(Libcore.parseGroupNodesJson(rawContent))
     }
 
     fun parseFullSubscription(

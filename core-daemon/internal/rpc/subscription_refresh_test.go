@@ -26,7 +26,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 )
 
-func newTestRPCServer(t *testing.T) *Server {
+func newTestRPCServer(t testing.TB) *Server {
 	t.Helper()
 	dataDir := t.TempDir()
 	st, err := store.Open(dataDir)

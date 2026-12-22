@@ -904,6 +904,37 @@ func SetOutboundDelay(outboundTag string, delayMs int32) {
 	coreruntime.SetOutboundDelay(ctx, instance, outboundTag, int(delayMs))
 }
 
+// ExportGroupYamlJson serializes only the caller's selected group.
+func ExportGroupYamlJson(reqJson string) (string, error) {
+	var req subscription.ExportRequest
+	if err := json.Unmarshal([]byte(reqJson), &req); err != nil || req.Profiles == nil {
+		return "", errors.New("invalid group export request")
+	}
+	result, err := subscription.ExportClashYAML(req)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(result)
+	return string(raw), err
+}
+
+// ParseGroupNodesJson reads structured local documents without fetching providers.
+// An empty list lets Android fall back to its link and VPN file parsers.
+func ParseGroupNodesJson(rawContent string) (string, error) {
+	if len(rawContent) > 16<<20 {
+		return "", errors.New("group file exceeds 16 MiB")
+	}
+	bundle, err := subscription.ParseFullConfig(rawContent)
+	if err != nil || len(bundle.Proxies) == 0 {
+		return "[]", nil
+	}
+	if err := subscription.ResolveNodeDetours(bundle); err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(bundle.Proxies)
+	return string(raw), err
+}
+
 // ParseFullSubscriptionJson parses a complete Clash/Mihomo YAML or native sing-box JSON document
 // (proxies, dialer-proxy, proxy-providers, proxy-groups, rule-providers, rules, hosts) into JSON.
 func ParseFullSubscriptionJson(rawContent string) (string, error) {

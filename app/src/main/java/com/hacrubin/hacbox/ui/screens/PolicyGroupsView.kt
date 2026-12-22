@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,12 +37,16 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalView
@@ -75,6 +78,12 @@ import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import com.hacrubin.hacbox.ui.theme.MonoMetricStyle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
 
 data class PolicyCandidateUi(
     val targetTag: String,
@@ -159,6 +168,73 @@ internal fun TinyPolicyPill(
 internal fun isEnglishLanguage(language: AppLanguage): Boolean =
     language == AppLanguage.EN
 
+// Traffic is persisted on the same rows as latency and configuration. Only the
+// latter affect the policy view. Profile actions look up the current row by ID.
+internal fun samePolicyProfiles(
+    previous: List<ProxyProfileEntity>,
+    current: List<ProxyProfileEntity>,
+): Boolean = previous.size == current.size && previous.indices.all { index ->
+    val old = previous[index]
+    val new = current[index]
+    old == new || old.copy(uplinkBytes = new.uplinkBytes, downlinkBytes = new.downlinkBytes) == new
+}
+
+@Composable
+internal fun rememberPolicyGroupModels(
+    persistedGroups: List<PolicyGroupDto>,
+    runtimeGroups: List<OutboundGroupSnapshot>,
+    profiles: List<ProxyProfileEntity>,
+    decodeConfig: (ProxyProfileEntity) -> ProxyConfig,
+    stripEmojis: Boolean,
+    isEnglish: Boolean,
+    activeSubGroupId: Long,
+    ruleCountByGroupTag: Map<String, Int> = emptyMap(),
+    includeCandidates: Boolean = true,
+): List<PolicyGroupDisplayModel>? {
+    if (persistedGroups.isEmpty() && runtimeGroups.isEmpty()) return emptyList()
+
+    // Keep the current list during latency updates, but never show another
+    // subscription's candidates while its replacement is being built.
+    var models by remember(activeSubGroupId, persistedGroups.firstOrNull()?.originGroupId) {
+        mutableStateOf<List<PolicyGroupDisplayModel>?>(null, referentialEqualityPolicy())
+    }
+    val latestProfiles by rememberUpdatedState(profiles)
+    LaunchedEffect(
+        activeSubGroupId,
+        persistedGroups,
+        runtimeGroups,
+        stripEmojis,
+        isEnglish,
+        includeCandidates,
+        decodeConfig,
+    ) {
+        snapshotFlow { latestProfiles }
+            .distinctUntilChanged(::samePolicyProfiles)
+            .flowOn(Dispatchers.Default)
+            .collectLatest { rows ->
+                models = withContext(Dispatchers.Default) {
+                    buildPolicyGroupDisplayModels(
+                        persistedGroups = persistedGroups,
+                        runtimeGroups = runtimeGroups,
+                        profiles = rows,
+                        decodeConfig = decodeConfig,
+                        stripEmojis = stripEmojis,
+                        isEnglish = isEnglish,
+                        activeSubGroupId = activeSubGroupId,
+                        includeCandidates = includeCandidates,
+                        checkActive = { ensureActive() },
+                    )
+                }
+            }
+    }
+    // Rule counts follow the selected tab and do not affect membership.
+    val built = models ?: return null
+    if (ruleCountByGroupTag.isEmpty()) return built
+    return remember(built, ruleCountByGroupTag) {
+        built.map { group -> group.copy(ruleCount = ruleCountByGroupTag[group.tag] ?: 0) }
+    }
+}
+
 internal fun buildPolicyGroupDisplayModels(
     persistedGroups: List<PolicyGroupDto>,
     runtimeGroups: List<OutboundGroupSnapshot>,
@@ -168,6 +244,8 @@ internal fun buildPolicyGroupDisplayModels(
     isEnglish: Boolean,
     activeSubGroupId: Long,
     ruleCountByGroupTag: Map<String, Int> = emptyMap(),
+    includeCandidates: Boolean = true,
+    checkActive: () -> Unit = {},
 ): List<PolicyGroupDisplayModel> {
     val profileById = profiles.associateBy { it.id }
     val persistedByTag = persistedGroups.associateBy { it.tag }
@@ -195,7 +273,13 @@ internal fun buildPolicyGroupDisplayModels(
         }
     }
 
-    fun expandOfflineMembers(dto: PolicyGroupDto): List<String> {
+    // Several selectors can point at the same filtered group. Scope both
+    // caches to this build so a refresh or a new subscription starts clean.
+    val offlineMembers = HashMap<String, List<String>>()
+    val offlineSelections = HashMap<String, String>()
+
+    fun expandOfflineMembers(dto: PolicyGroupDto): List<String> = offlineMembers.getOrPut(dto.tag) {
+        checkActive()
         val out = linkedSetOf<String>()
         dto.memberRefs.forEach { ref ->
             val tag = refToTag(ref)
@@ -236,7 +320,7 @@ internal fun buildPolicyGroupDisplayModels(
                 out += "node_${p.id}"
             }
         }
-        return out.toList()
+        out.toList()
     }
 
     fun nameForCompiledTag(tag: String): String {
@@ -284,6 +368,10 @@ internal fun buildPolicyGroupDisplayModels(
         }
     }
 
+    fun offlineSelection(dto: PolicyGroupDto): String = offlineSelections.getOrPut(dto.tag) {
+        pickOfflineSelected(dto, expandOfflineMembers(dto))
+    }
+
     fun resolveChain(startTag: String, depth: Int = 0): Pair<List<String>, Int> {
         if (depth > 5) return listOf(startTag) to -1
         val rt = runtimeByTag[startTag]
@@ -299,8 +387,7 @@ internal fun buildPolicyGroupDisplayModels(
         }
         val dto = persistedByTag[startTag]
         if (dto != null) {
-            val members = expandOfflineMembers(dto)
-            val chosen = pickOfflineSelected(dto, members)
+            val chosen = offlineSelection(dto)
             if (chosen.isBlank()) return emptyList<String>() to -1
             if (persistedByTag.containsKey(chosen) || runtimeByTag.containsKey(chosen)) {
                 val (sub, d) = resolveChain(chosen, depth + 1)
@@ -324,13 +411,14 @@ internal fun buildPolicyGroupDisplayModels(
     }
 
     return orderedTags.mapIndexed { idx, tag ->
+        checkActive()
         val rt = runtimeByTag[tag]
         val dto = persistedByTag[tag]
         val gType = (rt?.type ?: dto?.type ?: "selector").lowercase()
         val selectable = rt?.selectable ?: (gType == "selector")
         val memberTags = rt?.all ?: dto?.let(::expandOfflineMembers).orEmpty()
         val selectedTag = rt?.selected?.takeIf { it.isNotBlank() }
-            ?: dto?.let { pickOfflineSelected(it, memberTags) }
+            ?: dto?.let { if (rt == null) offlineSelection(it) else pickOfflineSelected(it, memberTags) }
             ?: memberTags.firstOrNull().orEmpty()
 
         val (resolvedChainTags, resolvedDelay) = resolveChain(tag)
@@ -345,7 +433,8 @@ internal fun buildPolicyGroupDisplayModels(
             else -> PillTone.PRIMARY
         }
 
-        val candidates = memberTags.map { mTag ->
+        // The dashboard uses only the resolved group and its delay.
+        val candidates = if (!includeCandidates) emptyList() else memberTags.map { mTag ->
             val isDirect = mTag.equals("direct", true)
             val isBlock = mTag.equals("block", true) || mTag.equals("reject", true)
             val isSubGroup = runtimeByTag.containsKey(mTag) || persistedByTag.containsKey(mTag)
@@ -457,7 +546,9 @@ internal fun buildPolicyGroupDisplayModels(
  */
 @Composable
 internal fun PolicyGroupsContent(
-    models: List<PolicyGroupDisplayModel>,
+    models: List<PolicyGroupDisplayModel>?,
+    profileById: Map<Long, ProxyProfileEntity>,
+    onConsumeFocus: () -> Unit,
     isCoreRunning: Boolean,
     isDirectMode: Boolean,
     gridColumns: Int,
@@ -486,8 +577,17 @@ internal fun PolicyGroupsContent(
     val surfaces = LocalPrismSurfaces.current
     val view = LocalView.current
 
+    if (models == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+        }
+        return
+    }
     if (models.isEmpty()) {
-        LaunchedEffect(Unit) { onHeaderBlurNeededChanged(false) }
+        LaunchedEffect(focusedGroupTag) {
+            onHeaderBlurNeededChanged(false)
+            if (focusedGroupTag != null) onConsumeFocus()
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -573,34 +673,39 @@ internal fun PolicyGroupsContent(
         return
     }
 
-    val filteredModels = remember(models, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) {
-            models
-        } else {
-            models.mapNotNull { m ->
-                if (m.displayName.lowercase().contains(q) || m.tag.lowercase().contains(q)) {
-                    m
-                } else {
-                    val matched = m.candidates.filter {
-                        it.displayName.lowercase().contains(q) || it.badgeText.lowercase().contains(q)
+    val query = searchQuery.trim()
+    val filteredModels = if (query.isEmpty()) {
+        models
+    } else {
+        var matches by remember { mutableStateOf<List<PolicyGroupDisplayModel>>(emptyList(), referentialEqualityPolicy()) }
+        LaunchedEffect(models, query) {
+            matches = withContext(Dispatchers.Default) {
+                models.mapNotNull { group ->
+                    ensureActive()
+                    if (group.displayName.contains(query, ignoreCase = true) || group.tag.contains(query, ignoreCase = true)) {
+                        group
+                    } else {
+                        val matched = group.candidates.filter {
+                            it.displayName.contains(query, ignoreCase = true) || it.badgeText.contains(query, ignoreCase = true)
+                        }
+                        if (matched.isEmpty()) null else group.copy(candidates = matched)
                     }
-                    if (matched.isNotEmpty()) m.copy(candidates = matched) else null
                 }
             }
         }
+        matches
     }
 
     val effectiveCols = gridColumns.coerceIn(1, 2)
     val listState = rememberLazyListState()
     val canScrollBack by remember(listState) { derivedStateOf { listState.canScrollBackward } }
     LaunchedEffect(canScrollBack) { onHeaderBlurNeededChanged(canScrollBack) }
-    LaunchedEffect(focusedGroupTag, filteredModels.size) {
+    val searching = query.isNotEmpty()
+    LaunchedEffect(focusedGroupTag, filteredModels.size, expandedGroupTags, effectiveCols) {
         if (!focusedGroupTag.isNullOrBlank()) {
-            val idx = filteredModels.indexOfFirst { it.tag == focusedGroupTag }
-            if (idx >= 0) {
-                listState.animateScrollToItem(idx)
-            }
+            val index = policyHeaderIndex(filteredModels, focusedGroupTag, expandedGroupTags, effectiveCols, searching)
+            if (index >= 0) listState.animateScrollToItem(index)
+            onConsumeFocus()
         }
     }
 
@@ -612,51 +717,125 @@ internal fun PolicyGroupsContent(
             top = contentTopPadding,
             bottom = contentBottomPadding,
         ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier
             .fillMaxSize()
             .prismVerticalOverscroll(),
     ) {
-        items(filteredModels, key = { it.tag }) { group ->
-            val expanded = searchQuery.isNotBlank() || expandedGroupTags.contains(group.tag)
-            val isTesting = testingGroupTags.contains(group.tag)
-            PolicyAccordionCard(
-                group = group,
-                expanded = expanded,
-                isTesting = isTesting,
-                testingProfileIds = testingProfileIds,
-                isCoreRunning = isCoreRunning,
-                isDirectMode = isDirectMode,
-                columns = effectiveCols,
-                isEnglish = isEnglish,
-                modifier = Modifier.animateItem(
-                    fadeInSpec = tween(220),
-                    fadeOutSpec = tween(160),
-                    placementSpec = spring(dampingRatio = 0.88f, stiffness = 250f),
-                ),
-                onToggleExpanded = { onToggleExpanded(group.tag) },
-                onSelectCandidate = { targetTag ->
-                    if (isDirectMode) {
-                        HacHaptics.selectTick(view)
-                        onDirectModeTapHint()
-                    } else if (group.selectable) {
-                        HacHaptics.selectTick(view)
-                        onSelectOutbound(group.tag, targetTag)
+        filteredModels.forEachIndexed { index, group ->
+            val expanded = searching || group.tag in expandedGroupTags
+            val isTesting = group.tag in testingGroupTags
+            val rows = policyLazyRows(group.candidates.size, effectiveCols, expanded)
+            val candidateRow: @Composable (Int) -> Unit = { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    repeat(effectiveCols) { column ->
+                        val candidate = group.candidates.getOrNull(row * effectiveCols + column)
+                        if (candidate == null) {
+                            Spacer(Modifier.weight(1f))
+                            return@repeat
+                        }
+                        val profile = candidate.profile?.let { profileById[it.id] }
+                        val nodeTesting = if (profile != null) {
+                            profile.id in testingProfileIds
+                        } else {
+                            isTesting && !candidate.isBuiltIn
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            PolicyCandidateCard(
+                                candidate = candidate,
+                                selected = !isDirectMode && group.selectedTag == candidate.targetTag,
+                                selectable = group.selectable,
+                                isTesting = nodeTesting,
+                                showDetailLine = effectiveCols == 1,
+                                isEnglish = isEnglish,
+                                onClick = {
+                                    HacHaptics.selectTick(view)
+                                    if (isDirectMode) onDirectModeTapHint()
+                                    else onSelectOutbound(group.tag, candidate.targetTag)
+                                },
+                                onTestProfile = profile?.let { p -> { onTestSingleProfile(p) } },
+                                onEditProfile = profile?.let { p -> { onEditProfile(p) } },
+                                onCopyShareLink = profile?.let { p -> { onCopyShareLink(p) } },
+                                onDeleteProfile = profile?.let { p -> { onDeleteProfile(p) } },
+                            )
+                        }
                     }
-                },
-                onTestGroup = {
-                    HacHaptics.actionConfirm(view)
-                    onTestGroup(group.tag)
-                },
-                onEditGroup = group.persisted?.let { dto -> { onEditGroup(dto) } },
-                onDeleteGroup = group.persisted?.let { dto -> { onDeleteGroup(dto) } },
-                onTestSingleProfile = onTestSingleProfile,
-                onEditProfile = onEditProfile,
-                onCopyShareLink = onCopyShareLink,
-                onDeleteProfile = onDeleteProfile,
-            )
+                }
+            }
+            item(key = "group:${group.tag}", contentType = "group") {
+                PolicyAccordionCard(
+                    group = group,
+                    expanded = expanded,
+                    isTesting = isTesting,
+                    isCoreRunning = isCoreRunning,
+                    isDirectMode = isDirectMode,
+                    columns = effectiveCols,
+                    isEnglish = isEnglish,
+                    modifier = Modifier
+                        .animateItem(
+                            fadeInSpec = tween(220),
+                            fadeOutSpec = tween(160),
+                            placementSpec = spring(dampingRatio = 0.88f, stiffness = 250f),
+                        )
+                        .padding(top = if (index == 0) 0.dp else 12.dp),
+                    onToggleExpanded = { onToggleExpanded(group.tag) },
+                    onTestGroup = {
+                        HacHaptics.actionConfirm(view)
+                        onTestGroup(group.tag)
+                    },
+                    onEditGroup = group.persisted?.let { dto -> { onEditGroup(dto) } },
+                    onDeleteGroup = group.persisted?.let { dto -> { onDeleteGroup(dto) } },
+                    candidateRow = candidateRow,
+                )
+            }
+            items(
+                count = rows,
+                key = { row -> "row:$row:${group.tag}" },
+                contentType = { "candidates" },
+            ) { row ->
+                val last = row == rows - 1
+                val shape = if (last) RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp) else RectangleShape
+                Column(
+                    modifier = Modifier
+                        .animateItem(placementSpec = null)
+                        .graphicsLayer { alpha = if (isDirectMode) 0.70f else 1f }
+                        .background(surfaces.card, shape)
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = if (last) 12.dp else 8.dp),
+                ) {
+                    if (row == 0) {
+                        PrismHairlineDivider(startIndent = 6.dp, endIndent = 6.dp)
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    candidateRow(row)
+                }
+            }
         }
     }
+}
+
+// Keep short accordions animated as a single card. Long groups share the
+// parent's lazy list so expanding one never composes thousands of cards.
+private const val InlinePolicyRows = 6
+
+internal fun policyLazyRows(count: Int, columns: Int, expanded: Boolean): Int =
+    if (expanded && count > InlinePolicyRows * columns) (count + columns - 1) / columns else 0
+
+internal fun policyHeaderIndex(
+    groups: List<PolicyGroupDisplayModel>,
+    tag: String,
+    expanded: Set<String>,
+    columns: Int,
+    searching: Boolean,
+): Int {
+    var index = 0
+    for (group in groups) {
+        if (group.tag == tag) return index
+        index += 1 + policyLazyRows(group.candidates.size, columns, searching || group.tag in expanded)
+    }
+    return -1
 }
 
 @Composable
@@ -664,20 +843,15 @@ private fun PolicyAccordionCard(
     group: PolicyGroupDisplayModel,
     expanded: Boolean,
     isTesting: Boolean,
-    testingProfileIds: Set<Long>,
     isCoreRunning: Boolean,
     isDirectMode: Boolean,
     columns: Int,
     isEnglish: Boolean,
     onToggleExpanded: () -> Unit,
-    onSelectCandidate: (String) -> Unit,
     onTestGroup: () -> Unit,
     onEditGroup: (() -> Unit)?,
     onDeleteGroup: (() -> Unit)?,
-    onTestSingleProfile: (ProxyProfileEntity) -> Unit,
-    onEditProfile: (ProxyProfileEntity) -> Unit,
-    onCopyShareLink: (ProxyProfileEntity) -> Unit,
-    onDeleteProfile: (ProxyProfileEntity) -> Unit,
+    candidateRow: @Composable (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val surfaces = LocalPrismSurfaces.current
@@ -696,12 +870,18 @@ private fun PolicyAccordionCard(
     )
     var menuOpen by remember { mutableStateOf(false) }
     val hasGroupMenu = onEditGroup != null || onDeleteGroup != null
+    val hasLazyRows = policyLazyRows(group.candidates.size, columns, expanded) > 0
+    val header = if (hasLazyRows) {
+        modifier.clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+    } else {
+        modifier
+    }
 
     FlCard(
-        modifier = modifier
+        modifier = header
             .fillMaxWidth()
             .graphicsLayer { alpha = if (isDirectMode) 0.70f else 1f },
-        cornerRadius = 24.dp,
+        cornerRadius = if (hasLazyRows) 0.dp else 24.dp,
         contentPadding = PaddingValues(0.dp),
     ) {
         Column(
@@ -838,7 +1018,7 @@ private fun PolicyAccordionCard(
             }
 
             AnimatedVisibility(
-                visible = expanded,
+                visible = expanded && !hasLazyRows,
                 enter = expandVertically(
                     animationSpec = spring(dampingRatio = 0.88f, stiffness = 220f),
                     expandFrom = Alignment.Top,
@@ -859,41 +1039,9 @@ private fun PolicyAccordionCard(
                 ) {
                     PrismHairlineDivider(startIndent = 6.dp, endIndent = 6.dp)
                     Spacer(Modifier.height(10.dp))
-                    val rows = remember(group.candidates, columns) { group.candidates.chunked(columns) }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        rows.forEach { rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                rowItems.forEach { cand ->
-                                    val nodeTesting = if (cand.profile != null) {
-                                        testingProfileIds.contains(cand.profile.id)
-                                    } else {
-                                        isTesting && !cand.isBuiltIn
-                                    }
-                                    Box(modifier = Modifier.weight(1f)) {
-                                        PolicyCandidateCard(
-                                            candidate = cand,
-                                            selected = !isDirectMode && group.selectedTag == cand.targetTag,
-                                            selectable = group.selectable,
-                                            isTesting = nodeTesting,
-                                            showDetailLine = columns == 1,
-                                            isEnglish = isEnglish,
-                                            onClick = { onSelectCandidate(cand.targetTag) },
-                                            onTestProfile = cand.profile?.let { p -> { onTestSingleProfile(p) } },
-                                            onEditProfile = cand.profile?.let { p -> { onEditProfile(p) } },
-                                            onCopyShareLink = cand.profile?.let { p -> { onCopyShareLink(p) } },
-                                            onDeleteProfile = cand.profile?.let { p -> { onDeleteProfile(p) } },
-                                        )
-                                    }
-                                }
-                                if (rowItems.size < columns) {
-                                    repeat(columns - rowItems.size) {
-                                        Spacer(Modifier.weight(1f))
-                                    }
-                                }
-                            }
+                        repeat(minOf(InlinePolicyRows, (group.candidates.size + columns - 1) / columns)) { row ->
+                            candidateRow(row)
                         }
                     }
                 }
@@ -922,7 +1070,7 @@ private fun PolicyCandidateCard(
     val primary = MaterialTheme.colorScheme.primary
     val shape = RoundedCornerShape(16.dp)
     val hasProfileMenu = candidate.profile != null && onEditProfile != null
-    var menuOpen by remember { mutableStateOf(false) }
+    var menuOpen by remember(candidate.targetTag) { mutableStateOf(false) }
 
     val bg by animateColorAsState(
         targetValue = if (selected) {

@@ -1,12 +1,4 @@
-//! Profiles & Subscriptions screen: 1:1 Electron `ProfilesPage.tsx` rebuild featuring:
-//! - TitleBar owns the 5 page actions (`Refresh All`, `Overrides` [Policy], `QR`, `Clipboard`,
-//!   `+ Add Subscription`) — zero redundant in-page toolbar
-//! - Responsive 1/2/3-column fluid grid (`minItemWidth: 350`, `radius: 24`)
-//! - Whole card clickable: inactive activates group; active jumps to `Proxies` viewing that group
-//! - Quiet borderless active tint (`over(primary 7%, card)` + neutral `card_border`, zero colored border)
-//! - Clean header actions: `✓ 当前` primary pill (if active) + circular `Sync` (if sub) +
-//!   `•••` `prism_popover_menu` (`查看节点`, `导入到此分组`, `扫码导入`, `编辑` -> dedicated lossless
-//!   `GroupEditor`, `复制订阅链接`, `配置覆写` [Policy], divider, red `删除`).
+//! Profile cards share the title bar file commands and scope them to the selected card.
 
 use std::collections::HashMap;
 
@@ -103,18 +95,16 @@ fn build_profile_card(
             None,
         ));
 
-    if is_sub
-        && group
-            .import_mode
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("full"))
+    if group
+        .import_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("FULL_CONFIG") || m.eq_ignore_ascii_case("full"))
         && state.settings.policy_groups_enabled.unwrap_or(false)
     {
-        meta_pills = meta_pills.child(tiny_tag_pill(
-            theme,
-            s.profile_import_mode_full,
-            Some(t.primary),
-        ));
+        meta_pills = meta_pills.child(
+            tiny_tag_pill(theme, s.profile_import_mode_full, Some(t.primary))
+                .key(format!("prof-mode-{gid}")),
+        );
     }
 
     if is_sub && group.auto_update {
@@ -124,25 +114,28 @@ fn build_profile_card(
         } else {
             format!("{iv}h")
         };
-        meta_pills = meta_pills.child(tiny_tag_pill(
-            theme,
-            format!("{} {iv_label}", s.auto_update_label),
-            None,
-        ));
+        meta_pills = meta_pills.child(
+            tiny_tag_pill(theme, format!("{} {iv_label}", s.auto_update_label), None)
+                .key(format!("prof-interval-{gid}")),
+        );
     }
 
     if let Some(rp_name) = bound_routing_profile_name(state, group) {
-        meta_pills = meta_pills.child(tiny_tag_pill(
-            theme,
-            format!("{}: {rp_name}", s.profile_bound_routing_badge),
-            Some(t.primary),
-        ));
+        meta_pills = meta_pills.child(
+            tiny_tag_pill(
+                theme,
+                format!("{}: {rp_name}", s.profile_bound_routing_badge),
+                Some(t.primary),
+            )
+            .key(format!("prof-routing-{gid}")),
+        );
     }
 
     let mut right_actions = row().center_y().gap(6.0);
     if active {
         right_actions = right_actions.child(
             row()
+                .key(format!("prof-active-{gid}"))
                 .px(10.0)
                 .py(4.0)
                 .gap(4.0)
@@ -341,6 +334,7 @@ fn build_profile_card(
                     s.updated_prefix,
                     format_timestamp_datetime(group.last_updated_ms)
                 ))
+                .key(format!("prof-updated-{gid}"))
                 .font(theme.ty.micro)
                 .color(t.text_faint)
                 .single_line(),
@@ -349,6 +343,7 @@ fn build_profile_card(
 
         card = card.child(
             col()
+                .key(format!("prof-quota-{gid}"))
                 .w_full()
                 .gap(8.0)
                 .child(profile_traffic_bar(theme, has_quota, ratio, active))
@@ -399,6 +394,8 @@ fn mount_open_profile_menu(
             },
         )
         .glyph(HacGlyph::Proxies),
+        crate::group_files::import_item(format!("prof-menu-file-{gid}"), s.file_into_group, gid)
+            .divider_before(true),
         PrismMenuItem::new(
             format!("prof-menu-import-{gid}"),
             s.profile_import_into_group,
@@ -419,6 +416,24 @@ fn mount_open_profile_menu(
             },
         )
         .glyph(HacGlyph::QrCode),
+        crate::group_files::export_item(
+            format!("prof-menu-txt-{gid}"),
+            s.save_txt,
+            gid,
+            "txt",
+            false,
+        )
+        .divider_before(true),
+        crate::group_files::export_item(
+            format!("prof-menu-yaml-{gid}"),
+            s.save_yaml,
+            gid,
+            "yaml",
+            group
+                .import_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("FULL_CONFIG")),
+        ),
         PrismMenuItem::new(
             format!("prof-menu-edit-{gid}"),
             s.edit,
@@ -524,23 +539,16 @@ pub fn view_profiles(
             s.no_profiles_hint,
             Some(prism_pill_button(
                 theme,
-                "profiles-empty-add-sub",
+                "profiles-empty-add",
                 s.add_subscription,
                 Some(HacGlyph::Add),
                 PrismButtonVariant::Primary,
                 PrismButtonSize::Md,
                 false,
-                |st: &mut HacAppState| {
-                    st.open_import_dialog(ImportDraft {
-                        auto_update: true,
-                        auto_update_interval_hr: 24,
-                        import_mode: "nodes".to_string(),
-                        initial_tab: Some(0),
-                        ..Default::default()
-                    });
-                },
+                |st: &mut HacAppState| st.toggle_popover("titlebar-profiles-add-menu"),
             )),
-        );
+        )
+        .key("profiles-empty");
     }
 
     // 1:1 Electron `<PrismFluidGrid minItemWidth={350} maxCols={3} gap={16}>`:
@@ -557,37 +565,35 @@ pub fn view_profiles(
     let avail_w = (stage_w - gutter * 2.0).clamp(320.0, 1600.0);
     let cols = (((avail_w + 16.0) / 366.0).floor() as usize).clamp(1, 3);
 
-    let cards: Vec<El> = groups
-        .into_iter()
-        .map(|g| {
-            let count = node_counts.get(&g.id).copied().unwrap_or(0);
-            let active = g.id == state.settings.selected_group_id;
-            build_profile_card(state, g, count, active, theme, s)
-        })
-        .collect();
-
-    if cols == 1 {
-        return col().w_full().gap(16.0).children(cards);
-    }
-
+    let active_group_id = state.active_outbound_group_id();
     let mut rows = Vec::new();
-    let mut iter = cards.into_iter();
-    loop {
-        let mut r = row().w_full().gap(16.0).items_start();
-        let mut pushed = 0usize;
-        for _ in 0..cols {
-            if let Some(card) = iter.next() {
-                r = r.child(el().grow(1.0).shrink().min_w(0.0).child(card));
-                pushed += 1;
-            } else if pushed > 0 {
-                r = r.child(el().grow(1.0).shrink().min_w(0.0));
-            }
+    for chunk in groups.chunks(cols) {
+        let mut line = row()
+            .key(format!("profiles-row-{}", chunk[0].id))
+            .w_full()
+            .gap(16.0)
+            .items_start();
+        for group in chunk {
+            let count = node_counts.get(&group.id).copied().unwrap_or(0);
+            let active = group.id == active_group_id;
+            let card = build_profile_card(state, group, count, active, theme, s);
+            line = line.child(
+                el().key(format!("profile-cell-{}", group.id))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(card),
+            );
         }
-        if pushed == 0 {
-            break;
+        for i in chunk.len()..cols {
+            line = line.child(
+                el().key(format!("profile-spacer-{}-{i}", chunk[0].id))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
         }
-        rows.push(r);
+        rows.push(line);
     }
-
-    col().w_full().gap(16.0).children(rows)
+    col().key("profiles-grid").w_full().gap(16.0).children(rows)
 }

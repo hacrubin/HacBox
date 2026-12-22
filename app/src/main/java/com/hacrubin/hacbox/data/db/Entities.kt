@@ -1,5 +1,6 @@
 package com.hacrubin.hacbox.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -25,6 +26,7 @@ data class ProxyGroupEntity(
     val importMode: String = "NODES_ONLY", // "NODES_ONLY" | "FULL_CONFIG"
     val hostsJson: String = "",
     val routingProfileId: String = "",     // "" = follow global active routing profile; else RoutingProfileEntity.id
+    @ColumnInfo(defaultValue = "''") val finalOutbound: String = "", // "" = no imported MATCH / route.final
 ) {
     val groupType: GroupType
         get() = runCatching { GroupType.valueOf(type) }.getOrDefault(GroupType.MANUAL)

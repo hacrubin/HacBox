@@ -36,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hacrubin.hacbox.data.db.ProxyGroupEntity
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
+import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.ProxySortMode
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
@@ -83,9 +85,15 @@ import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 
+private fun policyOriginId(group: ProxyGroupEntity?, policies: List<PolicyGroupDto>): Long {
+    if (group == null || !group.importMode.equals("FULL_CONFIG", ignoreCase = true)) return 0L
+    return if (policies.any { it.originGroupId == group.id }) group.id else 0L
+}
+
 @Composable
 fun ProxiesScreen(
     groups: List<ProxyGroupEntity>,
+    fileActions: GroupFileActions,
     selectedGroupId: Long,
     activeSubGroupId: Long = selectedGroupId,
     profiles: List<ProxyProfileEntity>,
@@ -139,7 +147,11 @@ fun ProxiesScreen(
     val view = LocalView.current
     val isEnglish = isEnglishLanguage(language)
     val testingProfileIds by testingProfileIdsFlow.collectAsStateWithLifecycle()
-    val runtimeGroups = runtimeGroupsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
+    val runtimeGroups = if (policyGroupsEnabled) {
+        runtimeGroupsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
+    } else {
+        emptyList()
+    }
     val testingGroupTags = testingGroupTagsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
 
     var searchVisible by remember { mutableStateOf(false) }
@@ -149,62 +161,34 @@ fun ProxiesScreen(
     var nodesHeaderNeedsBlur by remember { mutableStateOf(false) }
     var expandedPolicyTags by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    val viewedGroup = remember(groups, selectedGroupId) {
-        groups.firstOrNull { it.id == selectedGroupId }
-    }
-    val viewedOriginId = remember(viewedGroup, policyGroups) {
-        if (viewedGroup != null && viewedGroup.importMode.equals("FULL_CONFIG", ignoreCase = true) &&
-            policyGroups.any { it.originGroupId == viewedGroup.id }
-        ) {
-            viewedGroup.id
-        } else {
-            0L
-        }
-    }
-    val viewedPolicyGroups = remember(policyGroups, viewedOriginId) {
-        policyGroups.filter { it.originGroupId == viewedOriginId }
-    }
     val isViewingActiveGroup = selectedGroupId == activeSubGroupId
     val isPolicyView = policyGroupsEnabled
 
-    val policyModels = remember(
-        viewedPolicyGroups,
-        runtimeGroups,
-        isViewingActiveGroup,
-        profiles,
-        stripGroupEmojis,
-        isEnglish,
-        selectedGroupId,
-        ruleCountByGroupTag,
-    ) {
-        buildPolicyGroupDisplayModels(
-            persistedGroups = viewedPolicyGroups,
-            runtimeGroups = if (isViewingActiveGroup) runtimeGroups else emptyList(),
-            profiles = profiles,
-            decodeConfig = decodeConfig,
-            stripEmojis = stripGroupEmojis,
-            isEnglish = isEnglish,
-            activeSubGroupId = selectedGroupId,
-            ruleCountByGroupTag = ruleCountByGroupTag,
-        )
+    // The toolbar needs only the primary tag. Each visible page owns its
+    // display models, including the no-subscription case below.
+    val viewedOriginId = remember(isPolicyView, groups, selectedGroupId, policyGroups) {
+        if (isPolicyView) policyOriginId(groups.firstOrNull { it.id == selectedGroupId }, policyGroups) else 0L
     }
-
-    LaunchedEffect(policyModels.firstOrNull()?.tag) {
-        val firstTag = policyModels.firstOrNull()?.tag
-        if (firstTag != null && expandedPolicyTags.isEmpty()) {
-            expandedPolicyTags = setOf(firstTag)
+    val primaryPolicyTag = if (isPolicyView) {
+        runtimeGroups.firstOrNull()?.tag.takeIf { isViewingActiveGroup }
+            ?: policyGroups.firstOrNull { it.originGroupId == viewedOriginId && !it.hidden }?.tag
+    } else {
+        null
+    }
+    LaunchedEffect(primaryPolicyTag) {
+        if (primaryPolicyTag != null && expandedPolicyTags.isEmpty()) {
+            expandedPolicyTags = setOf(primaryPolicyTag)
         }
     }
     LaunchedEffect(focusedPolicyGroupTag) {
         if (!focusedPolicyGroupTag.isNullOrBlank()) {
             expandedPolicyTags = expandedPolicyTags + focusedPolicyGroupTag
-            onConsumeFocusedPolicyGroup()
         }
     }
     val profileById = remember(profiles) { profiles.associateBy { it.id } }
 
-    val profilesByGroup = remember(profiles) {
-        profiles.groupBy { it.groupId }
+    val profilesByGroup = remember(profiles, isPolicyView) {
+        if (isPolicyView) emptyMap() else profiles.groupBy { it.groupId }
     }
 
     val groupTabItems = remember(groups) {
@@ -292,7 +276,18 @@ fun ProxiesScreen(
             if (groups.isEmpty()) {
                 if (isPolicyView) {
                     PolicyGroupsContent(
-                        models = policyModels,
+                        models = rememberPolicyGroupModels(
+                            persistedGroups = policyGroups.filter { it.originGroupId == 0L },
+                            runtimeGroups = if (isViewingActiveGroup) runtimeGroups else emptyList(),
+                            profiles = profiles,
+                            decodeConfig = decodeConfig,
+                            stripEmojis = stripGroupEmojis,
+                            isEnglish = isEnglish,
+                            activeSubGroupId = selectedGroupId,
+                            ruleCountByGroupTag = ruleCountByGroupTag,
+                        ),
+                        profileById = profileById,
+                        onConsumeFocus = onConsumeFocusedPolicyGroup,
                         isCoreRunning = isCoreRunning,
                         isDirectMode = isDirectMode,
                         gridColumns = 2,
@@ -369,33 +364,26 @@ fun ProxiesScreen(
                 ) { page ->
                     val pageGroup = groups.getOrNull(page)
                     val pageGroupId = pageGroup?.id ?: -1L
-                    val pageOriginId = remember(pageGroup, policyGroups) {
-                        if (pageGroup != null &&
-                            pageGroup.importMode.equals("FULL_CONFIG", ignoreCase = true) &&
-                            policyGroups.any { it.originGroupId == pageGroup.id }
-                        ) {
-                            pageGroup.id
-                        } else {
-                            0L
+                    if (isPolicyView) {
+                        // Only compose the current page at rest. Keep the outgoing
+                        // page through the spring's last few pixels of movement.
+                        val visible by remember(pagerState, page) {
+                            derivedStateOf {
+                                page == pagerState.currentPage || (pagerState.isScrollInProgress &&
+                                    (page == pagerState.settledPage ||
+                                        pagerState.layoutInfo.visiblePagesInfo.any { it.index == page }))
+                            }
                         }
-                    }
-                    val pageIsPolicy = policyGroupsEnabled
-                    if (pageIsPolicy) {
+                        if (!visible) return@HorizontalPager
                         val isPageActive = pageGroupId == activeSubGroupId
+                        val pageOriginId = remember(pageGroup, policyGroups) {
+                            policyOriginId(pageGroup, policyGroups)
+                        }
                         val pageScopedGroups = remember(policyGroups, pageOriginId) {
                             policyGroups.filter { it.originGroupId == pageOriginId }
                         }
-                        val pagePolicyModels = remember(
-                            pageScopedGroups,
-                            runtimeGroups,
-                            isPageActive,
-                            profiles,
-                            stripGroupEmojis,
-                            isEnglish,
-                            pageGroupId,
-                            ruleCountByGroupTag,
-                        ) {
-                            buildPolicyGroupDisplayModels(
+                        PolicyGroupsContent(
+                            models = rememberPolicyGroupModels(
                                 persistedGroups = pageScopedGroups,
                                 runtimeGroups = if (isPageActive) runtimeGroups else emptyList(),
                                 profiles = profiles,
@@ -403,11 +391,10 @@ fun ProxiesScreen(
                                 stripEmojis = stripGroupEmojis,
                                 isEnglish = isEnglish,
                                 activeSubGroupId = pageGroupId,
-                                ruleCountByGroupTag = ruleCountByGroupTag,
-                            )
-                        }
-                        PolicyGroupsContent(
-                            models = pagePolicyModels,
+                                ruleCountByGroupTag = if (pageGroupId == selectedGroupId) ruleCountByGroupTag else emptyMap(),
+                            ),
+                            profileById = profileById,
+                            onConsumeFocus = onConsumeFocusedPolicyGroup,
                             isCoreRunning = isCoreRunning && isPageActive,
                             isDirectMode = isDirectMode,
                             gridColumns = 2,
@@ -415,7 +402,9 @@ fun ProxiesScreen(
                             testingGroupTags = if (isPageActive) testingGroupTags else emptySet(),
                             testingProfileIds = testingProfileIds,
                             expandedGroupTags = expandedPolicyTags,
-                            focusedGroupTag = if (page == pagerState.currentPage) focusedPolicyGroupTag else null,
+                            focusedGroupTag = focusedPolicyGroupTag?.takeIf {
+                                pageGroupId == selectedGroupId && page == pagerState.currentPage
+                            },
                             contentTopPadding = contentTopPadding,
                             contentBottomPadding = navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp,
                             isEnglish = isEnglish,
@@ -823,7 +812,7 @@ fun ProxiesScreen(
                         onClick = {
                             HacHaptics.actionConfirm(view)
                             if (isPolicyView && isViewingActiveGroup && isCoreRunning) {
-                                policyModels.firstOrNull()?.let { onTestPolicyGroup(it.tag) }
+                                primaryPolicyTag?.let(onTestPolicyGroup)
                                     ?: onTestAllInGroup(selectedGroupId)
                             } else {
                                 onTestAllInGroup(selectedGroupId)
@@ -839,6 +828,13 @@ fun ProxiesScreen(
                         onClick = { overflowExpanded = true },
                     )
                     if (overflowExpanded) {
+                        val activeGroup = groups.firstOrNull { it.id == selectedGroupId }
+                        val files = fileActions.menuItems(
+                            strings,
+                            activeGroup,
+                            includePolicies = isPolicyView,
+                            importAsNewGroup = isPolicyView || activeGroup == null,
+                        )
                         PrismPopoverMenu(
                             expanded = true,
                             onDismissRequest = { overflowExpanded = false },
@@ -885,7 +881,7 @@ fun ProxiesScreen(
                                         glyph = HacGlyph.Sync,
                                         onClick = onApplyPolicyTemplate,
                                     ),
-                                )
+                                ) + files
                             } else {
                                 listOf(
                                     PrismMenuAction(
@@ -951,7 +947,7 @@ fun ProxiesScreen(
                                         glyph = HacGlyph.Clipboard,
                                         onClick = { onImportClipboard(selectedGroupId) },
                                     ),
-                                )
+                                ) + files
                             },
                         )
                     }
@@ -1009,7 +1005,7 @@ fun ProxiesScreen(
                     .prismPressable(scaleDown = 0.90f) {
                         HacHaptics.actionConfirm(view)
                         if (isPolicyView && isViewingActiveGroup && isCoreRunning) {
-                            policyModels.firstOrNull()?.let { onTestPolicyGroup(it.tag) }
+                            primaryPolicyTag?.let(onTestPolicyGroup)
                                 ?: onTestAllInGroup(selectedGroupId)
                         } else {
                             onTestAllInGroup(selectedGroupId)

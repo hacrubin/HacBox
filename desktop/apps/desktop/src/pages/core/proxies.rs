@@ -24,9 +24,7 @@ use hacbox_ui::{
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, memo, row, text};
 
-use crate::app_state::{
-    ChainEditorDraft, ConfirmDialogState, HacAppState, ImportDraft, NodeEditorDraft,
-};
+use crate::app_state::{ChainEditorDraft, ConfirmDialogState, HacAppState, NodeEditorDraft};
 use crate::commands::AppCommand;
 
 fn effective_sort_mode(state: &HacAppState) -> &str {
@@ -690,57 +688,18 @@ pub fn view_proxies(
                 theme,
                 s.no_nodes_yet,
                 s.no_nodes_hint,
-                Some(
-                    row()
-                        .center_y()
-                        .flex_wrap()
-                        .gap(10.0)
-                        .child(prism_pill_button(
-                            theme,
-                            "proxies-empty-import",
-                            s.import_dialog_title,
-                            Some(HacGlyph::Clipboard),
-                            PrismButtonVariant::Primary,
-                            PrismButtonSize::Md,
-                            false,
-                            move |st: &mut HacAppState| {
-                                st.open_import_dialog(ImportDraft {
-                                    group_id: filter_gid.max(0),
-                                    ..Default::default()
-                                });
-                            },
-                        ))
-                        .child(prism_pill_button(
-                            theme,
-                            "proxies-empty-qr",
-                            s.import_qr_code,
-                            Some(HacGlyph::QrCode),
-                            PrismButtonVariant::Secondary,
-                            PrismButtonSize::Md,
-                            false,
-                            move |st: &mut HacAppState| {
-                                st.open_qr_import(filter_gid.max(0));
-                            },
-                        ))
-                        .child(prism_pill_button(
-                            theme,
-                            "proxies-empty-add",
-                            s.add_node,
-                            Some(HacGlyph::Add),
-                            PrismButtonVariant::Secondary,
-                            PrismButtonSize::Md,
-                            false,
-                            move |st: &mut HacAppState| {
-                                st.open_node_editor(NodeEditorDraft {
-                                    group_id: filter_gid.max(0),
-                                    protocol: "VLESS".to_string(),
-                                    server_port: "443".to_string(),
-                                    ..Default::default()
-                                });
-                            },
-                        )),
-                ),
+                Some(prism_pill_button(
+                    theme,
+                    "proxies-empty-add",
+                    s.add_import,
+                    Some(HacGlyph::Add),
+                    PrismButtonVariant::Primary,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| st.toggle_popover("titlebar-proxies-add-menu"),
+                )),
             )
+            .key("proxies-empty")
         } else {
             let mut key_hasher = std::collections::hash_map::DefaultHasher::new();
             filter_gid.hash(&mut key_hasher);
@@ -863,7 +822,7 @@ mod tests {
             member_refs: vec!["node:101".to_string(), "node:102".to_string()],
             ..Default::default()
         }];
-        st.runtime_groups = vec![OutboundGroupSnapshot {
+        st.set_runtime_groups(vec![OutboundGroupSnapshot {
             tag: "Proxy".to_string(),
             group_type: "selector".to_string(),
             selected: "[洛杉矶] Hy2".to_string(),
@@ -871,7 +830,7 @@ mod tests {
             selectable: true,
             all: vec!["node:101".to_string(), "node:102".to_string()],
             ..Default::default()
-        }];
+        }]);
 
         fn proxies_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
             let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);

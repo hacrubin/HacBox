@@ -210,8 +210,9 @@ type ProxyGroup struct {
 	TotalBytes           int64     `json:"totalBytes"`
 	ExpireMs             int64     `json:"expireMs"`
 	OrderIndex           int       `json:"orderIndex"`
-	ImportMode           string    `json:"importMode,omitempty"` // "NODES_ONLY" (default) | "FULL_CONFIG"
-	HostsJson            string    `json:"hostsJson,omitempty"`  // Static DNS hosts imported from FULL_CONFIG subscription
+	ImportMode           string    `json:"importMode,omitempty"`    // "NODES_ONLY" (default) | "FULL_CONFIG"
+	HostsJson            string    `json:"hostsJson,omitempty"`     // Static DNS hosts imported from FULL_CONFIG subscription
+	FinalOutbound        string    `json:"finalOutbound,omitempty"` // Canonical MATCH or route.final target owned by this group
 	RoutingProfileID     string    `json:"routingProfileId,omitempty"`
 }
 
@@ -401,7 +402,7 @@ type AppSettings struct {
 	SelectedProfileId       int64           `json:"selectedProfileId"`
 	SelectedGroupId         int64           `json:"selectedGroupId"`
 	ActiveRoutingProfileID  string          `json:"activeRoutingProfileId,omitempty"`
-	ResolvedDefaultOutbound string          `json:"-"` // Runtime-only resolved fallback outbound ("proxy" | "direct")
+	ResolvedDefaultOutbound string          `json:"-"` // Runtime-only resolved fallback outbound
 	LastProfileByGroup      map[int64]int64 `json:"lastProfileByGroup,omitempty"`
 	ProxyGridColumns        int             `json:"proxyGridColumns"`
 	ProxySortMode           string          `json:"proxySortMode"` // DEFAULT | LATENCY_ASC | NAME_ASC

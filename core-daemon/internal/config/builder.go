@@ -340,6 +340,9 @@ func BuildRuntimeConfig(
 		}
 	}
 
+	if strings.EqualFold(settings.OutboundMode, "RULE") && settings.ResolvedDefaultOutbound == "block" {
+		routeRules = append(routeRules, map[string]any{"action": "reject", "no_drop": true})
+	}
 	routeObj := map[string]any{
 		"auto_detect_interface":   true,
 		"find_process":            true,

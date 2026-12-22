@@ -693,10 +693,6 @@ func (s *Server) broadcast(method string, params any) {
 	s.broadcastExcept(nil, method, params)
 }
 func (s *Server) broadcastExcept(sender *clientConn, method string, params any) {
-	raw, err := marshalNotificationFrame(method, params)
-	if err != nil {
-		return
-	}
 	critical := method == "agent/statusSummary" || method == "agent/action" || method == "event/coreState" || method == "event/stateSync" || method == "event/networkResumed"
 	s.clientsMu.RLock()
 	targets := make([]*clientConn, 0, len(s.clients))
@@ -706,6 +702,13 @@ func (s *Server) broadcastExcept(sender *clientConn, method string, params any) 
 		}
 	}
 	s.clientsMu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+	raw, err := marshalNotificationFrame(method, params)
+	if err != nil {
+		return
+	}
 
 	for _, c := range targets {
 		c.enqueueNotification(raw, critical, s.stopCh, false)
@@ -717,7 +720,8 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 		return errors.New("agent transport cannot enter the desktop dispatcher")
 	}
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	// Leave room for JSON escapes around a bounded UTF-8 file.
+	scanner.Buffer(make([]byte, 64*1024), 2*maxGroupFileSize+(64<<10))
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for scanner.Scan() {
@@ -1781,10 +1785,13 @@ func (s *Server) currentStatusWithSettings(settings model.AppSettings) model.Cor
 }
 
 func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev uint64) model.CoreStatus {
-	priv := elevate.Status(s.execPath)
-	sysProxyActive := s.sysProxyOps().isActive()
-	if !s.manageSysProxyInCore() {
-		sysProxyActive = s.state == model.StateRunning && settings.SystemProxyEnabled
+	return s.statusWithPrivilege(settings, rev, elevate.Status(s.execPath))
+}
+
+func (s *Server) statusWithPrivilege(settings model.AppSettings, rev uint64, priv model.PrivilegeStatus) model.CoreStatus {
+	sysProxyActive := s.state == model.StateRunning && settings.SystemProxyEnabled
+	if s.manageSysProxyInCore() {
+		sysProxyActive = s.sysProxyOps().isActive()
 	}
 	winBridgeActive := s.isWinBridgeActive()
 	winBridgeStandby := s.isWinBridgeStandby()
@@ -1875,7 +1882,15 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 }
 
 func (s *Server) stateSnapshot() model.StateSnapshot {
+	// The service manager can block independently of the core's revision.
+	priv := elevate.Status(s.execPath)
 	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.stateSnapshotLocked(priv)
+}
+
+// Keep the live selector and its persisted reference under the same revision.
+func (s *Server) stateSnapshotLocked(priv model.PrivilegeStatus) model.StateSnapshot {
 	var (
 		ss          store.StoreSnapshot
 		capturedRev uint64
@@ -1887,9 +1902,8 @@ func (s *Server) stateSnapshot() model.StateSnapshot {
 	} else {
 		capturedRev = s.stateRev.Load()
 	}
-	status := s.currentStatusWithSettingsAndRev(ss.Settings, capturedRev)
+	status := s.statusWithPrivilege(ss.Settings, capturedRev, priv)
 	instID := s.instanceID
-	s.opMu.Unlock()
 
 	var runtimeGroups []model.OutboundGroupSnapshot
 	var tailscaleStatus model.TailscaleStatusSnapshot
@@ -1912,7 +1926,7 @@ func (s *Server) stateSnapshot() model.StateSnapshot {
 		RuntimeGroups:           runtimeGroups,
 		Status:                  status,
 		TailscaleStatus:         tailscaleStatus,
-		Privilege:               elevate.Status(s.execPath),
+		Privilege:               priv,
 		Timestamp:               model.NowMs(),
 	}
 }
@@ -3860,7 +3874,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			effectivePGs, _ := s.store.EffectivePolicyGroupsForSub(prof.GroupID)
 			if primary := findPrimarySelector(effectivePGs, s.engine.PrimaryTag()); primary != nil {
 				nodeTag := topology.NodeTag(prof.ID)
-				if liveGroupHasMember(s.engine.OutboundGroups(), primary.Tag, nodeTag) {
+				if s.engine.HasGroupMember(primary.Tag, nodeTag) {
 					prevSettings := s.store.Settings()
 					prevSelected := primary.Selected
 					if saveErr := s.store.SelectProfileAndPolicySelection(
@@ -4035,11 +4049,30 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		var p struct {
 			GroupID int64 `json:"groupId"`
 		}
-		_ = json.Unmarshal(rawParams, &p)
-		if err := s.store.ClearGroupLatencies(p.GroupID); err != nil {
+		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
-		return s.stateSnapshot(), nil
+		priv := elevate.Status(s.execPath)
+		s.opMu.Lock()
+		ids, err := s.store.ClearGroupLatencies(p.GroupID)
+		if err != nil {
+			s.opMu.Unlock()
+			return nil, err
+		}
+		if s.engine != nil && s.engine.IsRunning() {
+			tags := make([]string, 0, len(ids)+1)
+			for _, id := range ids {
+				tags = append(tags, topology.NodeTag(id))
+				if id == s.activeProfileID {
+					tags = append(tags, "proxy")
+				}
+			}
+			s.engine.ClearOutboundDelays(tags)
+		}
+		snap := s.stateSnapshotLocked(priv)
+		s.opMu.Unlock()
+		s.broadcastExcept(sender, "event/stateSync", snap)
+		return snap, nil
 
 	case "profiles/resetTraffic":
 		if err := s.resetTrafficAll(false, true); err != nil {
@@ -4364,60 +4397,10 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		return s.importSubscriptionURLWithOptions(p.URL, p.Name, p.ImportMode, p.UserAgent, autoUpdate, p.AutoUpdateIntervalHr)
 
-	case "subscription/importRaw":
-		var p struct {
-			Name       string `json:"name"`
-			Content    string `json:"content"`
-			ImportMode string `json:"importMode"`
-		}
-		if err := json.Unmarshal(rawParams, &p); err != nil {
-			return nil, err
-		}
-		name := strings.TrimSpace(p.Name)
-		if name == "" {
-			name = "Imported Config"
-		}
-		mode := strings.ToUpper(strings.TrimSpace(p.ImportMode))
-		if mode != "FULL_CONFIG" {
-			mode = "NODES_ONLY"
-		}
-		grp, err := s.store.CreateGroup(model.ProxyGroup{
-			Name:          name,
-			Type:          model.GroupManual,
-			ImportMode:    mode,
-			LastUpdatedMs: model.NowMs(),
-		})
-		if err != nil {
-			return nil, err
-		}
-		applyCtx, applyCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		count, pgCount, ruleCount, warnings, handled, fErr := s.applyFullSubscriptionBody(applyCtx, grp, p.Content, 0, false, nil)
-		applyCancel()
-		if !handled || fErr != nil {
-			if fErr != nil {
-				_ = s.store.DeleteGroup(grp.ID)
-				return nil, fErr
-			}
-			_ = s.store.DeleteGroup(grp.ID)
-			return nil, fmt.Errorf("not a valid Clash/Mihomo YAML or sing-box JSON config")
-		}
-		if mode == "FULL_CONFIG" && pgCount > 0 {
-			_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
-				st.PolicyGroupsEnabled = true
-				st.SelectedGroupId = grp.ID
-			})
-		}
-		_ = s.store.PruneEmptyDefaultGroup()
-		snap := s.stateSnapshot()
-		s.broadcast("event/stateSync", snap)
-		return map[string]any{
-			"group":     grp,
-			"count":     count,
-			"pgCount":   pgCount,
-			"ruleCount": ruleCount,
-			"warnings":  warnings,
-			"state":     snap,
-		}, nil
+	case "subscription/importRaw", "group/importFile":
+		return s.importGroupFile(sender, rawParams)
+	case "group/exportFile":
+		return s.exportGroupFile(rawParams)
 
 	case "subscription/refresh":
 		var p struct {
@@ -5191,21 +5174,13 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			persistedRef = "pg:" + p.TargetTag
 		}
 
+		priv := elevate.Status(s.execPath)
 		// Evaluate activeSubID and switchingSub under a SINGLE opMu acquisition so overlapping
 		// cross-subscription policy/select requests never misclassify as same-group fast switches.
 		s.opMu.Lock()
 		st := s.store.Settings()
 		activeSubID := s.activeRoutingGroupID(st)
 		switchingSub := p.SubGroupID > 0 && p.SubGroupID != activeSubID
-		targetOrigin := int64(0)
-		if p.SubGroupID > 0 {
-			if _, isFull := s.store.EffectivePolicyGroupsForSub(p.SubGroupID); isFull {
-				targetOrigin = p.SubGroupID
-			}
-		} else if _, isFull := s.store.EffectivePolicyGroupsForSub(activeSubID); isFull {
-			targetOrigin = activeSubID
-		}
-
 		if switchingSub {
 			switchErr := s.applyStagedRuntimeMutationLocked("policy group switch", func(staged *store.Store) (bool, error) {
 				if _, _, found, err := staged.ActivateGroup(p.SubGroupID); err != nil {
@@ -5257,20 +5232,25 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				}
 				return true, nil
 			})
-			s.opMu.Unlock()
 			if switchErr != nil {
+				s.opMu.Unlock()
 				snap := s.stateSnapshot()
 				s.broadcast("event/stateSync", snap)
 				return snap, switchErr
 			}
 		} else {
-			if s.state == model.StateRunning && s.engine.IsRunning() && !liveGroupHasMember(s.engine.OutboundGroups(), p.GroupTag, p.TargetTag) {
+			if s.state == model.StateRunning && s.engine.IsRunning() && !s.engine.HasGroupMember(p.GroupTag, p.TargetTag) {
 				s.opMu.Unlock()
 				return nil, fmt.Errorf("target %q is not a member of policy group %q", p.TargetTag, p.GroupTag)
 			}
+			effective, full := s.store.EffectivePolicyGroupsForSub(activeSubID)
 			var prevSelected string
-			for _, g := range s.store.PolicyGroups() {
-				if g.Tag == p.GroupTag && g.OriginGroupId == targetOrigin {
+			targetOrigin := int64(0)
+			if full {
+				targetOrigin = activeSubID
+			}
+			for _, g := range effective {
+				if g.Tag == p.GroupTag {
 					prevSelected = g.Selected
 					break
 				}
@@ -5290,10 +5270,10 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 					return snap, err
 				}
 			}
-			s.opMu.Unlock()
 		}
-		snap := s.stateSnapshot()
-		s.broadcast("event/stateSync", snap)
+		snap := s.stateSnapshotLocked(priv)
+		s.opMu.Unlock()
+		s.broadcastExcept(sender, "event/stateSync", snap)
 		return snap, nil
 
 	case "policy/testGroup":
@@ -5574,6 +5554,14 @@ func (s *Server) fetchSubscriptionWithFallback(
 	return res, err
 }
 
+func (s *Server) subscriptionProxyPort() int {
+	settings := s.store.Settings()
+	if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
+		return settings.MixedPort
+	}
+	return 0
+}
+
 func (s *Server) importSubscriptionURLWithOptions(
 	rawURL, customName, importMode, userAgent string,
 	autoUpdate bool,
@@ -5582,11 +5570,7 @@ func (s *Server) importSubscriptionURLWithOptions(
 	if unwrapped, ok := parser.ExtractSubscriptionURL(rawURL); ok {
 		rawURL = unwrapped
 	}
-	settings := s.store.Settings()
-	proxyPort := 0
-	if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
-		proxyPort = settings.MixedPort
-	}
+	proxyPort := s.subscriptionProxyPort()
 	mode := normalizeImportMode(importMode)
 	cleanUA := parser.NormalizeStoredUserAgent(userAgent)
 	if autoUpdateIntervalHr < 1 {
@@ -5694,11 +5678,7 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 		return nil, fmt.Errorf("subscription URL is empty")
 	}
 
-	settings := s.store.Settings()
-	proxyPort := 0
-	if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
-		proxyPort = settings.MixedPort
-	}
+	proxyPort := s.subscriptionProxyPort()
 	isFullMode := reqMode == "FULL_CONFIG"
 
 	res, err := s.fetchSubscriptionWithFallback(reqURL, proxyPort, reqUA, isFullMode, isFullMode && s.hasSubscriptionPolicies(grp))
@@ -6331,21 +6311,6 @@ func computeProtectedPolicyGroups(
 		}
 	}
 	return protected
-}
-
-func liveGroupHasMember(groups []model.OutboundGroupSnapshot, groupTag, targetTag string) bool {
-	for _, g := range groups {
-		if g.Tag != groupTag {
-			continue
-		}
-		for _, m := range g.All {
-			if m == targetTag {
-				return true
-			}
-		}
-		return false
-	}
-	return false
 }
 
 func containsString(list []string, target string) bool {

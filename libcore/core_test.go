@@ -356,6 +356,17 @@ func TestUrlTestKeepsWarmupResult(t *testing.T) {
 }
 
 func TestBundledRuleSetsValidAndMatchCNApps(t *testing.T) {
+	// Resolve bundled assets from the package even after Setup used a temporary workspace.
+	coreMu.Lock()
+	previous := workingDir
+	workingDir = "."
+	coreMu.Unlock()
+	t.Cleanup(func() {
+		coreMu.Lock()
+		workingDir = previous
+		coreMu.Unlock()
+	})
+
 	rulesetDir := filepath.Join("..", "app", "src", "main", "assets", "rulesets")
 	required := []string{
 		"geosite-private",

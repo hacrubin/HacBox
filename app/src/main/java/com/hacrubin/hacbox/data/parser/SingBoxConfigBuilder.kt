@@ -96,11 +96,7 @@ object SingBoxConfigBuilder {
             }
         }
 
-        val resolvedFinal = when {
-            settings.outboundMode == OutboundMode.DIRECT -> "direct"
-            settings.outboundMode == OutboundMode.RULE && defaultFinalOutbound.equals("direct", ignoreCase = true) -> "direct"
-            else -> "proxy"
-        }
+        val resolvedFinal = resolveRouteFinal(settings.outboundMode, defaultFinalOutbound)
         if (settings.outboundMode == OutboundMode.RULE) {
             validateRuleSetDependencies(enabledRules, activeRuleSetTags, resolvedFinal, primaryTag = "proxy")
         }
@@ -233,7 +229,7 @@ object SingBoxConfigBuilder {
                     else -> NODE_DEFAULT_DNS_TAG
                 }
                 putDomainResolver("default_domain_resolver", defaultResolverServer, serverStrat)
-                put("final", resolvedFinal)
+                put("final", if (resolvedFinal == "block") "proxy" else resolvedFinal)
                 if (activeRuleSetTags.isNotEmpty()) {
                     putJsonArray("rule_set") {
                         activeRuleSetTags.forEach { tag ->
@@ -302,6 +298,7 @@ object SingBoxConfigBuilder {
                             enabledRules.forEach { rule ->
                                 buildRouteRules(rule, activeRuleSetTags).forEach { add(it) }
                             }
+                            if (resolvedFinal == "block") addFinalReject()
                         }
                     }
                 }
@@ -1559,6 +1556,34 @@ object SingBoxConfigBuilder {
         }
     }
 
+    private fun resolveRouteFinal(
+        mode: OutboundMode,
+        target: String,
+        compiled: com.hacrubin.hacbox.data.model.TopologyCompileResultDto? = null,
+    ): String {
+        if (mode == OutboundMode.DIRECT) return "direct"
+        val fallback = compiled?.finalOutbound?.ifBlank { compiled.primaryTag }?.ifBlank { "proxy" } ?: "proxy"
+        if (mode != OutboundMode.RULE) return fallback
+        val ref = target.trim()
+        return when {
+            ref.equals("direct", ignoreCase = true) -> "direct"
+            ref.equals("block", ignoreCase = true) -> "block"
+            ref.startsWith("pg:") -> compiled?.ruleOutboundMap?.get(ref)
+                ?.takeIf { it == ref.removePrefix("pg:") } ?: "block"
+            ref.startsWith("node:") -> compiled?.ruleOutboundMap?.get(ref)
+                ?.takeIf { tag -> compiled.tagToProfileId[tag]?.let { "node:$it" } == ref } ?: "block"
+            else -> fallback
+        }
+    }
+
+    // A reject is a rule action, not an outbound tag. Keep it after all explicit rules.
+    private fun JsonArrayBuilder.addFinalReject() {
+        addJsonObject {
+            put("action", "reject")
+            put("no_drop", true)
+        }
+    }
+
     private fun resolveEffectiveRuleOutbound(
         rawOutbound: String,
         primaryTag: String,
@@ -1773,11 +1798,7 @@ object SingBoxConfigBuilder {
             compiled.ruleOutboundMap
         }
 
-        val resolvedFinal = when {
-            isDirectOnly -> "direct"
-            settings.outboundMode == OutboundMode.RULE && defaultFinalOutbound.equals("direct", ignoreCase = true) -> "direct"
-            else -> compiled.finalOutbound.ifBlank { primaryTag }
-        }
+        val resolvedFinal = resolveRouteFinal(settings.outboundMode, defaultFinalOutbound, compiled)
         if (settings.outboundMode == OutboundMode.RULE) {
             validateRuleSetDependencies(
                 enabledRules = enabledRules,
@@ -1888,7 +1909,7 @@ object SingBoxConfigBuilder {
                     .ifBlank { NODE_DEFAULT_DNS_TAG }
                     .let { if (it == "dns-direct" && !isDirectOnly) NODE_DEFAULT_DNS_TAG else it }
                 putDomainResolver("default_domain_resolver", defaultResolverServer, serverStrat)
-                put("final", resolvedFinal)
+                put("final", if (resolvedFinal == "block") primaryTag else resolvedFinal)
                 if (activeRuleSetTags.isNotEmpty()) {
                     putJsonArray("rule_set") {
                         activeRuleSetTags.forEach { tag ->
@@ -1962,6 +1983,7 @@ object SingBoxConfigBuilder {
                                 }
                                 buildRouteRules(rule.copy(outbound = resolvedOb), activeRuleSetTags).forEach { add(it) }
                             }
+                            if (resolvedFinal == "block") addFinalReject()
                         }
                     }
                 }

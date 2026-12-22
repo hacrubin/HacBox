@@ -2739,23 +2739,13 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 // ExportGroupShareLinks exports all portable URI links in order, skipping raw custom JSON,
 // chained nodes, detour-bound nodes, or protocols that cannot round-trip as single-line URIs.
 func ExportGroupShareLinks(profiles []model.ProxyProfile) (links string, exported int, skipped int) {
-	lines := make([]string, 0, len(profiles))
-	for _, p := range profiles {
-		if p.Config.Protocol == model.ProtocolCustom ||
-			p.Config.Protocol == model.ProtocolChain ||
-			strings.TrimSpace(p.Config.DetourRef) != "" {
-			skipped++
-			continue
+	result := subscription.ExportTextLinks(profiles, func(p model.ProxyProfile) string {
+		if p.Config.Protocol == model.ProtocolCustom {
+			return ""
 		}
-		link := strings.TrimSpace(ExportShareLink(p.Name, p.Config))
-		if link == "" || strings.ContainsAny(link, "\r\n") {
-			skipped++
-			continue
-		}
-		lines = append(lines, link)
-		exported++
-	}
-	return strings.Join(lines, "\n"), exported, skipped
+		return ExportShareLink(p.Name, p.Config)
+	})
+	return result.Content, result.Exported, result.Skipped
 }
 
 // ExtractSubscriptionURL resolves a single subscription URL from plain HTTP(S), base64 sub://,

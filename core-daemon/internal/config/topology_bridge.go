@@ -22,7 +22,7 @@ type RuntimeBuildOutput struct {
 	Warnings          []string
 }
 
-func toTopologyProfiles(profiles []model.ProxyProfile) []topology.ProfileInput {
+func TopologyProfiles(profiles []model.ProxyProfile) []topology.ProfileInput {
 	out := make([]topology.ProfileInput, len(profiles))
 	for i, p := range profiles {
 		proto := string(p.Protocol)
@@ -41,7 +41,7 @@ func toTopologyProfiles(profiles []model.ProxyProfile) []topology.ProfileInput {
 	return out
 }
 
-func toTopologyPolicyGroups(groups []model.PolicyGroup) []topology.PolicyGroupInput {
+func TopologyPolicyGroups(groups []model.PolicyGroup) []topology.PolicyGroupInput {
 	out := make([]topology.PolicyGroupInput, len(groups))
 	for i, g := range groups {
 		out[i] = topology.PolicyGroupInput{
@@ -89,8 +89,8 @@ func CompilePolicyGroupTopology(
 	if len(policyGroups) == 0 {
 		return &PolicyGroupTopologySnapshot{}, nil
 	}
-	topoGroups := toTopologyPolicyGroups(policyGroups)
-	allTopoGroups := toTopologyPolicyGroups(allPolicyGroups)
+	topoGroups := TopologyPolicyGroups(policyGroups)
+	allTopoGroups := TopologyPolicyGroups(allPolicyGroups)
 	var ovCfg override.Config
 	if strings.TrimSpace(settings.OverrideJson) != "" {
 		if json.Unmarshal([]byte(settings.OverrideJson), &ovCfg) == nil && ovCfg.Enabled {
@@ -100,7 +100,7 @@ func CompilePolicyGroupTopology(
 	compiled, err := topology.Compile(topology.CompileRequest{
 		ActiveProfileID:      activeProfileID,
 		ActiveGroupID:        activeGroupID,
-		Profiles:             toTopologyProfiles(profiles),
+		Profiles:             TopologyProfiles(profiles),
 		PolicyGroups:         topoGroups,
 		AllPolicyGroups:      allTopoGroups,
 		PolicyGroupsEnabled:  true,
@@ -265,6 +265,9 @@ func BuildRuntimeConfigWithScopedTopology(
 	var enabledRules []model.RoutingRule
 	var ruleOutbounds []string
 	if strings.EqualFold(settings.OutboundMode, "RULE") {
+		if ref := settings.ResolvedDefaultOutbound; strings.HasPrefix(ref, "node:") || strings.HasPrefix(ref, "pg:") {
+			ruleOutbounds = append(ruleOutbounds, ref)
+		}
 		for _, r := range rules {
 			if !r.Enabled {
 				continue
@@ -288,8 +291,8 @@ func BuildRuntimeConfigWithScopedTopology(
 		resolvedActiveGroupID = profiles[0].GroupID
 	}
 
-	topoGroups := toTopologyPolicyGroups(policyGroups)
-	allTopoGroups := toTopologyPolicyGroups(allPolicyGroups)
+	topoGroups := TopologyPolicyGroups(policyGroups)
+	allTopoGroups := TopologyPolicyGroups(allPolicyGroups)
 	var ovCfg override.Config
 	if strings.TrimSpace(settings.OverrideJson) != "" {
 		if json.Unmarshal([]byte(settings.OverrideJson), &ovCfg) == nil && ovCfg.Enabled {
@@ -301,7 +304,7 @@ func BuildRuntimeConfigWithScopedTopology(
 	compiled, err := topology.Compile(topology.CompileRequest{
 		ActiveProfileID:      activeProfileID,
 		ActiveGroupID:        resolvedActiveGroupID,
-		Profiles:             toTopologyProfiles(profiles),
+		Profiles:             TopologyProfiles(profiles),
 		PolicyGroups:         topoGroups,
 		AllPolicyGroups:      allTopoGroups,
 		PolicyGroupsEnabled:  usePolicyGroups,
@@ -612,10 +615,22 @@ func BuildRuntimeConfigWithScopedTopology(
 	}
 
 	finalOutbound := compiled.FinalOutbound
-	if strings.EqualFold(settings.OutboundMode, "RULE") && strings.EqualFold(settings.ResolvedDefaultOutbound, "direct") {
-		finalOutbound = "direct"
-	}
 	if strings.EqualFold(settings.OutboundMode, "RULE") {
+		ref := settings.ResolvedDefaultOutbound
+		switch {
+		case strings.EqualFold(ref, "direct"):
+			finalOutbound = "direct"
+		case strings.EqualFold(ref, "block"):
+			// A reject action is terminal and does not require a legacy block outbound.
+			routeRules = append(routeRules, map[string]any{"action": "reject", "no_drop": true})
+		case strings.HasPrefix(ref, "pg:"), strings.HasPrefix(ref, "node:"):
+			finalOutbound = compiled.RuleOutboundMap[ref]
+			if finalOutbound == "" ||
+				(strings.HasPrefix(ref, "pg:") && finalOutbound != strings.TrimPrefix(ref, "pg:")) ||
+				(strings.HasPrefix(ref, "node:") && ref != fmt.Sprintf("node:%d", compiled.TagToProfileID[finalOutbound])) {
+				return nil, fmt.Errorf("unresolved configuration final outbound")
+			}
+		}
 		effectiveRuleMap := compiled.RuleOutboundMap
 		if settings.Tailscale.Enabled && resolvedTsTag != TailscaleEndpointTag {
 			cloned := make(map[string]string, len(compiled.RuleOutboundMap)+1)
@@ -628,7 +643,11 @@ func BuildRuntimeConfigWithScopedTopology(
 			}
 			effectiveRuleMap = cloned
 		}
-		rsWarnings, err := validateRuleSetDependencies(enabledRules, activeRuleSetTags, finalOutbound, compiled.PrimaryTag, effectiveRuleMap)
+		effectiveFinal := finalOutbound
+		if strings.EqualFold(ref, "block") {
+			effectiveFinal = "block"
+		}
+		rsWarnings, err := validateRuleSetDependencies(enabledRules, activeRuleSetTags, effectiveFinal, compiled.PrimaryTag, effectiveRuleMap)
 		if err != nil {
 			return nil, err
 		}
@@ -754,8 +773,8 @@ func BuildBatchUrlTestConfigWithTopologyDetailed(
 	if resolvedTestGroupID <= 0 && len(allProfiles) > 0 {
 		resolvedTestGroupID = allProfiles[0].GroupID
 	}
-	topoProfiles := toTopologyProfiles(allProfiles)
-	allTopoGroups := toTopologyPolicyGroups(policyGroups)
+	topoProfiles := TopologyProfiles(allProfiles)
+	allTopoGroups := TopologyPolicyGroups(policyGroups)
 	serverStrat := domainStrategyValue(settings.ServerDomainStrategy)
 	batchCompiler := topology.NewBatchUrlTestCompiler(topoProfiles, allTopoGroups, serverStrat, settings.UrlTestUrl)
 

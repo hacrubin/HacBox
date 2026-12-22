@@ -122,6 +122,7 @@ data class SyncGroupDto(
     val orderIndex: Int = 0,
     val importMode: String = "NODES_ONLY",
     val hostsJson: String = "",
+    val finalOutbound: String = "",
     val routingProfileId: String = "",
 )
 
@@ -258,6 +259,7 @@ object CloudSyncMapper {
         orderIndex = entity.orderIndex,
         importMode = entity.importMode,
         hostsJson = entity.hostsJson,
+        finalOutbound = entity.finalOutbound,
         routingProfileId = entity.routingProfileId.trim(),
     )
 
@@ -277,6 +279,7 @@ object CloudSyncMapper {
         autoUpdateIntervalHours = dto.autoUpdateIntervalHr.coerceIn(1, 720),
         importMode = if (dto.importMode.equals("FULL_CONFIG", ignoreCase = true)) "FULL_CONFIG" else "NODES_ONLY",
         hostsJson = dto.hostsJson,
+        finalOutbound = dto.finalOutbound,
         routingProfileId = dto.routingProfileId.trim(),
     )
 
