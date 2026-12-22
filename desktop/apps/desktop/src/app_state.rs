@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use hacbox_core_client::{
-    ActiveConnection, AppBundleInfo, AppSettings, CloudRemoteMeta, CoreLogEntry, CoreState,
-    CoreStatsSnapshot, CoreStatus, CoreTransportMode, EgressIpInfo, InstalledAppInfo,
-    MAX_RECENT_LOGS, OutboundGroupSnapshot, OverrideConfig, PerAppEntry, PolicyGroup,
-    PrivilegeStatus, ProxyGroup, ProxyProfile, RoutingProfile, RoutingRule, RuleSetsListResponse,
-    RunningProcessInfo, SnapshotVersionGuard, StateSnapshot, SystemProxyCheck, TailscalePingResult,
-    TailscaleStatusSnapshot, TrafficStatsResponse, compare_log_entries,
+    ActiveConnection, AgentAction, AgentStatusSummary, AppBundleInfo, AppSettings, CloudRemoteMeta,
+    CoreLogEntry, CoreState, CoreStatsSnapshot, CoreStatus, CoreTransportMode, EgressIpInfo,
+    InstalledAppInfo, MAX_RECENT_LOGS, OutboundGroupSnapshot, OverrideConfig, PerAppEntry,
+    PolicyGroup, PrivilegeStatus, ProxyGroup, ProxyProfile, RoutingProfile, RoutingRule,
+    RuleSetsListResponse, RunningProcessInfo, SnapshotVersionGuard, StateSnapshot,
+    SystemProxyCheck, TailscalePingResult, TailscaleStatusSnapshot, TrafficStatsResponse,
+    compare_log_entries,
 };
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
@@ -854,6 +855,16 @@ pub const ALL_SYNC_MODULES: &[&str] = &[
     "appearance",
 ];
 
+#[derive(Debug, Clone)]
+pub enum AgentAudit {
+    Loading,
+    Failed,
+    Ready {
+        entries: Vec<AgentAction>,
+        restoring: bool,
+    },
+}
+
 /// Active modal dialog overlay state (singleton field on `HacAppState`).
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::large_enum_variant)]
@@ -874,6 +885,7 @@ pub enum ActiveModal {
     QuickRoute(QuickRouteDraft),
     SettingsTextEditor(SettingsTextEditorDraft),
     ControllerEditor(ControllerEditorDraft),
+    AgentAudit(AgentAudit),
     ConfigPreview(ConfigPreviewDraft),
     BackupImport,
     LinuxManualPrivilege {
@@ -1346,6 +1358,7 @@ pub struct HacAppState {
     pub core_mode: CoreTransportMode,
     pub core_error: Option<String>,
     pub settings: AppSettings,
+    pub agent_status: AgentStatusSummary,
     pub groups: Vec<ProxyGroup>,
     pub profiles: Vec<ProxyProfile>,
     pub rules: Vec<RoutingRule>,
@@ -1521,6 +1534,7 @@ impl HacAppState {
             core_mode: CoreTransportMode::Stdio,
             core_error: None,
             settings,
+            agent_status: AgentStatusSummary::default(),
             groups: Vec::new(),
             profiles: Vec::new(),
             rules: Vec::new(),
@@ -1852,6 +1866,9 @@ impl HacAppState {
                 self.dispatch(AppCommand::SetLogStream(true));
                 self.dispatch(AppCommand::RefreshRecentLogs);
             }
+            NavPage::Settings if self.settings.agent_control.enabled => {
+                self.dispatch(AppCommand::RefreshAgentStatus);
+            }
             NavPage::Connections => self.dispatch(AppCommand::RefreshConnections),
             NavPage::TrafficStats => {
                 self.dispatch(AppCommand::RefreshTrafficStats {
@@ -2041,6 +2058,13 @@ impl HacAppState {
     pub fn apply_snapshot(&mut self, snap: StateSnapshot) -> bool {
         if !self.snapshot_guard.accept_snapshot(Some(&snap)) {
             return false;
+        }
+        if !snap.settings.agent_control.enabled {
+            self.agent_status = AgentStatusSummary::default();
+        } else if self.page == NavPage::Settings
+            && (!self.core_connected || self.settings.agent_control != snap.settings.agent_control)
+        {
+            self.dispatch(AppCommand::RefreshAgentStatus);
         }
         self.core_connected = true;
         self.core_error = snap.status.last_error.clone();
@@ -2570,6 +2594,7 @@ impl HacAppState {
             | ActiveModal::QrImport(_)
             | ActiveModal::QuickRoute(_)
             | ActiveModal::ConfigPreview(_)
+            | ActiveModal::AgentAudit(_)
             | ActiveModal::LinuxManualPrivilege { .. }
             | ActiveModal::TailscalePeerDetail(_)
             | ActiveModal::StartupUpdate
@@ -2706,6 +2731,30 @@ impl HacAppState {
     pub fn open_quick_route(&mut self, draft: QuickRouteDraft) {
         self.close_popover();
         self.modal = ActiveModal::QuickRoute(draft);
+    }
+
+    pub fn open_agent_audit(&mut self) {
+        self.close_popover();
+        self.modal = ActiveModal::AgentAudit(AgentAudit::Loading);
+        self.dispatch(AppCommand::RefreshAgentAudit);
+    }
+
+    pub fn apply_agent_action(&mut self, action: AgentAction) {
+        if self.settings.agent_control.notify_gui_on_write {
+            let summary = self.strings().agent_action(&action.method);
+            self.push_toast(ToastTone::Info, format!("Agent · {summary}"));
+        }
+        if matches!(
+            self.modal,
+            ActiveModal::AgentAudit(
+                AgentAudit::Ready {
+                    restoring: false,
+                    ..
+                } | AgentAudit::Loading
+            )
+        ) {
+            self.dispatch(AppCommand::RefreshAgentAudit);
+        }
     }
 
     pub fn open_settings_text_editor(&mut self, draft: SettingsTextEditorDraft) {

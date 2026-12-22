@@ -217,14 +217,16 @@ pub fn validate_custom_data_dir(
     Ok(candidate)
 }
 
-/// Returns `true` for machine/session-ephemeral files that must never be migrated between dirs.
-fn is_transient_data_entry(name: &str) -> bool {
+/// Session-specific files and private rollback data remain in the original data directory.
+fn is_local_data_entry(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "data-dir.json"
             | "service-endpoint.json"
             | "background-endpoint.json"
+            | "agent-endpoint.json"
+            | "agent-snapshots"
             | "sysproxy-ownership.json"
             | "renderer-gpu-probe"
             | "hacbox-core.sock"
@@ -236,7 +238,7 @@ fn is_transient_data_entry(name: &str) -> bool {
 
 /// Non-destructively copies persistent state and assets (`hacbox-state.json`, `hacbox-traffic.json`,
 /// `rulesets/`, `runtime/`, `updates/`, `app-icons/`, etc.) from `src` to `dst`, skipping transient
-/// lock/socket/endpoint files. Returns the number of files copied.
+/// lock/socket/endpoint files and agent history. Returns the number of files copied.
 pub fn migrate_data_dir_contents(src: &Path, dst: &Path) -> PlatformResult<usize> {
     if !src.exists() {
         fs::create_dir_all(dst)?;
@@ -260,7 +262,10 @@ fn copy_dir_filtered(src: &Path, dst: &Path, is_root: bool) -> PlatformResult<us
         let entry = entry_res?;
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
-        if is_root && is_transient_data_entry(&name_str) {
+        if (is_root && is_local_data_entry(&name_str))
+            || name_str.eq_ignore_ascii_case("agent-audit.jsonl")
+            || name_str.starts_with(".agent-")
+        {
             continue;
         }
         if !is_root && (name_str.ends_with(".tmp") || name_str.ends_with(".lock")) {
@@ -348,6 +353,37 @@ mod tests {
         assert!(ok_target.is_dir());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_leaves_agent_endpoint_and_history_in_place() {
+        let base = unique_tmp_dir("agent-migration");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let private = [
+            "agent-endpoint.json",
+            "agent-snapshots/snapshot.json",
+            "agent.lock",
+            "core.lock",
+            "agent-session.sock",
+            ".agent-pending",
+            "logs/.agent-pending",
+            "logs/agent-audit.jsonl",
+        ];
+        for name in private {
+            let path = src.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"private").unwrap();
+        }
+        fs::write(src.join("logs/application.log"), b"public").unwrap();
+        assert_eq!(migrate_data_dir_contents(&src, &dst).unwrap(), 1);
+        assert!(dst.join("logs/application.log").is_file());
+        assert!(!dst.join("agent-snapshots").exists());
+        for name in private {
+            assert_eq!(fs::read(src.join(name)).unwrap(), b"private");
+            assert!(!dst.join(name).exists());
+        }
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

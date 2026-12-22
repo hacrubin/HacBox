@@ -151,6 +151,16 @@ func (m *RuleSetManager) EnsureBundled() error {
 // 100% offline-safe sing-box startup.
 func (m *RuleSetManager) ResolvePaths(tags []string) map[string]string {
 	_ = m.EnsureBundled()
+	return m.resolvePaths(tags, false)
+}
+
+// PreviewPaths resolves the same rule sets without creating or repairing the
+// user cache. A bundled file can be read directly if installation is pending.
+func (m *RuleSetManager) PreviewPaths(tags []string) map[string]string {
+	return m.resolvePaths(tags, true)
+}
+
+func (m *RuleSetManager) resolvePaths(tags []string, bundledFallback bool) map[string]string {
 	out := make(map[string]string)
 	for _, raw := range tags {
 		tag, err := ValidateRuleSetTag(raw)
@@ -164,6 +174,13 @@ func (m *RuleSetManager) ResolvePaths(tags []string) map[string]string {
 		if isValidSrsFile(srsPath) {
 			out[tag] = srsPath
 			continue
+		}
+		if bundledFallback && m.bundledDir != "" && IsBundledRuleSetTag(tag) {
+			bundled := filepath.Join(m.bundledDir, tag+".srs")
+			if isValidSrsFile(bundled) {
+				out[tag] = bundled
+				continue
+			}
 		}
 		jsonPath := filepath.Join(m.dataDir, tag+".json")
 		if isValidJsonRuleSetFile(jsonPath) {
@@ -195,6 +212,11 @@ func (m *RuleSetManager) LocalFileInfo(tag, format string) (int64, bool) {
 
 func (m *RuleSetManager) ListEntries(custom []model.RuleSetEntry) []model.RuleSetEntry {
 	_ = m.EnsureBundled()
+	return m.PreviewEntries(custom)
+}
+
+// PreviewEntries lists local metadata without seeding the bundled cache.
+func (m *RuleSetManager) PreviewEntries(custom []model.RuleSetEntry) []model.RuleSetEntry {
 	out := make([]model.RuleSetEntry, 0, len(BundledRuleSetTags)+len(custom))
 	for _, tag := range BundledRuleSetTags {
 		sz, ready := m.LocalFileInfo(tag, "binary")
@@ -234,14 +256,35 @@ func (m *RuleSetManager) DownloadEntry(
 	source string,
 	proxyPort int,
 ) (model.RuleSetEntry, error) {
-	tag, err := ValidateRuleSetTag(entry.Tag)
+	out, file, err := m.FetchEntry(ctx, entry, source, proxyPort)
 	if err != nil {
 		return entry, err
 	}
 	if err := os.MkdirAll(m.dataDir, 0o755); err != nil {
 		return entry, err
 	}
+	data, ext, alternate := file.SrsData, ".srs", ".json"
+	if file.HasJson {
+		data, ext, alternate = file.JsonData, ".json", ".srs"
+	}
+	if err := userfile.Replace(filepath.Join(m.dataDir, file.Tag+ext), data); err != nil {
+		return entry, err
+	}
+	_ = os.Remove(filepath.Join(m.dataDir, file.Tag+alternate))
+	return out, nil
+}
 
+// FetchEntry validates the download without publishing it to the live cache.
+func (m *RuleSetManager) FetchEntry(
+	ctx context.Context,
+	entry model.RuleSetEntry,
+	source string,
+	proxyPort int,
+) (model.RuleSetEntry, RuleSetFileBackup, error) {
+	tag, err := ValidateRuleSetTag(entry.Tag)
+	if err != nil {
+		return entry, RuleSetFileBackup{}, err
+	}
 	sourceType := strings.ToUpper(strings.TrimSpace(entry.SourceType))
 	if sourceType == "" {
 		if strings.TrimSpace(entry.URL) == "" {
@@ -260,7 +303,7 @@ func (m *RuleSetManager) DownloadEntry(
 		rawURL := strings.TrimSpace(entry.URL)
 		parsed, parseErr := url.Parse(rawURL)
 		if parseErr != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-			return entry, fmt.Errorf("invalid rule-set URL: must be http(s)")
+			return entry, RuleSetFileBackup{}, fmt.Errorf("invalid rule-set URL: must be http(s)")
 		}
 		urls = []string{rawURL}
 	}
@@ -268,21 +311,8 @@ func (m *RuleSetManager) DownloadEntry(
 	client := m.newHTTPClient(proxyPort)
 	body, err := fetchValidatedRuleSet(ctx, client, urls, format)
 	if err != nil {
-		return entry, err
+		return entry, RuleSetFileBackup{}, err
 	}
-
-	ext := ".srs"
-	altExt := ".json"
-	if format == "source" {
-		ext = ".json"
-		altExt = ".srs"
-	}
-	dest := filepath.Join(m.dataDir, tag+ext)
-	if err := userfile.Replace(dest, body); err != nil {
-		return entry, err
-	}
-	// Remove stale alternate format copy so ResolvePaths stays unambiguous.
-	_ = os.Remove(filepath.Join(m.dataDir, tag+altExt))
 
 	out := entry
 	out.Tag = tag
@@ -295,7 +325,13 @@ func (m *RuleSetManager) DownloadEntry(
 	out.LastUpdatedMs = time.Now().UnixMilli()
 	out.LastError = ""
 	out.Ready = true
-	return out, nil
+	file := RuleSetFileBackup{Tag: tag}
+	if format == "source" {
+		file.HasJson, file.JsonData, file.SrsAbsent = true, body, true
+	} else {
+		file.HasSrs, file.SrsData, file.JsonAbsent = true, body, true
+	}
+	return out, file, nil
 }
 
 // RuleSetFileBackup snapshots on-disk .srs/.json files for a single tag with an explicit

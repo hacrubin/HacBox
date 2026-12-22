@@ -3,6 +3,8 @@
 //!
 //! All function signatures are stable contracts wired into `pages::view_active_page` and `main.rs`.
 
+#[path = "tools/agent.rs"]
+mod agent;
 #[path = "tools/hub.rs"]
 mod hub;
 #[path = "tools/modals.rs"]

@@ -167,7 +167,7 @@ func RestoreOwnership(dataDir string) error {
 	dirs := []string{"app-icons", "logs", "rulesets", "runtime", "tmp"}
 	targets := make([]string, 0, len(dirs)+4)
 	targets = append(targets, dirs...)
-	targets = append(targets, "hacbox-traffic.json", "hacbox-state.json", "service-endpoint.json", "background-endpoint.json")
+	targets = append(targets, "agent-snapshots", "hacbox-traffic.json", "hacbox-state.json", "service-endpoint.json", "background-endpoint.json")
 	return restorePaths(dataDir, dirs, targets)
 }
 

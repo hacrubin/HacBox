@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
 Usage: scripts/build_desktop_linux.sh [amd64|x64|x86_64] [--version X.Y.Z] [--core-only]
 
 Builds HacBox Go core-daemon (GOOS=linux GOARCH=amd64 CGO_ENABLED=0 with full sing-box tags)
-and pure-Rust Rune desktop client (`cargo build --profile release-thin -p hacbox-desktop`),
+and pure-Rust Rune desktop client (`cargo build --profile release-thin -p hacbox-desktop -p hacbox-cli`),
 then packages canonical Linux x64 artifacts + .sha256 sidecars:
   - HacBox-v<version>-linux-x64.tar.gz
   - HacBox-v<version>-linux-x64.deb      (when dpkg-deb is installed)
@@ -160,9 +160,11 @@ bash "${DESKTOP_DIR}/scripts/sync-rune-patch.sh"
 
 echo "[HacBox] Building pure-Rust Rune desktop (profile=${CARGO_PROFILE}, v${VERSION})..."
 HACBOX_APP_VERSION="${VERSION}" \
-  cargo build --manifest-path "${DESKTOP_DIR}/Cargo.toml" --profile "${CARGO_PROFILE}" -p hacbox-desktop
+  cargo build --manifest-path "${DESKTOP_DIR}/Cargo.toml" --profile "${CARGO_PROFILE}" -p hacbox-desktop -p hacbox-cli
 
 CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${DESKTOP_DIR}/target}"
+CLI_BIN="${CARGO_TARGET_ROOT}/${CARGO_PROFILE}/hacbox-cli"
+test -s "${CLI_BIN}"
 DESKTOP_BIN="${CARGO_TARGET_ROOT}/${CARGO_PROFILE}/hacbox-desktop"
 if [[ ! -s "${DESKTOP_BIN}" ]]; then
   echo "ERROR: Expected pure-Rust desktop binary missing or empty at ${DESKTOP_BIN}" >&2
@@ -259,6 +261,7 @@ PRODUCED=()
 TAR_STAGE="${WORK_DIR}/tar/${BASE_NAME}"
 mkdir -p "${TAR_STAGE}"
 install -m 0755 "${DESKTOP_BIN}" "${TAR_STAGE}/hacbox-desktop"
+install -m 0755 "${CLI_BIN}" "${TAR_STAGE}/hacbox-cli"
 stage_resources "${TAR_STAGE}/resources"
 write_desktop_entry "${TAR_STAGE}/hacbox.desktop" "hacbox-desktop %U"
 TAR_OUT="${OUT_DIR}/${BASE_NAME}.tar.gz"
@@ -271,7 +274,9 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   DEB_STAGE="${WORK_DIR}/deb"
   mkdir -p "${DEB_STAGE}/DEBIAN" "${DEB_STAGE}/usr/lib/hacbox" "${DEB_STAGE}/usr/bin"
   install -m 0755 "${DESKTOP_BIN}" "${DEB_STAGE}/usr/lib/hacbox/hacbox-desktop"
+  install -m 0755 "${CLI_BIN}" "${DEB_STAGE}/usr/lib/hacbox/hacbox-cli"
   stage_resources "${DEB_STAGE}/usr/lib/hacbox/resources"
+  ln -s /usr/lib/hacbox/hacbox-cli "${DEB_STAGE}/usr/bin/hacbox-cli"
   ln -s /usr/lib/hacbox/hacbox-desktop "${DEB_STAGE}/usr/bin/hacbox"
   write_desktop_entry "${DEB_STAGE}/usr/share/applications/hacbox.desktop" "/usr/lib/hacbox/hacbox-desktop %U"
   install_hicolor_icons "${DEB_STAGE}/usr/share/icons/hicolor"
@@ -318,6 +323,7 @@ if [[ -n "${APPIMAGETOOL_BIN}" && -x "${APPIMAGETOOL_BIN}" ]]; then
   APPDIR="${WORK_DIR}/HacBox.AppDir"
   mkdir -p "${APPDIR}/usr/bin"
   install -m 0755 "${DESKTOP_BIN}" "${APPDIR}/usr/bin/hacbox-desktop"
+  install -m 0755 "${CLI_BIN}" "${APPDIR}/usr/bin/hacbox-cli"
   stage_resources "${APPDIR}/usr/bin/resources"
   write_desktop_entry "${APPDIR}/hacbox.desktop" "hacbox-desktop %U"
   write_desktop_entry "${APPDIR}/usr/share/applications/hacbox.desktop" "hacbox-desktop %U"
@@ -336,6 +342,10 @@ if [[ -n "${APPIMAGETOOL_BIN}" && -x "${APPIMAGETOOL_BIN}" ]]; then
 #!/bin/sh
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
+if [ "${1:-}" = "--cli" ]; then
+  shift
+  exec "${HERE}/usr/bin/hacbox-cli" "$@"
+fi
 exec "${HERE}/usr/bin/hacbox-desktop" "$@"
 EOF
   chmod 0755 "${APPDIR}/AppRun"

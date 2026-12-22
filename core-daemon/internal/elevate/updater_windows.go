@@ -28,6 +28,7 @@ var (
 )
 
 const (
+	cliExecutable         = "hacbox-cli.exe"
 	seeMaskNoCloseProcess = 0x00000040
 	seeMaskNoAsync        = 0x00000100
 	shcneAssocChanged     = 0x08000000
@@ -74,9 +75,35 @@ type mirrorBackupEntry struct {
 }
 
 type mirrorJournal struct {
-	backupDir string
-	replaced  []mirrorBackupEntry
-	created   []string
+	installDir string
+	backupDir  string
+	replaced   []mirrorBackupEntry
+	created    []string
+}
+
+// A long-lived MCP host can keep the original or the updated image mapped.
+// Leave that process running and use the same rename fallback in both directions.
+func (j *mirrorJournal) isRootCLI(path string) bool {
+	return j.installDir != "" && strings.EqualFold(filepath.Join(j.installDir, cliExecutable), path)
+}
+
+func (j *mirrorJournal) removeCreated(path string) error {
+	if !j.isRootCLI(path) {
+		return os.RemoveAll(path)
+	}
+	err := os.Remove(path)
+	if err == nil || os.IsNotExist(err) {
+		return nil
+	}
+	if st, statErr := os.Lstat(path); statErr != nil || !st.Mode().IsRegular() {
+		return err
+	}
+	retired := fmt.Sprintf("%s.hacbox-old-%d", path, time.Now().UnixNano())
+	if err := os.Rename(path, retired); err != nil {
+		return err
+	}
+	_ = os.Remove(retired)
+	return nil
 }
 
 func (j *mirrorJournal) rollback(logger *updateLogger) error {
@@ -86,7 +113,7 @@ func (j *mirrorJournal) rollback(logger *updateLogger) error {
 	logger.logf("Rolling back partial update (created=%d replaced=%d)", len(j.created), len(j.replaced))
 	var errs []string
 	for i := len(j.created) - 1; i >= 0; i-- {
-		if err := os.RemoveAll(j.created[i]); err != nil && !os.IsNotExist(err) {
+		if err := j.removeCreated(j.created[i]); err != nil && !os.IsNotExist(err) {
 			logger.logf("Rollback remove warning for %s: %v", j.created[i], err)
 			errs = append(errs, fmt.Sprintf("remove %s: %v", j.created[i], err))
 		}
@@ -95,7 +122,11 @@ func (j *mirrorJournal) rollback(logger *updateLogger) error {
 	for i := len(j.replaced) - 1; i >= 0; i-- {
 		entry := j.replaced[i]
 		_ = os.MkdirAll(filepath.Dir(entry.dstPath), 0o755)
-		if err := copyFileDirect(entry.backupPath, entry.dstPath); err != nil {
+		restore := copyFileDirect
+		if j.isRootCLI(entry.dstPath) {
+			restore = copyFileWithRetry
+		}
+		if err := restore(entry.backupPath, entry.dstPath); err != nil {
 			restoreFailed = true
 			logger.logf("Rollback restore failed for %s (backup kept at %s): %v", entry.dstPath, entry.backupPath, err)
 			errs = append(errs, fmt.Sprintf("restore %s: %v", entry.dstPath, err))
@@ -115,6 +146,29 @@ func (j *mirrorJournal) rollback(logger *updateLogger) error {
 func (j *mirrorJournal) commit() {
 	if j != nil && j.backupDir != "" {
 		_ = os.RemoveAll(j.backupDir)
+		cleanupStaleCLIBackups(j.installDir)
+	}
+}
+
+// Retry deletion only after a successful mirror. Windows may keep an older
+// image mapped until its MCP client exits. Never sweep arbitrary root files.
+func cleanupStaleCLIBackups(installDir string) {
+	if installDir == "" {
+		return
+	}
+	if st, err := os.Lstat(filepath.Join(installDir, cliExecutable)); err != nil || !st.Mode().IsRegular() {
+		return
+	}
+	entries, err := os.ReadDir(installDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(strings.ToLower(entry.Name()), cliExecutable+".hacbox-old-")
+		if !ok || suffix == "" || strings.Trim(suffix, "0123456789") != "" || !entry.Type().IsRegular() {
+			continue
+		}
+		_ = os.Remove(filepath.Join(installDir, entry.Name()))
 	}
 }
 
@@ -598,7 +652,7 @@ func mirrorDirectoryTransactional(sourceDir, installDir string, skipRel map[stri
 	if err != nil {
 		return nil, fmt.Errorf("create rollback backup dir: %w", err)
 	}
-	journal := &mirrorJournal{backupDir: backupDir}
+	journal := &mirrorJournal{installDir: installDir, backupDir: backupDir}
 
 	walkErr := filepath.WalkDir(sourceDir, func(srcPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -668,6 +722,13 @@ func mirrorDirectory(sourceDir, installDir string, skipRel map[string]bool, _ bo
 }
 
 func copyFileWithRetry(srcPath, dstPath string) error {
+	if strings.EqualFold(filepath.Base(dstPath), cliExecutable) {
+		// A failed replacement can leave the original in use and unchanged.
+		// Avoid retrying writes to a file that is already the requested version.
+		if hash := fileSHA256Hex(dstPath); hash != "" && hash == fileSHA256Hex(srcPath) {
+			return nil
+		}
+	}
 	var lastErr error
 	for attempt := 0; attempt < 16; attempt++ {
 		if err := copyFileDirect(srcPath, dstPath); err == nil {

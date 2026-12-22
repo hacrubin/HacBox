@@ -1181,6 +1181,164 @@ mod tests {
     }
 
     #[test]
+    fn agent_controls_and_audit_are_cpu_only_and_dispatch_scoped_commands() {
+        use crate::app_state::{ActiveModal, AgentAudit};
+        use hacbox_core_client::{AgentPermission, AgentStatusSummary, CoreEvent};
+        use rune::{RenderTier, RendererKind};
+        let (tx, rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            env!("CARGO_PKG_VERSION").into(),
+            String::new(),
+        );
+        st.open_standalone_settings();
+        let mut rt = Runtime::new(st, view_shell, (1220.0, 2048.0), Env::new(false, 1.0));
+        rt.set_renderer_kind(RendererKind::Cpu);
+        rt.set_render_tier(Some(RenderTier::SoftwareCpu));
+        rt.frame(0.0);
+        assert!(!rt.state.settings.agent_control.enabled);
+        let (_, left) = rt.find("settings-mode-guide-btn").unwrap();
+        let (_, right) = rt.find("settings-preview-config").unwrap();
+        assert!((left - right).abs() < 120.0);
+        click_key(&mut rt, "settings-agent-permission-0");
+        assert_eq!(
+            rt.state.settings.agent_control.permission,
+            AgentPermission::Readonly
+        );
+        click_key(&mut rt, "settings-agent-enable");
+        assert!(rt.state.settings.agent_control.enabled);
+        click_key(&mut rt, "settings-agent-enable");
+        click_key(&mut rt, "settings-agent-permission-2");
+        assert!(!rt.state.settings.agent_control.enabled);
+        assert_eq!(
+            rt.state.settings.agent_control.permission,
+            AgentPermission::Admin
+        );
+        click_key(&mut rt, "settings-agent-enable");
+        click_key(&mut rt, "settings-agent-headless");
+        click_key(&mut rt, "settings-agent-notify");
+        assert!(!rt.state.settings.agent_control.allow_headless_start);
+        assert!(!rt.state.settings.agent_control.notify_gui_on_write);
+        let saves: Vec<_> = drain_commands(&rx)
+            .into_iter()
+            .filter_map(|cmd| {
+                let AppCommand::SaveSettings {
+                    fields,
+                    settings,
+                    reload_if_running,
+                } = cmd
+                else {
+                    return None;
+                };
+                assert!(!reload_if_running);
+                assert_eq!(fields.len(), 1);
+                Some((fields[0].clone(), settings.agent_control))
+            })
+            .collect();
+        assert_eq!(
+            saves
+                .iter()
+                .map(|(field, _)| field.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "agentControl.permission",
+                "agentControl.enabled",
+                "agentControl.enabled",
+                "agentControl.permission",
+                "agentControl.enabled",
+                "agentControl.allowHeadlessStart",
+                "agentControl.notifyGuiOnWrite"
+            ]
+        );
+        assert_eq!(saves[0].1.permission, AgentPermission::Readonly);
+        assert!(saves[1].1.enabled);
+        assert!(!saves[2].1.enabled);
+        assert_eq!(saves[3].1.permission, AgentPermission::Admin);
+        assert!(saves[4].1.enabled);
+        for lang in ["ZH_CN", "ZH_TW", "EN"] {
+            rt.update(|st, _| {
+                st.settings.language = lang.into();
+                st.agent_status = AgentStatusSummary {
+                    ready: true,
+                    enabled: true,
+                    connections: 3,
+                    permission: AgentPermission::Admin,
+                };
+            });
+            rt.frame(1.0 / 60.0);
+            let labels = rt.state.strings();
+            let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains(labels.agent_ready) && t.contains('3'))
+            );
+            assert!(texts.iter().any(|t| t.contains(labels.agent_risk)));
+            assert!(texts.iter().any(|t| t.contains(labels.agent_headless)));
+            assert!(texts.iter().any(|t| t.contains(labels.agent_notify)));
+            assert!(rt.find("agent-copy-mcp").is_some() && rt.find("agent-copy-cli").is_some());
+            assert!(rt.capture_subtree_pixels("kit-root").is_ok());
+        }
+        click_key(&mut rt, "agent-rotate");
+        assert!(
+            drain_commands(&rx)
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::RotateAgentToken))
+        );
+        assert!(matches!(rt.state.modal, ActiveModal::None));
+        click_key(&mut rt, "agent-open-audit");
+        assert!(
+            drain_commands(&rx)
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::RefreshAgentAudit))
+        );
+        let CoreEvent::AgentAction(action) = CoreEvent::from_notification(
+            "agent/action",
+            serde_json::json!({
+                "method":"agent/mode/set","id":"change","timestampMs":1,"summary":"Mode changed",
+                "snapshotId":"before","scope":"control","canUndo":true
+            }),
+        ) else {
+            panic!("agent action rejected")
+        };
+        rt.update(move |st, _| {
+            st.settings.agent_control.notify_gui_on_write = false;
+            st.apply_agent_action(action.clone());
+            assert!(st.toasts.items().is_empty());
+            st.settings.agent_control.notify_gui_on_write = true;
+            st.apply_agent_action(action.clone());
+            assert!(
+                st.toasts
+                    .items()
+                    .back()
+                    .unwrap()
+                    .message
+                    .contains(st.strings().agent_action(&action.method))
+            );
+            let mut expired = action.clone();
+            expired.id = "expired".into();
+            expired.can_undo = false;
+            st.modal = ActiveModal::AgentAudit(AgentAudit::Ready {
+                entries: vec![action, expired],
+                restoring: false,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("agent-undo-expired").is_none());
+        assert!(rt.capture_subtree_pixels("kit-root").is_ok());
+        click_key(&mut rt, "agent-undo-change");
+        click_key(&mut rt, "agent-undo-change");
+        assert_eq!(
+            drain_commands(&rx)
+                .iter()
+                .filter(|cmd| matches!(cmd, AppCommand::RollbackAgentAction(id) if id == "before"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn headless_slice_b_telemetry_and_services_pages_interact_cleanly() {
         use hacbox_core_client::{
             ActiveConnection, AppTrafficRankItem, CloudRemoteMeta, CoreLogEntry,

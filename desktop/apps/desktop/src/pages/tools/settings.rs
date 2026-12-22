@@ -49,7 +49,7 @@ pub(crate) fn generate_controller_secret_32() -> String {
     format!("{hi:016x}{lo:016x}")
 }
 
-fn save_single_field(st: &HacAppState, field: &str, reload_if_running: bool) {
+pub(super) fn save_single_field(st: &HacAppState, field: &str, reload_if_running: bool) {
     st.dispatch(AppCommand::SaveSettings {
         settings: Box::new(st.settings.clone()),
         fields: vec![field.to_string()],
@@ -1573,18 +1573,18 @@ pub fn view_settings(
             ],
         ));
 
+    let agent_group = super::agent::view_group(state, theme, s);
     let body = if two_col {
-        let left_col = col()
+        let mut left_col = col()
             .grow(1.0)
             .shrink()
             .min_w(0.0)
             .gap(18.0)
             .child(appearance_group)
             .child(system_group)
-            .child(data_backup_group)
-            .child(about_group);
+            .child(agent_group);
 
-        let right_col = col()
+        let mut right_col = col()
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -1593,11 +1593,19 @@ pub fn view_settings(
             .child(dns_group)
             .child(controller_group);
 
+        // Balance columns as controller sections expand: when any controller
+        // panel is expanded, move Data & Backup left so both columns stay even.
+        if clash_on || native_on {
+            left_col = left_col.child(data_backup_group);
+        } else {
+            right_col = right_col.child(data_backup_group);
+        }
+
         row()
             .w_full()
             .gap(18.0)
             .items_start()
-            .child(left_col)
+            .child(left_col.child(about_group))
             .child(right_col)
     } else {
         col()
@@ -1608,6 +1616,7 @@ pub fn view_settings(
             .child(core_group)
             .child(dns_group)
             .child(controller_group)
+            .child(agent_group)
             .child(data_backup_group)
             .child(about_group)
     };

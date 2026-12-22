@@ -11,6 +11,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/config"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
+	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
 	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
@@ -20,7 +21,11 @@ func fromTopologyProxyConfig(c topology.ProxyConfig) model.ProxyConfig {
 }
 
 func (s *Server) groupProfiles(groupID int64) []model.ProxyProfile {
-	all := s.store.Profiles()
+	return groupProfilesFrom(s.store, groupID)
+}
+
+func groupProfilesFrom(source *store.Store, groupID int64) []model.ProxyProfile {
+	all := source.Profiles()
 	out := make([]model.ProxyProfile, 0)
 	for _, p := range all {
 		if p.GroupID == groupID {
@@ -179,7 +184,19 @@ func (s *Server) applyFullSubscriptionBody(
 			return 0, 0, 0, bundle.Warnings, true, err
 		}
 	}
-	existingProfiles := s.groupProfiles(grp.ID)
+	return runtimeBuilder{Server: s}.applyFullBundle(s.store, grp, bundle, isRefresh, verifyBeforeWrite)
+}
+
+// Previews operate on the caller's private view. Its outer transaction commits
+// all groups together only after the final combined configuration validates.
+func (s runtimeBuilder) applyFullBundle(
+	source *store.Store, grp model.ProxyGroup, bundle *subscription.ParsedBundle,
+	isRefresh bool, verifyBeforeWrite func() error,
+) (int, int, int, []string, bool, error) {
+	if s.preview && source == s.store {
+		return 0, 0, 0, nil, true, fmt.Errorf("subscription preview requires a staging store")
+	}
+	existingProfiles := groupProfilesFrom(source, grp.ID)
 	if len(bundle.ProviderFetchFailures) > 0 {
 		if len(bundle.Proxies) == 0 || (isRefresh && len(existingProfiles) > 0) {
 			return 0, 0, 0, bundle.Warnings, true, fmt.Errorf(
@@ -194,7 +211,7 @@ func (s *Server) applyFullSubscriptionBody(
 	if isRefresh && len(existingProfiles) > 0 {
 		if emptyScoped := subscription.EmptyScopedProviderGroups(bundle); len(emptyScoped) > 0 {
 			prevHadMembers := make(map[string]bool)
-			for _, pg := range s.store.PolicyGroups() {
+			for _, pg := range source.PolicyGroups() {
 				if pg.OriginGroupId == grp.ID && len(pg.MemberRefs) > 0 {
 					prevHadMembers[pg.Tag] = true
 				}
@@ -241,12 +258,12 @@ func (s *Server) applyFullSubscriptionBody(
 
 	if isRefresh && len(existingProfiles) > 0 {
 		var ownedPGs []model.PolicyGroup
-		for _, pg := range s.store.PolicyGroups() {
+		for _, pg := range source.PolicyGroups() {
 			if pg.OriginGroupId == grp.ID {
 				ownedPGs = append(ownedPGs, pg)
 			}
 		}
-		if err := validateRefreshDetourStability(existingProfiles, s.store.Profiles(), ownedPGs, bundle, profiles, groupTags); err != nil {
+		if err := validateRefreshDetourStability(existingProfiles, source.Profiles(), ownedPGs, bundle, profiles, groupTags); err != nil {
 			return 0, 0, 0, bundle.Warnings, true, err
 		}
 	}
@@ -282,13 +299,13 @@ func (s *Server) applyFullSubscriptionBody(
 			candRules := buildImportedRules(grp.ID, bundle.Rules, groupTags, existingNameToID)
 			candHosts := marshalHostsJSON(bundle.Hosts)
 			var ownedPGs []model.PolicyGroup
-			for _, pg := range s.store.PolicyGroups() {
+			for _, pg := range source.PolicyGroups() {
 				if pg.OriginGroupId == grp.ID {
 					ownedPGs = append(ownedPGs, pg)
 				}
 			}
 			var ownedRules []model.RoutingRule
-			for _, r := range s.store.Rules() {
+			for _, r := range source.Rules() {
 				if r.OriginGroupId == grp.ID && !r.UserManaged && strings.TrimSpace(r.ProfileID) != "__user__" {
 					ownedRules = append(ownedRules, r)
 				}
@@ -299,7 +316,11 @@ func (s *Server) applyFullSubscriptionBody(
 		}
 	}
 
-	candidate, commit := s.store.PrepareSubscription()
+	candidate := source
+	var commit func() error
+	if !s.preview {
+		candidate, commit = source.PrepareSubscription()
+	}
 	if verifyBeforeWrite != nil {
 		if err := verifyBeforeWrite(); err != nil {
 			return 0, 0, 0, bundle.Warnings, true, err
@@ -368,12 +389,14 @@ func (s *Server) applyFullSubscriptionBody(
 		if err := s.repairPolicySelections(candidate, grp.ID, lostSelections); err != nil {
 			return 0, 0, 0, bundle.Warnings, true, err
 		}
-		if err := s.validateSubscriptionCandidate(candidate, grp.ID, added); err != nil {
+		if err := s.validateSubscription(candidate, grp.ID, added); err != nil {
 			return 0, 0, 0, bundle.Warnings, true, err
 		}
 	}
-	if err := s.commitSubscription(commit, remap); err != nil {
-		return 0, 0, 0, bundle.Warnings, true, err
+	if commit != nil {
+		if err := s.commitSubscription(commit, remap); err != nil {
+			return 0, 0, 0, bundle.Warnings, true, err
+		}
 	}
 	return len(added), len(importedPGs), len(importedRules), bundle.Warnings, true, nil
 }
@@ -381,6 +404,10 @@ func (s *Server) applyFullSubscriptionBody(
 // Validate before publishing remapped IDs, including when the daemon is stopped.
 // CheckConfig creates the actual outbounds without starting listeners or dialing.
 func (s *Server) validateSubscriptionCandidate(view *store.Store, groupID int64, profiles []model.ProxyProfile) error {
+	return runtimeBuilder{Server: s}.validateSubscription(view, groupID, profiles)
+}
+
+func (s runtimeBuilder) validateSubscription(view *store.Store, groupID int64, profiles []model.ProxyProfile) error {
 	settings := view.Settings()
 	chosen, ok := store.PickDefaultProfile(profiles, settings.SelectedProfileId)
 	if !ok {
@@ -395,7 +422,7 @@ func (s *Server) validateSubscriptionCandidate(view *store.Store, groupID int64,
 		targets = append(targets, current.ID)
 	}
 	for _, id := range targets {
-		built, err := s.buildRuntimeFromStore(view, id, settings, settings.OverrideJson)
+		built, err := s.build(view, id, settings, settings.OverrideJson)
 		if err != nil {
 			return fmt.Errorf("invalid subscription topology (%s); existing configuration preserved", subscription.ValidationReason(err.Error()))
 		}
@@ -762,6 +789,57 @@ func (s *Server) buildRuntimeFromStore(
 	coreSettings model.AppSettings,
 	overrideJson string,
 ) (*config.RuntimeBuildOutput, error) {
+	return runtimeBuilder{Server: s}.build(source, activeID, coreSettings, overrideJson)
+}
+
+// Previews use the same topology builder without triggering application scans
+// or copying bundled rule sets to the user's data directory.
+type runtimeBuilder struct {
+	*Server
+	preview bool
+}
+
+func (s *Server) previewBuilder() runtimeBuilder {
+	return runtimeBuilder{Server: s, preview: true}
+}
+
+func (s runtimeBuilder) buildCandidate(source *store.Store, settings model.AppSettings, overrideJson string) (*config.RuntimeBuildOutput, bool, error) {
+	isDirect := strings.EqualFold(settings.OutboundMode, "DIRECT")
+	activeID := int64(-1)
+	if !isDirect {
+		if prof, ok := source.GetProfile(settings.SelectedProfileId); ok {
+			activeID = prof.ID
+		} else if all := source.Profiles(); len(all) > 0 {
+			activeID = all[0].ID
+		} else {
+			return nil, false, fmt.Errorf("no proxy node selected")
+		}
+	}
+	var eff model.AppSettings
+	if s.preview {
+		eff = settings
+		if settings.TunEnabled && settings.PerAppEnabled && len(settings.TunAppBundles) > 0 {
+			s.appsCacheMu.Lock()
+			installed, _, _, _ := s.bestCoreInstalledSnapshotWithCompleteLocked()
+			s.appsCacheMu.Unlock()
+			eff = s.resolveTunPerAppWithInstalled(settings, installed)
+		}
+	} else {
+		eff = s.resolveTunPerApp(settings)
+	}
+	if winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect {
+		eff.PerAppEnabled = false
+	}
+	built, err := s.build(source, activeID, eff, overrideJson)
+	return built, true, err
+}
+
+func (s runtimeBuilder) build(
+	source *store.Store,
+	activeID int64,
+	coreSettings model.AppSettings,
+	overrideJson string,
+) (*config.RuntimeBuildOutput, error) {
 	activeSubID := coreSettings.SelectedGroupId
 	if activeID > 0 {
 		if p, ok := source.GetProfile(activeID); ok && p.GroupID > 0 {
@@ -780,7 +858,11 @@ func (s *Server) buildRuntimeFromStore(
 			reqTags = append(reqTags, config.SplitTokens(r.RuleSets)...)
 		}
 	}
-	rsPaths := s.rules.ResolvePaths(reqTags)
+	resolve := s.rules.ResolvePaths
+	if s.preview {
+		resolve = s.rules.PreviewPaths
+	}
+	rsPaths := resolve(reqTags)
 
 	allProfiles := source.Profiles()
 	// Supply both the active subscription's scoped policy groups (driving PolicyGroupsEnabled

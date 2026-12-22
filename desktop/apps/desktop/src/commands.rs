@@ -209,6 +209,11 @@ pub enum AppCommand {
         json: String,
     },
 
+    RefreshAgentStatus,
+    RotateAgentToken,
+    RefreshAgentAudit,
+    RollbackAgentAction(String),
+
     // Settings, modes & privileges
     SaveSettings {
         settings: Box<AppSettings>,

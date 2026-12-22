@@ -218,13 +218,14 @@ jobs:
           )
 
           # Build pure-Rust Rune desktop client.
-          cargo build --manifest-path desktop/Cargo.toml --profile release-thin -p hacbox-desktop
+          cargo build --manifest-path desktop/Cargo.toml --profile release-thin -p hacbox-desktop -p hacbox-cli
 
           STAGE_DIR="${REPO_WIN}/desktop/dist/stage-win32-x64"
           rm -rf "${STAGE_DIR}"
           mkdir -p "${STAGE_DIR}/resources/bin" "${STAGE_DIR}/resources/rulesets" "${STAGE_DIR}/resources/icons" "${STAGE_DIR}/resources/licenses"
 
           # Stage desktop binary as HacBox.exe to preserve WindowsNativeUpdateApplier & existing user compatibility.
+          cp desktop/target/release-thin/hacbox-cli.exe "${STAGE_DIR}/hacbox-cli.exe"
           cp desktop/target/release-thin/hacbox-desktop.exe "${STAGE_DIR}/HacBox.exe"
           cp desktop/resources/bin/hacbox-core.exe "${STAGE_DIR}/resources/bin/hacbox-core.exe"
           cp desktop/resources/windivert/WinDivert.dll "${STAGE_DIR}/resources/bin/WinDivert.dll"
@@ -249,6 +250,7 @@ jobs:
             [[ -f "${icon}" ]] && cp "${icon}" "${STAGE_DIR}/resources/icons/"
           done
 
+          test -s "${STAGE_DIR}/hacbox-cli.exe"
           test -s "${STAGE_DIR}/HacBox.exe"
           test -s "${STAGE_DIR}/resources/bin/hacbox-core.exe"
           test -s "${STAGE_DIR}/resources/bin/WinDivert.dll"

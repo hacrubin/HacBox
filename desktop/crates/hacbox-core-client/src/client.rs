@@ -244,8 +244,24 @@ impl CoreClient {
         self.state.lock().unwrap().listeners.push(listener);
     }
 
-    fn emit(&self, event: CoreEvent) {
-        let listeners = self.state.lock().unwrap().listeners.clone();
+    fn emit(&self, generation: Option<u64>, mut event: CoreEvent) {
+        let listeners = {
+            let st = self.state.lock().unwrap();
+            // A retired reader can still have buffered state notifications
+            // after disconnect. Apply the same generation check as RPC replies.
+            if let Some(generation) = generation
+                && st
+                    .transport
+                    .as_ref()
+                    .is_none_or(|t| t.generation != generation)
+            {
+                return;
+            }
+            if let CoreEvent::Stats(ref mut stats) = event {
+                st.stderr_ring.augment_stats(stats);
+            }
+            st.listeners.clone()
+        };
         for cb in listeners {
             cb(event.clone());
         }
@@ -361,7 +377,7 @@ impl CoreClient {
         }
 
         if is_reconnect {
-            self.emit(CoreEvent::CoreReconnected { mode });
+            self.emit(None, CoreEvent::CoreReconnected { mode });
         }
         Ok(())
     }
@@ -746,15 +762,11 @@ impl CoreClient {
                         } else if let Some(method) = frame.method
                             && events_accepted.load(Ordering::Acquire)
                         {
-                            let mut event = CoreEvent::from_notification(
+                            let event = CoreEvent::from_notification(
                                 &method,
                                 frame.params.unwrap_or(Value::Null),
                             );
-                            if let CoreEvent::Stats(ref mut stats) = event {
-                                let st = client.state.lock().unwrap();
-                                st.stderr_ring.augment_stats(stats);
-                            }
-                            client.emit(event);
+                            client.emit(Some(gen_id), event);
                         }
                     }
                     Err(_) => break,
@@ -817,7 +829,7 @@ impl CoreClient {
                                 let mut st = client.state.lock().unwrap();
                                 st.stderr_ring.record(format!("[core] {text}"))
                             };
-                            client.emit(CoreEvent::StderrLog(entry));
+                            client.emit(None, CoreEvent::StderrLog(entry));
                         }
                     }
                     Err(_) => break,
@@ -859,7 +871,7 @@ impl CoreClient {
             }
         }
         if should_emit {
-            self.emit(CoreEvent::CoreDisconnected { message: msg });
+            self.emit(None, CoreEvent::CoreDisconnected { message: msg });
         }
         should_reconnect
     }
@@ -2009,6 +2021,32 @@ mod tests {
             auto_reconnect: false,
         });
         client.connect().unwrap();
+        let (tx, rx) = mpsc::channel();
+        client.on_event(Arc::new(move |event| {
+            if let CoreEvent::CoreState(status) = event {
+                tx.send(status.status_revision).unwrap();
+            }
+        }));
+        let current = client
+            .state
+            .lock()
+            .unwrap()
+            .transport
+            .as_ref()
+            .unwrap()
+            .generation;
+        for generation in [9999, current] {
+            let event = CoreEvent::from_notification(
+                "event/coreState",
+                json!({"state": "RUNNING", "statusRevision": generation}),
+            );
+            client.emit(Some(generation), event);
+        }
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![Some(current as i64)]
+        );
+
         // Calling disconnect on an obsolete generation (9999) MUST be a no-op!
         assert!(!client.disconnect_generation(
             9999,

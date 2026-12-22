@@ -1,0 +1,609 @@
+package rpc
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/agent"
+	"github.com/hacrubin/hacbox/core-daemon/internal/config"
+	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
+	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/store"
+)
+
+type agentParams struct {
+	ID         string
+	Mode       string
+	Action     string
+	App        string
+	Group      string
+	Target     string
+	MatchType  string
+	Value      string
+	Outbound   string
+	Name       string
+	Profile    string
+	SnapshotID string
+	Tag        string
+	URL        string
+	Text       string
+	GroupID    int64
+	Enabled    *bool
+	Limit      int
+	Settings   map[string]json.RawMessage
+	DryRun     bool
+}
+
+// Only summarize validated enums and setting names. Never echo an address,
+// subscription body or an untrusted label into an action receipt.
+func (p agentParams) summary(a agent.Action) string {
+	switch a.Method {
+	case "agent/settings/update":
+		keys := make([]string, 0, len(p.Settings))
+		for k := range p.Settings {
+			if agent.AllowedSetting(k) {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		return a.Summary + " (" + strings.Join(keys, ", ") + ")"
+	case "agent/mode/set":
+		return a.Summary + " " + strings.ToUpper(p.Mode)
+	case "agent/routing/ruleSave":
+		return a.Summary + " (" + p.MatchType + ")"
+	case "agent/appProxy/update":
+		return a.Summary + " " + p.Action
+	}
+	return a.Summary
+}
+
+// encoding/json normally accepts duplicate keys and treats null as the zero
+// value. Reject ambiguous previews and explicit invalid snapshot selectors.
+func validAgentWrite(method string, raw json.RawMessage) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	token, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if token == nil {
+		return true // No parameters.
+	}
+	if token != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		k, err := dec.Token()
+		name, ok := k.(string)
+		name = strings.ToLower(name)
+		if err != nil || !ok || seen[name] {
+			return false
+		}
+		seen[name] = true
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return false
+		}
+		if name == "dryrun" {
+			if string(value) != "true" && string(value) != "false" {
+				return false
+			}
+		} else if method == "agent/rollback/apply" {
+			var id string
+			if name != "snapshotid" || json.Unmarshal(value, &id) != nil || strings.TrimSpace(id) == "" {
+				return false
+			}
+		}
+	}
+	_, err = dec.Token()
+	return err == nil
+}
+
+func (s *Server) agentRequest(ep *agentEndpoint, method string, raw json.RawMessage) (any, *RPCError) {
+	scope := "admin"
+	if ep != nil {
+		scope = ep.scope
+	}
+	need := agent.Required(method)
+	if need == 0 || need > agent.Level(scope) || !s.agentActive(ep) {
+		return nil, &RPCError{Code: -32003, Message: "permission denied"}
+	}
+	if len(raw) == 0 {
+		raw = []byte("{}")
+	}
+	var p agentParams
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if need != agent.Read {
+		// A misspelled preview flag must never turn into a real mutation.
+		if !validAgentWrite(method, raw) {
+			return nil, &RPCError{Code: -32602, Message: "invalid parameters"}
+		}
+		dec.DisallowUnknownFields()
+	}
+	if dec.Decode(&p) != nil {
+		return nil, &RPCError{Code: -32602, Message: "invalid parameters"}
+	}
+	var value any
+	var err error
+	if need == agent.Read {
+		value, err = s.agentRead(method, raw, p.Limit, scope)
+	} else {
+		s.agent.writes.Lock()
+		defer s.agent.writes.Unlock()
+		value, err = s.agentWrite(ep, method, scope, p)
+	}
+	if err == nil {
+		return value, nil
+	}
+	// Never expose parser errors, wrapped engine errors or user input on this transport.
+	switch {
+	case errors.Is(err, agent.ErrAmbiguous):
+		return nil, &RPCError{Code: -32010, Message: agent.ErrAmbiguous.Error()}
+	case errors.Is(err, agent.ErrPortConflict):
+		return nil, &RPCError{Code: -32011, Message: agent.ErrPortConflict.Error()}
+	case errors.Is(err, errAgentCoreStopped):
+		return nil, &RPCError{Code: -32012, Message: errAgentCoreStopped.Error()}
+	case errors.Is(err, errAgentNeedsDesktop):
+		return nil, &RPCError{Code: -32006, Message: errAgentNeedsDesktop.Error()}
+	case errors.Is(err, agent.ErrDenied):
+		return nil, &RPCError{Code: -32003, Message: agent.ErrDenied.Error()}
+	case errors.Is(err, agent.ErrInvalid):
+		return nil, &RPCError{Code: -32602, Message: agent.ErrInvalid.Error()}
+	case errors.Is(err, agent.ErrConfig):
+		return nil, &RPCError{Code: -32005, Message: agent.ErrConfig.Error()}
+	default:
+		return nil, &RPCError{Code: -32000, Message: "operation failed"}
+	}
+}
+
+func (s *Server) history() agent.History { return agent.History{Dir: s.dataDir, SID: s.userSID} }
+
+func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope string) (any, error) {
+	switch method {
+	case "agent/ping":
+		return map[string]any{"pong": true, "protocolVersion": 1, "permission": scope}, nil
+	case "agent/audit/list", "agent/rollback/list":
+		return s.history().List(limit, method == "agent/rollback/list", scope), nil
+	case "agent/diag/traffic":
+		return agent.RedactTraffic(s.engine.Stats()), nil
+	case "agent/diag/logs":
+		return agent.RedactLogs(s.engine.LogHub().Recent(), raw)
+	case "agent/diag/connections":
+		return agent.RedactConnections(s.engine.Connections()), nil
+	case "agent/diag/egress":
+		v, err := s.dispatch("egress/inspect", nil)
+		if err != nil {
+			return nil, err
+		}
+		return agent.RedactEgress(v.(*model.EgressIpInfo)), nil
+	}
+	source := s.store
+	if method == "agent/route/explain" {
+		// Source metadata and compiled rules must describe the same revision.
+		source, _ = s.store.PrepareSubscription()
+	}
+	ss := source.Snapshot()
+	snap := model.StateSnapshot{
+		Settings: ss.Settings, Groups: ss.Groups, Profiles: ss.Profiles,
+		Rules: ss.Rules, RoutingProfiles: ss.RoutingProfiles, PolicyGroups: ss.PolicyGroups,
+	}
+	var built *config.RuntimeBuildOutput
+	switch method {
+	case "agent/status":
+		s.opMu.Lock()
+		snap.Status = s.currentStatusWithSettings(snap.Settings)
+		s.opMu.Unlock()
+	case "agent/route/explain":
+		built, _, _ = s.previewBuilder().buildCandidate(source, snap.Settings, snap.Settings.OverrideJson)
+		fallthrough
+	case "agent/policy/list":
+		snap.RuntimeGroups = s.engine.OutboundGroups()
+	}
+	v, err := agent.ReadView(method, raw, snap, built)
+	if errors.Is(err, agent.ErrAmbiguous) {
+		return nil, agent.ErrAmbiguous
+	}
+	if err != nil {
+		return nil, agent.ErrInvalid
+	}
+	return v, nil
+}
+
+type agentSnapshot struct {
+	Action  agent.Action               `json:"action"`
+	Backup  store.AgentBackup          `json:"backup"`
+	Files   []engine.RuleSetFileBackup `json:"files,omitempty"`
+	Entries []model.RuleSetEntry       `json:"entries,omitempty"`
+}
+
+func snapshotField(key string) bool {
+	switch key {
+	case "outboundMode", "selectedProfileId", "selectedGroupId", "lastProfileByGroup", "activeRoutingProfileId", "perAppEntries", "perAppBypassEntries", "perAppProxyEntries", "winBridgeEntries":
+		return true
+	}
+	return agent.AllowedSetting(key)
+}
+
+func (s *Server) agentCheck(view *store.Store, allowEmpty bool) error {
+	st := view.Settings()
+	if st.ExternalController.Validate(st.MixedPort) != nil {
+		return agent.ErrConfig
+	}
+	// An empty, stopped store is valid before the first import. Validate the
+	// remaining configuration without persisting a fallback mode.
+	if allowEmpty && !s.engine.IsRunning() && len(view.Profiles()) == 0 {
+		st.OutboundMode = "DIRECT"
+	}
+	built, ok, err := s.previewBuilder().buildCandidate(view, st, st.OverrideJson)
+	if err != nil || !ok || built == nil || s.engine.CheckConfigWithController(built.ConfigJSON, st.ExternalController) != nil {
+		return agent.ErrConfig
+	}
+	return nil
+}
+
+func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentParams) (any, error) {
+	if !s.agentActive(ep) {
+		return nil, agent.ErrDenied
+	}
+	history := s.history()
+	runtimeOnly := strings.HasPrefix(method, "agent/core/") || method == "agent/diag/closeConnection" || method == "agent/nodes/test" || method == "agent/policy/test"
+	ruleset := strings.HasPrefix(method, "agent/ruleset/")
+	sub := strings.HasPrefix(method, "agent/subscription/")
+	dry := p.DryRun || method == "agent/routing/dryRun"
+	action := agent.NewAction(method, scope, !runtimeOnly)
+	var restore agentSnapshot
+	if method == "agent/rollback/apply" {
+		if p.SnapshotID == "" {
+			list := history.List(1, true, scope)
+			if len(list) == 0 {
+				return nil, agent.ErrInvalid
+			}
+			p.SnapshotID = list[0].SnapshotID
+		}
+		if err := history.Load(p.SnapshotID, &restore); err != nil {
+			return nil, err
+		}
+		if !restore.Action.CanUndo || restore.Action.ID != p.SnapshotID {
+			return nil, agent.ErrInvalid
+		}
+		sub = restore.Backup.Subscriptions != nil
+		ruleset = len(restore.Files) > 0 || len(restore.Entries) > 0
+		if (sub || ruleset || restore.Action.Scope == "admin") && scope != "admin" {
+			return nil, agent.ErrDenied
+		}
+	}
+	var imports []agentImport
+	var err error
+	if sub && method != "agent/rollback/apply" {
+		imports, err = s.prepareAgentImports(method, p)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var entries []model.RuleSetEntry
+	var backups []engine.RuleSetFileBackup
+	pending, updates := restore.Files, restore.Entries
+	if ruleset {
+		s.rulesMu.Lock()
+		defer s.rulesMu.Unlock()
+		custom := s.store.CustomRuleSets()
+		var targets []model.RuleSetEntry
+		if method == "agent/rollback/apply" {
+			for _, file := range pending {
+				backups = append(backups, s.rules.BackupLocalFiles(file.Tag))
+			}
+		} else {
+			for _, rs := range s.rules.PreviewEntries(custom) {
+				if method == "agent/ruleset/updateAll" || rs.Tag == p.Tag {
+					targets = append(targets, rs)
+					backups = append(backups, s.rules.BackupLocalFiles(rs.Tag))
+				}
+			}
+		}
+		if len(backups) == 0 {
+			return nil, agent.ErrInvalid
+		}
+		for _, b := range backups {
+			if err := b.Err(); err != nil {
+				return nil, err
+			}
+			for _, entry := range custom {
+				if entry.Tag == b.Tag {
+					entries = append(entries, entry)
+				}
+			}
+		}
+		// Download the entire batch before taking opMu or changing the live cache.
+		if !dry && len(targets) > 0 {
+			st := s.store.Settings()
+			proxyPort := 0
+			if s.engine.IsRunning() && !strings.EqualFold(st.OutboundMode, "DIRECT") {
+				proxyPort = st.MixedPort
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			for _, rs := range targets {
+				if !s.agentActive(ep) {
+					return nil, agent.ErrDenied
+				}
+				updated, file, err := s.rules.FetchEntry(ctx, rs, st.RuleSetSource, proxyPort)
+				if !s.agentActive(ep) {
+					return nil, agent.ErrDenied
+				}
+				if err != nil {
+					return nil, err
+				}
+				pending = append(pending, file)
+				if !engine.IsBundledRuleSetTag(rs.Tag) {
+					updates = append(updates, updated)
+				}
+			}
+		}
+	}
+	var ids []int64
+	if method == "agent/nodes/test" {
+		for _, node := range agent.RedactNodes(s.stateSnapshot(), p.Group, "") {
+			id := node["id"].(int64)
+			if p.ID == "" || p.ID == formatID(id) {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			return nil, agent.ErrInvalid
+		}
+	}
+	if method == "agent/diag/closeConnection" && p.ID == "" || method == "agent/policy/test" && p.Group == "" {
+		return nil, agent.ErrInvalid
+	}
+	reload := !runtimeOnly || method == "agent/core/reload"
+	var trafficRemap map[int64]int64
+	if sub && !dry {
+		trafficRemap = make(map[int64]int64)
+	}
+	var saved bool
+	var filesApplied bool
+	var restoreFiles func() error
+	if len(pending) > 0 {
+		restoreFiles = func() error {
+			if !filesApplied {
+				return nil
+			}
+			var err error
+			for _, b := range backups {
+				err = errors.Join(err, s.rules.RestoreLocalFiles(b))
+			}
+			filesApplied = err != nil
+			return err
+		}
+	}
+	defer func() {
+		if saved && !filesApplied {
+			history.Remove(action.ID)
+		}
+	}()
+	// Re-run the same mutation on a fresh view after a concurrent GUI commit.
+	mutate := func(view *store.Store) (bool, error) {
+		if !s.agentActive(ep) {
+			return false, agent.ErrDenied
+		}
+		var backup store.AgentBackup
+		if !dry {
+			var err error
+			backup, err = view.AgentBackup(snapshotField, sub)
+			if err != nil {
+				return false, err
+			}
+		}
+		switch {
+		case method == "agent/rollback/apply":
+			if err := view.RestoreAgentBackup(restore.Backup, snapshotField); err != nil {
+				return false, agent.ErrConfig
+			}
+		case sub:
+			if err := s.applyAgentImports(view, imports); err != nil {
+				return false, err
+			}
+		case !ruleset:
+			if err := s.mutateAgent(view, method, p); err != nil {
+				return false, err
+			}
+		}
+		for _, entry := range updates {
+			if _, err := view.SaveCustomRuleSet(entry); err != nil {
+				return false, err
+			}
+		}
+		allowEmpty := method == "agent/rollback/apply" || ruleset
+		if err := s.agentCheck(view, allowEmpty); err != nil {
+			return false, err
+		}
+		if !s.manageSysProxyInCore() {
+			// The real commit already holds opMu.
+			if dry {
+				s.opMu.Lock()
+			}
+			err := s.checkAgentDesktopLocked(method, view)
+			if dry {
+				s.opMu.Unlock()
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		if dry {
+			return false, nil
+		}
+		if !s.agentActive(ep) {
+			return false, agent.ErrDenied
+		}
+		if trafficRemap != nil {
+			remapAgentTraffic(trafficRemap, backup.Subscriptions.Profiles, view.Profiles())
+		}
+		if err := history.Save(action.ID, agentSnapshot{Action: action, Backup: backup, Files: backups, Entries: entries}); err != nil {
+			return false, err
+		}
+		saved = true
+		if len(pending) > 0 && !filesApplied {
+			filesApplied = true
+			for _, file := range pending {
+				if !s.agentActive(ep) {
+					return false, agent.ErrDenied
+				}
+				if err := s.rules.RestoreLocalFiles(file); err != nil {
+					return false, err
+				}
+			}
+			if err := s.agentCheck(view, allowEmpty); err != nil {
+				return false, err
+			}
+		}
+		return reload, nil
+	}
+	result := map[string]any{"valid": true, "warnings": []string{}, "diffSummary": p.summary(action), "wouldReload": reload && s.engine.IsRunning()}
+	if runtimeOnly {
+		// Live operations have an audit receipt but no configuration to restore.
+		err = s.runAgentOperation(ep, method, p, ids, result, dry)
+		if err != nil {
+			return nil, err
+		}
+		if dry {
+			return result, nil
+		}
+	} else if dry {
+		view, _ := s.store.PrepareSubscription()
+		if _, err = mutate(view); err != nil {
+			return nil, err
+		}
+		if ruleset && method != "agent/rollback/apply" {
+			result["warnings"] = []string{"Remote rule-set contents are validated on download."}
+		}
+		return result, nil
+	} else {
+		s.opMu.Lock()
+		err = s.commitStagedLocked(action.Summary, mutate, stagedOptions{endpoint: ep, trafficRemap: trafficRemap, restoreFiles: restoreFiles})
+		if err != nil && restoreFiles != nil {
+			err = errors.Join(err, restoreFiles())
+		}
+		s.opMu.Unlock()
+	}
+	if err != nil {
+		return nil, err
+	}
+	saved = false
+	if action.CanUndo {
+		result["snapshotId"] = action.SnapshotID
+	}
+	result["canUndo"] = action.CanUndo
+	if err := history.Record(action); err != nil {
+		result["warnings"] = []string{"Change applied but audit recording failed."}
+	}
+	if action.CanUndo {
+		history.Prune(s.store.Settings().AgentControl.MaxSnapshots)
+	}
+	s.broadcast("event/stateSync", s.stateSnapshot())
+	if s.store.Settings().AgentControl.NotifyGuiOnWrite {
+		s.broadcast("agent/action", action)
+	}
+	return result, nil
+}
+
+var errAgentCoreStopped = errors.New("operation requires a running core")
+var errAgentNeedsDesktop = errors.New("open the desktop to change the system proxy")
+
+// In service mode the desktop owns the user-session proxy. Do not leave it
+// pointing at a stopped listener or report a proxy change nobody can apply.
+func (s *Server) checkAgentDesktopLocked(method string, next *store.Store) error {
+	st := next.Settings()
+	switch method {
+	case "agent/core/stop":
+		if !s.activeSysProxy {
+			return nil
+		}
+	case "agent/core/start":
+		if s.state == model.StateRunning || !st.SystemProxyEnabled {
+			return nil
+		}
+	default:
+		if s.state != model.StateRunning || (!s.activeSysProxy && !st.SystemProxyEnabled) || s.canPreserveSysProxyOnReloadLocked(next, st) {
+			return nil
+		}
+	}
+	s.clientsMu.RLock()
+	defer s.clientsMu.RUnlock()
+	for c := range s.clients {
+		if c.authed && !c.isAgent && !c.muted.Load() && !c.stalled.Load() {
+			return nil
+		}
+	}
+	return errAgentNeedsDesktop
+}
+
+func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentParams, ids []int64, result map[string]any, dry bool) error {
+	if strings.HasPrefix(method, "agent/core/") {
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		if !s.agentActive(ep) {
+			return agent.ErrDenied
+		}
+		if method == "agent/core/start" || method == "agent/core/reload" {
+			// The desktop may have committed a new configuration while this
+			// operation waited for the previous runtime transition.
+			view, _ := s.store.PrepareSubscription()
+			if err := s.agentCheck(view, false); err != nil {
+				return err
+			}
+		}
+		if !s.manageSysProxyInCore() && method != "agent/core/resetNetwork" {
+			if err := s.checkAgentDesktopLocked(method, s.store); err != nil {
+				return err
+			}
+		}
+	}
+	if !s.agentActive(ep) {
+		return agent.ErrDenied
+	}
+	if method == "agent/policy/test" && !s.engine.IsRunning() {
+		return errAgentCoreStopped
+	}
+	if dry {
+		return nil
+	}
+	switch method {
+	case "agent/core/start":
+		if s.state == model.StateRunning {
+			return nil
+		}
+		return s.startRequestedCoreLocked()
+	case "agent/core/stop":
+		return s.stopCoreLocked()
+	case "agent/core/reload":
+		return s.reloadCoreIfRunningLocked()
+	case "agent/core/resetNetwork":
+		s.engine.ResetNetwork()
+	case "agent/diag/closeConnection":
+		if p.ID == "all" {
+			s.engine.CloseAllConnections()
+		} else {
+			result["closed"] = s.engine.CloseConnection(p.ID)
+		}
+	case "agent/nodes/test":
+		if _, err := s.runUrlTestBatch(ids); err != nil {
+			return err
+		}
+		result["nodes"] = agent.RedactNodes(s.stateSnapshot(), p.Group, "")
+	case "agent/policy/test":
+		raw, _ := json.Marshal(map[string]string{"groupTag": p.Group})
+		if _, err := s.dispatch("policy/testGroup", raw); err != nil {
+			return err
+		}
+		result["groups"] = agent.RedactPolicy(s.stateSnapshot())
+	default:
+		return agent.ErrDenied
+	}
+	return nil
+}

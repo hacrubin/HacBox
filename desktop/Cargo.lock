@@ -233,6 +233,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hacbox-cli"
+version = "0.3.0"
+dependencies = [
+ "hacbox-core-client",
+ "hacbox-platform",
+ "serde_json",
+]
+
+[[package]]
 name = "hacbox-core-client"
 version = "0.3.0"
 dependencies = [

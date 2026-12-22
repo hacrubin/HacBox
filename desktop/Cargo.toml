@@ -2,6 +2,7 @@
 resolver = "3"
 exclude = [".rune-patched"]
 members = [
+    "apps/cli",
     "apps/desktop",
     "crates/hacbox-platform",
     "crates/hacbox-core-client",

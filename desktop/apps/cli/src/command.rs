@@ -1,0 +1,598 @@
+use crate::{Error, Result};
+use serde_json::{Map, Value, json};
+
+const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
+
+pub const STATUS: &str = "hacbox_status";
+const NODES: &str = "hacbox_nodes";
+const ROUTING: &str = "hacbox_routing";
+const PROXY: &str = "hacbox_proxy_control";
+const APP: &str = "hacbox_app_proxy";
+const DIAG: &str = "hacbox_diagnostics";
+const SETTINGS: &str = "hacbox_settings";
+const ROLLBACK: &str = "hacbox_rollback";
+
+pub const TOOLS: [(&str, &str); 8] = [
+    (STATUS, "Inspect local proxy status and active mode."),
+    (
+        NODES,
+        "List, select or latency-test nodes and policy groups. Select a node by ID or name. Node tests accept at most one of group and id. Use group-list to find subscription IDs. Refreshing subscriptions requires admin access.",
+    ),
+    (
+        ROUTING,
+        "Inspect routing rules, select a profile by ID or name, change rules or explain a route. Check warnings for external rule sets. Updating rule sets requires admin access.",
+    ),
+    (
+        PROXY,
+        "Control the running proxy or change its outbound mode.",
+    ),
+    (
+        APP,
+        "List, add or remove per-application proxy entries. The default mode is transparent.",
+    ),
+    (
+        DIAG,
+        "Read sanitized diagnostics or close one connection by id or all connections with id 'all'.",
+    ),
+    (
+        SETTINGS,
+        "Read safe settings or update a subset of network settings.",
+    ),
+    (
+        ROLLBACK,
+        "Inspect audit history and snapshots or restore one snapshot. Omit snapshotId to undo the latest change.",
+    ),
+];
+
+type Names = &'static [&'static str];
+
+pub struct Operation {
+    pub command: &'static str,
+    pub tool: &'static str,
+    pub action: &'static str,
+    pub method: &'static str,
+    pub write: bool,
+    positional: Names,
+    flags: Names,
+    optional: Names,
+}
+
+impl Operation {
+    const fn new(
+        command: &'static str,
+        tool: &'static str,
+        action: &'static str,
+        method: &'static str,
+    ) -> Self {
+        Self {
+            command,
+            tool,
+            action,
+            method,
+            write: false,
+            positional: &[],
+            flags: &[],
+            optional: &[],
+        }
+    }
+    const fn modifies(mut self) -> Self {
+        self.write = true;
+        self
+    }
+    const fn args(mut self, names: Names) -> Self {
+        self.positional = names;
+        self
+    }
+    const fn flags(mut self, names: Names) -> Self {
+        self.flags = names;
+        self
+    }
+    const fn optional(mut self, names: Names) -> Self {
+        self.optional = names;
+        self
+    }
+
+    fn required(&self) -> impl Iterator<Item = &'static str> {
+        self.positional
+            .iter()
+            .chain(self.flags)
+            .copied()
+            .filter(|&name| name != "snapshotId")
+    }
+
+    fn fields(&self) -> impl Iterator<Item = &'static str> {
+        self.positional
+            .iter()
+            .chain(self.flags)
+            .chain(self.optional)
+            .copied()
+            .chain(self.write.then_some("dryRun"))
+    }
+
+    fn flag(name: &str) -> &str {
+        match name {
+            "matchType" => "match-type",
+            "protocol" => "proto",
+            other => other,
+        }
+    }
+
+    pub fn usage(&self) -> String {
+        let mut usage = self.command.to_owned();
+        for name in self.positional {
+            usage.push_str(&match *name {
+                "settings" => " <key=value ...>".into(),
+                "enabled" => " <on|off>".into(),
+                "groupId" => " <group-id>".into(),
+                "snapshotId" => " [<snapshot-id>]".into(),
+                "mode" => " <rule|global|direct>".into(),
+                _ => format!(" <{name}>"),
+            });
+        }
+        for name in self.flags {
+            usage.push_str(&format!(" --{} <{name}>", Self::flag(name)));
+        }
+        for name in self.optional {
+            usage.push_str(&format!(" [--{} <{name}>]", Self::flag(name)));
+        }
+        if self.command == "core start" {
+            usage.push_str(" [--headless]");
+        }
+        if self.write {
+            usage.push_str(" [--dry-run]");
+        }
+        usage
+    }
+
+    pub fn schema(&self) -> Value {
+        let properties = self
+            .fields()
+            .map(|k| (k.to_owned(), property(self.tool, k)))
+            .collect::<Map<_, _>>();
+        let mut schema = json!({
+            "type":"object","properties":properties,"additionalProperties":false,
+            "required":self.required().collect::<Vec<_>>()
+        });
+        if self.command == "node test" {
+            schema["not"] = json!({"required":["id","group"]});
+        }
+        schema
+    }
+
+    pub fn parse(&self, words: &[String], dry_run: bool) -> Result<Value> {
+        let mut data = json!({});
+        let mut positional = self.positional.iter();
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            let (key, value) = if let Some(flag) = word.strip_prefix("--") {
+                let key = self
+                    .flags
+                    .iter()
+                    .chain(self.optional)
+                    .copied()
+                    .find(|k| Self::flag(k) == flag)
+                    .ok_or(Error::Args)?;
+                (
+                    key,
+                    words
+                        .next()
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or(Error::Args)?,
+                )
+            } else if self.command == "settings set" {
+                let (key, raw) = word.split_once('=').ok_or(Error::Args)?;
+                let value = match setting_type(key)? {
+                    "boolean" => json!(raw.parse::<bool>().map_err(|_| Error::Args)?),
+                    "integer" => json!(raw.parse::<i64>().map_err(|_| Error::Args)?),
+                    _ => json!(raw),
+                };
+                if data["settings"].get(key).is_some() {
+                    return Err(Error::Args);
+                }
+                data["settings"][key] = value;
+                continue;
+            } else {
+                (*positional.next().ok_or(Error::Args)?, word)
+            };
+            if data.get(key).is_some() {
+                return Err(Error::Args);
+            }
+            data[key] = match key {
+                "enabled" => json!(match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::Args),
+                }),
+                "limit" | "port" | "groupId" => {
+                    json!(value.parse::<u64>().map_err(|_| Error::Args)?)
+                }
+                _ => json!(value),
+            };
+        }
+        if dry_run && self.write {
+            data["dryRun"] = json!(true);
+        }
+        self.validate(&mut data)?;
+        Ok(data)
+    }
+
+    /// Applied to CLI and MCP alike. Never forward arbitrary arguments to the daemon.
+    pub fn validate(&self, data: &mut Value) -> Result<()> {
+        let obj = data.as_object().ok_or(Error::Args)?;
+        if self.required().any(|k| !obj.contains_key(k))
+            || (self.command == "node test" && obj.contains_key("group") && obj.contains_key("id"))
+        {
+            return Err(Error::Args);
+        }
+        for (k, v) in obj {
+            if !self.fields().any(|name| name == k) {
+                return Err(Error::Args);
+            }
+            let valid = match k.as_str() {
+                "settings" => {
+                    let values = v.as_object().ok_or(Error::Args)?;
+                    for (name, val) in values {
+                        let valid = match setting_type(name)? {
+                            "integer" => val.is_i64(),
+                            "boolean" => val.is_boolean(),
+                            _ => val.is_string(),
+                        };
+                        if !valid {
+                            return Err(Error::Args);
+                        }
+                    }
+                    !values.is_empty()
+                }
+                "dryRun" | "enabled" => v.is_boolean(),
+                "port" => v.as_u64().is_some_and(|p| (1..=65535).contains(&p)),
+                "groupId" => v
+                    .as_i64()
+                    .is_some_and(|id| (1..=MAX_SAFE_INTEGER).contains(&id)),
+                "limit" => v.as_u64().is_some_and(|n| n > 0 && n <= i32::MAX as u64),
+                "ip" => v
+                    .as_str()
+                    .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok()),
+                _ => v.as_str().is_some_and(|s| {
+                    !s.trim().is_empty()
+                        && choices(self.tool, k).is_none_or(|values| values.contains(&s))
+                }),
+            };
+            if !valid {
+                return Err(Error::Args);
+            }
+        }
+        if self.command == "mode set" {
+            data["mode"] = json!(
+                data["mode"]
+                    .as_str()
+                    .ok_or(Error::Args)?
+                    .to_ascii_uppercase()
+            );
+        }
+        if self.tool == APP && self.write {
+            data["action"] = json!(self.action);
+        }
+        Ok(())
+    }
+}
+
+pub const OPERATIONS: &[Operation] = &[
+    Operation::new("status", STATUS, "status", "agent/status"),
+    Operation::new("core start", PROXY, "start", "agent/core/start").modifies(),
+    Operation::new("core stop", PROXY, "stop", "agent/core/stop").modifies(),
+    Operation::new("core reload", PROXY, "reload", "agent/core/reload").modifies(),
+    Operation::new(
+        "core reset-network",
+        PROXY,
+        "reset-network",
+        "agent/core/resetNetwork",
+    )
+    .modifies(),
+    Operation::new("mode get", PROXY, "mode-get", "agent/status"),
+    Operation::new("mode set", PROXY, "mode-set", "agent/mode/set")
+        .args(&["mode"])
+        .modifies(),
+    Operation::new("node list", NODES, "list", "agent/nodes/list").optional(&["group", "search"]),
+    Operation::new("node select", NODES, "select", "agent/nodes/select")
+        .args(&["id"])
+        .modifies(),
+    Operation::new("node test", NODES, "test", "agent/nodes/test")
+        .optional(&["group", "id"])
+        .modifies(),
+    Operation::new("group list", NODES, "group-list", "agent/groups/list"),
+    Operation::new(
+        "subscription refresh",
+        NODES,
+        "subscription-refresh",
+        "agent/subscription/refresh",
+    )
+    .args(&["groupId"])
+    .modifies(),
+    Operation::new(
+        "subscription refresh-all",
+        NODES,
+        "subscription-refresh-all",
+        "agent/subscription/refreshAll",
+    )
+    .modifies(),
+    Operation::new("policy list", NODES, "policy-list", "agent/policy/list"),
+    Operation::new(
+        "policy select",
+        NODES,
+        "policy-select",
+        "agent/policy/select",
+    )
+    .args(&["group", "target"])
+    .modifies(),
+    Operation::new("policy test", NODES, "policy-test", "agent/policy/test")
+        .args(&["group"])
+        .modifies(),
+    Operation::new("route explain", ROUTING, "explain", "agent/route/explain")
+        .flags(&["host"])
+        .optional(&["ip", "port", "protocol", "process"]),
+    Operation::new(
+        "routing profile-select",
+        ROUTING,
+        "profile-select",
+        "agent/routing/profileSelect",
+    )
+    .args(&["profile"])
+    .modifies(),
+    Operation::new(
+        "ruleset update",
+        ROUTING,
+        "ruleset-update",
+        "agent/ruleset/update",
+    )
+    .args(&["tag"])
+    .modifies(),
+    Operation::new(
+        "ruleset update-all",
+        ROUTING,
+        "ruleset-update-all",
+        "agent/ruleset/updateAll",
+    )
+    .modifies(),
+    Operation::new("rule list", ROUTING, "list", "agent/routing/get").optional(&["profile"]),
+    Operation::new("rule add", ROUTING, "add", "agent/routing/ruleSave")
+        .flags(&["matchType", "value", "outbound"])
+        .optional(&["name"])
+        .modifies(),
+    Operation::new("rule remove", ROUTING, "remove", "agent/routing/ruleDelete")
+        .args(&["id"])
+        .modifies(),
+    Operation::new("rule toggle", ROUTING, "toggle", "agent/routing/ruleToggle")
+        .args(&["id", "enabled"])
+        .modifies(),
+    Operation::new("app-proxy list", APP, "list", "agent/appProxy/list"),
+    Operation::new("app-proxy add", APP, "add", "agent/appProxy/update")
+        .args(&["app"])
+        .optional(&["mode"])
+        .modifies(),
+    Operation::new("app-proxy remove", APP, "remove", "agent/appProxy/update")
+        .args(&["app"])
+        .optional(&["mode"])
+        .modifies(),
+    Operation::new("settings get", SETTINGS, "get", "agent/settings/get"),
+    Operation::new("settings set", SETTINGS, "set", "agent/settings/update")
+        .args(&["settings"])
+        .modifies(),
+    Operation::new("diag logs", DIAG, "logs", "agent/diag/logs").optional(&["level", "limit"]),
+    Operation::new(
+        "diag connections",
+        DIAG,
+        "connections",
+        "agent/diag/connections",
+    ),
+    Operation::new(
+        "diag close-conn",
+        DIAG,
+        "close-conn",
+        "agent/diag/closeConnection",
+    )
+    .args(&["id"])
+    .modifies(),
+    Operation::new("diag egress", DIAG, "egress", "agent/diag/egress"),
+    Operation::new("diag traffic", DIAG, "traffic", "agent/diag/traffic"),
+    Operation::new("rollback list", ROLLBACK, "list", "agent/rollback/list"),
+    Operation::new("rollback apply", ROLLBACK, "apply", "agent/rollback/apply")
+        .args(&["snapshotId"])
+        .modifies(),
+    Operation::new("audit", ROLLBACK, "audit", "agent/audit/list").optional(&["limit"]),
+];
+
+const SETTINGS_TYPES: &[(&str, Names)] = &[
+    ("integer", &["mixedPort", "tunMtu", "urlTestConcurrency"]),
+    (
+        "boolean",
+        &[
+            "systemProxyEnabled",
+            "tunEnabled",
+            "winBridgeEnabled",
+            "allowLan",
+            "strictRoute",
+            "sniffEnabled",
+            "resolveDestination",
+            "bypassLan",
+            "bypassLanInCore",
+            "enableDnsRouting",
+            "enableFakeDns",
+            "perAppEnabled",
+            "policyGroupsEnabled",
+        ],
+    ),
+    (
+        "string",
+        &[
+            "ipv6Mode",
+            "tunStack",
+            "remoteDns",
+            "directDns",
+            "remoteDnsStrategy",
+            "directDnsStrategy",
+            "serverDomainStrategy",
+        ],
+    ),
+];
+
+fn setting_type(key: &str) -> Result<&'static str> {
+    SETTINGS_TYPES
+        .iter()
+        .find(|(_, names)| names.contains(&key))
+        .map(|(ty, _)| *ty)
+        .ok_or(Error::Forbidden)
+}
+
+fn choices(tool: &str, k: &str) -> Option<Names> {
+    match k {
+        "protocol" => Some(&["tcp", "udp"]),
+        "mode" if tool == APP => Some(&["transparent", "tun"]),
+        "mode" => Some(&["rule", "global", "direct", "RULE", "GLOBAL", "DIRECT"]),
+        "matchType" => Some(&[
+            "domain",
+            "domain-suffix",
+            "domain-keyword",
+            "cidr",
+            "port",
+            "process",
+            "process-path",
+            "network",
+            "rule-set",
+        ]),
+        _ => None,
+    }
+}
+
+fn property(tool: &str, k: &str) -> Value {
+    if let Some(values) = choices(tool, k) {
+        return json!({"type":"string","enum":values});
+    }
+    match k {
+        "settings" => {
+            let mut props = json!({});
+            for (ty, names) in SETTINGS_TYPES {
+                for key in *names {
+                    props[*key] = json!({"type":ty});
+                }
+            }
+            json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":props})
+        }
+        "port" => json!({"type":"integer","minimum":1,"maximum":65535}),
+        "groupId" => {
+            json!({"type":"integer","minimum":1,"maximum":MAX_SAFE_INTEGER,"description":"Use the numeric ID of a subscription from group-list."})
+        }
+        "limit" => json!({"type":"integer","minimum":1,"maximum":i32::MAX}),
+        "enabled" => json!({"type":"boolean"}),
+        "dryRun" => {
+            json!({"type":"boolean","description":"Validate only. Do not apply the change."})
+        }
+        _ => json!({"type":"string","minLength":1}),
+    }
+}
+
+pub fn resolve(words: &[String]) -> Result<(&'static Operation, &[String])> {
+    for op in OPERATIONS {
+        let count = op.command.split_whitespace().count();
+        if words
+            .iter()
+            .take(count)
+            .map(String::as_str)
+            .eq(op.command.split_whitespace())
+        {
+            return Ok((op, &words[count..]));
+        }
+    }
+    Err(Error::Args)
+}
+
+const LOCAL: &[&str] = &[
+    "schema [--brief | <command>]",
+    "mcp",
+    "skill print",
+    "skill install <claude|codex|cursor|opencode|generic> [--dry-run]",
+];
+const GLOBAL: &str = "--json --data-dir <path> --quiet --dry-run --help --version";
+
+pub fn help() -> String {
+    let commands = OPERATIONS
+        .iter()
+        .map(Operation::usage)
+        .chain(LOCAL.iter().map(|s| s.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    format!("hacbox-cli [options] <command>\n{GLOBAL}\n\n  {commands}")
+}
+
+pub fn schema(args: &[String]) -> Result<Value> {
+    let query = args.join(" ");
+    let brief = query == "--brief";
+    let mut commands = Vec::new();
+    for op in OPERATIONS {
+        if brief {
+            commands.push(json!(op.command));
+        } else if query.is_empty()
+            || op.command == query
+            || op.command.starts_with(&format!("{query} "))
+        {
+            commands.push(json!({"command":op.command,"usage":op.usage(),"write":op.write,"inputSchema":op.schema()}));
+        }
+    }
+    let local: Vec<_> = LOCAL
+        .iter()
+        .filter(|s| {
+            query.is_empty() || brief || **s == query || s.starts_with(&format!("{query} "))
+        })
+        .collect();
+    if commands.is_empty() && local.is_empty() {
+        return Err(Error::Args);
+    }
+    Ok(json!({"version":crate::VERSION,"globalOptions":GLOBAL,"commands":commands,"local":local}))
+}
+
+fn tool_schema(tool: &str, description: &str) -> Value {
+    let mut actions = Vec::new();
+    // Keep tool registration compatible with hosts that only accept flat
+    // schemas. Operation::validate enforces the exact fields for each action.
+    let mut signatures = Vec::new();
+    let mut properties = Map::new();
+    for op in OPERATIONS.iter().filter(|op| op.tool == tool) {
+        actions.push(op.action);
+        let mut fields = Vec::new();
+        for key in op.fields() {
+            properties.entry(key).or_insert_with(|| property(tool, key));
+            fields.push(if op.required().any(|k| k == key) {
+                key.to_string()
+            } else {
+                format!("[{key}]")
+            });
+        }
+        signatures.push(format!("{}({})", op.action, fields.join(", ")));
+    }
+    let usage = format!(
+        "Use only the fields listed for the action. Brackets mark optional fields. {}",
+        signatures.join(", ")
+    );
+    properties.insert(
+        "action".into(),
+        json!({"type":"string", "enum": actions, "description": usage}),
+    );
+    let required: Names = if tool == STATUS { &[] } else { &["action"] };
+    json!({
+        "name": tool,
+        "description": description,
+        "inputSchema":{
+            "type":"object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn tools() -> Value {
+    let tools: Vec<_> = TOOLS
+        .iter()
+        .map(|&(name, description)| tool_schema(name, description))
+        .collect();
+    json!({"tools":tools})
+}

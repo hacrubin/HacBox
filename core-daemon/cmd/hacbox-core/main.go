@@ -86,6 +86,8 @@ func defaultRulesetDir() string {
 
 func main() {
 	var (
+		exitIfNotStarted = flag.Bool("exit-if-not-started", false, "Exit an unclaimed CLI bootstrap if startup fails")
+		headless         = flag.Bool("headless", false, "Run the local core without a desktop session")
 		stdioMode        = flag.Bool("stdio", false, "Run JSON-RPC 2.0 server over stdin/stdout")
 		serviceMode      = flag.Bool("service", false, "Run as Windows Service (or standalone local TCP daemon)")
 		requestService   = flag.Bool("request-install-service", false, "Request Linux service installation from the desktop session")
@@ -255,13 +257,37 @@ func main() {
 		debug.SetGCPercent(50)
 	}
 
+	guard, err := rpc.GuardHeadless(resolvedDataDir, *headless)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "core unavailable:", err)
+		os.Exit(1)
+	}
+	defer guard.Close()
 	srv, err := rpc.NewServer(resolvedDataDir, resolvedRulesetDir, *userSID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "init hacbox-core server failed:", err)
 		os.Exit(1)
 	}
-	defer srv.Shutdown()
+	if *headless {
+		defer srv.ShutdownHeadless()
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		go func() {
+			<-ctx.Done()
+			srv.ShutdownHeadless()
+		}()
+		if *exitIfNotStarted {
+			srv.ExpireUnusedBootstrap(30 * time.Second)
+		}
+		if err := srv.ServeHeadless(guard); err != nil {
+			fmt.Fprintln(os.Stderr, "headless:", err)
+			srv.ShutdownHeadless()
+			os.Exit(1)
+		}
+		return
+	}
 
+	defer srv.Shutdown()
 	if *serviceMode {
 		if runtime.GOOS == "windows" && elevate.IsRunningAsService() {
 			if err := elevate.RunWindowsServiceWithPower(

@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-daemon/internal/agent"
 	"github.com/hacrubin/hacbox/core-daemon/internal/appbundle"
 	"github.com/hacrubin/hacbox/core-daemon/internal/appscan"
 	"github.com/hacrubin/hacbox/core-daemon/internal/cloudsync"
@@ -93,6 +94,7 @@ type outboundFrame struct {
 }
 
 type clientConn struct {
+	isAgent bool
 	// Only the original stdio owner may hand off the core. An installed
 	// system service never exposes these lifecycle operations.
 	prepareBackground func() error
@@ -284,6 +286,7 @@ func (c *clientConn) drainLoop(serverStop <-chan struct{}) {
 }
 
 type Server struct {
+	agent       agentManager
 	dataDir     string
 	rulesetDir  string
 	userSID     string
@@ -299,8 +302,10 @@ type Server struct {
 	rules     *engine.RuleSetManager
 	winBridge *winbridge.Bridge
 
-	stateRev atomic.Uint64
+	stateRev  atomic.Uint64
+	bootstrap atomic.Uint32
 
+	rulesMu                  sync.Mutex
 	settingsMu               sync.Mutex
 	opMu                     sync.Mutex
 	state                    model.CoreState
@@ -475,6 +480,9 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
+		if s.store != nil {
+			_ = s.resetAgent(false)
+		}
 		s.cancelBackgroundProxy()
 		s.clearDetachedProxyOnShutdown()
 		s.clientsMu.Lock()
@@ -494,6 +502,7 @@ func (s *Server) Shutdown() {
 }
 
 func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
+	s.startAgent()
 	// Reserve the authenticated loopback endpoint before acknowledging the
 	// handoff. Only start accepting clients once all stdio RPCs have drained.
 	var listener net.Listener
@@ -536,6 +545,7 @@ func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
 }
 
 func (s *Server) ServeTCPService(stopCh <-chan struct{}) error {
+	s.startAgent()
 	path := filepath.Join(s.dataDir, "service-endpoint.json")
 	listener, unixListener, err := s.openEndpointWithMode(path, true)
 	if err != nil {
@@ -612,6 +622,9 @@ func (s *Server) cancelBackgroundProxy() {
 }
 
 func (s *Server) addClient(c *clientConn) {
+	if c.isAgent {
+		return
+	}
 	s.clientsMu.Lock()
 	s.clients[c] = struct{}{}
 	s.clientsMu.Unlock()
@@ -677,15 +690,18 @@ func (s *Server) broadcastLog(entry model.CoreLogEntry) {
 }
 
 func (s *Server) broadcast(method string, params any) {
+	s.broadcastExcept(nil, method, params)
+}
+func (s *Server) broadcastExcept(sender *clientConn, method string, params any) {
 	raw, err := marshalNotificationFrame(method, params)
 	if err != nil {
 		return
 	}
-	critical := method == "event/coreState" || method == "event/stateSync" || method == "event/networkResumed"
+	critical := method == "agent/statusSummary" || method == "agent/action" || method == "event/coreState" || method == "event/stateSync" || method == "event/networkResumed"
 	s.clientsMu.RLock()
 	targets := make([]*clientConn, 0, len(s.clients))
 	for c := range s.clients {
-		if !s.requireAuth || c.authed {
+		if c != sender && (!s.requireAuth || c.authed) {
 			targets = append(targets, c)
 		}
 	}
@@ -697,6 +713,9 @@ func (s *Server) broadcast(method string, params any) {
 }
 
 func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
+	if cc.isAgent {
+		return errors.New("agent transport cannot enter the desktop dispatcher")
+	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	var wg sync.WaitGroup
@@ -736,6 +755,10 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 				_ = json.Unmarshal(req.Params, &p)
 				if p.Token == s.authToken || req.Token == s.authToken {
 					s.clientsMu.Lock()
+					if !s.claimBootstrap() {
+						s.clientsMu.Unlock()
+						return net.ErrClosed
+					}
 					cc.authed = true
 					s.clientsMu.Unlock()
 					s.cancelBackgroundProxy()
@@ -793,7 +816,7 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 		wg.Add(1)
 		go func(rq Request) {
 			defer wg.Done()
-			res, err := s.dispatch(rq.Method, rq.Params)
+			res, err := s.dispatchFrom(cc, rq.Method, rq.Params)
 			resp := Response{JSONRPC: "2.0", ID: rq.ID}
 			if err != nil {
 				resp.Error = &RPCError{Code: -32000, Message: err.Error()}
@@ -1948,6 +1971,10 @@ func (s *Server) effectiveSysProxyBypassDomains(settings model.AppSettings) []st
 func (s *Server) startCore() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	return s.startRequestedCoreLocked()
+}
+
+func (s *Server) startRequestedCoreLocked() error {
 	s.wantRunningAfterRecovery = false
 	s.recoveryOrigSince = 0
 	s.recoveryWantBridge = false
@@ -2033,6 +2060,9 @@ func runtimeProfiles(source *store.Store, built *config.RuntimeBuildOutput, acti
 }
 
 func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, opts startCoreOptions) error {
+	if s.bootstrap.Load() == bootstrapExpired {
+		return net.ErrClosed
+	}
 	s.cancelBackgroundProxy()
 	s.runtimeGen++
 	ownerGen := s.runtimeGen
@@ -2304,6 +2334,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		}
 	}
 
+	s.claimBootstrap()
 	s.state = model.StateRunning
 	s.wantRunningAfterRecovery = false
 	s.recoveryOrigSince = 0
@@ -2350,6 +2381,13 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 func (s *Server) stopCore() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	return s.stopCoreLocked()
+}
+
+func (s *Server) stopCoreLocked() error {
+	if s.bootstrap.Load() == bootstrapExpired {
+		return nil
+	}
 	hadPendingRecovery := s.wantRunningAfterRecovery ||
 		s.recoveryWantBridge ||
 		s.pendingResume.active ||
@@ -2420,6 +2458,10 @@ func (s *Server) stopCore() error {
 func (s *Server) reloadCoreIfRunning() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	return s.reloadCoreIfRunningLocked()
+}
+
+func (s *Server) reloadCoreIfRunningLocked() error {
 	if s.state != model.StateRunning {
 		return nil
 	}
@@ -2493,8 +2535,57 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 	reason string,
 	mutate func(staged *store.Store) (needReload bool, err error),
 ) error {
+	return s.commitStagedLocked(reason, mutate, stagedOptions{})
+}
+
+type stagedOptions struct {
+	endpoint     *agentEndpoint
+	trafficRemap map[int64]int64
+	// Rule files may change without changing their paths in the runtime JSON.
+	restoreFiles func() error
+}
+
+func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bool, error), opts stagedOptions) error {
+	prepare := func() (*store.Store, func() error) {
+		var view *store.Store
+		var commit func() error
+		if opts.trafficRemap != nil {
+			view, commit = s.store.PrepareAgentSubscription(opts.trafficRemap)
+		} else {
+			view, commit = s.store.PrepareSubscription()
+		}
+		publish := func() error {
+			if opts.endpoint != nil {
+				// Serialize only the final publication with token replacement. The
+				// store revision check also rejects concurrent permission changes.
+				s.agent.reset.Lock()
+				defer s.agent.reset.Unlock()
+				if s.agent.ep != opts.endpoint {
+					return agent.ErrDenied
+				}
+				select {
+				case <-s.stopCh:
+					return agent.ErrDenied
+				default:
+				}
+			}
+			return commit()
+		}
+		if opts.trafficRemap != nil {
+			return view, func() error { return s.commitSubscription(publish, opts.trafficRemap) }
+		}
+		return view, publish
+	}
+	restoreCore := func() error {
+		if opts.restoreFiles != nil {
+			if err := opts.restoreFiles(); err != nil {
+				return err
+			}
+		}
+		return s.startCoreLocked()
+	}
 	for attempt := 0; attempt < 3; attempt++ {
-		staged, commit := s.store.PrepareSubscription()
+		staged, commit := prepare()
 		needReload, err := mutate(staged)
 		if err != nil {
 			return err
@@ -2531,7 +2622,7 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 		stagedUseWinBridge := winbridge.Supported() && stagedSettings.WinBridgeEnabled && !stagedSettings.TunEnabled && !stagedDirect
 		stagedSysProxySame := stagedSettings.SystemProxyEnabled == s.activeSysProxy &&
 			(!stagedSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(staged, stagedSettings))
-		if s.activeConfigJSON != "" &&
+		if opts.restoreFiles == nil && s.activeConfigJSON != "" &&
 			built.ConfigJSON == s.activeConfigJSON &&
 			reflect.DeepEqual(runtimeProfiles(staged, built, stagedActiveID, stagedSettings.ExternalController.Enabled), s.activeProfiles) &&
 			stagedSettings.ExternalController == s.activeController &&
@@ -2554,6 +2645,9 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 		// Start the candidate core from staged BEFORE committing to s.store so any late start
 		// failure (e.g. OS port conflict) never requires full-store rollback and never discards
 		// concurrent commits or traffic settled from the previous core.
+		if !s.agentActive(opts.endpoint) {
+			return agent.ErrDenied
+		}
 		s.resetRecoveryCycleLocked()
 		if startErr := s.startCoreWithOptionsLocked(built, startCoreOptions{
 			allowControllerFallback: true,
@@ -2563,7 +2657,7 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 			hasBuiltPathsSeq:        true,
 			builtAppsDegraded:       builtDegraded,
 		}); startErr != nil {
-			restartErr := s.startCoreLocked()
+			restartErr := restoreCore()
 			if restartErr != nil {
 				return fmt.Errorf("reload after %s failed: %w (previous core restart failed: %v)", reason, startErr, restartErr)
 			}
@@ -2572,7 +2666,7 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 
 		commitErr := commit()
 		for rebase := 0; errors.Is(commitErr, store.ErrStagedRevisionConflict) && rebase < 3; rebase++ {
-			freshStaged, freshCommit := s.store.PrepareSubscription()
+			freshStaged, freshCommit := prepare()
 			freshNeedReload, mErr := mutate(freshStaged)
 			if mErr != nil {
 				commitErr = mErr
@@ -2588,7 +2682,7 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 					}
 					break
 				}
-				if restartErr := s.startCoreLocked(); restartErr != nil {
+				if restartErr := restoreCore(); restartErr != nil {
 					return fmt.Errorf("restore core after %s conflict failed: %w", reason, restartErr)
 				}
 				return nil
@@ -2601,6 +2695,10 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 			// Only restart the core if the concurrent write actually altered the compiled runtime
 			// config or selections; harmless concurrent writes (e.g. duplicating an inactive routing
 			// profile) reuse the already-running instance with zero extra restart.
+			if !s.agentActive(opts.endpoint) {
+				commitErr = agent.ErrDenied
+				break
+			}
 			if freshBuilt.ConfigJSON != built.ConfigJSON ||
 				freshBuilt.PrimaryTag != built.PrimaryTag ||
 				!reflect.DeepEqual(freshBuilt.DesiredSelections, built.DesiredSelections) {
@@ -2622,7 +2720,7 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 			commitErr = freshCommit()
 		}
 		if commitErr != nil {
-			if restartErr := s.startCoreLocked(); restartErr != nil {
+			if restartErr := restoreCore(); restartErr != nil {
 				return fmt.Errorf("commit after %s failed: %w (previous core restore failed: %v)", reason, commitErr, restartErr)
 			}
 			return fmt.Errorf("commit after %s failed (restored previous core): %w", reason, commitErr)
@@ -2900,6 +2998,18 @@ func projectAppSettingsFields(base, incoming model.AppSettings, fields []string)
 	if len(wanted) == 0 {
 		return out
 	}
+	if _, ok := wanted["agentControl.enabled"]; ok {
+		out.AgentControl.Enabled = incoming.AgentControl.Enabled
+	}
+	if _, ok := wanted["agentControl.permission"]; ok {
+		out.AgentControl.Permission = incoming.AgentControl.Permission
+	}
+	if _, ok := wanted["agentControl.allowHeadlessStart"]; ok {
+		out.AgentControl.AllowHeadlessStart = incoming.AgentControl.AllowHeadlessStart
+	}
+	if _, ok := wanted["agentControl.notifyGuiOnWrite"]; ok {
+		out.AgentControl.NotifyGuiOnWrite = incoming.AgentControl.NotifyGuiOnWrite
+	}
 	outVal := reflect.ValueOf(&out).Elem()
 	inVal := reflect.ValueOf(incoming)
 	t := outVal.Type()
@@ -2991,10 +3101,21 @@ func applyAppSettingsDiff(current *model.AppSettings, baseline, candidate model.
 	}
 }
 
+// An unrelated runtime failure may undo a grant, but cannot undo a revocation.
+func rollbackAgentControl(previous, attempted model.AgentControl) model.AgentControl {
+	previous.Enabled = previous.Enabled && attempted.Enabled
+	previous.AllowHeadlessStart = previous.AllowHeadlessStart && attempted.AllowHeadlessStart
+	if agent.Level(attempted.Permission) < agent.Level(previous.Permission) {
+		previous.Permission = attempted.Permission
+	}
+	return previous
+}
+
 // rollbackAppSettingsFields reverts only fields modified by attempted (previous.F != attempted.F)
 // whose stored value still equals attempted.F. Any untouched field or independent concurrent
 // commit (e.g. SyncLastAtMs / SyncLastDevice / Tailscale logout) is preserved intact.
 func rollbackAppSettingsFields(current *model.AppSettings, previous, attempted model.AppSettings) {
+	previous.AgentControl = rollbackAgentControl(previous.AgentControl, attempted.AgentControl)
 	curVal := reflect.ValueOf(current).Elem()
 	prevVal := reflect.ValueOf(previous)
 	attVal := reflect.ValueOf(attempted)
@@ -3097,23 +3218,7 @@ func (s *Server) buildCandidateRuntimeConfig(settings model.AppSettings, overrid
 }
 
 func (s *Server) buildCandidateFromStore(source *store.Store, settings model.AppSettings, overrideJson string) (*config.RuntimeBuildOutput, bool, error) {
-	isDirect := strings.EqualFold(settings.OutboundMode, "DIRECT")
-	activeID := int64(-1)
-	if !isDirect {
-		if prof, ok := source.GetProfile(settings.SelectedProfileId); ok {
-			activeID = prof.ID
-		} else if all := source.Profiles(); len(all) > 0 {
-			activeID = all[0].ID
-		} else {
-			return nil, false, fmt.Errorf("no proxy node selected")
-		}
-	}
-	eff := s.resolveTunPerApp(settings)
-	if winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect {
-		eff.PerAppEnabled = false
-	}
-	built, err := s.buildRuntimeFromStore(source, activeID, eff, overrideJson)
-	return built, true, err
+	return runtimeBuilder{Server: s}.buildCandidate(source, settings, overrideJson)
 }
 
 func checkRawOverrideAgainstController(overrideJson string, external controller.Settings) error {
@@ -3269,7 +3374,29 @@ func (s *Server) applyPolicyTemplate(language string) error {
 }
 
 func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error) {
+	return s.dispatchFrom(nil, method, rawParams)
+}
+func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.RawMessage) (any, error) {
 	switch method {
+	case "ruleset/save", "ruleset/update", "ruleset/updateAll", "ruleset/delete":
+		s.rulesMu.Lock()
+		defer s.rulesMu.Unlock()
+	}
+	switch method {
+	case "agent/statusSummary":
+		return s.agentSummary(), nil
+	case "agent/rotateToken":
+		if err := s.resetAgent(true); err != nil {
+			return nil, err
+		}
+		s.publishAgentStatus()
+		return s.agentSummary(), nil
+	case "agent/audit/list", "agent/rollback/list", "agent/rollback/apply":
+		v, err := s.agentRequest(nil, method, rawParams)
+		if err != nil {
+			return nil, errors.New(err.Message)
+		}
+		return v, nil
 	case "ping":
 		return map[string]any{"pong": true, "version": engine.Version()}, nil
 
@@ -3368,6 +3495,9 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			candidate = projectAppSettingsFields(prev, p.Settings, p.Fields)
 		} else {
 			candidate = p.Settings
+			// Bulk settings can predate a revocation. Desktop access management
+			// explicitly names agentControl or the field being changed.
+			candidate.AgentControl = prev.AgentControl
 			// Server-owned sync metadata is updated exclusively by cloud sync, never by stale snapshots.
 			candidate.SyncLastAtMs = prev.SyncLastAtMs
 			candidate.SyncLastDevice = prev.SyncLastDevice
@@ -3375,6 +3505,10 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if len(p.TailscaleFields) > 0 {
 			candidate.Tailscale = projectTailscaleFields(prev.Tailscale, p.Settings.Tailscale, p.TailscaleFields)
 		}
+		if candidate.AgentControl == (model.AgentControl{}) {
+			candidate.AgentControl = prev.AgentControl
+		}
+		candidate.AgentControl.Normalize()
 		external := candidate.ExternalController
 		if external == (controller.Settings{}) {
 			// Settings posted by an older desktop build omit this field.
@@ -3578,11 +3712,31 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			}
 		}
 
+		if prev.AgentControl != candidate.AgentControl {
+			release, err := s.guardAgentControl(prev.AgentControl)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+		}
 		updated, err := s.store.UpdateSettings(func(st *model.AppSettings) {
 			applyAppSettingsDiff(st, prev, candidate)
 		})
 		if err != nil {
 			return nil, err
+		}
+		if prev.AgentControl != updated.AgentControl {
+			if err := s.resetAgent(false); err != nil {
+				// A failed listener replacement must never grant back revoked permissions.
+				if safe := rollbackAgentControl(prev.AgentControl, updated.AgentControl); safe != updated.AgentControl {
+					_, _ = s.store.UpdateSettings(func(st *model.AppSettings) { st.AgentControl = safe })
+					_ = s.resetAgent(false)
+				}
+				s.publishAgentStatus()
+				s.broadcast("event/stateSync", s.stateSnapshot())
+				return nil, err
+			}
+			s.publishAgentStatus()
 		}
 		// Serialize the running check and live switch with core shutdown.
 		if !p.ReloadIfRun && prev.SystemProxyEnabled != updated.SystemProxyEnabled {
@@ -3615,18 +3769,35 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			s.opMu.Unlock()
 			s.broadcastStatus(st)
 			if err != nil {
-				return s.stateSnapshot(), err
+				snap := s.stateSnapshot()
+				if prev.AgentControl != updated.AgentControl {
+					s.broadcast("event/stateSync", snap)
+				}
+				return snap, err
 			}
 		}
 		if p.ReloadIfRun && s.engine.IsRunning() {
 			if err := s.reloadSettingsWithRollback(prev, candidate); err != nil {
-				return s.stateSnapshot(), err
+				if s.store.Settings().AgentControl != updated.AgentControl {
+					_ = s.resetAgent(false)
+					s.publishAgentStatus()
+				}
+				snap := s.stateSnapshot()
+				if prev.AgentControl != updated.AgentControl {
+					s.broadcast("event/stateSync", snap)
+				}
+				return snap, err
 			}
 		}
 		if prev.MixedPort != updated.MixedPort {
 			go appbundle.ResyncActiveLocalTools(s.dataDir, updated.MixedPort)
 		}
-		return s.stateSnapshot(), nil
+		snap := s.stateSnapshot()
+		if prev.AgentControl != updated.AgentControl {
+			// The caller already receives this revision in the RPC response.
+			s.broadcastExcept(sender, "event/stateSync", snap)
+		}
+		return snap, nil
 
 	case "profile/select":
 		var p struct {

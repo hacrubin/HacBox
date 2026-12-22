@@ -422,9 +422,71 @@ pub struct TailscalePingResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPermission {
+    #[default]
+    Control,
+    Admin,
+    #[serde(other)]
+    Readonly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentControl {
+    pub enabled: bool,
+    pub permission: AgentPermission,
+    pub allow_headless_start: bool,
+    pub notify_gui_on_write: bool,
+    #[serde(deserialize_with = "deserialize_snapshot_limit")]
+    pub max_snapshots: u8,
+}
+
+fn deserialize_snapshot_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    Ok(i64::deserialize(deserializer)?.clamp(1, 50) as u8)
+}
+
+impl Default for AgentControl {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            permission: AgentPermission::Control,
+            allow_headless_start: true,
+            notify_gui_on_write: true,
+            max_snapshots: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatusSummary {
+    pub enabled: bool,
+    pub ready: bool,
+    pub connections: usize,
+    pub permission: AgentPermission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAction {
+    pub id: String,
+    pub timestamp_ms: i64,
+    pub method: String,
+    pub summary: String,
+    #[serde(default)]
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub can_undo: bool,
+    pub scope: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub agent_control: AgentControl,
     #[serde(default)]
     pub outbound_mode: String,
     #[serde(default)]

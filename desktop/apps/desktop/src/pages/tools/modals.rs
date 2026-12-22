@@ -1,4 +1,4 @@
-//! Modular Prism modal overlay dispatcher covering all 24 `ActiveModal` variants
+//! Modular Prism modal overlay dispatcher covering all `ActiveModal` variants
 //! (1:1 Electron Prism rebuild; zero legacy widgets, zero colored borders, 100% `CpuFirst::Only`).
 
 #[path = "modals/proxies_modals.rs"]
@@ -108,6 +108,9 @@ pub fn view_active_modal(
     let mut modal_layer: Vec<El> = Vec::new();
     match &state.modal {
         ActiveModal::None => {}
+        ActiveModal::AgentAudit(audit) => {
+            super::agent::view_audit(audit, theme, s, &mut modal_layer)
+        }
         ActiveModal::QrImport(draft) => {
             proxies_modals::view_qr_import_modal(state, draft, theme, s, &mut modal_layer);
         }

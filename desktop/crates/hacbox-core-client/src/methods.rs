@@ -2,12 +2,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::models::{
-    CoreLogEntry, CoreStatsSnapshot, CoreStatus, EgressIpInfo, StateSnapshot,
-    TailscaleStatusSnapshot,
+    AgentAction, AgentStatusSummary, CoreLogEntry, CoreStatsSnapshot, CoreStatus, EgressIpInfo,
+    StateSnapshot, TailscaleStatusSnapshot,
 };
 
-/// Complete list of all 80 Go `core-daemon` JSON-RPC 2.0 methods verified against
-/// `core-daemon/internal/rpc/server.go` (6 stream-loop + 74 dispatched).
+/// Go `core-daemon` JSON-RPC 2.0 methods used by the desktop client.
 pub mod rpc_method {
     // Stream-loop handled (6)
     pub const CORE_PROBE_STATUS: &str = "core/probeStatus";
@@ -108,7 +107,16 @@ pub mod rpc_method {
     pub const SYNC_PUSH: &str = "sync/push";
     pub const SYNC_PULL: &str = "sync/pull";
 
-    pub const ALL: [&str; 81] = [
+    pub const AGENT_STATUS: &str = "agent/statusSummary";
+    pub const AGENT_ROTATE: &str = "agent/rotateToken";
+    pub const AGENT_AUDIT: &str = "agent/audit/list";
+    pub const AGENT_ROLLBACK: &str = "agent/rollback/apply";
+
+    pub const ALL: [&str; 85] = [
+        AGENT_STATUS,
+        AGENT_ROTATE,
+        AGENT_AUDIT,
+        AGENT_ROLLBACK,
         CORE_PROBE_STATUS,
         AUTH,
         CORE_PREPARE_BACKGROUND,
@@ -242,10 +250,11 @@ pub struct UrlTestResultPayload {
     pub error: Option<String>,
 }
 
-/// All 8 Go `core-daemon` push notifications + 3 desktop-client synthesized events.
+/// Go `core-daemon` push notifications and desktop-client synthesized events.
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
-    // 8 Go push events
+    AgentAction(AgentAction),
+    AgentStatus(AgentStatusSummary),
     CoreState(CoreStatus),
     StateSync(Box<StateSnapshot>),
     Stats(CoreStatsSnapshot),
@@ -327,6 +336,18 @@ impl CoreEvent {
                 }
             },
             "event/networkResumed" => CoreEvent::NetworkResumed(params),
+            "agent/action" => serde_json::from_value(params.clone())
+                .map(CoreEvent::AgentAction)
+                .unwrap_or_else(|_| CoreEvent::Custom {
+                    method: method.into(),
+                    params,
+                }),
+            "agent/statusSummary" => serde_json::from_value(params.clone())
+                .map(CoreEvent::AgentStatus)
+                .unwrap_or_else(|_| CoreEvent::Custom {
+                    method: method.into(),
+                    params,
+                }),
             _ => CoreEvent::Custom {
                 method: method.to_string(),
                 params,
@@ -344,6 +365,8 @@ impl CoreEvent {
             CoreEvent::EgressIp(_) => "event/egressIp",
             CoreEvent::TailscaleStatus(_) => "event/tailscaleStatus",
             CoreEvent::NetworkResumed(_) => "event/networkResumed",
+            CoreEvent::AgentAction(_) => "agent/action",
+            CoreEvent::AgentStatus(_) => "agent/statusSummary",
             CoreEvent::CoreReconnected { .. } => "event/coreReconnected",
             CoreEvent::CoreDisconnected { .. } => "event/coreDisconnected",
             CoreEvent::Custom { method, .. } => method.as_str(),
@@ -357,10 +380,69 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn all_80_rpc_methods_are_unique_and_include_ruleset_update_all() {
-        assert_eq!(rpc_method::ALL.len(), 81);
+    fn agent_settings_preserve_defaults_and_coerce_bad_values() {
+        use crate::models::{AgentControl, AgentPermission, AppSettings};
+        use serde_json::json;
+        let legacy: AppSettings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(legacy.agent_control, AgentControl::default());
+        assert!(!legacy.agent_control.enabled);
+        let partial: AppSettings =
+            serde_json::from_value(json!({"agentControl":{"enabled":true}})).unwrap();
+        assert_eq!(
+            serde_json::to_value(partial).unwrap()["agentControl"],
+            json!({
+                "enabled":true, "permission":"control", "allowHeadlessStart":true,
+                "notifyGuiOnWrite":true,"maxSnapshots":20,
+            })
+        );
+        for (given, expected) in [(-1, 1), (0, 1), (50, 50), (500, 50)] {
+            let cfg: AgentControl = serde_json::from_value(json!({
+                "permission":"invalid","maxSnapshots":given,"notifyGuiOnWrite":false
+            }))
+            .unwrap();
+            assert_eq!(cfg.permission, AgentPermission::Readonly);
+            assert!(!cfg.notify_gui_on_write);
+            assert_eq!(cfg.max_snapshots, expected);
+        }
+    }
+
+    #[test]
+    fn agent_notifications_decode_only_typed_fields() {
+        use serde_json::json;
+        let status = CoreEvent::from_notification(
+            "agent/statusSummary",
+            json!({
+                "enabled":true,"ready":true,"connections":3,"permission":"control"
+            }),
+        );
+        assert!(matches!(
+            status,
+            CoreEvent::AgentStatus(AgentStatusSummary { connections: 3, .. })
+        ));
+        let action = CoreEvent::from_notification(
+            "agent/action",
+            json!({
+                "method":"agent/core/start","id":"start","timestampMs":1,"summary":"Started","scope":"control"
+            }),
+        );
+        assert!(matches!(
+            action,
+            CoreEvent::AgentAction(AgentAction {
+                can_undo: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            CoreEvent::from_notification("agent/action", json!({})),
+            CoreEvent::Custom { .. }
+        ));
+    }
+
+    #[test]
+    fn desktop_rpc_methods_are_unique_and_include_ruleset_update_all() {
         let uniq: HashSet<&str> = rpc_method::ALL.iter().copied().collect();
-        assert_eq!(uniq.len(), 81);
+        assert_eq!(uniq.len(), rpc_method::ALL.len());
+        assert!(uniq.contains("agent/rollback/apply"));
         assert!(uniq.contains("ruleset/updateAll"));
         assert!(!uniq.contains("rules/updateRuleSets"));
         assert_eq!(

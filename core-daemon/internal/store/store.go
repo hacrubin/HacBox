@@ -1,9 +1,11 @@
 package store
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
@@ -41,6 +45,7 @@ type Store struct {
 	staged         bool
 	configRevision uint64
 	filePath       string
+	disk           atomic.Pointer[stateVersion]
 	data           persistedData
 	onMutate       func()
 }
@@ -146,21 +151,35 @@ func Open(dataDir string) (*Store, error) {
 	fp := filepath.Join(dataDir, "hacbox-state.json")
 	s := &Store{filePath: fp}
 	// A read error after dropping privileges must never reset an existing store.
-	raw, err := os.ReadFile(fp)
+	f, err := os.Open(fp)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
+	}
+	var raw []byte
+	if err == nil {
+		info, err := f.Stat()
+		if err == nil {
+			raw, err = io.ReadAll(f)
+		}
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		s.disk.Store(&stateVersion{info, sha256.Sum256(raw)})
 	}
 	if len(raw) > 0 {
 		d := persistedData{
 			Settings: model.AppSettings{
 				AutoCheckUpdate: true,
+				AgentControl:    model.DefaultAgentControl(),
 			},
 		}
-		if err := json.Unmarshal(raw, &d); err == nil && d.Version > 0 {
-			s.data = d
-			s.normalizeLocked()
-			return s, nil
+		if err := json.Unmarshal(raw, &d); err != nil || d.Version <= 0 {
+			return nil, errors.New("invalid persisted state")
 		}
+		s.data = d
+		s.normalizeLocked()
+		return s, nil
 	}
 	s.data = defaultPersistedData()
 	s.normalizeLocked()
@@ -208,6 +227,7 @@ func defaultPersistedData() persistedData {
 }
 
 func (s *Store) normalizeLocked() {
+	s.data.Settings.AgentControl.Normalize()
 	if s.data.NextGroupID < 2 {
 		s.data.NextGroupID = 2
 	}
@@ -474,6 +494,10 @@ func sameProfileEndpoint(a, b model.ProxyProfile) bool {
 // PrepareSubscription stages node replacement, reference remapping, groups
 // and rules in one isolated view. No file is written until validation succeeds.
 func (s *Store) PrepareSubscription() (*Store, func() error) {
+	return s.prepareSubscription(nil)
+}
+
+func (s *Store) prepareSubscription(remap map[int64]int64) (*Store, func() error) {
 	s.mu.RLock()
 	revision := s.configRevision
 	baseSnapshot := clonePersistedData(s.data)
@@ -490,6 +514,15 @@ func (s *Store) PrepareSubscription() (*Store, func() error) {
 		if revision != s.configRevision {
 			return ErrStagedRevisionConflict
 		}
+		// Replacing profiles updates the active group's remembered selection. Keep
+		// inactive groups pointing at the same nodes after an agent refresh too.
+		if len(remap) > 0 {
+			for group, id := range next.Settings.LastProfileByGroup {
+				if target := remap[id]; target > 0 {
+					next.Settings.LastProfileByGroup[group] = target
+				}
+			}
+		}
 		// Measurements can change concurrently (live traffic or URLTest while CheckConfig/start runs).
 		// Carry forward only concurrent deltas on matching surviving endpoints, never overwriting
 		// synced metrics on a replaced endpoint reusing an ID or unmodified live counters.
@@ -497,11 +530,19 @@ func (s *Store) PrepareSubscription() (*Store, func() error) {
 		for i := range s.data.Profiles {
 			profile := &s.data.Profiles[i]
 			live[profile.ID] = profile
+			if target := remap[profile.ID]; target > 0 {
+				live[target] = profile
+			}
 		}
 		for i := range next.Profiles {
 			profile := &next.Profiles[i]
 			base, hadBase := baseByID[profile.ID]
 			current := live[profile.ID]
+			if !hadBase && current != nil && current.GroupID == profile.GroupID && remap[current.ID] == profile.ID {
+				// Include bytes flushed by the previous runtime during validation.
+				profile.TxBytes, profile.RxBytes = current.TxBytes, current.RxBytes
+				continue
+			}
 			if !hadBase || current == nil || !sameProfileEndpoint(base, *profile) {
 				continue
 			}
@@ -525,12 +566,76 @@ func (s *Store) PrepareSubscription() (*Store, func() error) {
 	}
 }
 
+// ErrStoreChanged means another process replaced or removed the loaded state.
+// Reopen the store before making further changes to avoid restoring stale policy.
+var ErrStoreChanged = errors.New("state file changed in another process, reopen the store")
+
+type stateVersion struct {
+	info os.FileInfo
+	hash [sha256.Size]byte
+}
+
+// CheckCurrent checks the persisted state before using the cached agent policy.
+func (s *Store) CheckCurrent() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.checkCurrentLocked()
+}
+
+func (s *Store) checkCurrentLocked() error {
+	prev := s.disk.Load()
+	f, err := os.Open(s.filePath)
+	if os.IsNotExist(err) {
+		if prev == nil {
+			return nil // First save.
+		}
+		return ErrStoreChanged
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if prev == nil || prev.info.Size() != info.Size() {
+		return ErrStoreChanged
+	}
+	// Stat the actual open file. On Windows os.Stat can resolve the file ID
+	// lazily after another process has already replaced the path.
+	if os.SameFile(prev.info, info) && prev.info.ModTime().Equal(info.ModTime()) {
+		return nil
+	}
+	// A handoff can flush identical bytes through a new inode. Accept this
+	// without requiring a restart or re-reading a large store on every request.
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	if sha256.Sum256(raw) != prev.hash {
+		return ErrStoreChanged
+	}
+	s.disk.Store(&stateVersion{info, prev.hash})
+	return nil
+}
+
 func (s *Store) saveLocked() error {
 	if s.staged {
 		return nil
 	}
 	raw, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
+		return err
+	}
+	// Serialize the version check and atomic replacement across the GUI,
+	// service and headless processes, including background traffic flushes.
+	guard, err := userfile.LockWait(s.filePath+".lock", true, 400*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	defer guard.Close()
+	if err := s.checkCurrentLocked(); err != nil {
 		return err
 	}
 	var f *os.File
@@ -551,6 +656,10 @@ func (s *Store) saveLocked() error {
 	if err == nil {
 		err = f.Sync()
 	}
+	var info os.FileInfo
+	if err == nil {
+		info, err = f.Stat()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
@@ -561,6 +670,7 @@ func (s *Store) saveLocked() error {
 		_ = os.Remove(f.Name())
 		return err
 	}
+	s.disk.Store(&stateVersion{info, sha256.Sum256(raw)})
 	if s.onMutate != nil {
 		s.onMutate()
 	}
@@ -2370,6 +2480,7 @@ func (s *Store) ExportBackupJSON() (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	backup := s.data
+	backup.Settings.AgentControl = model.DefaultAgentControl()
 	backup.Settings.ExternalController = controller.Defaults()
 	// Tailscale settings (especially local authKey, exitNode, and login state) are device-local.
 	backup.Settings.Tailscale = model.TailscaleConfig{}
@@ -2395,6 +2506,7 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
+	d.Settings.AgentControl = prev.Settings.AgentControl
 	d.Settings.ExternalController = prev.Settings.ExternalController
 	// Always preserve the local device's Tailscale configuration across backup imports.
 	d.Settings.Tailscale = prev.Settings.Tailscale
@@ -2417,6 +2529,7 @@ func (s *Store) ReplaceSyncedState(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
+	settings.AgentControl = prev.Settings.AgentControl
 	s.data.Settings = settings
 	s.data.Groups = append([]model.ProxyGroup(nil), groups...)
 	s.data.Profiles = cloneProxyProfiles(profiles)
@@ -2863,29 +2976,31 @@ func (s *Store) EffectivePolicyGroupsForSub(groupID int64) ([]model.PolicyGroup,
 // else built-in "default") and returns its ordered rules plus default fallback outbound ("proxy" | "direct").
 // When policyMode is enabled and groupID is a FULL_CONFIG subscription owning imported rules, those rules take precedence.
 func (s *Store) EffectiveRoutingForGroup(groupID int64, policyMode bool, globalProfileID string) ([]model.RoutingRule, string) {
-	grp, hasGrp := s.GetGroup(groupID)
-	all := s.Rules()
-	if policyMode && hasGrp && strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
+	grp, _ := s.GetGroup(groupID)
+	rules, profile := ResolveRouting(grp, s.Rules(), s.RoutingProfiles(), policyMode, globalProfileID)
+	return rules, profile.DefaultOutbound
+}
+
+// ResolveRouting selects a profile and its ordered rules from a single snapshot.
+// A full subscription owns its rules directly, without a separate profile ID.
+func ResolveRouting(grp model.ProxyGroup, all []model.RoutingRule, rps []model.RoutingProfile, policyMode bool, globalProfileID string) ([]model.RoutingRule, model.RoutingProfile) {
+	if policyMode && grp.ID > 0 && strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
 		var owned []model.RoutingRule
 		for _, r := range all {
-			if r.OriginGroupId == groupID {
+			if r.OriginGroupId == grp.ID {
 				owned = append(owned, r)
 			}
 		}
 		if len(owned) > 0 {
-			return owned, "proxy"
+			return owned, model.RoutingProfile{Name: grp.Name, OriginGroupId: grp.ID, DefaultOutbound: "proxy"}
 		}
 	}
-	rps := s.RoutingProfiles()
 	byID := make(map[string]model.RoutingProfile, len(rps))
 	for _, rp := range rps {
 		byID[rp.ID] = rp
 	}
 	target := model.RoutingProfile{ID: model.DefaultRoutingProfileID, Name: "Default", DefaultOutbound: "proxy"}
-	boundID := ""
-	if hasGrp {
-		boundID = strings.TrimSpace(grp.RoutingProfileID)
-	}
+	boundID := strings.TrimSpace(grp.RoutingProfileID)
 	resolved := false
 	if boundID != "" {
 		if rp, ok := byID[boundID]; ok {
@@ -2917,7 +3032,8 @@ func (s *Store) EffectiveRoutingForGroup(groupID int64, policyMode bool, globalP
 	if strings.EqualFold(target.DefaultOutbound, "direct") {
 		defaultOut = "direct"
 	}
-	return scoped, defaultOut
+	target.DefaultOutbound = defaultOut
+	return scoped, target
 }
 
 // EffectiveRulesForSub returns imported rules when groupID is FULL_CONFIG and owns rules,

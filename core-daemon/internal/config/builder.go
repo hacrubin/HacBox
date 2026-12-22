@@ -1256,7 +1256,8 @@ func buildProxyOutbound(c model.ProxyConfig, tag, domainResolverTag, domainResol
 	return topology.BuildProxyOutbound(c.TopologyConfig(), string(c.Protocol), tag, domainResolverTag, domainResolverStrategy, "")
 }
 
-func buildRouteRules(r model.RoutingRule, availableRuleSets map[string]bool) []any {
+// BuildRouteRules returns terminal route actions, excluding any DNS pre-resolution steps.
+func BuildRouteRules(r model.RoutingRule, availableRuleSets map[string]bool) []any {
 	return buildRouteRulesWithDirectResolve(r, availableRuleSets, "", false)
 }
 
@@ -1566,7 +1567,7 @@ func validateRuleSetDependencies(
 					if !rulesCanOverlap(r, later) {
 						continue
 					}
-					if len(buildRouteRules(later, availableRuleSets)) > 0 {
+					if len(BuildRouteRules(later, availableRuleSets)) > 0 {
 						canAlterOutbound = true
 						break
 					}

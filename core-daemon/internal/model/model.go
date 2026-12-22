@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/controller"
@@ -311,7 +312,52 @@ type PerAppEntry struct {
 	Enabled   bool            `json:"enabled"`
 }
 
+type AgentControl struct {
+	Enabled            bool   `json:"enabled"`
+	Permission         string `json:"permission"`
+	AllowHeadlessStart bool   `json:"allowHeadlessStart"`
+	NotifyGuiOnWrite   bool   `json:"notifyGuiOnWrite"`
+	MaxSnapshots       int    `json:"maxSnapshots"`
+}
+
+func DefaultAgentControl() AgentControl {
+	return AgentControl{Permission: "control", AllowHeadlessStart: true, NotifyGuiOnWrite: true, MaxSnapshots: 20}
+}
+
+func (a *AgentControl) Normalize() {
+	switch a.Permission {
+	case "control", "admin", "readonly":
+	default:
+		a.Permission = "readonly"
+	}
+	a.MaxSnapshots = min(50, max(1, a.MaxSnapshots))
+}
+
+func (a *AgentControl) UnmarshalJSON(data []byte) error {
+	type plain AgentControl
+	v := plain(DefaultAgentControl())
+	// A missing permission inherits the default. An explicit null must not
+	// inherit control access when decoding a stored policy or a settings patch.
+	fields := struct {
+		*plain
+		Permission *string `json:"permission"`
+	}{&v, &v.Permission}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if fields.Permission == nil {
+		v.Permission = "readonly"
+	} else {
+		v.Permission = *fields.Permission
+	}
+	*a = AgentControl(v)
+	a.Normalize()
+	return nil
+}
+
 type AppSettings struct {
+	AgentControl AgentControl `json:"agentControl,omitempty"`
+
 	OutboundMode            string          `json:"outboundMode"` // RULE | GLOBAL | DIRECT
 	SystemProxyEnabled      bool            `json:"systemProxyEnabled"`
 	TunEnabled              bool            `json:"tunEnabled"`
@@ -453,6 +499,7 @@ func DefaultTunMTU() int {
 
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
+		AgentControl:           DefaultAgentControl(),
 		OutboundMode:           "RULE",
 		SystemProxyEnabled:     true,
 		TunEnabled:             false,

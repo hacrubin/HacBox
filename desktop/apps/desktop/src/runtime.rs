@@ -18,8 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "windows")]
 use hacbox_core_client::SystemProxyCheck;
 use hacbox_core_client::{
-    CoreClient, CoreClientConfig, CoreEvent, CoreState, CoreStatsSnapshot, CoreStatus,
-    EgressIpInfo, StateSnapshot, decode_state_snapshot_envelope,
+    AgentAction, AgentStatusSummary, CoreClient, CoreClientConfig, CoreEvent, CoreState,
+    CoreStatsSnapshot, CoreStatus, EgressIpInfo, SnapshotVersionGuard, StateSnapshot,
+    VersionedPayloadMeta, decode_state_snapshot_envelope, extract_snapshot_meta,
+    extract_status_meta, rpc_method,
 };
 use hacbox_platform::{
     AppPaths, AutostartHost, PlatformKind, PlatformServices, UpdateApplier, UpdateApplyOutcome,
@@ -39,7 +41,7 @@ use rune::AppHandle;
 use serde_json::Value;
 
 use crate::app_state::{
-    ActiveModal, HacAppState, LaunchOptions, LiveStatsHandles, NavPage, QrCameraPhase,
+    ActiveModal, AgentAudit, HacAppState, LaunchOptions, LiveStatsHandles, NavPage, QrCameraPhase,
     TRAFFIC_HISTORY_CAPACITY, TrafficTick,
 };
 use crate::commands::{AppCommand, CommandBus};
@@ -653,6 +655,28 @@ impl ToastDismissScheduler {
     }
 }
 
+/// RPC replies and state broadcasts arrive on different threads. Keep the
+/// revision check and its side effects ordered, including the proxy helper.
+#[derive(Default)]
+struct SnapshotPublication(Mutex<SnapshotVersionGuard>);
+
+impl SnapshotPublication {
+    fn publish(&self, meta: VersionedPayloadMeta, apply: impl FnOnce()) -> bool {
+        let mut order = self.0.lock().unwrap();
+        if !order.accept(&meta) {
+            return false;
+        }
+        apply();
+        true
+    }
+
+    fn reconnect(&self, reset_ui: impl FnOnce()) {
+        let mut order = self.0.lock().unwrap();
+        order.reset();
+        reset_ui();
+    }
+}
+
 /// Shared handle to the background runtime so OS hooks (`on_quit`, `WM_ENDSESSION`)
 /// can trigger synchronous, idempotent shutdown cleanly from any thread.
 pub struct RuntimeController {
@@ -670,6 +694,7 @@ pub struct RuntimeController {
     lightweight: Arc<Mutex<LightweightController>>,
     started_at: Instant,
     isolated_run: bool,
+    publication: SnapshotPublication,
     latest_snapshot: Arc<Mutex<Option<StateSnapshot>>>,
     shutdown_started: AtomicBool,
     detached_for_core_mode: AtomicBool,
@@ -837,6 +862,7 @@ impl RuntimeController {
             lightweight: Arc::new(Mutex::new(lw_ctrl)),
             started_at: Instant::now(),
             isolated_run,
+            publication: SnapshotPublication::default(),
             latest_snapshot,
             shutdown_started: AtomicBool::new(false),
             detached_for_core_mode: AtomicBool::new(false),
@@ -944,8 +970,7 @@ impl RuntimeController {
                             && snap.settings.auto_connect
                             && snap.status.state == CoreState::Stopped
                             && !self.startup_autoconnect_done.swap(true, Ordering::AcqRel);
-                        self.publish_snapshot(snap);
-                        if should_auto_connect {
+                        if self.publish_if_current(snap, false) && should_auto_connect {
                             let _ = self.bus.send(AppCommand::Connect);
                         }
                     }
@@ -976,6 +1001,17 @@ impl RuntimeController {
     }
 
     fn publish_snapshot(self: &Arc<Self>, snap: StateSnapshot) {
+        self.publish_if_current(snap, false);
+    }
+
+    fn publish_if_current(self: &Arc<Self>, snap: StateSnapshot, force_resync: bool) -> bool {
+        self.publication
+            .publish(extract_snapshot_meta(Some(&snap)), || {
+                self.apply_current_snapshot(snap, force_resync);
+            })
+    }
+
+    fn apply_current_snapshot(self: &Arc<Self>, snap: StateSnapshot, force_resync: bool) {
         let running = snap.status.state == CoreState::Running;
         let was_proxy_ready = {
             let guard = self.latest_snapshot.lock().unwrap();
@@ -992,8 +1028,14 @@ impl RuntimeController {
 
         #[cfg(target_os = "windows")]
         if !self.isolated_run {
-            self.sys_proxy.sync_from_snapshot(&snap);
+            if force_resync {
+                self.sys_proxy.force_resync(&snap);
+            } else {
+                self.sys_proxy.sync_from_snapshot(&snap);
+            }
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = force_resync;
 
         // Keep OS login autostart `--silent` flag synchronized with `settings.start_minimized`.
         if !self.isolated_run {
@@ -1058,22 +1100,25 @@ impl RuntimeController {
                 self.publish_snapshot(*snap);
             }
             CoreEvent::CoreState(status) => {
-                #[cfg(target_os = "windows")]
-                if !self.isolated_run {
-                    self.sys_proxy.observe_core_status(&status);
-                }
-                let egress_trigger = {
-                    if let Some(ref mut cached) = *self.latest_snapshot.lock().unwrap() {
-                        cached.status = status.clone();
-                    }
-                    self.egress_core.lock().unwrap().on_core_status(&status)
-                };
-                self.app_handle.update(move |st, _| {
-                    st.apply_status(status);
-                });
-                if let Some(trig) = egress_trigger {
-                    self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
-                }
+                self.publication
+                    .publish(extract_status_meta(Some(&status)), || {
+                        #[cfg(target_os = "windows")]
+                        if !self.isolated_run {
+                            self.sys_proxy.observe_core_status(&status);
+                        }
+                        let egress_trigger = {
+                            if let Some(ref mut cached) = *self.latest_snapshot.lock().unwrap() {
+                                cached.status = status.clone();
+                            }
+                            self.egress_core.lock().unwrap().on_core_status(&status)
+                        };
+                        self.app_handle.update(move |st, _| {
+                            st.apply_status(status);
+                        });
+                        if let Some(trig) = egress_trigger {
+                            self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
+                        }
+                    });
             }
             CoreEvent::Stats(stats) => {
                 // Always update bound `LiveText` handles (Sidebar speed + Tools Hub active
@@ -1134,22 +1179,23 @@ impl RuntimeController {
                 let this = Arc::clone(self);
                 thread::spawn(move || {
                     if let Ok(snap) = this.core.get_state() {
-                        #[cfg(target_os = "windows")]
-                        if !this.isolated_run {
-                            this.sys_proxy.force_resync(&snap);
-                        }
-                        this.publish_snapshot(snap);
+                        this.publish_if_current(snap, true);
                     }
                     this.handle_host_network_changed();
                 });
             }
             CoreEvent::CoreReconnected { mode } => {
                 let this = Arc::clone(self);
-                self.app_handle.update(move |st, _| {
-                    st.snapshot_guard.reset();
-                    st.core_connected = true;
-                    st.core_mode = mode;
-                    st.core_error = None;
+                self.publication.reconnect(|| {
+                    self.app_handle.update(move |st, _| {
+                        st.snapshot_guard.reset();
+                        st.core_connected = true;
+                        st.core_mode = mode;
+                        st.core_error = None;
+                        if st.page == NavPage::Settings && st.settings.agent_control.enabled {
+                            st.dispatch(AppCommand::RefreshAgentStatus);
+                        }
+                    });
                 });
                 thread::spawn(move || match this.core.get_state() {
                     Ok(snap) => this.publish_snapshot(snap),
@@ -1165,7 +1211,18 @@ impl RuntimeController {
                 }
                 self.app_handle.update(move |st, _| {
                     st.core_connected = false;
+                    st.agent_status = AgentStatusSummary::default();
                     st.core_error = Some(message);
+                });
+            }
+            CoreEvent::AgentStatus(status) => {
+                self.app_handle.update(move |st, _| {
+                    st.agent_status = status;
+                });
+            }
+            CoreEvent::AgentAction(action) => {
+                self.app_handle.update(move |st, _| {
+                    st.apply_agent_action(action);
                 });
             }
             CoreEvent::Custom { .. } => {}
@@ -1336,11 +1393,7 @@ impl RuntimeController {
                 let _ = self.core.core_power_event(&event, &source);
                 if is_resume {
                     if let Ok(snap) = self.core.get_state() {
-                        #[cfg(target_os = "windows")]
-                        if !self.isolated_run {
-                            self.sys_proxy.force_resync(&snap);
-                        }
-                        self.publish_snapshot(snap);
+                        self.publish_if_current(snap, true);
                     }
                     self.handle_host_network_changed();
                     let bus = self.bus.clone();
@@ -2365,6 +2418,82 @@ impl RuntimeController {
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
 
+            AppCommand::RefreshAgentStatus | AppCommand::RotateAgentToken => {
+                let rotate = matches!(cmd, AppCommand::RotateAgentToken);
+                let method = if rotate {
+                    rpc_method::AGENT_ROTATE
+                } else {
+                    rpc_method::AGENT_STATUS
+                };
+                let result =
+                    self.core
+                        .call::<AgentStatusSummary>(method, serde_json::json!({}), None);
+                self.app_handle.update(move |st, _| match result {
+                    Ok(status) => {
+                        st.agent_status = status;
+                        if rotate {
+                            st.push_toast(ToastTone::Success, st.strings().agent_rotated);
+                        }
+                    }
+                    Err(_) => {
+                        st.agent_status = AgentStatusSummary::default();
+                        if rotate {
+                            st.push_toast(ToastTone::Error, st.strings().agent_rotate_failed);
+                            st.dispatch(AppCommand::RefreshAgentStatus);
+                        }
+                    }
+                });
+            }
+            AppCommand::RefreshAgentAudit => {
+                let result = self.core.call::<Option<Vec<AgentAction>>>(
+                    rpc_method::AGENT_AUDIT,
+                    serde_json::json!({ "limit": 50 }),
+                    None,
+                );
+                self.app_handle.update(move |st, _| {
+                    if let ActiveModal::AgentAudit(ref mut audit) = st.modal
+                        && !matches!(
+                            audit,
+                            AgentAudit::Ready {
+                                restoring: true,
+                                ..
+                            }
+                        )
+                    {
+                        *audit = match result {
+                            Ok(entries) => AgentAudit::Ready {
+                                entries: entries.unwrap_or_default(),
+                                restoring: false,
+                            },
+                            Err(_) => AgentAudit::Failed,
+                        };
+                    }
+                });
+            }
+            AppCommand::RollbackAgentAction(snapshot_id) => {
+                let result = self.core.call_raw(
+                    rpc_method::AGENT_ROLLBACK,
+                    serde_json::json!({ "snapshotId": snapshot_id }),
+                    None,
+                );
+                self.app_handle.update(move |st, _| {
+                    match result {
+                        Ok(_) => {
+                            if !st.settings.agent_control.notify_gui_on_write {
+                                st.push_toast(ToastTone::Success, st.strings().agent_restored);
+                            }
+                            st.dispatch(AppCommand::RefreshState);
+                        }
+                        Err(_) => {
+                            st.push_toast(ToastTone::Error, st.strings().agent_rollback_failed);
+                        }
+                    }
+                    if matches!(st.modal, ActiveModal::AgentAudit(_)) {
+                        st.open_agent_audit();
+                    }
+                });
+            }
+
             // Settings, Modes & Privileges
             AppCommand::SaveSettings {
                 settings,
@@ -2393,12 +2522,19 @@ impl RuntimeController {
                 } else {
                     Some(field_refs.as_slice())
                 };
+                let agent_changed = fields
+                    .iter()
+                    .any(|field| field == "agentControl" || field.starts_with("agentControl."));
                 match self
                     .core
                     .settings_update(&settings, fields_opt, None, reload_if_running)
                 {
                     Ok(snap) => {
+                        let refresh_agent = agent_changed && snap.settings.agent_control.enabled;
                         self.publish_snapshot(snap);
+                        if refresh_agent {
+                            let _ = self.bus.send(AppCommand::RefreshAgentStatus);
+                        }
                         self.app_handle.update(|st, _| {
                             if matches!(
                                 st.modal,
@@ -2409,6 +2545,9 @@ impl RuntimeController {
                         });
                     }
                     Err(e) => {
+                        if agent_changed {
+                            let _ = self.bus.send(AppCommand::RefreshState);
+                        }
                         let raw = e.to_string();
                         self.app_handle.update(move |st, _| {
                             if let crate::app_state::ActiveModal::ControllerEditor(ref mut d) =
@@ -3489,6 +3628,46 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn stale_gui_reply_cannot_reverse_newer_agent_proxy_state() {
+        let order = SnapshotPublication::default();
+        let mut earlier = make_snap(CoreState::Running, "RULE", false, 1);
+        earlier.server_instance_id = Some("first".into());
+        earlier.snapshot_revision = Some(5);
+        earlier.settings.system_proxy_enabled = true;
+        let mut agent_change = earlier.clone();
+        agent_change.snapshot_revision = Some(6);
+        agent_change.settings.system_proxy_enabled = false;
+
+        let mut proxy_states = vec![];
+        for snap in [&agent_change, &earlier] {
+            order.publish(extract_snapshot_meta(Some(snap)), || {
+                assert!(order.0.try_lock().is_err());
+                proxy_states.push(snap.settings.system_proxy_enabled);
+            });
+        }
+        assert_eq!(proxy_states, [false]);
+        let mut status = earlier.status.clone();
+        status.server_instance_id = earlier.server_instance_id.clone();
+        status.status_revision = Some(7);
+        assert!(order.publish(extract_status_meta(Some(&status)), || {}));
+        assert!(
+            !order.publish(extract_snapshot_meta(Some(&agent_change)), || panic!(
+                "late RPC"
+            ))
+        );
+        order.reconnect(|| {});
+        let mut replacement = earlier.clone();
+        replacement.server_instance_id = Some("replacement".into());
+        replacement.snapshot_revision = Some(1);
+        assert!(order.publish(extract_snapshot_meta(Some(&replacement)), || {}));
+        assert!(
+            !order.publish(extract_status_meta(Some(&status)), || panic!(
+                "retired core"
+            ))
+        );
     }
 
     fn make_egress(ip: &str, cc: &str, is_direct: bool) -> EgressIpInfo {

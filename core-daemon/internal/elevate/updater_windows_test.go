@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestShellExecuteInfoWLayout(t *testing.T) {
@@ -232,6 +234,102 @@ func TestApplyWindowsUpdateWritesStructuredResultOnSuccessAndFailure(t *testing.
 	}
 	if failRes.OK || failRes.Error == "" || failRes.TimestampMs <= 0 {
 		t.Fatalf("unexpected failure result: %+v", failRes)
+	}
+}
+
+// Simulate a long-lived reader without starting a process or applying an update.
+func holdCLIImage(t *testing.T, path string) *os.File {
+	t.Helper()
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(ptr, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := os.NewFile(uintptr(h), path)
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func TestMirrorRunningCLIAndRollback(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	target := filepath.Join(dst, cliExecutable)
+	if err := os.WriteFile(target, []byte("v1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, cliExecutable), []byte("v2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := holdCLIImage(t, target)
+	journal, err := mirrorDirectoryTransactional(src, dst, nil, &updateLogger{})
+	if journal != nil {
+		defer journal.commit()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "v2" {
+		t.Fatalf("new image missing: %q, %v", b, err)
+	}
+	updated := holdCLIImage(t, target)
+	if err := journal.rollback(&updateLogger{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "v1" {
+		t.Fatalf("old image not restored: %q, %v", b, err)
+	}
+	for handle, want := range map[*os.File]string{old: "v1", updated: "v2"} {
+		b := make([]byte, 2)
+		if _, err := handle.ReadAt(b, 0); err != nil || string(b) != want {
+			t.Fatalf("live reader lost %s: %q, %v", want, b, err)
+		}
+	}
+}
+
+func TestMirrorCleansOnlyRetiredRootCLI(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, cliExecutable), []byte("v3"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	retired := "HacBox-CLI.exe.hacbox-old-1797920000000000000"
+	keep := []string{
+		"hacbox-cli.exe.hacbox-old-", "hacbox-cli.exe.hacbox-old-user",
+		"hacbox-cli.exe.hacbox-old-123.txt", "hacbox-cli.exe.hacbox-new-123",
+		"HacBox.exe.hacbox-old-123", "user.old", filepath.Join("other", retired),
+	}
+	for _, name := range append(keep, retired) {
+		path := filepath.Join(dst, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("untouched"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keepDir := filepath.Join(dst, "hacbox-cli.exe.hacbox-old-1234")
+	if err := os.Mkdir(keepDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cleanupStaleCLIBackups(dst)
+	if _, err := os.Stat(filepath.Join(dst, retired)); err != nil {
+		t.Fatal("retired CLI removed while primary was missing")
+	}
+	if err := mirrorDirectory(src, dst, nil, false, &updateLogger{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, retired)); !os.IsNotExist(err) {
+		t.Fatal("retired CLI backup remained")
+	}
+	if _, err := os.Stat(keepDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range keep {
+		if b, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(b) != "untouched" {
+			t.Fatalf("removed unrelated file %s", name)
+		}
 	}
 }
 

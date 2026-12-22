@@ -1,0 +1,11 @@
+[package]
+name = "hacbox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HacBox local agent CLI and stdio MCP server"
+
+[dependencies]
+hacbox-core-client = { path = "../../crates/hacbox-core-client" }
+hacbox-platform = { path = "../../crates/hacbox-platform" }
+serde_json = "1"
