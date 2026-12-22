@@ -6,10 +6,10 @@ mod remote;
 use hacbox_core_client::AgentPermission;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismSelectOption,
-    PrismSettingRowSpec, UiStrings, format_timestamp_datetime, hac_icon, prism_group_label,
-    prism_grouped_card, prism_inset_subcard_rows, prism_pill_button, prism_select_on_block,
-    prism_setting_row, prism_setting_row_static, prism_switch_row, prism_switch_row_detached,
-    tiny_tag_pill,
+    PrismSettingRowSpec, UiStrings, format_timestamp_datetime, hac_icon, hairline_divider_inset,
+    prism_group_label, prism_grouped_card, prism_inset_subcard_rows, prism_pill_button,
+    prism_select_on_block, prism_setting_row, prism_setting_row_static, prism_switch_row,
+    prism_switch_row_detached, tiny_tag_pill,
 };
 use rune::{Cursor, El, Tx, col, el, row, text};
 
@@ -242,30 +242,6 @@ pub(super) fn view_group(
         )
         .help(s.agent_headless_hint);
 
-        let notify_row = prism_switch_row(
-            theme,
-            "settings-agent-notify",
-            None,
-            s.agent_notify,
-            None,
-            config.notify_gui_on_write,
-            false,
-            |st: &mut HacAppState| {
-                let cfg = &mut st.settings.agent_control;
-                cfg.notify_gui_on_write = !cfg.notify_gui_on_write;
-                save_single_field(st, "agentControl.notifyGuiOnWrite", false);
-            },
-        )
-        .help(s.agent_notify_hint);
-
-        let audit_row = prism_setting_row(
-            theme,
-            &PrismSettingRowSpec::new("agent-open-audit", s.agent_audit).show_chevron(true),
-            None,
-            |st: &mut HacAppState| st.open_agent_audit(),
-        )
-        .help(s.agent_audit_hint);
-
         let rotate_row = prism_setting_row_static(
             theme,
             &PrismSettingRowSpec::new("agent-rotate-row", s.agent_rotate_label).show_chevron(false),
@@ -283,22 +259,58 @@ pub(super) fn view_group(
         .help(s.agent_rotate_hint);
 
         card_rows.push(
-            prism_inset_subcard_rows(
-                theme,
-                vec![
-                    perm_row,
-                    connect_row,
-                    headless_row,
-                    notify_row,
-                    audit_row,
-                    rotate_row,
-                ],
-            )
-            .key("settings-agent-subcard"),
+            prism_inset_subcard_rows(theme, vec![perm_row, connect_row, headless_row, rotate_row])
+                .key("settings-agent-subcard"),
         );
     }
 
+    card_rows.push(hairline_divider_inset(
+        theme,
+        if enabled { 18.0 } else { 52.0 },
+        18.0,
+    ));
+
     remote::append_rows(state, theme, s, layer, &mut card_rows);
+
+    card_rows.push(hairline_divider_inset(
+        theme,
+        if state.remote_mcp_expanded {
+            18.0
+        } else {
+            52.0
+        },
+        18.0,
+    ));
+
+    card_rows.push(
+        prism_switch_row(
+            theme,
+            "settings-agent-notify",
+            Some(HacGlyph::Info),
+            s.agent_notify,
+            None,
+            config.notify_gui_on_write,
+            false,
+            |st: &mut HacAppState| {
+                let cfg = &mut st.settings.agent_control;
+                cfg.notify_gui_on_write = !cfg.notify_gui_on_write;
+                save_single_field(st, "agentControl.notifyGuiOnWrite", false);
+            },
+        )
+        .help(s.agent_notify_hint),
+    );
+    card_rows.push(hairline_divider_inset(theme, 52.0, 18.0));
+    card_rows.push(
+        prism_setting_row(
+            theme,
+            &PrismSettingRowSpec::new("agent-open-audit", s.agent_audit)
+                .glyph(HacGlyph::Logs)
+                .show_chevron(true),
+            None,
+            |st: &mut HacAppState| st.open_agent_audit(),
+        )
+        .help(s.agent_audit_hint),
+    );
 
     let help_btn = el()
         .key("agent-help-btn")
@@ -370,11 +382,12 @@ pub(super) fn view_help(theme: &HacTheme, s: &'static UiStrings, layer: &mut Vec
         .radius(16.0)
         .continuous_corners()
         .fill(t.block)
+        .child(item(s.agent_enable, s.agent_collapsed_hint, false))
+        .child(item(s.mcp_title, s.mcp_permission_hint, false))
         .child(item(s.agent_connect_label, s.agent_connect_hint, false))
         .child(item(s.agent_headless, s.agent_headless_hint, false))
         .child(item(s.agent_notify, s.agent_notify_hint, false))
         .child(item(s.agent_rotate_label, s.agent_rotate_hint, false))
-        .child(item(s.mcp_title, s.mcp_permission_hint, false))
         .child(item(s.mcp_funnel, s.mcp_funnel_warning, true));
 
     let body = vec![

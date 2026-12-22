@@ -545,7 +545,7 @@ pub fn traffic_stacked_bar_chart<S: 'static>(
             ""
         };
 
-        let tip = format!("{} · {}", entry.label, format_bytes(total));
+        let tip = format!("{}  {}", entry.label, format_bytes(total));
         let mut bucket = col()
             .key(format!("{}-b-{idx}", spec.key))
             .role("button")

@@ -171,7 +171,7 @@ fn summarize_rule_matchers(r: &RoutingRule) -> String {
     if parts.is_empty() {
         "*".to_string()
     } else {
-        parts.join(" · ")
+        parts.join(", ")
     }
 }
 

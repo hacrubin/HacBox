@@ -695,7 +695,7 @@ func (s *Server) broadcast(method string, params any) {
 	s.broadcastExcept(nil, method, params)
 }
 func (s *Server) broadcastExcept(sender *clientConn, method string, params any) {
-	critical := method == "agent/statusSummary" || method == "agent/action" || method == "event/coreState" || method == "event/stateSync" || method == "event/networkResumed"
+	critical := method == "agent/statusSummary" || method == "agent/action" || method == "event/coreState" || method == "event/stateSync" || method == "event/networkResumed" || method == "event/tailscaleStatus"
 	s.clientsMu.RLock()
 	targets := make([]*clientConn, 0, len(s.clients))
 	for c := range s.clients {
@@ -3186,10 +3186,103 @@ func (s *Server) reloadControllers(previous, next controller.Settings) error {
 	return s.reloadSettingsWithRollback(prevAll, nextAll)
 }
 
+func onlyWinBridgeSettingsChanged(previous, next model.AppSettings) bool {
+	a := previous
+	b := next
+	a.WinBridgeEnabled, b.WinBridgeEnabled = false, false
+	a.WinBridgeEntries, b.WinBridgeEntries = nil, nil
+	a.WinBridgeBundles, b.WinBridgeBundles = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
+// hotSyncWinBridgeLocked updates or starts/stops the transparent proxy driver
+// against the already-running sing-box core without tearing down active
+// connections or resetting embedded endpoints (e.g. Tailscale AuthURL).
+func (s *Server) hotSyncWinBridgeLocked(settings model.AppSettings) error {
+	isDirect := strings.EqualFold(settings.OutboundMode, "DIRECT")
+	wantBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
+	if !wantBridge {
+		if s.activeWinBridge && s.winBridge != nil {
+			s.winBridge.Stop()
+		}
+		s.activeWinBridge = false
+		s.activeWinBridgeEntries = nil
+		s.winBridgeFailed = false
+		s.winBridgeFailureMsg = ""
+		s.winBridgeWaiting = false
+		s.winBridgeRecovering = false
+		s.broadcastStatus(s.commitStatusLocked())
+		return nil
+	}
+	if s.winBridge == nil {
+		return nil
+	}
+	latestEntries := s.resolveWinBridgeEntries(settings)
+	if s.activeWinBridge {
+		if reflect.DeepEqual(latestEntries, s.activeWinBridgeEntries) {
+			return nil
+		}
+		if s.winBridge.UpdateMatcher(false, latestEntries) {
+			s.activeWinBridgeEntries = latestEntries
+			s.winBridgeFailed = false
+			s.winBridgeFailureMsg = ""
+			s.broadcastStatus(s.commitStatusLocked())
+			return nil
+		}
+		s.winBridge.Stop()
+		s.activeWinBridge = false
+		s.activeWinBridgeEntries = nil
+	}
+	ownerGen := s.runtimeGen
+	err := s.winBridge.Start(winbridge.Config{
+		OwnerSpec:    s.userSID,
+		CoreExecPath: s.execPath,
+		MixedPort:    settings.MixedPort,
+		ProxyDialer:  winbridge.MixedUDPDialer(settings.MixedPort),
+		BypassMode:   false,
+		Entries:      latestEntries,
+		LogFunc:      s.logDiagnostic,
+		OnFatalError: func(reason string) {
+			s.scheduleBridgeRecoveryForGen(ownerGen, reason)
+		},
+		OnStateChange: func(active bool, reason string) {
+			s.handleWinBridgeStateChangeForGen(ownerGen, active, reason)
+		},
+	})
+	if err != nil {
+		s.winBridgeFailed = true
+		s.winBridgeFailureMsg = err.Error()
+		s.logDiagnostic(2, "[winbridge] hot-sync startup failed: "+err.Error())
+		s.broadcastStatus(s.commitStatusLocked())
+		return err
+	}
+	s.activeWinBridge = true
+	s.activeWinBridgeEntries = latestEntries
+	s.winBridgeFailed = false
+	s.winBridgeFailureMsg = ""
+	s.winBridgeWaiting = false
+	s.winBridgeRecovering = false
+	s.broadcastStatus(s.commitStatusLocked())
+	return nil
+}
+
 func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if s.state != model.StateRunning {
+		return nil
+	}
+	if onlyWinBridgeSettingsChanged(previous, next) && s.engine.IsRunning() {
+		if err := s.hotSyncWinBridgeLocked(next); err != nil {
+			_, restoreStoreErr := s.store.UpdateSettings(func(st *model.AppSettings) {
+				rollbackAppSettingsFields(st, previous, next)
+			})
+			if restoreStoreErr != nil {
+				return errors.Join(err, restoreStoreErr)
+			}
+			_ = s.hotSyncWinBridgeLocked(previous)
+			return err
+		}
 		return nil
 	}
 	clashChanged := next.ExternalController.Enabled != previous.ExternalController.Enabled ||
@@ -3310,7 +3403,6 @@ func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
 		built.ConfigJSON == s.activeConfigJSON &&
 		reflect.DeepEqual(runtimeProfiles(s.store, built, activeID, settings.ExternalController.Enabled), s.activeProfiles) &&
 		settings.ExternalController == s.activeController &&
-		useWinBridge == s.activeWinBridge &&
 		settings.SystemProxyEnabled == s.activeSysProxy {
 		s.engine.SetPrimaryTag(built.PrimaryTag)
 		if len(built.DesiredSelections) > 0 {
@@ -3322,6 +3414,12 @@ func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
 		} else {
 			s.activeProfileID = prof.ID
 			s.activeProfile = prof.Name
+		}
+		if useWinBridge != s.activeWinBridge || (useWinBridge && !reflect.DeepEqual(s.resolveWinBridgeEntries(settings), s.activeWinBridgeEntries)) {
+			if err := s.hotSyncWinBridgeLocked(settings); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 		return false, nil
 	}

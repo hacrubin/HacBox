@@ -1,6 +1,6 @@
 # Connect an agent to HacBox
 
-HacBox uses the running core for the desktop, CLI and MCP. For Android or network access, see [Remote MCP](#remote-mcp-on-android-and-desktop). Agent access is off by default. Ask the desktop user to enable **Settings → Native AI agent access** and select the least permission needed. Wait for the ready indicator.
+HacBox uses the running core for the desktop, CLI and MCP. For Android or network access, see [Remote MCP](#remote-mcp-on-android-and-desktop). Agent access is off by default. Ask the desktop user to open **Settings → AI Agent Access**, enable **Local CLI / stdio**, and select the least permission needed. Wait for the ready indicator.
 
 | Permission | Available operations |
 | --- | --- |
@@ -102,8 +102,8 @@ Adding subscriptions and importing text require a custom authenticated admin RPC
 
 Remote access has a separate local grant. All three listeners start disabled. Enable only the transport the client needs. The initial remote permission is **Read only**. Existing desktop stdio integrations can keep their discovery files, CLI settings and permissions.
 
-* On Android start the VPN, open **Tools → Remote MCP** and select the transport. Access ends when the VPN stops. Android can suspend network delivery while the phone is asleep, especially in Doze or under vendor battery restrictions. HacBox adds no wake lock, polling service or extra foreground service for MCP.
-* On desktop expand **Native AI agent access** and open remote access. The loopback listener follows the daemon. Both HTTPS transports require the embedded Tailscale endpoint in a running core.
+* On Android start the VPN, open **Tools → HTTP / Remote MCP** and select the transport. Access ends when the VPN stops. Android can suspend network delivery while the phone is asleep, especially in Doze or under vendor battery restrictions. HacBox adds no wake lock, polling service or extra foreground service for MCP.
+* On desktop open **Settings → AI Agent Access → HTTP / Remote MCP**. The loopback listener follows the daemon. Both HTTPS transports require the embedded Tailscale endpoint in a running core.
 * In either app wait for the listener to become ready. Copy its URL and the separate token. Use **Streamable HTTP** with the `Authorization` header set to `Bearer <device-token>`. In a field labelled **Bearer token**, enter only the token. Keep credentials in the client's private secret storage. Never append them to a URL or paste a configuration containing them into chat, a ticket, or version control.
 
 | Transport | Who can reach it | Example shape |
@@ -120,6 +120,7 @@ Prefer Tailnet for a remote client. Choose different HTTPS ports when running bo
 2. Sign in to Tailscale **inside HacBox**. Wait for a running node with a certificate domain. Permit only the desired peers and TCP port in the tailnet access policy. Enable Tailnet HTTPS in HacBox. A device running a separate Tailscale client cannot supply certificates for the embedded node.
 3. For a cloud client outside your tailnet, first decide whether to allow public access. In the access policy grant the [Funnel node attribute](https://tailscale.com/docs/features/tailscale-funnel) to the minimum necessary identity or tag. For example, merge an entry like `{"target":["tag:hacbox"],"attr":["funnel"]}` into `nodeAttrs` only if you have already assigned that tag to the device. Keep unrelated policy entries. Confirm the public exposure in HacBox. Allow time for DNS propagation and the first certificate request.
 4. Copy the entire generated URL, including its random path. Disable Funnel after the session. Rotate the path if a link was shared, and rotate the token if credentials may have been exposed. Each rotation is independent. Reconfigure every affected client.
+5. **Known upstream note**: Public Funnel ingress currently requires an upstream embedded Tailscale runtime carrying Tailscale fix `#20745` (`v1.102.2+`); `sing-box 1.14.x` bundles `sagernet/tailscale v1.102.1`, which rejects unsigned Funnel ingress peers until upstream updates. Local HTTP and Tailnet HTTPS are unaffected.
 
 ### Configure clients
 

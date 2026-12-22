@@ -103,7 +103,7 @@ fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
             });
             st.push_toast(
                 ToastTone::Success,
-                format!("{} · {display_name}", st.strings().conn_add_winbridge),
+                format!("{}: {display_name}", st.strings().conn_add_winbridge),
             );
         }
     } else {
@@ -130,7 +130,7 @@ fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
             });
             st.push_toast(
                 ToastTone::Success,
-                format!("{} · {display_name}", st.strings().conn_add_app_proxy),
+                format!("{}: {display_name}", st.strings().conn_add_app_proxy),
             );
         }
     }
@@ -431,7 +431,7 @@ pub fn view_traffic_stats(
                 .saturating_add(if show_direct { e.direct_bytes } else { 0 });
             status_badge(
                 theme,
-                format!("{} · {}", e.label, format_bytes(bytes)),
+                format!("{}  {}", e.label, format_bytes(bytes)),
                 StatusTone::Accent,
             )
         });
@@ -1018,7 +1018,7 @@ pub fn view_connections(
                 format_bytes(conn.download.max(0) as u64),
                 format_bytes(conn.upload.max(0) as u64)
             ));
-            let line2 = text(meta_parts.join(" · "))
+            let line2 = text(meta_parts.join("  "))
                 .font(theme.ty.caption)
                 .color(t.text_muted)
                 .truncate()
@@ -1351,9 +1351,9 @@ pub fn view_logs(
         let delta = live_len.saturating_sub(frozen_len);
         if delta > 0 {
             match s.locale {
-                ResolvedLocale::En => format!("{frozen_len} (Paused · +{delta} buffered)"),
-                ResolvedLocale::ZhTw => format!("{frozen_len}（已暫停 · +{delta} 條新日誌）"),
-                ResolvedLocale::ZhCn => format!("{frozen_len}（已暂停 · +{delta} 条新日志）"),
+                ResolvedLocale::En => format!("{frozen_len} (Paused, +{delta} buffered)"),
+                ResolvedLocale::ZhTw => format!("{frozen_len}（已暫停，+{delta} 條新日誌）"),
+                ResolvedLocale::ZhCn => format!("{frozen_len}（已暂停，+{delta} 条新日志）"),
             }
         } else {
             match s.locale {

@@ -112,11 +112,7 @@ fn view_sidebar(
     let intake_label = if state.settings.tun_enabled {
         "TUN"
     } else if state.bridge_supported() && state.settings.win_bridge_enabled {
-        if state.platform == hacbox_platform::PlatformKind::Linux {
-            "eBPF"
-        } else {
-            "WinBridge"
-        }
+        s.win_bridge_mode
     } else if state.settings.system_proxy_enabled {
         s.system_proxy
     } else {
@@ -1261,10 +1257,13 @@ mod tests {
         rt.set_render_tier(Some(RenderTier::SoftwareCpu));
         rt.frame(0.0);
         assert!(!rt.state.settings.agent_control.enabled);
-        // Collapsed when OFF: inner permission dropdown / copy / audit / rotate controls must stay hidden.
+        // Collapsed when OFF: inner permission dropdown / copy / rotate controls must stay hidden,
+        // while shared write-alerts and audit/rollback rows stay accessible at card level.
         assert!(rt.find("settings-agent-permission").is_none());
         assert!(rt.find("agent-copy-mcp").is_none());
         assert!(rt.find("agent-rotate").is_none());
+        assert!(rt.find("settings-agent-notify").is_some());
+        assert!(rt.find("agent-open-audit").is_some());
         assert!(rt.find("agent-help-btn").is_some());
 
         // Verify fixed 2-column Settings spatial stability: toggling Clash API, sing-box API,
@@ -1639,7 +1638,9 @@ mod tests {
         assert!(rt.find("agent-remote-controls").is_none());
         click_key(&mut rt, "agent-remote");
         rt.frame(0.5);
-        assert!(rt.find("mcp-audit").is_some());
+        assert!(rt.find("mcp-audit").is_none());
+        assert!(rt.find("agent-open-audit").is_some());
+        assert!(rt.find("settings-agent-notify").is_some());
         assert!(rt.find("mcp-copy-token").is_some());
         assert!(rt.find("mcp-rotate-path").is_none());
         assert!(rt.find("mcp-config-funnel").is_none());
@@ -2011,7 +2012,8 @@ mod tests {
         click_key(&mut rt, "ts-exit-node-select-opt-1");
         rt.update(|st, _| st.tools.ts_tab = 1);
         rt.frame(1.0 / 60.0);
-        click_key(&mut rt, "ts-save-settings-btn");
+        click_key(&mut rt, "ts-hostname-row");
+        click_key(&mut rt, "modal-settings-text-save");
         let cmds = drain_commands(&rx);
         assert!(cmds.iter().any(
             |c| matches!(c, AppCommand::TailscalePing { peer_ip, .. } if peer_ip == "100.64.0.9")

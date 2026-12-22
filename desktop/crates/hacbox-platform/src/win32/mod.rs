@@ -7,6 +7,30 @@ pub const WINDOWS_APP_USER_MODEL_ID: &str = "com.hacrubin.hacbox";
 pub const WINDOWS_RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const WINDOWS_RUN_VALUE_NAME: &str = "HacBox";
 
+/// Clears `HANDLE_FLAG_INHERIT` on this process's standard handles before spawning a
+/// detached background daemon, so caller stdout/stderr pipes close when the launcher exits.
+pub fn disable_stdio_inheritance() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: Win32 GetStdHandle / SetHandleInformation only clear the
+            // inheritance bit on this process's own standard handles.
+            unsafe {
+                let handle = GetStdHandle(id);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+}
+
 /// Builds the HKCU Run command string for Windows login autostart.
 pub fn format_windows_run_command(exe_path: &Path, silent: bool) -> PlatformResult<String> {
     let raw = exe_path.to_string_lossy();

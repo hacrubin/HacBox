@@ -123,6 +123,7 @@ func GetRemoteMcpStatusJson() string {
 		inst := mainBox
 		instanceMu.RUnlock()
 		checked := agentmcp.CheckTailnet(context.Background(), inst, p)
+		s.TailscaleRunning = checked.TailscaleRunning
 		if checked.Domain != "" {
 			s.Domain = checked.Domain
 			s.CertDomains = checked.CertDomains

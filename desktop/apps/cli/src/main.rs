@@ -166,7 +166,9 @@ fn start_headless(client: &mut AgentClient, dir: &Path) -> Result<()> {
         Err(CoreClientError::Io(e))
             if matches!(
                 e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
             ) => {}
         Err(e) => return Err(e.into()),
     }
@@ -175,6 +177,8 @@ fn start_headless(client: &mut AgentClient, dir: &Path) -> Result<()> {
     if !paths.core_binary_path.is_absolute() || !paths.core_binary_path.is_file() {
         return Err(Error::Offline);
     }
+    #[cfg(windows)]
+    hacbox_platform::win32::disable_stdio_inheritance();
     let mut cmd = Command::new(paths.core_binary_path);
     cmd.arg("--headless")
         .arg("--exit-if-not-started")
@@ -186,8 +190,9 @@ fn start_headless(client: &mut AgentClient, dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     let mut child = cmd.spawn().map_err(|_| Error::Offline)?;
     let deadline = Instant::now() + Duration::from_secs(12);

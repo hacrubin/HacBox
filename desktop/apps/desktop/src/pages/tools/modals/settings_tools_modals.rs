@@ -185,12 +185,48 @@ pub(super) fn view_settings_text_editor_modal(
         spec = spec.mono();
     }
 
-    let mut body: Vec<El> = vec![labeled_text_input(
-        theme,
-        &spec,
-        &state.modal_edits.settings_modal_value,
-        |st: &mut HacAppState| &mut st.modal_edits.settings_modal_value,
-    )];
+    let mut body: Vec<El> = if draft.target == SettingsTextTarget::TailscaleAuthKey {
+        vec![
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_end()
+                .child(
+                    el().grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(labeled_password_input(
+                            theme,
+                            &spec,
+                            &state.modal_edits.settings_modal_value,
+                            state.tools.ts_auth_key_revealed,
+                            |st: &mut HacAppState| &mut st.modal_edits.settings_modal_value,
+                        )),
+                )
+                .child(el().h(40.0).center_y().child(prism_top_icon_button(
+                    theme,
+                    "modal-settings-text-reveal",
+                    if state.tools.ts_auth_key_revealed {
+                        HacGlyph::EyeOff
+                    } else {
+                        HacGlyph::Eye
+                    },
+                    &draft.title,
+                    state.tools.ts_auth_key_revealed,
+                    false,
+                    |st: &mut HacAppState| {
+                        st.tools.ts_auth_key_revealed = !st.tools.ts_auth_key_revealed;
+                    },
+                ))),
+        ]
+    } else {
+        vec![labeled_text_input(
+            theme,
+            &spec,
+            &state.modal_edits.settings_modal_value,
+            |st: &mut HacAppState| &mut st.modal_edits.settings_modal_value,
+        )]
+    };
 
     if let Some(err) = draft.error.as_deref().filter(|e| !e.trim().is_empty()) {
         body.push(inline_alert_banner(
@@ -396,6 +432,53 @@ pub(super) fn view_settings_text_editor_modal(
                             "测速并发数必须在 1 到 32 之间。".to_string()
                         }),
                     },
+                    SettingsTextTarget::TailscaleHostname => {
+                        let mut cfg = st.settings.tailscale.clone().unwrap_or_default();
+                        cfg.hostname = (!raw.is_empty()).then_some(raw);
+                        let reload = cfg.enabled;
+                        st.settings.tailscale = Some(cfg);
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings: Box::new(st.settings.clone()),
+                            fields: vec!["tailscale".into()],
+                            reload_if_running: reload,
+                        });
+                        None
+                    }
+                    SettingsTextTarget::TailscaleControlUrl => {
+                        if !raw.is_empty()
+                            && !(raw.starts_with("https://") || raw.starts_with("http://"))
+                        {
+                            Some(if is_en {
+                                "Control server URL must start with http:// or https://."
+                                    .to_string()
+                            } else {
+                                "控制服务器地址必须以 http:// 或 https:// 开头。".to_string()
+                            })
+                        } else {
+                            let mut cfg = st.settings.tailscale.clone().unwrap_or_default();
+                            cfg.control_url = (!raw.is_empty()).then_some(raw);
+                            let reload = cfg.enabled;
+                            st.settings.tailscale = Some(cfg);
+                            st.dispatch(AppCommand::SaveSettings {
+                                settings: Box::new(st.settings.clone()),
+                                fields: vec!["tailscale".into()],
+                                reload_if_running: reload,
+                            });
+                            None
+                        }
+                    }
+                    SettingsTextTarget::TailscaleAuthKey => {
+                        let mut cfg = st.settings.tailscale.clone().unwrap_or_default();
+                        cfg.auth_key = (!raw.is_empty()).then_some(raw);
+                        let reload = cfg.enabled;
+                        st.settings.tailscale = Some(cfg);
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings: Box::new(st.settings.clone()),
+                            fields: vec!["tailscale".into()],
+                            reload_if_running: reload,
+                        });
+                        None
+                    }
                 };
 
                 if let Some(err) = err_msg {

@@ -45,7 +45,7 @@ func (m *Manager) watchStatus(parent context.Context, subscribe subscription, bi
 			if cfg.Funnel {
 				m.status.Funnel = "waiting"
 			}
-			m.status.Domain, m.status.CertDomains, m.status.FunnelAllowed = "", nil, false
+			m.status.Domain, m.status.CertDomains, m.status.FunnelAllowed, m.status.TailscaleRunning = "", nil, false, false
 			m.statusMu.Unlock()
 		}()
 		for {
@@ -57,7 +57,8 @@ func (m *Manager) watchStatus(parent context.Context, subscribe subscription, bi
 			case <-events:
 			}
 			st := latest.Load()
-			ready := st != nil && st.BackendState == "Running" && len(st.CertDomains) > 0 && st.CertDomains[0] != ""
+			tsRunning := st != nil && st.BackendState == "Running"
+			ready := tsRunning && len(st.CertDomains) > 0 && st.CertDomains[0] != ""
 			if !ready || domain != st.CertDomains[0] {
 				closeBoth()
 				domain = ""
@@ -99,7 +100,7 @@ func (m *Manager) watchStatus(parent context.Context, subscribe subscription, bi
 			f := start(cfg.Funnel, "funnel", cfg.FunnelPort, &funnel)
 			m.statusMu.Lock()
 			m.status.Tailnet, m.status.Funnel = a, f
-			m.status.Domain, m.status.CertDomains, m.status.FunnelAllowed = domain, domains, canFunnel
+			m.status.Domain, m.status.CertDomains, m.status.FunnelAllowed, m.status.TailscaleRunning = domain, domains, canFunnel, tsRunning
 			m.statusMu.Unlock()
 		}
 	}()

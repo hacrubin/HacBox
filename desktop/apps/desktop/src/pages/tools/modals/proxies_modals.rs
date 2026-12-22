@@ -370,7 +370,7 @@ pub(super) fn view_node_editor_modal(
                 .child(labeled_text_input(
                     theme,
                     &TextFieldSpec::new("modal-node-name", s.node_remark_label)
-                        .placeholder("HK-01 · IEPL"),
+                        .placeholder("HK-01 IEPL"),
                     &state.modal_edits.node_name,
                     |st: &mut HacAppState| &mut st.modal_edits.node_name,
                 )),

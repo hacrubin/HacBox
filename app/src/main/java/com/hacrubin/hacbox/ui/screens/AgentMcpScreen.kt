@@ -224,10 +224,11 @@ internal fun AgentMcpScreen(
                 PrismGroupedCard {
                     @Composable
                     fun portRow(state: String, value: Int, select: ((Int) -> Unit)? = null) {
+                        val httpsMissing = select != null && status.tailscaleRunning && status.certDomains.isNullOrEmpty()
                         val label = when {
                             !running -> text.idle
                             state == "ready" -> text.ready
-                            state == "waiting" -> text.waiting
+                            state == "waiting" -> if (httpsMissing) text.httpsNeeded else text.waiting
                             else -> text.failed
                         }
                         if (select == null) PrismSettingRow(label, valueText = value.toString(), onClick = {

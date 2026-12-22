@@ -2571,7 +2571,7 @@ pub(super) fn view_routing_profiles_manager_modal(
             s.outbound_proxy
         };
         let sub_str = format!(
-            "{} · {} {}",
+            "{}  {} {}",
             outbound_label,
             rule_count,
             if is_en { "rules" } else { "条规则" }

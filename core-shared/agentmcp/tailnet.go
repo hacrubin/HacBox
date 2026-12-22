@@ -5,7 +5,9 @@ package agentmcp
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -17,9 +19,9 @@ import (
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/protocol/tailscale"
-	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/tailscale/client/local"
 	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnlocal"
 	"github.com/sagernet/tailscale/ipn/ipnstate"
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/tsnet"
@@ -56,10 +58,18 @@ func inspect(ctx context.Context, b *box.Box) (*ipnstate.Status, *local.Client, 
 
 func CheckTailnet(ctx context.Context, b *box.Box, port int) Status {
 	st, _, err := inspect(ctx, b)
-	if err != nil || st.BackendState != "Running" || st.Self == nil || len(st.CertDomains) == 0 {
+	if err != nil || st.BackendState != "Running" {
 		return Status{}
 	}
-	return Status{Domain: st.CertDomains[0], CertDomains: st.CertDomains, FunnelAllowed: httpsPort(port) && ipn.CheckFunnelAccess(uint16(port), st.Self) == nil}
+	if st.Self == nil || len(st.CertDomains) == 0 {
+		return Status{TailscaleRunning: true}
+	}
+	return Status{
+		Domain:           st.CertDomains[0],
+		CertDomains:      st.CertDomains,
+		FunnelAllowed:    httpsPort(port) && ipn.CheckFunnelAccess(uint16(port), st.Self) == nil,
+		TailscaleRunning: true,
+	}
 }
 
 func FunnelAllowed(ctx context.Context, b *box.Box, port int) bool {
@@ -109,28 +119,110 @@ func TailscalePing(ctx context.Context, b *box.Box, peer string) (any, error) {
 	return nil, ErrInvalid
 }
 
-func certificateTLS(b *box.Box, lc *local.Client, domain string) *tls.Config {
-	// LocalClient caches a transport using sync.Once. Construct a fresh client
-	// instead of copying the lock or mutating tsnet's shared Dial function.
-	original := lc.Dial
-	client := &local.Client{OmitAuth: lc.OmitAuth, UseSocketOnly: lc.UseSocketOnly, Socket: lc.Socket, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if addr == "local-tailscaled.sock:80" {
-			if original == nil {
+// certProvider calls LocalBackend.GetCertPEMWithValidity directly instead of
+// /localapi/v0/cert/ (which is excluded on Android by Tailscale's !android
+// build tag) and caches the parsed certificate in memory to avoid repeating
+// PEM parsing or ACME calls on every TLS handshake.
+type certProvider struct {
+	domain  string
+	fetch   func(context.Context, string) (*ipnlocal.TLSCertKeyPair, error)
+	logf    func(int, string)
+	fetchMu sync.Mutex
+	mu      sync.Mutex
+	cert    *tls.Certificate
+	expiry  time.Time
+}
+
+func newCertProvider(srv *tsnet.Server, domain string, logf func(int, string)) *certProvider {
+	return &certProvider{
+		domain: domain,
+		fetch: func(ctx context.Context, d string) (*ipnlocal.TLSCertKeyPair, error) {
+			lb := srv.ExportLocalBackend()
+			if lb == nil {
 				return nil, unavailable
 			}
-			return original(ctx, network, addr)
+			return lb.GetCertPEMWithValidity(ctx, d, 0)
+		},
+		logf: logf,
+	}
+}
+
+func (p *certProvider) cached(now time.Time) *tls.Certificate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cert != nil && now.Add(24*time.Hour).Before(p.expiry) {
+		return p.cert
+	}
+	return nil
+}
+
+func (p *certProvider) get(ctx context.Context) (*tls.Certificate, error) {
+	now := time.Now()
+	if cert := p.cached(now); cert != nil {
+		return cert, nil
+	}
+	p.fetchMu.Lock()
+	defer p.fetchMu.Unlock()
+	if cert := p.cached(time.Now()); cert != nil {
+		return cert, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	pair, err := p.fetch(fetchCtx, p.domain)
+	if err != nil || pair == nil || len(pair.CertPEM) == 0 || len(pair.KeyPEM) == 0 {
+		if p.logf != nil {
+			p.logf(3, fmt.Sprintf("[agentmcp] TLS cert fetch failed: %s", sanitizeLogReason(err)))
 		}
-		if b.Outbound() == nil || b.Outbound().Default() == nil {
-			return nil, unavailable
+		if err != nil {
+			return nil, err
 		}
-		return b.Outbound().Default().DialContext(ctx, network, M.ParseSocksaddr(addr))
-	}}
-	return &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if !strings.EqualFold(hello.ServerName, domain) {
-			return nil, unavailable
+		return nil, unavailable
+	}
+	cert, err := tls.X509KeyPair(pair.CertPEM, pair.KeyPEM)
+	if err != nil {
+		if p.logf != nil {
+			p.logf(3, "[agentmcp] TLS cert keypair parse failed")
 		}
-		return client.GetCertificate(hello)
-	}}
+		return nil, err
+	}
+	expiry := time.Now().Add(time.Hour)
+	if len(cert.Certificate) > 0 {
+		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+			cert.Leaf = leaf
+			expiry = leaf.NotAfter
+		}
+	}
+	p.mu.Lock()
+	p.cert = &cert
+	p.expiry = expiry
+	p.mu.Unlock()
+	if p.logf != nil {
+		p.logf(4, fmt.Sprintf("[agentmcp] TLS cert ready (cached=%v)", pair.Cached))
+	}
+	return &cert, nil
+}
+
+func (p *certProvider) warm(ctx context.Context) {
+	_, _ = p.get(ctx)
+}
+
+func (p *certProvider) tlsConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if !strings.EqualFold(hello.ServerName, p.domain) {
+				if p.logf != nil {
+					p.logf(3, "[agentmcp] rejected TLS handshake: SNI mismatch")
+				}
+				return nil, unavailable
+			}
+			return p.get(hello.Context())
+		},
+	}
 }
 
 func checkPeer(lc *local.Client, suffix string) func(context.Context, string) bool {
@@ -198,6 +290,17 @@ func (m *Manager) watch(parent context.Context, b *box.Box, cfg Config) func() {
 	if ep == nil {
 		return nil
 	}
+	var providerMu sync.Mutex
+	var sharedProvider *certProvider
+	getProvider := func(ctx context.Context, srv *tsnet.Server, domain string) *certProvider {
+		providerMu.Lock()
+		defer providerMu.Unlock()
+		if sharedProvider == nil || sharedProvider.domain != domain {
+			sharedProvider = newCertProvider(srv, domain, m.emitLog)
+			go sharedProvider.warm(ctx)
+		}
+		return sharedProvider
+	}
 	return m.watchStatus(parent, ep.SubscribeTailscaleStatus, func(ctx context.Context, s *adapter.TailscaleEndpointStatus, kind string, port int) (net.Listener, func(context.Context, string) bool, error) {
 		srv := ep.Server()
 		lc, err := srv.LocalClient()
@@ -205,15 +308,25 @@ func (m *Manager) watch(parent context.Context, b *box.Box, cfg Config) func() {
 			return nil, nil, err
 		}
 		addr := ":" + strconv.Itoa(port)
-		conf := certificateTLS(b, lc, s.CertDomains[0])
+		conf := getProvider(ctx, srv, s.CertDomains[0]).tlsConfig()
 		if kind == "funnel" {
 			ln, err := openFunnel(ctx, srv, lc, addr, s.CertDomains[0], conf)
-			return ln, nil, err
+			if err != nil {
+				m.emitLog(3, fmt.Sprintf("[agentmcp] funnel bind port %d failed: %s", port, sanitizeLogReason(err)))
+				return nil, nil, err
+			}
+			if fl, ok := ln.(*funnelListener); ok {
+				fl.logf = m.emitLog
+			}
+			m.emitLog(4, fmt.Sprintf("[agentmcp] funnel listener active on port %d", port))
+			return ln, nil, nil
 		}
 		ln, err := srv.Listen("tcp", addr)
 		if err != nil {
+			m.emitLog(3, fmt.Sprintf("[agentmcp] tailnet bind port %d failed: %s", port, sanitizeLogReason(err)))
 			return nil, nil, err
 		}
+		m.emitLog(4, fmt.Sprintf("[agentmcp] tailnet listener active on port %d", port))
 		return tls.NewListener(ln, conf), checkPeer(lc, s.MagicDNSSuffix), nil
 	}, cfg, func(ctx context.Context) bool { return FunnelAllowed(ctx, b, cfg.FunnelPort) })
 }
@@ -235,8 +348,27 @@ type funnelListener struct {
 	net.Listener
 	client *local.Client
 	hp     ipn.HostPort
+	logf   func(int, string)
 	once   sync.Once
 	err    error
+}
+
+func (l *funnelListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		if l.logf != nil && !errors.Is(err, net.ErrClosed) {
+			l.logf(3, fmt.Sprintf("[agentmcp] funnel accept error: %s", sanitizeLogReason(err)))
+		}
+		return nil, err
+	}
+	if l.logf != nil {
+		isFunnel := false
+		if tc, ok := c.(*tls.Conn); ok {
+			_, isFunnel = tc.NetConn().(*ipn.FunnelConn)
+		}
+		l.logf(4, fmt.Sprintf("[agentmcp] funnel accepted conn (ingress=%v)", isFunnel))
+	}
+	return c, nil
 }
 
 func (l *funnelListener) Close() error {

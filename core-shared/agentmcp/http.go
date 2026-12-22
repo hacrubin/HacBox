@@ -80,7 +80,7 @@ func (ep *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	state := m.auth.Load()
 	if state == nil || r.Context().Err() != nil ||
 		(ep.kind == "local" && !state.cfg.Local) || (ep.kind == "tailnet" && !state.cfg.Tailnet) || (ep.kind == "funnel" && !state.cfg.Funnel) {
-		w.WriteHeader(404)
+		rejectHTTP(w, r, 404)
 		return
 	}
 	path := "/mcp"
@@ -88,16 +88,16 @@ func (ep *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path += "/" + state.keys.FunnelPathSlug
 	}
 	if r.URL.EscapedPath() != path || r.URL.RawQuery != "" || r.URL.ForceQuery {
-		w.WriteHeader(404)
+		rejectHTTP(w, r, 404)
 		return
 	}
 	if _, ok := r.Header["Origin"]; ok {
-		w.WriteHeader(403)
+		rejectHTTP(w, r, 403)
 		return
 	}
 	if r.Method != "POST" {
 		w.Header().Set("Allow", "POST")
-		w.WriteHeader(405)
+		rejectHTTP(w, r, 405)
 		return
 	}
 	auth := len(r.Header.Values("Authorization")) == 1 && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+state.keys.BearerToken)) == 1
@@ -108,36 +108,36 @@ func (ep *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ip = addr.Addr().Unmap()
 		}
 		if !ip.IsValid() || !ep.limit.admit(ip, auth) {
-			w.WriteHeader(429)
+			rejectHTTP(w, r, 429)
 			return
 		}
 	}
 	if !auth {
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		w.WriteHeader(401)
+		rejectHTTP(w, r, 401)
 		return
 	}
 	if ep.kind == "tailnet" && (ep.verify == nil || !ep.verify(r.Context(), r.RemoteAddr)) {
-		w.WriteHeader(403)
+		rejectHTTP(w, r, 403)
 		return
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || len(r.Header.Values("Content-Type")) != 1 || media != "application/json" {
-		w.WriteHeader(415)
+		rejectHTTP(w, r, 415)
 		return
 	}
 	if v := r.Header.Get("MCP-Protocol-Version"); v != "" && !protocol(v) {
-		w.WriteHeader(400)
+		rejectHTTP(w, r, 400)
 		return
 	}
 	if id := r.Header.Get("Mcp-Session-Id"); len(id) > 128 {
-		w.WriteHeader(400)
+		rejectHTTP(w, r, 400)
 		return
 	}
 	m.requests.Add(1)
 	if m.active.Add(1) > 16 {
 		m.active.Add(-1)
-		w.WriteHeader(429)
+		rejectHTTP(w, r, 429)
 		return
 	}
 	defer m.active.Add(-1)
@@ -287,6 +287,16 @@ func (ep *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func protocol(v string) bool { return v == "2025-03-26" || v == "2025-06-18" }
+
+// Drain a small buffered body before early-rejecting so Windows HTTP/1.1
+// clients read the 4xx status cleanly instead of seeing a TCP RST (10054).
+func rejectHTTP(w http.ResponseWriter, r *http.Request, code int) {
+	if r.Body != nil && r.ContentLength > 0 && r.ContentLength <= 8192 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		_, _ = io.CopyN(io.Discard, r.Body, r.ContentLength)
+	}
+	w.WriteHeader(code)
+}
 
 func rpcError(w http.ResponseWriter, id any, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(object{"jsonrpc": "2.0", "id": id, "error": object{"code": code, "message": msg}})

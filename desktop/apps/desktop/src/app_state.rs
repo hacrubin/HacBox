@@ -36,6 +36,7 @@ pub struct LiveStatsHandles {
     pub down_speed: LiveText,
     pub up_speed: LiveText,
     pub active_connections: LiveText,
+    pub log_count: LiveText,
 }
 
 impl Default for LiveStatsHandles {
@@ -50,6 +51,7 @@ impl LiveStatsHandles {
             down_speed: LiveText::new("0 B/s"),
             up_speed: LiveText::new("0 B/s"),
             active_connections: LiveText::new("0"),
+            log_count: LiveText::new("0"),
         }
     }
 
@@ -62,6 +64,13 @@ impl LiveStatsHandles {
         self.down_speed.set_instant(down);
         self.up_speed.set_instant(up);
         self.active_connections.set_instant(conns);
+        if let Some(lc) = stats.log_count {
+            self.log_count.set_instant(lc.to_string());
+        }
+    }
+
+    pub fn set_log_count(&self, count: usize) {
+        self.log_count.set_instant(count.to_string());
     }
 }
 
@@ -808,6 +817,9 @@ pub enum SettingsTextTarget {
     DirectDns,
     UrlTestUrl,
     UrlTestConcurrency,
+    TailscaleHostname,
+    TailscaleControlUrl,
+    TailscaleAuthKey,
 }
 
 #[derive(Debug, Clone)]
@@ -2818,7 +2830,7 @@ impl HacAppState {
     pub fn apply_agent_action(&mut self, action: AgentAction) {
         if self.settings.agent_control.notify_gui_on_write {
             let summary = self.strings().agent_action(&action.method);
-            self.push_toast(ToastTone::Info, format!("Agent · {summary}"));
+            self.push_toast(ToastTone::Info, format!("Agent: {summary}"));
         }
         if matches!(
             self.modal,

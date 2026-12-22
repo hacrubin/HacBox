@@ -230,6 +230,9 @@ impl Operation {
         let obj = data.as_object().ok_or(Error::Args)?;
         if self.required().any(|k| !obj.contains_key(k))
             || (self.command == "node test" && obj.contains_key("group") && obj.contains_key("id"))
+            || (self.command == "route explain"
+                && !obj.contains_key("host")
+                && !obj.contains_key("ip"))
         {
             return Err(Error::Args);
         }
@@ -338,8 +341,7 @@ pub const OPERATIONS: &[Operation] = &[
         .args(&["group"])
         .modifies(),
     Operation::new("route explain", ROUTING, "explain", "agent/route/explain")
-        .flags(&["host"])
-        .optional(&["ip", "port", "protocol", "process"]),
+        .optional(&["host", "ip", "port", "protocol", "process"]),
     Operation::new(
         "routing profile-select",
         ROUTING,

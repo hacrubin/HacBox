@@ -54,7 +54,7 @@ fn format_tailscale_summary(state: &HacAppState, s: &'static UiStrings) -> &'sta
         return s.tailscale_failed;
     }
     let bs = st.backend_state.trim().to_ascii_lowercase();
-    if bs == "running" || (st.running && st.auth_url.as_deref().unwrap_or("").is_empty()) {
+    if bs == "running" {
         s.tailscale_connected
     } else if bs.contains("needslogin") || st.auth_url.as_deref().is_some_and(|u| !u.is_empty()) {
         s.tailscale_needs_login
@@ -213,7 +213,7 @@ fn build_master_rail(
 
     // Group 1: Traffic, Connections, Logs (+ conditional sing-box Dashboard when enabled)
     let conn_val = state.live_stats.active_connections.get();
-    let logs_val = state.logs.entries().len().to_string();
+    let logs_val = state.live_stats.log_count.get();
 
     let mut group1: Vec<(bool, El)> = vec![
         (
@@ -251,8 +251,8 @@ fn build_master_rail(
                 "tools-rail-logs",
                 HacGlyph::Logs,
                 s.nav_logs,
-                Some(logs_val.as_str()),
-                None,
+                Some(logs_val.as_ref()),
+                Some(&state.live_stats.log_count),
                 active == NavPage::Logs,
                 is_split,
                 NavPage::Logs,

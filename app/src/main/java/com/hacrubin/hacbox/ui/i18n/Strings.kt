@@ -19,6 +19,7 @@ data class McpStrings(
     val off: String,
     val ready: String,
     val waiting: String,
+    val httpsNeeded: String,
     val idle: String,
     val failed: String,
     val active: String,
@@ -761,10 +762,11 @@ interface HacBoxStrings {
 
 object StringsZhCn : HacBoxStrings {
     override val mcp = McpStrings(
-        title = "远程 MCP",
+        title = "HTTP / 远程 MCP",
         off = "已关闭",
         ready = "已就绪",
         waiting = "等待 Tailscale 登录及 HTTPS",
+        httpsNeeded = "请在 Tailscale 控制台开启 HTTPS",
         idle = "启动核心后生效",
         failed = "未能应用，请检查端口和权限",
         active = "活跃请求",
@@ -1439,10 +1441,11 @@ object StringsZhCn : HacBoxStrings {
 
 object StringsZhTw : HacBoxStrings {
     override val mcp = McpStrings(
-        title = "遠端 MCP",
+        title = "HTTP / 遠端 MCP",
         off = "已關閉",
         ready = "已就緒",
         waiting = "等待 Tailscale 登入及 HTTPS",
+        httpsNeeded = "請在 Tailscale 主控台開啟 HTTPS",
         idle = "啟動核心後生效",
         failed = "未能套用，請檢查連接埠和權限",
         active = "使用中請求",
@@ -2117,10 +2120,11 @@ object StringsZhTw : HacBoxStrings {
 
 object StringsEn : HacBoxStrings {
     override val mcp = McpStrings(
-        title = "Remote MCP",
+        title = "HTTP / Remote MCP",
         off = "Off",
         ready = "Ready",
         waiting = "Waiting for Tailscale and HTTPS",
+        httpsNeeded = "Enable HTTPS in Tailscale Admin",
         idle = "Starts with the core",
         failed = "Check ports and permissions",
         active = "Active requests",

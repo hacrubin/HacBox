@@ -4,18 +4,27 @@ package agentmcp
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/tailscale/client/local"
 	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnlocal"
 	"github.com/sagernet/tailscale/ipn/ipnstate"
 	"github.com/sagernet/tailscale/tsnet"
 )
@@ -157,5 +166,69 @@ func TestFunnelAdoptsStaleGrant(t *testing.T) {
 		if attempts.Load() != 2 {
 			t.Fatal("cleanup must retry once with fresh config, even after bind failure")
 		}
+	}
+}
+
+func makeSelfSignedPair(t *testing.T, domain string) *ipnlocal.TLSCertKeyPair {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: domain},
+		DNSNames:     []string{domain},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(72 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &ipnlocal.TLSCertKeyPair{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		KeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+		Cached:  true,
+	}
+}
+
+func TestCertProviderCachesAndChecksSNI(t *testing.T) {
+	const domain = "mcp.example.invalid"
+	pair := makeSelfSignedPair(t, domain)
+	var calls atomic.Int32
+	p := &certProvider{
+		domain: domain,
+		fetch: func(_ context.Context, got string) (*ipnlocal.TLSCertKeyPair, error) {
+			if got != domain {
+				return nil, errors.New("unexpected domain")
+			}
+			calls.Add(1)
+			return pair, nil
+		},
+	}
+	cfg := p.tlsConfig()
+	if _, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: "other.example.invalid"}); err == nil {
+		t.Fatal("expected SNI mismatch rejection")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("unexpected fetch on SNI mismatch: %d", calls.Load())
+	}
+	c1, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: domain})
+	if err != nil || c1 == nil {
+		t.Fatalf("first GetCertificate failed: %v", err)
+	}
+	c2, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: "MCP.EXAMPLE.INVALID"})
+	if err != nil || c2 != c1 {
+		t.Fatalf("expected cached cert reuse, err=%v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected single backend fetch, got %d", calls.Load())
 	}
 }

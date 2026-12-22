@@ -716,7 +716,7 @@ mod tests {
             &RegionHeaderSpec {
                 country_code: "JP",
                 title: "Tokyo-01",
-                subtitle: "203.0.113.42 · VLESS",
+                subtitle: "203.0.113.42 / VLESS",
                 connected: true,
                 locale: ResolvedLocale::En,
             },
@@ -1152,7 +1152,7 @@ mod tests {
         let titlebar = prism_title_bar(
             &theme,
             &PrismTitleBarSpec::new(s.nav.label(tr))
-                .subtitle("Tokyo IEPL 01 · 38ms")
+                .subtitle("Tokyo IEPL 01  38ms")
                 .sidebar_hidden(s.sidebar_mode.is_hidden())
                 .show_back(true)
                 .show_window_controls(true),

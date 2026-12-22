@@ -494,6 +494,10 @@ pub struct RemoteMcpStatus {
     pub active_requests: u64,
     pub total_requests: u64,
     pub funnel_allowed: bool,
+    #[serde(default)]
+    pub tailscale_running: bool,
+    #[serde(default)]
+    pub tailscale_https_missing: bool,
 }
 
 impl RemoteMcpStatus {

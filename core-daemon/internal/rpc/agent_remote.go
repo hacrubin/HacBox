@@ -92,7 +92,13 @@ func (r *remoteAccess) read(dir string, claim bool) error {
 	}
 	f := remoteFile{Config: agentmcp.Config{LocalPort: 19890, TailnetPort: 443, FunnelPort: 8443, Permission: "readonly"}}
 	raw, err := agent.ReadLocal(filepath.Join(dir, remoteSecretFile))
-	if !os.IsNotExist(err) && (err != nil || json.Unmarshal(raw, &f) != nil || !f.Secrets.Valid()) {
+	if err != nil && !os.IsNotExist(err) {
+		if errors.Is(err, os.ErrPermission) {
+			return errors.New("remote MCP credentials unreadable (file permission denied)")
+		}
+		return errors.New("invalid remote MCP credentials")
+	}
+	if err == nil && (json.Unmarshal(raw, &f) != nil || !f.Secrets.Valid()) {
 		return errors.New("invalid remote MCP credentials")
 	}
 	r.file = f
@@ -218,6 +224,7 @@ func (s *Server) bindRemoteLocked(next remoteFile) error {
 	}
 	if m == nil {
 		m = agentmcp.New(s.remoteHandler)
+		m.SetLogFunc(s.engine.LogHub().AppendSystem)
 	}
 	ctx, inst := s.engine.AgentRuntime()
 	if err := m.Configure(next.Config, next.Secrets, inst, ctx); err != nil {
@@ -331,20 +338,39 @@ func (s *Server) remoteStatusLocked() map[string]any {
 			st.Funnel = "error"
 		}
 	}
-	if !cfg.Funnel {
+	if !cfg.Funnel && !cfg.Tailnet {
 		ctx, inst := s.engine.AgentRuntime()
 		if inst != nil && s.engine.TailscaleStatus().BackendState == "Running" {
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
-			st.FunnelAllowed = agentmcp.FunnelAllowed(ctx, inst, cfg.FunnelPort)
+			checked := agentmcp.CheckTailnet(ctx, inst, cfg.FunnelPort)
+			st.TailscaleRunning = checked.TailscaleRunning
+			st.CertDomains = checked.CertDomains
+			st.Domain = checked.Domain
+			st.FunnelAllowed = checked.FunnelAllowed
+		}
+	} else if !cfg.Funnel {
+		ctx, inst := s.engine.AgentRuntime()
+		if inst != nil && s.engine.TailscaleStatus().BackendState == "Running" {
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			checked := agentmcp.CheckTailnet(ctx, inst, cfg.FunnelPort)
+			st.TailscaleRunning = checked.TailscaleRunning
+			st.FunnelAllowed = checked.FunnelAllowed
+			if len(st.CertDomains) == 0 {
+				st.CertDomains = checked.CertDomains
+			}
 		}
 	}
+	tailscaleRunning := st.TailscaleRunning || s.engine.TailscaleStatus().BackendState == "Running"
+	tailscaleHttpsMissing := tailscaleRunning && len(st.CertDomains) == 0 && st.Domain == ""
 	return map[string]any{
 		"localEnabled": cfg.Local, "tailnetEnabled": cfg.Tailnet, "funnelEnabled": cfg.Funnel,
 		"localPort": cfg.LocalPort, "tailnetPort": cfg.TailnetPort, "funnelPort": cfg.FunnelPort,
 		"permission": cfg.Permission, "writeLeaseUntilMs": cfg.WriteLeaseUntilMs,
 		"localState": st.Local, "tailnetState": st.Tailnet, "funnelState": st.Funnel,
 		"activeRequests": st.Active, "totalRequests": st.Requests, "funnelAllowed": st.FunnelAllowed,
+		"tailscaleRunning": tailscaleRunning, "tailscaleHttpsMissing": tailscaleHttpsMissing,
 	}
 }
 

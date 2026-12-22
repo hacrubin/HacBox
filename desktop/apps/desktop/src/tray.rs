@@ -261,7 +261,7 @@ pub fn build_tray_menu(snap: &TraySnapshot) -> Vec<TrayItem> {
         _ => s.mode_rule,
     };
     let mode_submenu = TrayItem::submenu(
-        format!("{} · {mode_label}", s.outbound_mode),
+        format!("{}: {mode_label}", s.outbound_mode),
         [
             TrayItem::check("mode:RULE", s.mode_rule, mode_upper == "RULE"),
             TrayItem::check("mode:GLOBAL", s.mode_global, mode_upper == "GLOBAL"),
@@ -291,13 +291,13 @@ pub fn build_tray_menu(snap: &TraySnapshot) -> Vec<TrayItem> {
     let node_submenu = TrayItem::submenu(s.tray_switch_node, node_items);
 
     let sys_proxy_label = match snap.sys_proxy_check {
-        SystemProxyCheck::External => format!("{} · {}", s.system_proxy, s.proxy_external_tag),
-        SystemProxyCheck::Failed => format!("{} · {}", s.system_proxy, s.proxy_failed_tag),
+        SystemProxyCheck::External => format!("{} ({})", s.system_proxy, s.proxy_external_tag),
+        SystemProxyCheck::Failed => format!("{} ({})", s.system_proxy, s.proxy_failed_tag),
         _ => s.system_proxy.to_string(),
     };
 
     let tun_label = if !snap.tun_ready {
-        format!("{} · {}", s.tun_mode, s.tun_need_auth_tag)
+        format!("{} ({})", s.tun_mode, s.tun_need_auth_tag)
     } else {
         s.tun_mode.to_string()
     };
@@ -342,19 +342,19 @@ pub fn build_tray_menu(snap: &TraySnapshot) -> Vec<TrayItem> {
         };
         let bridge_label = match snap.win_bridge_state {
             WinBridgeState::WaitingNetwork => {
-                format!("{} · {}", s.win_bridge_mode, s.win_bridge_waiting_tag)
+                format!("{} ({})", s.win_bridge_mode, s.win_bridge_waiting_tag)
             }
             WinBridgeState::Recovering => {
-                format!("{} · {}", s.win_bridge_mode, s.win_bridge_recovering_tag)
+                format!("{} ({})", s.win_bridge_mode, s.win_bridge_recovering_tag)
             }
             WinBridgeState::Failed => {
-                format!("{} · {}", s.win_bridge_mode, s.win_bridge_failed_tag)
+                format!("{} ({})", s.win_bridge_mode, s.win_bridge_failed_tag)
             }
             _ if bridge_needs_auth => {
-                format!("{} · {}", s.win_bridge_mode, s.tun_need_auth_tag)
+                format!("{} ({})", s.win_bridge_mode, s.tun_need_auth_tag)
             }
             _ if !snap.win_bridge_available => {
-                format!("{} · {}", s.win_bridge_mode, s.win_bridge_missing_tag)
+                format!("{} ({})", s.win_bridge_mode, s.win_bridge_missing_tag)
             }
             _ => s.win_bridge_mode.to_string(),
         };
@@ -680,14 +680,14 @@ mod tests {
         assert!(titles.iter().any(|t| t == "切换节点"));
         assert!(!titles.iter().any(|t| t.contains("VMess-01")));
 
-        // Outbound mode uses localized Chinese ("出站模式 · 规则") instead of raw uppercase "RULE".
-        assert!(titles.iter().any(|t| t == "出站模式 · 规则"));
+        // Outbound mode uses localized Chinese ("出站模式: 规则") instead of raw uppercase "RULE".
+        assert!(titles.iter().any(|t| t == "出站模式: 规则"));
         assert!(!titles.iter().any(|t| t.contains("RULE")));
 
         // Copy proxy command and unauthorized tags stay concise.
         assert!(titles.iter().any(|t| t == "复制代理命令"));
-        assert!(titles.iter().any(|t| t == "透明代理 · 未授权"));
-        assert!(titles.iter().any(|t| t == "TUN 模式 · 未授权"));
+        assert!(titles.iter().any(|t| t == "透明代理 (未授权)"));
+        assert!(titles.iter().any(|t| t == "TUN 模式 (未授权)"));
 
         // Long node names inside submenu are truncated to <= 22 chars with '…' + latency.
         let submenu_items = menu

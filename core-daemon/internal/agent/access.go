@@ -58,7 +58,13 @@ func ReadLocal(path string) ([]byte, error) {
 	if !st.Mode().IsRegular() {
 		return nil, errors.New("expected a regular file")
 	}
-	return os.ReadFile(path)
+	raw, err := os.ReadFile(path)
+	if err != nil && errors.Is(err, os.ErrPermission) {
+		if ensureServiceReadable(path) == nil {
+			return os.ReadFile(path)
+		}
+	}
+	return raw, err
 }
 
 func RemoveOwned(path string, raw []byte) {

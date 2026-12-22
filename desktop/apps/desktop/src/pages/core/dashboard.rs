@@ -160,7 +160,11 @@ fn intake_summary_label(state: &HacAppState, s: &'static UiStrings) -> String {
     }
     if parts.is_empty() {
         let port = effective_mixed_port(state);
-        format!(":{port}")
+        match s.locale {
+            ResolvedLocale::En => format!("Local :{port}"),
+            ResolvedLocale::ZhTw => format!("僅本地 :{port}"),
+            ResolvedLocale::ZhCn => format!("仅本地 :{port}"),
+        }
     } else {
         parts.join(" + ")
     }
@@ -778,7 +782,7 @@ fn build_inline_egress(
                 ("", "") => "--".to_string(),
                 (c, "") => c.to_string(),
                 ("", ci) => ci.to_string(),
-                (c, ci) => format!("{c} · {ci}"),
+                (c, ci) => format!("{c}, {ci}"),
             }
         };
 
@@ -939,7 +943,7 @@ fn build_egress_expanded_drawer(
         ("", "") => "--".to_string(),
         (c, "") => c.to_string(),
         ("", ci) => ci.to_string(),
-        (c, ci) => format!("{c} · {ci}"),
+        (c, ci) => format!("{c}, {ci}"),
     };
     let org_val = if info.org.trim().is_empty() {
         "--"

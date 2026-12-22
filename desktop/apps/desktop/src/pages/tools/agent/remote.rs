@@ -129,14 +129,6 @@ pub(super) fn append_rows(
                 Some(token_buttons),
             ));
         }
-        if !state.settings.agent_control.enabled {
-            inner.push(prism_setting_row(
-                theme,
-                &PrismSettingRowSpec::new("mcp-audit", s.agent_audit).inset(true),
-                None,
-                |st: &mut HacAppState| st.open_agent_audit(),
-            ));
-        }
     }
     rows.push(prism_inset_subcard_rows(theme, inner).key("agent-remote-controls"));
 }
@@ -246,12 +238,22 @@ fn transport_row(
         },
     ));
     let subtitle = if unavailable {
-        s.mcp_wait
+        if r.tailscale_https_missing {
+            s.mcp_https_needed
+        } else {
+            s.mcp_wait
+        }
     } else if enabled {
         match status {
             McpListenerState::Ready => s.agent_ready,
             McpListenerState::Error => s.mcp_error,
-            McpListenerState::Waiting if target != McpTransport::Local => s.mcp_wait,
+            McpListenerState::Waiting if target != McpTransport::Local => {
+                if r.tailscale_https_missing {
+                    s.mcp_https_needed
+                } else {
+                    s.mcp_wait
+                }
+            }
             _ => s.agent_waiting,
         }
     } else {

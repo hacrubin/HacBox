@@ -927,11 +927,11 @@ fn build_bundles_tab(
                 }
 
                 let hints_text = if b.process_hints.len() <= 2 {
-                    b.process_hints.join(" · ")
+                    b.process_hints.join(", ")
                 } else {
                     format!(
                         "{} +{}",
-                        b.process_hints[..2].join(" · "),
+                        b.process_hints[..2].join(", "),
                         b.process_hints.len() - 2
                     )
                 };
@@ -1629,7 +1629,7 @@ fn build_selected_rules_tab(
             let mode_id = entry_id.clone();
             let mode_pat = entry_pattern.clone();
 
-            let mode_select = el().w(122.0).child(prism_select(
+            let mode_select = prism_select(
                 theme,
                 &mode_key,
                 s.manual_mode_label,
@@ -1660,7 +1660,7 @@ fn build_selected_rules_tab(
                 },
                 |st: &mut HacAppState| st.close_popover(),
                 layer,
-            ));
+            );
 
             let toggle_id = entry_id.clone();
             let toggle_pat = entry_pattern.clone();
@@ -1731,7 +1731,7 @@ fn build_selected_rules_tab(
                 .child(
                     row()
                         .center_y()
-                        .gap(8.0)
+                        .gap(10.0)
                         .child(mode_select)
                         .child(prism_switch(
                             theme,

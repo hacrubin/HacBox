@@ -16,14 +16,15 @@ import (
 )
 
 type Status struct {
-	Local         string   `json:"local"`
-	Tailnet       string   `json:"tailnet"`
-	Funnel        string   `json:"funnel"`
-	Domain        string   `json:"domain"`
-	Active        int64    `json:"active"`
-	Requests      int64    `json:"requests"`
-	CertDomains   []string `json:"certDomains"`
-	FunnelAllowed bool     `json:"funnelAllowed"`
+	Local            string   `json:"local"`
+	Tailnet          string   `json:"tailnet"`
+	Funnel           string   `json:"funnel"`
+	Domain           string   `json:"domain"`
+	Active           int64    `json:"active"`
+	Requests         int64    `json:"requests"`
+	CertDomains      []string `json:"certDomains"`
+	FunnelAllowed    bool     `json:"funnelAllowed"`
+	TailscaleRunning bool     `json:"tailscaleRunning,omitempty"`
 }
 
 type authorization struct {
@@ -35,6 +36,7 @@ type authorization struct {
 type Manager struct {
 	mu               sync.Mutex
 	handler          func(*Call) (any, error)
+	logf             atomic.Pointer[func(int, string)]
 	auth             atomic.Pointer[authorization]
 	epoch            uint64
 	recent           atomic.Pointer[Ring]
@@ -47,6 +49,20 @@ type Manager struct {
 }
 
 func New(handler func(*Call) (any, error)) *Manager { return &Manager{handler: handler} }
+
+func (m *Manager) SetLogFunc(fn func(level int, message string)) {
+	if fn == nil {
+		m.logf.Store(nil)
+		return
+	}
+	m.logf.Store(&fn)
+}
+
+func (m *Manager) emitLog(level int, msg string) {
+	if p := m.logf.Load(); p != nil && *p != nil {
+		(*p)(level, msg)
+	}
+}
 
 func (m *Manager) Status() Status {
 	m.statusMu.Lock()
@@ -124,7 +140,7 @@ func (m *Manager) Configure(cfg Config, keys Secrets, instance *box.Box, parents
 	}
 	if change {
 		m.status.Tailnet, m.status.Funnel = "off", "off"
-		m.status.Domain, m.status.CertDomains, m.status.FunnelAllowed = "", nil, false
+		m.status.Domain, m.status.CertDomains, m.status.FunnelAllowed, m.status.TailscaleRunning = "", nil, false, false
 		if cfg.Tailnet {
 			m.status.Tailnet = "waiting"
 		}
@@ -161,13 +177,16 @@ func (m *Manager) serve(ctx context.Context, ln net.Listener, kind string, verif
 	if kind == "funnel" {
 		ep.limit = &limiter{sources: make(map[netip.Addr]bucket)}
 	}
-	// Silence net/http's default request panic and TLS handshake logging.
+	errLogger := log.New(io.Discard, "", 0)
+	if m.logf.Load() != nil {
+		errLogger = log.New(&redactedLogWriter{kind: kind, emit: m.emitLog}, "", 0)
+	}
 	srv := &http.Server{
 		Handler:           ep,
-		ErrorLog:          log.New(io.Discard, "", 0),
+		ErrorLog:          errLogger,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       20 * time.Second,
+		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      2 * time.Minute,
 		IdleTimeout:       45 * time.Second,
 		MaxHeaderBytes:    16 << 10,

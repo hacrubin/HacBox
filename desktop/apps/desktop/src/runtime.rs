@@ -1044,6 +1044,9 @@ impl RuntimeController {
                         if self.publish_if_current(snap, false) && should_auto_connect {
                             let _ = self.bus.send(AppCommand::Connect);
                         }
+                        if let Ok(logs) = self.core.logs_recent() {
+                            self.live_stats.set_log_count(logs.len());
+                        }
                     }
                     Err(err) => {
                         let msg = format!("state/get failed: {err}");
@@ -1251,10 +1254,12 @@ impl RuntimeController {
                 }
             }
             CoreEvent::Log(entry) | CoreEvent::StderrLog(entry) => {
+                let live_stats = self.live_stats.clone();
                 self.app_handle.update(move |st, _| {
                     // Always append to live buffer; when paused, UI reads `frozen_logs`
                     // so resuming immediately catches up with zero dropped lines.
                     st.logs.push(entry);
+                    live_stats.set_log_count(st.logs.entries().len());
                 });
             }
             CoreEvent::UrlTestResult(payload) => self.test_batcher.push(&payload),
@@ -2405,6 +2410,8 @@ impl RuntimeController {
             }
             AppCommand::RefreshRecentLogs => match self.core.logs_recent() {
                 Ok(logs) => {
+                    let count = logs.len();
+                    self.live_stats.set_log_count(count);
                     self.app_handle.update(move |st, _| {
                         st.logs.replace_all(logs);
                     });
@@ -2415,6 +2422,7 @@ impl RuntimeController {
                 if let Err(e) = self.core.logs_clear() {
                     self.toast(ToastTone::Error, e.to_string());
                 } else {
+                    self.live_stats.set_log_count(0);
                     self.app_handle.update(|st, _| st.logs.clear());
                 }
             }

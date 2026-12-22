@@ -10,16 +10,18 @@ use hacbox_core_client::{CoreState, RemoteModuleInfo, TailscaleConfig, Tailscale
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismSelectOption,
-    PrismSettingRowSpec, ResolvedLocale, SegmentOption, StatusTone, TextFieldSpec, UiStrings,
-    format_timestamp_datetime, hac_icon, hairline_divider_inset, labeled_password_input,
-    labeled_text_input, prism_card, prism_embedded_header, prism_group_label, prism_grouped_card,
-    prism_pill_button, prism_segmented_control, prism_select, prism_setting_row,
-    prism_setting_row_static, prism_sticky_page_for, prism_switch, prism_switch_row, prism_toolbar,
-    prism_top_icon_button, pulsing_status_dot, status_badge, status_dot, tiny_tag_pill,
+    PrismSettingRowSpec, ResolvedLocale, SegmentOption, UiStrings, format_timestamp_datetime,
+    hac_icon, hairline_divider_inset, prism_card, prism_embedded_header, prism_group_label,
+    prism_grouped_card, prism_pill_button, prism_segmented_control, prism_select,
+    prism_setting_row, prism_setting_row_static, prism_sticky_page_for, prism_switch,
+    prism_switch_row, prism_top_icon_button, pulsing_status_dot, status_dot, tiny_tag_pill,
 };
 use rune::{Cx, El, Tx, col, el, row, text};
 
-use crate::app_state::{ALL_SYNC_MODULES, CloudSyncEditorKind, ConfirmDialogState, HacAppState};
+use crate::app_state::{
+    ALL_SYNC_MODULES, CloudSyncEditorKind, ConfirmDialogState, HacAppState,
+    SettingsTextEditorDraft, SettingsTextTarget,
+};
 use crate::commands::AppCommand;
 use crate::pages::tool_pages::show_embedded_detail_header;
 
@@ -51,7 +53,7 @@ fn classify_tailscale_phase(state: &HacAppState) -> TailscalePhase {
         return TailscalePhase::Failed;
     }
     let bs = st.backend_state.trim().to_ascii_lowercase();
-    if bs == "running" || (st.running && st.auth_url.as_deref().unwrap_or("").is_empty()) {
+    if bs == "running" {
         TailscalePhase::Connected
     } else if bs.contains("needslogin") || st.auth_url.as_deref().is_some_and(|u| !u.is_empty()) {
         TailscalePhase::NeedsLogin
@@ -62,9 +64,60 @@ fn classify_tailscale_phase(state: &HacAppState) -> TailscalePhase {
     }
 }
 
-fn is_valid_control_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed.is_empty() || trimmed.starts_with("https://") || trimmed.starts_with("http://")
+pub(crate) fn default_machine_hostname(state: &HacAppState) -> String {
+    if let Some(name) = state
+        .tailscale_status
+        .self_peer
+        .as_ref()
+        .map(|p| p.host_name.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "hacbox".to_string()
+}
+
+fn compact_control_url_label(raw: Option<&str>, official_label: &str) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return official_label.to_string();
+    }
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if stripped.eq_ignore_ascii_case("controlplane.tailscale.com") {
+        return official_label.to_string();
+    }
+    stripped.to_string()
+}
+
+fn save_tailscale_patch(st: &mut HacAppState, edit: impl FnOnce(&mut TailscaleConfig)) {
+    let mut cfg = st.settings.tailscale.clone().unwrap_or_default();
+    edit(&mut cfg);
+    let reload = cfg.enabled;
+    st.settings.tailscale = Some(cfg);
+    st.dispatch(AppCommand::SaveSettings {
+        settings: Box::new(st.settings.clone()),
+        fields: vec!["tailscale".into()],
+        reload_if_running: reload,
+    });
 }
 
 fn build_peer_group_card(
@@ -85,11 +138,8 @@ fn build_peer_group_card(
             .first()
             .map(String::as_str)
             .unwrap_or("--");
-        let subtitle = match peer.os.as_deref().filter(|o| !o.trim().is_empty()) {
-            Some(os) => format!("{primary_ip} · {os}"),
-            None => primary_ip.to_string(),
-        };
-        let dot_color = if online { t.green } else { t.text_faint };
+        let os_label = peer.os.as_deref().map(str::trim).filter(|o| !o.is_empty());
+        let dot_color = if online { t.primary } else { t.text_faint };
         let stable_id = peer.stable_id.clone();
 
         let mut trailing = row().center_y().gap(6.0);
@@ -99,6 +149,21 @@ fn build_peer_group_card(
             trailing = trailing.child(tiny_tag_pill(theme, s.ts_optional_exit, None));
         }
         trailing = trailing.child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
+
+        let mut meta_row = row().center_y().gap(8.0).child(
+            text(primary_ip.to_owned())
+                .font(theme.ty.mono_sm)
+                .color(t.text_muted)
+                .truncate(),
+        );
+        if let Some(os) = os_label {
+            meta_row = meta_row.child(
+                text(os.to_owned())
+                    .font(theme.ty.caption)
+                    .color(t.text_faint)
+                    .single_line(),
+            );
+        }
 
         let peer_row = row()
             .key(format!("{key_prefix}-{idx}"))
@@ -137,12 +202,7 @@ fn build_peer_group_card(
                                     .color(t.text)
                                     .truncate(),
                             )
-                            .child(
-                                text(subtitle)
-                                    .font(theme.ty.mono_sm)
-                                    .color(t.text_muted)
-                                    .truncate(),
-                            ),
+                            .child(meta_row),
                     ),
             )
             .child(trailing);
@@ -443,7 +503,11 @@ pub fn view_tailscale(
                 ts.peers.iter().filter(|p| p.online).collect();
             let offline_peers: Vec<&TailscalePeerStatus> =
                 ts.peers.iter().filter(|p| !p.online).collect();
-            let online_badge = format!("{} {}", online_peers.len(), s.ts_status_online);
+            let hero_status_label = if online_peers.is_empty() {
+                s.tailscale_connected.to_string()
+            } else {
+                format!("{} {}", online_peers.len(), s.ts_status_online)
+            };
 
             let net_title = ts
                 .network_name
@@ -490,7 +554,7 @@ pub fn view_tailscale(
                                             row()
                                                 .center_y()
                                                 .gap(7.0)
-                                                .child(pulsing_status_dot(t.green, true))
+                                                .child(pulsing_status_dot(t.primary, true))
                                                 .child(
                                                     text(net_title.to_owned())
                                                         .font(theme.ty.card_title)
@@ -506,7 +570,12 @@ pub fn view_tailscale(
                                         ),
                                 ),
                         )
-                        .child(status_badge(theme, online_badge, StatusTone::Success)),
+                        .child(
+                            text(hero_status_label)
+                                .font(theme.ty.caption_medium)
+                                .color(t.primary)
+                                .single_line(),
+                        ),
                 ],
             );
 
@@ -651,9 +720,38 @@ pub fn view_tailscale(
             stack
         }
     } else {
-        // Settings Tab (3 calm Prism groups + URL validation + dirty/save + conditional logout)
+        // Settings Tab (Android-aligned calm grouped rows + modal field editors + instant switches)
         let ts_cfg = state.settings.tailscale.clone().unwrap_or_default();
-        let ctrl_url_valid = is_valid_control_url(&state.tools.ts_control_url_edit.text);
+        let is_proxy_detour = ts_cfg
+            .detour_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("PROXY"));
+        let ephemeral = ts_cfg.ephemeral.unwrap_or(false);
+        let accept_routes = ts_cfg.accept_routes.unwrap_or(false);
+        let exit_lan = ts_cfg.exit_node_allow_lan_access.unwrap_or(false);
+        let machine_host = default_machine_hostname(state);
+        let host_display = ts_cfg
+            .hostname
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| machine_host.clone());
+        let host_edit_val = ts_cfg.hostname.clone().unwrap_or_default();
+        let host_placeholder = machine_host.clone();
+        let ctrl_display =
+            compact_control_url_label(ts_cfg.control_url.as_deref(), s.tailscale_official_server);
+        let ctrl_edit_val = ts_cfg.control_url.clone().unwrap_or_default();
+        let key_set = ts_cfg
+            .auth_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        let key_display = if key_set {
+            "••••••••"
+        } else {
+            s.tailscale_not_set
+        };
+        let key_edit_val = ts_cfg.auth_key.clone().unwrap_or_default();
 
         // Group 1: Enable Tailscale + Control-plane Detour Mode
         let core_card = prism_grouped_card(
@@ -692,11 +790,16 @@ pub fn view_tailscale(
                             SegmentOption::new(s.tailscale_detour_direct),
                             SegmentOption::new(s.tailscale_detour_proxy),
                         ],
-                        usize::from(state.tools.ts_detour_proxy),
+                        usize::from(is_proxy_detour),
                         false,
                         |st: &mut HacAppState, idx| {
-                            st.tools.ts_detour_proxy = idx == 1;
-                            st.tools.ts_dirty = true;
+                            save_tailscale_patch(st, |cfg| {
+                                cfg.detour_mode = Some(if idx == 1 {
+                                    "PROXY".to_string()
+                                } else {
+                                    "DIRECT".to_string()
+                                });
+                            });
                         },
                     )),
                 ),
@@ -721,7 +824,7 @@ pub fn view_tailscale(
             );
         }
 
-        // Group 2: This Device (Hostname + Ephemeral + Accept Routes + Exit Node LAN)
+        // Group 2: This Device (Device Name modal row + Ephemeral switch)
         let device_section = col()
             .w_full()
             .child(prism_group_label(theme, s.ts_this_device))
@@ -729,195 +832,165 @@ pub fn view_tailscale(
                 theme,
                 false,
                 vec![
-                    el().w_full().px(16.0).py(14.0).child(labeled_text_input(
+                    prism_setting_row(
                         theme,
-                        &TextFieldSpec::new("ts-hostname-input", s.tailscale_hostname_label)
-                            .placeholder("hacbox-desktop")
-                            .mono(),
-                        &state.tools.ts_hostname_edit,
-                        |st: &mut HacAppState| {
-                            st.tools.ts_dirty = true;
-                            &mut st.tools.ts_hostname_edit
+                        &PrismSettingRowSpec::new("ts-hostname-row", s.tailscale_hostname_label)
+                            .value_text(&host_display)
+                            .show_chevron(false),
+                        None,
+                        move |st: &mut HacAppState| {
+                            st.open_settings_text_editor(SettingsTextEditorDraft {
+                                target: SettingsTextTarget::TailscaleHostname,
+                                title: s.tailscale_hostname_label.to_string(),
+                                value: host_edit_val.clone(),
+                                placeholder: host_placeholder.clone(),
+                                mono: true,
+                                error: None,
+                            });
                         },
-                    )),
-                    hairline_divider_inset(theme, 16.0, 16.0),
+                    ),
+                    hairline_divider_inset(theme, 18.0, 18.0),
                     prism_switch_row(
                         theme,
                         "ts-ephemeral-toggle",
-                        Some(HacGlyph::Bolt),
+                        None,
                         s.tailscale_ephemeral_label,
                         None,
-                        state.tools.ts_ephemeral,
+                        ephemeral,
                         false,
                         |st: &mut HacAppState| {
-                            st.tools.ts_ephemeral = !st.tools.ts_ephemeral;
-                            st.tools.ts_dirty = true;
-                        },
-                    ),
-                    hairline_divider_inset(theme, 52.0, 18.0),
-                    prism_switch_row(
-                        theme,
-                        "ts-accept-routes",
-                        Some(HacGlyph::Route),
-                        s.tailscale_accept_routes_label,
-                        None,
-                        state.tools.ts_accept_routes,
-                        false,
-                        |st: &mut HacAppState| {
-                            st.tools.ts_accept_routes = !st.tools.ts_accept_routes;
-                            st.tools.ts_dirty = true;
-                        },
-                    ),
-                    hairline_divider_inset(theme, 52.0, 18.0),
-                    prism_switch_row(
-                        theme,
-                        "ts-exit-lan",
-                        Some(HacGlyph::LocalProxy),
-                        s.tailscale_exit_lan_label,
-                        None,
-                        state.tools.ts_exit_lan,
-                        false,
-                        |st: &mut HacAppState| {
-                            st.tools.ts_exit_lan = !st.tools.ts_exit_lan;
-                            st.tools.ts_dirty = true;
+                            save_tailscale_patch(st, |cfg| {
+                                cfg.ephemeral = Some(!cfg.ephemeral.unwrap_or(false));
+                            });
                         },
                     ),
                 ],
             ));
 
-        // Group 3: Control Server & Pre-Auth Key
-        let ctrl_url_err = (!ctrl_url_valid).then_some(if is_en {
-            "Control URL must start with http:// or https://"
-        } else if is_tw {
-            "控制伺服器位址必須以 http:// 或 https:// 開頭"
-        } else {
-            "控制服务器地址必须以 http:// 或 https:// 开头"
-        });
-        let control_card = prism_card(
-            theme,
-            vec![
-                labeled_text_input(
-                    theme,
-                    &TextFieldSpec::new("ts-control-url-input", s.tailscale_control_url_label)
-                        .placeholder("https://controlplane.tailscale.com")
-                        .error(ctrl_url_err)
-                        .mono(),
-                    &state.tools.ts_control_url_edit,
-                    |st: &mut HacAppState| {
-                        st.tools.ts_dirty = true;
-                        &mut st.tools.ts_control_url_edit
-                    },
-                ),
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_end()
-                    .child(
-                        el().grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .child(labeled_password_input(
-                                theme,
-                                &TextFieldSpec::new(
-                                    "ts-auth-key-input",
-                                    s.tailscale_auth_key_label,
-                                )
-                                .placeholder("tskey-auth-...")
-                                .mono(),
-                                &state.tools.ts_auth_key_edit,
-                                state.tools.ts_auth_key_revealed,
-                                |st: &mut HacAppState| {
-                                    st.tools.ts_dirty = true;
-                                    &mut st.tools.ts_auth_key_edit
-                                },
-                            )),
-                    )
-                    .child(el().h(40.0).center_y().child(prism_top_icon_button(
+        // Group 3: Routing (Accept Subnet Routes + Allow LAN with Exit Node)
+        let route_section = col()
+            .w_full()
+            .child(prism_group_label(theme, s.tailscale_route_section))
+            .child(prism_grouped_card(
+                theme,
+                false,
+                vec![
+                    prism_switch_row(
                         theme,
-                        "ts-auth-key-reveal",
-                        if state.tools.ts_auth_key_revealed {
-                            HacGlyph::EyeOff
-                        } else {
-                            HacGlyph::Eye
-                        },
-                        s.tailscale_auth_key_label,
-                        state.tools.ts_auth_key_revealed,
+                        "ts-accept-routes",
+                        None,
+                        s.tailscale_accept_routes_label,
+                        None,
+                        accept_routes,
                         false,
                         |st: &mut HacAppState| {
-                            st.tools.ts_auth_key_revealed = !st.tools.ts_auth_key_revealed;
+                            save_tailscale_patch(st, |cfg| {
+                                cfg.accept_routes = Some(!cfg.accept_routes.unwrap_or(false));
+                            });
                         },
-                    ))),
-            ],
-        );
+                    ),
+                    hairline_divider_inset(theme, 18.0, 18.0),
+                    prism_switch_row(
+                        theme,
+                        "ts-exit-lan",
+                        None,
+                        s.tailscale_exit_lan_label,
+                        None,
+                        exit_lan,
+                        false,
+                        |st: &mut HacAppState| {
+                            save_tailscale_patch(st, |cfg| {
+                                cfg.exit_node_allow_lan_access =
+                                    Some(!cfg.exit_node_allow_lan_access.unwrap_or(false));
+                            });
+                        },
+                    ),
+                ],
+            ));
 
-        let left_footer = if phase == TailscalePhase::Connected {
-            vec![prism_pill_button(
+        // Group 4: Sign-in (Control Server modal row + Auth Key modal row)
+        let login_section = col()
+            .w_full()
+            .child(prism_group_label(theme, s.tailscale_login_section))
+            .child(prism_grouped_card(
                 theme,
-                "ts-logout-btn",
-                s.tailscale_sign_out_btn,
-                Some(HacGlyph::Logout),
-                PrismButtonVariant::Danger,
-                PrismButtonSize::Md,
                 false,
-                move |st: &mut HacAppState| {
-                    st.open_confirm(ConfirmDialogState {
-                        title: s.tailscale_sign_out_btn.to_string(),
-                        description: s.tailscale_title.to_string(),
-                        confirm_label: s.confirm.to_string(),
-                        destructive: true,
-                        on_confirm: AppCommand::TailscaleLogout,
-                    });
-                },
-            )]
-        } else {
-            vec![]
-        };
+                vec![
+                    prism_setting_row(
+                        theme,
+                        &PrismSettingRowSpec::new(
+                            "ts-control-url-row",
+                            s.tailscale_control_url_label,
+                        )
+                        .value_text(&ctrl_display)
+                        .show_chevron(false),
+                        None,
+                        move |st: &mut HacAppState| {
+                            st.open_settings_text_editor(SettingsTextEditorDraft {
+                                target: SettingsTextTarget::TailscaleControlUrl,
+                                title: s.tailscale_control_url_label.to_string(),
+                                value: ctrl_edit_val.clone(),
+                                placeholder: "https://controlplane.tailscale.com".to_string(),
+                                mono: true,
+                                error: None,
+                            });
+                        },
+                    ),
+                    hairline_divider_inset(theme, 18.0, 18.0),
+                    prism_setting_row(
+                        theme,
+                        &PrismSettingRowSpec::new("ts-auth-key-row", s.tailscale_auth_key_label)
+                            .value_text(key_display)
+                            .show_chevron(false),
+                        None,
+                        move |st: &mut HacAppState| {
+                            st.tools.ts_auth_key_revealed = false;
+                            st.open_settings_text_editor(SettingsTextEditorDraft {
+                                target: SettingsTextTarget::TailscaleAuthKey,
+                                title: s.tailscale_auth_key_label.to_string(),
+                                value: key_edit_val.clone(),
+                                placeholder: "tskey-auth-...".to_string(),
+                                mono: true,
+                                error: None,
+                            });
+                        },
+                    ),
+                ],
+            ));
 
-        let save_btn = prism_pill_button(
-            theme,
-            "ts-save-settings-btn",
-            s.tailscale_save_settings,
-            Some(HacGlyph::Check),
-            PrismButtonVariant::Primary,
-            PrismButtonSize::Md,
-            !ctrl_url_valid,
-            |st: &mut HacAppState| {
-                let mut cfg = st.settings.tailscale.clone().unwrap_or(TailscaleConfig {
-                    enabled: true,
-                    ..Default::default()
-                });
-                let host = st.tools.ts_hostname_edit.text.trim();
-                cfg.hostname = (!host.is_empty()).then(|| host.to_string());
-                let ctrl = st.tools.ts_control_url_edit.text.trim();
-                cfg.control_url = (!ctrl.is_empty()).then(|| ctrl.to_string());
-                let key = st.tools.ts_auth_key_edit.text.trim();
-                cfg.auth_key = (!key.is_empty()).then(|| key.to_string());
-                cfg.ephemeral = Some(st.tools.ts_ephemeral);
-                cfg.accept_routes = Some(st.tools.ts_accept_routes);
-                cfg.exit_node_allow_lan_access = Some(st.tools.ts_exit_lan);
-                cfg.detour_mode = Some(if st.tools.ts_detour_proxy {
-                    "PROXY".to_string()
-                } else {
-                    "DIRECT".to_string()
-                });
-                let reload = cfg.enabled;
-                st.settings.tailscale = Some(cfg);
-                st.tools.ts_dirty = false;
-                st.dispatch(AppCommand::SaveSettings {
-                    settings: Box::new(st.settings.clone()),
-                    fields: vec!["tailscale".into()],
-                    reload_if_running: reload,
-                });
-            },
-        );
-
-        col()
+        let mut settings_stack = col()
             .w_full()
             .gap(16.0)
             .child(core_section)
             .child(device_section)
-            .child(control_card)
-            .child(prism_toolbar(left_footer, vec![save_btn]))
+            .child(route_section)
+            .child(login_section);
+
+        if phase == TailscalePhase::Connected {
+            settings_stack = settings_stack.child(prism_grouped_card(
+                theme,
+                false,
+                vec![prism_setting_row(
+                    theme,
+                    &PrismSettingRowSpec::new("ts-logout-btn", s.tailscale_sign_out_btn)
+                        .glyph(HacGlyph::Logout)
+                        .destructive(true)
+                        .show_chevron(false),
+                    None,
+                    move |st: &mut HacAppState| {
+                        st.open_confirm(ConfirmDialogState {
+                            title: s.tailscale_sign_out_btn.to_string(),
+                            description: s.tailscale_title.to_string(),
+                            confirm_label: s.confirm.to_string(),
+                            destructive: true,
+                            on_confirm: AppCommand::TailscaleLogout,
+                        });
+                    },
+                )],
+            ));
+        }
+
+        settings_stack
     };
 
     let hdr = row()
@@ -998,16 +1071,12 @@ pub(crate) fn build_sync_module_status_pill(
         return Some(tiny_tag_pill(theme, s.sync_badge_absent, None));
     }
     if !info.compatible {
-        return Some(tiny_tag_pill(
-            theme,
-            s.sync_badge_incompatible,
-            Some(t.amber),
-        ));
+        return Some(tiny_tag_pill(theme, s.sync_badge_incompatible, None));
     }
     if info.changed {
         let label = if info.item_count > 0 || info.local_count > 0 {
             format!(
-                "{} · {}/{}",
+                "{} {}/{}",
                 s.sync_badge_changed, info.local_count, info.item_count
             )
         } else {
@@ -1016,11 +1085,11 @@ pub(crate) fn build_sync_module_status_pill(
         return Some(tiny_tag_pill(theme, label, Some(t.primary)));
     }
     let label = if info.item_count > 0 {
-        format!("{} · {}", s.sync_badge_synced, info.item_count)
+        format!("{} {}", s.sync_badge_synced, info.item_count)
     } else {
         s.sync_badge_synced.to_string()
     };
-    Some(tiny_tag_pill(theme, label, Some(t.green)))
+    Some(tiny_tag_pill(theme, label, None))
 }
 
 pub fn view_cloud_sync(
@@ -1221,7 +1290,7 @@ pub fn view_cloud_sync(
         if state.settings.sync_last_device.trim().is_empty() {
             ts_str
         } else {
-            format!("{ts_str} · {}", state.settings.sync_last_device.trim())
+            format!("{ts_str} ({})", state.settings.sync_last_device.trim())
         }
     } else {
         s.cloud_sync_never.to_string()

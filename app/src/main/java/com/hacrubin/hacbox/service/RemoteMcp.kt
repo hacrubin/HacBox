@@ -28,6 +28,7 @@ internal data class AgentStatus(
     val requests: Long = 0,
     val funnelAllowed: Boolean = false,
     val certDomains: List<String>? = null,
+    val tailscaleRunning: Boolean = false,
 )
 
 internal object RemoteMcp {

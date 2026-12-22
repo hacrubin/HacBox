@@ -1987,7 +1987,7 @@ pub fn view_updates(
                             .gap(2.0)
                             .child(text("sing-box").font(theme.ty.card_title).color(t.text))
                             .child(
-                                text(format!("v{sb_ver} · {target_key}"))
+                                text(format!("v{sb_ver}  {target_key}"))
                                     .font(theme.ty.mono_sm)
                                     .color(t.text_muted),
                             ),
@@ -2100,7 +2100,7 @@ pub fn view_updates(
                 .update_asset
                 .as_ref()
                 .filter(|a| a.size > 0)
-                .map(|a| format!(" · {}", format_bytes(a.size)))
+                .map(|a| format!(" ({})", format_bytes(a.size)))
                 .unwrap_or_default();
             format!(
                 "v{} → v{}{}",
@@ -2108,13 +2108,13 @@ pub fn view_updates(
             )
         } else if upd.checked_at_ms > 0 {
             format!(
-                "v{} · {}",
+                "v{}  {}",
                 state.app_version,
                 format_timestamp_datetime(upd.checked_at_ms)
             )
         } else {
             format!(
-                "v{} · {}",
+                "v{}  {}",
                 state.app_version,
                 DesktopTarget::current().feed_key()
             )
@@ -2206,7 +2206,7 @@ pub fn view_updates(
             let right_meta = if route_str.is_empty() {
                 format_speed(upd.speed_bytes_per_sec)
             } else {
-                format!("{route_str} · {}", format_speed(upd.speed_bytes_per_sec))
+                format!("{route_str}  {}", format_speed(upd.speed_bytes_per_sec))
             };
             let mut transfer_col = col()
                 .w_full()
