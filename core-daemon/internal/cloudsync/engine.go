@@ -345,6 +345,30 @@ func (routingModule) buildData(local SyncState) routingData {
 	}
 }
 
+func normalizeRoutingForHash(in routingData) routingData {
+	out := in
+	if len(out.RoutingProfiles) == 0 {
+		out.RoutingProfiles = []model.RoutingProfile{{
+			ID:              model.DefaultRoutingProfileID,
+			Name:            "Default",
+			DefaultOutbound: "proxy",
+			OrderIndex:      0,
+		}}
+	} else {
+		rps := append([]model.RoutingProfile(nil), out.RoutingProfiles...)
+		for i := range rps {
+			if rps[i].ID == model.DefaultRoutingProfileID {
+				rps[i].Name = "Default"
+			}
+		}
+		out.RoutingProfiles = rps
+	}
+	if strings.TrimSpace(out.ActiveRoutingProfileID) == "" {
+		out.ActiveRoutingProfileID = model.DefaultRoutingProfileID
+	}
+	return out
+}
+
 func (m routingModule) Export(local SyncState, platform string, _ *ModuleEnvelope) (ModuleEnvelope, error) {
 	data := m.buildData(local)
 	raw, err := json.Marshal(data)
@@ -357,7 +381,7 @@ func (m routingModule) Export(local SyncState, platform string, _ *ModuleEnvelop
 		UpdatedAtMs: model.NowMs(),
 		DeviceName:  DeviceName(),
 		Platform:    platform,
-		Hash:        canonicalHash(data),
+		Hash:        canonicalHash(normalizeRoutingForHash(data)),
 		ItemCount:   len(data.Rules),
 		Data:        raw,
 	}, nil
@@ -396,7 +420,7 @@ func (routingModule) RemoteCount(env ModuleEnvelope, _ string) int {
 	return 0
 }
 func (m routingModule) LocalHash(local SyncState, _ string) string {
-	return canonicalHash(m.buildData(local))
+	return canonicalHash(normalizeRoutingForHash(m.buildData(local)))
 }
 
 // ---------------------------------------------------------------------------
@@ -503,6 +527,7 @@ type proxyNetworkData struct {
 	UrlTestUrl           string `json:"urlTestUrl"`
 	UrlTestConcurrency   int    `json:"urlTestConcurrency"`
 	OverrideJson         string `json:"overrideJson,omitempty"`
+	LegacyV1             bool   `json:"legacyV1,omitempty"`
 }
 
 type proxyNetworkModule struct{}
@@ -602,7 +627,9 @@ func (proxyNetworkModule) Apply(local *SyncState, env ModuleEnvelope, _ string) 
 	if data.UrlTestConcurrency > 0 {
 		dst.UrlTestConcurrency = data.UrlTestConcurrency
 	}
-	dst.OverrideJson = data.OverrideJson
+	if !data.LegacyV1 || data.OverrideJson != "" {
+		dst.OverrideJson = data.OverrideJson
+	}
 	return true, nil
 }
 
@@ -957,7 +984,7 @@ func (e *Engine) NormalizePayload(p *SyncPayload) map[string]ModuleEnvelope {
 			out[ModuleSubscriptions] = synthMeta(subscriptionsModule{}, raw, len(d.Profiles), normalizeSubscriptionsForHash(d.Groups, d.Profiles))
 		}
 	}
-	if _, ok := out[ModulePolicyGroups]; !ok {
+	if _, ok := out[ModulePolicyGroups]; !ok && (p.EngineVersion >= EngineVersion || len(p.PolicyGroups) > 0 || p.SharedSettings.PolicyGroupsEnabled) {
 		d := policyGroupsData{
 			PolicyGroups:        p.PolicyGroups,
 			PolicyGroupsEnabled: p.SharedSettings.PolicyGroupsEnabled,
@@ -975,7 +1002,7 @@ func (e *Engine) NormalizePayload(p *SyncPayload) map[string]ModuleEnvelope {
 			RuleSetSource:          p.SharedSettings.RuleSetSource,
 		}
 		if raw, err := json.Marshal(d); err == nil {
-			out[ModuleRouting] = synthMeta(routingModule{}, raw, len(d.Rules), d)
+			out[ModuleRouting] = synthMeta(routingModule{}, raw, len(d.Rules), normalizeRoutingForHash(d))
 		}
 	}
 	if _, ok := out[ModuleCustomRuleSets]; !ok && len(p.CustomRuleSets) > 0 {
@@ -1007,9 +1034,12 @@ func (e *Engine) NormalizePayload(p *SyncPayload) map[string]ModuleEnvelope {
 			UrlTestUrl:           s.UrlTestUrl,
 			UrlTestConcurrency:   s.UrlTestConcurrency,
 			OverrideJson:         s.OverrideJson,
+			LegacyV1:             p.EngineVersion < EngineVersion,
 		}
+		hashData := d
+		hashData.LegacyV1 = false
 		if raw, err := json.Marshal(d); err == nil {
-			out[ModuleProxyNetwork] = synthMeta(proxyNetworkModule{}, raw, 1, d)
+			out[ModuleProxyNetwork] = synthMeta(proxyNetworkModule{}, raw, 1, hashData)
 		}
 	}
 	if _, ok := out[ModulePerApp]; !ok && len(p.PlatformSnapshots) > 0 {
@@ -1262,6 +1292,7 @@ func (e *Engine) InspectWithLocal(
 					var pa perAppData
 					if json.Unmarshal(mEnv.Data, &pa) == nil {
 						if rp, ok := pa.ByPlatform[platform]; ok && len(rp) > 0 {
+							info.Platform = platform
 							var ds DesktopPlatformSnapshot
 							if json.Unmarshal(rp, &ds) == nil {
 								remoteHash = canonicalHash(ds)
@@ -1275,11 +1306,18 @@ func (e *Engine) InspectWithLocal(
 			if mm, ok := env.ModuleMetas[id]; ok {
 				info.Present = true
 				info.Version = mm.Version
-				info.Compatible = mod.Scope() == ScopeShared || strings.EqualFold(mm.Platform, platform)
+				platMatch := strings.EqualFold(mm.Platform, platform) || slices.ContainsFunc(mm.Platforms, func(p string) bool {
+					return strings.EqualFold(p, platform)
+				})
+				info.Compatible = mod.Scope() == ScopeShared || platMatch
 				info.ItemCount = mm.ItemCount
 				info.UpdatedAtMs = mm.UpdatedAtMs
 				info.DeviceName = mm.DeviceName
-				info.Platform = mm.Platform
+				if mod.Scope() == ScopePlatform && platMatch {
+					info.Platform = platform
+				} else {
+					info.Platform = mm.Platform
+				}
 				info.Changed = info.Compatible && (mm.Hash == "" || mm.Hash != localHash)
 			}
 		} else if meta.Exists {

@@ -64,7 +64,7 @@ func applyWebDAVAuth(req *http.Request, cfg WebDAVConfig) {
 func formatWebDAVStatusError(op string, status int) error {
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("WebDAV authentication failed (HTTP %d): verify username and third-party app password", status)
+		return fmt.Errorf("%w (HTTP %d): verify username and third-party app password", ErrAuthFailed, status)
 	case http.StatusConflict:
 		return fmt.Errorf("WebDAV %s failed (HTTP 409): parent directory is missing or target path conflicts; use a subfolder such as /dav/HacBox", op)
 	case http.StatusLocked:
@@ -108,8 +108,12 @@ func doMKCOL(ctx context.Context, client *http.Client, cfg WebDAVConfig, dirURL 
 	return resp.StatusCode, nil
 }
 
-func doPROPFIND(ctx context.Context, client *http.Client, cfg WebDAVConfig, dirURL string) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, "PROPFIND", strings.TrimRight(dirURL, "/")+"/", strings.NewReader(webdavPropfindBody))
+func doPROPFIND(ctx context.Context, client *http.Client, cfg WebDAVConfig, targetURL string, isDir bool) (int, error) {
+	reqURL := targetURL
+	if isDir {
+		reqURL = strings.TrimRight(targetURL, "/") + "/"
+	}
+	req, err := http.NewRequestWithContext(ctx, "PROPFIND", reqURL, strings.NewReader(webdavPropfindBody))
 	if err != nil {
 		return 0, err
 	}
@@ -171,7 +175,7 @@ func WebDAVTest(ctx context.Context, client *http.Client, cfg WebDAVConfig) erro
 	if err != nil {
 		return err
 	}
-	code, err := doPROPFIND(ctx, client, cfg, baseURL)
+	code, err := doPROPFIND(ctx, client, cfg, baseURL, true)
 	if err != nil {
 		return err
 	}
@@ -217,7 +221,7 @@ func WebDAVDownload(ctx context.Context, client *http.Client, cfg WebDAVConfig) 
 		// Strict WebDAV servers (notably Jianguoyun / Nutstore) return HTTP 409 Conflict instead of
 		// 404 when the parent collection (e.g. /dav/HacBox/) does not exist yet. Probe the parent
 		// directory via PROPFIND to distinguish a missing first-time directory from a real conflict.
-		probeCode, probeErr := doPROPFIND(ctx, client, cfg, baseURL)
+		probeCode, probeErr := doPROPFIND(ctx, client, cfg, baseURL, true)
 		if probeErr == nil {
 			if probeCode == http.StatusNotFound || probeCode == http.StatusConflict {
 				return nil, ErrRemoteNotFound
@@ -226,9 +230,9 @@ func WebDAVDownload(ctx context.Context, client *http.Client, cfg WebDAVConfig) 
 				return nil, formatWebDAVStatusError("download", probeCode)
 			}
 			// Some Jianguoyun accounts return 409 on GET even when the folder exists but the file
-			// does not exist yet; verify with a Depth:0 PROPFIND directly on the file resource.
+			// does not exist yet; verify with a Depth:0 PROPFIND directly on the file resource (no trailing slash).
 			if (probeCode >= 200 && probeCode < 300) || probeCode == 207 {
-				fileProbeCode, fileProbeErr := doPROPFIND(ctx, client, cfg, fileURL)
+				fileProbeCode, fileProbeErr := doPROPFIND(ctx, client, cfg, fileURL, false)
 				if fileProbeErr == nil && (fileProbeCode == http.StatusNotFound || fileProbeCode == http.StatusConflict) {
 					return nil, ErrRemoteNotFound
 				}

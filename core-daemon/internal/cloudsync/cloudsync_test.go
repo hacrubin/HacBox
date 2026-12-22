@@ -238,6 +238,11 @@ func TestWebDAVJianguoyun409AndRecursiveMKCOL(t *testing.T) {
 		}
 		switch r.Method {
 		case "PROPFIND":
+			if strings.HasSuffix(r.URL.Path, ".json/") {
+				// Strict WebDAV servers reject trailing slashes on non-collection file URLs.
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			if dirs[clean] {
 				w.WriteHeader(207)
 				return
@@ -284,7 +289,8 @@ func TestWebDAVJianguoyun409AndRecursiveMKCOL(t *testing.T) {
 			}
 			b, exists := files[clean]
 			if !exists {
-				w.WriteHeader(http.StatusNotFound)
+				// Jianguoyun can also return 409 when folder exists but target file has not been uploaded yet.
+				w.WriteHeader(http.StatusConflict)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -311,6 +317,10 @@ func TestWebDAVJianguoyun409AndRecursiveMKCOL(t *testing.T) {
 	// 2. Test connection must recursively create /dav/Apps and /dav/Apps/HacBox without failing on /dav 403.
 	if err := WebDAVTest(ctx, client, cfg); err != nil {
 		t.Fatalf("WebDAVTest failed on nested Jianguoyun folder: %v", err)
+	}
+	// 2b. Download after folder exists (before first push) with GET=409 must probe file WITHOUT trailing slash.
+	if _, err := WebDAVDownload(ctx, client, cfg); !errors.Is(err, ErrRemoteNotFound) {
+		t.Fatalf("expected ErrRemoteNotFound on Jianguoyun 409 missing file inside existing folder, got %v", err)
 	}
 	// 3. Upload + Download roundtrip works cleanly.
 	doc := []byte(`{"schemaVersion":1,"engineVersion":2,"encrypted":false}`)

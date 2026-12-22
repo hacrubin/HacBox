@@ -17,12 +17,16 @@ func DecodeEnvelope(raw string) string {
 	if len(text) == 0 || len(text) > 24<<20 || strings.ContainsAny(text, ":{[") {
 		return text
 	}
-	encoded := strings.TrimRight(text, "=")
+	compact := strings.NewReplacer("\r", "", "\n", "", " ", "", "\t", "").Replace(text)
+	encoded := strings.TrimRight(compact, "=")
 	encoding := base64.RawStdEncoding
 	if strings.ContainsAny(encoded, "-_") {
 		encoding = base64.RawURLEncoding
 	}
 	decoded, err := encoding.DecodeString(encoded)
+	if err != nil && encoding == base64.RawStdEncoding {
+		decoded, err = base64.RawURLEncoding.DecodeString(encoded)
+	}
 	if err != nil || len(decoded) > 16<<20 || !utf8.Valid(decoded) {
 		return text
 	}
@@ -40,8 +44,10 @@ func HasPolicies(raw string) bool {
 	return err == nil && bundle.HasFullConfig()
 }
 
-// DecodeClash preserves identifiers before YAML can coerce 00123456 into
-// an octal integer. Traverse content, never alias links.
+// DecodeClash preserves string-typed identifiers before YAML can coerce 00123456
+// into an octal integer, and deduplicates duplicate mapping keys (last-key-wins,
+// matching Mihomo/Clash behavior so malformed airport YAML does not abort import).
+// Traverse content, never alias links.
 func DecodeClash(raw string, dst any) error {
 	var doc yaml.Node
 	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
@@ -49,10 +55,30 @@ func DecodeClash(raw string, dst any) error {
 	}
 	var preserve func(*yaml.Node)
 	preserve = func(n *yaml.Node) {
-		if n.Kind == yaml.MappingNode {
+		if n.Kind == yaml.MappingNode && len(n.Content) >= 2 {
+			// Deduplicate duplicate mapping keys (last-key-wins), preserving merge key "<<".
+			seen := make(map[string]int, len(n.Content)/2)
+			dedup := make([]*yaml.Node, 0, len(n.Content))
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				k, v := n.Content[i], n.Content[i+1]
+				if k.Kind == yaml.ScalarNode && k.Value != "<<" {
+					if idx, exists := seen[k.Value]; exists {
+						dedup[idx] = k
+						dedup[idx+1] = v
+						continue
+					}
+					seen[k.Value] = len(dedup)
+				}
+				dedup = append(dedup, k, v)
+			}
+			n.Content = dedup
+
 			for i := 0; i+1 < len(n.Content); i += 2 {
 				switch n.Content[i].Value {
-				case "short-id", "password", "obfs-password":
+				case "name", "server", "uuid", "username", "user", "password",
+					"obfs-password", "psk", "auth-str", "auth_str", "auth",
+					"userkey", "public-key", "private-key", "pre-shared-key",
+					"short-id", "servername", "sni", "path", "host", "grpc-service-name":
 					v := n.Content[i+1]
 					if v.Kind == yaml.ScalarNode && v.Tag != "!!null" {
 						v.Tag = "!!str"

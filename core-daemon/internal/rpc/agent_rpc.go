@@ -404,6 +404,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	}()
 	// Re-run the same mutation on a fresh view after a concurrent GUI commit.
 	mutate := func(view *store.Store) (bool, error) {
+		hot = nil
 		if !s.agentActive(ep) {
 			return false, agent.ErrDenied
 		}
@@ -451,9 +452,9 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				return false, err
 			}
 		}
-		if remote && s.engine.IsRunning() {
+		if s.engine.IsRunning() {
 			hot = s.agentHotSelection(view, method, p)
-			if hot == nil && !dry {
+			if remote && hot == nil && !dry {
 				if _, _, _, err := s.buildAndCheckStagedRuntimeLocked(action.Summary, view); err != nil {
 					return false, agent.ErrConfig
 				}
@@ -488,7 +489,8 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		}
 		// Remote writes publish the validated store first. The live core
 		// changes only after its HTTP response has left this instance.
-		return reload && !remote, nil
+		// Hot policy/node selections switch in-place without restarting the core.
+		return reload && !remote && hot == nil, nil
 	}
 	result := map[string]any{"valid": true, "warnings": []string{}, "diffSummary": p.summary(action), "wouldReload": reload && s.engine.IsRunning()}
 	if runtimeOnly {
@@ -515,20 +517,34 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	} else {
 		s.opMu.Lock()
 		err = s.commitStagedLocked(action.Summary, mutate, stagedOptions{endpoint: ep, trafficRemap: trafficRemap, restoreFiles: restoreFiles})
-		if err == nil && remote && s.state == model.StateRunning {
-			if hot != nil && s.engine.SelectOutbound(hot.group, hot.target) == nil {
-				if hot.profileID > 0 {
-					s.activeProfileID, s.activeProfile = hot.profileID, hot.name
+		committed := err == nil
+		if committed {
+			// Store mutation is already durable on disk; never let deferred cleanup delete its undo snapshot.
+			saved = false
+		}
+		if err == nil && s.state == model.StateRunning {
+			if hot != nil {
+				if s.engine.SelectOutbound(hot.group, hot.target) == nil {
+					if hot.profileID > 0 {
+						s.activeProfileID, s.activeProfile = hot.profileID, hot.name
+					}
+					result["wouldReload"] = false
+				} else if remote {
+					s.deferRemoteOperationLocked(ep, "", result)
+				} else if reload {
+					err = s.reloadCoreIfRunningLocked()
 				}
-				result["wouldReload"] = false
-			} else {
+			} else if remote && reload {
 				s.deferRemoteOperationLocked(ep, "", result)
 			}
 		}
-		if err != nil && restoreFiles != nil {
+		if err != nil && !committed && restoreFiles != nil {
 			err = errors.Join(err, restoreFiles())
 		}
 		s.opMu.Unlock()
+		if err != nil && committed {
+			s.broadcast("event/stateSync", s.stateSnapshot())
+		}
 	}
 	if err != nil {
 		return nil, err

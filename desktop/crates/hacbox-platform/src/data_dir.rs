@@ -269,7 +269,13 @@ fn copy_dir_filtered(src: &Path, dst: &Path, is_root: bool) -> PlatformResult<us
         {
             continue;
         }
-        if !is_root && (name_str.ends_with(".tmp") || name_str.ends_with(".lock")) {
+        if !is_root
+            && (name_str.ends_with(".tmp")
+                || name_str.ends_with(".lock")
+                || name_str.eq_ignore_ascii_case("cache.db")
+                || name_str.eq_ignore_ascii_case("cache.db-wal")
+                || name_str.eq_ignore_ascii_case("cache.db-shm"))
+        {
             continue;
         }
         let src_path = entry.path();

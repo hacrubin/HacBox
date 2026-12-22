@@ -1175,6 +1175,20 @@ impl DesktopUpdater {
             return Err(msg);
         };
 
+        let mut relaunch_args = vec!["--show".to_string()];
+        let default_dir = hacbox_platform::default_os_data_dir();
+        let configured_dir =
+            hacbox_platform::read_custom_data_dir(&default_dir).unwrap_or(default_dir);
+        if !self.config.data_dir.as_os_str().is_empty()
+            && !hacbox_platform::paths_equal(&self.config.data_dir, &configured_dir)
+        {
+            relaunch_args = vec![
+                "--data-dir".to_string(),
+                self.config.data_dir.to_string_lossy().into_owned(),
+                "--show".to_string(),
+            ];
+        }
+
         let req = UpdateApplyRequest {
             package_path: pkg_path,
             target_version,
@@ -1183,7 +1197,7 @@ impl DesktopUpdater {
             executable_path: self.config.executable_path.clone(),
             core_binary_path: self.config.core_binary_path.clone(),
             current_pid: std::process::id(),
-            relaunch_args: vec!["--show".to_string()],
+            relaunch_args,
         };
 
         match applier.apply_update(&req) {

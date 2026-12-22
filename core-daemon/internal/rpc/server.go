@@ -5343,11 +5343,31 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				return snap, switchErr
 			}
 		} else {
-			if s.state == model.StateRunning && s.engine.IsRunning() && !s.engine.HasGroupMember(p.GroupTag, p.TargetTag) {
-				s.opMu.Unlock()
-				return nil, fmt.Errorf("target %q is not a member of policy group %q", p.TargetTag, p.GroupTag)
-			}
 			effective, full := s.store.EffectivePolicyGroupsForSub(activeSubID)
+			if s.state == model.StateRunning && s.engine.IsRunning() {
+				if !s.engine.HasGroupMember(p.GroupTag, p.TargetTag) {
+					s.opMu.Unlock()
+					return nil, fmt.Errorf("target %q is not a member of policy group %q", p.TargetTag, p.GroupTag)
+				}
+			} else if st.PolicyGroupsEnabled && len(effective) > 0 {
+				_, _, groupMembers, err := config.CompilePolicyGroupSnapshot(
+					st.SelectedProfileId,
+					activeSubID,
+					s.store.Profiles(),
+					effective,
+					s.store.AllEffectivePolicyGroups(),
+					st,
+				)
+				if err != nil {
+					s.opMu.Unlock()
+					return nil, err
+				}
+				members, hasGroup := groupMembers[p.GroupTag]
+				if !hasGroup || !containsString(members, p.TargetTag) {
+					s.opMu.Unlock()
+					return nil, fmt.Errorf("target %q is not a member of policy group %q", p.TargetTag, p.GroupTag)
+				}
+			}
 			var prevSelected string
 			targetOrigin := int64(0)
 			if full {
@@ -5606,6 +5626,8 @@ func (s *Server) handleSyncPull(requestedModules []string) (any, error) {
 		); err != nil {
 			return false, err
 		}
+		activeGroupID := s.activeRoutingGroupIDFromStore(staged, staged.Settings())
+		_ = s.repairDanglingSelectorsForGroup(staged, activeGroupID, nil, false)
 		return true, nil
 	}); err != nil {
 		return nil, err

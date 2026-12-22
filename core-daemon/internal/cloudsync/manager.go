@@ -331,7 +331,7 @@ func DownloadRaw(
 	}
 	directClient := NewHTTPClient(nil, 20*time.Second)
 	raw, err := WebDAVDownload(ctx, directClient, cfg)
-	if err != nil && !errors.Is(err, ErrRemoteNotFound) && proxyDialer != nil {
+	if err != nil && !errors.Is(err, ErrRemoteNotFound) && !errors.Is(err, ErrAuthFailed) && proxyDialer != nil {
 		proxyClient := NewHTTPClient(proxyDialer, 25*time.Second)
 		if raw2, err2 := WebDAVDownload(ctx, proxyClient, cfg); err2 == nil || errors.Is(err2, ErrRemoteNotFound) {
 			return raw2, err2
@@ -357,7 +357,7 @@ func UploadRaw(
 	}
 	directClient := NewHTTPClient(nil, 25*time.Second)
 	err := WebDAVUpload(ctx, directClient, cfg, data)
-	if err != nil && proxyDialer != nil {
+	if err != nil && !errors.Is(err, ErrAuthFailed) && proxyDialer != nil {
 		proxyClient := NewHTTPClient(proxyDialer, 25*time.Second)
 		if err2 := WebDAVUpload(ctx, proxyClient, cfg, data); err2 == nil {
 			return nil
@@ -382,7 +382,7 @@ func TestProvider(
 	}
 	directClient := NewHTTPClient(nil, 15*time.Second)
 	err := WebDAVTest(ctx, directClient, cfg)
-	if err != nil && proxyDialer != nil {
+	if err != nil && !errors.Is(err, ErrAuthFailed) && proxyDialer != nil {
 		proxyClient := NewHTTPClient(proxyDialer, 20*time.Second)
 		if err2 := WebDAVTest(ctx, proxyClient, cfg); err2 == nil {
 			return "WebDAV OK (via proxy)", nil

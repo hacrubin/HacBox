@@ -27,6 +27,7 @@ const (
 
 var (
 	ErrRemoteNotFound = errors.New("cloud sync file not found")
+	ErrAuthFailed     = errors.New("WebDAV authentication failed")
 	ErrPasswordNeeded = errors.New("cloud backup is encrypted; enter your sync password to decrypt")
 	ErrDecryptFailed  = errors.New("failed to decrypt cloud backup; check your sync password")
 )
@@ -47,13 +48,14 @@ type ModuleEnvelope struct {
 // ModuleMeta carries non-sensitive per-module summary metadata on the outer Envelope
 // (zero node names, server addresses, or user secrets are ever exposed outside ciphertext).
 type ModuleMeta struct {
-	Version     int    `json:"version"`
-	Scope       string `json:"scope"`
-	UpdatedAtMs int64  `json:"updatedAtMs"`
-	DeviceName  string `json:"deviceName"`
-	Platform    string `json:"platform"`
-	Hash        string `json:"hash,omitempty"`
-	ItemCount   int    `json:"itemCount,omitempty"`
+	Version     int      `json:"version"`
+	Scope       string   `json:"scope"`
+	UpdatedAtMs int64    `json:"updatedAtMs"`
+	DeviceName  string   `json:"deviceName"`
+	Platform    string   `json:"platform"`
+	Platforms   []string `json:"platforms,omitempty"`
+	Hash        string   `json:"hash,omitempty"`
+	ItemCount   int      `json:"itemCount,omitempty"`
 }
 
 // Envelope is the outer wire document stored on WebDAV.
@@ -182,7 +184,7 @@ func buildEnvelopeModuleMetas(mods map[string]ModuleEnvelope) map[string]ModuleM
 	}
 	out := make(map[string]ModuleMeta, len(mods))
 	for id, m := range mods {
-		out[id] = ModuleMeta{
+		mm := ModuleMeta{
 			Version:     m.Version,
 			Scope:       m.Scope,
 			UpdatedAtMs: m.UpdatedAtMs,
@@ -191,8 +193,32 @@ func buildEnvelopeModuleMetas(mods map[string]ModuleEnvelope) map[string]ModuleM
 			Hash:        m.Hash,
 			ItemCount:   m.ItemCount,
 		}
+		if m.Scope == ScopePlatform && len(m.Data) > 0 {
+			var pa perAppData
+			if json.Unmarshal(m.Data, &pa) == nil && len(pa.ByPlatform) > 0 {
+				plats := make([]string, 0, len(pa.ByPlatform))
+				for k, v := range pa.ByPlatform {
+					if len(v) > 0 {
+						plats = append(plats, k)
+					}
+				}
+				if len(plats) > 0 {
+					sortStrings(plats)
+					mm.Platforms = plats
+				}
+			}
+		}
+		out[id] = mm
 	}
 	return out
+}
+
+func sortStrings(ss []string) {
+	for i := 1; i < len(ss); i++ {
+		for j := i; j > 0 && ss[j] < ss[j-1]; j-- {
+			ss[j], ss[j-1] = ss[j-1], ss[j]
+		}
+	}
 }
 
 func EncodeEnvelope(payload SyncPayload, passphrase string) ([]byte, error) {

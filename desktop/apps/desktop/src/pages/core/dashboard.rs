@@ -1823,6 +1823,278 @@ fn build_throughput_and_footer_card(
     if fill_height { card.h_full() } else { card }
 }
 
+fn parse_policy_node_id(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("node_")
+        .or_else(|| trimmed.strip_prefix("node:"))
+        .and_then(|s| s.parse::<i64>().ok())
+}
+
+struct DashboardActiveTarget<'a> {
+    headline: String,
+    secondary: String,
+    protocol_badge: Option<String>,
+    host_sub: Option<String>,
+    latency_ms: i64,
+    testing: bool,
+    profile_id: Option<i64>,
+    policy_group_tag: Option<String>,
+    is_policy_group: bool,
+    has_target: bool,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+fn resolve_dashboard_active_target<'a>(
+    state: &'a HacAppState,
+    s: &'static UiStrings,
+) -> DashboardActiveTarget<'a> {
+    if is_direct_mode(state) {
+        return DashboardActiveTarget {
+            headline: s.mode_direct.to_string(),
+            secondary: s.mode_direct.to_string(),
+            protocol_badge: None,
+            host_sub: None,
+            latency_ms: -1,
+            testing: false,
+            profile_id: None,
+            policy_group_tag: None,
+            is_policy_group: false,
+            has_target: true,
+            _marker: std::marker::PhantomData,
+        };
+    }
+
+    if state.settings.policy_groups_enabled.unwrap_or(false) {
+        let rt_group = if !state.is_running() {
+            None
+        } else if !state.egress_target_group_tag.trim().is_empty() {
+            state
+                .runtime_groups
+                .iter()
+                .find(|g| g.tag == state.egress_target_group_tag)
+                .or_else(|| state.runtime_groups.first())
+        } else {
+            state.runtime_groups.first()
+        };
+
+        if let Some(rg) = rt_group {
+            let raw_target = if !rg.resolved.trim().is_empty() {
+                rg.resolved.as_str()
+            } else {
+                rg.selected.as_str()
+            };
+            let (resolved_name, proto_badge, leaf_id, leaf_latency) =
+                if raw_target.trim().eq_ignore_ascii_case("DIRECT") {
+                    (s.mode_direct.to_string(), None, None, -1)
+                } else if raw_target.trim().eq_ignore_ascii_case("BLOCK")
+                    || raw_target.trim().eq_ignore_ascii_case("REJECT")
+                {
+                    (s.outbound_block.to_string(), None, None, -1)
+                } else if let Some(pid) = parse_policy_node_id(raw_target)
+                    && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
+                {
+                    (
+                        p.name.clone(),
+                        Some(p.protocol.clone()),
+                        Some(p.id),
+                        p.latency_ms,
+                    )
+                } else {
+                    let clean = raw_target
+                        .trim()
+                        .strip_prefix("pg:")
+                        .unwrap_or(raw_target.trim());
+                    (
+                        if clean.is_empty() {
+                            "--".to_string()
+                        } else {
+                            clean.to_string()
+                        },
+                        None,
+                        None,
+                        -1,
+                    )
+                };
+            let latency_ms = if rg.delay_ms > 0 {
+                rg.delay_ms
+            } else {
+                leaf_latency
+            };
+            let testing = state.testing_groups.contains(&rg.tag)
+                || leaf_id.is_some_and(|id| state.testing_profile_ids.contains(&id));
+            return DashboardActiveTarget {
+                headline: rg.tag.clone(),
+                secondary: resolved_name.clone(),
+                protocol_badge: proto_badge,
+                host_sub: Some(resolved_name),
+                latency_ms,
+                testing,
+                profile_id: leaf_id,
+                policy_group_tag: Some(rg.tag.clone()),
+                is_policy_group: true,
+                has_target: true,
+                _marker: std::marker::PhantomData,
+            };
+        }
+
+        // Offline Policy Group Mode: resolve primary configured group in active scope.
+        let active_sub = state.active_outbound_group_id();
+        let origin = state.policy_origin_for_group(active_sub).unwrap_or(0);
+        let cfg_group = state
+            .policy_groups
+            .iter()
+            .filter(|g| g.origin_group_id.unwrap_or(0) == origin && !g.hidden)
+            .min_by_key(|g| (g.order_index, g.id));
+        if let Some(pg) = cfg_group {
+            let sel = pg.selected.trim();
+            let (resolved_name, proto_badge, leaf_id, leaf_latency) =
+                if sel.eq_ignore_ascii_case("DIRECT") {
+                    (s.mode_direct.to_string(), None, None, -1)
+                } else if sel.eq_ignore_ascii_case("BLOCK") || sel.eq_ignore_ascii_case("REJECT") {
+                    (s.outbound_block.to_string(), None, None, -1)
+                } else if let Some(pid) = parse_policy_node_id(sel)
+                    && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
+                {
+                    (
+                        p.name.clone(),
+                        Some(p.protocol.clone()),
+                        Some(p.id),
+                        p.latency_ms,
+                    )
+                } else if !sel.is_empty() {
+                    (
+                        sel.strip_prefix("pg:").unwrap_or(sel).to_string(),
+                        None,
+                        None,
+                        -1,
+                    )
+                } else if let Some(p) = state.active_profile() {
+                    (
+                        p.name.clone(),
+                        Some(p.protocol.clone()),
+                        Some(p.id),
+                        p.latency_ms,
+                    )
+                } else {
+                    ("--".to_string(), None, None, -1)
+                };
+            let testing = state.testing_groups.contains(&pg.tag)
+                || leaf_id.is_some_and(|id| state.testing_profile_ids.contains(&id));
+            return DashboardActiveTarget {
+                headline: pg.tag.clone(),
+                secondary: resolved_name.clone(),
+                protocol_badge: proto_badge,
+                host_sub: Some(resolved_name),
+                latency_ms: leaf_latency,
+                testing,
+                profile_id: leaf_id,
+                policy_group_tag: Some(pg.tag.clone()),
+                is_policy_group: true,
+                has_target: true,
+                _marker: std::marker::PhantomData,
+            };
+        }
+    }
+
+    if let Some(p) = state.active_profile() {
+        let host_text = if p.protocol.trim().eq_ignore_ascii_case("CHAIN") {
+            let hops = p.config.chain_hops.as_ref().map(|h| h.len()).unwrap_or(0);
+            match s.locale {
+                ResolvedLocale::En => format!("{hops} hops"),
+                _ => format!("{hops} 跳"),
+            }
+        } else {
+            format!("{}:{}", p.config.server, p.config.server_port)
+        };
+        DashboardActiveTarget {
+            headline: if p.name.trim().is_empty() {
+                s.no_node_selected.to_string()
+            } else {
+                p.name.clone()
+            },
+            secondary: protocol_short_tag(&p.protocol),
+            protocol_badge: Some(p.protocol.clone()),
+            host_sub: Some(host_text),
+            latency_ms: p.latency_ms,
+            testing: state.testing_profile_ids.contains(&p.id),
+            profile_id: Some(p.id),
+            policy_group_tag: None,
+            is_policy_group: false,
+            has_target: true,
+            _marker: std::marker::PhantomData,
+        }
+    } else {
+        DashboardActiveTarget {
+            headline: s.no_node_selected.to_string(),
+            secondary: "--".to_string(),
+            protocol_badge: None,
+            host_sub: None,
+            latency_ms: -1,
+            testing: false,
+            profile_id: None,
+            policy_group_tag: None,
+            is_policy_group: false,
+            has_target: false,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dashboard_target_latency_button(
+    theme: &HacTheme,
+    key: String,
+    target: &DashboardActiveTarget<'_>,
+    timeout_label: &str,
+    aria_label: &str,
+    is_gpu: bool,
+) -> Option<El> {
+    if let Some(ref group_tag) = target.policy_group_tag {
+        let t = &theme.tokens;
+        let content = if target.testing {
+            prism_ring_spinner_paced(theme, format!("{key}-spin"), 14.0, is_gpu)
+        } else {
+            let fg = if target.latency_ms > 0 {
+                latency_colors(t, target.latency_ms).0
+            } else {
+                t.text_faint
+            };
+            text(format_latency_ms(target.latency_ms, timeout_label))
+                .font(theme.ty.mono_sm)
+                .color(fg)
+                .single_line()
+        };
+        let gtag = group_tag.clone();
+        return Some(
+            el().key(key)
+                .role("button")
+                .label(aria_label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(3.0)
+                .radius(8.0)
+                .hover_fill(t.hover)
+                .on_press(move |st: &mut HacAppState| {
+                    crate::pages::core_pages::policy_groups::request_group_test(st, &gtag);
+                })
+                .child(content),
+        );
+    }
+    let pid = target.profile_id?;
+    Some(build_dashboard_latency_button(
+        theme,
+        key,
+        pid,
+        target.latency_ms,
+        target.testing,
+        timeout_label,
+        aria_label,
+        is_gpu,
+    ))
+}
+
 /// Unified Dashboard active-node latency trigger matching node cards (`proxies.rs`) 1:1:
 /// same `<350ms` green / `<800ms` amber / `>=800ms` red palette and GPU-paced ring spinner while
 /// testing.
@@ -1910,7 +2182,8 @@ fn build_active_node_selector_card(
             .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
     }
 
-    let Some(profile) = state.active_profile() else {
+    let target = resolve_dashboard_active_target(state, s);
+    if !target.has_target {
         return row()
             .key("dash-select-node-empty")
             .role("button")
@@ -1950,34 +2223,42 @@ fn build_active_node_selector_card(
                     ),
             )
             .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
-    };
+    }
 
-    let pid = profile.id;
-    let testing = state.testing_profile_ids.contains(&pid);
-    let host_text = if profile.protocol.trim().eq_ignore_ascii_case("CHAIN") {
-        let hops = profile
-            .config
-            .chain_hops
-            .as_ref()
-            .map(|h| h.len())
-            .unwrap_or(0);
-        match s.locale {
-            ResolvedLocale::En => format!("{hops} hops"),
-            _ => format!("{hops} 跳"),
-        }
+    let ping_key = if let Some(ref gtag) = target.policy_group_tag {
+        format!("dash-active-pg-ping-{gtag}")
     } else {
-        format!("{}:{}", profile.config.server, profile.config.server_port)
+        format!("dash-active-ping-{}", target.profile_id.unwrap_or(0))
     };
-    let lat_btn = build_dashboard_latency_button(
+    let lat_btn = build_dashboard_target_latency_button(
         theme,
-        format!("dash-active-ping-{pid}"),
-        pid,
-        profile.latency_ms,
-        testing,
+        ping_key,
+        &target,
         s.timeout,
         s.test_latency,
         is_gpu,
     );
+    let mut sub_row = row().center_y().gap(6.0).min_w(0.0);
+    if let Some(ref proto) = target.protocol_badge {
+        sub_row = sub_row.child(protocol_tag(theme, proto));
+    }
+    if let Some(ref host_text) = target.host_sub {
+        sub_row = sub_row.child(
+            text(host_text.clone())
+                .font(if target.is_policy_group {
+                    theme.ty.caption
+                } else {
+                    theme.ty.mono_sm
+                })
+                .color(t.text_muted)
+                .truncate(),
+        );
+    }
+    let mut right_row = row().center_y().gap(4.0);
+    if let Some(btn) = lat_btn {
+        right_row = right_row.child(btn);
+    }
+    right_row = right_row.child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
 
     row()
         .w_full()
@@ -1992,7 +2273,7 @@ fn build_active_node_selector_card(
             row()
                 .key("dash-switch-node")
                 .role("button")
-                .label(profile.name.clone())
+                .label(target.headline.clone())
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .grow(1.0)
@@ -2007,7 +2288,16 @@ fn build_active_node_selector_card(
                         .continuous_corners()
                         .fill(t.primary.alpha(0.11))
                         .center()
-                        .child(hac_icon(HacGlyph::Proxies, 18.0, t.primary, false))
+                        .child(hac_icon(
+                            if target.is_policy_group {
+                                HacGlyph::Route
+                            } else {
+                                HacGlyph::Proxies
+                            },
+                            18.0,
+                            t.primary,
+                            false,
+                        ))
                         .a11y_hidden(),
                 )
                 .child(
@@ -2017,32 +2307,15 @@ fn build_active_node_selector_card(
                         .min_w(0.0)
                         .gap(3.0)
                         .child(
-                            text(profile.name.clone())
+                            text(target.headline.clone())
                                 .font(theme.ty.row_title_medium)
                                 .color(t.text)
                                 .truncate(),
                         )
-                        .child(
-                            row()
-                                .center_y()
-                                .gap(6.0)
-                                .min_w(0.0)
-                                .child(protocol_tag(theme, &profile.protocol))
-                                .child(
-                                    text(host_text)
-                                        .font(theme.ty.mono_sm)
-                                        .color(t.text_muted)
-                                        .truncate(),
-                                ),
-                        ),
+                        .child(sub_row),
                 ),
         )
-        .child(row().center_y().gap(4.0).child(lat_btn).child(hac_icon(
-            HacGlyph::ChevronRight,
-            14.0,
-            t.text_faint,
-            false,
-        )))
+        .child(right_row)
 }
 
 // ============================================================================
@@ -2061,22 +2334,9 @@ fn build_landmark_layout(
     let running = state.is_running();
     let (dot_color, status_text) = status_dot_and_label(state, theme, s);
 
-    let active_profile = state.active_profile();
-    let headline = if is_direct_mode(state) {
-        s.mode_direct
-    } else {
-        active_profile
-            .map(|p| p.name.as_str())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or(s.no_node_selected)
-    };
-    let protocol_short = if is_direct_mode(state) {
-        s.mode_direct.to_string()
-    } else {
-        active_profile
-            .map(|p| protocol_short_tag(&p.protocol))
-            .unwrap_or_else(|| "--".to_string())
-    };
+    let target = resolve_dashboard_active_target(state, s);
+    let headline = target.headline.clone();
+    let protocol_short = target.secondary.clone();
 
     let (sky_top_tint, sky_bot_tint) = match (theme.is_dark(), running) {
         (true, true) => (t.primary.alpha(0.20), t.primary.alpha(0.08)),
@@ -2104,21 +2364,22 @@ fn build_landmark_layout(
                         .single_line(),
                 ),
         );
-    if !is_direct_mode(state)
-        && let Some(p) = active_profile
-    {
-        let pid = p.id;
-        let testing = state.testing_profile_ids.contains(&pid);
-        status_sub = status_sub.child(build_dashboard_latency_button(
+    if !is_direct_mode(state) {
+        let ping_key = if let Some(ref gtag) = target.policy_group_tag {
+            format!("dash-active-pg-ping-{gtag}")
+        } else {
+            format!("dash-active-ping-{}", target.profile_id.unwrap_or(0))
+        };
+        if let Some(btn) = build_dashboard_target_latency_button(
             theme,
-            format!("dash-active-ping-{pid}"),
-            pid,
-            p.latency_ms,
-            testing,
+            ping_key,
+            &target,
             s.timeout,
             s.test_latency,
             is_gpu,
-        ));
+        ) {
+            status_sub = status_sub.child(btn);
+        }
     }
 
     let hero_header = row()
@@ -2139,7 +2400,7 @@ fn build_landmark_layout(
                     row()
                         .key("dash-landmark-node-btn")
                         .role("button")
-                        .label(headline)
+                        .label(headline.clone())
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .center_y()
@@ -2747,21 +3008,15 @@ fn build_focus_minimal_layout(
         SegmentOption::new(s.mode_direct),
     ];
 
-    // Right top card: inline Node + Protocol + Latency left | 216pt sliding mode control right + 3 intake rows
-    let active_profile = state.active_profile();
+    // Right top card: inline Node/Group + Protocol/Resolved + Latency left | 216pt sliding mode control right + 3 intake rows
+    let target = resolve_dashboard_active_target(state, s);
     let cc = resolved_country_code(state);
-    let node_title = if is_direct_mode(state) {
-        s.mode_direct
-    } else {
-        active_profile
-            .map(|p| p.name.as_str())
-            .unwrap_or(s.no_node_selected)
-    };
+    let node_title = target.headline.clone();
 
     let mut focus_node_left = row()
         .key("dash-focus-node-btn")
         .role("button")
-        .label(node_title)
+        .label(node_title.clone())
         .focusable(true)
         .cursor(Cursor::Pointer)
         .grow(1.0)
@@ -2779,27 +3034,36 @@ fn build_focus_minimal_layout(
         )
         .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
 
-    if let Some(p) = active_profile
-        && !is_direct_mode(state)
-    {
-        focus_node_left = focus_node_left.child(protocol_color_badge(theme, &p.protocol));
+    if !is_direct_mode(state) {
+        if target.is_policy_group {
+            focus_node_left = focus_node_left.child(
+                text(target.secondary.clone())
+                    .font(theme.ty.caption)
+                    .color(t.text_muted)
+                    .truncate(),
+            );
+        } else if let Some(ref proto) = target.protocol_badge {
+            focus_node_left = focus_node_left.child(protocol_color_badge(theme, proto));
+        }
     }
 
     let mut focus_top_right = row().center_y().gap(8.0);
-    if let Some(p) = active_profile
-        && !is_direct_mode(state)
-    {
-        let pid = p.id;
-        focus_top_right = focus_top_right.child(build_dashboard_latency_button(
+    if !is_direct_mode(state) {
+        let ping_key = if let Some(ref gtag) = target.policy_group_tag {
+            format!("dash-focus-pg-ping-{gtag}")
+        } else {
+            format!("dash-focus-ping-{}", target.profile_id.unwrap_or(0))
+        };
+        if let Some(btn) = build_dashboard_target_latency_button(
             theme,
-            format!("dash-focus-ping-{pid}"),
-            pid,
-            p.latency_ms,
-            state.testing_profile_ids.contains(&pid),
+            ping_key,
+            &target,
             s.timeout,
             s.test_latency,
             is_gpu,
-        ));
+        ) {
+            focus_top_right = focus_top_right.child(btn);
+        }
     }
     focus_top_right = focus_top_right.child(el().w(216.0).child(prism_segmented_control(
         theme,
@@ -2885,14 +3149,8 @@ fn build_compact_layout(
     let t = &theme.tokens;
     let running = state.is_running();
     let (dot_color, _) = status_dot_and_label(state, theme, s);
-    let active_profile = state.active_profile();
-    let active_name = if is_direct_mode(state) {
-        s.mode_direct
-    } else {
-        active_profile
-            .map(|p| p.name.as_str())
-            .unwrap_or(s.no_node_selected)
-    };
+    let target = resolve_dashboard_active_target(state, s);
+    let active_name = target.headline.clone();
     let mode_idx = outbound_mode_index(&state.settings.outbound_mode);
     let mode_opts = [
         SegmentOption::new(s.mode_rule),
@@ -2916,7 +3174,7 @@ fn build_compact_layout(
             row()
                 .key("dash-compact-node-btn")
                 .role("button")
-                .label(active_name)
+                .label(active_name.clone())
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .center_y()
@@ -2931,20 +3189,22 @@ fn build_compact_layout(
                 )
                 .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false)),
         );
-    if let Some(p) = active_profile
-        && !is_direct_mode(state)
-    {
-        let pid = p.id;
-        top_left = top_left.child(build_dashboard_latency_button(
+    if !is_direct_mode(state) {
+        let ping_key = if let Some(ref gtag) = target.policy_group_tag {
+            format!("dash-compact-pg-ping-{gtag}")
+        } else {
+            format!("dash-compact-ping-{}", target.profile_id.unwrap_or(0))
+        };
+        if let Some(btn) = build_dashboard_target_latency_button(
             theme,
-            format!("dash-compact-ping-{pid}"),
-            pid,
-            p.latency_ms,
-            state.testing_profile_ids.contains(&pid),
+            ping_key,
+            &target,
             s.timeout,
             s.test_latency,
             is_gpu,
-        ));
+        ) {
+            top_left = top_left.child(btn);
+        }
     }
     top_left = top_left.child(
         text(duration_val.clone())
@@ -2995,13 +3255,7 @@ fn build_compact_layout(
         "--".to_string()
     };
     let port = effective_mixed_port(state);
-    let protocol_short = if is_direct_mode(state) {
-        s.mode_direct.to_string()
-    } else {
-        active_profile
-            .map(|p| protocol_short_tag(&p.protocol))
-            .unwrap_or_else(|| "--".to_string())
-    };
+    let protocol_short = target.secondary.clone();
 
     let (down, up, timestamps) = collect_speed_series(state);
     let mut left_egress = col()

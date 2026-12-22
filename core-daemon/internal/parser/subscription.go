@@ -1004,7 +1004,11 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		return nil, false
 	}
 	server := strVal(ob["server"])
-	port := intVal(ob["server_port"], 0)
+	rawPort, hasExplicitPort := ob["server_port"]
+	port := intVal(rawPort, 0)
+	if hasExplicitPort && (port < 1 || port > 65535) && t != "hysteria2" && t != "mieru" {
+		return nil, false
+	}
 	realm, hasRealm := ob["realm"].(map[string]any)
 	if t == "hysteria2" && hasRealm {
 		server, port = subscription.GatewayAddress(strVal(realm["server_url"]))
@@ -1016,13 +1020,16 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		port = parseFirstPortFromPortsSpec(strVal(ob["port_range"]))
 	}
 	if port <= 0 {
+		if hasExplicitPort || t == "hysteria2" && !hasRealm && len(anyToStringSlice(ob["server_ports"])) == 0 {
+			return nil, false
+		}
 		if t == "masque" {
 			port = 2408
 		} else {
 			port = 443
 		}
 	}
-	if server == "" {
+	if server == "" || port < 1 || port > 65535 {
 		return nil, false
 	}
 	cfg := model.DefaultProxyConfig()

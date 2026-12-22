@@ -122,11 +122,19 @@ func (j *mirrorJournal) rollback(logger *updateLogger) error {
 	for i := len(j.replaced) - 1; i >= 0; i-- {
 		entry := j.replaced[i]
 		_ = os.MkdirAll(filepath.Dir(entry.dstPath), 0o755)
-		restore := copyFileDirect
+		var err error
 		if j.isRootCLI(entry.dstPath) {
-			restore = copyFileWithRetry
+			err = copyFileWithRetry(entry.backupPath, entry.dstPath)
+		} else {
+			for attempt := 0; attempt < 4; attempt++ {
+				err = copyFileDirect(entry.backupPath, entry.dstPath)
+				if err == nil {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
 		}
-		if err := restore(entry.backupPath, entry.dstPath); err != nil {
+		if err != nil {
 			restoreFailed = true
 			logger.logf("Rollback restore failed for %s (backup kept at %s): %v", entry.dstPath, entry.backupPath, err)
 			errs = append(errs, fmt.Sprintf("restore %s: %v", entry.dstPath, err))
@@ -147,6 +155,32 @@ func (j *mirrorJournal) commit() {
 	if j != nil && j.backupDir != "" {
 		_ = os.RemoveAll(j.backupDir)
 		cleanupStaleCLIBackups(j.installDir)
+		cleanupStaleRenameBackups(filepath.Join(j.installDir, "resources", "bin"))
+	}
+}
+
+func cleanupStaleRenameBackups(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		lower := strings.ToLower(entry.Name())
+		idx := strings.LastIndex(lower, ".hacbox-old-")
+		if idx <= 0 {
+			continue
+		}
+		suffix := lower[idx+len(".hacbox-old-"):]
+		if suffix == "" || strings.Trim(suffix, "0123456789") != "" {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, entry.Name()))
 	}
 }
 
@@ -229,19 +263,20 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
 		waitForPIDExit(uint32(plan.PidToWait), 20*time.Second)
 	}
 	binExePath := filepath.Join(plan.InstallDir, "resources", "bin", "hacbox-core.exe")
-	svcRunning, svcPointsHere := inspectServiceBinding(binExePath)
-	terminateInstallDirProcesses(plan.InstallDir, plan.ExePath, !(svcRunning && svcPointsHere), logger)
+	svcRunning, svcPointsHere, _ := inspectServiceBinding(binExePath)
+	terminateInstallDirProcesses(plan.InstallDir, plan.ExePath, uint32(plan.PidToWait), !(svcRunning && svcPointsHere), logger)
 	time.Sleep(350 * time.Millisecond)
 
 	// MSI direct passive upgrade flow
 	if strings.TrimSpace(plan.MsiPath) != "" {
 		logger.logf("Running native MSI upgrade: %s", plan.MsiPath)
-		cmd := exec.Command(
-			"msiexec.exe",
-			"/i", plan.MsiPath,
-			"/passive",
-			fmt.Sprintf("APPLICATIONFOLDER=%s", plan.InstallDir),
-		)
+		msiClean := strings.ReplaceAll(plan.MsiPath, `"`, "")
+		dirClean := strings.ReplaceAll(strings.TrimRight(plan.InstallDir, `\`), `"`, "")
+		cmd := exec.Command("msiexec.exe")
+		// msiexec requires property value quoting as PROPERTY="value with spaces", not "PROPERTY=value".
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CmdLine: fmt.Sprintf(`msiexec.exe /i "%s" /passive APPLICATIONFOLDER="%s"`, msiClean, dirClean),
+		}
 		if err := cmd.Run(); err != nil {
 			logger.logf("msiexec failed: %v", err)
 			writeApplyResult(&plan, false, fmt.Errorf("msiexec failed: %w", err))
@@ -320,7 +355,7 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
 func runPrivilegedUpdateStep(plan *WindowsUpdatePlan, logger *updateLogger) error {
 	binDir := filepath.Join(plan.InstallDir, "resources", "bin")
 	binExePath := filepath.Join(binDir, "hacbox-core.exe")
-	svcRunning, svcPointsHere := inspectServiceBinding(binExePath)
+	svcRunning, svcPointsHere, svcDataDir := inspectServiceBinding(binExePath)
 	changedCore, skipRel := diffCoreBinaries(plan.SourceDir, plan.InstallDir)
 	coreChanged := len(changedCore) > 0
 	manageService := svcRunning && svcPointsHere && coreChanged
@@ -395,8 +430,8 @@ func runPrivilegedUpdateStep(plan *WindowsUpdatePlan, logger *updateLogger) erro
 			return rollbackServiceUpdate(fmt.Sprintf("failed to start updated %s", ServiceName), startErr)
 		}
 		newHash := fileSHA256Hex(binExePath)
-		dataDir := ""
-		if strings.TrimSpace(plan.EndpointPath) != "" {
+		dataDir := strings.TrimSpace(svcDataDir)
+		if dataDir == "" && strings.TrimSpace(plan.EndpointPath) != "" {
 			dataDir = filepath.Dir(plan.EndpointPath)
 		}
 		ready := true
@@ -434,7 +469,7 @@ func waitForPIDExit(pid uint32, timeout time.Duration) {
 	_, _ = windows.WaitForSingleObject(h, uint32(timeout/time.Millisecond))
 }
 
-func terminateInstallDirProcesses(installDir, exePath string, includeStdioCore bool, logger *updateLogger) {
+func terminateInstallDirProcesses(installDir, exePath string, pidToWait uint32, includeStdioCore bool, logger *updateLogger) {
 	normDir := strings.ToLower(filepath.Clean(installDir))
 	normExe := strings.ToLower(filepath.Clean(exePath))
 	selfPID := uint32(os.Getpid())
@@ -453,7 +488,7 @@ func terminateInstallDirProcesses(installDir, exePath string, includeStdioCore b
 	for {
 		pid := entry.ProcessID
 		name := strings.ToLower(windows.UTF16ToString(entry.ExeFile[:]))
-		targetMatch := name == "hacbox.exe" || (includeStdioCore && name == "hacbox-core.exe")
+		targetMatch := name == "hacbox.exe" || (pidToWait > 0 && pid == pidToWait) || (includeStdioCore && name == "hacbox-core.exe")
 		if pid != 0 && pid != selfPID && targetMatch {
 			if img := strings.ToLower(filepath.Clean(queryProcessImagePath(pid))); img != "" {
 				if img == normExe || strings.HasPrefix(img, normDir+string(os.PathSeparator)) {
@@ -505,26 +540,53 @@ func isDirWritableNative(dir string) bool {
 	return true
 }
 
-func inspectServiceBinding(expectedCoreExe string) (running bool, pointsHere bool) {
+func extractServiceDataDir(binLine string) string {
+	idx := strings.Index(strings.ToLower(binLine), "--data-dir")
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(binLine[idx+len("--data-dir"):])
+	rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
+	if rest == "" {
+		return ""
+	}
+	if strings.HasPrefix(rest, `"`) {
+		rest = rest[1:]
+		if end := strings.IndexByte(rest, '"'); end >= 0 {
+			return strings.TrimSpace(rest[:end])
+		}
+		return strings.TrimSpace(rest)
+	}
+	if end := strings.IndexAny(rest, " \t"); end >= 0 {
+		return strings.TrimSpace(rest[:end])
+	}
+	return strings.TrimSpace(rest)
+}
+
+func inspectServiceBinding(expectedCoreExe string) (running bool, pointsHere bool, svcDataDir string) {
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
-		return false, false
+		return false, false, ""
 	}
 	defer windows.CloseServiceHandle(scm)
 
 	namePtr, err := windows.UTF16PtrFromString(ServiceName)
 	if err != nil {
-		return false, false
+		return false, false, ""
 	}
 	svcHandle, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG)
 	if err != nil {
-		return false, false
+		return false, false, ""
 	}
 	defer windows.CloseServiceHandle(svcHandle)
 
 	var st windows.SERVICE_STATUS
 	if err := windows.QueryServiceStatus(svcHandle, &st); err == nil {
-		running = st.CurrentState == windows.SERVICE_RUNNING
+		running = st.CurrentState == windows.SERVICE_RUNNING ||
+			st.CurrentState == windows.SERVICE_START_PENDING ||
+			st.CurrentState == windows.SERVICE_STOP_PENDING ||
+			st.CurrentState == windows.SERVICE_CONTINUE_PENDING ||
+			st.CurrentState == windows.SERVICE_PAUSE_PENDING
 	}
 
 	var needed uint32
@@ -533,12 +595,14 @@ func inspectServiceBinding(expectedCoreExe string) (running bool, pointsHere boo
 		buf := make([]byte, needed)
 		cfg := (*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0]))
 		if err := windows.QueryServiceConfig(svcHandle, cfg, needed, &needed); err == nil && cfg.BinaryPathName != nil {
-			binLine := strings.ToLower(windows.UTF16PtrToString(cfg.BinaryPathName))
+			rawLine := windows.UTF16PtrToString(cfg.BinaryPathName)
+			binLine := strings.ToLower(rawLine)
 			target := strings.ToLower(filepath.Clean(expectedCoreExe))
 			pointsHere = strings.Contains(binLine, target)
+			svcDataDir = extractServiceDataDir(rawLine)
 		}
 	}
-	return running, pointsHere
+	return running, pointsHere, svcDataDir
 }
 
 func stopServiceNative(name string, timeout time.Duration) error {

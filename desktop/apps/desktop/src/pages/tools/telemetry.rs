@@ -1245,8 +1245,10 @@ pub fn view_logs(
                 st.tools.log_paused = next;
                 if next {
                     st.tools.frozen_logs = st.logs.entries().to_vec();
+                    st.tools.log_paused_at_seq = st.logs.total_pushed();
                 } else {
                     st.tools.frozen_logs.clear();
+                    st.tools.log_paused_at_seq = 0;
                 }
             },
         ),
@@ -1273,6 +1275,9 @@ pub fn view_logs(
             |st: &mut HacAppState| {
                 st.logs.clear();
                 st.tools.frozen_logs.clear();
+                if st.tools.log_paused {
+                    st.tools.log_paused_at_seq = st.logs.total_pushed();
+                }
                 st.dispatch(AppCommand::ClearLogs);
             },
         ),
@@ -1346,9 +1351,11 @@ pub fn view_logs(
     };
 
     let count_sub = if state.tools.log_paused {
-        let live_len = state.logs.entries().len();
         let frozen_len = state.tools.frozen_logs.len();
-        let delta = live_len.saturating_sub(frozen_len);
+        let delta = state
+            .logs
+            .total_pushed()
+            .saturating_sub(state.tools.log_paused_at_seq);
         if delta > 0 {
             match s.locale {
                 ResolvedLocale::En => format!("{frozen_len} (Paused, +{delta} buffered)"),

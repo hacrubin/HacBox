@@ -2851,10 +2851,11 @@ func percentDecode(s string) string {
 	if s == "" {
 		return ""
 	}
-	if dec, err := url.QueryUnescape(s); err == nil {
+	// RFC 3986 fragments treat '+' literally (e.g. "#US+01", "#HK+IEPL"); try PathUnescape first.
+	if dec, err := url.PathUnescape(s); err == nil {
 		return strings.TrimSpace(dec)
 	}
-	if dec, err := url.PathUnescape(s); err == nil {
+	if dec, err := url.QueryUnescape(s); err == nil {
 		return strings.TrimSpace(dec)
 	}
 	return strings.TrimSpace(s)

@@ -229,12 +229,37 @@ func RedactPolicy(state model.StateSnapshot) []map[string]any {
 	for _, g := range state.RuntimeGroups {
 		live[g.Tag] = g
 	}
+	var offlineMembers map[string][]string
+	if len(live) == 0 && len(state.Profiles) > 0 {
+		effective := make([]model.PolicyGroup, 0)
+		for _, g := range state.PolicyGroups {
+			if g.OriginGroupId == owner {
+				effective = append(effective, g)
+			}
+		}
+		if len(effective) > 0 {
+			if _, _, compiled, err := config.CompilePolicyGroupSnapshot(
+				state.Settings.SelectedProfileId,
+				grp.ID,
+				state.Profiles,
+				effective,
+				state.PolicyGroups,
+				state.Settings,
+			); err == nil {
+				offlineMembers = compiled
+			}
+		}
+	}
 	out := make([]map[string]any, 0)
 	for _, g := range state.PolicyGroups {
 		if g.OriginGroupId != owner {
 			continue
 		}
-		row := map[string]any{"id": g.ID, "tag": label(g.Tag), "type": g.Type, "selected": label(g.Selected), "members": labels(g.MemberRefs)}
+		members := g.MemberRefs
+		if len(offlineMembers[g.Tag]) > 0 {
+			members = offlineMembers[g.Tag]
+		}
+		row := map[string]any{"id": g.ID, "tag": label(g.Tag), "type": g.Type, "selected": label(g.Selected), "members": labels(members)}
 		if runtime, ok := live[g.Tag]; ok {
 			row["selected"], row["members"] = label(runtime.Selected), labels(runtime.All)
 			row["resolved"], row["chain"], row["delayMs"] = label(runtime.Resolved), labels(runtime.Chain), runtime.DelayMs

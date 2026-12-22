@@ -221,7 +221,13 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 }
 
 func agentTarget(raw string) string {
-	target := strings.TrimPrefix(raw, "pg:")
+	target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "pg:"))
+	if strings.EqualFold(target, "direct") {
+		return "direct"
+	}
+	if strings.EqualFold(target, "block") {
+		return "block"
+	}
 	if n, err := strconv.ParseInt(strings.TrimPrefix(target, "node:"), 10, 64); err == nil {
 		return topology.NodeTag(n)
 	}

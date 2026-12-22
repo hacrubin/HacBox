@@ -1042,14 +1042,24 @@ impl TrafficHistory {
 #[derive(Debug, Clone, Default)]
 pub struct LogBuffer {
     entries: Vec<CoreLogEntry>,
+    total_pushed: u64,
 }
 
 impl LogBuffer {
     pub fn replace_all(&mut self, mut logs: Vec<CoreLogEntry>) {
         logs.sort_by(compare_log_entries);
+        let prev_last_id = self.entries.last().map(|e| e.id).unwrap_or(0);
+        let new_last_id = logs.last().map(|e| e.id).unwrap_or(0);
+        let newly_added = if new_last_id < prev_last_id {
+            // Core restarted and log IDs reset from 1; count all incoming entries.
+            logs.len() as u64
+        } else {
+            logs.iter().filter(|e| e.id > prev_last_id).count() as u64
+        };
         if logs.len() > MAX_RECENT_LOGS {
             logs.drain(0..(logs.len() - MAX_RECENT_LOGS));
         }
+        self.total_pushed = self.total_pushed.saturating_add(newly_added);
         self.entries = logs;
     }
 
@@ -1058,6 +1068,7 @@ impl LogBuffer {
             return;
         }
         self.entries.push(entry);
+        self.total_pushed = self.total_pushed.saturating_add(1);
         if self.entries.len() > MAX_RECENT_LOGS {
             self.entries
                 .drain(0..(self.entries.len() - MAX_RECENT_LOGS));
@@ -1070,6 +1081,10 @@ impl LogBuffer {
 
     pub fn entries(&self) -> &[CoreLogEntry] {
         &self.entries
+    }
+
+    pub fn total_pushed(&self) -> u64 {
+        self.total_pushed
     }
 }
 
@@ -1105,6 +1120,7 @@ pub struct ToolUiState {
     // Logs
     pub log_search_edit: TextEdit,
     pub log_paused: bool,
+    pub log_paused_at_seq: u64,
     pub frozen_logs: Vec<CoreLogEntry>,
 
     // Tailscale
@@ -1167,6 +1183,7 @@ impl Default for ToolUiState {
             conn_outbound_filter: 0,
             log_search_edit: TextEdit::default(),
             log_paused: false,
+            log_paused_at_seq: 0,
             frozen_logs: Vec::new(),
             ts_tab: 0,
             ts_hostname_edit: TextEdit::default(),

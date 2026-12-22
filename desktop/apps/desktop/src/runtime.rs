@@ -3157,6 +3157,9 @@ impl RuntimeController {
                         )
                         .map_err(|e| e.to_string())?;
                         if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
+                            // Stop running core ONLY after validation succeeds so invalid input
+                            // never disconnects an active session.
+                            let _ = self.core.core_stop();
                             hacbox_platform::migrate_data_dir_contents(current_dir, &validated)
                                 .map_err(|e| e.to_string())?;
                         }
@@ -3178,6 +3181,7 @@ impl RuntimeController {
                         )
                         .map_err(|e| e.to_string())?;
                         if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
+                            let _ = self.core.core_stop();
                             hacbox_platform::migrate_data_dir_contents(current_dir, &validated)
                                 .map_err(|e| e.to_string())?;
                         }

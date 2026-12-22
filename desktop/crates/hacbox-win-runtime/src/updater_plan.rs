@@ -88,33 +88,82 @@ impl Default for WindowsNativeUpdateApplier {
 }
 
 impl WindowsNativeUpdateApplier {
+    fn append_apply_log(log_path: &Path, line: &str) {
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn write_early_failure(
+        log_path: &Path,
+        result_path: &Path,
+        target_version: &str,
+        err: &PlatformError,
+    ) {
+        Self::append_apply_log(log_path, &format!("PRE-SPAWN ERROR: {err}"));
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let payload = serde_json::json!({
+            "ok": false,
+            "targetVersion": target_version,
+            "error": err.to_string(),
+            "timestampMs": ts,
+            "logPath": log_path.to_string_lossy(),
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            let _ = std::fs::write(result_path, text);
+        }
+    }
+
     fn spawn_native_updater(
         updates_dir: &Path,
         core_source_exe: &Path,
         plan: &WindowsUpdatePlan,
     ) -> PlatformResult<()> {
-        let updater_exe = updates_dir.join("hacbox-updater.exe");
+        // Best-effort cleanup of stale timestamped/legacy updater copies from previous runs.
+        if let Ok(entries) = std::fs::read_dir(updates_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if (name == "hacbox-updater.exe"
+                    || (name.starts_with("hacbox-updater-") && name.ends_with(".exe")))
+                    && entry.path().is_file()
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let updater_exe = updates_dir.join(format!("hacbox-updater-{stamp}.exe"));
         let plan_path = updates_dir.join("update-plan.json");
         if let Some(ref res_path) = plan.result_path {
             let _ = std::fs::remove_file(res_path);
         }
-        // Write a pre-spawn diagnostic header before starting the updater so apply-update.log
-        // always exists even if AV or OS policy terminates the helper immediately.
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&plan.log_path)
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "--- Handoff to hacbox-updater.exe pid={} target={} installDir={} ---",
+        Self::append_apply_log(
+            Path::new(&plan.log_path),
+            &format!(
+                "--- Handoff to {} pid={} target={} installDir={} ---",
+                updater_exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("hacbox-updater.exe"),
                 plan.pid_to_wait,
                 plan.target_version.as_deref().unwrap_or("unknown"),
                 plan.install_dir
-            );
-        }
-        let _ = std::fs::remove_file(&updater_exe);
+            ),
+        );
         std::fs::copy(core_source_exe, &updater_exe)?;
         let json = serde_json::to_string_pretty(plan)
             .map_err(|e| PlatformError::Other(format!("failed to encode update plan: {e}")))?;
@@ -237,7 +286,43 @@ impl UpdateApplier for WindowsNativeUpdateApplier {
         };
         let log_path = req.updates_dir.join("apply-update.log");
         let result_path = req.updates_dir.join("last-apply-result.json");
+        // Always record pre-flight start in apply-update.log so even early ZIP/path failures
+        // leave a clear diagnostic trail (never an empty updates/ folder with only state.json).
+        Self::append_apply_log(
+            &log_path,
+            &format!(
+                "=== ApplyUpdate requested pid={} target={} pkg={} installDir={} ===",
+                req.current_pid,
+                req.target_version,
+                req.package_path.display(),
+                install_dir.display()
+            ),
+        );
+        let res = self.apply_update_inner(
+            req,
+            install_dir,
+            exe_path,
+            installed_core_exe,
+            log_path.clone(),
+            result_path.clone(),
+        );
+        if let Err(ref err) = res {
+            Self::write_early_failure(&log_path, &result_path, &req.target_version, err);
+        }
+        res
+    }
+}
 
+impl WindowsNativeUpdateApplier {
+    fn apply_update_inner(
+        &self,
+        req: &UpdateApplyRequest,
+        install_dir: PathBuf,
+        exe_path: PathBuf,
+        installed_core_exe: PathBuf,
+        log_path: PathBuf,
+        result_path: PathBuf,
+    ) -> PlatformResult<UpdateApplyOutcome> {
         let pkg_lower = req.package_path.to_string_lossy().to_ascii_lowercase();
         if pkg_lower.ends_with(".msi") {
             if !installed_core_exe.exists() {

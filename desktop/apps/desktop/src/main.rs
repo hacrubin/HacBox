@@ -95,18 +95,63 @@ fn view_sidebar(
         state.status.state,
         CoreState::Starting | CoreState::Stopping
     );
-    let headline = if is_running {
-        state
-            .active_profile()
-            .map(|p| p.name.as_str())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or(s.status_connected)
+    let headline: String = if is_running {
+        if state
+            .settings
+            .outbound_mode
+            .trim()
+            .eq_ignore_ascii_case("DIRECT")
+        {
+            s.mode_direct.to_string()
+        } else if state.settings.policy_groups_enabled.unwrap_or(false)
+            && let Some(rg) = state
+                .runtime_groups
+                .iter()
+                .find(|g| {
+                    !state.egress_target_group_tag.trim().is_empty()
+                        && g.tag == state.egress_target_group_tag
+                })
+                .or_else(|| state.runtime_groups.first())
+        {
+            let raw = if !rg.resolved.trim().is_empty() {
+                rg.resolved.as_str()
+            } else {
+                rg.selected.as_str()
+            };
+            if raw.trim().eq_ignore_ascii_case("DIRECT") {
+                s.mode_direct.to_string()
+            } else if raw.trim().eq_ignore_ascii_case("BLOCK")
+                || raw.trim().eq_ignore_ascii_case("REJECT")
+            {
+                s.outbound_block.to_string()
+            } else if let Some(pid) = raw
+                .trim()
+                .strip_prefix("node_")
+                .or_else(|| raw.trim().strip_prefix("node:"))
+                .and_then(|v| v.parse::<i64>().ok())
+                && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
+                && !p.name.trim().is_empty()
+            {
+                p.name.clone()
+            } else if !rg.tag.trim().is_empty() {
+                rg.tag.clone()
+            } else {
+                s.status_connected.to_string()
+            }
+        } else {
+            state
+                .active_profile()
+                .map(|p| p.name.as_str())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(s.status_connected)
+                .to_string()
+        }
     } else if state.status.state == CoreState::Starting {
-        s.status_connecting
+        s.status_connecting.to_string()
     } else if state.status.state == CoreState::Stopping {
-        s.status_disconnecting
+        s.status_disconnecting.to_string()
     } else {
-        s.status_disconnected
+        s.status_disconnected.to_string()
     };
 
     let intake_label = if state.settings.tun_enabled {
@@ -166,7 +211,7 @@ fn view_sidebar(
         status: SidebarStatusSnapshot {
             is_running,
             is_busy,
-            headline,
+            headline: &headline,
             intake_label,
             mode_label,
             intake_tone,

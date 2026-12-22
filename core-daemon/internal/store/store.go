@@ -2636,6 +2636,39 @@ func (s *Store) ReplaceSyncedState(
 		s.data.CustomRuleSets = append([]model.RuleSetEntry(nil), customRuleSets...)
 	}
 	s.normalizeLocked()
+	// After partial or cross-device Cloud Sync restores, repair any dangling SelectedProfileId
+	// or LastProfileByGroup entry that no longer exists in the restored profile list.
+	if len(s.data.Profiles) == 0 {
+		if s.data.Settings.SelectedProfileId > 0 {
+			s.data.Settings.SelectedProfileId = 0
+		}
+		s.data.Settings.LastProfileByGroup = nil
+	} else {
+		profileGroup := make(map[int64]int64, len(s.data.Profiles))
+		for _, p := range s.data.Profiles {
+			profileGroup[p.ID] = p.GroupID
+		}
+		if s.data.Settings.SelectedProfileId > 0 {
+			if _, ok := profileGroup[s.data.Settings.SelectedProfileId]; !ok {
+				var fallbackID int64
+				for _, p := range s.data.Profiles {
+					if p.GroupID == s.data.Settings.SelectedGroupId {
+						fallbackID = p.ID
+						break
+					}
+				}
+				if fallbackID == 0 {
+					fallbackID = s.data.Profiles[0].ID
+				}
+				s.data.Settings.SelectedProfileId = fallbackID
+			}
+		}
+		for gid, pid := range s.data.Settings.LastProfileByGroup {
+			if pGid, ok := profileGroup[pid]; !ok || (gid > 0 && pGid != gid) {
+				delete(s.data.Settings.LastProfileByGroup, gid)
+			}
+		}
+	}
 	return s.commitLocked(prev)
 }
 

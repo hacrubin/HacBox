@@ -116,14 +116,14 @@ impl TraySnapshot {
         let active_sub_id = selected
             .map(|p| p.group_id)
             .unwrap_or(snap.settings.selected_group_id);
-        let primary = if snap.settings.policy_groups_enabled.unwrap_or(false) && self.connected {
-            snap.runtime_groups
-                .as_deref()
-                .and_then(|list| list.first())
-                .filter(|g| g.selectable && g.group_type.eq_ignore_ascii_case("selector"))
+        let active_group = if snap.settings.policy_groups_enabled.unwrap_or(false) && self.connected
+        {
+            snap.runtime_groups.as_deref().and_then(|list| list.first())
         } else {
             None
         };
+        let primary =
+            active_group.filter(|g| g.selectable && g.group_type.eq_ignore_ascii_case("selector"));
 
         let mut member_ids: Option<HashSet<i64>> = None;
         let mut tracks_active_sub = false;
@@ -179,26 +179,50 @@ impl TraySnapshot {
         }
         self.quick_nodes = quick;
 
-        let active_resolved_id = primary
-            .and_then(|pg| {
-                let raw = if !pg.resolved.trim().is_empty() {
-                    pg.resolved.as_str()
-                } else {
-                    pg.selected.as_str()
-                };
-                raw.strip_prefix("node_")
-                    .and_then(|s| s.parse::<i64>().ok())
-            })
-            .or_else(|| selected.map(|p| p.id))
-            .unwrap_or(snap.settings.selected_profile_id);
-        self.active_profile_id = active_resolved_id;
-        self.active_profile_name = snap
-            .profiles
-            .iter()
-            .find(|p| p.id == active_resolved_id)
-            .map(|p| p.name.clone())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| snap.status.active_profile_name.clone());
+        let resolved_builtin = active_group.and_then(|pg| {
+            let raw = if !pg.resolved.trim().is_empty() {
+                pg.resolved.trim()
+            } else {
+                pg.selected.trim()
+            };
+            if raw.eq_ignore_ascii_case("DIRECT") {
+                Some("DIRECT")
+            } else if raw.eq_ignore_ascii_case("BLOCK") || raw.eq_ignore_ascii_case("REJECT") {
+                Some("BLOCK")
+            } else {
+                None
+            }
+        });
+        if let Some(builtin) = resolved_builtin {
+            let s = strings(Locale::from_code(&self.language));
+            self.active_profile_id = 0;
+            self.active_profile_name = if builtin == "DIRECT" {
+                s.mode_direct.to_string()
+            } else {
+                s.outbound_block.to_string()
+            };
+        } else {
+            let active_resolved_id = active_group
+                .and_then(|pg| {
+                    let raw = if !pg.resolved.trim().is_empty() {
+                        pg.resolved.as_str()
+                    } else {
+                        pg.selected.as_str()
+                    };
+                    raw.strip_prefix("node_")
+                        .and_then(|s| s.parse::<i64>().ok())
+                })
+                .or_else(|| selected.map(|p| p.id))
+                .unwrap_or(snap.settings.selected_profile_id);
+            self.active_profile_id = active_resolved_id;
+            self.active_profile_name = snap
+                .profiles
+                .iter()
+                .find(|p| p.id == active_resolved_id)
+                .map(|p| p.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| snap.status.active_profile_name.clone());
+        }
     }
 
     pub fn apply_update_state(&mut self, upd: &DesktopUpdateState) {
