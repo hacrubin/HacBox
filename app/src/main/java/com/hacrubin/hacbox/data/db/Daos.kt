@@ -77,15 +77,28 @@ interface ProxyProfileDao {
     @Query("DELETE FROM proxy_profiles WHERE groupId = :groupId")
     suspend fun deleteByGroup(groupId: Long)
 
-    @Query("UPDATE proxy_profiles SET latencyMs = :latencyMs WHERE id = :id")
-    suspend fun updateLatency(id: Long, latencyMs: Int)
-
     @Query("""UPDATE proxy_profiles SET latencyMs = :latencyMs
         WHERE id = :id AND groupId = :groupId AND protocol = :protocol
-        AND server = :server AND serverPort = :port AND configJson = :config""")
+        AND server = :server AND serverPort = :port AND configJson = :config
+        AND (:latencyMs != -1 OR latencyMs = 0)""")
     suspend fun updateProbeLatency(
         id: Long, groupId: Long, protocol: String, server: String, port: Int, config: String, latencyMs: Int,
     ): Int
+
+    @Transaction
+    suspend fun updateProbeLatencies(updates: List<Pair<ProxyProfileEntity, Int>>) {
+        for ((profile, latencyMs) in updates) {
+            updateProbeLatency(
+                profile.id,
+                profile.groupId,
+                profile.protocol,
+                profile.server,
+                profile.serverPort,
+                profile.configJson,
+                latencyMs,
+            )
+        }
+    }
 
     @Query("UPDATE proxy_profiles SET latencyMs = -1 WHERE groupId = :groupId")
     suspend fun clearLatencyByGroup(groupId: Long)
@@ -259,6 +272,14 @@ interface TrafficStatsDao {
 
     @Query("SELECT * FROM traffic_hourly WHERE dayKey = :dayKey ORDER BY hour ASC")
     fun observeHourlyForDay(dayKey: String): Flow<List<TrafficHourlyEntity>>
+
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM app_traffic_daily LIMIT 1) " +
+            "OR EXISTS(SELECT 1 FROM domain_traffic_daily LIMIT 1) " +
+            "OR EXISTS(SELECT 1 FROM node_traffic_daily LIMIT 1) " +
+            "OR EXISTS(SELECT 1 FROM traffic_hourly LIMIT 1)",
+    )
+    fun observeHasAnyHistory(): Flow<Boolean>
 
     @Query(
         "UPDATE app_traffic_daily SET proxyUp = proxyUp + :pu, proxyDown = proxyDown + :pd, " +

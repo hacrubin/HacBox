@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.compositeOver
@@ -248,13 +249,21 @@ internal fun buildPolicyGroupDisplayModels(
     includeCandidates: Boolean = true,
     checkActive: () -> Unit = {},
 ): List<PolicyGroupDisplayModel> {
-    val profileById = profiles.associateBy { it.id }
+    val profileById = HashMap<Long, ProxyProfileEntity>(profiles.size)
+    val profilesByGroup = HashMap<Long, ArrayList<ProxyProfileEntity>>()
+    for (p in profiles) {
+        profileById[p.id] = p
+        profilesByGroup.getOrPut(p.groupId) { ArrayList() }.add(p)
+    }
     val persistedByTag = persistedGroups.associateBy { it.tag }
     val runtimeByTag = runtimeGroups.associateBy { it.tag }
     val sourceNameById = HashMap<Long, String>()
+    val resolvedChains = HashMap<String, Pair<List<String>, Int>>()
+    val baseNodeCandidates = HashMap<Long, PolicyCandidateUi>()
 
+    val hiddenTags = persistedGroups.filter { it.hidden }.mapTo(HashSet()) { it.tag }
     val orderedTags = linkedSetOf<String>()
-    runtimeGroups.forEach { orderedTags += it.tag }
+    runtimeGroups.forEach { if (it.tag !in hiddenTags) orderedTags += it.tag }
     persistedGroups.filterNot { it.hidden }.forEach { orderedTags += it.tag }
 
     fun displayTag(raw: String): String = when (raw.lowercase()) {
@@ -308,17 +317,26 @@ internal fun buildPolicyGroupDisplayModels(
                 }
             }.toSet()
             val isImported = dto.originGroupId > 0L
-            profiles.forEach { p ->
-                if (p.protocolEnum == ProxyProtocol.CUSTOM) return@forEach
-                if (allowedGroups.isNotEmpty() && p.groupId !in allowedGroups) return@forEach
-                val matchName = if (isImported) {
-                    sourceNameById.getOrPut(p.id) { decodeConfig(p).sourceName.trim() }.ifEmpty { p.name }
-                } else {
-                    p.name
+            val needsRegex = incRe != null || excRe != null
+            fun visitProfile(p: ProxyProfileEntity) {
+                if (p.protocolEnum == ProxyProtocol.CUSTOM) return
+                if (needsRegex) {
+                    val matchName = if (isImported) {
+                        sourceNameById.getOrPut(p.id) { decodeConfig(p).sourceName.trim() }.ifEmpty { p.name }
+                    } else {
+                        p.name
+                    }
+                    if (incRe != null && !incRe.containsMatchIn(matchName)) return
+                    if (excRe != null && excRe.containsMatchIn(matchName)) return
                 }
-                if (incRe != null && !incRe.containsMatchIn(matchName)) return@forEach
-                if (excRe != null && excRe.containsMatchIn(matchName)) return@forEach
                 out += "node_${p.id}"
+            }
+            if (allowedGroups.isNotEmpty()) {
+                for (gid in allowedGroups.sorted()) {
+                    profilesByGroup[gid]?.forEach(::visitProfile)
+                }
+            } else {
+                profiles.forEach(::visitProfile)
             }
         }
         out.toList()
@@ -374,9 +392,12 @@ internal fun buildPolicyGroupDisplayModels(
     }
 
     fun resolveChain(startTag: String, depth: Int = 0): Pair<List<String>, Int> {
+        if (depth == 0) {
+            resolvedChains[startTag]?.let { return it }
+        }
         if (depth > 5) return listOf(startTag) to -1
         val rt = runtimeByTag[startTag]
-        if (rt != null) {
+        val computed: Pair<List<String>, Int> = if (rt != null) {
             val chain = rt.chain.ifEmpty { listOfNotNull(rt.selected.takeIf { it.isNotBlank() }) }
             val leaf = chain.lastOrNull().orEmpty()
             val delay = if (rt.delayMs >= 0) {
@@ -384,21 +405,29 @@ internal fun buildPolicyGroupDisplayModels(
             } else {
                 leaf.removePrefix("node_").toLongOrNull()?.let { profileById[it]?.latencyMs } ?: -1
             }
-            return chain to delay
-        }
-        val dto = persistedByTag[startTag]
-        if (dto != null) {
-            val chosen = offlineSelection(dto)
-            if (chosen.isBlank()) return emptyList<String>() to -1
-            if (persistedByTag.containsKey(chosen) || runtimeByTag.containsKey(chosen)) {
-                val (sub, d) = resolveChain(chosen, depth + 1)
-                return (listOf(chosen) + sub) to d
+            chain to delay
+        } else {
+            val dto = persistedByTag[startTag]
+            if (dto != null) {
+                val chosen = offlineSelection(dto)
+                if (chosen.isBlank()) {
+                    emptyList<String>() to -1
+                } else if (persistedByTag.containsKey(chosen) || runtimeByTag.containsKey(chosen)) {
+                    val (sub, d) = resolveChain(chosen, depth + 1)
+                    (listOf(chosen) + sub) to d
+                } else {
+                    val delay = chosen.removePrefix("node_").toLongOrNull()?.let { profileById[it]?.latencyMs } ?: -1
+                    listOf(chosen) to delay
+                }
+            } else {
+                val delay = startTag.removePrefix("node_").toLongOrNull()?.let { profileById[it]?.latencyMs } ?: -1
+                listOf(startTag) to delay
             }
-            val delay = chosen.removePrefix("node_").toLongOrNull()?.let { profileById[it]?.latencyMs } ?: -1
-            return listOf(chosen) to delay
         }
-        val delay = startTag.removePrefix("node_").toLongOrNull()?.let { profileById[it]?.latencyMs } ?: -1
-        return listOf(startTag) to delay
+        if (depth == 0) {
+            resolvedChains[startTag] = computed
+        }
+        return computed
     }
 
     fun formatTypeLabel(type: String, intervalSec: Int): String = when (type.lowercase()) {
@@ -500,25 +529,32 @@ internal fun buildPolicyGroupDisplayModels(
                     )
                 }
                 profile != null -> {
-                    val isChain = profile.protocolEnum == ProxyProtocol.CHAIN
-                    val cfg = if (isChain) decodeConfig(profile) else null
-                    val subLine = if (isChain && cfg != null) {
-                        formatChainSummary(cfg)
-                    } else {
-                        "${profile.server}:${profile.serverPort}"
+                    val base = baseNodeCandidates.getOrPut(profile.id) {
+                        val isChain = profile.protocolEnum == ProxyProtocol.CHAIN
+                        val cfg = if (isChain) decodeConfig(profile) else null
+                        val subLine = if (isChain && cfg != null) {
+                            formatChainSummary(cfg)
+                        } else {
+                            "${profile.server}:${profile.serverPort}"
+                        }
+                        PolicyCandidateUi(
+                            targetTag = mTag,
+                            displayName = stripLeadingGroupEmoji(profile.name, stripEmojis),
+                            badgeText = if (isChain) "CHAIN" else profile.protocolEnum.shortTag,
+                            badgeTone = PillTone.NEUTRAL,
+                            subLine = subLine,
+                            latencyMs = profile.latencyMs,
+                            isBuiltIn = false,
+                            isDirect = false,
+                            isBlock = false,
+                            profile = profile,
+                        )
                     }
-                    PolicyCandidateUi(
-                        targetTag = mTag,
-                        displayName = stripLeadingGroupEmoji(profile.name, stripEmojis),
-                        badgeText = if (isChain) "CHAIN" else profile.protocolEnum.shortTag,
-                        badgeTone = PillTone.NEUTRAL,
-                        subLine = subLine,
-                        latencyMs = rtDelay ?: profile.latencyMs,
-                        isBuiltIn = false,
-                        isDirect = false,
-                        isBlock = false,
-                        profile = profile,
-                    )
+                    if (rtDelay != null && rtDelay != base.latencyMs) {
+                        base.copy(latencyMs = rtDelay)
+                    } else {
+                        base
+                    }
                 }
                 else -> PolicyCandidateUi(
                     targetTag = mTag,
@@ -813,7 +849,11 @@ internal fun PolicyGroupsContent(
                 val shape = if (last) RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp) else RectangleShape
                 Column(
                     modifier = Modifier
-                        .animateItem(placementSpec = null)
+                        .animateItem(
+                            fadeInSpec = tween(160, easing = FastOutSlowInEasing),
+                            fadeOutSpec = null,
+                            placementSpec = null,
+                        )
                         .graphicsLayer { alpha = if (isDirectMode) 0.70f else 1f }
                         .background(surfaces.card, shape)
                         .padding(horizontal = 12.dp)
@@ -885,18 +925,30 @@ private fun PolicyAccordionCard(
     var menuOpen by remember { mutableStateOf(false) }
     val hasGroupMenu = onEditGroup != null || onDeleteGroup != null
     val hasLazyRows = policyLazyRows(group.candidates.size, columns, expanded) > 0
-    val header = if (hasLazyRows) {
-        modifier.clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+    val cardShape = if (hasLazyRows) {
+        RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     } else {
+        RoundedCornerShape(24.dp)
+    }
+    val cardModifier = if (!surfaces.isDark && !hasLazyRows) {
         modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 10.dp,
+                shape = cardShape,
+                clip = false,
+                ambientColor = Color.Black.copy(alpha = 0.045f),
+                spotColor = Color.Black.copy(alpha = 0.09f),
+            )
+    } else {
+        modifier.fillMaxWidth()
     }
 
-    FlCard(
-        modifier = header
-            .fillMaxWidth()
-            .graphicsLayer { alpha = if (isDirectMode) 0.70f else 1f },
-        cornerRadius = if (hasLazyRows) 0.dp else 24.dp,
-        contentPadding = PaddingValues(0.dp),
+    Surface(
+        modifier = cardModifier.graphicsLayer { alpha = if (isDirectMode) 0.70f else 1f },
+        shape = cardShape,
+        color = surfaces.card,
+        contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             modifier = Modifier

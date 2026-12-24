@@ -12,6 +12,7 @@ import com.hacrubin.hacbox.data.model.ControllerApplyOutcome
 import com.hacrubin.hacbox.data.model.CoreLogEntry
 import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.CoreStatsSnapshot
+import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.OutboundGroupSnapshot
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.PendingPolicyTemplate
@@ -27,6 +28,7 @@ import com.hacrubin.hacbox.data.repo.EgressIpInfo
 import com.hacrubin.hacbox.data.repo.EgressIpInspector
 import com.hacrubin.hacbox.data.repo.EgressIpUiState
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
+import com.hacrubin.hacbox.data.repo.sameProbeTarget
 import com.hacrubin.hacbox.data.repo.validateCandidateConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -37,7 +39,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,7 +59,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -163,6 +171,177 @@ internal class StartupSelectionCoordinator {
     }
 }
 
+internal class ProfileTestTracker {
+    private val lock = Any()
+    private val seq = AtomicLong(0L)
+    private val activeTasks = HashMap<Long, MutableSet<Long>>()
+    // An older slow timeout must not overwrite a new success, even after the
+    // newer task finishes. Removing its owner never revives an earlier one.
+    private val writers = HashMap<Long, Long>()
+
+    fun canWrite(taskId: Long, profileId: Long): Boolean = synchronized(lock) {
+        writers[profileId] == taskId
+    }
+    private val _testingProfileIds = MutableStateFlow<Set<Long>>(emptySet())
+    val testingProfileIds: StateFlow<Set<Long>> = _testingProfileIds.asStateFlow()
+
+    private fun publishLocked() {
+        if (activeTasks.isEmpty()) {
+            _testingProfileIds.value = emptySet()
+            return
+        }
+        val union = HashSet<Long>()
+        for (ids in activeTasks.values) {
+            union.addAll(ids)
+        }
+        _testingProfileIds.value = union
+    }
+
+    fun start(ids: Collection<Long>): Long = synchronized(lock) {
+        val taskId = seq.incrementAndGet()
+        if (ids.isNotEmpty()) {
+            activeTasks[taskId] = HashSet(ids)
+            ids.forEach { writers[it] = taskId }
+            publishLocked()
+        }
+        taskId
+    }
+
+    fun markDone(taskId: Long, doneIds: Collection<Long>) {
+        if (doneIds.isEmpty()) return
+        synchronized(lock) {
+            val cur = activeTasks[taskId] ?: return
+            var removed = false
+            for (id in doneIds) {
+                if (cur.remove(id)) removed = true
+            }
+            if (cur.isEmpty()) activeTasks.remove(taskId)
+            if (removed) publishLocked()
+        }
+    }
+
+    fun finish(taskId: Long) = synchronized(lock) {
+        writers.entries.removeAll { it.value == taskId }
+        if (activeTasks.remove(taskId) != null) {
+            publishLocked()
+        }
+    }
+}
+
+// Keep the O(groups * members) copy outside the lifecycle lock. Only touch
+// groups that contain the probed outbound or resolve through that outbound.
+internal fun mergeProbeDelays(
+    groups: List<OutboundGroupSnapshot>,
+    batch: Map<String, Int>,
+): List<OutboundGroupSnapshot> {
+    if (batch.isEmpty()) return groups
+    return groups.map { group ->
+        var delays: MutableMap<String, Int>? = null
+        fun apply(tag: String) {
+            val value = batch[tag] ?: return
+            if (group.delays[tag] == value) return
+            val target = delays ?: LinkedHashMap(group.delays).also { delays = it }
+            target[tag] = value
+        }
+        group.all.forEach(::apply)
+        group.delays.keys.forEach(::apply)
+        apply(group.resolved)
+        val resolved = batch[group.resolved] ?: group.delayMs
+        if (delays == null && resolved == group.delayMs) group
+        else group.copy(delays = delays ?: group.delays, delayMs = resolved)
+    }
+}
+
+internal class PolicyTestTracker {
+    private val owners = mutableMapOf<String, Any>()
+    private val _tags = MutableStateFlow<Set<String>>(emptySet())
+    val tags = _tags.asStateFlow()
+
+    @Synchronized fun start(tag: String): Any? {
+        if (tag in owners) return null
+        val owner = Any()
+        owners[tag] = owner
+        _tags.value = owners.keys.toSet()
+        return owner
+    }
+
+    @Synchronized fun finish(tag: String, owner: Any) {
+        if (owners[tag] !== owner) return
+        owners.remove(tag)
+        _tags.value = owners.keys.toSet()
+    }
+
+    @Synchronized fun reset() {
+        owners.clear()
+        _tags.value = emptySet()
+    }
+}
+
+// The service computes these from the exact rows used to build the running box.
+// Keep only digests here, not a second long-lived copy of connection credentials.
+internal fun ProxyProfileEntity.probeIdentity(
+    digest: java.security.MessageDigest = java.security.MessageDigest.getInstance("SHA-256"),
+): ByteArray {
+    digest.reset()
+    for (part in listOf(groupId.toString(), protocol, server, serverPort.toString(), configJson)) {
+        digest.update(part.toByteArray())
+        digest.update(0.toByte())
+    }
+    return digest.digest()
+}
+
+internal class ProbeRun(
+    val generation: Long,
+    val identities: Map<Long, ByteArray>,
+    val activeId: Long,
+) {
+    fun matches(profile: ProxyProfileEntity): Boolean =
+        identities[profile.id]?.contentEquals(profile.probeIdentity()) == true
+}
+
+internal suspend fun commitProbeBatch(
+    persist: suspend () -> Unit,
+    onFailure: suspend (Exception) -> Unit,
+    onCommitted: () -> Unit,
+) {
+    repeat(3) { attempt ->
+        try {
+            persist()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (attempt == 2) return onFailure(failure)
+            delay(30L * (attempt + 1))
+            return@repeat
+        }
+        return onCommitted()
+    }
+}
+
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal suspend fun <K, V> consumeBatchedChannel(
+    channel: Channel<Pair<K, V>>,
+    windowMs: Long = 150L,
+    onBatch: suspend (Map<K, V>) -> Unit,
+) {
+    while (true) {
+        val first = channel.receiveCatching().getOrNull() ?: return
+        val batch = linkedMapOf(first)
+        val start = System.nanoTime()
+        while (true) {
+            val remaining = windowMs - (System.nanoTime() - start) / 1_000_000L
+            if (remaining <= 0L) break
+            // Selection is atomic. Never cancel a receive after it has claimed a result.
+            val next = select<Pair<K, V>?> {
+                channel.onReceiveCatching { it.getOrNull() }
+                onTimeout(remaining) { null }
+            } ?: break
+            batch[next.first] = next.second
+        }
+        withContext(NonCancellable) { onBatch(batch) }
+    }
+}
+
 class CoreController(
     private val repository: HacBoxRepository,
 ) {
@@ -255,14 +434,60 @@ class CoreController(
     @Volatile
     private var linkChangeDebounceJob: Job? = null
 
-    private val _testingProfileIds = MutableStateFlow<Set<Long>>(emptySet())
-    val testingProfileIds: StateFlow<Set<Long>> = _testingProfileIds.asStateFlow()
+    @Volatile
+    private var tailscalePollJob: Job? = null
+    private val tailscaleWatcherLock = Any()
+    private val tailscaleReadMutex = Mutex()
+
+    private val profileTestTracker = ProfileTestTracker()
+    val testingProfileIds: StateFlow<Set<Long>> = profileTestTracker.testingProfileIds
 
     private val _runtimeGroups = MutableStateFlow<List<com.hacrubin.hacbox.data.model.OutboundGroupSnapshot>>(emptyList())
     val runtimeGroups: StateFlow<List<com.hacrubin.hacbox.data.model.OutboundGroupSnapshot>> = _runtimeGroups.asStateFlow()
 
-    private val _testingGroupTags = MutableStateFlow<Set<String>>(emptySet())
-    val testingGroupTags: StateFlow<Set<String>> = _testingGroupTags.asStateFlow()
+    private val policyTests = PolicyTestTracker()
+    val testingGroupTags = policyTests.tags
+    private val probeLock = Any()
+    @Volatile private var probeRun: ProbeRun? = null
+
+    private fun invalidateProbes() = synchronized(probeLock) {
+        probeRun = null
+        policyTests.reset()
+    }
+
+    private fun isCurrent(run: ProbeRun?) =
+        run != null && run === probeRun && _coreState.value == CoreState.RUNNING
+
+    private fun refreshProbeGroups(run: ProbeRun?) {
+        if (!isCurrent(run)) return
+        val fresh = CoreBridge.getOutboundGroups()
+        synchronized(probeLock) {
+            if (isCurrent(run)) _runtimeGroups.value = fresh
+        }
+    }
+
+    private suspend fun reportProbeStoreFailure(e: Exception) {
+        val lang = runCatching { repository.settings.current().language }
+            .getOrDefault(com.hacrubin.hacbox.data.model.AppLanguage.SYSTEM)
+        val strings = com.hacrubin.hacbox.ui.i18n.resolveStrings(lang)
+        onServiceError(strings.probeStoreFailed(e.javaClass.simpleName))
+    }
+
+    private suspend fun reportProbeFailure(e: Exception) {
+        val lang = runCatching { repository.settings.current().language }
+            .getOrDefault(com.hacrubin.hacbox.data.model.AppLanguage.SYSTEM)
+        val strings = com.hacrubin.hacbox.ui.i18n.resolveStrings(lang)
+        onServiceError(strings.probeTaskFailed(e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName))
+    }
+
+    private suspend fun persistProbes(
+        taskId: Long,
+        entries: List<Pair<ProxyProfileEntity, Int>>,
+    ) = commitProbeBatch(
+        persist = { repository.updateLatencies(entries) { profileTestTracker.canWrite(taskId, it) } },
+        onFailure = ::reportProbeStoreFailure,
+        onCommitted = { profileTestTracker.markDone(taskId, entries.map { it.first.id }) },
+    )
 
     private val _egressTargetGroupTag = MutableStateFlow<String?>(null)
     val egressTargetGroupTag: StateFlow<String?> = _egressTargetGroupTag.asStateFlow()
@@ -276,6 +501,8 @@ class CoreController(
         }
     }
 
+    private val groupTestLock = Any()
+    private val groupTestExecMutex = Mutex()
     @Volatile
     private var groupTestJob: Job? = null
 
@@ -320,7 +547,7 @@ class CoreController(
     private val coreEpoch = AtomicLong(0L)
     private val hostEpoch = AtomicLong(0L)
     private val routeEpoch = AtomicLong(0L)
-    private val appForeground = AtomicBoolean(true)
+    private val appForeground = AtomicBoolean(false)
     private val dashboardVisible = AtomicBoolean(false)
     private val pendingEgressResync = AtomicBoolean(false)
     private val networkMonitorBound = AtomicBoolean(false)
@@ -507,6 +734,11 @@ class CoreController(
         val prev = appForeground.getAndSet(foreground)
         if (foreground && !prev) {
             monitorWakeCallback?.invoke()
+        }
+        if (foreground && _coreState.value == CoreState.RUNNING) {
+            syncTailscaleWatcher()
+        } else if (!foreground) {
+            stopTailscaleWatcher()
         }
         scope.launch(egressScheduler) {
             if (!foreground) {
@@ -727,6 +959,38 @@ class CoreController(
     internal fun consumeAppTrafficClearRequest(): Boolean =
         appTrafficClearRequested.getAndSet(false)
 
+    // Every operation that reads a node and publishes its identity must exclude
+    // subscription replacement and deletion until commit. Wait for reload outside.
+    private suspend fun <T> withConfigurationWrite(action: suspend () -> T): T =
+        settingsWriteMutex.withLock { repository.configurationMutex.withLock { action() } }
+
+    internal suspend fun applyAgentSettings(
+        context: Context,
+        expected: AppSettings,
+        next: AppSettings,
+        dryRun: Boolean,
+        backup: () -> Unit,
+        authorize: () -> Unit,
+    ) = withConfigurationWrite {
+        repository.settings.withWriteLock { live, publish ->
+            check(live == expected)
+            repository.validateCandidateConfig(
+                context, next, requireNodeForPreview = true,
+                verifyPolicy = next.policyGroupsEnabled && (
+                    !live.policyGroupsEnabled || live.outboundMode != next.outboundMode ||
+                        live.activeRoutingProfileId != next.activeRoutingProfileId
+                ),
+            ).checkedAgentConfig()
+            backup()
+            if (!dryRun) {
+                authorize()
+                publish(next)
+                settingsCommitSeq.incrementAndGet()
+            }
+            Unit
+        }
+    }
+
     internal suspend fun selectAgentNode(
         context: Context,
         expected: com.hacrubin.hacbox.data.model.AppSettings,
@@ -734,9 +998,10 @@ class CoreController(
         dryRun: Boolean,
         authorize: () -> Unit,
         beforeCommit: suspend (Triple<String, String, Long>?) -> Unit,
-    ): Boolean = settingsWriteMutex.withLock {
+    ): Boolean = withConfigurationWrite {
         val current = repository.settings.current()
         require(current == expected && current.outboundMode != OutboundMode.DIRECT)
+        require(repository.getProfile(target.id)?.sameProbeTarget(target) == true)
         val candidate = current.copy(
             selectedProfileId = target.id,
             selectedGroupId = target.groupId,
@@ -751,7 +1016,7 @@ class CoreController(
                 context, candidate, requireNodeForPreview = true, overridePolicySelection = sync,
             ).checkedAgentConfig()
         }
-        if (dryRun) return@withLock !canSwitch
+        if (dryRun) return@withConfigurationWrite !canSwitch
         beforeCommit(sync)
         if (canSwitch) check(tryHotSwitchPrimaryNode(target, group, authorize))
         else if (sync != null) repository.updatePolicyGroupSelection(sync.first, sync.second, sync.third)
@@ -770,12 +1035,12 @@ class CoreController(
         val appCtx = context.applicationContext
         scope.launch(settingsWriteDispatcher) {
             var needsReload = false
-            val committed = settingsWriteMutex.withLock {
+            val committed = withConfigurationWrite {
                 val latest = repository.settings.current()
-                if (latest.outboundMode == OutboundMode.DIRECT) return@withLock false
+                if (latest.outboundMode == OutboundMode.DIRECT) return@withConfigurationWrite false
                 val prevProfile = if (latest.selectedProfileId > 0L) repository.getProfile(latest.selectedProfileId) else null
                 val prevGroupId = prevProfile?.groupId?.takeIf { it > 0L } ?: latest.selectedGroupId
-                val target = repository.getProfile(profileId) ?: return@withLock false
+                val target = repository.getProfile(profileId) ?: return@withConfigurationWrite false
                 val targetGroupId = target.groupId.takeIf { it > 0L } ?: groupId
                 val sameGroup = prevGroupId > 0L && prevGroupId == targetGroupId
 
@@ -791,7 +1056,7 @@ class CoreController(
                     }
                     settingsCommitSeq.incrementAndGet()
                     needsReload = false
-                    return@withLock true
+                    return@withConfigurationWrite true
                 }
 
                 val candidate = latest.copy(
@@ -806,7 +1071,7 @@ class CoreController(
                 }
                 if (selectorSyncRes.isFailure) {
                     onServiceError(selectorSyncRes.exceptionOrNull()?.message ?: "Node is excluded by policy group")
-                    return@withLock false
+                    return@withConfigurationWrite false
                 }
                 val selectorSync = selectorSyncRes.getOrNull()
                 val live = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
@@ -819,7 +1084,7 @@ class CoreController(
                     )
                     if (check.isFailure) {
                         onServiceError(check.exceptionOrNull()?.message ?: "Failed to switch node")
-                        return@withLock false
+                        return@withConfigurationWrite false
                     }
                 }
                 repository.settings.update {
@@ -858,17 +1123,14 @@ class CoreController(
     ) {
         val appCtx = context.applicationContext
         scope.launch(settingsWriteDispatcher) {
-            val profiles = repository.getProfilesInGroup(groupId)
-            if (profiles.isEmpty()) {
-                onResult(null)
-                return@launch
-            }
             var chosenProfile: ProxyProfileEntity? = null
             var outboundChanged = false
             var validationError: String? = null
-            val committed = settingsWriteMutex.withLock {
+            val committed = withConfigurationWrite {
+                val profiles = repository.getProfilesInGroup(groupId)
+                if (profiles.isEmpty()) return@withConfigurationWrite false
                 val cur = repository.settings.current()
-                if (cur.outboundMode == OutboundMode.DIRECT) return@withLock false
+                if (cur.outboundMode == OutboundMode.DIRECT) return@withConfigurationWrite false
                 val chosen = HacBoxRepository.pickDefaultProfile(profiles, cur.lastProfileByGroup[groupId])
                     ?: profiles.first()
                 chosenProfile = chosen
@@ -895,7 +1157,7 @@ class CoreController(
                         val msg = check.exceptionOrNull()?.message ?: "Failed to activate subscription"
                         validationError = msg
                         onServiceError(msg)
-                        return@withLock false
+                        return@withConfigurationWrite false
                     }
                 }
                 repository.settings.update {
@@ -929,17 +1191,27 @@ class CoreController(
     }
 
     fun setOutboundMode(context: Context, mode: OutboundMode) {
-        scope.launch {
-            val prev = repository.settings.current().outboundMode
-            repository.settings.update { it.copy(outboundMode = mode) }
-            if (prev != mode) {
-                routeEpoch.incrementAndGet()
+        val appCtx = context.applicationContext
+        scope.launch(settingsWriteDispatcher) {
+            // Keep stopped-mode switches native-free (avoid eagerly mapping libhacboxcore.so)
+            // and avoid duplicate full topology compiles while running; HacBoxVpnService validates
+            // pre-stop and CAS-rolls back outboundMode on live rejection.
+            val changed = settingsWriteMutex.withLock {
+                var updated = false
+                repository.settings.update { cur ->
+                    if (cur.outboundMode == mode) {
+                        cur
+                    } else {
+                        updated = true
+                        cur.copy(outboundMode = mode)
+                    }
+                }
+                if (updated) settingsCommitSeq.incrementAndGet()
+                updated
             }
-            if (_coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING) {
-                HacBoxVpnService.startService(context, HacBoxVpnService.ACTION_RELOAD)
-            } else if (prev != mode) {
-                refreshEgressIp(force = false, delayMs = 0L)
-            }
+            if (!changed) return@launch
+            reloadIfRunning(appCtx)
+            if (_coreState.value == CoreState.STOPPED) refreshEgressIp(force = false, delayMs = 0L)
         }
     }
 
@@ -1200,61 +1472,96 @@ class CoreController(
     }
 
     fun testSingleProfile(profile: ProxyProfileEntity) {
+        val run = probeRun
         scope.launch {
-            runUrlTestForProfile(profile, retryOnceOnFail = false)
+            val current = repository.getProfile(profile.id) ?: return@launch
+            if (!current.sameProbeTarget(profile)) return@launch
+            val taskId = profileTestTracker.start(listOf(profile.id))
+            try {
+                repository.prepareProbes(listOf(current))
+                runUrlTestForProfile(current, run, taskId, retryOnceOnFail = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportProbeFailure(e)
+            } finally {
+                profileTestTracker.finish(taskId)
+            }
         }
     }
 
     fun testGroupProfiles(groupId: Long?) {
-        groupTestJob?.cancel()
-        CoreBridge.cancelUrlTestBatch()
-        groupTestJob = scope.launch {
-            val profiles = if (groupId == null) repository.getAllProfiles() else repository.getProfilesInGroup(groupId)
-            if (profiles.isEmpty()) return@launch
-            val settings = repository.settings.current()
-            val concurrency = settings.urlTestConcurrency.coerceIn(1, 64)
-            val allIds = profiles.map { it.id }.toSet()
-            _testingProfileIds.update { it + allIds }
+        synchronized(groupTestLock) {
+            val prevJob = groupTestJob
+            prevJob?.cancel()
+            CoreBridge.cancelUrlTestBatch()
+            groupTestJob = scope.launch {
+                prevJob?.cancelAndJoin()
+                groupTestExecMutex.withLock {
+                    ensureActive()
+                    runGroupProfilesTest(groupId)
+                }
+            }
+        }
+    }
 
-            val completedIds = ConcurrentHashMap.newKeySet<Long>()
-            var ranStandaloneProbes = false
-            try {
-                // Do not let a known unsupported entry invalidate the whole shared test instance.
-                val decodedList = profiles.mapNotNull { profile ->
-                    val config = repository.decodeConfig(profile)
-                    if (SubscriptionCompat.canSelect(config)) {
-                        profile to config
-                    } else {
-                        repository.updateLatency(profile, 0)
-                        _testingProfileIds.update { it - profile.id }
-                        null
+    private suspend fun runGroupProfilesTest(groupId: Long?) {
+        val run = probeRun
+        val profiles = if (groupId == null) repository.getAllProfiles() else repository.getProfilesInGroup(groupId)
+        if (profiles.isEmpty()) return
+        val settings = repository.settings.current()
+        val concurrency = settings.urlTestConcurrency.coerceIn(1, 64)
+        val allIds = profiles.map { it.id }.toSet()
+        val taskId = profileTestTracker.start(allIds)
+
+        val completedIds = ConcurrentHashMap.newKeySet<Long>()
+        var ranStandaloneProbes = false
+        try {
+            repository.prepareProbes(profiles)
+            // Do not let a known unsupported entry invalidate the whole shared test instance.
+            val decodedList = profiles.mapNotNull { profile ->
+                currentCoroutineContext().ensureActive()
+                val config = repository.decodeConfig(profile)
+                if (SubscriptionCompat.canSelect(config)) {
+                    profile to config
+                } else {
+                    persistProbes(taskId, listOf(profile to 0))
+                    null
+                }
+            }
+            val customProfiles = decodedList.filter { (_, cfg) ->
+                cfg.protocol == ProxyProtocol.CUSTOM ||
+                    cfg.protocol == ProxyProtocol.CHAIN ||
+                    cfg.detourRef.isNotBlank()
+            }.map { it.first }
+            val standardPairs = decodedList.filter { (_, cfg) ->
+                cfg.protocol != ProxyProtocol.CUSTOM &&
+                    cfg.protocol != ProxyProtocol.CHAIN &&
+                    cfg.detourRef.isBlank()
+            }
+
+            // Test standard nodes in chunks of up to 64 inside ONE shared sing-box instance per chunk
+            // (shared DNS cache + zero repeated box.New/Close churn + Go-side low-concurrency retry).
+            for (chunk in standardPairs.chunked(64)) {
+                currentCoroutineContext().ensureActive()
+                val tagToProfile = LinkedHashMap<String, ProxyProfileEntity>(chunk.size)
+                val batchEntries = chunk.map { (profile, cfg) ->
+                    val tag = "p_${profile.id}"
+                    tagToProfile[tag] = profile
+                    tag to cfg
+                }
+                val batchJson = SingBoxConfigBuilder.buildBatchUrlTestConfig(batchEntries, settings)
+                val tagsCsv = batchEntries.joinToString(",") { it.first }
+                val resultChannel = Channel<Pair<Long, Pair<ProxyProfileEntity, Int>>>(Channel.UNLIMITED)
+
+                val consumer = scope.launch {
+                    consumeBatchedChannel(resultChannel, windowMs = 150L) { batch ->
+                        persistProbes(taskId, batch.values.toList())
                     }
                 }
-                val customProfiles = decodedList.filter { (_, cfg) ->
-                    cfg.protocol == ProxyProtocol.CUSTOM ||
-                        cfg.protocol == ProxyProtocol.CHAIN ||
-                        cfg.detourRef.isNotBlank()
-                }.map { it.first }
-                val standardPairs = decodedList.filter { (_, cfg) ->
-                    cfg.protocol != ProxyProtocol.CUSTOM &&
-                        cfg.protocol != ProxyProtocol.CHAIN &&
-                        cfg.detourRef.isBlank()
-                }
 
-                // Test standard nodes in chunks of up to 64 inside ONE shared sing-box instance per chunk
-                // (shared DNS cache + zero repeated box.New/Close churn + Go-side low-concurrency retry).
-                for (chunk in standardPairs.chunked(64)) {
-                    val tagToProfile = LinkedHashMap<String, ProxyProfileEntity>(chunk.size)
-                    val batchEntries = chunk.map { (profile, cfg) ->
-                        val tag = "p_${profile.id}"
-                        tagToProfile[tag] = profile
-                        tag to cfg
-                    }
-                    val batchJson = SingBoxConfigBuilder.buildBatchUrlTestConfig(batchEntries, settings)
-                    val tagsCsv = batchEntries.joinToString(",") { it.first }
-                    val pendingUpdates = mutableListOf<Job>()
-
-                    val batchRes = CoreBridge.urlTestBatch(
+                val batchRes = try {
+                    CoreBridge.urlTestBatch(
                         configJson = batchJson,
                         tagsCsv = tagsCsv,
                         testUrl = settings.urlTestUrl,
@@ -1267,98 +1574,110 @@ class CoreController(
                         if (normalized == 0) {
                             recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: ${urlTestFailureDetail(errMsg)}")
                         }
-                        if (CoreBridge.isRunning()) {
-                            CoreBridge.setOutboundDelay("node_${profile.id}", normalized)
-                        }
-                        _testingProfileIds.update { it - profile.id }
-                        pendingUpdates += scope.launch {
-                            repository.updateLatency(profile, normalized)
-                        }
+                    if (run != null && isCurrent(run) && profileTestTracker.canWrite(taskId, profile.id) && run.matches(profile)) {
+                        CoreBridge.setOutboundDelayForGen(run.generation, "node_${profile.id}", normalized)
                     }
+                        resultChannel.trySend(profile.id to (profile to normalized))
+                    }
+                } finally {
+                    resultChannel.close()
+                    withContext(NonCancellable) {
+                        consumer.join()
+                    }
+                }
 
-                    pendingUpdates.forEach { it.join() }
-
-                    // If one malformed node made the shared batch box fail to initialize, gracefully
-                    // fall back to isolated per-node testing for any uncompleted nodes in this chunk.
-                    if (batchRes.isFailure) {
-                        val remaining = chunk.map { it.first }.filter { it.id !in completedIds }
-                        if (remaining.isNotEmpty()) {
-                            ranStandaloneProbes = true
-                            val detail = urlTestFailureDetail(batchRes.exceptionOrNull()?.message)
-                            recordLocalLog(3, "Batch URLTest fallback: $detail")
-                            val fallbackSem = Semaphore(concurrency.coerceAtMost(4))
+                // If one malformed node made the shared batch box fail to initialize, gracefully
+                // fall back to isolated per-node testing for any uncompleted nodes in this chunk.
+                if (batchRes.isFailure) {
+                    currentCoroutineContext().ensureActive()
+                    val remaining = chunk.map { it.first }.filter { it.id !in completedIds }
+                    if (remaining.isNotEmpty()) {
+                        ranStandaloneProbes = true
+                        val detail = urlTestFailureDetail(batchRes.exceptionOrNull()?.message)
+                        recordLocalLog(3, "Batch URLTest fallback: $detail")
+                        val fallbackSem = Semaphore(concurrency.coerceAtMost(4))
+                        coroutineScope {
                             remaining.map { profile ->
                                 async {
                                     fallbackSem.withPermit {
-                                        runUrlTestForProfile(profile, retryOnceOnFail = true)
+                                        runUrlTestForProfile(profile, run, taskId, retryOnceOnFail = true)
                                     }
                                 }
                             }.awaitAll()
                         }
                     }
                 }
+            }
 
-                // Custom raw sing-box JSON profiles have standalone configs and are tested individually.
-                if (customProfiles.isNotEmpty()) {
-                    ranStandaloneProbes = true
-                    val sem = Semaphore(concurrency.coerceAtMost(3))
+            // Custom raw sing-box JSON profiles have standalone configs and are tested individually.
+            if (customProfiles.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                ranStandaloneProbes = true
+                val sem = Semaphore(concurrency.coerceAtMost(3))
+                coroutineScope {
                     customProfiles.map { profile ->
                         async {
                             sem.withPermit {
-                                runUrlTestForProfile(profile, retryOnceOnFail = true)
+                                runUrlTestForProfile(profile, run, taskId, retryOnceOnFail = true)
                             }
                         }
                     }.awaitAll()
                 }
-            } catch (e: CancellationException) {
-                CoreBridge.cancelUrlTestBatch()
-                throw e
-            } finally {
-                _testingProfileIds.update { it - allIds }
-                if (CoreBridge.isRunning()) {
-                    _runtimeGroups.value = CoreBridge.getOutboundGroups()
-                }
-                if (ranStandaloneProbes) {
-                    CoreBridge.trimMemory()
-                }
+            }
+        } catch (e: CancellationException) {
+            CoreBridge.cancelUrlTestBatch()
+            throw e
+        } catch (e: Exception) {
+            reportProbeFailure(e)
+        } finally {
+            profileTestTracker.finish(taskId)
+            refreshProbeGroups(run)
+            if (ranStandaloneProbes) {
+                CoreBridge.trimMemory()
             }
         }
     }
 
     private suspend fun runUrlTestForProfile(
         profile: ProxyProfileEntity,
-        retryOnceOnFail: Boolean = false,
+        run: ProbeRun?,
+        taskId: Long,
+        retryOnceOnFail: Boolean,
     ) {
-        _testingProfileIds.update { it + profile.id }
         try {
             val settings = repository.settings.current()
-            val running = CoreBridge.isRunning()
+            val running = run != null && isCurrent(run) && run.matches(profile)
             val nodeTag = "node_${profile.id}"
 
             // Fast path: when core is running and node_<id> is loaded in the live sing-box instance,
             // probe directly inside the live box so URLTest HistoryStorage refreshes immediately with zero box.New() churn.
             if (running) {
-                var liveMs = CoreBridge.testSingleOutbound(nodeTag, settings.urlTestUrl, 5000).getOrNull()
+                var liveMs = CoreBridge.testSingleOutbound(run.generation, nodeTag, settings.urlTestUrl, 5000).getOrNull()
                 if (liveMs == null &&
                     !settings.policyGroupsEnabled &&
                     settings.outboundMode != OutboundMode.DIRECT &&
-                    profile.id == settings.selectedProfileId
+                    profile.id == run.activeId && profile.id == settings.selectedProfileId && isCurrent(run)
                 ) {
-                    liveMs = CoreBridge.testSingleOutbound("proxy", settings.urlTestUrl, 5000).getOrNull()
+                    liveMs = CoreBridge.testSingleOutbound(run.generation, "proxy", settings.urlTestUrl, 5000).getOrNull()
                 }
                 if (liveMs != null) {
                     if (liveMs == 0) {
                         recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: live probe failed")
                     }
-                    repository.updateLatency(profile, liveMs)
-                    _runtimeGroups.value = CoreBridge.getOutboundGroups()
+                    if (!isCurrent(run)) return
+                    persistProbes(taskId, listOf(profile to liveMs))
+                    refreshProbeGroups(run)
                     return
                 }
             }
 
             val config = repository.decodeConfig(profile)
             val testJson = if (config.protocol == ProxyProtocol.CHAIN || config.detourRef.isNotBlank()) {
-                val allProfiles = repository.topologyProfiles()
+                var sameTarget = false
+                val allProfiles = repository.topologyProfiles { row ->
+                    if (row.id == profile.id) sameTarget = row.sameProbeTarget(profile)
+                }
+                if (!sameTarget) return
                 val (policyGroups, _) = repository.effectivePolicyGroupsForSub(profile.groupId)
                 val allPolicyGroups = repository.allEffectivePolicyGroups()
                 val compiledRes = CoreBridge.compileUrlTestTopology(
@@ -1378,7 +1697,7 @@ class CoreController(
                 )
                 val compiled = compiledRes.getOrElse {
                     recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: topology compilation failed")
-                    repository.updateLatency(profile, 0)
+                    profileTestTracker.markDone(taskId, listOf(profile.id))
                     return
                 }
                 SingBoxConfigBuilder.buildUrlTestConfigFromTopology(compiled, settings)
@@ -1404,18 +1723,18 @@ class CoreController(
                 recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: ${urlTestFailureDetail(err.message)}")
                 0
             }
-            repository.updateLatency(profile, latency)
-            if (CoreBridge.isRunning()) {
-                CoreBridge.setOutboundDelay(nodeTag, latency)
-                _runtimeGroups.value = CoreBridge.getOutboundGroups()
+            persistProbes(taskId, listOf(profile to latency))
+            if (run != null && running && isCurrent(run) && profileTestTracker.canWrite(taskId, profile.id) &&
+                CoreBridge.setOutboundDelayForGen(run.generation, nodeTag, latency)
+            ) {
+                refreshProbeGroups(run)
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
             recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: probe failed")
-            runCatching { repository.updateLatency(profile, 0) }
-        } finally {
-            _testingProfileIds.update { it - profile.id }
+            // Infrastructure errors are not node timeouts. Never make the row eligible for deletion.
+            profileTestTracker.markDone(taskId, listOf(profile.id))
         }
     }
 
@@ -1460,6 +1779,7 @@ class CoreController(
             settings = candidateSettings,
             requireNodeForPreview = requireNodeForPreview,
             template = template,
+            verifyPolicy = true,
             overridePolicySelection = overridePolicySelection,
             overridePolicyGroup = overridePolicyGroup,
         )
@@ -1539,13 +1859,9 @@ class CoreController(
             overrideJson = overrideJson,
             tailscale = cur.tailscale.copy(authKey = ""),
         )
-        return validateAndBuildCandidateConfig(context, candidate, requireNodeForPreview = true)
-            .mapCatching { compiled ->
-                if (candidate.policyGroupsEnabled && candidate.outboundMode != OutboundMode.DIRECT) {
-                    CoreBridge.checkGroupInjections(compiled, overrideJson)
-                }
-                compiled
-            }
+        return withContext(Dispatchers.IO) {
+            repository.validateCandidateConfig(context, candidate, requireNodeForPreview = true, verifyPolicy = true)
+        }
     }
 
     /**
@@ -1561,19 +1877,18 @@ class CoreController(
         val appCtx = context.applicationContext
         var startEpoch = 0L
         var wasRunning = false
-        val commit = settingsWriteMutex.withLock {
-            startEpoch = _activeControllerStatus.value.runEpoch
-            wasRunning = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
-            val current = repository.settings.current()
-            val candidate = current.copy(overrideJson = overrideJson)
-            val check = validateAndBuildCandidateConfig(appCtx, candidate, requireNodeForPreview = false)
-            if (check.isFailure) return@withLock check.map { 0L }
-            if (candidate.policyGroupsEnabled && candidate.outboundMode != OutboundMode.DIRECT) {
-                runCatching { CoreBridge.checkGroupInjections(check.getOrThrow(), overrideJson) }
-                    .onFailure { return@withLock Result.failure<Long>(it) }
+        val commit = withContext(Dispatchers.IO) {
+            withConfigurationWrite {
+                repository.settings.withWriteLock { current, publish ->
+                    startEpoch = _activeControllerStatus.value.runEpoch
+                    wasRunning = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+                    val candidate = current.copy(overrideJson = overrideJson)
+                    repository.validateCandidateConfig(appCtx, candidate, verifyPolicy = true).mapCatching {
+                        publish(candidate)
+                        settingsCommitSeq.incrementAndGet()
+                    }
+                }
             }
-            repository.settings.update { it.copy(overrideJson = overrideJson) }
-            Result.success(settingsCommitSeq.incrementAndGet())
         }
         if (commit.isFailure) return commit.map { }
         if (!wasRunning) return Result.success(Unit)
@@ -1602,61 +1917,61 @@ class CoreController(
     suspend fun applyDefaultPolicyTemplateAndReload(context: Context): Result<Unit> =
         changePolicyMode(context, enabled = true, resetTemplate = true)
 
+    private val policyModeMutex = Mutex()
+
     private suspend fun changePolicyMode(
         context: Context,
         enabled: Boolean,
         resetTemplate: Boolean,
-    ): Result<Unit> = settingsWriteMutex.withLock {
+    ): Result<Unit> = policyModeMutex.withLock {
         val appCtx = context.applicationContext
-        val current = repository.settings.current()
-        val groups = if (enabled) repository.getAllPolicyGroups() else emptyList()
-        val template = if (enabled && (resetTemplate || groups.isEmpty())) {
-            val defaults = CoreBridge.defaultPolicyGroups(current.language.name)
-            if (defaults.isEmpty()) {
-                return@withLock Result.failure(IllegalStateException("Default policy groups unavailable"))
+        try {
+            // Only policy requests serialize through the acknowledgement. Release
+            // both writer locks before the service acquires its configuration snapshot.
+            val (template, revision, running) = withContext(Dispatchers.IO) {
+                withConfigurationWrite {
+                    val current = repository.settings.current()
+                    val groups = if (enabled) repository.getAllPolicyGroups() else emptyList()
+                    val preset = if (enabled && (resetTemplate || groups.isEmpty())) {
+                        val defaults = CoreBridge.defaultPolicyGroups(current.language.name)
+                        check(defaults.isNotEmpty()) { "Default policy groups unavailable" }
+                        PolicyTemplate(settingsCommitSeq.get() + 1, defaults, groups.filter { it.originGroupId == 0L })
+                    } else null
+                    if (enabled) {
+                        repository.validateCandidateConfig(
+                            appCtx, current.copy(policyGroupsEnabled = true), template = preset, verifyPolicy = true,
+                        ).getOrThrow()
+                    }
+                    val live = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
+                    if (preset == null) {
+                        repository.settings.update { it.copy(policyGroupsEnabled = enabled) }
+                    } else if (!live) {
+                        repository.applyDefaultPolicyGroups(preset)
+                    }
+                    Triple(preset, settingsCommitSeq.incrementAndGet(), live)
+                }
             }
-            PolicyTemplate(settingsCommitSeq.get() + 1, defaults, groups.filter { it.originGroupId == 0L })
-        } else {
-            null
-        }
-        if (enabled) {
-            val check = validateAndBuildCandidateConfig(
-                context = appCtx,
-                candidateSettings = current.copy(policyGroupsEnabled = true),
-                template = template,
-            )
-            if (check.isFailure) return@withLock check.map { }
-        }
-
-        val running = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
-        if (template == null) {
-            repository.settings.update { it.copy(policyGroupsEnabled = enabled) }
-        } else if (!running) {
-            try {
-                repository.applyDefaultPolicyGroups(template)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                return@withLock Result.failure(e)
+            val result = when {
+                !running -> Result.success(Unit)
+                template == null -> reloadPolicyMode(appCtx, revision)
+                else -> pendingPolicyTemplate.stage(template) {
+                    val applied = reloadPolicyMode(appCtx, revision)
+                    if (applied.isSuccess && pendingPolicyTemplate.forRevision(revision) != null) {
+                        Result.failure(IllegalStateException("Policy template superseded before reload"))
+                    } else applied
+                }
             }
+            if (result.isSuccess) setEgressTargetGroup(null)
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
-
-        // Keep the old Room rows and rule targets intact until the VPN has bound its listeners.
-        val result = if (!running) {
-            settingsCommitSeq.incrementAndGet()
-            Result.success(Unit)
-        } else if (template != null) {
-            pendingPolicyTemplate.stage(template) { reloadPolicyMode(appCtx) }
-        } else {
-            reloadPolicyMode(appCtx)
-        }
-        if (result.isSuccess) setEgressTargetGroup(null)
-        result
     }
 
-    private suspend fun reloadPolicyMode(context: Context): Result<Unit> {
+    private suspend fun reloadPolicyMode(context: Context, targetRevision: Long): Result<Unit> {
         val startEpoch = _activeControllerStatus.value.runEpoch
-        val targetRevision = settingsCommitSeq.incrementAndGet()
         reloadIfRunning(context)
         val outcome = awaitControllerReloadOutcome(
             activeControllerStatusFlow = _activeControllerStatus,
@@ -1676,13 +1991,8 @@ class CoreController(
     }
 
     fun refreshRuntimeGroups() {
-        scope.launch {
-            _runtimeGroups.value = if (CoreBridge.isRunning()) {
-                CoreBridge.getOutboundGroups()
-            } else {
-                emptyList()
-            }
-        }
+        val run = probeRun ?: return
+        scope.launch { refreshProbeGroups(run) }
     }
 
     /**
@@ -1709,7 +2019,7 @@ class CoreController(
         var didCrossSubSwitch = false
         var sameSubAppliedLive = false
         var opError: Throwable? = null
-        settingsWriteMutex.withLock {
+        withConfigurationWrite {
             val latest = repository.settings.current()
             val activeSubId = if (latest.selectedProfileId > 0L) {
                 repository.getProfile(latest.selectedProfileId)?.groupId ?: latest.selectedGroupId
@@ -1722,7 +2032,7 @@ class CoreController(
                 val profiles = repository.getProfilesInGroup(subGroupId)
                 if (profiles.isEmpty()) {
                     opError = IllegalStateException("Selected subscription has no nodes")
-                    return@withLock
+                    return@withConfigurationWrite
                 }
                 val explicitPid = persistedRef.takeIf { it.startsWith("node:") }
                     ?.removePrefix("node:")?.toLongOrNull()
@@ -1741,7 +2051,7 @@ class CoreController(
                         opError = memberCheck.exceptionOrNull()
                             ?: IllegalStateException("Target $targetTag is not a member of policy group $groupTag")
                         onServiceError(opError!!.message ?: "Target is excluded by policy group")
-                        return@withLock
+                        return@withConfigurationWrite
                     }
                 }
                 val live = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
@@ -1755,7 +2065,7 @@ class CoreController(
                     if (check.isFailure) {
                         opError = check.exceptionOrNull() ?: IllegalStateException("Failed to switch subscription")
                         onServiceError(opError!!.message ?: "Failed to switch subscription")
-                        return@withLock
+                        return@withConfigurationWrite
                     }
                 }
                 repository.updatePolicyGroupSelection(groupTag, persistedRef, originId)
@@ -1768,7 +2078,7 @@ class CoreController(
                 }
                 settingsCommitSeq.incrementAndGet()
                 didCrossSubSwitch = true
-                return@withLock
+                return@withConfigurationWrite
             }
 
             beforeCommit()
@@ -1782,7 +2092,7 @@ class CoreController(
             )
             if (preRes.isFailure) {
                 opError = preRes.exceptionOrNull() ?: IllegalStateException("selectOutbound failed")
-                return@withLock
+                return@withConfigurationWrite
             }
             var appliedLive = preRes.getOrDefault(false)
             repository.updatePolicyGroupSelection(groupTag, persistedRef, originId)
@@ -1796,7 +2106,7 @@ class CoreController(
                 )
                 if (postRes.isFailure) {
                     opError = postRes.exceptionOrNull() ?: IllegalStateException("selectOutbound failed")
-                    return@withLock
+                    return@withConfigurationWrite
                 }
                 appliedLive = postRes.getOrDefault(false)
             }
@@ -1815,8 +2125,9 @@ class CoreController(
             return@withContext Result.success(Unit)
         }
         if (sameSubAppliedLive) {
-            val snaps = CoreBridge.getOutboundGroups()
-            _runtimeGroups.value = snaps
+            val run = probeRun
+            refreshProbeGroups(run)
+            val snaps = _runtimeGroups.value
             val targetTagToWatch = _egressTargetGroupTag.value
                 ?.takeIf { wanted -> snaps.any { it.tag == wanted } }
                 ?: snaps.firstOrNull()?.tag
@@ -1942,7 +2253,8 @@ class CoreController(
         expectedActiveGroupId: Long = profile.groupId,
         beforeCommit: () -> Unit = {},
     ): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        if (!CoreBridge.isRunning()) return@withContext false
+        val run = probeRun ?: return@withContext false
+        if (!isCurrent(run) || !run.matches(profile) || !CoreBridge.isRunning()) return@withContext false
         if (expectedActiveGroupId <= 0L || profile.groupId != expectedActiveGroupId) return@withContext false
         val settings = repository.settings.current()
         if (!settings.policyGroupsEnabled) return@withContext false
@@ -1969,7 +2281,7 @@ class CoreController(
             repository.updatePolicyGroupSelection(primary.tag, "node:${profile.id}", primary.originGroupId)
             _activeProfileId.value = profile.id
             _activeProfileName.value = profile.name
-            _runtimeGroups.value = CoreBridge.getOutboundGroups()
+            refreshProbeGroups(run)
             refreshEgressIp(force = true, delayMs = 200L, evictPools = true)
         }
         ok
@@ -1980,10 +2292,10 @@ class CoreController(
      * strict 5s per-node timeout, and real-time streaming updates into Room + live runtime group snapshots.
      */
     fun testPolicyGroup(groupTag: String, onDone: ((Int) -> Unit)? = null) {
-        while (true) {
-            val active = _testingGroupTags.value
-            if (groupTag in active) return
-            if (_testingGroupTags.compareAndSet(active, active + groupTag)) break
+        val run = probeRun ?: return
+        val owner = synchronized(probeLock) {
+            if (!isCurrent(run)) return
+            policyTests.start(groupTag) ?: return
         }
         scope.launch {
             // Seed reachable leaf profile IDs into _testingProfileIds so each node stops spinning
@@ -2003,78 +2315,92 @@ class CoreController(
                 }
             }
             collectLeaves(groupTag)
-            if (leafIds.isNotEmpty()) {
-                _testingProfileIds.update { it + leafIds }
+            val taskId = synchronized(probeLock) {
+                if (!isCurrent(run)) {
+                    policyTests.finish(groupTag, owner)
+                    return@launch
+                }
+                profileTestTracker.start(leafIds)
             }
-            val pendingUpdates = java.util.Collections.synchronizedList(mutableListOf<Job>())
-            val lastSnapRefreshMs = AtomicLong(0L)
+            var lastSnapRefreshMs = 0L
             try {
-                val epoch = _activeControllerStatus.value.runEpoch
-                val expected = repository.getAllProfiles().associateBy { it.id }
+                val expected = repository.getAllProfiles().filter { it.id in leafIds && run.matches(it) }.associateBy { it.id }
+                if (!isCurrent(run)) return@launch
+                repository.prepareProbes(expected.values)
                 val settings = repository.settings.current()
                 val concurrency = settings.urlTestConcurrency.coerceIn(1, 64)
-                val res = CoreBridge.testOutboundGroupStream(
-                    groupTag = groupTag,
-                    testUrl = settings.urlTestUrl,
-                    concurrency = concurrency,
-                    timeoutMs = 5000,
-                ) { tag, ms, _ ->
-                    if (_activeControllerStatus.value.runEpoch != epoch) return@testOutboundGroupStream
-                    val normalized = if (ms > 0) ms else 0
-                    val pid = tag.removePrefix("node_").toLongOrNull()
-                    if (tag.isNotBlank()) {
-                        _runtimeGroups.update { list ->
-                            var changed = false
-                            val next = list.map { rg ->
-                                val hasMember = rg.all.contains(tag)
-                                val hasDelay = rg.delays.containsKey(tag)
-                                if (!hasMember && !hasDelay && rg.resolved != tag) {
-                                    rg
-                                } else {
-                                    changed = true
-                                    val nextDelays = LinkedHashMap(rg.delays)
-                                    nextDelays[tag] = normalized
-                                    rg.copy(
-                                        delays = nextDelays,
-                                        delayMs = if (rg.resolved == tag) normalized else rg.delayMs,
-                                    )
-                                }
+
+                fun isSameLiveCore() = isCurrent(run)
+
+                val resultChannel = Channel<Pair<String, Pair<Int, ProxyProfileEntity?>>>(Channel.UNLIMITED)
+                val consumer = scope.launch {
+                    consumeBatchedChannel(resultChannel, windowMs = 150L) { batch ->
+                        if (!isSameLiveCore()) return@consumeBatchedChannel
+                        val dbBatch = ArrayList<Pair<ProxyProfileEntity, Int>>()
+                        val tagBatch = HashMap<String, Int>(batch.size)
+                        for ((tag, pair) in batch) {
+                            val (delayMs, profile) = pair
+                            if (profile != null && !profileTestTracker.canWrite(taskId, profile.id)) continue
+                            tagBatch[tag] = delayMs
+                            if (profile != null) {
+                                dbBatch.add(profile to delayMs)
                             }
-                            if (changed) next else list
+                        }
+                        if (dbBatch.isNotEmpty() && isSameLiveCore()) {
+                            persistProbes(taskId, dbBatch)
+                        }
+                        while (isSameLiveCore() && tagBatch.isNotEmpty()) {
+                            val current = _runtimeGroups.value
+                            val next = mergeProbeDelays(current, tagBatch)
+                            val done = synchronized(probeLock) {
+                                !isSameLiveCore() || _runtimeGroups.compareAndSet(current, next)
+                            }
+                            if (done) break
+                        }
+                        val now = System.currentTimeMillis()
+                        if (now - lastSnapRefreshMs >= 400L && isSameLiveCore()) {
+                            lastSnapRefreshMs = now
+                            refreshProbeGroups(run)
                         }
                     }
-                    if (pid != null && pid > 0L) {
-                        _testingProfileIds.update { it - pid }
-                        pendingUpdates += scope.launch {
-                            if (_activeControllerStatus.value.runEpoch == epoch) {
-                                expected[pid]?.let { repository.updateLatency(it, normalized) }
-                            }
+                }
+
+                val res = try {
+                    CoreBridge.testOutboundGroupStream(
+                        generation = run.generation,
+                        groupTag = groupTag,
+                        testUrl = settings.urlTestUrl,
+                        concurrency = concurrency,
+                        timeoutMs = 5000,
+                    ) { tag, ms, _ ->
+                        if (!isSameLiveCore()) return@testOutboundGroupStream
+                        val normalized = if (ms > 0) ms else 0
+                        val pid = tag.removePrefix("node_").toLongOrNull()
+                        val profile = if (pid != null && pid > 0L) expected[pid] else null
+                    if (tag.startsWith("node_") && profile == null) return@testOutboundGroupStream
+                        if (tag.isNotBlank()) {
+                            resultChannel.trySend(tag to (normalized to profile))
                         }
                     }
-                    val now = System.currentTimeMillis()
-                    val prev = lastSnapRefreshMs.get()
-                    if (now - prev >= 250L && lastSnapRefreshMs.compareAndSet(prev, now)) {
-                        scope.launch {
-                            if (CoreBridge.isRunning()) {
-                                _runtimeGroups.value = CoreBridge.getOutboundGroups()
-                            }
-                        }
+                } finally {
+                    resultChannel.close()
+                    withContext(NonCancellable) {
+                        consumer.join()
                     }
                 }
                 val delays = res.getOrElse {
                     recordLocalLog(3, "Group URLTest: live group probe failed")
                     emptyMap()
                 }
-                pendingUpdates.toList().forEach { it.join() }
-                if (CoreBridge.isRunning()) {
-                    _runtimeGroups.value = CoreBridge.getOutboundGroups()
-                }
-                onDone?.invoke(delays.size)
+                refreshProbeGroups(run)
+                if (isCurrent(run)) onDone?.invoke(delays.size)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportProbeFailure(e)
             } finally {
-                _testingGroupTags.update { it - groupTag }
-                if (leafIds.isNotEmpty()) {
-                    _testingProfileIds.update { it - leafIds }
-                }
+                policyTests.finish(groupTag, owner)
+                profileTestTracker.finish(taskId)
             }
         }
     }
@@ -2086,6 +2412,8 @@ class CoreController(
     }
 
     internal fun onServiceStarting() {
+        invalidateProbes()
+        stopTailscaleWatcher()
         selectionCoordinator.onStarting()
         _appliedNativeController.value = AppliedNativeController()
         _activeControllerStatus.value = ActiveControllerStatus()
@@ -2094,12 +2422,15 @@ class CoreController(
 
     internal fun onServiceStarted(
         profileId: Long,
+        probeIdentities: Map<Long, ByteArray>,
         profileName: String,
         controllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
         initialRuntimeGroups: List<OutboundGroupSnapshot>? = null,
         appliedNativeSecret: String = "",
     ) {
+        invalidateProbes()
         val epoch = coreEpoch.incrementAndGet()
+        val generation = CoreBridge.getCoreInstanceGen()
         if (initialRuntimeGroups != null) {
             _runtimeGroups.value = initialRuntimeGroups
         }
@@ -2114,6 +2445,7 @@ class CoreController(
             credentialVersion = credVer,
         )
         _activeControllerStatus.value = stampedStatus
+        probeRun = ProbeRun(generation, probeIdentities, profileId)
         _coreState.value = CoreState.RUNNING
         _activeProfileId.value = profileId
         _activeProfileName.value = profileName
@@ -2124,11 +2456,42 @@ class CoreController(
         refreshEgressIp(force = false, delayMs = 80L, evictPools = true)
     }
 
-    fun refreshTailscaleStatus() {
-        scope.launch {
-            _tailscaleStatus.value = CoreBridge.getTailscaleStatus()
+    private fun stopTailscaleWatcher() {
+        synchronized(tailscaleWatcherLock) {
+            tailscalePollJob?.cancel()
+            tailscalePollJob = null
         }
     }
+
+    private fun syncTailscaleWatcher(forceRead: Boolean = false) {
+        synchronized(tailscaleWatcherLock) {
+            tailscalePollJob?.cancel()
+            tailscalePollJob = null
+            if (_coreState.value != CoreState.RUNNING || (!forceRead && !appForeground.get())) return
+            val startEpoch = coreEpoch.get()
+            tailscalePollJob = scope.launch {
+                val owner = currentCoroutineContext()[Job]
+                while (true) {
+                    // A native read may finish after cancellation. Never hold the
+                    // lifecycle monitor over JNI, or publish from a replaced job.
+                    val snap = tailscaleReadMutex.withLock {
+                        currentCoroutineContext().ensureActive()
+                        CoreBridge.getTailscaleStatus()
+                    }
+                    synchronized(tailscaleWatcherLock) {
+                        if (owner !== tailscalePollJob || owner?.isActive != true ||
+                            coreEpoch.get() != startEpoch || _coreState.value != CoreState.RUNNING
+                        ) return@launch
+                        _tailscaleStatus.value = snap
+                    }
+                    if (!appForeground.get() || !snap.running || !snap.endpointActive) break
+                    delay(if (snap.backendState == "Running") 3_000L else 1_000L)
+                }
+            }
+        }
+    }
+
+    fun refreshTailscaleStatus() = syncTailscaleWatcher(forceRead = true)
 
     suspend fun setTailscaleExitNode(stableId: String, exitNodeValue: String, beforeCommit: () -> Unit = {}): Result<Unit> =
         withContext(Dispatchers.IO) {
@@ -2148,7 +2511,7 @@ class CoreController(
                     settingsCommitSeq.incrementAndGet()
                 }
                 HacBoxVpnService.notifyTailscaleExitNodeChanged(persistedValue)
-                _tailscaleStatus.value = CoreBridge.getTailscaleStatus()
+                refreshTailscaleStatus()
             }
             Result.success(Unit)
         }
@@ -2173,7 +2536,7 @@ class CoreController(
                 settingsCommitSeq.incrementAndGet()
             }
             HacBoxVpnService.notifyTailscaleLoggedOut()
-            _tailscaleStatus.value = CoreBridge.getTailscaleStatus()
+            refreshTailscaleStatus()
         }
         Result.success(Unit)
     }
@@ -2183,6 +2546,10 @@ class CoreController(
         failureMessage: String,
         appliedNativeSecret: String = "",
     ) {
+        synchronized(probeLock) {
+            probeRun = probeRun?.let { ProbeRun(it.generation, it.identities, it.activeId) }
+            policyTests.reset()
+        }
         val epoch = coreEpoch.incrementAndGet()
         val stampedStatus = restoredStatus.copy(runEpoch = epoch)
         val credVer = if (stampedStatus.nativeActive) nativeCredentialSeq.incrementAndGet() else 0L
@@ -2196,6 +2563,7 @@ class CoreController(
         )
         _activeControllerStatus.value = stampedStatus
         _coreState.value = CoreState.RUNNING
+        syncTailscaleWatcher()
         onServiceError(failureMessage)
     }
 
@@ -2212,12 +2580,16 @@ class CoreController(
     }
 
     internal fun onServiceStopped() {
+        invalidateProbes()
+        stopTailscaleWatcher()
         selectionCoordinator.onStopped()
         val wasAlreadyStopped = _coreState.value == CoreState.STOPPED
         _appliedNativeController.value = AppliedNativeController()
         _activeControllerStatus.value = ActiveControllerStatus()
-        _tailscaleStatus.value = com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot()
-        _coreState.value = CoreState.STOPPED
+        synchronized(tailscaleWatcherLock) {
+            _coreState.value = CoreState.STOPPED
+            _tailscaleStatus.value = com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot()
+        }
         _activeProfileName.value = ""
         _connectedSinceMs.value = 0L
         _stats.value = CoreStatsSnapshot()
@@ -2225,7 +2597,6 @@ class CoreController(
         _connections.value = emptyList()
         _activeConnectionCount.value = 0
         _runtimeGroups.value = emptyList()
-        _testingGroupTags.value = emptySet()
         _trafficHistory.value = List(40) { TrafficSample() }
         if (!wasAlreadyStopped) {
             coreEpoch.incrementAndGet()

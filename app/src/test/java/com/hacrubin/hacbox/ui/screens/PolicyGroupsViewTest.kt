@@ -50,8 +50,8 @@ class PolicyGroupsViewTest {
         }
         val groups = List(40) { selector.copy(tag = "Service$it") } + region
         val built = models(groups, nodes = nodes)
-        // One pass for the ID index and one for the shared dynamic group.
-        assertEquals(2 * profiles.size, reads)
+        // Single pass builds both profileById and profilesByGroup; scoped dynamic groups read from the index.
+        assertEquals(profiles.size, reads)
         assertEquals(41, built.size)
         assertTrue(built.all { it.resolvedName == "B" && it.resolvedLatencyMs == 10 })
         assertEquals(listOf("node_1", "node_2"), built.last().candidates.map { it.targetTag })
@@ -171,5 +171,101 @@ class PolicyGroupsViewTest {
             nodes = listOf(vmessNode, ssNode, chainNode),
         )
         assertEquals("CHAIN", chainModels.first().resolvedProtocol)
+    }
+
+    @Test
+    fun largeSubscriptionPolicyStressReusesCandidatesAndSkipsUnusedConfigDecode() {
+        val nodeCount = 1500
+        val rows = List(nodeCount) { idx ->
+            first.copy(
+                id = idx + 1L,
+                groupId = 1L,
+                name = "JP-${idx + 1}",
+                server = "node${idx + 1}.example.test",
+                serverPort = 443,
+                latencyMs = 20 + (idx % 200),
+            )
+        }
+        val extraOtherSub = List(500) { idx ->
+            first.copy(id = 10_000L + idx, groupId = 2L, name = "Other-$idx")
+        }
+        val allNodes = rows + extraOtherSub
+        val autoGroup = PolicyGroupDto(
+            tag = "AutoAll",
+            type = "urltest",
+            sourceGroupIds = listOf(1L),
+            includeAllNodes = true,
+            originGroupId = 1L,
+        )
+        val selectors = List(29) { idx ->
+            PolicyGroupDto(
+                tag = "Group-$idx",
+                type = "selector",
+                memberRefs = listOf("pg:AutoAll", "direct"),
+                sourceGroupIds = listOf(1L),
+                includeAllNodes = true,
+                originGroupId = 1L,
+            )
+        }
+        var decodes = 0
+        val startNs = System.nanoTime()
+        val built = buildPolicyGroupDisplayModels(
+            persistedGroups = selectors + autoGroup,
+            runtimeGroups = emptyList(),
+            profiles = allNodes,
+            decodeConfig = {
+                decodes++
+                ProxyConfig(sourceName = it.name)
+            },
+            stripEmojis = true,
+            isEnglish = true,
+            activeSubGroupId = 1L,
+        )
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertEquals(30, built.size)
+        // Non-regex dynamic groups must never JSON-decode 1,500 configs.
+        assertEquals(0, decodes)
+        // 29 selectors (1502 each) + 1 autoGroup (1500) = 45,058 candidate slots
+        assertEquals(29 * (nodeCount + 2) + nodeCount, built.sumOf { it.candidates.size })
+        // Shared node candidate instances are reused across groups instead of re-allocated 30x.
+        val firstNodeInG0 = built[0].candidates.first { it.targetTag == "node_1" }
+        val firstNodeInG1 = built[1].candidates.first { it.targetTag == "node_1" }
+        assertTrue(firstNodeInG0 === firstNodeInG1)
+        assertTrue("Expected fast large-subscription build, took ${elapsedMs}ms", elapsedMs < 3000L)
+    }
+
+    @Test
+    fun multiSourceOfflineOrderMatchesGoCompilerAndHiddenRuntimeGroupsStayHidden() {
+        val g1Node = first.copy(id = 1, groupId = 1, name = "Sub1-A", latencyMs = 20)
+        val g2Node = first.copy(id = 2, groupId = 2, name = "Sub2-A", latencyMs = 30)
+        val multiSource = PolicyGroupDto(
+            tag = "Multi",
+            type = "selector",
+            sourceGroupIds = listOf(2L, 1L), // Reverse order; Go sorts by GroupID ASC.
+            includeAllNodes = true,
+        )
+        val hiddenGroup = PolicyGroupDto(
+            tag = "InternalHidden",
+            type = "urltest",
+            sourceGroupIds = listOf(1L),
+            includeAllNodes = true,
+            hidden = true,
+        )
+        val runtimeHidden = OutboundGroupSnapshot(
+            tag = "InternalHidden",
+            type = "urltest",
+            selected = "node_1",
+            all = listOf("node_1"),
+            chain = listOf("node_1"),
+            delayMs = 20,
+        )
+        val built = models(
+            groups = listOf(multiSource, hiddenGroup),
+            runtime = listOf(runtimeHidden),
+            nodes = listOf(g1Node, g2Node),
+            subscription = 1L,
+        )
+        assertEquals(listOf("Multi"), built.map { it.tag })
+        assertEquals(listOf("node_1", "node_2"), built.single().candidates.map { it.targetTag })
     }
 }

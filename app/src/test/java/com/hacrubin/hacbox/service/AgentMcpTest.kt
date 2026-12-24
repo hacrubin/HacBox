@@ -9,7 +9,9 @@ import com.hacrubin.hacbox.data.model.RemoteMcpSettings
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import com.hacrubin.hacbox.data.model.TailscaleConfig
 import com.hacrubin.hacbox.data.sync.CloudSyncMapper
+import com.hacrubin.hacbox.ui.screens.McpHeroState
 import com.hacrubin.hacbox.ui.screens.agentClientValue
+import com.hacrubin.hacbox.ui.screens.mcpHeroState
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
@@ -157,6 +159,9 @@ class AgentMcpTest {
         assertEquals(32, store.audit().size)
         assertEquals(20, store.list("control").size)
         assertFalse(temp.root.resolve("agent-audit.jsonl").readText().contains("test rule"))
+        store.clearAudit()
+        assertTrue(store.audit().isEmpty())
+        assertEquals(20, store.list("control").size)
     }
 
     @Test fun adminSnapshotsDoNotBroadenControlLease() {
@@ -496,5 +501,97 @@ class AgentMcpTest {
         store.restoreFiles(id, snap, ruleDir)
         assertEquals("""{"version":2,"rules":[]}""", jsonFile.readText())
         assertEquals("REMOTE_URL\nsource\nhttps://example.test/a.json", srcFile.readText())
+    }
+
+    @Test fun auditVersionBumpsAndClearAuditFailsOnUndeletableJournal() {
+        val store = AgentAuditStore(temp.root)
+        val v0 = AgentAuditStore.versionFlow.value
+        store.record(AgentAction("agent/diag/closeConnection", "control", true))
+        val v1 = AgentAuditStore.versionFlow.value
+        assertTrue(v1 > v0)
+
+        store.clearAudit()
+        val v2 = AgentAuditStore.versionFlow.value
+        assertTrue(v2 > v1)
+        assertTrue(store.audit().isEmpty())
+
+        // Non-empty directory at journal path cannot be removed by File.delete(); must throw instead of silently succeeding.
+        val blockerDir = temp.root.resolve("agent-audit.jsonl").apply { mkdirs() }
+        blockerDir.resolve("nested").writeText("keep")
+        assertTrue(runCatching { store.clearAudit() }.isFailure)
+        blockerDir.deleteRecursively()
+    }
+
+    @Test
+    fun stoppedOrFailedMcpCannotPublishPollsFromAnOlderListener() {
+        val store = McpStatusStore()
+        val ready = AgentStatus(local = "ready")
+        store.refresh { error("stopped") }
+        store.configured()
+        store.refresh { ready }
+        assertEquals(ready, store.flow.value)
+        store.refresh {
+            store.reset()
+            store.configured()
+            store.refresh { AgentStatus(tailnet = "ready") }
+            ready
+        }
+        assertEquals("off", store.flow.value?.local)
+        assertEquals("ready", store.flow.value?.tailnet)
+        store.refresh {
+            store.reset(failed = true)
+            ready
+        }
+        assertEquals(AgentStatus(), store.flow.value)
+        store.refresh { error("failed rebind should not poll") }
+        store.reset()
+        assertNull(store.flow.value)
+    }
+
+    @Test
+    fun latestMcpPollWinsEvenWhenAReadFinishesOutOfOrder() {
+        val store = McpStatusStore()
+        store.configured()
+        store.refresh {
+            store.refresh { AgentStatus(requests = 42L) }
+            AgentStatus(requests = 41L)
+        }
+        assertEquals(42L, store.flow.value?.requests)
+    }
+
+    @Test
+    fun mcpStartHappensAfterConfigurationUnlockAndOnlyForChangedLiveGenerations() = runBlocking {
+        val configuration = kotlinx.coroutines.sync.Mutex()
+        var generation = 0L
+        val starts = mutableListOf<Long>()
+        suspend fun publish(next: Long) {
+            configuration.publishCoreSnapshot({ generation }, {
+                assertTrue(configuration.tryLock())
+                configuration.unlock()
+                starts.add(generation)
+            }) {
+                assertTrue(configuration.isLocked)
+                generation = next
+            }
+        }
+        publish(1L)
+        publish(1L) // rejected reload
+        publish(3L) // restored last-good configuration in a new core
+        publish(0L)
+        publish(4L)
+        assertEquals(listOf(1L, 3L, 4L), starts)
+    }
+
+    @Test
+    fun heroDistinguishesInitialLoadRebindingAndFailureFromReady() {
+        val options = RemoteMcpSettings(local = true)
+        val live = AgentStatus(local = "ready")
+        assertEquals(McpHeroState.OFF, mcpHeroState(RemoteMcpSettings(), true, live, false))
+        assertEquals(McpHeroState.IDLE, mcpHeroState(options, false, live, false))
+        assertEquals(McpHeroState.WAITING, mcpHeroState(options, true, null, false))
+        assertEquals(McpHeroState.WAITING, mcpHeroState(options, true, live, true))
+        assertEquals(McpHeroState.READY, mcpHeroState(options, true, live, false))
+        assertEquals(McpHeroState.FAILED, mcpHeroState(options, true, AgentStatus(tailnet = "ready"), false))
+        assertEquals(McpHeroState.FAILED, mcpHeroState(options, true, AgentStatus(local = "error"), false))
     }
 }

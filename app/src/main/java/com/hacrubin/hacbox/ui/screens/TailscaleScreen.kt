@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,11 +42,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -74,6 +79,8 @@ import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
+import com.hacrubin.hacbox.ui.components.PrismMotion
+import com.hacrubin.hacbox.ui.components.PrismSearchBar
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitch
@@ -94,6 +101,9 @@ import java.util.Date
 import kotlin.math.roundToInt
 
 private enum class TailscaleEditField { HOSTNAME, CONTROL_URL, AUTH_KEY }
+private const val TS_ONLINE_DEFAULT_LIMIT = 10
+private const val TS_OFFLINE_PAGE_SIZE = 20
+private const val TS_SEARCH_THRESHOLD = 8
 
 private fun peerDisplayName(peer: TailscalePeerStatus, suffix: String): String {
     val host = peer.hostName.trim()
@@ -159,14 +169,14 @@ fun TailscaleScreen(
     var pinging by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<TailscalePingResult?>(null) }
     var pingError by remember { mutableStateOf("") }
+    var peerQuery by rememberSaveable { mutableStateOf("") }
+    var onlineLimit by rememberSaveable { mutableIntStateOf(TS_ONLINE_DEFAULT_LIMIT) }
+    var offlineExpanded by rememberSaveable { mutableStateOf(false) }
+    var offlineLimit by rememberSaveable { mutableIntStateOf(TS_OFFLINE_PAGE_SIZE) }
 
-    // Poll status gently while actively viewing TailscaleScreen with Tailscale running.
+    // CoreController owns the single foreground Tailscale status watcher; trigger one refresh on entry/toggle.
     LaunchedEffect(coreRunning, tsCfg.enabled) {
         onRefreshStatus()
-        while (coreRunning && tsCfg.enabled) {
-            delay(1_500L)
-            onRefreshStatus()
-        }
     }
 
     fun copyToClipboard(text: String) {
@@ -237,6 +247,34 @@ fun TailscaleScreen(
     val peers = tsStatus.peers
     val onlinePeers = remember(peers) { peers.filter { it.online } }
     val offlinePeers = remember(peers) { peers.filter { !it.online } }
+    val peerSearchTrimmed = peerQuery.trim()
+    val filteredOnlinePeers = remember(onlinePeers, peerSearchTrimmed, tsStatus.magicDnsSuffix) {
+        if (peerSearchTrimmed.isEmpty()) onlinePeers
+        else onlinePeers.filter { p ->
+            peerDisplayName(p, tsStatus.magicDnsSuffix).contains(peerSearchTrimmed, ignoreCase = true) ||
+                p.dnsName.contains(peerSearchTrimmed, ignoreCase = true) ||
+                p.os.contains(peerSearchTrimmed, ignoreCase = true) ||
+                p.tailscaleIps.any { it.contains(peerSearchTrimmed, ignoreCase = true) }
+        }
+    }
+    val filteredOfflinePeers = remember(offlinePeers, peerSearchTrimmed, tsStatus.magicDnsSuffix) {
+        if (peerSearchTrimmed.isEmpty()) offlinePeers
+        else offlinePeers.filter { p ->
+            peerDisplayName(p, tsStatus.magicDnsSuffix).contains(peerSearchTrimmed, ignoreCase = true) ||
+                p.dnsName.contains(peerSearchTrimmed, ignoreCase = true) ||
+                p.os.contains(peerSearchTrimmed, ignoreCase = true) ||
+                p.tailscaleIps.any { it.contains(peerSearchTrimmed, ignoreCase = true) }
+        }
+    }
+    val cardTopShape = remember { RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) }
+    val cardBottomShape = remember { RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp) }
+    val cardFullShape = remember { RoundedCornerShape(22.dp) }
+    fun sliceShape(index: Int, total: Int) = when {
+        total <= 1 -> cardFullShape
+        index == 0 -> cardTopShape
+        index == total - 1 -> cardBottomShape
+        else -> RectangleShape
+    }
     val exitCandidates = remember(peers) {
         peers.filter { it.exitNodeOption && it.online && it.tailscaleIps.isNotEmpty() }
     }
@@ -300,7 +338,6 @@ fun TailscaleScreen(
                     top = headerHeightDp + 10.dp,
                     bottom = navBarBottom + 36.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 // 1. Unified compact status + master switch card
                 item(key = "status_card") {
@@ -639,7 +676,7 @@ fun TailscaleScreen(
                             else -> strings.tailscaleExitNodeNone
                         }
                         val own = tsStatus.self
-                        Column {
+                        Column(modifier = Modifier.padding(top = 14.dp)) {
                             PrismGroupLabel(strings.tailscaleThisDevice)
                             PrismGroupedCard {
                                 if (exitCandidates.isEmpty() && activeExit == null) {
@@ -715,10 +752,10 @@ fun TailscaleScreen(
                         }
                     }
 
-                    // 3. Peers (Online / Offline)
+                    // 3. Peers (virtualized Online + collapsible & paginated Offline so 100+ devices stay instant)
                     if (peers.isEmpty()) {
                         item(key = "peers_empty") {
-                            PrismGroupedCard {
+                            PrismGroupedCard(modifier = Modifier.padding(top = 14.dp)) {
                                 Text(
                                     text = strings.tailscaleNoPeers,
                                     style = MaterialTheme.typography.bodyMedium,
@@ -731,46 +768,213 @@ fun TailscaleScreen(
                             }
                         }
                     } else {
-                        if (onlinePeers.isNotEmpty()) {
-                            item(key = "online_peers") {
-                                Column {
-                                    PrismGroupLabel(strings.tailscaleOnlineSection(onlinePeers.size))
-                                    PrismGroupedCard {
-                                        onlinePeers.forEachIndexed { idx, peer ->
-                                            if (idx > 0) PrismHairlineDivider(startIndent = 38.dp)
-                                            TailscalePeerRow(
-                                                peer = peer,
-                                                suffix = tsStatus.magicDnsSuffix,
-                                                isCurrentExit = peer.exitNode || tsStatus.exitNode?.stableId == peer.stableId,
-                                                onClick = {
-                                                    selectedPeerId = peer.stableId
-                                                    pingResult = null
-                                                    pingError = ""
-                                                    pinging = false
-                                                },
-                                            )
-                                        }
+                        if (peers.size >= TS_SEARCH_THRESHOLD || peerSearchTrimmed.isNotEmpty()) {
+                            item(key = "peers_search") {
+                                PrismSearchBar(
+                                    value = peerQuery,
+                                    onValueChange = { peerQuery = it },
+                                    placeholder = strings.tailscaleSearchPeersHint,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 14.dp),
+                                )
+                            }
+                        }
+                        val isSearchingPeers = peerSearchTrimmed.isNotEmpty()
+                        if (isSearchingPeers && filteredOnlinePeers.isEmpty() && filteredOfflinePeers.isEmpty()) {
+                            item(key = "peers_no_match") {
+                                PrismGroupedCard(modifier = Modifier.padding(top = 12.dp)) {
+                                    Text(
+                                        text = strings.tailscaleNoMatchingPeers,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 18.dp, horizontal = 16.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (filteredOnlinePeers.isNotEmpty()) {
+                            val visibleOnline = if (isSearchingPeers || filteredOnlinePeers.size <= onlineLimit) {
+                                filteredOnlinePeers
+                            } else {
+                                filteredOnlinePeers.take(onlineLimit)
+                            }
+                            val onlineRemaining = (filteredOnlinePeers.size - visibleOnline.size).coerceAtLeast(0)
+                            val showOnlineFooter = !isSearchingPeers && filteredOnlinePeers.size > TS_ONLINE_DEFAULT_LIMIT
+                            val onlineTotalRows = visibleOnline.size + if (showOnlineFooter) 1 else 0
+                            item(key = "online_peers_header") {
+                                Box(modifier = Modifier.padding(top = 14.dp)) {
+                                    PrismGroupLabel(strings.tailscaleOnlineSection(filteredOnlinePeers.size))
+                                }
+                            }
+                            itemsIndexed(
+                                items = visibleOnline,
+                                key = { _, peer -> "ts_on:${peer.stableId}" },
+                                contentType = { _, _ -> "ts_peer" },
+                            ) { idx, peer ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(surfaces.card, sliceShape(idx, onlineTotalRows)),
+                                ) {
+                                    TailscalePeerRow(
+                                        peer = peer,
+                                        suffix = tsStatus.magicDnsSuffix,
+                                        isCurrentExit = peer.exitNode || tsStatus.exitNode?.stableId == peer.stableId,
+                                        onClick = {
+                                            selectedPeerId = peer.stableId
+                                            pingResult = null
+                                            pingError = ""
+                                            pinging = false
+                                        },
+                                    )
+                                    if (idx < onlineTotalRows - 1) {
+                                        PrismHairlineDivider(startIndent = 38.dp)
+                                    }
+                                }
+                            }
+                            if (showOnlineFooter) {
+                                item(key = "online_peers_footer") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(surfaces.card, cardBottomShape)
+                                            .prismRowClickable {
+                                                onlineLimit = if (onlineRemaining > 0) {
+                                                    onlineLimit + TS_OFFLINE_PAGE_SIZE
+                                                } else {
+                                                    TS_ONLINE_DEFAULT_LIMIT
+                                                }
+                                            }
+                                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = if (onlineRemaining > 0) {
+                                                strings.tailscaleShowMorePeers(onlineRemaining)
+                                            } else {
+                                                strings.tailscaleCollapsePeers
+                                            },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = primary,
+                                        )
                                     }
                                 }
                             }
                         }
-                        if (offlinePeers.isNotEmpty()) {
-                            item(key = "offline_peers") {
-                                Column {
-                                    PrismGroupLabel(strings.tailscaleOfflineSection(offlinePeers.size))
-                                    PrismGroupedCard {
-                                        offlinePeers.forEachIndexed { idx, peer ->
-                                            if (idx > 0) PrismHairlineDivider(startIndent = 38.dp)
-                                            TailscalePeerRow(
-                                                peer = peer,
-                                                suffix = tsStatus.magicDnsSuffix,
-                                                isCurrentExit = peer.exitNode || tsStatus.exitNode?.stableId == peer.stableId,
-                                                onClick = {
-                                                    selectedPeerId = peer.stableId
-                                                    pingResult = null
-                                                    pingError = ""
-                                                    pinging = false
-                                                },
+                        if (filteredOfflinePeers.isNotEmpty()) {
+                            val effectiveOfflineOpen = isSearchingPeers || offlineExpanded
+                            val visibleOffline = if (!effectiveOfflineOpen) {
+                                emptyList()
+                            } else if (filteredOfflinePeers.size <= offlineLimit) {
+                                filteredOfflinePeers
+                            } else {
+                                filteredOfflinePeers.take(offlineLimit)
+                            }
+                            val offlineRemaining = (filteredOfflinePeers.size - visibleOffline.size).coerceAtLeast(0)
+                            val showOfflineMore = effectiveOfflineOpen && offlineRemaining > 0
+                            item(key = "offline_peers_header") {
+                                val chevronRot by animateFloatAsState(
+                                    targetValue = if (effectiveOfflineOpen) 180f else 0f,
+                                    animationSpec = PrismMotion.PressSpring,
+                                    label = "tsOfflineChevron",
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 14.dp)
+                                        .background(
+                                            surfaces.card,
+                                            if (effectiveOfflineOpen) cardTopShape else cardFullShape,
+                                        ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .prismRowClickable(enabled = !isSearchingPeers) {
+                                                offlineExpanded = !offlineExpanded
+                                                if (!offlineExpanded) offlineLimit = TS_OFFLINE_PAGE_SIZE
+                                            }
+                                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = strings.tailscaleOfflineSection(filteredOfflinePeers.size),
+                                            style = MaterialTheme.typography.titleSmall.copy(
+                                                fontSize = 14.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .graphicsLayer { rotationZ = chevronRot },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            HacIcon(
+                                                glyph = HacGlyph.ChevronDown,
+                                                size = 14.dp,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                            )
+                                        }
+                                    }
+                                    if (effectiveOfflineOpen) {
+                                        PrismHairlineDivider(startIndent = 18.dp, endIndent = 18.dp)
+                                    }
+                                }
+                            }
+                            if (effectiveOfflineOpen) {
+                                itemsIndexed(
+                                    items = visibleOffline,
+                                    key = { _, peer -> "ts_off:${peer.stableId}" },
+                                    contentType = { _, _ -> "ts_peer" },
+                                ) { idx, peer ->
+                                    val isLastRow = (idx == visibleOffline.lastIndex) && !showOfflineMore
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(
+                                                surfaces.card,
+                                                if (isLastRow) cardBottomShape else RectangleShape,
+                                            ),
+                                    ) {
+                                        TailscalePeerRow(
+                                            peer = peer,
+                                            suffix = tsStatus.magicDnsSuffix,
+                                            isCurrentExit = peer.exitNode || tsStatus.exitNode?.stableId == peer.stableId,
+                                            onClick = {
+                                                selectedPeerId = peer.stableId
+                                                pingResult = null
+                                                pingError = ""
+                                                pinging = false
+                                            },
+                                        )
+                                        if (!isLastRow) {
+                                            PrismHairlineDivider(startIndent = 38.dp)
+                                        }
+                                    }
+                                }
+                                if (showOfflineMore) {
+                                    item(key = "offline_peers_more") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(surfaces.card, cardBottomShape)
+                                                .prismRowClickable { offlineLimit += TS_OFFLINE_PAGE_SIZE }
+                                                .padding(horizontal = 18.dp, vertical = 12.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = strings.tailscaleShowMorePeers(offlineRemaining),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Medium,
+                                                color = primary,
                                             )
                                         }
                                     }
@@ -780,7 +984,7 @@ fun TailscaleScreen(
                     }
                 } else if (tsCfg.exitNode.isNotBlank()) {
                     item(key = "saved_exit") {
-                        PrismGroupedCard {
+                        PrismGroupedCard(modifier = Modifier.padding(top = 14.dp)) {
                             PrismSettingRow(
                                 title = strings.tailscaleExitNodeLabel,
                                 glyph = HacGlyph.Route,
@@ -822,7 +1026,7 @@ fun TailscaleScreen(
 
                 // 4. Network & Routing options (instant apply, zero clutter)
                 item(key = "network_options") {
-                    Column {
+                    Column(modifier = Modifier.padding(top = 14.dp)) {
                         PrismGroupLabel(strings.tailscaleNetworkSection)
                         PrismGroupedCard {
                             PrismDropdownRow(
@@ -887,7 +1091,7 @@ fun TailscaleScreen(
 
                 // 5. Device & Server (modal edit dialogs, clean single-line rows)
                 item(key = "advanced_options") {
-                    Column {
+                    Column(modifier = Modifier.padding(top = 14.dp)) {
                         PrismGroupLabel(strings.tailscaleAdvancedSection)
                         PrismGroupedCard {
                             PrismSettingRow(
@@ -930,7 +1134,7 @@ fun TailscaleScreen(
                     (tsStatus.backendState == "Running" || tsStatus.backendState == "NeedsMachineAuth" || phase == "needsLogin")
                 ) {
                     item(key = "ts_signout") {
-                        PrismGroupedCard {
+                        PrismGroupedCard(modifier = Modifier.padding(top = 14.dp)) {
                             PrismSettingRow(
                                 title = if (tsStatus.backendState == "Running") {
                                     strings.tailscaleSignOutBtn

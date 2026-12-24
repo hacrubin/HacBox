@@ -6,6 +6,9 @@ import com.hacrubin.hacbox.data.db.CustomRuleSetEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -32,6 +35,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.InflaterInputStream
 import com.hacrubin.hacbox.service.CoreBridge
 
@@ -43,6 +47,14 @@ import com.hacrubin.hacbox.service.CoreBridge
 object RuleSetManager {
     /** Shared mutex serializing rule-set file publication across UI, MCP, and CloudSync. */
     internal val fileMutex = Mutex()
+
+    private val revisionSeq = AtomicLong(0L)
+    private val _revisionFlow = MutableStateFlow(0L)
+    val revisionFlow: StateFlow<Long> = _revisionFlow.asStateFlow()
+
+    internal fun notifyFilesChanged() {
+        _revisionFlow.value = revisionSeq.incrementAndGet()
+    }
 
     enum class LocalSourceStatus {
         MATCHED,
@@ -265,6 +277,7 @@ object RuleSetManager {
         if (errs.isNotEmpty()) {
             return Result.failure(java.io.IOException("Delete rule-set $safeTag failed: ${errs.joinToString("; ")}"))
         }
+        notifyFilesChanged()
         return Result.success(Unit)
     }
 
@@ -392,6 +405,7 @@ object RuleSetManager {
         check(!handle.journalFile.exists() || handle.journalFile.delete()) { "Could not retire rule-set journal" }
         if (!keepBackups) handle.backups.forEach(::cleanupBackupInDir)
         handle.stagedTempFiles.forEach { runCatching { it.delete() } }
+        notifyFilesChanged()
     }
 
     internal fun rollbackBatchPublishInDir(handle: BatchPublishHandle): Result<Unit> {
@@ -591,6 +605,7 @@ object RuleSetManager {
     fun ensureBundledRuleSets(context: Context): File {
         val dir = rulesetDir(context)
         val assetManager = context.assets
+        var extractedAny = false
         for (tag in ALL_BUNDLED_TAGS) {
             val dest = File(dir, "$tag.srs")
             if (isValidSrsFile(dest)) continue
@@ -603,10 +618,14 @@ object RuleSetManager {
                 }
                 if (isValidSrsFile(tmp)) {
                     Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    extractedAny = true
                 } else {
                     tmp.delete()
                 }
             }
+        }
+        if (extractedAny) {
+            notifyFilesChanged()
         }
         return dir
     }

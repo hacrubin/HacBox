@@ -127,15 +127,11 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
         }
 
         private suspend fun replaceSettings(next: AppSettings, keys: Set<String>) {
-            repo.validateCandidateConfig(app, next, requireNodeForPreview = true).checkedAgentConfig()
-            backup(AgentSnapshot(settings = settings.agentBackup(keys)))
-            if (!p.dryRun) {
-                controller.updateSettingsSync { current ->
-                    check(current == settings)
-                    authorize()
-                    next
-                }
-            }
+            controller.applyAgentSettings(
+                app, settings, next, p.dryRun,
+                backup = { backup(AgentSnapshot(settings = settings.agentBackup(keys))) },
+                authorize = ::authorize,
+            )
             reload = true
         }
 
@@ -405,43 +401,45 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 return
             }
             try {
-                repo.settings.withWriteLock { live, publish ->
-                    check(live == settings) { "Settings changed during rollback" }
-                    repo.restoreAgentConfiguration(saved.nodes) {
-                        saved.groups?.let { groups ->
-                            db.groupDao().deleteAll()
-                            groups.forEach { db.groupDao().insert(it) }
-                            db.profileDao().insertAll(requireNotNull(saved.nodes))
-                        }
-                        saved.policies?.let {
-                            db.policyGroupDao().deleteAll()
-                            db.policyGroupDao().insertAll(it)
-                        }
-                        saved.selection?.let {
-                            val current = selection(it.tag, it.origin)
-                            require(current.id == it.id)
-                            db.policyGroupDao().updateSelectedForOrigin(it.tag, it.selected, it.origin)
-                        }
-                        saved.rules?.let { rules ->
-                            if (saved.ruleId == null) db.routingRuleDao().deleteAll()
-                            else before.rules.orEmpty().forEach { repo.deleteRule(it) }
-                            rules.forEach { repo.saveRule(it) }
-                        }
-                        saved.ruleOrders?.let { orders ->
-                            val existing = repo.getAllRules().mapTo(HashSet()) { it.id }
-                            orders.forEach { entry ->
-                                require(entry.id in existing)
-                                db.routingRuleDao().updateOrder(entry.id, entry.orderIndex)
+                repo.configurationMutex.withLock {
+                    repo.settings.withWriteLock { live, publish ->
+                        check(live == settings) { "Settings changed during rollback" }
+                        repo.restoreAgentConfiguration(saved.nodes) {
+                            saved.groups?.let { groups ->
+                                db.groupDao().deleteAll()
+                                groups.forEach { db.groupDao().insert(it) }
+                                db.profileDao().insertAll(requireNotNull(saved.nodes))
                             }
+                            saved.policies?.let {
+                                db.policyGroupDao().deleteAll()
+                                db.policyGroupDao().insertAll(it)
+                            }
+                            saved.selection?.let {
+                                val current = selection(it.tag, it.origin)
+                                require(current.id == it.id)
+                                db.policyGroupDao().updateSelectedForOrigin(it.tag, it.selected, it.origin)
+                            }
+                            saved.rules?.let { rules ->
+                                if (saved.ruleId == null) db.routingRuleDao().deleteAll()
+                                else before.rules.orEmpty().forEach { repo.deleteRule(it) }
+                                rules.forEach { repo.saveRule(it) }
+                            }
+                            saved.ruleOrders?.let { orders ->
+                                val existing = repo.getAllRules().mapTo(HashSet()) { it.id }
+                                orders.forEach { entry ->
+                                    require(entry.id in existing)
+                                    db.routingRuleDao().updateOrder(entry.id, entry.orderIndex)
+                                }
+                            }
+                            saved.entries.forEach { repo.saveCustomRuleSet(it) }
+                            if ("selection" in saved.settings && next.selectedProfileId > 0) {
+                                requireNotNull(repo.getProfile(next.selectedProfileId))
+                            }
+                            repo.validateCandidateConfig(app, next, verifyPolicy = true).checkedAgentConfig()
+                            if (p.dryRun) throw PreviewComplete()
+                            authorize()
+                            if (next != settings) publish(next)
                         }
-                        saved.entries.forEach { repo.saveCustomRuleSet(it) }
-                        if ("selection" in saved.settings && next.selectedProfileId > 0) {
-                            requireNotNull(repo.getProfile(next.selectedProfileId))
-                        }
-                        repo.validateCandidateConfig(app, next).checkedAgentConfig()
-                        if (p.dryRun) throw PreviewComplete()
-                        authorize()
-                        if (next != settings) publish(next)
                     }
                 }
             } catch (_: PreviewComplete) {

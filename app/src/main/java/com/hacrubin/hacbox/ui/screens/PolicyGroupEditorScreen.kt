@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -613,9 +614,12 @@ fun PolicyGroupEditorScreen(
             onDismiss = { rulesPickerOpen = false },
             onConfirm = { rulesPickerOpen = false },
             actionMode = PrismDialogActionMode.HEADER_CHECK,
+            scrollable = false,
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 390.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (isPrimaryGroup) {
@@ -630,40 +634,56 @@ fun PolicyGroupEditorScreen(
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                     )
                 }
-                scopedRules.forEach { r ->
-                    val on = r.id in selectedRuleIds
-                    val isDefaultProxy = r.outbound.equals("proxy", ignoreCase = true)
-                    val curTarget = when {
-                        r.outbound.equals("direct", true) -> strings.outboundDirectLabel
-                        r.outbound.equals("block", true) -> strings.outboundBlockLabel
-                        isDefaultProxy -> strings.outboundProxyLabel
-                        r.outbound.startsWith("pg:") -> stripLeadingGroupEmoji(r.outbound.removePrefix("pg:"), stripEmojis)
-                        else -> r.outbound
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(scopedRules, key = { it.id }) { r ->
+                        val on = r.id in selectedRuleIds
+                        val isDefaultProxy = r.outbound.equals("proxy", ignoreCase = true)
+                        val curTarget = when {
+                            r.outbound.equals("direct", true) -> strings.outboundDirectLabel
+                            r.outbound.equals("block", true) -> strings.outboundBlockLabel
+                            isDefaultProxy -> strings.outboundProxyLabel
+                            r.outbound.startsWith("pg:") -> stripLeadingGroupEmoji(r.outbound.removePrefix("pg:"), stripEmojis)
+                            else -> r.outbound
+                        }
+                        val matchSummary = remember(
+                            r.ruleSets, r.domainSuffixes, r.domains, r.domainKeywords,
+                            r.ipCidrs, r.ports, r.packages, r.network,
+                        ) { summarizeRuleMatch(r) }
+                        val targetLabel = when {
+                            on && isPrimaryGroup && isDefaultProxy ->
+                                if (isEnglish) "Default proxy" else "默认代理"
+                            on -> null
+                            else -> curTarget
+                        }
+                        val subtitle = listOfNotNull(
+                            matchSummary.takeIf { it.isNotEmpty() },
+                            targetLabel,
+                        ).joinToString(" · ").takeIf { it.isNotEmpty() }
+                        PickerCheckRow(
+                            title = strings.presetRuleDisplayName(r.name),
+                            subtitle = subtitle,
+                            selected = on,
+                            onClick = {
+                                HacHaptics.tabTick(view)
+                                if (on) selectedRuleIds.remove(r.id) else selectedRuleIds.add(r.id)
+                            },
+                        )
                     }
-                    val subtitle = when {
-                        on && isPrimaryGroup && isDefaultProxy ->
-                            if (isEnglish) "Default proxy" else "默认代理"
-                        on -> null
-                        else -> curTarget
-                    }
-                    PickerCheckRow(
-                        title = strings.presetRuleDisplayName(r.name),
-                        subtitle = subtitle,
-                        selected = on,
-                        onClick = {
-                            HacHaptics.tabTick(view)
-                            if (on) selectedRuleIds.remove(r.id) else selectedRuleIds.add(r.id)
-                        },
-                    )
                 }
             }
         }
     }
 
     if (nodePickerOpen) {
-        val q = nodeFilter.trim().lowercase()
-        val matched = selectableProfiles.filter {
-            q.isEmpty() || it.name.lowercase().contains(q)
+        val matched = remember(selectableProfiles, nodeFilter) {
+            val q = nodeFilter.trim().lowercase()
+            if (q.isEmpty()) selectableProfiles
+            else selectableProfiles.filter { it.name.lowercase().contains(q) }
         }
         PrismDialog(
             title = if (isEnglish) "Select Nodes" else "选择节点",
@@ -683,13 +703,13 @@ fun PolicyGroupEditorScreen(
                     onValueChange = { nodeFilter = it },
                     placeholder = strings.search,
                 )
-                Column(
+                LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
+                        .weight(1f, fill = false),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    matched.forEach { p ->
+                    items(matched, key = { it.id }) { p ->
                         val ref = "node:${p.id}"
                         val on = ref in selectedMemberRefs
                         PickerCheckRow(
@@ -706,6 +726,26 @@ fun PolicyGroupEditorScreen(
             }
         }
     }
+}
+
+private fun summarizeRuleMatch(r: RoutingRuleEntity): String {
+    val parts = ArrayList<String>(3)
+    fun addField(prefix: String, raw: String) {
+        if (parts.size >= 3) return
+        val tokens = com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.splitTokens(raw)
+        if (tokens.isEmpty()) return
+        val sample = if (tokens.size <= 2) tokens.joinToString(", ") else "${tokens.first()} +${tokens.size - 1}"
+        parts += if (prefix.isEmpty()) sample else "$prefix:$sample"
+    }
+    addField("", r.ruleSets)
+    addField("suffix", r.domainSuffixes)
+    addField("domain", r.domains)
+    addField("kw", r.domainKeywords)
+    addField("ip", r.ipCidrs)
+    addField("port", r.ports)
+    addField("app", r.packages)
+    if (parts.size < 3 && r.network.isNotBlank()) parts += r.network.trim().uppercase()
+    return parts.joinToString(" · ")
 }
 
 @Composable

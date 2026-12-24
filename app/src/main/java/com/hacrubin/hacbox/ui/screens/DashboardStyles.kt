@@ -735,9 +735,20 @@ internal fun FocusDashboardBody(
     val activePolicyGroup = remember(policyModels, egressTargetTag) {
         policyModels.firstOrNull { it.tag == egressTargetTag } ?: policyModels.firstOrNull()
     }
-    val nodeCountryCode = remember(egressState.info?.countryCode, selectedProfile?.name) {
+    val nodeCountryCode = remember(
+        egressState.info?.countryCode,
+        settings.policyGroupsEnabled,
+        activePolicyGroup?.resolvedName,
+        selectedProfile?.name,
+    ) {
         egressState.info?.countryCode?.takeIf { it.length == 2 }
-            ?: inferCountryCodeFromNodeName(selectedProfile?.name)
+            ?: inferCountryCodeFromNodeName(
+                if (settings.policyGroupsEnabled && activePolicyGroup != null) {
+                    activePolicyGroup.resolvedName
+                } else {
+                    selectedProfile?.name
+                },
+            )
     }
 
     val upperBg = if (surfaces.isDark) surfaces.page else Color.White
@@ -1576,7 +1587,13 @@ internal fun CompactDashboardBody(
                         else -> false
                     }
                     val nodeCountry = info?.countryCode?.takeIf { it.length == 2 }
-                        ?: inferCountryCodeFromNodeName(selectedProfile?.name)
+                        ?: inferCountryCodeFromNodeName(
+                            if (settings.policyGroupsEnabled && activePolicyGroup != null) {
+                                activePolicyGroup.resolvedName
+                            } else {
+                                selectedProfile?.name
+                            },
+                        )
 
                     Row(
                         modifier = Modifier

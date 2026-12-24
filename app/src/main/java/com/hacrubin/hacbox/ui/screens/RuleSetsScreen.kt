@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -37,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -71,15 +74,17 @@ import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import com.hacrubin.hacbox.ui.theme.MonoMetricStyle
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun RuleSetsScreen(
     customRuleSetsFlow: Flow<List<CustomRuleSetEntity>>,
     settings: AppSettings,
     onSaveAndDownload: suspend (CustomRuleSetEntity) -> Result<CustomRuleSetEntity>,
-    onDeleteCustom: suspend (String) -> Unit,
+    onDeleteCustom: suspend (String) -> Result<Unit>,
     onUpdateAll: () -> Unit,
     onShowMessage: (String) -> Unit,
     onBack: () -> Unit,
@@ -92,6 +97,7 @@ fun RuleSetsScreen(
     val primary = MaterialTheme.colorScheme.primary
 
     val customEntries by customRuleSetsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val fileRevision by RuleSetManager.revisionFlow.collectAsStateWithLifecycle()
     val installedCustomTags = remember(customEntries) { customEntries.map { it.tag }.toSet() }
 
     var fileRefreshTick by remember { mutableIntStateOf(0) }
@@ -99,6 +105,33 @@ fun RuleSetsScreen(
     var catalogQuery by remember { mutableStateOf("") }
     var addDialogOpen by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<CustomRuleSetEntity?>(null) }
+
+    // Inspect local .srs/.json files strictly off the main thread so screen entry stays 120fps.
+    var fileStatusByKey by remember { mutableStateOf<Map<String, Pair<Long, Boolean>>>(emptyMap()) }
+    LaunchedEffect(context, customEntries, fileRefreshTick, fileRevision) {
+        fileStatusByKey = withContext(Dispatchers.IO) {
+            val out = HashMap<String, Pair<Long, Boolean>>(RuleSetManager.ALL_BUNDLED_TAGS.size + customEntries.size)
+            for (tag in RuleSetManager.ALL_BUNDLED_TAGS) {
+                out["bundled:$tag"] = RuleSetManager.inspectLocalFileReadOnly(context, tag, "binary")
+            }
+            for (entry in customEntries) {
+                out["custom:${entry.tag}"] = RuleSetManager.inspectLocalFileReadOnly(context, entry.tag, entry.format)
+            }
+            out
+        }
+    }
+
+    val bundledTags = RuleSetManager.ALL_BUNDLED_TAGS
+    val totalInstalledCount = bundledTags.size + customEntries.size
+    val cardTopShape = remember { RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) }
+    val cardBottomShape = remember { RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp) }
+    val cardFullShape = remember { RoundedCornerShape(22.dp) }
+    fun sliceShape(index: Int, total: Int) = when {
+        total <= 1 -> cardFullShape
+        index == 0 -> cardTopShape
+        index == total - 1 -> cardBottomShape
+        else -> RectangleShape
+    }
 
     val filteredCatalog = remember(catalogQuery) {
         val q = catalogQuery.trim().lowercase()
@@ -155,153 +188,174 @@ fun RuleSetsScreen(
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
                     bottom = navBarBottom + 32.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Section 1: Installed (Bundled + Custom)
-                item(key = "installed") {
-                    Column {
-                        PrismGroupLabel(strings.ruleSetsInstalledSection)
-                        PrismGroupedCard {
-                            val bundled = RuleSetManager.ALL_BUNDLED_TAGS
-                            bundled.forEachIndexed { idx, tag ->
-                                val (sizeBytes, ready) = remember(tag, fileRefreshTick) {
-                                    RuleSetManager.inspectLocalFile(context, tag, "binary")
-                                }
+                // Section 1: Installed (Bundled + Custom) - virtualized card slices
+                item(key = "installed_header") {
+                    PrismGroupLabel(strings.ruleSetsInstalledSection)
+                }
+                itemsIndexed(
+                    items = bundledTags,
+                    key = { _, tag -> "bundled:$tag" },
+                    contentType = { _, _ -> "rs_bundled" },
+                ) { idx, tag ->
+                    val info = fileStatusByKey["bundled:$tag"]
+                    val sizeBytes = info?.first ?: 0L
+                    val ready = info?.second == true
+                    val shape = sliceShape(idx, totalInstalledCount)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(surfaces.card, shape),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 13.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                        ) {
-                                            Text(
-                                                text = tag,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
-                                            RuleSetBadge(
-                                                text = strings.ruleSetsBundledTag,
-                                                bg = surfaces.block,
-                                                fg = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                        if (ready && sizeBytes > 0L) {
-                                            Spacer(Modifier.height(3.dp))
-                                            Text(
-                                                text = FormatUtils.formatBytes(sizeBytes),
-                                                style = MonoMetricStyle.copy(fontSize = 11.sp),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
+                                    Text(
+                                        text = tag,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    RuleSetBadge(
+                                        text = strings.ruleSetsBundledTag,
+                                        bg = surfaces.block,
+                                        fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (ready && sizeBytes > 0L) {
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = FormatUtils.formatBytes(sizeBytes),
+                                        style = MonoMetricStyle.copy(fontSize = 11.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (info != null) {
+                                if (ready) {
+                                    RuleSetReadyIndicator()
+                                } else {
+                                    RuleSetBadge(
+                                        text = strings.ruleSetsMissingTag,
+                                        bg = surfaces.block,
+                                        fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                        if (idx < bundledTags.lastIndex || customEntries.isNotEmpty()) {
+                            PrismHairlineDivider()
+                        }
+                    }
+                }
+                itemsIndexed(
+                    items = customEntries,
+                    key = { _, entry -> "custom:${entry.tag}" },
+                    contentType = { _, _ -> "rs_custom" },
+                ) { idx, entry ->
+                    val info = fileStatusByKey["custom:${entry.tag}"]
+                    val sizeBytes = info?.first ?: entry.fileSizeBytes
+                    val ready = info?.second ?: (entry.fileSizeBytes > 0L)
+                    val isBusy = entry.tag in busyTags
+                    val globalIdx = bundledTags.size + idx
+                    val shape = sliceShape(globalIdx, totalInstalledCount)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(surfaces.card, shape),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                ) {
+                                    Text(
+                                        text = entry.name.ifBlank { entry.tag },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    RuleSetBadge(
+                                        text = if (entry.format == "source") "JSON" else "SRS",
+                                        bg = primary.copy(alpha = if (surfaces.isDark) 0.18f else 0.10f),
+                                        fg = primary,
+                                    )
+                                }
+                                Spacer(Modifier.height(3.dp))
+                                val subText = buildString {
+                                    append(entry.tag)
+                                    if (ready && sizeBytes > 0L) {
+                                        append("   ")
+                                        append(FormatUtils.formatBytes(sizeBytes))
                                     }
-                                    if (ready) {
-                                        RuleSetReadyIndicator()
-                                    } else {
-                                        RuleSetBadge(
-                                            text = strings.ruleSetsMissingTag,
-                                            bg = surfaces.block,
-                                            fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                                }
+                                Text(
+                                    text = subText,
+                                    style = MonoMetricStyle.copy(fontSize = 11.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (isBusy) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier
+                                            .padding(horizontal = 8.dp)
+                                            .size(16.dp),
+                                    )
+                                } else {
+                                    PrismBarIconButton(onClick = { runDownload(entry) }) {
+                                        HacIcon(
+                                            glyph = HacGlyph.Sync,
+                                            size = 17.dp,
+                                            tint = primary,
                                         )
                                     }
                                 }
-                                if (idx < bundled.lastIndex || customEntries.isNotEmpty()) {
-                                    PrismHairlineDivider()
+                                PrismBarIconButton(onClick = { pendingDelete = entry }) {
+                                    HacIcon(
+                                        glyph = HacGlyph.Delete,
+                                        size = 17.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                    )
                                 }
                             }
-
-                            customEntries.forEachIndexed { idx, entry ->
-                                val (sizeBytes, ready) = remember(entry.tag, entry.format, entry.lastUpdatedMs, fileRefreshTick) {
-                                    RuleSetManager.inspectLocalFile(context, entry.tag, entry.format)
-                                }
-                                val isBusy = entry.tag in busyTags
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                        ) {
-                                            Text(
-                                                text = entry.name.ifBlank { entry.tag },
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
-                                            RuleSetBadge(
-                                                text = if (entry.format == "source") "JSON" else "SRS",
-                                                bg = primary.copy(alpha = if (surfaces.isDark) 0.18f else 0.10f),
-                                                fg = primary,
-                                            )
-                                        }
-                                        Spacer(Modifier.height(3.dp))
-                                        val subText = buildString {
-                                            append(entry.tag)
-                                            if (ready && sizeBytes > 0L) {
-                                                append("   ")
-                                                append(FormatUtils.formatBytes(sizeBytes))
-                                            }
-                                        }
-                                        Text(
-                                            text = subText,
-                                            style = MonoMetricStyle.copy(fontSize = 11.sp),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (isBusy) {
-                                            CircularProgressIndicator(
-                                                strokeWidth = 2.dp,
-                                                modifier = Modifier
-                                                    .padding(horizontal = 8.dp)
-                                                    .size(16.dp),
-                                            )
-                                        } else {
-                                            PrismBarIconButton(onClick = { runDownload(entry) }) {
-                                                HacIcon(
-                                                    glyph = HacGlyph.Sync,
-                                                    size = 17.dp,
-                                                    tint = primary,
-                                                )
-                                            }
-                                        }
-                                        PrismBarIconButton(onClick = { pendingDelete = entry }) {
-                                            HacIcon(
-                                                glyph = HacGlyph.Delete,
-                                                size = 17.dp,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                            )
-                                        }
-                                    }
-                                }
-                                if (idx < customEntries.lastIndex) {
-                                    PrismHairlineDivider()
-                                }
-                            }
+                        }
+                        if (idx < customEntries.lastIndex) {
+                            PrismHairlineDivider()
                         }
                     }
                 }
 
-                // Section 2: Recommended Catalog (1-Tap Download)
-                item(key = "catalog") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Section 2: Recommended Catalog (1-Tap Download) - virtualized card slices
+                item(key = "catalog_header") {
+                    Column(
+                        modifier = Modifier.padding(top = 14.dp, bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         PrismGroupLabel(strings.ruleSetsCatalogSection)
                         PrismSearchBar(
                             value = catalogQuery,
@@ -309,87 +363,96 @@ fun RuleSetsScreen(
                             placeholder = strings.filterNodesPlaceholder,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        PrismGroupedCard {
-                            filteredCatalog.forEachIndexed { idx, cat ->
-                                val installed = cat.tag in installedCustomTags
-                                val isBusy = cat.tag in busyTags
+                    }
+                }
+                itemsIndexed(
+                    items = filteredCatalog,
+                    key = { _, cat -> "cat:${cat.tag}" },
+                    contentType = { _, _ -> "rs_catalog" },
+                ) { idx, cat ->
+                    val installed = cat.tag in installedCustomTags
+                    val isBusy = cat.tag in busyTags
+                    val shape = sliceShape(idx, filteredCatalog.size)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(surfaces.card, shape),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                        ) {
-                                            Text(
-                                                text = cat.name,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            RuleSetBadge(
-                                                text = cat.category,
-                                                bg = surfaces.block,
-                                                fg = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            text = cat.tag,
-                                            style = MonoMetricStyle.copy(fontSize = 11.sp),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    Spacer(Modifier.width(10.dp))
-                                    if (isBusy) {
-                                        CircularProgressIndicator(
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier
-                                                .padding(horizontal = 10.dp)
-                                                .size(18.dp),
-                                        )
-                                    } else if (installed) {
-                                        RuleSetReadyIndicator()
-                                    } else {
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.11f),
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .prismPressable(scaleDown = 0.94f) {
-                                                    HacHaptics.actionConfirm(view)
-                                                    runDownload(
-                                                        CustomRuleSetEntity(
-                                                            tag = cat.tag,
-                                                            name = cat.name,
-                                                            sourceType = "CATALOG",
-                                                            format = "binary",
-                                                            mirrorAware = true,
-                                                        ),
-                                                    )
-                                                },
-                                        ) {
-                                            Text(
-                                                text = strings.ruleSetsDownloadBtn,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = primary,
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                            )
-                                        }
-                                    }
+                                    Text(
+                                        text = cat.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    RuleSetBadge(
+                                        text = cat.category,
+                                        bg = surfaces.block,
+                                        fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
-                                if (idx < filteredCatalog.lastIndex) {
-                                    PrismHairlineDivider()
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = cat.tag,
+                                    style = MonoMetricStyle.copy(fontSize = 11.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            if (isBusy) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier
+                                        .padding(horizontal = 10.dp)
+                                        .size(18.dp),
+                                )
+                            } else if (installed) {
+                                RuleSetReadyIndicator()
+                            } else {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.11f),
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .prismPressable(scaleDown = 0.94f) {
+                                            HacHaptics.actionConfirm(view)
+                                            runDownload(
+                                                CustomRuleSetEntity(
+                                                    tag = cat.tag,
+                                                    name = cat.name,
+                                                    sourceType = "CATALOG",
+                                                    format = "binary",
+                                                    mirrorAware = true,
+                                                ),
+                                            )
+                                        },
+                                ) {
+                                    Text(
+                                        text = strings.ruleSetsDownloadBtn,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = primary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    )
                                 }
                             }
+                        }
+                        if (idx < filteredCatalog.lastIndex) {
+                            PrismHairlineDivider()
                         }
                     }
                 }
@@ -548,9 +611,12 @@ fun RuleSetsScreen(
                 val tag = targetDelete.tag
                 pendingDelete = null
                 scope.launch {
-                    onDeleteCustom(tag)
+                    val res = onDeleteCustom(tag)
                     fileRefreshTick++
-                    onShowMessage(strings.ruleSetsDeleted(tag))
+                    res.fold(
+                        onSuccess = { onShowMessage(strings.ruleSetsDeleted(tag)) },
+                        onFailure = { onShowMessage(it.message ?: strings.ruleSetsMissingTag) },
+                    )
                 }
             },
             onDismiss = { pendingDelete = null },

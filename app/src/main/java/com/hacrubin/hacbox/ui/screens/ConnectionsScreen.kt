@@ -63,6 +63,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Surface
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
 import com.hacrubin.hacbox.ui.components.HacHaptics
@@ -316,16 +318,26 @@ fun ConnectionsScreen(
                 if (routeConn.outbound.equals("direct", ignoreCase = true)) "proxy" else "direct",
             )
         }
-        val appFriendlyName = remember(pkgName) {
-            if (pkgName.isBlank()) {
-                ""
-            } else {
-                InstalledAppsCache.apps?.firstOrNull { it.packageName == pkgName }?.label
-                    ?: runCatching {
+        var appFriendlyName by remember(pkgName) {
+            mutableStateOf(
+                if (pkgName.isBlank()) {
+                    ""
+                } else {
+                    InstalledAppsCache.apps?.firstOrNull { it.packageName == pkgName }?.label ?: pkgName
+                },
+            )
+        }
+        LaunchedEffect(pkgName) {
+            if (pkgName.isNotBlank() && appFriendlyName == pkgName) {
+                val resolved = withContext(Dispatchers.IO) {
+                    runCatching {
                         val info = context.packageManager.getApplicationInfo(pkgName, 0)
                         context.packageManager.getApplicationLabel(info)?.toString()?.takeIf { it.isNotBlank() }
                     }.getOrNull()
-                    ?: pkgName
+                }
+                if (!resolved.isNullOrBlank()) {
+                    appFriendlyName = resolved
+                }
             }
         }
         val matchValue = if (matchByApp) pkgName else domainSuffix

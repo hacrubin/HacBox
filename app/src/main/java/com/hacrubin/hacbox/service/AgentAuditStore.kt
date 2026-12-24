@@ -6,6 +6,9 @@ import com.hacrubin.hacbox.data.db.ProxyGroupEntity
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.repo.RuleSetManager
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -16,6 +19,7 @@ import kotlinx.serialization.json.encodeToStream
 import java.io.File
 import java.io.FilterOutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -82,6 +86,14 @@ internal class AgentAuditStore(noBackupFilesDir: File) {
         journal.writeAgentPrivate { out ->
             entries.forEach { out.write((json.encodeToString(it) + "\n").toByteArray()) }
         }
+        bumpVersion()
+    }
+
+    fun clearAudit() = synchronized(lock) {
+        if (journal.exists()) {
+            check(journal.delete() || !journal.exists()) { "Failed to clear agent audit journal" }
+        }
+        bumpVersion()
     }
 
     private fun items(): List<Pair<File, AgentAction>> = root.listFiles().orEmpty()
@@ -128,6 +140,7 @@ internal class AgentAuditStore(noBackupFilesDir: File) {
         val previous = items().filter { it.first != dir }
         previous.filter { it.second.snapshotId != keep }
             .takeLast((previous.size - 19).coerceAtLeast(0)).forEach { it.first.deleteRecursively() }
+        bumpVersion()
         id
     }
 
@@ -153,6 +166,13 @@ internal class AgentAuditStore(noBackupFilesDir: File) {
 
     companion object {
         private val lock = Any()
+        private val versionSeq = AtomicLong(0L)
+        private val _versionFlow = MutableStateFlow(0L)
+        val versionFlow: StateFlow<Long> = _versionFlow.asStateFlow()
         val writes = kotlinx.coroutines.sync.Mutex()
+
+        private fun bumpVersion() {
+            _versionFlow.value = versionSeq.incrementAndGet()
+        }
     }
 }

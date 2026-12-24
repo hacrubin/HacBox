@@ -1,8 +1,12 @@
 package com.hacrubin.hacbox.data.repo
 
+import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
+import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ProxyProtocol
 import kotlinx.serialization.json.*
 
 internal fun resolveRoutingProfileId(
@@ -70,6 +74,78 @@ internal fun rewriteOverrideTargets(root: JsonObject, replace: (Long) -> String?
         if (next != lines) result = JsonObject(result + (field to JsonArray(next)))
     }
     return result
+}
+
+internal sealed class NodeRemovalBlocked(message: String) : IllegalStateException(message) {
+    class Referenced(val id: Long) : NodeRemovalBlocked("Node #$id is referenced by the configuration override")
+    class Changed : NodeRemovalBlocked("The node list has changed")
+    class Active : NodeRemovalBlocked("Stop the proxy before removing the last node")
+    class Retesting : NodeRemovalBlocked("A timed-out node is being retested")
+}
+
+internal fun checkOverrideNodeRemoval(raw: String, removed: Set<Long>) {
+    if (removed.isEmpty()) return
+    forEachOverrideNode(raw) { id ->
+        if (id in removed) throw NodeRemovalBlocked.Referenced(id)
+    }
+}
+
+internal fun forEachOverrideNode(raw: String, checkId: (Long) -> Unit) {
+    if (raw.isBlank()) return
+    val root = overrideObject(raw) ?: error("Invalid configuration override")
+    if ((root["enabled"] as? JsonPrimitive)?.booleanOrNull != true) return
+    rewriteOverrideTargets(root) { id -> checkId(id); null }
+    for (entry in root["appendNodeGroups"] as? JsonArray ?: return) {
+        val group = entry as? JsonObject ?: continue
+        for (item in group["memberRefs"] as? JsonArray ?: continue) {
+            val ref = (item as? JsonPrimitive)?.content?.trim() ?: continue
+            if (ref.startsWith("node:", true)) ref.drop(5).trim().toLongOrNull()?.let(checkId)
+        }
+    }
+}
+
+internal fun checkOverrideRuleSets(required: Collection<String>, available: Collection<String>) {
+    if (required.isEmpty()) return
+    val ready = available.mapTo(HashSet()) { it.trim().lowercase() }
+    val missing = required.filterNot { it.trim().lowercase() in ready }
+    check(missing.isEmpty()) { "Missing required override rule-set(s): ${missing.joinToString()}" }
+}
+
+internal fun validRoutingReorder(
+    current: List<RoutingRuleEntity>,
+    expected: List<RoutingRuleEntity>,
+    order: List<Long>,
+): Boolean = current == expected && current.size == order.size &&
+    order.toSet().size == order.size && order.toSet() == current.map { it.id }.toSet()
+
+internal fun nodeRemovalAffectsActiveRuntime(
+    removedIds: Set<Long>,
+    settings: AppSettings,
+    activeConfig: ProxyConfig?,
+    effectiveRules: List<RoutingRuleEntity>,
+    defaultFinalOutbound: String,
+    hasChainedOutbound: (Long) -> Boolean = { false },
+): Boolean {
+    if (removedIds.isEmpty() || settings.outboundMode == OutboundMode.DIRECT) return false
+    if (settings.selectedProfileId in removedIds || settings.policyGroupsEnabled) return true
+    if (activeConfig != null && (activeConfig.protocol == ProxyProtocol.CHAIN || activeConfig.detourRef.isNotBlank())) {
+        return true
+    }
+    fun refAffected(raw: String): Boolean {
+        val ref = raw.trim()
+        if (ref.startsWith("pg:", ignoreCase = true)) return true
+        val id = when {
+            ref.startsWith("node:", ignoreCase = true) -> ref.substring(5).trim().toLongOrNull()
+            ref.startsWith("node_", ignoreCase = true) -> ref.substring(5).trim().toLongOrNull()
+            else -> null
+        } ?: return false
+        return id in removedIds || hasChainedOutbound(id)
+    }
+    if (settings.outboundMode == OutboundMode.RULE) {
+        if (refAffected(defaultFinalOutbound)) return true
+        if (effectiveRules.any { it.enabled && refAffected(it.outbound) }) return true
+    }
+    return false
 }
 
 internal fun injectedNodeIds(raw: String, tag: String, type: String): Set<Long> {

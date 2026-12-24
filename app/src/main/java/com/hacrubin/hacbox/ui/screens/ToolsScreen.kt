@@ -57,7 +57,7 @@ fun ToolsScreen(
     settings: AppSettings,
     coreState: CoreState = CoreState.STOPPED,
     activeControllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
-    tailscaleStatus: com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot = com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot(),
+    tailscaleStatusFlow: StateFlow<com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot>,
     coreVersion: String,
     hasAppUpdate: Boolean = false,
     hazeState: HazeState = remember { HazeState() },
@@ -186,35 +186,13 @@ fun ToolsScreen(
 
                 // Group 3: Network & Services (Tailscale, MCP Service)
                 item(key = "network_services") {
-                    val tailscaleSummary = when {
-                        !settings.tailscale.enabled -> strings.tailscaleOff
-                        coreState != CoreState.RUNNING -> strings.tailscaleIdle
-                        tailscaleStatus.running && !tailscaleStatus.endpointActive && tailscaleStatus.error.isBlank() -> strings.tailscaleNotLoadedInConfig
-                        tailscaleStatus.backendState == "Running" -> strings.tailscaleConnected
-                        tailscaleStatus.backendState == "NeedsLogin" -> strings.tailscaleNeedsLogin
-                        tailscaleStatus.backendState == "NeedsMachineAuth" -> strings.tailscaleNeedsApproval
-                        tailscaleStatus.error.isNotBlank() -> strings.tailscaleFailed
-                        else -> strings.tailscaleConnecting
-                    }
-
-                    Column {
-                        PrismGroupLabel(strings.toolsServicesSection)
-                        PrismGroupedCard {
-                            PrismSettingRow(
-                                title = strings.tailscaleTitle,
-                                glyph = HacGlyph.Tailscale,
-                                valueText = tailscaleSummary,
-                                onClick = onOpenTailscale,
-                            )
-                            PrismHairlineDivider(startIndent = 52.dp)
-                            PrismSettingRow(
-                                title = strings.mcp.title,
-                                glyph = HacGlyph.Mcp,
-                                valueText = if (settings.remoteMcp.enabled) strings.mcp.statusReady else strings.mcp.off,
-                                onClick = onOpenAgent,
-                            )
-                        }
-                    }
+                    NetworkServicesCard(
+                        settings = settings,
+                        coreState = coreState,
+                        tailscaleStatusFlow = tailscaleStatusFlow,
+                        onOpenTailscale = onOpenTailscale,
+                        onOpenAgent = onOpenAgent,
+                    )
                 }
 
                 // Group 4: App & Data (Settings, Cloud Sync, App & Core Updates)
@@ -335,6 +313,52 @@ private fun LiveDiagnosticsCard(
                     else -> strings.sbDashDegradedTag
                 },
                 onClick = onOpenSingBoxDashboard,
+            )
+        }
+    }
+}
+
+@Composable
+private fun NetworkServicesCard(
+    settings: AppSettings,
+    coreState: CoreState,
+    tailscaleStatusFlow: StateFlow<com.hacrubin.hacbox.data.model.TailscaleStatusSnapshot>,
+    onOpenTailscale: () -> Unit,
+    onOpenAgent: () -> Unit,
+) {
+    val strings = LocalStrings.current
+    val tailscaleStatus by tailscaleStatusFlow.collectAsStateWithLifecycle()
+    val tailscaleSummary = when {
+        !settings.tailscale.enabled -> strings.tailscaleOff
+        coreState != CoreState.RUNNING -> strings.tailscaleIdle
+        tailscaleStatus.running && !tailscaleStatus.endpointActive && tailscaleStatus.error.isBlank() -> strings.tailscaleNotLoadedInConfig
+        tailscaleStatus.backendState == "Running" -> strings.tailscaleConnected
+        tailscaleStatus.backendState == "NeedsLogin" -> strings.tailscaleNeedsLogin
+        tailscaleStatus.backendState == "NeedsMachineAuth" -> strings.tailscaleNeedsApproval
+        tailscaleStatus.error.isNotBlank() -> strings.tailscaleFailed
+        else -> strings.tailscaleConnecting
+    }
+    val mcpSummary = when {
+        !settings.remoteMcp.enabled -> strings.mcp.off
+        coreState != CoreState.RUNNING -> strings.mcp.idle
+        else -> strings.mcp.statusReady
+    }
+
+    Column {
+        PrismGroupLabel(strings.toolsServicesSection)
+        PrismGroupedCard {
+            PrismSettingRow(
+                title = strings.tailscaleTitle,
+                glyph = HacGlyph.Tailscale,
+                valueText = tailscaleSummary,
+                onClick = onOpenTailscale,
+            )
+            PrismHairlineDivider(startIndent = 52.dp)
+            PrismSettingRow(
+                title = strings.mcp.title,
+                glyph = HacGlyph.Mcp,
+                valueText = mcpSummary,
+                onClick = onOpenAgent,
             )
         }
     }

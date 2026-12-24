@@ -566,6 +566,7 @@ object CoreBridge {
     }
 
     fun testOutboundGroupStream(
+        generation: Long,
         groupTag: String,
         testUrl: String,
         concurrency: Int = 24,
@@ -573,7 +574,8 @@ object CoreBridge {
         onResult: (tag: String, delayMs: Int, errMsg: String) -> Unit,
     ): Result<Map<String, Int>> = runCatching {
         ensureInitialized()
-        val raw = Libcore.testOutboundGroupStreamJson(
+        val raw = Libcore.testOutboundGroupStreamForGenJson(
+            generation,
             groupTag,
             testUrl,
             concurrency,
@@ -589,18 +591,30 @@ object CoreBridge {
      * immediately updating URLTest HistoryStorage. Returns null if the tag is not in the live box.
      */
     fun testSingleOutbound(
+        generation: Long,
         outboundTag: String,
         testUrl: String,
         timeoutMs: Int = 5000,
     ): Result<Int?> = runCatching {
         if (!libcoreInitialized) return@runCatching null
-        val ms = Libcore.testSingleOutbound(outboundTag, testUrl, timeoutMs)
+        val ms = Libcore.testSingleOutboundForGen(generation, outboundTag, testUrl, timeoutMs)
         if (ms == -2) null else ms.coerceAtLeast(0)
+    }
+
+    fun getCoreInstanceGen(): Long {
+        if (!libcoreInitialized) return 0L
+        return runCatching { Libcore.getCoreInstanceGen() }.getOrDefault(0L)
     }
 
     fun setOutboundDelay(outboundTag: String, delayMs: Int) {
         if (!libcoreInitialized) return
         runCatching { Libcore.setOutboundDelay(outboundTag, delayMs) }
+    }
+
+    fun setOutboundDelayForGen(expectedCoreGen: Long, outboundTag: String, delayMs: Int): Boolean {
+        if (!libcoreInitialized || expectedCoreGen <= 0L) return false
+        return runCatching { Libcore.setOutboundDelayForGen(expectedCoreGen, outboundTag, delayMs) }
+            .getOrDefault(false)
     }
 
     internal fun exportGroupYaml(request: GroupYamlRequest): GroupFileExport {
@@ -680,6 +694,12 @@ object CoreBridge {
             settings.outboundMode != com.hacrubin.hacbox.data.model.OutboundMode.RULE) return emptyList()
         ensureInitialized()
         return json.decodeFromString(Libcore.overrideRuleSetsJson(settings.overrideJson))
+    }
+
+    fun overrideRuleSetsIgnoringMode(overrideJson: String): List<String> {
+        if (overrideJson.isBlank()) return emptyList()
+        ensureInitialized()
+        return json.decodeFromString(Libcore.overrideRuleSetsJson(overrideJson))
     }
 
     fun applyConfigOverride(

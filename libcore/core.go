@@ -56,6 +56,7 @@ var (
 	mainPause               pause.Manager
 	mainPlatform            AndroidPlatform
 	coreRunning             atomic.Bool
+	coreInstanceGen         atomic.Uint64
 	eagerConnOwnerLookup    atomic.Bool
 	memoryLimitMu           sync.Mutex
 	lastMemoryCheckNs       atomic.Int64
@@ -540,6 +541,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	mainTracker = tracker
 	mainDirectIPv6Pool = directV6Pool
 	mainPause = service.FromContext[pause.Manager](ctx)
+	coreInstanceGen.Add(1)
 	coreRunning.Store(true)
 	instanceMu.Unlock()
 	rebalanceGoMemoryLimit()
@@ -855,10 +857,21 @@ func TestOutboundGroupJson(groupTag string, testUrl string, timeoutMs int32) (st
 // TestOutboundGroupStreamJson probes all unique leaf outbounds reachable from groupTag with
 // configurable concurrency & strict per-node timeout, streaming each completion to cb in real time.
 func TestOutboundGroupStreamJson(groupTag string, testUrl string, concurrency int32, timeoutMs int32, cb UrlTestBatchCallback) (string, error) {
-	coreMu.Lock()
-	instance := mainBox
-	ctx := mainCtx
-	coreMu.Unlock()
+	return TestOutboundGroupStreamForGenJson(GetCoreInstanceGen(), groupTag, testUrl, concurrency, timeoutMs, cb)
+}
+
+// Resolve the instance and generation together. Never hold the lock across a callback.
+func probeInstance(gen int64) (*box.Box, context.Context) {
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	if gen <= 0 || !coreRunning.Load() || coreInstanceGen.Load() != uint64(gen) {
+		return nil, nil
+	}
+	return mainBox, mainCtx
+}
+
+func TestOutboundGroupStreamForGenJson(gen int64, groupTag string, testUrl string, concurrency int32, timeoutMs int32, cb UrlTestBatchCallback) (string, error) {
+	instance, ctx := probeInstance(gen)
 	if instance == nil || ctx == nil {
 		return "", errors.New("core is not running")
 	}
@@ -888,10 +901,11 @@ func TestOutboundGroupStreamJson(groupTag string, testUrl string, concurrency in
 // without spawning a temporary sing-box instance, updating HistoryStorage immediately.
 // Returns -2 if the tag is not present in the live box (caller should fall back to standalone UrlTest).
 func TestSingleOutbound(outboundTag string, testUrl string, timeoutMs int32) (int32, error) {
-	coreMu.Lock()
-	instance := mainBox
-	ctx := mainCtx
-	coreMu.Unlock()
+	return TestSingleOutboundForGen(GetCoreInstanceGen(), outboundTag, testUrl, timeoutMs)
+}
+
+func TestSingleOutboundForGen(gen int64, outboundTag string, testUrl string, timeoutMs int32) (int32, error) {
+	instance, ctx := probeInstance(gen)
 	if instance == nil || ctx == nil {
 		return -2, nil
 	}
@@ -900,21 +914,47 @@ func TestSingleOutbound(outboundTag string, testUrl string, timeoutMs int32) (in
 		return -2, nil
 	}
 	if err != nil {
-		return 0, err
+		// Outbound exists in the live core and timed out/failed (already recorded as 0).
+		// Return (0, nil) instead of an error so Android does not mistake it for -2 and re-probe standalone.
+		return 0, nil
 	}
 	return int32(ms), nil
 }
 
+// GetCoreInstanceGen returns the monotonically increasing generation ID of the currently
+// running sing-box instance, or 0 when the core is stopped.
+func GetCoreInstanceGen() int64 {
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	if !coreRunning.Load() || mainBox == nil || mainCtx == nil {
+		return 0
+	}
+	return int64(coreInstanceGen.Load())
+}
+
 // SetOutboundDelay synchronizes an externally measured latency into the live sing-box HistoryStorage.
 func SetOutboundDelay(outboundTag string, delayMs int32) {
-	coreMu.Lock()
-	instance := mainBox
-	ctx := mainCtx
-	coreMu.Unlock()
-	if instance == nil || ctx == nil {
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	if !coreRunning.Load() || mainBox == nil || mainCtx == nil {
 		return
 	}
-	coreruntime.SetOutboundDelay(ctx, instance, outboundTag, int(delayMs))
+	coreruntime.SetOutboundDelay(mainCtx, mainBox, outboundTag, int(delayMs))
+}
+
+// SetOutboundDelayForGen synchronizes an externally measured latency into the live sing-box
+// HistoryStorage ONLY when the currently running core instance matches expectedGen.
+func SetOutboundDelayForGen(expectedGen int64, outboundTag string, delayMs int32) bool {
+	if expectedGen <= 0 {
+		return false
+	}
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	if !coreRunning.Load() || mainBox == nil || mainCtx == nil || coreInstanceGen.Load() != uint64(expectedGen) {
+		return false
+	}
+	coreruntime.SetOutboundDelay(mainCtx, mainBox, outboundTag, int(delayMs))
+	return true
 }
 
 // ExportGroupYamlJson serializes only the caller's selected group.
@@ -1089,6 +1129,29 @@ func ApplyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primary
 	var subHosts map[string][]string
 	if subHostsJson != "" {
 		_ = json.Unmarshal([]byte(subHostsJson), &subHosts)
+	}
+	// A missing rule-set would otherwise be reduced to a warning and its rule
+	// omitted. Keep unrelated compatibility warnings non-fatal.
+	if !strings.EqualFold(mode, "GLOBAL") && !strings.EqualFold(mode, "DIRECT") {
+		if tags := override.ExtractReferencedRuleSetTags(overrideJson); len(tags) > 0 {
+			var base struct {
+				Route struct {
+					RuleSets []struct{ Tag string } `json:"rule_set"`
+				} `json:"route"`
+			}
+			if err := json.Unmarshal([]byte(configJson), &base); err != nil {
+				return "", err
+			}
+			loaded := make(map[string]bool, len(base.Route.RuleSets))
+			for _, rs := range base.Route.RuleSets {
+				loaded[strings.ToLower(strings.TrimSpace(rs.Tag))] = true
+			}
+			for _, tag := range tags {
+				if !loaded[tag] {
+					return "", fmt.Errorf("missing required override rule-set %q", tag)
+				}
+			}
+		}
 	}
 	out, _, err := override.ApplyForMode(configJson, cfg, subHosts, primaryTag, mode)
 	if err != nil {

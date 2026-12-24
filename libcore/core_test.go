@@ -2603,3 +2603,120 @@ func TestAndroidOverrideOnlyRuleSets(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestOverrideRuleSetMustBeLoadedBeforeApplyingRules(t *testing.T) {
+	const cfg = `{"enabled":true,"prependRules":["RULE-SET,qa-deny,REJECT"]}`
+	const missing = `{"route":{"final":"direct"}}`
+	if _, err := ApplyConfigOverrideModeJson(missing, cfg, "", "Main", "RULE"); err == nil || !strings.Contains(err.Error(), "qa-deny") {
+		t.Fatalf("missing dependency accepted: %v", err)
+	}
+	const ready = `{"route":{"final":"direct","rule_set":[{"tag":"QA-DENY"}]}}`
+	got, err := ApplyConfigOverrideModeJson(ready, cfg, "", "Main", "RULE")
+	if err != nil || !strings.Contains(got, `"reject"`) {
+		t.Fatalf("loaded dependency: %s %v", got, err)
+	}
+	for _, mode := range []string{"GLOBAL", "DIRECT"} {
+		if _, err := ApplyConfigOverrideModeJson(missing, cfg, "", "Main", mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, raw := range []string{strings.Replace(cfg, "true", "false", 1), `{"enabled":true,"appendRules":["# comment"]}`} {
+		if _, err := ApplyConfigOverrideJson(missing, raw, "", "Main"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSetOutboundDelayForGenRejectsStaleCoreInstance(t *testing.T) {
+	_ = Stop()
+	tmpDir := t.TempDir()
+	if err := Setup(tmpDir, tmpDir, tmpDir); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	cfg := `{
+		"log": {"level": "error"},
+		"outbounds": [
+			{"type": "direct", "tag": "node_42"},
+			{"type": "direct", "tag": "direct"},
+			{"type": "selector", "tag": "Main", "outbounds": ["node_42", "direct"]}
+		],
+		"route": {"final": "Main"}
+	}`
+	if GetCoreInstanceGen() != 0 {
+		t.Fatalf("expected gen=0 while stopped, got %d", GetCoreInstanceGen())
+	}
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("Start #1: %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	gen1 := GetCoreInstanceGen()
+	if gen1 <= 0 {
+		t.Fatalf("expected positive gen1, got %d", gen1)
+	}
+	if !SetOutboundDelayForGen(gen1, "node_42", 45) {
+		t.Fatalf("expected SetOutboundDelayForGen(gen1) to succeed")
+	}
+	if SetOutboundDelayForGen(gen1+1, "node_42", 99) {
+		t.Fatalf("expected mismatched future gen to be rejected")
+	}
+	var snaps1 []coreruntime.GroupSnapshot
+	if err := json.Unmarshal([]byte(GetOutboundGroupsJson()), &snaps1); err != nil {
+		t.Fatalf("unmarshal snaps1: %v", err)
+	}
+	if len(snaps1) == 0 || snaps1[0].Delays["node_42"] != 45 {
+		t.Fatalf("expected node_42 delay 45 on gen1, got %+v", snaps1)
+	}
+
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop #1: %v", err)
+	}
+	if GetCoreInstanceGen() != 0 {
+		t.Fatalf("expected gen=0 after Stop, got %d", GetCoreInstanceGen())
+	}
+	if SetOutboundDelayForGen(gen1, "node_42", 77) {
+		t.Fatalf("expected SetOutboundDelayForGen to fail while stopped")
+	}
+
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("Start #2: %v", err)
+	}
+	gen2 := GetCoreInstanceGen()
+	if gen2 <= gen1 {
+		t.Fatalf("expected gen2 > gen1 (%d <= %d)", gen2, gen1)
+	}
+	if SetOutboundDelayForGen(gen1, "node_42", 88) {
+		t.Fatalf("expected stale gen1 write to be rejected on gen2")
+	}
+	if ms, err := TestSingleOutboundForGen(gen1, "node_42", "", 1000); err != nil || ms != -2 {
+		t.Fatal("old task attached to replacement instance")
+	}
+	if _, err := TestOutboundGroupStreamForGenJson(gen1, "Main", "", 1, 1000, nil); err == nil {
+		t.Fatal("old task started a probe on replacement group")
+	}
+	var snaps2 []coreruntime.GroupSnapshot
+	if err := json.Unmarshal([]byte(GetOutboundGroupsJson()), &snaps2); err != nil {
+		t.Fatalf("unmarshal snaps2: %v", err)
+	}
+	if len(snaps2) > 0 && snaps2[0].Delays["node_42"] != 0 {
+		t.Fatalf("stale gen1 polluted gen2 delays: %+v", snaps2)
+	}
+	if !SetOutboundDelayForGen(gen2, "node_42", 52) {
+		t.Fatalf("expected current gen2 write to succeed")
+	}
+	var snaps3 []coreruntime.GroupSnapshot
+	if err := json.Unmarshal([]byte(GetOutboundGroupsJson()), &snaps3); err != nil {
+		t.Fatalf("unmarshal snaps3: %v", err)
+	}
+	if len(snaps3) == 0 || snaps3[0].Delays["node_42"] != 52 {
+		t.Fatalf("expected node_42 delay 52 on gen2, got %+v", snaps3)
+	}
+	// Existing live outbound whose probe fails must return (0, nil) instead of an error,
+	// so Android does not mistake it for -2 (not found) and re-probe standalone.
+	if ms, err := TestSingleOutboundForGen(gen2, "node_42", "http://127.0.0.1:1/generate_204", 300); err != nil || ms != 0 {
+		t.Fatalf("failed live outbound probe should return (0, nil), got (%d, %v)", ms, err)
+	}
+	if ms, err := TestSingleOutboundForGen(gen2, "node_missing", "http://127.0.0.1:1/generate_204", 300); err != nil || ms != -2 {
+		t.Fatalf("missing live outbound should return (-2, nil), got (%d, %v)", ms, err)
+	}
+}

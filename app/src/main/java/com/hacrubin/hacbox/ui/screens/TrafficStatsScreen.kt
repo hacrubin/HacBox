@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -54,6 +55,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -80,6 +82,7 @@ import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.FlCard
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.LocalPrismPageSettledState
 import com.hacrubin.hacbox.ui.components.PrismConfirmDialog
 import com.hacrubin.hacbox.ui.components.PrismDialog
 import com.hacrubin.hacbox.ui.components.PrismDialogActionMode
@@ -87,6 +90,7 @@ import com.hacrubin.hacbox.ui.components.PrismGroupLabel
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
+import com.hacrubin.hacbox.ui.components.PrismMotion
 import com.hacrubin.hacbox.ui.components.PrismPopoverMenu
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
 import com.hacrubin.hacbox.ui.components.PrismSegmentedControl
@@ -103,10 +107,32 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.withContext
 
 private enum class TrafficPeriod { DAY, WEEK, MONTH }
 private enum class TrafficRankTab { APPS, DOMAINS, NODES }
+
+internal data class TrafficQuery(
+    val from: String,
+    val through: String,
+    val proxy: Boolean,
+    val direct: Boolean,
+    val minBytes: Long,
+    val hasHistory: Boolean,
+)
+
+private data class TrafficOverviewState(
+    val proxyTotal: Long = 0L,
+    val directTotal: Long = 0L,
+    val downTotal: Long = 0L,
+    val upTotal: Long = 0L,
+    val periodTotal: Long = 0L,
+    val buckets: List<ChartBucket> = emptyList(),
+    val appRanking: List<AppTrafficAgg> = emptyList(),
+    val maxAppBytes: Long = 1L,
+)
 
 private data class ChartBucket(
     val key: String,
@@ -183,9 +209,11 @@ fun TrafficStatsScreen(
     var clearConfirmOpen by remember { mutableStateOf(false) }
 
     // Keep date key fresh even if the screen stays open across midnight.
+    // Defer the initial forced DB flush past the page slide transition so Room doesn't double-emit mid-animation.
     var today by remember { mutableStateOf(LocalDate.now()) }
     LaunchedEffect(coreController, lifecycleOwner, coreState) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            delay(PrismMotion.PageSettleBufferMs)
             while (true) {
                 val nowDate = LocalDate.now()
                 if (nowDate != today) today = nowDate
@@ -202,158 +230,220 @@ fun TrafficStatsScreen(
     val todayKey = remember(today) { today.format(isoFmt) }
     val weekStartKey = remember(today) { today.minusDays(6).format(isoFmt) }
     val monthStartKey = remember(today) { today.minusDays(29).format(isoFmt) }
+    val startKey = when (period) {
+        TrafficPeriod.DAY -> todayKey
+        TrafficPeriod.WEEK -> weekStartKey
+        TrafficPeriod.MONTH -> monthStartKey
+    }
 
-    val dailyRows by remember(repository, monthStartKey) {
-        repository.observeAppTrafficDailySince(monthStartKey)
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    // Recreate collectors as well as the result when a query changes. An old
+    // State value must never be relabelled as a different day or range.
+    val dailyRows by androidx.compose.runtime.key(repository, startKey) {
+        remember(repository, startKey) {
+            repository.observeAppTrafficDailySince(startKey)
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+    }
 
-    val nodeDailyRows by remember(repository, monthStartKey) {
-        repository.observeNodeTrafficDailySince(monthStartKey)
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val nodeDailyRows by androidx.compose.runtime.key(repository, startKey, rankTab) {
+        remember(repository, startKey, rankTab) {
+            if (rankTab == TrafficRankTab.NODES) {
+                repository.observeNodeTrafficDailySince(startKey)
+            } else {
+                flowOf(emptyList())
+            }
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+    }
 
-    val domainDailyRows by remember(repository, monthStartKey) {
-        repository.observeDomainTrafficDailySince(monthStartKey)
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val domainDailyRows by androidx.compose.runtime.key(repository, startKey, rankTab) {
+        remember(repository, startKey, rankTab) {
+            if (rankTab == TrafficRankTab.DOMAINS) {
+                repository.observeDomainTrafficDailySince(startKey)
+            } else {
+                flowOf(emptyList())
+            }
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+    }
 
-    val hourlyRows by remember(repository, todayKey) {
-        repository.observeTrafficHourlyForDay(todayKey)
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val hourlyRows by androidx.compose.runtime.key(repository, todayKey, period) {
+        remember(repository, todayKey, period) {
+            if (period == TrafficPeriod.DAY) {
+                repository.observeTrafficHourlyForDay(todayKey)
+            } else {
+                flowOf(emptyList())
+            }
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+    }
+
+    val hasAnyHistory by remember(repository) {
+        repository.observeHasAnyTrafficHistory()
+    }.collectAsStateWithLifecycle(initialValue = false)
 
     LaunchedEffect(period) {
         selectedBarIdx = null
         expandedKey = null
     }
 
-    val startKey = when (period) {
-        TrafficPeriod.DAY -> todayKey
-        TrafficPeriod.WEEK -> weekStartKey
-        TrafficPeriod.MONTH -> monthStartKey
-    }
-    val activeDailyRows = remember(dailyRows, startKey, todayKey) {
-        dailyRows.filter { it.dayKey in startKey..todayKey }
-    }
+    val query = TrafficQuery(startKey, todayKey, includeProxy, includeDirect, minBytesThreshold, hasAnyHistory)
+    var overview by remember(period, query) { mutableStateOf(TrafficOverviewState()) }
+    LaunchedEffect(period, query, dailyRows, hourlyRows) {
+        if (!hasAnyHistory) return@LaunchedEffect
+        overview = withContext(Dispatchers.Default) {
+            ensureActive()
+            val activeDaily = dailyRows.filter { it.dayKey in startKey..todayKey }
+            var totalProxyUp = 0L
+            var totalProxyDown = 0L
+            var totalDirectUp = 0L
+            var totalDirectDown = 0L
+            val grouped = LinkedHashMap<String, LongArray>()
+            for (row in activeDaily) {
+                val acc = grouped.getOrPut(row.packageName) { LongArray(4) }
+                if (includeProxy) {
+                    totalProxyUp += row.proxyUp
+                    totalProxyDown += row.proxyDown
+                    acc[0] += row.proxyUp
+                    acc[1] += row.proxyDown
+                }
+                if (includeDirect) {
+                    totalDirectUp += row.directUp
+                    totalDirectDown += row.directDown
+                    acc[2] += row.directUp
+                    acc[3] += row.directDown
+                }
+            }
+            val proxyTotal = totalProxyUp + totalProxyDown
+            val directTotal = totalDirectUp + totalDirectDown
+            val downTotal = totalProxyDown + totalDirectDown
+            val upTotal = totalProxyUp + totalDirectUp
+            val periodTotal = proxyTotal + directTotal
 
-    val totalProxyUp = remember(activeDailyRows, includeProxy) { if (includeProxy) activeDailyRows.sumOf { it.proxyUp } else 0L }
-    val totalProxyDown = remember(activeDailyRows, includeProxy) { if (includeProxy) activeDailyRows.sumOf { it.proxyDown } else 0L }
-    val totalDirectUp = remember(activeDailyRows, includeDirect) { if (includeDirect) activeDailyRows.sumOf { it.directUp } else 0L }
-    val totalDirectDown = remember(activeDailyRows, includeDirect) { if (includeDirect) activeDailyRows.sumOf { it.directDown } else 0L }
-    val proxyTotal = totalProxyUp + totalProxyDown
-    val directTotal = totalDirectUp + totalDirectDown
-    val downTotal = totalProxyDown + totalDirectDown
-    val upTotal = totalProxyUp + totalDirectUp
-    val periodTotal = proxyTotal + directTotal
+            val buckets = when (period) {
+                TrafficPeriod.DAY -> {
+                    val byHour = hourlyRows.associateBy { it.hour }
+                    (0..23).map { h ->
+                        val row: TrafficHourlyEntity? = byHour[h]
+                        ChartBucket(
+                            key = "%02d:00".format(h),
+                            label = "%02d".format(h),
+                            proxyBytes = if (includeProxy) (row?.proxyUp ?: 0L) + (row?.proxyDown ?: 0L) else 0L,
+                            directBytes = if (includeDirect) (row?.directUp ?: 0L) + (row?.directDown ?: 0L) else 0L,
+                        )
+                    }
+                }
+                TrafficPeriod.WEEK, TrafficPeriod.MONTH -> {
+                    val days = if (period == TrafficPeriod.WEEK) 7 else 30
+                    val byDay = HashMap<String, Pair<Long, Long>>(days)
+                    for (row: AppTrafficDailyEntity in activeDaily) {
+                        val cur = byDay[row.dayKey]
+                        val p = (cur?.first ?: 0L) + if (includeProxy) row.proxyUp + row.proxyDown else 0L
+                        val d = (cur?.second ?: 0L) + if (includeDirect) row.directUp + row.directDown else 0L
+                        byDay[row.dayKey] = p to d
+                    }
+                    (days - 1 downTo 0).map { offset ->
+                        val date = today.minusDays(offset.toLong())
+                        val key = date.format(isoFmt)
+                        val pair = byDay[key]
+                        ChartBucket(
+                            key = date.format(shortDateFmt),
+                            label = date.format(shortDateFmt),
+                            proxyBytes = pair?.first ?: 0L,
+                            directBytes = pair?.second ?: 0L,
+                        )
+                    }
+                }
+            }
 
-    val buckets: List<ChartBucket> = remember(period, today, hourlyRows, dailyRows, includeProxy, includeDirect) {
-        when (period) {
-            TrafficPeriod.DAY -> {
-                val byHour = hourlyRows.associateBy { it.hour }
-                (0..23).map { h ->
-                    val row: TrafficHourlyEntity? = byHour[h]
-                    ChartBucket(
-                        key = "%02d:00".format(h),
-                        label = "%02d".format(h),
-                        proxyBytes = if (includeProxy) (row?.proxyUp ?: 0L) + (row?.proxyDown ?: 0L) else 0L,
-                        directBytes = if (includeDirect) (row?.directUp ?: 0L) + (row?.directDown ?: 0L) else 0L,
+            val ranking = grouped.entries
+                .map { (pkg, v) ->
+                    AppTrafficAgg(
+                        packageName = pkg,
+                        proxyUp = v[0],
+                        proxyDown = v[1],
+                        directUp = v[2],
+                        directDown = v[3],
                     )
                 }
-            }
-            TrafficPeriod.WEEK, TrafficPeriod.MONTH -> {
-                val days = if (period == TrafficPeriod.WEEK) 7 else 30
-                val byDay = HashMap<String, Pair<Long, Long>>()
-                for (row: AppTrafficDailyEntity in dailyRows) {
-                    val cur = byDay[row.dayKey]
-                    val p = (cur?.first ?: 0L) + if (includeProxy) row.proxyUp + row.proxyDown else 0L
-                    val d = (cur?.second ?: 0L) + if (includeDirect) row.directUp + row.directDown else 0L
-                    byDay[row.dayKey] = p to d
+                .filter { it.totalBytes > 0L && it.totalBytes >= minBytesThreshold }
+                .sortedByDescending { it.totalBytes }
+            val maxAppBytes = ranking.firstOrNull()?.totalBytes?.coerceAtLeast(1L) ?: 1L
+            TrafficOverviewState(
+                proxyTotal = proxyTotal,
+                directTotal = directTotal,
+                downTotal = downTotal,
+                upTotal = upTotal,
+                periodTotal = periodTotal,
+                buckets = buckets,
+                appRanking = ranking,
+                maxAppBytes = maxAppBytes,
+            )
+        }
+    }
+    val proxyTotal = overview.proxyTotal
+    val directTotal = overview.directTotal
+    val downTotal = overview.downTotal
+    val upTotal = overview.upTotal
+    val periodTotal = overview.periodTotal
+    val buckets = overview.buckets
+    val appRanking = overview.appRanking
+    val maxAppBytes = overview.maxAppBytes
+
+    var domainRanking by remember(query, rankTab) {
+        mutableStateOf<List<DomainTrafficAgg>>(emptyList())
+    }
+    LaunchedEffect(rankTab, hasAnyHistory, domainDailyRows, startKey, todayKey, includeProxy, includeDirect, minBytesThreshold) {
+        if (rankTab != TrafficRankTab.DOMAINS || !hasAnyHistory) return@LaunchedEffect
+        domainRanking = withContext(Dispatchers.Default) {
+            ensureActive()
+            val grouped = LinkedHashMap<String, LongArray>()
+            for (row: DomainTrafficDailyEntity in domainDailyRows) {
+                if (row.dayKey !in startKey..todayKey) continue
+                val acc = grouped.getOrPut(row.domain) { LongArray(4) }
+                if (includeProxy) {
+                    acc[0] += row.proxyUp
+                    acc[1] += row.proxyDown
                 }
-                (days - 1 downTo 0).map { offset ->
-                    val date = today.minusDays(offset.toLong())
-                    val key = date.format(isoFmt)
-                    val pair = byDay[key]
-                    ChartBucket(
-                        key = date.format(shortDateFmt),
-                        label = date.format(shortDateFmt),
-                        proxyBytes = pair?.first ?: 0L,
-                        directBytes = pair?.second ?: 0L,
+                if (includeDirect) {
+                    acc[2] += row.directUp
+                    acc[3] += row.directDown
+                }
+            }
+            grouped.entries
+                .map { (dom, v) ->
+                    DomainTrafficAgg(
+                        domain = dom,
+                        proxyUp = v[0],
+                        proxyDown = v[1],
+                        directUp = v[2],
+                        directDown = v[3],
                     )
                 }
-            }
+                .filter { it.totalBytes > 0L && it.totalBytes >= minBytesThreshold }
+                .sortedByDescending { it.totalBytes }
+                .take(50)
         }
-    }
-
-    val appRanking: List<AppTrafficAgg> = remember(activeDailyRows, includeProxy, includeDirect, minBytesThreshold) {
-        val grouped = LinkedHashMap<String, LongArray>()
-        for (row in activeDailyRows) {
-            val acc = grouped.getOrPut(row.packageName) { LongArray(4) }
-            if (includeProxy) {
-                acc[0] += row.proxyUp
-                acc[1] += row.proxyDown
-            }
-            if (includeDirect) {
-                acc[2] += row.directUp
-                acc[3] += row.directDown
-            }
-        }
-        grouped.entries
-            .map { (pkg, v) ->
-                AppTrafficAgg(
-                    packageName = pkg,
-                    proxyUp = v[0],
-                    proxyDown = v[1],
-                    directUp = v[2],
-                    directDown = v[3],
-                )
-            }
-            .filter { it.totalBytes > 0L && it.totalBytes >= minBytesThreshold }
-            .sortedByDescending { it.totalBytes }
-    }
-    val maxAppBytes = remember(appRanking) {
-        appRanking.firstOrNull()?.totalBytes?.coerceAtLeast(1L) ?: 1L
-    }
-
-    val activeDomainRows = remember(domainDailyRows, startKey, todayKey) {
-        domainDailyRows.filter { it.dayKey in startKey..todayKey }
-    }
-    val domainRanking: List<DomainTrafficAgg> = remember(activeDomainRows, includeProxy, includeDirect, minBytesThreshold) {
-        val grouped = LinkedHashMap<String, LongArray>()
-        for (row: DomainTrafficDailyEntity in activeDomainRows) {
-            val acc = grouped.getOrPut(row.domain) { LongArray(4) }
-            if (includeProxy) {
-                acc[0] += row.proxyUp
-                acc[1] += row.proxyDown
-            }
-            if (includeDirect) {
-                acc[2] += row.directUp
-                acc[3] += row.directDown
-            }
-        }
-        grouped.entries
-            .map { (dom, v) ->
-                DomainTrafficAgg(
-                    domain = dom,
-                    proxyUp = v[0],
-                    proxyDown = v[1],
-                    directUp = v[2],
-                    directDown = v[3],
-                )
-            }
-            .filter { it.totalBytes > 0L && it.totalBytes >= minBytesThreshold }
-            .sortedByDescending { it.totalBytes }
-            .take(50)
     }
     val maxDomainBytes = remember(domainRanking) {
         domainRanking.firstOrNull()?.totalBytes?.coerceAtLeast(1L) ?: 1L
     }
 
-    val profilesById = remember(profiles) { profiles.associateBy { it.id } }
-    val rankedNodes = remember(nodeDailyRows, startKey, todayKey, includeProxy, minBytesThreshold) {
-        rankNodeTraffic(nodeDailyRows, startKey, todayKey, includeProxy, minBytesThreshold)
+    var displayedNodes by remember(query, rankTab) {
+        mutableStateOf<List<Pair<NodeTrafficTotal, ProxyProfileEntity?>>>(emptyList())
     }
-    val maxNodeBytes = remember(rankedNodes) {
-        rankedNodes.firstOrNull()?.let { (it.uplinkBytes + it.downlinkBytes).coerceAtLeast(1L) } ?: 1L
+    LaunchedEffect(rankTab, hasAnyHistory, nodeDailyRows, profiles, startKey, todayKey, includeProxy, minBytesThreshold) {
+        if (rankTab != TrafficRankTab.NODES || !hasAnyHistory) return@LaunchedEffect
+        displayedNodes = withContext(Dispatchers.Default) {
+            ensureActive()
+            val ranked = rankNodeTraffic(nodeDailyRows, startKey, todayKey, includeProxy, minBytesThreshold).take(20)
+            if (ranked.isEmpty()) {
+                emptyList()
+            } else {
+                val byId = profiles.associateBy { it.id }
+                ranked.map { it to byId[it.profileId] }
+            }
+        }
     }
-
-    val hasAnyHistory = dailyRows.isNotEmpty() || domainDailyRows.isNotEmpty() || nodeDailyRows.isNotEmpty()
+    val maxNodeBytes = remember(displayedNodes) {
+        displayedNodes.firstOrNull()?.first?.let { (it.uplinkBytes + it.downlinkBytes).coerceAtLeast(1L) } ?: 1L
+    }
 
     // Resolve friendly app names off main thread without blocking frame 0,
     // staying synchronized whenever another screen refreshes InstalledAppsCache.
@@ -362,11 +452,16 @@ fun TrafficStatsScreen(
         sharedInstalledApps?.associate { it.packageName to it.lastUpdateTime }.orEmpty()
     }
     var appLabels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    LaunchedEffect(context, appRanking, sharedInstalledApps) {
+    val pageSettled = LocalPrismPageSettledState.current.value
+    LaunchedEffect(context, appRanking, sharedInstalledApps, pageSettled) {
         val cached = sharedInstalledApps ?: withContext(Dispatchers.IO) {
             InstalledAppsCache.readDiskCache(context)
         }
         val base = cached?.associate { it.packageName to it.label }.orEmpty()
+        if (base.isNotEmpty() && appLabels.isEmpty()) {
+            appLabels = base
+        }
+        if (!pageSettled && appRanking.isNotEmpty()) return@LaunchedEffect
         val extra = InstalledAppsCache.resolvePackageLabels(
             context = context,
             packageNames = appRanking.map { it.packageName },
@@ -380,6 +475,14 @@ fun TrafficStatsScreen(
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val rankTopShape = remember { RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp) }
+    val rankBottomShape = remember { RoundedCornerShape(bottomStart = 26.dp, bottomEnd = 26.dp) }
+    val rankFullShape = remember { RoundedCornerShape(26.dp) }
+    val activeRankingEmpty = when (rankTab) {
+        TrafficRankTab.APPS -> appRanking.isEmpty()
+        TrafficRankTab.DOMAINS -> domainRanking.isEmpty()
+        TrafficRankTab.NODES -> displayedNodes.isEmpty()
+    }
 
     Box(
         modifier = Modifier
@@ -403,7 +506,6 @@ fun TrafficStatsScreen(
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
                     bottom = navBarBottom + 32.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 // Range Selector
                 item(key = "period_selector") {
@@ -424,7 +526,7 @@ fun TrafficStatsScreen(
                 // Card 1: Clean Total + Stacked Trend Bar Chart
                 item(key = "overview_chart") {
                     val activeBucket = selectedBarIdx?.let { buckets.getOrNull(it) }
-                    FlCard(modifier = Modifier.fillMaxWidth()) {
+                    FlCard(modifier = Modifier.fillMaxWidth().padding(top = 14.dp)) {
                         FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -550,9 +652,9 @@ fun TrafficStatsScreen(
                     }
                 }
 
-                // Card 2: Ranking (Apps | Domains | Nodes) with clean external header
-                item(key = "ranking_card") {
-                    Column {
+                // Card 2: Ranking Header (Apps | Domains | Nodes) + virtualized LazyColumn items
+                item(key = "ranking_header") {
+                    Column(modifier = Modifier.padding(top = 14.dp)) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -589,144 +691,160 @@ fun TrafficStatsScreen(
                                 )
                             }
                         }
-                        FlCard(
+                        Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            contentPadding = PaddingValues(top = 14.dp, bottom = 6.dp),
+                            shape = if (activeRankingEmpty) rankFullShape else rankTopShape,
+                            color = surfaces.card,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
                         ) {
-                            Box(modifier = Modifier.padding(horizontal = 14.dp)) {
-                                PrismSegmentedControl(
-                                    options = listOf(TrafficRankTab.APPS, TrafficRankTab.DOMAINS, TrafficRankTab.NODES),
-                                    selected = rankTab,
-                                    labelOf = {
-                                        when (it) {
-                                            TrafficRankTab.APPS -> strings.trafficTabApps
-                                            TrafficRankTab.DOMAINS -> strings.trafficTabDomains
-                                            TrafficRankTab.NODES -> strings.trafficTabNodes
-                                        }
-                                    },
-                                    onSelect = {
-                                        rankTab = it
-                                        expandedKey = null
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 14.dp, bottom = if (activeRankingEmpty) 6.dp else 10.dp),
+                            ) {
+                                Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                                    PrismSegmentedControl(
+                                        options = listOf(TrafficRankTab.APPS, TrafficRankTab.DOMAINS, TrafficRankTab.NODES),
+                                        selected = rankTab,
+                                        labelOf = {
+                                            when (it) {
+                                                TrafficRankTab.APPS -> strings.trafficTabApps
+                                                TrafficRankTab.DOMAINS -> strings.trafficTabDomains
+                                                TrafficRankTab.NODES -> strings.trafficTabNodes
+                                            }
+                                        },
+                                        onSelect = {
+                                            rankTab = it
+                                            expandedKey = null
+                                        },
+                                    )
+                                }
+                                if (activeRankingEmpty) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp, vertical = 28.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = when (rankTab) {
+                                                TrafficRankTab.APPS -> strings.trafficAppEmpty
+                                                TrafficRankTab.DOMAINS -> strings.trafficDomainEmpty
+                                                TrafficRankTab.NODES -> strings.trafficNodeHistoryEmpty
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                when (rankTab) {
+                    TrafficRankTab.APPS -> {
+                        itemsIndexed(
+                            items = appRanking,
+                            key = { _, item -> "app:${item.packageName}" },
+                            contentType = { _, _ -> "app_row" },
+                        ) { index, item ->
+                            val isLast = index == appRanking.lastIndex
+                            val rowKey = "app:${item.packageName}"
+                            val expanded = expandedKey == rowKey
+                            val displayName = if (item.packageName.isBlank()) {
+                                strings.trafficOtherApps
+                            } else {
+                                appLabels[item.packageName] ?: item.packageName
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(surfaces.card, if (isLast) rankBottomShape else RectangleShape)
+                                    .padding(bottom = if (isLast) 6.dp else 0.dp),
+                            ) {
+                                AppTrafficRow(
+                                    item = item,
+                                    displayName = displayName,
+                                    appUpdateTime = appUpdateTimeByPkg[item.packageName] ?: 0L,
+                                    maxBytes = maxAppBytes,
+                                    expanded = expanded,
+                                    primaryColor = primary,
+                                    directColor = directAccent,
+                                    pageSettled = pageSettled,
+                                    onToggle = {
+                                        expandedKey = if (expanded) null else rowKey
                                     },
                                 )
+                                if (!isLast) {
+                                    PrismHairlineDivider(startIndent = 64.dp, endIndent = 18.dp)
+                                }
                             }
-
-                            Spacer(Modifier.height(10.dp))
-
-                            when (rankTab) {
-                                TrafficRankTab.APPS -> {
-                                    if (appRanking.isEmpty()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 20.dp, vertical = 28.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Text(
-                                                text = strings.trafficAppEmpty,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    } else {
-                                        appRanking.forEachIndexed { index, item ->
-                                            val rowKey = "app:${item.packageName}"
-                                            val expanded = expandedKey == rowKey
-                                            val displayName = if (item.packageName.isBlank()) {
-                                                strings.trafficOtherApps
-                                            } else {
-                                                appLabels[item.packageName] ?: item.packageName
-                                            }
-                                            AppTrafficRow(
-                                                item = item,
-                                                displayName = displayName,
-                                                appUpdateTime = appUpdateTimeByPkg[item.packageName] ?: 0L,
-                                                maxBytes = maxAppBytes,
-                                                expanded = expanded,
-                                                primaryColor = primary,
-                                                directColor = directAccent,
-                                                onToggle = {
-                                                    expandedKey = if (expanded) null else rowKey
-                                                },
-                                            )
-                                            if (index < appRanking.lastIndex) {
-                                                PrismHairlineDivider(startIndent = 64.dp, endIndent = 18.dp)
-                                            }
-                                        }
-                                    }
+                        }
+                    }
+                    TrafficRankTab.DOMAINS -> {
+                        itemsIndexed(
+                            items = domainRanking,
+                            key = { _, item -> "dom:${item.domain}" },
+                            contentType = { _, _ -> "dom_row" },
+                        ) { index, item ->
+                            val isLast = index == domainRanking.lastIndex
+                            val rowKey = "dom:${item.domain}"
+                            val expanded = expandedKey == rowKey
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(surfaces.card, if (isLast) rankBottomShape else RectangleShape)
+                                    .padding(bottom = if (isLast) 6.dp else 0.dp),
+                            ) {
+                                DomainTrafficRow(
+                                    item = item,
+                                    maxBytes = maxDomainBytes,
+                                    expanded = expanded,
+                                    primaryColor = primary,
+                                    directColor = directAccent,
+                                    onToggle = {
+                                        expandedKey = if (expanded) null else rowKey
+                                    },
+                                )
+                                if (!isLast) {
+                                    PrismHairlineDivider(startIndent = 64.dp, endIndent = 18.dp)
                                 }
-                                TrafficRankTab.DOMAINS -> {
-                                    if (domainRanking.isEmpty()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 20.dp, vertical = 28.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Text(
-                                                text = strings.trafficDomainEmpty,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    } else {
-                                        domainRanking.forEachIndexed { index, item ->
-                                            val rowKey = "dom:${item.domain}"
-                                            val expanded = expandedKey == rowKey
-                                            DomainTrafficRow(
-                                                item = item,
-                                                maxBytes = maxDomainBytes,
-                                                expanded = expanded,
-                                                primaryColor = primary,
-                                                directColor = directAccent,
-                                                onToggle = {
-                                                    expandedKey = if (expanded) null else rowKey
-                                                },
-                                            )
-                                            if (index < domainRanking.lastIndex) {
-                                                PrismHairlineDivider(startIndent = 64.dp, endIndent = 18.dp)
-                                            }
-                                        }
-                                    }
-                                }
-                                TrafficRankTab.NODES -> {
-                                    if (rankedNodes.isEmpty()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 20.dp, vertical = 28.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Text(
-                                                text = strings.trafficNodeHistoryEmpty,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    } else {
-                                        rankedNodes.take(20).forEachIndexed { index, node ->
-                                            val profile = profilesById[node.profileId]
-                                            val rowKey = "node:${node.profileId}"
-                                            val expanded = expandedKey == rowKey
-                                            val nodeTotal = node.uplinkBytes + node.downlinkBytes
-                                            NodeTrafficRow(
-                                                name = stripLeadingGroupEmoji(profile?.name ?: "#${node.profileId}", settings.stripGroupEmojis),
-                                                protocolTag = profile?.protocolEnum?.shortTag.orEmpty(),
-                                                totalBytes = nodeTotal,
-                                                downBytes = node.downlinkBytes,
-                                                upBytes = node.uplinkBytes,
-                                                maxBytes = maxNodeBytes,
-                                                expanded = expanded,
-                                                primaryColor = primary,
-                                                onToggle = {
-                                                    expandedKey = if (expanded) null else rowKey
-                                                },
-                                            )
-                                            if (index < rankedNodes.take(20).lastIndex) {
-                                                PrismHairlineDivider(startIndent = 18.dp, endIndent = 18.dp)
-                                            }
-                                        }
-                                    }
+                            }
+                        }
+                    }
+                    TrafficRankTab.NODES -> {
+                        itemsIndexed(
+                            items = displayedNodes,
+                            key = { _, (node, _) -> "node:${node.profileId}" },
+                            contentType = { _, _ -> "node_row" },
+                        ) { index, (node, profile) ->
+                            val isLast = index == displayedNodes.lastIndex
+                            val rowKey = "node:${node.profileId}"
+                            val expanded = expandedKey == rowKey
+                            val nodeTotal = node.uplinkBytes + node.downlinkBytes
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(surfaces.card, if (isLast) rankBottomShape else RectangleShape)
+                                    .padding(bottom = if (isLast) 6.dp else 0.dp),
+                            ) {
+                                NodeTrafficRow(
+                                    name = stripLeadingGroupEmoji(profile?.name ?: "#${node.profileId}", settings.stripGroupEmojis),
+                                    protocolTag = profile?.protocolEnum?.shortTag.orEmpty(),
+                                    totalBytes = nodeTotal,
+                                    downBytes = node.downlinkBytes,
+                                    upBytes = node.uplinkBytes,
+                                    maxBytes = maxNodeBytes,
+                                    expanded = expanded,
+                                    primaryColor = primary,
+                                    onToggle = {
+                                        expandedKey = if (expanded) null else rowKey
+                                    },
+                                )
+                                if (!isLast) {
+                                    PrismHairlineDivider(startIndent = 18.dp, endIndent = 18.dp)
                                 }
                             }
                         }
@@ -1107,6 +1225,7 @@ private fun AppTrafficRow(
     expanded: Boolean,
     primaryColor: Color,
     directColor: Color,
+    pageSettled: Boolean,
     onToggle: () -> Unit,
 ) {
     val strings = LocalStrings.current
@@ -1118,10 +1237,14 @@ private fun AppTrafficRow(
             if (item.packageName.isNotBlank()) InstalledAppsCache.icons.get(item.packageName) else null,
         )
     }
-    LaunchedEffect(item.packageName, appUpdateTime) {
+    LaunchedEffect(item.packageName, appUpdateTime, pageSettled) {
         if (item.packageName.isNotBlank()) {
             val cached = InstalledAppsCache.icons.get(item.packageName)
-            iconBitmap = cached ?: InstalledAppsCache.loadIcon(context, item.packageName)
+            if (cached != null) {
+                iconBitmap = cached
+            } else if (pageSettled) {
+                iconBitmap = InstalledAppsCache.loadIcon(context, item.packageName)
+            }
         }
     }
 

@@ -5,6 +5,9 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.os.Build
 import android.os.PersistableBundle
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,15 +26,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -49,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.hacrubin.hacbox.HacBoxApp
 import com.hacrubin.hacbox.data.model.CoreState
@@ -70,11 +79,15 @@ import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
+import com.hacrubin.hacbox.ui.components.PrismSearchBar
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.PrismSegmentedControl
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitch
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
+import com.hacrubin.hacbox.ui.components.PrismTopIconButton
+import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismRowClickable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
@@ -92,6 +105,32 @@ import java.text.DateFormat
 import java.util.Date
 
 private enum class AgentDialog { Funnel, Port, Token, Path }
+private enum class AuditFilter { ALL, SUCCESS, REJECTED }
+private const val AUDIT_PAGE_SIZE = 50
+private const val SNAPSHOT_COLLAPSED_COUNT = 3
+
+internal enum class McpHeroState { OFF, IDLE, WAITING, READY, FAILED }
+
+internal fun mcpHeroState(
+    options: RemoteMcpSettings,
+    running: Boolean,
+    status: AgentStatus?,
+    working: Boolean,
+): McpHeroState {
+    if (!options.enabled) return McpHeroState.OFF
+    if (!running) return McpHeroState.IDLE
+    if (status == null || working) return McpHeroState.WAITING
+    val states = listOfNotNull(
+        status.local.takeIf { options.local },
+        status.tailnet.takeIf { options.tailnet },
+        status.funnel.takeIf { options.funnel },
+    )
+    return when {
+        "ready" in states -> McpHeroState.READY
+        "waiting" in states -> McpHeroState.WAITING
+        else -> McpHeroState.FAILED
+    }
+}
 
 internal fun agentClientValue(
     action: String,
@@ -166,7 +205,10 @@ internal fun AgentMcpScreen(
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
 
-    var status by remember { mutableStateOf(AgentStatus()) }
+    val liveStatus by RemoteMcp.statusFlow.collectAsStateWithLifecycle()
+    val auditVersion by AgentAuditStore.versionFlow.collectAsStateWithLifecycle()
+    val status = liveStatus ?: AgentStatus()
+    val statusReady = liveStatus != null
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var working by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<AgentDialog?>(null) }
@@ -175,12 +217,18 @@ internal fun AgentMcpScreen(
     var snapshots by remember { mutableStateOf<List<AgentAction>>(emptyList()) }
     var restore by remember { mutableStateOf<AgentAction?>(null) }
     var leaseMenuOpen by remember { mutableStateOf(false) }
+    var auditQuery by remember { mutableStateOf("") }
+    var auditFilter by remember { mutableStateOf(AuditFilter.ALL) }
+    var auditVisibleLimit by remember { mutableIntStateOf(AUDIT_PAGE_SIZE) }
+    var snapshotsExpanded by remember { mutableStateOf(false) }
+    var clearAuditConfirmOpen by remember { mutableStateOf(false) }
 
     val running = coreState == CoreState.RUNNING
     val history = remember { AgentAuditStore(app.noBackupFilesDir) }
     val haze = remember { HazeState() }
     val list = rememberLazyListState()
     val blurred by remember { derivedStateOf { list.canScrollBackward } }
+    val showScrollTop by remember { derivedStateOf { auditOnly && list.firstVisibleItemIndex > 10 } }
     val date = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM) }
     val transports = buildMap {
         if (options.local) put("local", text.loopback)
@@ -194,17 +242,52 @@ internal fun AgentMcpScreen(
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             do {
                 now = System.currentTimeMillis()
-                status = if (running && options.enabled) withContext(Dispatchers.IO) { RemoteMcp.status() } else AgentStatus()
+                if (running && options.enabled) {
+                    withContext(Dispatchers.IO) { RemoteMcp.refreshStatus() }
+                }
                 if ((!running || !options.enabled) && options.writeLeaseUntilMs <= now) break
                 delay(1_000)
             } while (true)
         }
     }
-    LaunchedEffect(auditOnly, working) {
+    LaunchedEffect(auditOnly, working, auditVersion) {
         if (auditOnly && !working) {
             audit = withContext(Dispatchers.IO) { history.audit() }
             snapshots = withContext(Dispatchers.IO) { history.list("device") }
         }
+    }
+    LaunchedEffect(auditQuery, auditFilter) {
+        auditVisibleLimit = AUDIT_PAGE_SIZE
+    }
+
+    val filteredAudit = remember(audit, auditQuery, auditFilter) {
+        val q = auditQuery.trim().lowercase()
+        audit.filter { entry ->
+            val matchFilter = when (auditFilter) {
+                AuditFilter.ALL -> true
+                AuditFilter.SUCCESS -> entry.success
+                AuditFilter.REJECTED -> !entry.success
+            }
+            if (!matchFilter) return@filter false
+            if (q.isEmpty()) true
+            else entry.method.lowercase().contains(q) || entry.scope.lowercase().contains(q)
+        }
+    }
+    val visibleAudit = remember(filteredAudit, auditVisibleLimit) {
+        if (filteredAudit.size <= auditVisibleLimit) filteredAudit else filteredAudit.take(auditVisibleLimit)
+    }
+    val remainingAuditCount = (filteredAudit.size - visibleAudit.size).coerceAtLeast(0)
+    val visibleSnapshots = remember(snapshots, snapshotsExpanded) {
+        if (snapshotsExpanded || snapshots.size <= SNAPSHOT_COLLAPSED_COUNT) snapshots else snapshots.take(SNAPSHOT_COLLAPSED_COUNT)
+    }
+    val cardTopShape = remember { RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) }
+    val cardBottomShape = remember { RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp) }
+    val cardFullShape = remember { RoundedCornerShape(22.dp) }
+    fun sliceShape(index: Int, total: Int) = when {
+        total <= 1 -> cardFullShape
+        index == 0 -> cardTopShape
+        index == total - 1 -> cardBottomShape
+        else -> RectangleShape
     }
 
     fun perform(block: suspend () -> Unit) {
@@ -254,128 +337,246 @@ internal fun AgentMcpScreen(
                 state = list,
                 modifier = Modifier.fillMaxSize().prismVerticalOverscroll(),
                 contentPadding = PaddingValues(16.dp, top + PrismHeaderDefaults.ContentHeight + 10.dp, 16.dp, bottom + 36.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = if (auditOnly) Arrangement.spacedBy(0.dp) else Arrangement.spacedBy(14.dp),
             ) {
                 if (auditOnly) {
-                    // Snapshots card
-                    item(key = "audit_snapshots") {
-                        Column {
-                            PrismGroupLabel(text.snapshots)
+                    // 1. Snapshots (virtualized + collapsible after first 3)
+                    item(key = "audit_snapshots_header") {
+                        PrismGroupLabel(
+                            if (snapshots.isNotEmpty()) "${text.snapshots} (${snapshots.size})" else text.snapshots,
+                        )
+                    }
+                    if (snapshots.isEmpty()) {
+                        item(key = "audit_snapshots_empty") {
                             PrismGroupedCard {
-                                if (snapshots.isEmpty()) {
-                                    Text(
-                                        text = text.empty,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = muted,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 18.dp, vertical = 22.dp),
-                                    )
-                                } else {
-                                    snapshots.forEachIndexed { idx, entry ->
-                                        if (idx > 0) PrismHairlineDivider(startIndent = 52.dp)
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .prismRowClickable { restore = entry }
-                                                .padding(horizontal = 18.dp, vertical = 14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.weight(1f),
-                                            ) {
-                                                HacIcon(
-                                                    glyph = HacGlyph.Reset,
-                                                    size = 19.dp,
-                                                    tint = muted,
-                                                )
-                                                Spacer(Modifier.width(14.dp))
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = entry.method.removePrefix("agent/"),
-                                                        style = MaterialTheme.typography.bodyLarge,
-                                                        color = MaterialTheme.colorScheme.onSurface,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                    Spacer(Modifier.height(2.dp))
-                                                    Text(
-                                                        text = date.format(Date(entry.timestampMs)),
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = muted,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                }
-                                            }
-                                            Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = text.empty,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = muted,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 18.dp, vertical = 22.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        val hasSnapToggle = snapshots.size > SNAPSHOT_COLLAPSED_COUNT
+                        val snapTotalRows = visibleSnapshots.size + if (hasSnapToggle) 1 else 0
+                        itemsIndexed(
+                            items = visibleSnapshots,
+                            key = { idx, entry -> "snap:${entry.snapshotId}:$idx" },
+                            contentType = { _, _ -> "audit_snap" },
+                        ) { idx, entry ->
+                            val shape = sliceShape(idx, snapTotalRows)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(surfaces.card, shape),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .prismRowClickable { restore = entry }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        HacIcon(
+                                            glyph = HacGlyph.Reset,
+                                            size = 19.dp,
+                                            tint = muted,
+                                        )
+                                        Spacer(Modifier.width(14.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = text.restore,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.Medium,
-                                                color = primary,
+                                                text = entry.method.removePrefix("agent/"),
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = date.format(Date(entry.timestampMs)),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = muted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                     }
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = text.restore,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        color = primary,
+                                    )
+                                }
+                                if (idx < snapTotalRows - 1) {
+                                    PrismHairlineDivider(startIndent = 52.dp)
+                                }
+                            }
+                        }
+                        if (hasSnapToggle) {
+                            item(key = "audit_snapshots_toggle") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(surfaces.card, cardBottomShape)
+                                        .prismRowClickable { snapshotsExpanded = !snapshotsExpanded }
+                                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (snapshotsExpanded) text.collapseLabel else text.showAllCount(snapshots.size),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        color = primary,
+                                    )
                                 }
                             }
                         }
                     }
 
-                    // Audit records card
-                    item(key = "audit_records") {
-                        Column {
-                            PrismGroupLabel(text.audit)
-                            PrismGroupedCard {
-                                if (audit.isEmpty()) {
+                    // 2. Audit records header + search & filter controls
+                    item(key = "audit_records_header") {
+                        Column(modifier = Modifier.padding(top = 14.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PrismGroupLabel(
+                                    if (filteredAudit.size != audit.size) {
+                                        "${text.audit} (${filteredAudit.size}/${audit.size})"
+                                    } else if (audit.isNotEmpty()) {
+                                        "${text.audit} (${audit.size})"
+                                    } else {
+                                        text.audit
+                                    },
+                                )
+                                if (audit.isNotEmpty()) {
                                     Text(
-                                        text = text.empty,
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        text = text.auditRetentionHint,
+                                        style = MaterialTheme.typography.labelSmall,
                                         color = muted,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 18.dp, vertical = 22.dp),
                                     )
-                                } else {
-                                    audit.forEachIndexed { idx, entry ->
-                                        if (idx > 0) PrismHairlineDivider()
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 18.dp, vertical = 13.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = entry.method.removePrefix("agent/"),
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    color = MaterialTheme.colorScheme.onSurface,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Spacer(Modifier.height(2.dp))
-                                                Text(
-                                                    text = "${date.format(Date(entry.timestampMs))}  ${entry.scope}",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = muted,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                            Spacer(Modifier.width(12.dp))
-                                            Text(
-                                                text = if (entry.success) text.success else text.rejected,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = if (entry.success) muted else errColor,
-                                            )
+                                }
+                            }
+                            if (audit.isNotEmpty()) {
+                                PrismSearchBar(
+                                    value = auditQuery,
+                                    onValueChange = { auditQuery = it },
+                                    placeholder = text.auditSearchHint,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                PrismSegmentedControl(
+                                    options = listOf(AuditFilter.ALL, AuditFilter.SUCCESS, AuditFilter.REJECTED),
+                                    selected = auditFilter,
+                                    labelOf = {
+                                        when (it) {
+                                            AuditFilter.ALL -> text.auditFilterAll
+                                            AuditFilter.SUCCESS -> text.success
+                                            AuditFilter.REJECTED -> text.rejected
                                         }
+                                    },
+                                    onSelect = { auditFilter = it },
+                                )
+                                Spacer(Modifier.height(10.dp))
+                            }
+                        }
+                    }
+
+                    if (visibleAudit.isEmpty()) {
+                        item(key = "audit_records_empty") {
+                            PrismGroupedCard {
+                                Text(
+                                    text = text.empty,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = muted,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 18.dp, vertical = 22.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        val hasLoadMore = remainingAuditCount > 0
+                        val auditTotalRows = visibleAudit.size + if (hasLoadMore) 1 else 0
+                        itemsIndexed(
+                            items = visibleAudit,
+                            key = { idx, entry -> "aud:${entry.timestampMs}:${entry.method}:$idx" },
+                            contentType = { _, _ -> "audit_row" },
+                        ) { idx, entry ->
+                            val shape = sliceShape(idx, auditTotalRows)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(surfaces.card, shape),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 18.dp, vertical = 13.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.method.removePrefix("agent/"),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = "${date.format(Date(entry.timestampMs))}  ${entry.scope}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
+                                    Spacer(Modifier.width(12.dp))
+                                    Text(
+                                        text = if (entry.success) text.success else text.rejected,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (entry.success) muted else errColor,
+                                    )
+                                }
+                                if (idx < auditTotalRows - 1) {
+                                    PrismHairlineDivider()
+                                }
+                            }
+                        }
+                        if (hasLoadMore) {
+                            item(key = "audit_load_more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(surfaces.card, cardBottomShape)
+                                        .prismRowClickable { auditVisibleLimit += AUDIT_PAGE_SIZE }
+                                        .padding(horizontal = 18.dp, vertical = 13.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = text.loadMoreRemaining(remainingAuditCount),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        color = primary,
+                                    )
                                 }
                             }
                         }
@@ -385,16 +586,16 @@ internal fun AgentMcpScreen(
 
                 // 1. Unified Hero Status + Master Toggle Card (Prism style matching TailscaleScreen)
                 item(key = "mcp_hero") {
-                    val statusSubtitle = when {
-                        !options.enabled -> text.off
-                        !running -> text.idle
-                        else -> text.statusRunning(status.active.toInt())
-                    }
-                    val statusColor = when {
-                        !options.enabled -> muted
-                        running -> primary
-                        else -> muted
-                    }
+            val hero = mcpHeroState(options, running, liveStatus, working)
+            val ready = hero == McpHeroState.READY
+            val statusSubtitle = when (hero) {
+                McpHeroState.OFF -> text.off
+                McpHeroState.IDLE -> text.idle
+                McpHeroState.READY -> text.statusRunning(status.active.toInt())
+                McpHeroState.WAITING -> text.waiting
+                McpHeroState.FAILED -> text.failed
+            }
+                    val statusColor = if (ready) primary else muted
                     PrismGroupedCard {
                         Row(
                             modifier = Modifier
@@ -482,7 +683,7 @@ internal fun AgentMcpScreen(
                             fun portRow(state: String, value: Int, select: ((Int) -> Unit)? = null) {
                                 val httpsMissing = select != null && status.tailscaleRunning && status.certDomains.isNullOrEmpty()
                                 val label = when {
-                                    !running -> text.port
+                                    !running || !statusReady || working -> text.port
                                     state == "ready" -> "${text.port}  ${text.ready}"
                                     state == "waiting" -> if (httpsMissing) text.httpsNeeded else text.waiting
                                     else -> text.failed
@@ -662,7 +863,44 @@ internal fun AgentMcpScreen(
             onBack = onBack,
             blurAllowed = blurred,
             modifier = Modifier.align(Alignment.TopCenter),
+            actions = {
+                if (auditOnly && audit.isNotEmpty()) {
+                    PrismTopIconButton(
+                        glyph = HacGlyph.Delete,
+                        contentDescription = strings.clear,
+                        onClick = { clearAuditConfirmOpen = true },
+                    )
+                }
+            },
         )
+        AnimatedVisibility(
+            visible = showScrollTop,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = bottom + 22.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = surfaces.card,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .prismPressable(scaleDown = 0.90f) {
+                        scope.launch { list.animateScrollToItem(0) }
+                    },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    HacIcon(
+                        glyph = HacGlyph.ArrowUp,
+                        size = 18.dp,
+                        tint = primary,
+                    )
+                }
+            }
+        }
     }
 
     when (dialog) {
@@ -715,6 +953,24 @@ internal fun AgentMcpScreen(
             )
         }
         null -> Unit
+    }
+    if (clearAuditConfirmOpen) {
+        PrismConfirmDialog(
+            title = text.auditClearTitle,
+            hint = text.auditClearHint,
+            destructive = true,
+            confirmText = strings.clear,
+            cancelText = strings.cancel,
+            onDismiss = { clearAuditConfirmOpen = false },
+            onConfirm = {
+                clearAuditConfirmOpen = false
+                perform {
+                    withContext(Dispatchers.IO) { history.clearAudit() }
+                    audit = emptyList()
+                    onMessage(text.auditClearDone)
+                }
+            },
+        )
     }
     restore?.let { entry ->
         PrismConfirmDialog(

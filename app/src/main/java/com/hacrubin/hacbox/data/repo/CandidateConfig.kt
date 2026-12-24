@@ -12,6 +12,11 @@ import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.service.CoreBridge
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 
 // Preview and subscription refresh must validate the same effective configuration.
 // Keep the caller's dispatcher so Room reads staged rows during a refresh.
@@ -23,6 +28,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
     overrideRouting: Pair<List<RoutingRuleEntity>, String>? = null,
     overridePolicySelection: Triple<String, String, Long>? = null,
     overridePolicyGroup: PolicyGroupDto? = null,
+    verifyPolicy: Boolean = false,
 ): Result<String> = runCatching {
     ExternalControllerSettings.validateOverrideStructure(settings.overrideJson)
         ?.let { error(it) }
@@ -50,9 +56,15 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
 
     if (!isDirectMode && profile == null) {
         // No proxy node imported yet: still validate override merge + mixed-in + managed
-        // external controller collisions against a minimal valid sing-box config.
+        // external controller collisions + locally installed override rule-sets.
         val listenAddr = if (settings.allowLan) "0.0.0.0" else "127.0.0.1"
-        baseJson = """{"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"$listenAddr","listen_port":${settings.mixedPort}}],"outbounds":[{"type":"direct","tag":"direct"}]}"""
+        val overrideRuleSets = CoreBridge.overrideRuleSets(settings)
+        val ruleSetPaths = if (overrideRuleSets.isNotEmpty()) {
+            RuleSetManager.resolveRuleSetPathsReadOnly(context, overrideRuleSets, getAllCustomRuleSets())
+        } else {
+            emptyMap()
+        }
+        baseJson = buildZeroNodeCandidateBaseJson(listenAddr, settings.mixedPort, overrideRuleSets, ruleSetPaths)
         primaryTag = "direct"
         subHostsJson = ""
     } else {
@@ -185,5 +197,73 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
     CoreBridge.checkConfig(finalJson).getOrThrow()
     ExternalControllerSettings.validateCandidateConfig(settings, finalJson)
         ?.let { conflictMsg -> error(conflictMsg) }
+    if (verifyPolicy) checkRuleCandidate(settings, finalJson, CoreBridge::checkGroupInjections) { ruleSettings ->
+        // Build against the same staged Room rows, template and file journal.
+        validateCandidateConfig(
+            context, ruleSettings, requireNodeForPreview = requireNodeForPreview,
+            template = template, overrideRouting = overrideRouting,
+            overridePolicySelection = overridePolicySelection, overridePolicyGroup = overridePolicyGroup,
+        ).getOrThrow()
+    }
     finalJson
+}
+
+internal suspend fun checkRuleCandidate(
+    settings: AppSettings,
+    activeJson: String,
+    checkInjections: (String, String) -> Unit,
+    buildRule: suspend (AppSettings) -> String,
+) {
+    if (!settings.policyGroupsEnabled || settings.overrideJson.isBlank()) return
+    val root = overrideObject(settings.overrideJson) ?: error("Invalid configuration override")
+    if (root["enabled"] != kotlinx.serialization.json.JsonPrimitive(true)) return
+    val ruleJson = if (settings.outboundMode == OutboundMode.RULE) activeJson
+        else buildRule(settings.copy(outboundMode = OutboundMode.RULE))
+    checkInjections(ruleJson, settings.overrideJson)
+}
+
+internal fun buildZeroNodeCandidateBaseJson(
+    listenAddr: String,
+    mixedPort: Int,
+    overrideRuleSets: List<String>,
+    ruleSetPaths: Map<String, String>,
+): String {
+    val normalizedPaths = ruleSetPaths.entries.associate { (k, v) -> k.trim().lowercase() to v }
+    val activeTags = linkedSetOf<String>()
+    overrideRuleSets.forEach { raw ->
+        val key = raw.trim().lowercase()
+        if (key in normalizedPaths) activeTags.add(key)
+    }
+    return buildJsonObject {
+        putJsonArray("inbounds") {
+            addJsonObject {
+                put("type", "mixed")
+                put("tag", "mixed-in")
+                put("listen", listenAddr)
+                put("listen_port", mixedPort)
+            }
+        }
+        putJsonArray("outbounds") {
+            addJsonObject {
+                put("type", "direct")
+                put("tag", "direct")
+            }
+        }
+        if (activeTags.isNotEmpty()) {
+            putJsonObject("route") {
+                putJsonArray("rule_set") {
+                    activeTags.forEach { tag ->
+                        val path = normalizedPaths[tag] ?: return@forEach
+                        val format = if (path.endsWith(".json", ignoreCase = true)) "source" else "binary"
+                        addJsonObject {
+                            put("type", "local")
+                            put("tag", tag)
+                            put("format", format)
+                            put("path", path)
+                        }
+                    }
+                }
+            }
+        }
+    }.toString()
 }

@@ -67,6 +67,15 @@ data class McpStrings(
     val tempLease60m: String,
     val statusRunning: (Int) -> String,
     val statusReady: String,
+    val auditSearchHint: String,
+    val auditFilterAll: String,
+    val auditClearTitle: String,
+    val auditClearHint: String,
+    val auditClearDone: String,
+    val auditRetentionHint: String,
+    val loadMoreRemaining: (Int) -> String,
+    val showAllCount: (Int) -> String,
+    val collapseLabel: String,
 )
 
 @Immutable
@@ -284,6 +293,13 @@ interface HacBoxStrings {
     val updatingRuleSets: String
     val ruleSetsUpdated: (Int) -> String
     val ruleSetsUpdateFailed: (String) -> String
+    val routingOrderChanged: String
+    val nodeOverrideInUse: (Long) -> String
+    val nodeListChanged: String
+    val stopBeforeLastNode: String
+    val nodeRetestPending: String
+    val probeStoreFailed: (String) -> String
+    val probeTaskFailed: (String) -> String
     val resetDefaultRules: String
     val defaultRulesRestored: String
     val deleteRuleConfirmTitle: String
@@ -674,6 +690,10 @@ interface HacBoxStrings {
     val tailscaleOnlineSection: (Int) -> String
     val tailscaleOfflineSection: (Int) -> String
     val tailscaleNoPeers: String
+    val tailscaleSearchPeersHint: String
+    val tailscaleNoMatchingPeers: String
+    val tailscaleShowMorePeers: (Int) -> String
+    val tailscaleCollapsePeers: String
     val tailscalePeerOsLabel: String
     val tailscalePeerLastSeenLabel: String
     val tailscalePeerKeyExpiryLabel: String
@@ -875,6 +895,15 @@ object StringsZhCn : HacBoxStrings {
         tempLease60m = "1 小时",
         statusRunning = { n -> if (n > 0) "运行中  $n 活跃请求" else "运行中" },
         statusReady = "已开启",
+        auditSearchHint = "搜索操作或权限…",
+        auditFilterAll = "全部",
+        auditClearTitle = "清空审计记录？",
+        auditClearHint = "将清除历史操作日志，不会删除配置回滚快照。",
+        auditClearDone = "已清空审计记录",
+        auditRetentionHint = "自动保留最近 500 条记录",
+        loadMoreRemaining = { n -> "加载更多（剩余 $n 条）" },
+        showAllCount = { n -> "展开全部（共 $n 条）" },
+        collapseLabel = "收起",
     )
     override val tabDashboard = "仪表盘"
     override val tabProxies = "代理"
@@ -1093,6 +1122,13 @@ object StringsZhCn : HacBoxStrings {
     override val updatingRuleSets = "正在更新规则集…"
     override val ruleSetsUpdated: (Int) -> String = { "已更新 $it 个规则集" }
     override val ruleSetsUpdateFailed: (String) -> String = { "规则集更新失败：$it" }
+    override val routingOrderChanged = "规则列表已变更，请重新排序"
+    override val nodeOverrideInUse: (Long) -> String = { "配置覆写仍引用节点 #$it，请先移除引用" }
+    override val nodeListChanged = "节点列表已更新，请重新选择"
+    override val stopBeforeLastNode = "请先停止代理，再删除最后一个节点"
+    override val nodeRetestPending = "正在重新测速，请等待完成后再清理超时节点"
+    override val probeStoreFailed: (String) -> String = { "无法保存测速结果（$it），请重试" }
+    override val probeTaskFailed: (String) -> String = { "节点测速失败（$it），请重试" }
     override val resetDefaultRules = "恢复默认规则"
     override val defaultRulesRestored = "已恢复默认路由规则"
     override val deleteRuleConfirmTitle = "删除路由规则"
@@ -1473,6 +1509,10 @@ object StringsZhCn : HacBoxStrings {
     override val tailscaleOnlineSection: (Int) -> String = { "在线设备 ($it)" }
     override val tailscaleOfflineSection: (Int) -> String = { "离线设备 ($it)" }
     override val tailscaleNoPeers = "当前网络暂无其他设备"
+    override val tailscaleSearchPeersHint = "搜索设备名、IP 或系统…"
+    override val tailscaleNoMatchingPeers = "未找到匹配的设备"
+    override val tailscaleShowMorePeers: (Int) -> String = { "显示更多（剩余 $it 台）" }
+    override val tailscaleCollapsePeers = "收起"
     override val tailscalePeerOsLabel = "系统"
     override val tailscalePeerLastSeenLabel = "上次在线"
     override val tailscalePeerKeyExpiryLabel = "密钥过期"
@@ -1612,6 +1652,15 @@ object StringsZhTw : HacBoxStrings {
         tempLease60m = "1 小時",
         statusRunning = { n -> if (n > 0) "執行中  $n 使用中請求" else "執行中" },
         statusReady = "已開啟",
+        auditSearchHint = "搜尋操作或權限…",
+        auditFilterAll = "全部",
+        auditClearTitle = "清除稽核紀錄？",
+        auditClearHint = "將清除歷史操作日誌，不會刪除設定還原快照。",
+        auditClearDone = "已清除稽核紀錄",
+        auditRetentionHint = "自動保留最近 500 筆紀錄",
+        loadMoreRemaining = { n -> "載入更多（剩餘 $n 筆）" },
+        showAllCount = { n -> "展開全部（共 $n 筆）" },
+        collapseLabel = "收合",
     )
     override val tabDashboard = "儀表板"
     override val tabProxies = "代理"
@@ -1830,6 +1879,13 @@ object StringsZhTw : HacBoxStrings {
     override val updatingRuleSets = "正在更新規則集…"
     override val ruleSetsUpdated: (Int) -> String = { "已更新 $it 個規則集" }
     override val ruleSetsUpdateFailed: (String) -> String = { "規則集更新失敗：$it" }
+    override val routingOrderChanged = "規則清單已變更，請重新排序"
+    override val nodeOverrideInUse: (Long) -> String = { "設定覆寫仍引用節點 #$it，請先移除引用" }
+    override val nodeListChanged = "節點清單已更新，請重新選擇"
+    override val stopBeforeLastNode = "請先停止代理，再刪除最後一個節點"
+    override val nodeRetestPending = "正在重新測速，請等待完成後再清理逾時節點"
+    override val probeStoreFailed: (String) -> String = { "無法儲存測速結果（$it），請重試" }
+    override val probeTaskFailed: (String) -> String = { "節點測速失敗（$it），請重試" }
     override val resetDefaultRules = "恢復預設規則"
     override val defaultRulesRestored = "已恢復預設路由規則"
     override val deleteRuleConfirmTitle = "刪除路由規則"
@@ -2210,6 +2266,10 @@ object StringsZhTw : HacBoxStrings {
     override val tailscaleOnlineSection: (Int) -> String = { "線上裝置 ($it)" }
     override val tailscaleOfflineSection: (Int) -> String = { "離線裝置 ($it)" }
     override val tailscaleNoPeers = "目前網路沒有其他裝置"
+    override val tailscaleSearchPeersHint = "搜尋裝置名稱、IP 或系統…"
+    override val tailscaleNoMatchingPeers = "找不到符合的裝置"
+    override val tailscaleShowMorePeers: (Int) -> String = { "顯示更多（剩餘 $it 台）" }
+    override val tailscaleCollapsePeers = "收合"
     override val tailscalePeerOsLabel = "系統"
     override val tailscalePeerLastSeenLabel = "上次上線"
     override val tailscalePeerKeyExpiryLabel = "金鑰到期"
@@ -2349,6 +2409,15 @@ object StringsEn : HacBoxStrings {
         tempLease60m = "1 hour",
         statusRunning = { n -> if (n > 0) "Running  $n active" else "Running" },
         statusReady = "Enabled",
+        auditSearchHint = "Search action or scope…",
+        auditFilterAll = "All",
+        auditClearTitle = "Clear audit log?",
+        auditClearHint = "Clears historical audit entries. Configuration rollback snapshots are preserved.",
+        auditClearDone = "Audit log cleared",
+        auditRetentionHint = "Keeps up to the latest 500 entries",
+        loadMoreRemaining = { n -> "Load more ($n remaining)" },
+        showAllCount = { n -> "Show all ($n)" },
+        collapseLabel = "Collapse",
     )
     override val tabDashboard = "Dashboard"
     override val tabProxies = "Proxies"
@@ -2567,6 +2636,13 @@ object StringsEn : HacBoxStrings {
     override val updatingRuleSets = "Updating rule-sets…"
     override val ruleSetsUpdated: (Int) -> String = { "Updated $it rule-sets" }
     override val ruleSetsUpdateFailed: (String) -> String = { "Rule-set update failed: $it" }
+    override val routingOrderChanged = "The rules changed. Please reorder the refreshed list."
+    override val nodeOverrideInUse: (Long) -> String = { "Remove the reference to node #$it from the configuration override first." }
+    override val nodeListChanged = "The node list changed. Select the nodes again."
+    override val stopBeforeLastNode = "Stop the proxy before removing the last node."
+    override val nodeRetestPending = "Wait for the retest to finish before removing timed-out nodes."
+    override val probeStoreFailed: (String) -> String = { "Could not store probe results ($it). Please retry." }
+    override val probeTaskFailed: (String) -> String = { "Probe failed ($it). Please retry." }
     override val resetDefaultRules = "Reset Default Rules"
     override val defaultRulesRestored = "Restored default routing rules"
     override val deleteRuleConfirmTitle = "Delete Routing Rule"
@@ -2947,6 +3023,10 @@ object StringsEn : HacBoxStrings {
     override val tailscaleOnlineSection: (Int) -> String = { "Online ($it)" }
     override val tailscaleOfflineSection: (Int) -> String = { "Offline ($it)" }
     override val tailscaleNoPeers = "No other devices in this tailnet"
+    override val tailscaleSearchPeersHint = "Search device name, IP, or OS…"
+    override val tailscaleNoMatchingPeers = "No matching devices"
+    override val tailscaleShowMorePeers: (Int) -> String = { "Show more ($it remaining)" }
+    override val tailscaleCollapsePeers = "Collapse"
     override val tailscalePeerOsLabel = "OS"
     override val tailscalePeerLastSeenLabel = "Last Seen"
     override val tailscalePeerKeyExpiryLabel = "Key Expiry"

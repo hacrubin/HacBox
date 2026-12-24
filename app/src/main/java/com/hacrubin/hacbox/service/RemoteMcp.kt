@@ -7,6 +7,9 @@ import com.hacrubin.hacbox.data.model.RemoteMcpSettings
 import com.hacrubin.hacbox.libcore.Libcore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -31,17 +34,53 @@ internal data class AgentStatus(
     val tailscaleRunning: Boolean = false,
 )
 
+// Only the lifecycle owner can open a new status generation. Reading the
+// native status is slow, so it must happen outside the publication lock.
+internal class McpStatusStore {
+    private var generation = 0L
+    private var polling = false
+    private val state = MutableStateFlow<AgentStatus?>(null)
+    val flow = state.asStateFlow()
+
+    @Synchronized fun reset(failed: Boolean = false) {
+        generation++
+        polling = false
+        state.value = if (failed) AgentStatus() else null
+    }
+
+    @Synchronized fun configured() {
+        generation++
+        polling = true
+    }
+
+    fun refresh(read: () -> AgentStatus) {
+        val ticket = synchronized(this) {
+            if (!polling) return
+            ++generation
+        }
+        val snap = read()
+        synchronized(this) {
+            if (polling && ticket == generation) state.value = snap
+        }
+    }
+}
+
 internal object RemoteMcp {
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+    @Volatile
     private var active = false
     private var attached = false
     private val changes = kotlinx.coroutines.sync.Mutex()
+    private val statuses = McpStatusStore()
+    val statusFlow: StateFlow<AgentStatus?> = statuses.flow
 
     fun status(): AgentStatus {
         if (!CoreBridge.isLoaded()) return AgentStatus()
         return runCatching { json.decodeFromString<AgentStatus>(Libcore.getRemoteMcpStatusJson()) }
             .getOrDefault(AgentStatus())
     }
+
+    fun refreshStatus() = statuses.refresh(::status)
 
     // Service teardown and UI changes share this gate. No host callback takes it.
     @Synchronized
@@ -65,16 +104,22 @@ internal object RemoteMcp {
             Libcore.setAgentHostBridge(AgentBridgeController(app))
             attached = true
         }
+        statuses.reset()
         Libcore.configureRemoteMcp(config.toString())
+        statuses.configured()
     }
 
     private suspend fun reload(app: HacBoxApp, preserveListeners: Boolean = false) {
         try {
             apply(app, app.settingsRepository.current())
+            refreshStatus()
         } catch (failure: Throwable) {
             // Go binds a new port before touching existing listeners. Only a port-only
             // change may preserve them. Failed revocations and rotations must close.
-            if (!preserveListeners) synchronized(this) { detach() }
+            if (!preserveListeners) synchronized(this) {
+                detach()
+                if (active) statuses.reset(failed = true)
+            }
             throw failure
         }
     }
@@ -96,6 +141,7 @@ internal object RemoteMcp {
     }
 
     private fun detach() {
+        statuses.reset()
         if (!attached) return
         Libcore.closeRemoteMcp()
         Libcore.setAgentHostBridge(null)

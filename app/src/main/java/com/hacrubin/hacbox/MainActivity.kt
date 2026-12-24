@@ -69,6 +69,7 @@ import com.hacrubin.hacbox.data.parser.ShareLinkParser
 import com.hacrubin.hacbox.data.parser.SubscriptionParser
 import com.hacrubin.hacbox.data.repo.AutoCheckTrigger
 import com.hacrubin.hacbox.data.repo.DownloadPhase
+import com.hacrubin.hacbox.data.repo.NodeRemovalBlocked
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.UpdateNetwork
 import com.hacrubin.hacbox.data.repo.belongsToPolicyScope
@@ -519,6 +520,27 @@ private fun HacBoxRoot(
             }
         }
         tryStartFromCurrentState()
+    }
+
+    fun removeNodes(action: suspend () -> Boolean) {
+        scope.launch {
+            try {
+                if (action()) {
+                    app.coreController.reloadIfRunning(context)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: NodeRemovalBlocked) {
+                snackbarHostState.showSnackbar(when (e) {
+                    is NodeRemovalBlocked.Referenced -> strings.nodeOverrideInUse(e.id)
+                    is NodeRemovalBlocked.Changed -> strings.nodeListChanged
+                    is NodeRemovalBlocked.Active -> strings.stopBeforeLastNode
+                    is NodeRemovalBlocked.Retesting -> strings.nodeRetestPending
+                })
+            } catch (e: Exception) {
+                snackbarHostState.showSnackbar(e.message ?: strings.mcp.failure)
+            }
+        }
     }
 
     fun toggleCore() {
@@ -972,7 +994,7 @@ private fun HacBoxRoot(
                                             }
                                         },
                                         onDeleteProfile = { profile ->
-                                            scope.launch { app.repository.deleteProfile(profile) }
+                                            removeNodes { app.repository.deleteProfile(profile) }
                                         },
                                         onToggleGridColumns = {
                                             scope.launch {
@@ -1006,7 +1028,9 @@ private fun HacBoxRoot(
                                             scope.launch { app.repository.clearGroupLatencies(gid) }
                                         },
                                         onRemoveFailed = { gid ->
-                                            scope.launch { app.repository.removeFailedInGroup(gid) }
+                                            removeNodes {
+                                                app.repository.removeFailedInGroup(gid) { app.coreController.testingProfileIds.value }
+                                            }
                                         },
                                     )
 
@@ -1092,21 +1116,10 @@ private fun HacBoxRoot(
                                             }
                                         },
                                         onDeleteGroup = { group ->
-                                            scope.launch {
-                                                app.repository.deleteGroup(group)
-                                                app.settingsRepository.update { cur ->
-                                                    cur.copy(expandedProfileGroupIds = cur.expandedProfileGroupIds - group.id)
-                                                }
-                                            }
+                                            removeNodes { app.repository.deleteGroup(group) }
                                         },
                                         onDeleteGroups = { targets ->
-                                            scope.launch {
-                                                val deletedIds = targets.map { it.id }.toSet()
-                                                app.repository.deleteGroups(targets)
-                                                app.settingsRepository.update { cur ->
-                                                    cur.copy(expandedProfileGroupIds = cur.expandedProfileGroupIds - deletedIds)
-                                                }
-                                            }
+                                            removeNodes { app.repository.deleteGroups(targets) }
                                         },
                                         onReorderGroups = { orderedIds ->
                                             scope.launch { app.repository.reorderGroups(orderedIds) }
@@ -1194,7 +1207,7 @@ private fun HacBoxRoot(
                                         settings = settings,
                                         coreState = coreStateRoot,
                                         activeControllerStatus = activeControllerStatusRoot,
-                                        tailscaleStatus = app.coreController.tailscaleStatus.collectAsStateWithLifecycle().value,
+                                        tailscaleStatusFlow = app.coreController.tailscaleStatus,
                                         coreVersion = app.coreController.coreVersion,
                                         hasAppUpdate = updateSnapshotRoot.result?.app?.let { info ->
                                             isAppUpdateAvailable(
@@ -1596,10 +1609,13 @@ private fun HacBoxRoot(
                                         app.coreController.reloadIfRunning(context)
                                     }
                                 },
-                                onReorderRules = { orderedIds ->
+                                onReorderRules = { expected, orderedIds ->
                                     scope.launch {
-                                        app.repository.reorderRoutingRules(orderedIds)
-                                        app.coreController.reloadIfRunning(context)
+                                        if (app.repository.reorderRoutingRules(expected, orderedIds)) {
+                                            app.coreController.reloadIfRunning(context)
+                                        } else {
+                                            snackbarHostState.showSnackbar(strings.routingOrderChanged)
+                                        }
                                     }
                                 },
                                 onOpenRuleSets = { navigateSingleTop("rule_sets") },
@@ -1754,9 +1770,7 @@ private fun HacBoxRoot(
                                     app.cloudSync.saveLocalRuleSet(rsEntry, settings.ruleSetSource)
                                 },
                                 onDeleteCustom = { tag ->
-                                    app.cloudSync.deleteLocalRuleSet(tag).onFailure { error ->
-                                        scope.launch { snackbarHostState.showSnackbar(error.message.orEmpty()) }
-                                    }
+                                    app.cloudSync.deleteLocalRuleSet(tag)
                                 },
                                 onUpdateAll = {
                                     scope.launch {

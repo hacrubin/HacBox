@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -100,7 +102,7 @@ fun RoutingScreen(
     onAddRule: (String) -> Unit,
     onEditRule: (RoutingRuleEntity) -> Unit,
     onDeleteRule: (RoutingRuleEntity) -> Unit,
-    onReorderRules: (List<Long>) -> Unit = {},
+    onReorderRules: (List<RoutingRuleEntity>, List<Long>) -> Unit = { _, _ -> },
     onOpenRuleSets: () -> Unit = {},
     onOpenOverrides: () -> Unit = {},
     onUpdateRuleSets: () -> Unit,
@@ -150,7 +152,10 @@ fun RoutingScreen(
             .groupingBy { it.profileId.ifBlank { RoutingProfileEntity.DEFAULT_ID } }
             .eachCount()
     }
-    val profileById = remember(profiles) { profiles.associateBy { it.id } }
+    val hasNodeOutbound = remember(rules) { rules.any { it.outbound.startsWith("node:") } }
+    val profileById = remember(profiles, hasNodeOutbound) {
+        if (hasNodeOutbound) profiles.associateBy { it.id } else emptyMap()
+    }
     var menuExpanded by remember { mutableStateOf(false) }
     var profileMenuExpanded by remember { mutableStateOf(false) }
     var manageProfilesOpen by remember { mutableStateOf(false) }
@@ -160,12 +165,24 @@ fun RoutingScreen(
     var reorderMode by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val orderedRules = remember { mutableStateListOf<RoutingRuleEntity>() }
+    val latestRules by androidx.compose.runtime.rememberUpdatedState(rules)
+    var dragBase by remember { mutableStateOf<List<RoutingRuleEntity>>(emptyList()) }
     var draggedRuleId by remember { mutableStateOf<Long?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var orderDirty by remember { mutableStateOf(false) }
     val rowHeights = remember { mutableStateMapOf<Long, Float>() }
 
     LaunchedEffect(rules, reorderMode) {
+        val sameScope = dragBase.firstOrNull()?.let { original ->
+            val first = rules.firstOrNull()
+            first != null && first.originGroupId == original.originGroupId &&
+                (original.originGroupId > 0L || first.profileId == original.profileId)
+        } ?: true
+        if (!reorderMode || !sameScope) {
+            draggedRuleId = null
+            dragOffsetY = 0f
+            dragBase = emptyList()
+        }
         if (draggedRuleId == null) {
             orderedRules.clear()
             orderedRules.addAll(rules)
@@ -190,6 +207,9 @@ fun RoutingScreen(
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val ruleTopShape = remember { RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) }
+    val ruleBottomShape = remember { RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp) }
+    val ruleFullShape = remember { RoundedCornerShape(22.dp) }
 
     Box(
         modifier = Modifier
@@ -213,11 +233,10 @@ fun RoutingScreen(
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
                     bottom = navBarBottom + 32.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
             if (!isFullSubOwned) {
                 item(key = "routing_profile_switcher") {
-                    PrismGroupedCard {
+                    PrismGroupedCard(modifier = Modifier.padding(bottom = 12.dp)) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -273,12 +292,131 @@ fun RoutingScreen(
                         text = strings.routingReorderHint,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 10.dp),
                     )
                 }
             }
             val displayRules = if (reorderMode) orderedRules else rules
-            if (displayRules.isNotEmpty()) {
+            if (displayRules.isNotEmpty() && !reorderMode) {
+                // Virtualized LazyColumn items for normal viewing so 500-rule subscriptions open at 120fps.
+                itemsIndexed(
+                    items = displayRules,
+                    key = { _, rule -> "rule:${rule.id}" },
+                    contentType = { _, _ -> "routing_rule" },
+                ) { idx, rule ->
+                    val shape = when {
+                        displayRules.size <= 1 -> ruleFullShape
+                        idx == 0 -> ruleTopShape
+                        idx == displayRules.lastIndex -> ruleBottomShape
+                        else -> RectangleShape
+                    }
+                    val actionColor = when (rule.outbound.lowercase()) {
+                        "direct" -> MaterialTheme.colorScheme.onSurfaceVariant
+                        "block" -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFD93025)
+                        else -> primary
+                    }
+                    val actionText = when {
+                        rule.outbound.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
+                        rule.outbound.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
+                        rule.outbound.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
+                        rule.outbound.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
+                        rule.outbound.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
+                            rule.outbound.removePrefix("pg:"),
+                            stripGroupEmojis,
+                        )
+                        rule.outbound.startsWith("node:") -> {
+                            val pid = rule.outbound.removePrefix("node:").toLongOrNull()
+                            pid?.let { profileById[it]?.name }
+                                ?.let { com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(it, stripGroupEmojis) }
+                                ?: "已失效节点"
+                        }
+                        else -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(rule.outbound, stripGroupEmojis)
+                    }
+                    val summary = remember(rule) {
+                        buildList {
+                            if (rule.ruleSets.isNotBlank()) add("ruleset: ${rule.ruleSets}")
+                            if (rule.domainSuffixes.isNotBlank()) add("suffix: ${rule.domainSuffixes}")
+                            if (rule.domains.isNotBlank()) add("domain: ${rule.domains}")
+                            if (rule.domainKeywords.isNotBlank()) add("keyword: ${rule.domainKeywords}")
+                            if (rule.ipCidrs.isNotBlank()) add("cidr: ${rule.ipCidrs}")
+                            if (rule.ports.isNotBlank()) add("port: ${rule.ports}")
+                            if (rule.network.isNotBlank()) add("net: ${rule.network}")
+                            if (rule.packages.isNotBlank()) add("pkg: ${rule.packages}")
+                        }.joinToString(", ")
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(surfaces.card, shape),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .prismRowClickable { onEditRule(rule) }
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = strings.presetRuleDisplayName(rule.name),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (rule.enabled) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    Text(
+                                        text = actionText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (rule.enabled) actionColor else actionColor.copy(alpha = 0.55f),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                if (summary.isNotBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = summary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                PrismBarIconButton(onClick = { pendingDeleteRule = rule }) {
+                                    HacIcon(
+                                        glyph = HacGlyph.Delete,
+                                        size = 18.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    )
+                                }
+                                PrismSwitch(
+                                    checked = rule.enabled,
+                                    onCheckedChange = { onToggleRule(rule.id, it) },
+                                )
+                            }
+                        }
+                        if (idx < displayRules.lastIndex) {
+                            PrismHairlineDivider()
+                        }
+                    }
+                }
+            } else if (displayRules.isNotEmpty()) {
                 item {
                     PrismGroupedCard {
                     displayRules.forEachIndexed { idx, rule ->
@@ -389,6 +527,7 @@ fun RoutingScreen(
                                         .pointerInput(rule.id) {
                                             detectDragGestures(
                                                 onDragStart = {
+                                                    dragBase = orderedRules.toList()
                                                     draggedRuleId = rule.id
                                                     dragOffsetY = 0f
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -396,21 +535,25 @@ fun RoutingScreen(
                                                 onDragEnd = {
                                                     draggedRuleId = null
                                                     dragOffsetY = 0f
-                                                    if (orderDirty) {
-                                                        orderDirty = false
-                                                        onReorderRules(orderedRules.map { it.id })
+                                                    val moved = orderedRules.map { it.id }
+                                                    if (latestRules != dragBase) {
+                                                        orderedRules.clear()
+                                                        orderedRules.addAll(latestRules)
                                                     }
+                                                    if (orderDirty && dragBase.isNotEmpty()) onReorderRules(dragBase, moved)
+                                                    orderDirty = false
+                                                    dragBase = emptyList()
                                                 },
                                                 onDragCancel = {
                                                     draggedRuleId = null
                                                     dragOffsetY = 0f
-                                                    if (orderDirty) {
-                                                        orderDirty = false
-                                                        orderedRules.clear()
-                                                        orderedRules.addAll(rules)
-                                                    }
+                                                    orderDirty = false
+                                                    dragBase = emptyList()
+                                                    orderedRules.clear()
+                                                    orderedRules.addAll(latestRules)
                                                 },
                                                 onDrag = { change, dragAmount ->
+                                                    if (draggedRuleId != rule.id) return@detectDragGestures
                                                     change.consume()
                                                     dragOffsetY += dragAmount.y
                                                     val curIdx = orderedRules.indexOfFirst { it.id == rule.id }

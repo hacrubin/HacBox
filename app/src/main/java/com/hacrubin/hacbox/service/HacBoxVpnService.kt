@@ -44,6 +44,7 @@ import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.SingBoxDashboardAssets
 import com.hacrubin.hacbox.data.repo.isTopologyTarget
+import com.hacrubin.hacbox.data.repo.forEachOverrideNode
 import com.hacrubin.hacbox.data.repo.routingTargets
 import com.hacrubin.hacbox.libcore.AndroidPlatform
 import com.hacrubin.hacbox.ui.i18n.resolveStrings
@@ -79,6 +80,50 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+
+// A late rejection can follow a successful subscription refresh or deletion.
+// The old live core can be restored, but its numeric IDs may no longer exist in Room.
+internal fun rollbackRuntimeSelection(
+    current: AppSettings,
+    attempted: AppSettings,
+    previous: AppSettings,
+    nodeGroups: Map<Long, Long>,
+    groups: Set<Long>,
+): AppSettings {
+    if (current.lastAppliedSyncTxId != attempted.lastAppliedSyncTxId) return current
+    var next = if (current.outboundMode == attempted.outboundMode) {
+        current.copy(outboundMode = previous.outboundMode)
+    } else current
+    if (current.lastAppliedSyncTxId != previous.lastAppliedSyncTxId) return next
+    if (current.overrideJson == attempted.overrideJson && previous.overrideJson != attempted.overrideJson) {
+        val valid = runCatching { forEachOverrideNode(previous.overrideJson) { check(it in nodeGroups) } }
+        if (valid.isSuccess) next = next.copy(overrideJson = previous.overrideJson)
+    }
+    if (current.selectedProfileId == attempted.selectedProfileId && current.selectedGroupId == attempted.selectedGroupId &&
+        (previous.selectedProfileId <= 0 || previous.selectedProfileId in nodeGroups) &&
+        (previous.selectedGroupId <= 0 || previous.selectedGroupId in groups)
+    ) {
+        next = next.copy(selectedProfileId = previous.selectedProfileId, selectedGroupId = previous.selectedGroupId)
+    }
+    if (current.lastProfileByGroup == attempted.lastProfileByGroup && previous.lastProfileByGroup != attempted.lastProfileByGroup) {
+        val prior = previous.lastProfileByGroup.filter { (group, id) -> nodeGroups[id] == group }
+        if (prior.size == previous.lastProfileByGroup.size) next = next.copy(lastProfileByGroup = prior)
+    }
+    return next
+}
+
+// A settings writer may already own the MCP gate while waiting for this mutex.
+// Start listeners only after publishing the new (or restored) core and releasing the lock.
+internal suspend inline fun Mutex.publishCoreSnapshot(
+    generation: () -> Long,
+    onNewGeneration: () -> Unit,
+    publish: () -> Unit,
+) {
+    val before = generation()
+    withLock { publish() }
+    val after = generation()
+    if (after > 0 && after != before) onNewGeneration()
+}
 
 class HacBoxVpnService : VpnService(), AndroidPlatform {
 
@@ -278,6 +323,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val assetsReady: Boolean,
         val desiredSelections: Map<String, String>,
         val activeProfileId: Long,
+        val probeIdentities: Map<Long, ByteArray>,
         val sessionTitle: String,
         val serviceMode: ServiceMode,
         val tunIpv6Enabled: Boolean,
@@ -594,7 +640,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         // Ensure any cold-start crash recovery of rule-set journals / pending sync settings
         // completes before VPN reads settings or rule-set files (P1-02 / T17).
         app.awaitStartupRecovery()
-        repo.configurationMutex.withLock {
+        repo.configurationMutex.publishCoreSnapshot(
+            generation = CoreBridge::getCoreInstanceGen,
+            onNewGeneration = { RemoteMcp.started(app) },
+        ) {
             try {
                 app.cloudSync.recoverUnderConfigurationLock()
             } catch (e: CancellationException) {
@@ -731,6 +780,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
         val profileNames = mutableMapOf<String, String>()
         var compiledProfileIds: Collection<Long> = emptyList()
+        val probeDigest = java.security.MessageDigest.getInstance("SHA-256")
+        val probeIdentities = mutableMapOf<Long, ByteArray>()
+        if (!needsTopologyCompiler && profile != null) probeIdentities[profile.id] = profile.probeIdentity(probeDigest)
         if (effectiveSettings.externalController.enabled && !usePolicyGroups && profile != null) {
             profileNames["proxy"] = profile.name
         }
@@ -738,7 +790,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         var primaryTag = "proxy"
         val baseSingBoxJson = try {
             if (needsTopologyCompiler) {
-                val allProfiles = repo.topologyProfiles()
+                val allProfiles = repo.topologyProfiles { row ->
+                    probeIdentities[row.id] = row.probeIdentity(probeDigest)
+                }
                 val existingGroups = repo.allEffectivePolicyGroups()
                 val allPolicyGroups = template?.allGroups(existingGroups) ?: existingGroups
                 val compiledRes = CoreBridge.compileTopology(
@@ -767,6 +821,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 }
                 val compiled = compiledRes.getOrThrow()
                 compiledProfileIds = compiled.tagToProfileId.values
+                val compiledSet = HashSet<Long>(compiledProfileIds.size + 1).apply {
+                    addAll(compiledProfileIds)
+                    if (activeProfileId > 0L) add(activeProfileId)
+                }
+                probeIdentities.keys.retainAll(compiledSet)
                 if (effectiveSettings.externalController.enabled) {
                     val byId = allProfiles.associateBy { it.id }
                     compiled.tagToProfileId.forEach { (tag, id) ->
@@ -981,6 +1040,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             assetsReady = assetsReady,
             desiredSelections = desiredSelections,
             activeProfileId = activeProfileId,
+            probeIdentities = probeIdentities,
             sessionTitle = sessionTitle,
             serviceMode = effectiveSettings.serviceMode,
             tunIpv6Enabled = tunIpv6Enabled,
@@ -1007,12 +1067,12 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val initialRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
         controller.onServiceStarted(
             profileId = activeProfileId,
+            probeIdentities = probeIdentities,
             profileName = sessionTitle,
             controllerStatus = activeCtrlStatus,
             initialRuntimeGroups = initialRuntimeGroups,
             appliedNativeSecret = if (activeController.native.enabled) activeController.native.secret else "",
         )
-        RemoteMcp.started(app)
         controllerWarning?.let { controller.onServiceError(it) }
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(activeProfileId)
@@ -1076,13 +1136,16 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     ) {
         // Field-level CAS rollback: revert only runtime fields changed by attemptedSettings
         // that still hold attemptedSettings's value so independent commits stay intact.
+        val topologyChanged = lastGoodSettings.selectedProfileId != attemptedSettings.selectedProfileId ||
+            lastGoodSettings.selectedGroupId != attemptedSettings.selectedGroupId ||
+            lastGoodSettings.lastProfileByGroup != attemptedSettings.lastProfileByGroup ||
+            lastGoodSettings.overrideJson != attemptedSettings.overrideJson
+        val nodes = if (topologyChanged) app.repository.getAllProfiles().associate { it.id to it.groupId } else emptyMap()
+        val groups = if (topologyChanged) app.repository.getAllGroups().mapTo(HashSet()) { it.id } else emptySet()
         app.repository.settings.update { cur ->
-            // An old runtime's numeric IDs are invalid after replacing the subscription graph.
-            if (cur.lastAppliedSyncTxId != lastGoodSettings.lastAppliedSyncTxId) return@update cur
-            var next = cur
-            if (lastGoodSettings.overrideJson != attemptedSettings.overrideJson && cur.overrideJson == attemptedSettings.overrideJson) {
-                next = next.copy(overrideJson = lastGoodSettings.overrideJson)
-            }
+            if (cur.lastAppliedSyncTxId != attemptedSettings.lastAppliedSyncTxId) return@update cur
+            var next = rollbackRuntimeSelection(cur, attemptedSettings, lastGoodSettings, nodes, groups)
+            if (cur.lastAppliedSyncTxId != lastGoodSettings.lastAppliedSyncTxId) return@update next
             if (lastGoodSettings.policyGroupsEnabled != attemptedSettings.policyGroupsEnabled && cur.policyGroupsEnabled == attemptedSettings.policyGroupsEnabled) {
                 next = next.copy(policyGroupsEnabled = lastGoodSettings.policyGroupsEnabled)
             }
@@ -1091,15 +1154,6 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             }
             if (lastGoodSettings.externalController != attemptedSettings.externalController && cur.externalController == attemptedSettings.externalController) {
                 next = next.copy(externalController = lastGoodSettings.externalController)
-            }
-            if (lastGoodSettings.selectedProfileId != attemptedSettings.selectedProfileId && cur.selectedProfileId == attemptedSettings.selectedProfileId) {
-                next = next.copy(selectedProfileId = lastGoodSettings.selectedProfileId)
-            }
-            if (lastGoodSettings.selectedGroupId != attemptedSettings.selectedGroupId && cur.selectedGroupId == attemptedSettings.selectedGroupId) {
-                next = next.copy(selectedGroupId = lastGoodSettings.selectedGroupId)
-            }
-            if (lastGoodSettings.lastProfileByGroup != attemptedSettings.lastProfileByGroup && cur.lastProfileByGroup == attemptedSettings.lastProfileByGroup) {
-                next = next.copy(lastProfileByGroup = lastGoodSettings.lastProfileByGroup)
             }
             if (lastGoodSettings.activeRoutingProfileId != attemptedSettings.activeRoutingProfileId && cur.activeRoutingProfileId == attemptedSettings.activeRoutingProfileId) {
                 next = next.copy(activeRoutingProfileId = lastGoodSettings.activeRoutingProfileId)
@@ -1264,12 +1318,12 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val restoredRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
         controller.onServiceStarted(
             profileId = lastGood.activeProfileId,
+            probeIdentities = lastGood.probeIdentities,
             profileName = lastGood.sessionTitle,
             controllerStatus = restoredStatus,
             initialRuntimeGroups = restoredRuntimeGroups,
             appliedNativeSecret = if (lastGood.activeController.native.enabled) lastGood.activeController.native.secret else "",
         )
-        RemoteMcp.started(app)
         controller.onServiceError(failureMessage)
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
         startMonitoringLoop(lastGood.activeProfileId)

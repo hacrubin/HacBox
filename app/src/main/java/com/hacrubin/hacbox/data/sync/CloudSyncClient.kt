@@ -625,6 +625,16 @@ class CloudSyncManager(
                     try {
                         repository.commitRuleSetEdit(txId) {
                             change(dir)
+                            if (!restoring && live.policyGroupsEnabled && live.overrideJson.isNotBlank()) {
+                                val required = com.hacrubin.hacbox.service.CoreBridge
+                                    .overrideRuleSetsIgnoringMode(live.overrideJson).filter { it in tags }
+                                if (required.isNotEmpty()) {
+                                    val paths = RuleSetManager.resolveRuleSetPathsInDir(
+                                        dir, required, repository.getAllCustomRuleSets(),
+                                    )
+                                    com.hacrubin.hacbox.data.repo.checkOverrideRuleSets(required, paths.keys)
+                                }
+                            }
                             if (!restoring) {
                                 if (coreController.coreState.value in setOf(CoreState.RUNNING, CoreState.STARTING)) {
                                     repository.validateCandidateConfig(context, live).getOrThrow()
@@ -733,6 +743,13 @@ class CloudSyncManager(
             }
             check(references.isEmpty()) {
                 "Rule-set $tag is in use by " + references.take(3).joinToString { it.name.ifBlank { "#${it.id}" } }
+            }
+            val curSettings = repository.settings.current()
+            if (curSettings.policyGroupsEnabled && curSettings.overrideJson.isNotBlank()) {
+                val overrideTags = com.hacrubin.hacbox.service.CoreBridge.overrideRuleSetsIgnoringMode(curSettings.overrideJson)
+                check(overrideTags.none { it.equals(tag, ignoreCase = true) }) {
+                    "Rule-set $tag is in use by config override"
+                }
             }
             RuleSetManager.deleteLocalRuleSetInDir(dir, tag).getOrThrow()
             repository.deleteCustomRuleSet(tag)

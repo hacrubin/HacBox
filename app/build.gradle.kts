@@ -117,7 +117,9 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            useLegacyPackaging = false
+            // Compress arm64 libhacboxcore.so (~70 MB raw -> ~23 MB DEFLATE) for direct APK / OTA
+            // distribution while keeping 16 KB ELF page alignment intact inside the shared library.
+            useLegacyPackaging = true
         }
     }
 }
