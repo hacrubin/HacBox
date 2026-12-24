@@ -27,6 +27,7 @@ data class ProxyGroupEntity(
     val importMode: String = "NODES_ONLY", // "NODES_ONLY" | "FULL_CONFIG"
     val hostsJson: String = "",
     val routingProfileId: String = "",     // "" = follow global active routing profile; else RoutingProfileEntity.id
+    @ColumnInfo(defaultValue = "0") val pendingSyncRouting: Boolean = false,
     @ColumnInfo(defaultValue = "''") val finalOutbound: String = "", // "" = no imported MATCH / route.final
 ) {
     val groupType: GroupType
@@ -191,3 +192,19 @@ data class CustomRuleSetEntity(
     val lastUpdatedMs: Long = 0L,
     val lastError: String = "",
 )
+
+/**
+ * Authoritative Room commit marker for CloudSync transactions (P1-01/P1-03).
+ * Written inside the exact same SQLite transaction as business sync rows so crash recovery
+ * determines Room commit completion by exact `txId` rather than a partial content digest.
+ */
+@Entity(tableName = "sync_tx_state")
+data class SyncTxStateEntity(
+    @PrimaryKey val id: Int = SINGLETON_ID,
+    val lastCommittedTxId: String = "",
+    val committedAtMs: Long = 0L,
+) {
+    companion object {
+        const val SINGLETON_ID = 1
+    }
+}

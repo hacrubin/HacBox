@@ -1,3 +1,15 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 98fb5ef52..598a294db 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2397,6 +2397,7 @@ name = "rune-vk-ffi"
+ version = "0.0.1"
+ dependencies = [
+  "libc",
++ "rune-win32",
+ ]
+ 
+ [[package]]
 diff --git a/crates/rune-gpu/Cargo.toml b/crates/rune-gpu/Cargo.toml
 index 64dff1e37..4bd104228 100644
 --- a/crates/rune-gpu/Cargo.toml
@@ -1256,6 +1268,162 @@ index 46b55e1d5..b5edfdc4e 100644
          if info.backend != expected_backend || !device.features().contains(rune_gpu::Features::PIPELINE_CACHE) {
              return None;
          }
+diff --git a/crates/rune-render-fx/src/layers/bindings.rs b/crates/rune-render-fx/src/layers/bindings.rs
+index 35f2f85d6..210561505 100644
+--- a/crates/rune-render-fx/src/layers/bindings.rs
++++ b/crates/rune-render-fx/src/layers/bindings.rs
+@@ -142,9 +142,10 @@ impl Layers {
+     }
+ 
+     /// Records the exact image and secondary glyph atlas pages drawn directly into each
+-    /// `Disposition::Render` target's own pass (descending into `Disposition::Inline` children,
+-    /// recording leaf images for `Disposition::InlineCutout` children, and skipping `Render`,
+-    /// `Cached`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
++    /// `Disposition::Render` target's own pass (descending into `Disposition::Inline` and
++    /// `Disposition::ScrollFadeBlur` children, recording leaf images for
++    /// `Disposition::InlineCutout` children, and skipping `Render`, `Cached`, `Tiled`,
++    /// `BlurAtlas`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
+     ///
+     /// Runs in O(plan.len() + instances inside `Render` layers) with zero steady-state allocations.
+     pub fn record_pages(&mut self, pb: &mut PageBindings, instances: &[Instance]) {
+@@ -173,8 +174,9 @@ impl Layers {
+                 }
+                 let child_disp = self.planner.dispositions.get(child).copied().unwrap_or(Disposition::Skip);
+                 match child_disp {
+-                    Disposition::Inline => {
+-                        // Inline child draws straight into this target's pass.
++                    Disposition::Inline | Disposition::ScrollFadeBlur { .. } => {
++                        // Inline children and `ScrollFadeBlur` scopes draw their sharp interior
++                        // (and exempt sticky subtrees) directly into this target's pass.
+                         cursor = cursor.max((c.begin as usize + 1).min(range_end));
+                         child += 1;
+                     }
+@@ -189,7 +191,7 @@ impl Layers {
+                         cursor = cursor.max((c.end as usize + 1).min(range_end));
+                         child = pb.skip_to[child];
+                     }
+-                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } | Disposition::Skip => {
++                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::BlurAtlas { .. } | Disposition::Skip => {
+                         // Isolated/cached child composites its own texture; skipped child draws nothing.
+                         cursor = cursor.max((c.end as usize + 1).min(range_end));
+                         child = pb.skip_to[child];
+diff --git a/crates/rune-render-fx/src/layers/scroll_fade_blur/tests.rs b/crates/rune-render-fx/src/layers/scroll_fade_blur/tests.rs
+index a855626c2..09407073e 100644
+--- a/crates/rune-render-fx/src/layers/scroll_fade_blur/tests.rs
++++ b/crates/rune-render-fx/src/layers/scroll_fade_blur/tests.rs
+@@ -776,4 +776,110 @@ fn fractional_clip_edge_shift_changes_valid_bounds_and_misses_strip_cache() {
+     renderer.next_instances(3, None, &instances_b);
+     renderer.prepare_ui(&device, &queue, &mut atlas, &instances_b, vp);
+     assert!(!top_strip(&renderer).skip_render);
+-}
+\ No newline at end of file
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn render_parent_records_and_binds_sfb_interior_glyph_and_image_pages() {
++    crate::install_fx_bootstrap();
++    let Some((device, queue)) = test_device_and_queue() else { return };
++    crate::layers::register_layer_effects();
++    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
++    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
++    let mut atlas = rune_text::Atlas::new();
++    // Fill page 0 and open overflow pages 1 and 2 (`overflow_page_count() >= 2`).
++    for _ in 0..9 {
++        assert!(atlas.place(1020, 1020).is_some());
++    }
++    assert!(atlas.page_count() >= 3);
++
++    let mut images = crate::ImageAtlas::default();
++    let pixels = rune_image::Pixels::from_rgba(16, 16, vec![255u8; 16 * 16 * 4]);
++    assert!(images.place(&pixels, [16.0, 16.0]).is_some());
++    renderer.upload_images(&device, &queue, &mut images);
++
++    let vp = (128u32, 128u32);
++    let bounds = [0.0, 0.0, 128.0, 128.0];
++    let outer_begin = crate::Instance::begin_layer(
++        bounds,
++        bounds,
++        crate::LayerSpec { opacity: 0.5, ..Default::default() },
++    );
++    let (mut sfb_draw, sfb_begin) = make_top_sfb(bounds, 24.0);
++    sfb_draw.layer_instance = 1;
++
++    // Overflow glyph (page 1 -> `BatchBind::Glyph(0)`) followed immediately by a green card rect
++    // that inherits `BatchBind::Glyph(0)`, plus an image on page 0 (`BatchBind::Image(0)`).
++    let glyph_p1 = crate::Instance {
++        rect: [8.0, 40.0, 16.0, 16.0],
++        fill: [1.0, 1.0, 1.0, 1.0],
++        params: [0.0, crate::KIND_GLYPH, 1.0, 0.0],
++        clip: crate::NO_CLIP,
++        ..bytemuck::Zeroable::zeroed()
++    };
++    let card_rect = make_rect([8.0, 64.0, 112.0, 56.0], [0.0, 1.0, 0.0, 1.0]);
++    let icon_img = crate::Instance {
++        rect: [8.0, 36.0, 16.0, 16.0],
++        fill: [1.0, 1.0, 1.0, 1.0],
++        params: [0.0, crate::KIND_IMAGE, 1.0, 0.0],
++        clip: crate::NO_CLIP,
++        ..bytemuck::Zeroable::zeroed()
++    };
++    // Nested isolated `Render` child inside `ScrollFadeBlur` using overflow glyph page 2:
++    // its pages must stay isolated to the nested target and NOT leak onto the outer parent.
++    let nested_begin = crate::Instance::begin_layer(
++        [10.0, 70.0, 40.0, 40.0],
++        bounds,
++        crate::LayerSpec { opacity: 0.62, ..Default::default() },
++    );
++    let glyph_p2 = crate::Instance {
++        rect: [12.0, 74.0, 16.0, 16.0],
++        fill: [1.0, 1.0, 1.0, 1.0],
++        params: [0.0, crate::KIND_GLYPH, 2.0, 0.0],
++        clip: crate::NO_CLIP,
++        ..bytemuck::Zeroable::zeroed()
++    };
++
++    let instances = [
++        outer_begin,               // 0: outer Disposition::Render (opacity 0.5, 0 instances before SFB)
++        sfb_begin,                 // 1: Disposition::ScrollFadeBlur
++        glyph_p1,                  // 2: page-1 glyph inside SFB interior
++        card_rect,                 // 3: card rect inheriting BatchBind::Glyph(0)
++        icon_img,                  // 4: image page 0 inside SFB interior
++        nested_begin,              // 5: nested Disposition::Render (opacity 0.62)
++        glyph_p2,                  // 6: page-2 glyph inside nested Render
++        crate::Instance::end_layer(), // 7: close nested Render
++        crate::Instance::end_layer(), // 8: close SFB
++        crate::Instance::end_layer(), // 9: close outer Render
++    ];
++
++    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb_draw));
++    renderer.next_instances(1, None, &instances);
++    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
++
++    let fx = renderer.layers_fx();
++    let outer = fx.targets[0].as_ref().expect("outer Render target");
++    assert_eq!(outer.needed_glyphs, vec![0], "outer Render must record SFB interior glyph page 1 without leaking nested Render page 2");
++    assert_eq!(outer.needed_images, vec![0], "outer Render must record SFB interior image page 0");
++    assert!(outer.glyphs.first().is_some_and(Option::is_some), "outer Render must bind glyph page 1");
++    assert!(outer.images.first().is_some_and(Option::is_some), "outer Render must bind image page 0");
++
++    let nested = fx.targets[2].as_ref().expect("nested Render target");
++    assert_eq!(nested.needed_glyphs, vec![1], "nested Render must record its own glyph page 2");
++    assert!(nested.glyphs.get(1).is_some_and(Option::is_some), "nested Render must bind glyph page 2");
++
++    // Full GPU encode + draw into an offscreen target must not hit `resolve_glyph_bind` debug_assert
++    // and must actually render the green card rect inside the SFB interior (not silently drop it).
++    let off = crate::Offscreen::new(&device, vp.0, vp.1);
++    let mut enc = device.create_command_encoder(&Default::default());
++    renderer.draw(&mut enc, &off.view, [0.0, 0.0, 0.0, 1.0]);
++    off.copy(&mut enc);
++    renderer.submit(&queue, enc);
++    let px = off.read(&device);
++    let sample = ((90 * vp.0 + 80) * 4) as usize;
++    assert!(
++        px[sample + 1] > 80,
++        "green card rect inside ScrollFadeBlur interior was dropped: rgba={:?}",
++        &px[sample..sample + 4],
++    );
++}
 diff --git a/crates/rune-runtime-paint/src/runtime/paint/build.rs b/crates/rune-runtime-paint/src/runtime/paint/build.rs
 index 51dd0e63b..4e5e7757e 100644
 --- a/crates/rune-runtime-paint/src/runtime/paint/build.rs

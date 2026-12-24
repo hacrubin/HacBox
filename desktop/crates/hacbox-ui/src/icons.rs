@@ -89,6 +89,7 @@ pub enum HacGlyph {
     Export,
     Deduplicate,
     Tailscale,
+    Mcp,
     Logout,
     // Frameless Windows / Linux custom titlebar caption glyphs
     WinMinimize,
@@ -99,7 +100,7 @@ pub enum HacGlyph {
 
 impl HacGlyph {
     /// Complete slice of every glyph variant (useful for exhaustive tests and icon catalogs).
-    pub const ALL: [HacGlyph; 67] = [
+    pub const ALL: [HacGlyph; 68] = [
         Self::Dashboard,
         Self::Proxies,
         Self::Profiles,
@@ -162,6 +163,7 @@ impl HacGlyph {
         Self::Export,
         Self::Deduplicate,
         Self::Tailscale,
+        Self::Mcp,
         Self::Logout,
         Self::WinMinimize,
         Self::WinMaximize,
@@ -242,6 +244,7 @@ impl HacGlyph {
             Self::Export => &IC_EXPORT,
             Self::Deduplicate => &IC_DEDUPLICATE,
             Self::Tailscale => &IC_TAILSCALE,
+            Self::Mcp => &IC_MCP,
             Self::Logout => &IC_LOGOUT,
             Self::WinMinimize => &IC_WIN_MINIMIZE,
             Self::WinMaximize => &IC_WIN_MAXIMIZE,
@@ -776,6 +779,12 @@ def_icon!(
     IC_TAILSCALE,
     "hac-tailscale",
     r#"<circle cx="6.2" cy="6.2" r="2.0" fill="currentColor" fill-opacity="0.28"/><circle cx="12" cy="6.2" r="2.0" fill="currentColor" fill-opacity="0.28"/><circle cx="17.8" cy="6.2" r="2.0" fill="currentColor" fill-opacity="0.28"/><circle cx="6.2" cy="12" r="2.1" fill="currentColor"/><circle cx="12" cy="12" r="2.1" fill="currentColor"/><circle cx="17.8" cy="12" r="2.1" fill="currentColor"/><circle cx="6.2" cy="17.8" r="2.0" fill="currentColor" fill-opacity="0.28"/><circle cx="12" cy="17.8" r="2.1" fill="currentColor"/><circle cx="17.8" cy="17.8" r="2.0" fill="currentColor" fill-opacity="0.28"/>"#
+);
+
+def_icon!(
+    IC_MCP,
+    "hac-mcp",
+    r#"<path d="M4.2 12.3L11.8 4.7A2.55 2.55 0 0 1 15.4 8.3L7.8 15.9" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.4 8.3A2.55 2.55 0 0 1 19 11.9L13.5 17.4Q12.8 18.1 13.5 18.8L14.8 20.1" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
 
 def_icon!(

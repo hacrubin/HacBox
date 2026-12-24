@@ -768,6 +768,7 @@ pub fn view_proxies(
     });
 
     col()
+        .key("page-proxies")
         .w_full()
         .h_full()
         .min_h(0.0)

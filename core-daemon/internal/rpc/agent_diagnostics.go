@@ -42,9 +42,9 @@ func (s *Server) agentStatus(snap model.StateSnapshot, scope string) map[string]
 
 func (s *Server) agentDiagnostics(method string, raw json.RawMessage) (any, error) {
 	var p struct {
-		Domain, Outbound, Peer, Keyword string
-		Limit, Offset                   int
-		FailuresOnly                    bool
+		Domain, Server, Outbound, Peer, Keyword string
+		Limit, Offset                           int
+		FailuresOnly                            bool
 	}
 	if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
 		return nil, agent.ErrInvalid
@@ -63,7 +63,7 @@ func (s *Server) agentDiagnostics(method string, raw json.RawMessage) (any, erro
 	defer cancel()
 	switch method {
 	case "agent/diag/dns":
-		return agentmcp.DNSLookup(ctx, inst, p.Domain)
+		return agentmcp.DNSLookupServer(ctx, inst, p.Domain, p.Server, nil)
 	case "agent/diag/udp":
 		if p.Outbound == "" {
 			p.Outbound = s.engine.PrimaryTag()

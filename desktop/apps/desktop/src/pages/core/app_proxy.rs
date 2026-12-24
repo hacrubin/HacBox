@@ -2049,13 +2049,24 @@ pub fn view_app_proxy(
         .child(control_card)
         .child(body_stack);
 
-    prism_sticky_page_for(
-        Some(header),
-        None,
-        "app-proxy-page-scroll",
-        scroll_body,
-        cx.renderer_kind().is_gpu(),
-    )
+    let (page_key, scroll_key) = if win_bridge {
+        ("page-win-bridge", "win-bridge-page-scroll")
+    } else {
+        ("page-app-proxy", "app-proxy-page-scroll")
+    };
+
+    col()
+        .key(page_key)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(prism_sticky_page_for(
+            Some(header),
+            None,
+            scroll_key,
+            scroll_body,
+            cx.renderer_kind().is_gpu(),
+        ))
 }
 
 #[cfg(test)]
@@ -2255,5 +2266,17 @@ mod tests {
             .to_png()
             .expect("PNG encode");
         assert!(running_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(rt.find("page-win-bridge").is_some());
+        assert!(rt.find("win-bridge-page-scroll").is_some());
+        assert!(rt.find("page-app-proxy").is_none());
+
+        // Switching scope to TUN Per-App Proxy must expose distinct page & scroll keys.
+        rt.update(|st, _| {
+            st.page = NavPage::AppProxy;
+            st.app_proxy_scope = "tun".to_string();
+        });
+        rt.frame(0.50);
+        assert!(rt.find("page-app-proxy").is_some());
+        assert!(rt.find("app-proxy-page-scroll").is_some());
     }
 }

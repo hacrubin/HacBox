@@ -65,8 +65,12 @@ class SettingsRepository(private val context: Context) {
         val ALLOW_LAN = booleanPreferencesKey("allow_lan")
         val STRICT_ROUTE = booleanPreferencesKey("strict_route")
         val IPV6_MODE = stringPreferencesKey("ipv6_mode")
+        val TUN_IPV6_ENABLED = booleanPreferencesKey("tun_ipv6_enabled")
         val TUN_MTU = intPreferencesKey("tun_mtu")
         val TUN_STACK = stringPreferencesKey("tun_stack")
+        val TUN_INET4_ADDRESS = stringPreferencesKey("tun_inet4_address")
+        val TUN_INET6_ADDRESS = stringPreferencesKey("tun_inet6_address")
+        val ALLOW_BYPASS_VPN = booleanPreferencesKey("allow_bypass_vpn")
         val SNIFF_ENABLED = booleanPreferencesKey("sniff_enabled")
         val RESOLVE_DESTINATION = booleanPreferencesKey("resolve_destination")
         val REMOTE_DNS = stringPreferencesKey("remote_dns")
@@ -78,6 +82,7 @@ class SettingsRepository(private val context: Context) {
         val ENABLE_DNS_ROUTING = booleanPreferencesKey("enable_dns_routing")
         val ENABLE_FAKE_DNS = booleanPreferencesKey("enable_fake_dns")
         val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
+        val BYPASS_LAN_CIDRS = stringPreferencesKey("bypass_lan_cidrs")
         val BYPASS_LAN_IN_CORE = booleanPreferencesKey("bypass_lan_in_core")
         val RULE_SET_SOURCE = stringPreferencesKey("rule_set_source")
         val PER_APP_ENABLED = booleanPreferencesKey("per_app_enabled")
@@ -118,6 +123,8 @@ class SettingsRepository(private val context: Context) {
         val SYNC_ENCRYPTION_PASSWORD = stringPreferencesKey("sync_encryption_password")
         val SYNC_LAST_AT_MS = longPreferencesKey("sync_last_at_ms")
         val SYNC_LAST_DEVICE = stringPreferencesKey("sync_last_device")
+        val LAST_APPLIED_SYNC_TX_ID = stringPreferencesKey("last_applied_sync_tx_id")
+        val SYNC_MODULES = stringSetPreferencesKey("sync_modules")
         val WEBDAV_URL = stringPreferencesKey("webdav_url")
         val WEBDAV_USERNAME = stringPreferencesKey("webdav_username")
         val WEBDAV_PASSWORD = stringPreferencesKey("webdav_password")
@@ -197,11 +204,19 @@ class SettingsRepository(private val context: Context) {
             ipv6Mode = prefs[Keys.IPV6_MODE]
                 ?.let { runCatching { Ipv6Mode.valueOf(it) }.getOrNull() }
                 ?: Ipv6Mode.ENABLE,
+            tunIpv6Enabled = prefs[Keys.TUN_IPV6_ENABLED] ?: true,
             tunMtu = prefs[Keys.TUN_MTU] ?: 9000,
             tunStack = prefs[Keys.TUN_STACK] ?: "gvisor",
+            tunInet4Address = prefs[Keys.TUN_INET4_ADDRESS]?.trim()?.takeIf { it.isNotEmpty() }
+                ?: com.hacrubin.hacbox.data.model.TunNetworkUtils.DEFAULT_TUN_INET4,
+            tunInet6Address = prefs[Keys.TUN_INET6_ADDRESS]?.trim()?.takeIf { it.isNotEmpty() }
+                ?: com.hacrubin.hacbox.data.model.TunNetworkUtils.DEFAULT_TUN_INET6,
+            allowBypassVpn = prefs[Keys.ALLOW_BYPASS_VPN] ?: false,
             sniffEnabled = prefs[Keys.SNIFF_ENABLED] ?: true,
             resolveDestination = prefs[Keys.RESOLVE_DESTINATION] ?: false,
             bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
+            bypassLanCidrs = prefs[Keys.BYPASS_LAN_CIDRS]
+                ?: com.hacrubin.hacbox.data.model.TunNetworkUtils.DEFAULT_BYPASS_LAN_CIDRS,
             bypassLanInCore = prefs[Keys.BYPASS_LAN_IN_CORE] ?: true,
             ruleSetSource = prefs[Keys.RULE_SET_SOURCE]
                 ?.let { runCatching { RuleSetSource.valueOf(it) }.getOrNull() }
@@ -308,6 +323,11 @@ class SettingsRepository(private val context: Context) {
             syncEncryptionPassword = prefs[Keys.SYNC_ENCRYPTION_PASSWORD] ?: "",
             syncLastAtMs = prefs[Keys.SYNC_LAST_AT_MS] ?: 0L,
             syncLastDevice = prefs[Keys.SYNC_LAST_DEVICE] ?: "",
+            lastAppliedSyncTxId = prefs[Keys.LAST_APPLIED_SYNC_TX_ID] ?: "",
+            syncModules = prefs[Keys.SYNC_MODULES]
+                ?.filterTo(LinkedHashSet()) { it in AppSettings.DEFAULT_SYNC_MODULES }
+                ?.takeIf { it.isNotEmpty() }
+                ?: AppSettings.DEFAULT_SYNC_MODULES,
             webdavUrl = prefs[Keys.WEBDAV_URL]?.trim().orEmpty(),
             webdavUsername = prefs[Keys.WEBDAV_USERNAME] ?: "",
             webdavPassword = prefs[Keys.WEBDAV_PASSWORD] ?: "",
@@ -318,7 +338,25 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun update(transform: (AppSettings) -> AppSettings): Unit = updateMutex.withLock {
         val previous = current()
-        val updated = transform(previous)
+        writeSettingsLocked(previous, transform(previous))
+    }
+
+    /**
+     * P1-04: Runs a coordinated transaction while holding DataStore's `updateMutex` so no UI or
+     * MCP caller can mutate active group/profile/settings between pre-commit validation and
+     * final DataStore publication.
+     */
+    suspend fun <T> withWriteLock(
+        block: suspend (liveCurrent: AppSettings, commitLocked: suspend (AppSettings) -> Unit) -> T,
+    ): T = updateMutex.withLock {
+        var live = current()
+        block(live) { updated ->
+            writeSettingsLocked(live, updated)
+            live = updated
+        }
+    }
+
+    private suspend fun writeSettingsLocked(previous: AppSettings, updated: AppSettings) {
         val controller = updated.externalController
         val authKeyChanged = updated.tailscale.authKey.trim() != previous.tailscale.authKey.trim()
         if (updated.remoteMcp != previous.remoteMcp || updated.remoteMcp.enabled) {
@@ -344,7 +382,7 @@ class SettingsRepository(private val context: Context) {
                     tailscale = previous.tailscale.copy(authKey = updated.tailscale.authKey.trim()),
                 ) == updated
             ) {
-                return@withLock
+                return
             }
         }
         context.hacBoxDataStore.edit { prefs ->
@@ -367,11 +405,20 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.ALLOW_LAN] = updated.allowLan
             prefs[Keys.STRICT_ROUTE] = updated.strictRoute
             prefs[Keys.IPV6_MODE] = updated.ipv6Mode.name
+            prefs[Keys.TUN_IPV6_ENABLED] = updated.tunIpv6Enabled
             prefs[Keys.TUN_MTU] = updated.tunMtu
             prefs[Keys.TUN_STACK] = updated.tunStack
+            prefs[Keys.TUN_INET4_ADDRESS] = updated.tunInet4Address.trim().ifEmpty {
+                com.hacrubin.hacbox.data.model.TunNetworkUtils.DEFAULT_TUN_INET4
+            }
+            prefs[Keys.TUN_INET6_ADDRESS] = updated.tunInet6Address.trim().ifEmpty {
+                com.hacrubin.hacbox.data.model.TunNetworkUtils.DEFAULT_TUN_INET6
+            }
+            prefs[Keys.ALLOW_BYPASS_VPN] = updated.allowBypassVpn
             prefs[Keys.SNIFF_ENABLED] = updated.sniffEnabled
             prefs[Keys.RESOLVE_DESTINATION] = updated.resolveDestination
             prefs[Keys.BYPASS_LAN] = updated.bypassLan
+            prefs[Keys.BYPASS_LAN_CIDRS] = updated.bypassLanCidrs.trim()
             prefs[Keys.BYPASS_LAN_IN_CORE] = updated.bypassLanInCore
             prefs[Keys.RULE_SET_SOURCE] = updated.ruleSetSource.name
             prefs[Keys.REMOTE_DNS] = updated.remoteDns
@@ -428,6 +475,11 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.SYNC_ENCRYPTION_PASSWORD] = updated.syncEncryptionPassword
             prefs[Keys.SYNC_LAST_AT_MS] = updated.syncLastAtMs
             prefs[Keys.SYNC_LAST_DEVICE] = updated.syncLastDevice
+            prefs[Keys.LAST_APPLIED_SYNC_TX_ID] = updated.lastAppliedSyncTxId
+            prefs[Keys.SYNC_MODULES] = updated.syncModules
+                .filterTo(LinkedHashSet()) { it in AppSettings.DEFAULT_SYNC_MODULES }
+                .takeIf { it.isNotEmpty() }
+                ?: AppSettings.DEFAULT_SYNC_MODULES
             prefs[Keys.WEBDAV_URL] = updated.webdavUrl.trim()
             prefs[Keys.WEBDAV_USERNAME] = updated.webdavUsername
             prefs[Keys.WEBDAV_PASSWORD] = updated.webdavPassword

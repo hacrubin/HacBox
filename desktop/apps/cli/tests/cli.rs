@@ -155,8 +155,11 @@ fn offline_schema_and_argument_errors() {
         &["subscription", "add", "example"],
         &["subscription", "import-text", "example"],
         &["routing", "profile-select", "  "],
+        &["ruleset", "list", "extra"],
         &["ruleset", "update"],
         &["ruleset", "update-all", "extra"],
+        &["rule", "move", "7"],
+        &["rule", "move", "7", "-1"],
         &["settings", "set", "mixedPort=true"],
         &["settings", "set", "mixedPort=1", "mixedPort=2"],
         &[
@@ -420,11 +423,11 @@ fn cli_and_mcp_route_profile_and_admin_commands_through_typed_methods() {
             json!({"limit":5,"failuresOnly":true}),
         ),
         (
-            "diag dns example.org",
+            "diag dns example.org --server direct",
             "hacbox_diagnostics",
             "dns-lookup",
             "agent/diag/dns",
-            json!({"domain":"example.org"}),
+            json!({"domain":"example.org","server":"direct"}),
         ),
         (
             "diag udp --outbound proxy",
@@ -497,11 +500,25 @@ fn cli_and_mcp_route_profile_and_admin_commands_through_typed_methods() {
             json!({"profile":"office"}),
         ),
         (
+            "ruleset list",
+            "hacbox_routing",
+            "ruleset-list",
+            "agent/ruleset/list",
+            json!({}),
+        ),
+        (
             "ruleset update geoip",
             "hacbox_routing",
             "ruleset-update",
             "agent/ruleset/update",
             json!({"tag":"geoip"}),
+        ),
+        (
+            "rule move 7 0",
+            "hacbox_routing",
+            "move",
+            "agent/routing/ruleMove",
+            json!({"id":"7","position":0}),
         ),
         (
             "ruleset update-all",
@@ -528,6 +545,7 @@ fn cli_and_mcp_route_profile_and_admin_commands_through_typed_methods() {
         if !matches!(
             *action,
             "group-list"
+                | "ruleset-list"
                 | "recent-connections"
                 | "dns-lookup"
                 | "udp-test"
@@ -640,12 +658,14 @@ fn every_remote_verb_parses_before_discovery() {
         "policy test office",
         "route explain --host example.org --port 443 --proto tcp --process demo",
         "routing profile-select default",
+        "ruleset list",
         "ruleset update geoip",
         "ruleset update-all",
         "rule list --profile default",
         "rule add --match-type domain-suffix --value example.org --outbound direct --name demo",
         "rule remove 7",
         "rule toggle 7 off",
+        "rule move 7 0",
         "app-proxy list",
         "app-proxy installed demo",
         "app-proxy mode-set tun",
@@ -656,7 +676,7 @@ fn every_remote_verb_parses_before_discovery() {
         "diag logs --level warn --limit 5",
         "diag connections",
         "diag recent",
-        "diag dns example.org",
+        "diag dns example.org --server direct",
         "diag udp",
         "diag close-conn all",
         "diag egress",

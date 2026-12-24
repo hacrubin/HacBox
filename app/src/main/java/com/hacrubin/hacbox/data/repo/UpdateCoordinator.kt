@@ -173,6 +173,9 @@ class UpdateCoordinator internal constructor(
      */
     fun readyFileFor(download: UpdateDownloadState): File? {
         if (download.phase != DownloadPhase.READY) return null
+        if (!(download.testDownload && BuildConfig.DEBUG) && download.asset?.sha256.isNullOrBlank()) {
+            return null
+        }
         val name = download.readyFileName.trim()
         if (name.isEmpty() || !isSafeSingleFileName(name)) return null
         return File(dir, name).takeIf { it.isFile }
@@ -343,7 +346,7 @@ class UpdateCoordinator internal constructor(
                             versionCode = BuildConfig.VERSION_CODE,
                         )
                         if (!activeCheckSilent.get() && hasNewUpdate && updateResult.app?.apk?.sha256?.isBlank() == true) {
-                            _error.value = "此版本未提供 SHA-256，安装前仍会检查应用签名"
+                            _error.value = "此版本缺少 SHA-256 校验信息，请前往官方发布页手动下载"
                         } else {
                             _error.value = null
                         }
@@ -426,6 +429,9 @@ class UpdateCoordinator internal constructor(
         asset: ApkAssetInfo,
         testDownload: Boolean = false,
     ) {
+        check((testDownload && BuildConfig.DEBUG) || asset.sha256.isNotBlank()) {
+            "此版本缺少 SHA-256 校验信息，请前往官方发布页手动下载"
+        }
         synchronized(lock) {
             if (_checking.value) {
                 if (activeCheckSilent.get()) {
@@ -498,9 +504,14 @@ class UpdateCoordinator internal constructor(
     }
 
     suspend fun transfer(proxyPort: Int?) {
+        if (state.value.download.phase == DownloadPhase.READY) {
+            return
+        }
         val asset = state.value.download.asset ?: error("没有可下载的更新包")
         check(asset.downloadUrl.isNotBlank()) { "缺少安装包下载地址，请重新检查更新" }
-        check(state.value.download.phase != DownloadPhase.READY) { "更新包已下载完成" }
+        check((state.value.download.testDownload && BuildConfig.DEBUG) || asset.sha256.isNotBlank()) {
+            "此版本缺少 SHA-256 校验信息，请前往官方发布页手动下载"
+        }
 
         change {
             it.copy(
@@ -563,8 +574,11 @@ class UpdateCoordinator internal constructor(
                 sha256 = asset.sha256.ifBlank { computedSha },
             )
             val targetReadyFile = File(dir, targetFileName)
-            cleanupStaleApkFiles()
+            if (targetReadyFile.exists()) {
+                targetReadyFile.delete()
+            }
             check(partialFile.renameTo(targetReadyFile)) { "无法保存下载的更新包" }
+            cleanupStaleApkFiles(keepFileName = targetFileName)
             change {
                 it.copy(
                     download = it.download.copy(

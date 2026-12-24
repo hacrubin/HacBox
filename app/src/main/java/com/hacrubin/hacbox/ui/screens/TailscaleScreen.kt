@@ -146,6 +146,8 @@ fun TailscaleScreen(
     val errColor = if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFD93025)
 
     var saving by remember { mutableStateOf(false) }
+    var retryingLogin by remember { mutableStateOf(false) }
+    var autoOpenBrowserWhenReady by remember { mutableStateOf(false) }
     var exitMenuOpen by remember { mutableStateOf(false) }
     var detourMenuOpen by remember { mutableStateOf(false) }
     var signOutConfirmOpen by remember { mutableStateOf(false) }
@@ -186,11 +188,21 @@ fun TailscaleScreen(
         }
     }
 
+    LaunchedEffect(autoOpenBrowserWhenReady, tsStatus.authUrl, tsStatus.backendState) {
+        if (autoOpenBrowserWhenReady && tsStatus.authUrl.isNotBlank()) {
+            autoOpenBrowserWhenReady = false
+            openExternalUrl(tsStatus.authUrl)
+        } else if (autoOpenBrowserWhenReady && tsStatus.backendState == "Running") {
+            autoOpenBrowserWhenReady = false
+        }
+    }
+
     fun updateConfig(
         transform: (TailscaleConfig) -> TailscaleConfig,
         reloadIfRunning: Boolean,
         notifySaved: Boolean = false,
         onSuccess: (() -> Unit)? = null,
+        onFailure: (() -> Unit)? = null,
     ) {
         if (saving) return
         scope.launch {
@@ -200,6 +212,7 @@ fun TailscaleScreen(
                     if (notifySaved) onShowMessage(strings.tailscaleSettingsSaved)
                     onSuccess?.invoke()
                 }.onFailure { err ->
+                    onFailure?.invoke()
                     onShowMessage(err.message ?: strings.tailscaleFailed)
                 }
             } finally {
@@ -253,7 +266,7 @@ fun TailscaleScreen(
         "needsApproval" -> strings.tailscaleNeedsApproval
         "failed" -> strings.tailscaleFailed
         else -> if (peers.isNotEmpty()) {
-            "${strings.tailscaleConnected} · ${strings.tailscaleOnlineSection(onlinePeers.size)}"
+            "${strings.tailscaleConnected}  ${strings.tailscaleOnlineSection(onlinePeers.size)}"
         } else {
             strings.tailscaleConnected
         }
@@ -361,56 +374,236 @@ fun TailscaleScreen(
                             )
                         }
 
-                        if (phase == "needsLogin" && tsStatus.authUrl.isNotBlank()) {
+                        if (phase == "needsLogin") {
                             PrismHairlineDivider(startIndent = 18.dp, endIndent = 18.dp)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = primary,
+                            if (tsStatus.authUrl.isNotBlank()) {
+                                Row(
                                     modifier = Modifier
-                                        .weight(1f)
-                                        .height(40.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .prismPressable { openExternalUrl(tsStatus.authUrl) },
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = strings.tailscaleOpenBrowserLogin,
-                                            style = MaterialTheme.typography.labelLarge.copy(
-                                                fontSize = 13.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                            ),
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = primary,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .prismPressable { openExternalUrl(tsStatus.authUrl) },
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = strings.tailscaleOpenBrowserLogin,
+                                                style = MaterialTheme.typography.labelLarge.copy(
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = surfaces.block,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .prismPressable { copyToClipboard(tsStatus.authUrl) },
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = strings.tailscaleCopyLoginLink,
+                                                style = MaterialTheme.typography.labelLarge.copy(
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = surfaces.block,
+                            } else {
+                                Column(
                                     modifier = Modifier
-                                        .weight(1f)
-                                        .height(40.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .prismPressable { copyToClipboard(tsStatus.authUrl) },
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = strings.tailscaleCopyLoginLink,
-                                            style = MaterialTheme.typography.labelLarge.copy(
-                                                fontSize = 13.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                    val hintText = when {
+                                        tsCfg.authKey.isNotBlank() -> strings.tailscaleAuthKeyWaitingHint
+                                        !isProxyDetour -> strings.tailscaleDirectDetourHint
+                                        else -> strings.tailscaleFetchingAuthUrlHint
+                                    }
+                                    Text(
+                                        text = hintText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        if (tsCfg.authKey.isNotBlank()) {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = primary,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(40.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .prismPressable(enabled = !saving) {
+                                                        autoOpenBrowserWhenReady = true
+                                                        updateConfig(
+                                                            transform = { it.copy(authKey = "") },
+                                                            reloadIfRunning = true,
+                                                            onFailure = { autoOpenBrowserWhenReady = false },
+                                                        )
+                                                    },
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        if (saving) {
+                                                            CircularProgressIndicator(
+                                                                modifier = Modifier.size(14.dp),
+                                                                strokeWidth = 1.8.dp,
+                                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = strings.tailscaleUseBrowserLogin,
+                                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                                fontSize = 13.5.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                            ),
+                                                            color = MaterialTheme.colorScheme.onPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = primary,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(40.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .prismPressable(enabled = !saving) {
+                                                        autoOpenBrowserWhenReady = true
+                                                        scope.launch {
+                                                            saving = true
+                                                            retryingLogin = true
+                                                            try {
+                                                                val out = onLogout()
+                                                                if (out.isFailure) {
+                                                                    val reload = onSaveTailscaleConfig({ it }, true)
+                                                                    if (reload.isFailure) {
+                                                                        onShowMessage(
+                                                                            reload.exceptionOrNull()?.message
+                                                                                ?: out.exceptionOrNull()?.message
+                                                                                ?: strings.tailscaleFailed,
+                                                                        )
+                                                                    }
+                                                                }
+                                                                onRefreshStatus()
+                                                                for (attempt in 0 until 10) {
+                                                                    delay(300L)
+                                                                    onRefreshStatus()
+                                                                    val latest = tailscaleStatusFlow.value
+                                                                    if (latest.authUrl.isNotBlank() ||
+                                                                        latest.backendState == "Running"
+                                                                    ) {
+                                                                        break
+                                                                    }
+                                                                }
+                                                                val latest = tailscaleStatusFlow.value
+                                                                if (latest.authUrl.isBlank() &&
+                                                                    latest.backendState == "NeedsLogin"
+                                                                ) {
+                                                                    val errMsg = latest.error.takeIf { it.isNotBlank() }
+                                                                        ?: if (!isProxyDetour) {
+                                                                            strings.tailscaleDirectDetourHint
+                                                                        } else {
+                                                                            strings.tailscaleFetchingAuthUrlHint
+                                                                        }
+                                                                    onShowMessage(errMsg)
+                                                                }
+                                                            } finally {
+                                                                if (tailscaleStatusFlow.value.authUrl.isBlank()) {
+                                                                    autoOpenBrowserWhenReady = false
+                                                                }
+                                                                retryingLogin = false
+                                                                saving = false
+                                                            }
+                                                        }
+                                                    },
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        if (retryingLogin) {
+                                                            CircularProgressIndicator(
+                                                                modifier = Modifier.size(14.dp),
+                                                                strokeWidth = 1.8.dp,
+                                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = strings.tailscaleRetryLogin,
+                                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                                fontSize = 13.5.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                            ),
+                                                            color = MaterialTheme.colorScheme.onPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (!isProxyDetour) {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = surfaces.block,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(40.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .prismPressable(enabled = !saving) {
+                                                        updateConfig(
+                                                            transform = { it.copy(detourMode = "PROXY") },
+                                                            reloadIfRunning = true,
+                                                        )
+                                                    },
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text(
+                                                        text = strings.tailscaleSwitchToProxyDetour,
+                                                        style = MaterialTheme.typography.labelLarge.copy(
+                                                            fontSize = 13.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        ),
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -732,12 +925,18 @@ fun TailscaleScreen(
                     }
                 }
 
-                // 6. Sign Out (only when logged in and active)
-                if (tsCfg.enabled && coreRunning && tsStatus.endpointActive && tsStatus.backendState == "Running") {
+                // 6. Sign Out / Reset Login (when connected, pending approval, or stuck in NeedsLogin)
+                if (tsCfg.enabled && coreRunning && tsStatus.endpointActive &&
+                    (tsStatus.backendState == "Running" || tsStatus.backendState == "NeedsMachineAuth" || phase == "needsLogin")
+                ) {
                     item(key = "ts_signout") {
                         PrismGroupedCard {
                             PrismSettingRow(
-                                title = strings.tailscaleSignOutBtn,
+                                title = if (tsStatus.backendState == "Running") {
+                                    strings.tailscaleSignOutBtn
+                                } else {
+                                    strings.tailscaleResetLoginBtn
+                                },
                                 glyph = HacGlyph.Logout,
                                 showChevron = false,
                                 onClick = { signOutConfirmOpen = true },
@@ -984,17 +1183,25 @@ fun TailscaleScreen(
     if (signOutConfirmOpen) {
         PrismConfirmDialog(
             title = strings.tailscaleSignOutTitle,
-            confirmText = strings.tailscaleSignOutBtn,
+            confirmText = if (tsStatus.backendState == "Running") strings.tailscaleSignOutBtn else strings.tailscaleResetLoginBtn,
             cancelText = strings.cancel,
             hint = strings.tailscaleSignOutHint,
             onDismiss = { signOutConfirmOpen = false },
             onConfirm = {
                 signOutConfirmOpen = false
                 scope.launch {
-                    onLogout().fold(
-                        onSuccess = { onShowMessage(strings.tailscaleSignOutDone) },
-                        onFailure = { err -> onShowMessage(err.message ?: strings.tailscaleFailed) },
-                    )
+                    val hadKey = latestTsCfg.authKey.isNotBlank()
+                    val res = onLogout()
+                    if (res.isSuccess) {
+                        onShowMessage(strings.tailscaleSignOutDone)
+                    } else if (hadKey) {
+                        onSaveTailscaleConfig({ it.copy(authKey = "") }, true).fold(
+                            onSuccess = { onShowMessage(strings.tailscaleSignOutDone) },
+                            onFailure = { err -> onShowMessage(err.message ?: strings.tailscaleFailed) },
+                        )
+                    } else {
+                        onShowMessage(res.exceptionOrNull()?.message ?: strings.tailscaleFailed)
+                    }
                 }
             },
         )

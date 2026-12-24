@@ -30,12 +30,13 @@ func TopologyProfiles(profiles []model.ProxyProfile) []topology.ProfileInput {
 			proto = string(p.Config.Protocol)
 		}
 		out[i] = topology.ProfileInput{
-			ID:         p.ID,
-			GroupID:    p.GroupID,
-			Name:       p.Name,
-			Protocol:   proto,
-			Config:     p.Config.TopologyConfig(),
-			OrderIndex: p.OrderIndex,
+			ID:              p.ID,
+			GroupID:         p.GroupID,
+			OwnedPolicyOnly: p.OwnedPolicyOnly,
+			Name:            p.Name,
+			Protocol:        proto,
+			Config:          p.Config.TopologyConfig(),
+			OrderIndex:      p.OrderIndex,
 		}
 	}
 	return out

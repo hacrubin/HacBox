@@ -1,5 +1,6 @@
 package com.hacrubin.hacbox.data.repo
 
+import com.hacrubin.hacbox.data.db.CustomRuleSetEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.DashboardStyle
@@ -306,5 +307,85 @@ class RuleSetManagerTest {
         assertEquals("SG", inferCountryCodeFromNodeName("SG-Azure-01"))
         assertEquals("GB", inferCountryCodeFromNodeName("London UK"))
         assertEquals("", inferCountryCodeFromNodeName("Custom Node 01"))
+    }
+
+    @Test
+    fun localPublishFailureAfterMoveRollsBackAllTags() = withRuleDir { dir ->
+        val bundled = RuleSetManager.ALL_BUNDLED_TAGS.first()
+        dir.resolve("$bundled.srs").writeText("bundled-old")
+        dir.resolve("custom.srs").writeText("custom-old")
+        fun staged(tag: String, format: String) = RuleSetManager.StagedRuleSet(
+            CustomRuleSetEntity(tag = tag, sourceType = "REMOTE_URL", format = format, url = "https://example.test/new"),
+            dir.resolve("$tag.new.tmp").apply { writeText("new") }, format,
+        )
+        val staged = linkedMapOf(bundled to staged(bundled, "binary"), "custom" to staged("custom", "source"))
+        val failure = runCatching {
+            RuleSetManager.beginBatchPublishInDir(
+                dir, staged, emptyList(), emptyList(), emptyList(), emptyList(), localTags = staged.keys,
+                beforeTagPublish = { tag ->
+                    // Force the source stamp rename to fail AFTER the JSON has replaced the SRS.
+                    if (tag == "custom") check(dir.resolve("custom.src").mkdir())
+                },
+            )
+        }
+        assertTrue(failure.isFailure)
+        assertEquals("bundled-old", dir.resolve("$bundled.srs").readText())
+        assertEquals("custom-old", dir.resolve("custom.srs").readText())
+        assertEquals(setOf("$bundled.srs", "custom.srs"), dir.list()!!.toSet())
+    }
+
+    @Test
+    fun localPublishRecoveryUsesRoomMarkerAndPreservesPinnedRuntime() = withRuleDir { dir ->
+        val tag = "custom"
+        val original = dir.resolve("$tag.srs").apply { writeText("old-binary") }
+        dir.resolve("$tag.src").writeText("old-source")
+        val pinned = java.io.File(RuleSetManager.pinRuntimeFiles(dir, mapOf(tag to original.path), null).getValue(tag))
+        val entry = CustomRuleSetEntity(tag = tag, sourceType = "REMOTE_URL", format = "source", url = "https://example.test/new")
+        fun publish() {
+            val temp = dir.resolve("new.tmp").apply { writeText("new-json") }
+            RuleSetManager.beginBatchPublishInDir(
+                dir, mapOf(tag to RuleSetManager.StagedRuleSet(entry, temp, "source")),
+                emptyList(), emptyList(), emptyList(), emptyList(), txId = "local", localTags = setOf(tag),
+            )
+        }
+        publish()
+        assertFalse(original.exists())
+        assertTrue(RuleSetManager.recoverPendingJournalInDir(dir, emptyList(), "previous"))
+        assertEquals("old-binary", original.readText())
+        assertEquals("old-source", dir.resolve("$tag.src").readText())
+        assertFalse(dir.resolve("$tag.json").exists())
+        publish()
+        assertTrue(RuleSetManager.recoverPendingJournalInDir(dir, listOf(entry), "local"))
+        assertFalse(RuleSetManager.recoverPendingJournalInDir(dir, listOf(entry), "local"))
+        assertEquals(RuleSetManager.LocalSourceStatus.MATCHED, RuleSetManager.inspectLocalSourceInDir(dir, entry))
+        val candidate = RuleSetManager.pinRuntimeFiles(dir, mapOf(tag to dir.resolve("$tag.json").path), pinned.parentFile)
+        assertEquals("old-binary", pinned.readText())
+        assertEquals("new-json", java.io.File(candidate.getValue(tag)).readText())
+        RuleSetManager.releaseRuntimeFiles(pinned.parentFile)
+        assertFalse(pinned.exists())
+    }
+
+    @Test
+    fun recoverPendingJournalCleansOrphanedBackupsOnlyWhenAuthorized() = withRuleDir { dir ->
+        val live = dir.resolve("custom.srs").apply { writeText("live-binary") }
+        val bakSrs = dir.resolve("custom.srs.123.bak").apply { writeText("old-binary") }
+        val bakSrc = dir.resolve("custom.src.123.bak").apply { writeText("old-source") }
+
+        assertFalse(RuleSetManager.recoverPendingJournalInDir(dir, emptyList(), cleanupOrphanedBackups = false))
+        assertTrue(bakSrs.exists() && bakSrc.exists())
+
+        assertFalse(RuleSetManager.recoverPendingJournalInDir(dir, emptyList(), cleanupOrphanedBackups = true))
+        assertFalse(bakSrs.exists())
+        assertFalse(bakSrc.exists())
+        assertEquals("live-binary", live.readText())
+    }
+
+    private fun withRuleDir(test: (java.io.File) -> Unit) {
+        val dir = java.nio.file.Files.createTempDirectory("rule-edit").toFile()
+        try {
+            test(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

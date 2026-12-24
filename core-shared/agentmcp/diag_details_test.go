@@ -76,3 +76,30 @@ func TestConnectionMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveDNSServerAlias(t *testing.T) {
+	valid := map[string]string{
+		"":              "",
+		"auto":          "",
+		"AUTO":          "",
+		"direct":        "dns-direct",
+		"dns-direct":    "dns-direct",
+		"remote":        "dns-remote",
+		"local":         "dns-local",
+		"physical":      "dns-physical",
+		"dns-physical":  "dns-physical",
+		"tailscale":     "dns-tailscale",
+		"dns-tailscale": "dns-tailscale",
+	}
+	for input, want := range valid {
+		got, ok := ResolveDNSServerAlias(input)
+		if !ok || got != want {
+			t.Fatalf("ResolveDNSServerAlias(%q) = (%q, %v), want (%q, true)", input, got, ok, want)
+		}
+	}
+	for _, bad := range []string{"dns-node-0", "dns-fakeip", "https://1.1.1.1/dns-query", "8.8.8.8", "custom"} {
+		if got, ok := ResolveDNSServerAlias(bad); ok {
+			t.Fatalf("unexpectedly accepted DNS server %q -> %q", bad, got)
+		}
+	}
+}

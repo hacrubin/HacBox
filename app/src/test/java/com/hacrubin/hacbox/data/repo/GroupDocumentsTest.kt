@@ -62,16 +62,26 @@ class GroupDocumentsTest {
             actions.menuItems(strings).single().onClick()
             val groupItems = actions.menuItems(strings, group, includePolicies = false)
             assertEquals(
-                listOf(strings.importFileToGroup, strings.exportTxtFile, strings.exportYamlFile),
+                listOf(strings.importFileToGroup, strings.exportMenuTitle),
                 groupItems.map { it.title },
             )
-            groupItems.forEach { it.onClick() }
+            assertEquals(
+                listOf(strings.exportTxtFile, strings.exportYamlFile),
+                groupItems[1].subActions.map { it.title },
+            )
+            groupItems[0].onClick()
+            groupItems[1].subActions.forEach { it.onClick() }
             val policyViewItems = actions.menuItems(strings, group, includePolicies = true, importAsNewGroup = true)
             assertEquals(
-                listOf(strings.importLocalFile, strings.exportTxtFile, strings.exportYamlFile),
+                listOf(strings.importLocalFile, strings.exportMenuTitle),
                 policyViewItems.map { it.title },
             )
-            policyViewItems.forEach { it.onClick() }
+            assertEquals(
+                listOf(strings.exportTxtFile, strings.exportYamlFile),
+                policyViewItems[1].subActions.map { it.title },
+            )
+            policyViewItems[0].onClick()
+            policyViewItems[1].subActions.forEach { it.onClick() }
             assertEquals(listOf(0L, 19L, 0L), opened)
             assertEquals(
                 listOf(
@@ -252,8 +262,8 @@ class GroupDocumentsTest {
             open = { },
             save = { group, _, include -> saved.add(group.yamlPolicyScope(include)) },
         )
-        actions.menuItems(StringsEn, full, includePolicies = false).last().onClick()
-        actions.menuItems(StringsEn, full, includePolicies = true).last().onClick()
+        actions.menuItems(StringsEn, full, includePolicies = false).last().subActions.last().onClick()
+        actions.menuItems(StringsEn, full, includePolicies = true).last().subActions.last().onClick()
         assertEquals(listOf(YamlPolicyScope.NONE, YamlPolicyScope.OWNED), saved)
     }
 

@@ -130,7 +130,7 @@ pub(super) fn view_group(
         prism_switch_row_detached(
             theme,
             "settings-agent-enable",
-            Some(HacGlyph::Code),
+            Some(HacGlyph::Mcp),
             s.agent_enable,
             live_subtitle.as_deref(),
             enabled,

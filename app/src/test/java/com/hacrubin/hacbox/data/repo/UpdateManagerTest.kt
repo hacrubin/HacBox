@@ -77,24 +77,35 @@ class UpdateManagerTest {
     }
 
     @Test
-    fun selectAndroidRelease_prefersStableReleaseWithApkAsset() {
+    fun selectAndroidRelease_prefersHighestStableTrustedSemVerWithApkAsset() {
+        val dl = "https://github.com/hacrubin/HacBox/releases/download"
         val releases = listOf(
             GitHubReleaseDto(
                 tagName = "v0.2.4-beta.1",
                 prerelease = true,
-                assets = listOf(GitHubAssetDto(id = 1, name = "HacBox-v0.2.4-beta.1-arm64-v8a.apk", browserDownloadUrl = "https://example.com/beta.apk")),
+                assets = listOf(GitHubAssetDto(id = 1, name = "HacBox-v0.2.4-beta.1-arm64-v8a.apk", browserDownloadUrl = "$dl/v0.2.4-beta.1/beta.apk")),
             ),
             GitHubReleaseDto(
                 tagName = "v0.2.3",
                 prerelease = false,
-                assets = listOf(GitHubAssetDto(id = 2, name = "HacBox-v0.2.3-arm64-v8a.apk", browserDownloadUrl = "https://example.com/stable.apk")),
+                assets = listOf(GitHubAssetDto(id = 2, name = "HacBox-v0.2.3-arm64-v8a.apk", browserDownloadUrl = "$dl/v0.2.3/stable.apk")),
+            ),
+            GitHubReleaseDto(
+                tagName = "v0.2.10",
+                prerelease = false,
+                assets = listOf(GitHubAssetDto(id = 4, name = "HacBox-v0.2.10-arm64-v8a.apk", browserDownloadUrl = "$dl/v0.2.10/newer.apk")),
+            ),
+            GitHubReleaseDto(
+                tagName = "v0.9.9",
+                prerelease = false,
+                assets = listOf(GitHubAssetDto(id = 5, name = "HacBox-v0.9.9-arm64-v8a.apk", browserDownloadUrl = "https://evil.example/untrusted.apk")),
             ),
         )
-        assertEquals("v0.2.3", UpdateManager.selectAndroidRelease(releases)?.tagName)
+        assertEquals("v0.2.10", UpdateManager.selectAndroidRelease(releases)?.tagName)
         val desktopOnly = listOf(
             GitHubReleaseDto(
                 tagName = "v0.2.4",
-                assets = listOf(GitHubAssetDto(id = 3, name = "HacBox-v0.2.4-win-x64.msi", browserDownloadUrl = "https://example.com/win.msi")),
+                assets = listOf(GitHubAssetDto(id = 3, name = "HacBox-v0.2.4-win-x64.msi", browserDownloadUrl = "$dl/v0.2.4/win.msi")),
             ),
         )
         assertEquals(null, UpdateManager.selectAndroidRelease(desktopOnly))

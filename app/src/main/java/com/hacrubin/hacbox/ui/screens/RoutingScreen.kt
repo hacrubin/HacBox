@@ -1,6 +1,7 @@
 package com.hacrubin.hacbox.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,9 +26,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,11 +41,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.hacrubin.hacbox.data.db.RoutingProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.ui.components.HacGlyph
@@ -87,6 +100,7 @@ fun RoutingScreen(
     onAddRule: (String) -> Unit,
     onEditRule: (RoutingRuleEntity) -> Unit,
     onDeleteRule: (RoutingRuleEntity) -> Unit,
+    onReorderRules: (List<Long>) -> Unit = {},
     onOpenRuleSets: () -> Unit = {},
     onOpenOverrides: () -> Unit = {},
     onUpdateRuleSets: () -> Unit,
@@ -143,6 +157,26 @@ fun RoutingScreen(
     var editingProfile by remember { mutableStateOf<RoutingProfileEntity?>(null) }
     var pendingDeleteProfile by remember { mutableStateOf<RoutingProfileEntity?>(null) }
     var pendingDeleteRule by remember { mutableStateOf<RoutingRuleEntity?>(null) }
+    var reorderMode by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val orderedRules = remember { mutableStateListOf<RoutingRuleEntity>() }
+    var draggedRuleId by remember { mutableStateOf<Long?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var orderDirty by remember { mutableStateOf(false) }
+    val rowHeights = remember { mutableStateMapOf<Long, Float>() }
+
+    LaunchedEffect(rules, reorderMode) {
+        if (draggedRuleId == null) {
+            orderedRules.clear()
+            orderedRules.addAll(rules)
+            orderDirty = false
+        }
+    }
+    LaunchedEffect(rules.size) {
+        if (rules.size < 2 && reorderMode) {
+            reorderMode = false
+        }
+    }
 
     fun displayProfileName(rp: RoutingProfileEntity): String =
         if (rp.id == RoutingProfileEntity.DEFAULT_ID && rp.name.equals("Default", ignoreCase = true)) {
@@ -233,14 +267,27 @@ fun RoutingScreen(
                     }
                 }
             }
-            if (rules.isNotEmpty()) {
+            if (reorderMode && orderedRules.size > 1) {
+                item(key = "reorder_hint") {
+                    Text(
+                        text = strings.routingReorderHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            val displayRules = if (reorderMode) orderedRules else rules
+            if (displayRules.isNotEmpty()) {
                 item {
                     PrismGroupedCard {
-                    rules.forEachIndexed { idx, rule ->
+                    displayRules.forEachIndexed { idx, rule ->
+                        key(rule.id) {
+                        val isDragging = draggedRuleId == rule.id
                         val actionColor = when (rule.outbound.lowercase()) {
-                            "direct" -> if (surfaces.isDark) Color(0xFF38D160) else Color(0xFF1F9D45)
+                            "direct" -> MaterialTheme.colorScheme.onSurfaceVariant
                             "block" -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFD93025)
-                            else -> MaterialTheme.colorScheme.primary
+                            else -> primary
                         }
                         val actionText = when {
                             rule.outbound.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
@@ -263,7 +310,23 @@ fun RoutingScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .prismRowClickable { onEditRule(rule) }
+                                .zIndex(if (isDragging) 1f else 0f)
+                                .graphicsLayer {
+                                    if (isDragging) {
+                                        translationY = dragOffsetY
+                                        alpha = 0.94f
+                                    }
+                                }
+                                .onGloballyPositioned { coords ->
+                                    rowHeights[rule.id] = coords.size.height.toFloat().coerceAtLeast(1f)
+                                }
+                                .then(
+                                    if (!reorderMode) {
+                                        Modifier.prismRowClickable { onEditRule(rule) }
+                                    } else {
+                                        Modifier
+                                    },
+                                )
                                 .padding(horizontal = 18.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -272,30 +335,29 @@ fun RoutingScreen(
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Text(
                                         text = strings.presetRuleDisplayName(rule.name),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Medium,
+                                        color = if (rule.enabled) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false),
                                     )
-                                    Spacer(Modifier.width(8.dp))
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = actionColor.copy(alpha = 0.12f),
-                                    ) {
-                                        Text(
-                                            text = actionText,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = actionColor,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                        )
-                                    }
+                                    Text(
+                                        text = actionText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (rule.enabled) actionColor else actionColor.copy(alpha = 0.55f),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                 }
                                 val summary = buildList {
                                     if (rule.ruleSets.isNotBlank()) add("ruleset: ${rule.ruleSets}")
@@ -320,23 +382,92 @@ fun RoutingScreen(
                             }
 
                             Spacer(Modifier.width(8.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                PrismBarIconButton(onClick = { pendingDeleteRule = rule }) {
+                            if (reorderMode) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .pointerInput(rule.id) {
+                                            detectDragGestures(
+                                                onDragStart = {
+                                                    draggedRuleId = rule.id
+                                                    dragOffsetY = 0f
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                },
+                                                onDragEnd = {
+                                                    draggedRuleId = null
+                                                    dragOffsetY = 0f
+                                                    if (orderDirty) {
+                                                        orderDirty = false
+                                                        onReorderRules(orderedRules.map { it.id })
+                                                    }
+                                                },
+                                                onDragCancel = {
+                                                    draggedRuleId = null
+                                                    dragOffsetY = 0f
+                                                    if (orderDirty) {
+                                                        orderDirty = false
+                                                        orderedRules.clear()
+                                                        orderedRules.addAll(rules)
+                                                    }
+                                                },
+                                                onDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    dragOffsetY += dragAmount.y
+                                                    val curIdx = orderedRules.indexOfFirst { it.id == rule.id }
+                                                    if (curIdx == -1) return@detectDragGestures
+
+                                                    if (dragOffsetY > 0f && curIdx < orderedRules.lastIndex) {
+                                                        val nextId = orderedRules[curIdx + 1].id
+                                                        val step = rowHeights[nextId] ?: 140f
+                                                        if (dragOffsetY > step * 0.55f) {
+                                                            val moved = orderedRules.removeAt(curIdx)
+                                                            orderedRules.add(curIdx + 1, moved)
+                                                            dragOffsetY -= step
+                                                            orderDirty = true
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        }
+                                                    } else if (dragOffsetY < 0f && curIdx > 0) {
+                                                        val prevId = orderedRules[curIdx - 1].id
+                                                        val step = rowHeights[prevId] ?: 140f
+                                                        if (dragOffsetY < -step * 0.55f) {
+                                                            val moved = orderedRules.removeAt(curIdx)
+                                                            orderedRules.add(curIdx - 1, moved)
+                                                            dragOffsetY += step
+                                                            orderDirty = true
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
                                     HacIcon(
-                                        glyph = HacGlyph.Delete,
-                                        size = 18.dp,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                        glyph = HacGlyph.DragHandle,
+                                        size = 19.dp,
+                                        tint = if (isDragging) primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                     )
                                 }
-                                PrismSwitch(
-                                    checked = rule.enabled,
-                                    onCheckedChange = { onToggleRule(rule.id, it) },
-                                )
+                            } else {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    PrismBarIconButton(onClick = { pendingDeleteRule = rule }) {
+                                        HacIcon(
+                                            glyph = HacGlyph.Delete,
+                                            size = 18.dp,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                        )
+                                    }
+                                    PrismSwitch(
+                                        checked = rule.enabled,
+                                        onCheckedChange = { onToggleRule(rule.id, it) },
+                                    )
+                                }
                             }
                         }
 
-                        if (idx < rules.lastIndex) {
+                        if (idx < displayRules.lastIndex) {
                             PrismHairlineDivider()
+                        }
                         }
                     }
                 }
@@ -352,19 +483,29 @@ fun RoutingScreen(
             onBack = onBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
-                PrismTopIconButton(
-                    glyph = HacGlyph.Add,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    onClick = { onAddRule(currentProfile.id) },
-                )
-                Box {
+                if (rules.size > 1) {
                     PrismTopIconButton(
-                        glyph = HacGlyph.More,
-                        contentDescription = null,
-                        highlighted = menuExpanded,
-                        onClick = { menuExpanded = true },
+                        glyph = if (reorderMode) HacGlyph.Check else HacGlyph.Sort,
+                        contentDescription = if (reorderMode) strings.routingReorderDone else strings.routingReorderTitle,
+                        tint = if (reorderMode) primary else MaterialTheme.colorScheme.onSurface,
+                        highlighted = reorderMode,
+                        onClick = { reorderMode = !reorderMode },
                     )
+                }
+                if (!reorderMode) {
+                    PrismTopIconButton(
+                        glyph = HacGlyph.Add,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        onClick = { onAddRule(currentProfile.id) },
+                    )
+                    Box {
+                        PrismTopIconButton(
+                            glyph = HacGlyph.More,
+                            contentDescription = null,
+                            highlighted = menuExpanded,
+                            onClick = { menuExpanded = true },
+                        )
                     if (menuExpanded) {
                         PrismPopoverMenu(
                             expanded = true,
@@ -409,15 +550,16 @@ fun RoutingScreen(
                         )
                     }
                 }
+                }
             },
         )
     }
 
     pendingDeleteRule?.let { target ->
         val targetColor = when (target.outbound.lowercase()) {
-            "direct" -> if (surfaces.isDark) Color(0xFF38D160) else Color(0xFF1F9D45)
+            "direct" -> MaterialTheme.colorScheme.onSurfaceVariant
             "block" -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFD93025)
-            else -> MaterialTheme.colorScheme.primary
+            else -> primary
         }
         val targetActionText = when {
             target.outbound.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
@@ -481,20 +623,14 @@ fun RoutingScreen(
                             modifier = Modifier.weight(1f),
                         )
                         Spacer(Modifier.width(8.dp))
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = targetColor.copy(alpha = 0.13f),
-                        ) {
-                            Text(
-                                text = targetActionText,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = targetColor,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                            )
-                        }
+                        Text(
+                            text = targetActionText,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = targetColor,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                     if (targetSummary.isNotBlank()) {
                         Spacer(Modifier.height(5.dp))

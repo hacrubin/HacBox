@@ -563,6 +563,37 @@ func extractServiceDataDir(binLine string) string {
 	return strings.TrimSpace(rest)
 }
 
+func extractServiceExecutablePath(binLine string) string {
+	s := strings.TrimSpace(binLine)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, `"`) {
+		s = s[1:]
+		if end := strings.IndexByte(s, '"'); end >= 0 {
+			return strings.TrimSpace(s[:end])
+		}
+		return strings.TrimSpace(s)
+	}
+	lower := strings.ToLower(s)
+	searchFrom := 0
+	for {
+		idx := strings.Index(lower[searchFrom:], ".exe")
+		if idx < 0 {
+			break
+		}
+		end := searchFrom + idx + 4
+		if end == len(s) || s[end] == ' ' || s[end] == '\t' {
+			return strings.TrimSpace(s[:end])
+		}
+		searchFrom = end
+	}
+	if end := strings.IndexAny(s, " \t"); end >= 0 {
+		return strings.TrimSpace(s[:end])
+	}
+	return s
+}
+
 func inspectServiceBinding(expectedCoreExe string) (running bool, pointsHere bool, svcDataDir string) {
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
@@ -596,9 +627,10 @@ func inspectServiceBinding(expectedCoreExe string) (running bool, pointsHere boo
 		cfg := (*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0]))
 		if err := windows.QueryServiceConfig(svcHandle, cfg, needed, &needed); err == nil && cfg.BinaryPathName != nil {
 			rawLine := windows.UTF16PtrToString(cfg.BinaryPathName)
-			binLine := strings.ToLower(rawLine)
-			target := strings.ToLower(filepath.Clean(expectedCoreExe))
-			pointsHere = strings.Contains(binLine, target)
+			svcExe := extractServiceExecutablePath(rawLine)
+			if svcExe != "" {
+				pointsHere = strings.EqualFold(filepath.Clean(svcExe), filepath.Clean(expectedCoreExe))
+			}
 			svcDataDir = extractServiceDataDir(rawLine)
 		}
 	}

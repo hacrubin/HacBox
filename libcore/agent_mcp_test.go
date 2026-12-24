@@ -6,12 +6,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/agentmcp"
+	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
 	tun "github.com/sagernet/sing-tun"
 	N "github.com/sagernet/sing/common/network"
@@ -123,6 +125,8 @@ func TestMobileRemoteMcpLifecycle(t *testing.T) {
 		{"routing", `{"action":"explain","host":"probe.test"}`, "direct"},
 		{"diagnostics", `{"action":"dns-lookup","domain":"probe.test"}`, "dns-direct"},
 		{"diagnostics", `{"action":"dns-lookup","domain":"remote.test"}`, "dns-remote"},
+		{"diagnostics", `{"action":"dns-lookup","domain":"remote.test","server":"remote"}`, "dns-remote"},
+		{"diagnostics", `{"action":"dns-lookup","domain":"probe.test","server":"invalid-server"}`, "invalid_parameters"},
 		{"proxy_control", `{"action":"stop"}`, "permission_denied"},
 		{"proxy_control", `{"action":"mode-set","mode":"RULE","dryRun":true}`, "success"},
 	} {
@@ -215,5 +219,85 @@ func TestMobileTrackedFlowAttachClose(t *testing.T) {
 		if tracker.Count() != 0 {
 			t.Fatal("late attach leaked a closed flow")
 		}
+	}
+}
+
+type mockPhysicalPlatform struct {
+	boundHandle atomic.Int64
+}
+
+func (m *mockPhysicalPlatform) ProtectFd(int32) bool { return true }
+func (m *mockPhysicalPlatform) BindPhysicalSocket(_ int32, handle int64) bool {
+	m.boundHandle.Store(handle)
+	return true
+}
+func (m *mockPhysicalPlatform) FindConnectionOwner(int32, string, int32, string, int32) int32 {
+	return -1
+}
+func (m *mockPhysicalPlatform) PackageNameByUid(int32) string { return "" }
+func (m *mockPhysicalPlatform) OnLog(int32, string)           {}
+
+func TestMobilePhysicalDNSFallbackProbe(t *testing.T) {
+	_ = setupTempDirs(t)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		var buf [1500]byte
+		for {
+			n, addr, rerr := pc.ReadFrom(buf[:])
+			if rerr != nil {
+				return
+			}
+			var req mDNS.Msg
+			if req.Unpack(buf[:n]) != nil || len(req.Question) == 0 {
+				continue
+			}
+			rep := new(mDNS.Msg).SetReply(&req)
+			q := req.Question[0]
+			if q.Qtype == mDNS.TypeA && strings.EqualFold(q.Name, "mail.campus.example.") {
+				rep.Answer = append(rep.Answer, &mDNS.A{
+					Hdr: mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60},
+					A:   net.IPv4(10, 202, 5, 9),
+				})
+			}
+			if raw, perr := rep.Pack(); perr == nil {
+				_, _ = pc.WriteTo(raw, addr)
+			}
+		}
+	}()
+
+	// Deliberately omit dns-physical from sing-box config (simulates empty localDnsDomainSuffixes).
+	core := `{"log":{"level":"error"},"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":0}],"dns":{"servers":[{"type":"hosts","tag":"dns-direct","predefined":{"mail.campus.example":"198.51.100.20"}}],"final":"dns-direct"},"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
+	plat := &mockPhysicalPlatform{}
+	if err := Start(core, -1, plat); err != nil {
+		t.Fatal(err)
+	}
+	defer Stop()
+	defer currentPhysicalNetwork.Store(nil)
+	addrPort := netip.MustParseAddrPort(pc.LocalAddr().String())
+	currentPhysicalNetwork.Store(newPhysicalNetwork(4242, []netip.AddrPort{addrPort}))
+
+	directRes, err := lookupRemoteDNS("mail.campus.example", "direct")
+	if err != nil {
+		t.Fatalf("direct probe failed: %v", err)
+	}
+	directRaw, _ := json.Marshal(directRes)
+	if !strings.Contains(string(directRaw), "198.51.*.*") || !strings.Contains(string(directRaw), `"server":"dns-direct"`) {
+		t.Fatalf("unexpected direct probe result: %s", directRaw)
+	}
+
+	physRes, err := lookupRemoteDNS("mail.campus.example", "physical")
+	if err != nil {
+		t.Fatalf("physical fallback probe failed: %v", err)
+	}
+	physRaw, _ := json.Marshal(physRes)
+	if !strings.Contains(string(physRaw), "10.202.*.*") || !strings.Contains(string(physRaw), `"category":"private"`) || !strings.Contains(string(physRaw), `"server":"dns-physical"`) {
+		t.Fatalf("unexpected physical probe result: %s", physRaw)
+	}
+	if plat.boundHandle.Load() != 4242 {
+		t.Fatalf("expected BindPhysicalSocket handle 4242, got %d", plat.boundHandle.Load())
 	}
 }

@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -421,6 +422,255 @@ func (m *RuleSetManager) RestoreLocalFiles(bk RuleSetFileBackup) error {
 		return fmt.Errorf("restore rule-set %q failed: %s", safeTag, strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+const desktopPublishJournalFile = ".publish-journal.json"
+
+type desktopJournalTagBackup struct {
+	Tag            string `json:"tag"`
+	SrsBackupName  string `json:"srsBackupName,omitempty"`
+	JsonBackupName string `json:"jsonBackupName,omitempty"`
+}
+
+type desktopPublishJournal struct {
+	TxID    string                    `json:"txId"`
+	Backups []desktopJournalTagBackup `json:"backups"`
+}
+
+type BatchPublishHandle struct {
+	dir         string
+	journalPath string
+	journal     desktopPublishJournal
+}
+
+// A desktop and service process may overlap during handoff. The same lock must
+// span reading the commit marker, publishing files and retiring the journal.
+func (m *RuleSetManager) LockPublication() (*os.File, error) {
+	if err := os.MkdirAll(m.dataDir, 0o755); err != nil {
+		return nil, err
+	}
+	return userfile.LockWait(filepath.Join(m.dataDir, ".publish.lock"), true, 3*time.Second)
+}
+
+func validJournalTx(id string) bool {
+	return id != "" && filepath.Base(id) == id && !strings.ContainsAny(id, "/\\:") && id != "." && id != ".."
+}
+
+// BeginBatchPublish implements crash-safe on-disk WAL rule-set publishing for Desktop (P1-11 / T28).
+// Backs up every touched tag's .srs/.json to disk and writes `.publish-journal.json` BEFORE
+// mutating any live cache file. Backups remain on disk until CommitBatchPublish is called AFTER
+// Store commits `lastSyncTxId`; any error or process crash before commit restores the batch.
+func (m *RuleSetManager) BeginBatchPublish(
+	txID string,
+	fetched map[string]RuleSetFileBackup,
+	removeTags []string,
+	staleFailedTags []string,
+) (*BatchPublishHandle, error) {
+	if err := os.MkdirAll(m.dataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create rulesets dir: %w", err)
+	}
+	if !validJournalTx(txID) {
+		return nil, fmt.Errorf("invalid rule-set transaction")
+	}
+	if _, err := os.Stat(filepath.Join(m.dataDir, desktopPublishJournalFile)); !os.IsNotExist(err) {
+		return nil, fmt.Errorf("pending rule-set journal needs recovery")
+	}
+	touched := make(map[string]bool)
+	var orderedTags []string
+	addTag := func(raw string) {
+		safe, err := ValidateRuleSetTag(raw)
+		if err != nil || IsBundledRuleSetTag(safe) || touched[safe] {
+			return
+		}
+		touched[safe] = true
+		orderedTags = append(orderedTags, safe)
+	}
+	for _, t := range removeTags {
+		addTag(t)
+	}
+	for _, f := range fetched {
+		addTag(f.Tag)
+	}
+	for _, t := range staleFailedTags {
+		addTag(t)
+	}
+	if len(orderedTags) == 0 {
+		return nil, nil
+	}
+
+	var journalBackups []desktopJournalTagBackup
+	var createdBakFiles []string
+	cleanupCreated := func() {
+		for _, p := range createdBakFiles {
+			_ = os.Remove(p)
+		}
+	}
+	for _, tag := range orderedTags {
+		bk := m.BackupLocalFiles(tag)
+		if err := bk.Err(); err != nil {
+			cleanupCreated()
+			return nil, err
+		}
+		jb := desktopJournalTagBackup{Tag: tag}
+		if bk.HasSrs {
+			name := fmt.Sprintf("%s.srs.%s.bak", tag, txID)
+			path := filepath.Join(m.dataDir, name)
+			if err := userfile.Replace(path, bk.SrsData); err != nil {
+				cleanupCreated()
+				return nil, fmt.Errorf("write backup %s: %w", name, err)
+			}
+			createdBakFiles = append(createdBakFiles, path)
+			jb.SrsBackupName = name
+		}
+		if bk.HasJson {
+			name := fmt.Sprintf("%s.json.%s.bak", tag, txID)
+			path := filepath.Join(m.dataDir, name)
+			if err := userfile.Replace(path, bk.JsonData); err != nil {
+				cleanupCreated()
+				return nil, fmt.Errorf("write backup %s: %w", name, err)
+			}
+			createdBakFiles = append(createdBakFiles, path)
+			jb.JsonBackupName = name
+		}
+		journalBackups = append(journalBackups, jb)
+	}
+
+	journal := desktopPublishJournal{
+		TxID:    txID,
+		Backups: journalBackups,
+	}
+	journalRaw, err := json.Marshal(journal)
+	if err != nil {
+		cleanupCreated()
+		return nil, err
+	}
+	journalPath := filepath.Join(m.dataDir, desktopPublishJournalFile)
+	if err := userfile.Replace(journalPath, journalRaw); err != nil {
+		cleanupCreated()
+		return nil, fmt.Errorf("write publish journal: %w", err)
+	}
+
+	handle := &BatchPublishHandle{
+		dir:         m.dataDir,
+		journalPath: journalPath,
+		journal:     journal,
+	}
+	for _, tag := range removeTags {
+		if err := m.DeleteLocalFile(tag); err != nil {
+			_ = m.RollbackBatchPublish(handle)
+			return nil, err
+		}
+	}
+	for _, file := range fetched {
+		if err := m.RestoreLocalFiles(file); err != nil {
+			_ = m.RollbackBatchPublish(handle)
+			return nil, err
+		}
+	}
+	for _, tag := range staleFailedTags {
+		if err := m.DeleteLocalFile(tag); err != nil {
+			_ = m.RollbackBatchPublish(handle)
+			return nil, err
+		}
+	}
+	return handle, nil
+}
+
+func (m *RuleSetManager) CommitBatchPublish(handle *BatchPublishHandle) error {
+	if handle == nil {
+		return nil
+	}
+	if err := os.Remove(handle.journalPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, jb := range handle.journal.Backups {
+		if jb.SrsBackupName != "" {
+			_ = os.Remove(filepath.Join(handle.dir, jb.SrsBackupName))
+		}
+		if jb.JsonBackupName != "" {
+			_ = os.Remove(filepath.Join(handle.dir, jb.JsonBackupName))
+		}
+	}
+	return nil
+}
+
+func (m *RuleSetManager) RollbackBatchPublish(handle *BatchPublishHandle) error {
+	if handle == nil {
+		return nil
+	}
+	return m.rollbackJournalLocked(handle.journal, handle.journalPath)
+}
+
+func (m *RuleSetManager) rollbackJournalLocked(journal desktopPublishJournal, journalPath string) error {
+	var errs []string
+	for _, jb := range journal.Backups {
+		safeTag, err := ValidateRuleSetTag(jb.Tag)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		restoreExt := func(ext, bakName string) {
+			dest := filepath.Join(m.dataDir, safeTag+ext)
+			if bakName == "" {
+				if err := os.Remove(dest); err != nil && !os.IsNotExist(err) {
+					errs = append(errs, fmt.Sprintf("remove %s: %v", filepath.Base(dest), err))
+				}
+				return
+			}
+			bakPath := filepath.Join(m.dataDir, bakName)
+			data, err := os.ReadFile(bakPath)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("read backup %s: %v", bakName, err))
+				return
+			}
+			if err := userfile.Replace(dest, data); err != nil {
+				errs = append(errs, fmt.Sprintf("restore %s: %v", filepath.Base(dest), err))
+				return
+			}
+			// Backups remain replayable until *all* files have been restored.
+		}
+		restoreExt(".srs", jb.SrsBackupName)
+		restoreExt(".json", jb.JsonBackupName)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("rollback rule-set journal %s failed: %s", journal.TxID, strings.Join(errs, "; "))
+	}
+	return m.CommitBatchPublish(&BatchPublishHandle{dir: m.dataDir, journalPath: journalPath, journal: journal})
+}
+
+// RecoverPendingJournal runs at daemon startup BEFORE core start or RPC serving (P1-11 / T28).
+// If `.publish-journal.json` exists from a prior process kill:
+// - If `lastCommittedTxID == journal.TxID`, Store committed before kill -> clean up journal & .bak.
+// - Otherwise, Store did NOT commit -> restore all pre-sync rule-set files from .bak!
+func (m *RuleSetManager) RecoverPendingJournal(lastCommittedTxID string) (bool, error) {
+	journalPath := filepath.Join(m.dataDir, desktopPublishJournalFile)
+	raw, err := os.ReadFile(journalPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	var journal desktopPublishJournal
+	if err := json.Unmarshal(raw, &journal); err != nil || !validJournalTx(journal.TxID) || len(journal.Backups) == 0 {
+		return true, fmt.Errorf("unreadable rule-set journal")
+	}
+	for _, b := range journal.Backups {
+		tag, err := ValidateRuleSetTag(b.Tag)
+		if err != nil || tag != b.Tag || IsBundledRuleSetTag(tag) ||
+			(b.SrsBackupName != "" && b.SrsBackupName != tag+".srs."+journal.TxID+".bak") ||
+			(b.JsonBackupName != "" && b.JsonBackupName != tag+".json."+journal.TxID+".bak") {
+			return true, fmt.Errorf("invalid rule-set journal entry")
+		}
+	}
+	if lastCommittedTxID == journal.TxID {
+		return true, m.CommitBatchPublish(&BatchPublishHandle{
+			dir:         m.dataDir,
+			journalPath: journalPath,
+			journal:     journal,
+		})
+	}
+	return true, m.rollbackJournalLocked(journal, journalPath)
 }
 
 func (m *RuleSetManager) DeleteLocalFile(tag string) error {

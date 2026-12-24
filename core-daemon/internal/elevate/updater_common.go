@@ -37,7 +37,10 @@ type UpdateApplyResult struct {
 	LogPath       string `json:"logPath,omitempty"`
 }
 
-// ExtractZip extracts a ZIP archive safely into destDir with Zip-Slip path guards.
+// Max cumulative uncompressed bytes allowed during update extraction (2 GiB).
+const maxExtractTotalBytes int64 = 2 << 30
+
+// ExtractZip extracts a ZIP archive safely into destDir with Zip-Slip, symlink, and size-cap guards.
 func ExtractZip(zipPath, destDir string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -57,7 +60,11 @@ func ExtractZip(zipPath, destDir string) error {
 		destPrefix += string(os.PathSeparator)
 	}
 
+	var totalExtracted int64
 	for _, f := range zr.File {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsafe symlink zip entry: %q", f.Name)
+		}
 		rel := filepath.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
 		if rel == "." || rel == "" {
 			continue
@@ -83,7 +90,7 @@ func ExtractZip(zipPath, destDir string) error {
 		if err != nil {
 			return err
 		}
-		mode := f.Mode()
+		mode := f.Mode() & 0o777
 		if mode == 0 {
 			mode = 0o644
 		}
@@ -92,7 +99,13 @@ func ExtractZip(zipPath, destDir string) error {
 			_ = rc.Close()
 			return err
 		}
-		_, copyErr := io.Copy(out, rc)
+		remaining := maxExtractTotalBytes - totalExtracted
+		if remaining < 0 {
+			_ = out.Close()
+			_ = rc.Close()
+			return fmt.Errorf("zip extraction exceeded %d-byte safety limit", maxExtractTotalBytes)
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(rc, remaining+1))
 		closeErr := out.Close()
 		_ = rc.Close()
 		if copyErr != nil {
@@ -100,6 +113,10 @@ func ExtractZip(zipPath, destDir string) error {
 		}
 		if closeErr != nil {
 			return closeErr
+		}
+		totalExtracted += n
+		if totalExtracted > maxExtractTotalBytes {
+			return fmt.Errorf("zip extraction exceeded %d-byte safety limit", maxExtractTotalBytes)
 		}
 	}
 	return nil

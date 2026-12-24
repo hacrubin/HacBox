@@ -768,33 +768,41 @@ fun ProfilesScreen(
                                         },
                                     ),
                                 )
-                                addAll(fileActions.menuItems(strings))
-                                if (policyGroupsEnabled) {
-                                    add(
-                                        PrismMenuAction(
-                                            title = if (isEnglish) "Paste Full Config" else "粘贴完整配置",
-                                            glyph = HacGlyph.Code,
-                                            onClick = {
-                                                inputName = ""
-                                                inputUrl = ""
-                                                inputImportMode = "FULL_CONFIG"
-                                                dialogMode = "raw"
-                                            },
-                                        ),
-                                    )
-                                }
                                 add(
                                     PrismMenuAction(
-                                        title = strings.scanQrCode,
-                                        glyph = HacGlyph.QrCode,
-                                        onClick = { onScanQrCode(selectedGroupId) },
-                                    ),
-                                )
-                                add(
-                                    PrismMenuAction(
-                                        title = strings.importFromClipboard,
-                                        glyph = HacGlyph.Clipboard,
-                                        onClick = { onImportFromClipboard(selectedGroupId) },
+                                        title = strings.importMenuTitle,
+                                        glyph = HacGlyph.Download,
+                                        subActions = buildList {
+                                            add(fileActions.importAction(strings, importAsNewGroup = true))
+                                            add(
+                                                PrismMenuAction(
+                                                    title = strings.scanQrCode,
+                                                    glyph = HacGlyph.QrCode,
+                                                    onClick = { onScanQrCode(selectedGroupId) },
+                                                ),
+                                            )
+                                            add(
+                                                PrismMenuAction(
+                                                    title = strings.importFromClipboard,
+                                                    glyph = HacGlyph.Clipboard,
+                                                    onClick = { onImportFromClipboard(selectedGroupId) },
+                                                ),
+                                            )
+                                            if (policyGroupsEnabled) {
+                                                add(
+                                                    PrismMenuAction(
+                                                        title = if (isEnglish) "Paste Full Config" else "粘贴完整配置",
+                                                        glyph = HacGlyph.Code,
+                                                        onClick = {
+                                                            inputName = ""
+                                                            inputUrl = ""
+                                                            inputImportMode = "FULL_CONFIG"
+                                                            dialogMode = "raw"
+                                                        },
+                                                    ),
+                                                )
+                                            }
+                                        },
                                     ),
                                 )
                                 add(

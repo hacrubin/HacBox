@@ -19,8 +19,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TrafficHourlyEntity::class,
         RoutingProfileEntity::class,
         CustomRuleSetEntity::class,
+        SyncTxStateEntity::class,
     ],
-    version = 5,
+    version = 7,
     exportSchema = false,
 )
 abstract class HacBoxDatabase : RoomDatabase() {
@@ -31,6 +32,7 @@ abstract class HacBoxDatabase : RoomDatabase() {
     abstract fun trafficStatsDao(): TrafficStatsDao
     abstract fun routingProfileDao(): RoutingProfileDao
     abstract fun customRuleSetDao(): CustomRuleSetDao
+    abstract fun syncTxDao(): SyncTxDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -146,12 +148,32 @@ abstract class HacBoxDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_tx_state` (
+                        `id` INTEGER NOT NULL,
+                        `lastCommittedTxId` TEXT NOT NULL,
+                        `committedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `proxy_groups` ADD COLUMN `pendingSyncRouting` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
         fun build(context: Context): HacBoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             HacBoxDatabase::class.java,
             "hacbox.db",
         )
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
             .fallbackToDestructiveMigration()
             .build()
     }

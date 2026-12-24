@@ -860,10 +860,31 @@ impl RuntimeController {
         }
         let handle_upd = app_handle.clone();
         let tray_upd = Arc::clone(&tray);
+        let last_upd_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
         upd_cfg.on_state_change = Some(Arc::new(move |upd_state| {
+            let rev = upd_state.revision;
+            if rev > 0 {
+                let mut cur = last_upd_rev.load(std::sync::atomic::Ordering::Acquire);
+                loop {
+                    if rev < cur {
+                        return;
+                    }
+                    match last_upd_rev.compare_exchange_weak(
+                        cur,
+                        rev,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
             tray_upd.update_from_updater(&upd_state);
             handle_upd.update(move |st, _| {
-                st.update_state = upd_state;
+                if upd_state.revision == 0 || upd_state.revision >= st.update_state.revision {
+                    st.update_state = upd_state;
+                }
             });
         }));
         let bus_quit = bus.clone();
@@ -2600,12 +2621,30 @@ impl RuntimeController {
                                     st.cloud_remote_meta = Some(meta);
                                 });
                             }
-                            this.app_handle.update(|st, _| {
+                            let failed_rulesets: Vec<String> = val
+                                .get("failedRuleSets")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            this.app_handle.update(move |st, _| {
                                 st.cloud_sync_busy = false;
-                                st.push_toast(
-                                    ToastTone::Success,
-                                    st.strings().cloud_sync_status_ok,
-                                );
+                                if failed_rulesets.is_empty() {
+                                    st.push_toast(
+                                        ToastTone::Success,
+                                        st.strings().cloud_sync_status_ok,
+                                    );
+                                } else {
+                                    let msg = format!(
+                                        "{}: {}",
+                                        st.strings().cloud_sync_partial_rulesets_failed,
+                                        failed_rulesets.join(", ")
+                                    );
+                                    st.push_toast(ToastTone::Warning, msg);
+                                }
                             });
                         }
                         Err(e) => {

@@ -232,3 +232,112 @@ func TestCertProviderCachesAndChecksSNI(t *testing.T) {
 		t.Fatalf("expected single backend fetch, got %d", calls.Load())
 	}
 }
+
+func TestCertProviderCallerCancelDoesNotAbortACME(t *testing.T) {
+	const domain = "mcp.example.invalid"
+	pair := makeSelfSignedPair(t, domain)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	parent, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	p := &certProvider{
+		parent: parent,
+		domain: domain,
+		fetch: func(ctx context.Context, _ string) (*ipnlocal.TLSCertKeyPair, error) {
+			calls.Add(1)
+			close(started)
+			select {
+			case <-release:
+				return pair, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	caller1, cancel1 := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.get(caller1)
+		errCh <- err
+	}()
+	<-started
+	cancel1()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected caller1 cancel, got %v", err)
+	}
+	close(release)
+	cert, err := p.get(context.Background())
+	if err != nil || cert == nil {
+		t.Fatalf("expected second caller to reuse completed ACME fetch, err=%v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected single ACME call across caller timeout, got %d", calls.Load())
+	}
+}
+
+func TestTLSServeTimeoutsCoverColdACME(t *testing.T) {
+	m := New(nil)
+	for _, tc := range []struct {
+		kind    string
+		minHead time.Duration
+	}{
+		{"local", 15 * time.Second},
+		{"tailnet", 50 * time.Second},
+		{"funnel", 50 * time.Second},
+	} {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := m.serve(context.Background(), ln, tc.kind, nil)
+		if l.server.ReadHeaderTimeout < tc.minHead {
+			l.close()
+			t.Fatalf("%s ReadHeaderTimeout=%v < %v", tc.kind, l.server.ReadHeaderTimeout, tc.minHead)
+		}
+		l.close()
+	}
+}
+
+func TestCertProviderServesStillValidCertDuringRenewalFailureWithBackoff(t *testing.T) {
+	var calls atomic.Int32
+	done := make(chan struct{}, 4)
+	existing := &tls.Certificate{}
+	p := &certProvider{
+		parent: context.Background(),
+		domain: "node.example.ts.net",
+		cert:   existing,
+		expiry: time.Now().Add(6 * time.Hour), // inside 24h proactive renewal window, still valid
+		fetch: func(context.Context, string) (*ipnlocal.TLSCertKeyPair, error) {
+			calls.Add(1)
+			done <- struct{}{}
+			return nil, errors.New("temporary acme failure")
+		},
+	}
+	cert1, err := p.get(context.Background())
+	if err != nil || cert1 != existing {
+		t.Fatalf("expected existing valid cert returned immediately, cert=%v err=%v", cert1, err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background proactive renewal attempt")
+	}
+	// Wait briefly for flight completion and backoff recording.
+	for i := 0; i < 40; i++ {
+		p.mu.Lock()
+		active := p.flight != nil
+		p.mu.Unlock()
+		if !active {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cert2, err := p.get(context.Background())
+	if err != nil || cert2 != existing {
+		t.Fatalf("expected existing valid cert during backoff, cert=%v err=%v", cert2, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected backoff to suppress immediate retry, got %d calls", calls.Load())
+	}
+}

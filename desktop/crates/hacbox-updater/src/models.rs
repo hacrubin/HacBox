@@ -4,7 +4,7 @@ pub const GITHUB_OWNER: &str = "hacrubin";
 pub const GITHUB_REPO: &str = "HacBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/hacrubin/HacBox/releases";
 pub const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/hacrubin/HacBox/releases?per_page=8";
+    "https://api.github.com/repos/hacrubin/HacBox/releases?per_page=20";
 pub const STATIC_UPDATE_FEED_URL: &str = "https://hacrubin.github.io/HacBox/updates/latest.json";
 
 pub const STATIC_FEED_SCHEMA_VERSION: u32 = 1;
@@ -102,5 +102,11 @@ pub struct DesktopUpdateState {
     #[serde(default)]
     pub target_version: String,
     #[serde(default)]
+    pub download_validator: String,
+    #[serde(default)]
     pub error: Option<String>,
+    /// Monotonic in-memory state revision assigned under `UpdaterInner` lock so UI/tray
+    /// listeners can drop stale out-of-order emissions without holding locks during callbacks.
+    #[serde(skip)]
+    pub revision: u64,
 }

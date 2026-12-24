@@ -124,6 +124,14 @@ func scrubField(v any, secret Secrets, field string) any {
 			if id, ok := item.(string); ok && !secret.contains(id) && ((k == "id" || k == "snapshotId") && auditID().MatchString(id) || k == "id" && x["network"] != nil && x["ruleType"] != nil && connectionID().MatchString(id)) {
 				continue
 			}
+			if s, ok := item.(string); ok && k == "tag" && x["sourceType"] != nil {
+				if secret.contains(s) {
+					x[k] = "[redacted]"
+				} else {
+					x[k] = RuleSetLabel(s)
+				}
+				continue
+			}
 			x[k] = scrubField(item, secret, k)
 		}
 	case []any:
@@ -139,6 +147,10 @@ func scrubField(v any, secret Secrets, field string) any {
 			return RedactDNS(x)
 		case "domains", "domainSuffixes":
 			return DomainLabel(x)
+		case "localDnsDomainSuffixes":
+			return DomainListLabel(x)
+		case "bypassLanCidrs", "tunInet4Address", "tunInet6Address":
+			return CIDRListLabel(x)
 		case "ruleSets", "matchedRuleSet":
 			return RuleSetLabel(x)
 		}
@@ -167,12 +179,12 @@ func Level(permission string) int {
 func Required(method string) int {
 	switch method {
 	case "agent/mode/get", "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping", "agent/ping", "agent/status", "agent/nodes/list", "agent/groups/list", "agent/policy/list",
-		"agent/routing/get", "agent/route/explain", "agent/appProxy/list", "agent/settings/get",
+		"agent/routing/get", "agent/route/explain", "agent/ruleset/list", "agent/appProxy/list", "agent/settings/get",
 		"agent/diag/logs", "agent/diag/connections", "agent/diag/egress", "agent/diag/traffic", "agent/rollback/list", "agent/audit/list":
 		return Read
 	case "agent/tailscale/exitNodeSet", "agent/core/start", "agent/core/stop", "agent/core/reload", "agent/core/resetNetwork",
 		"agent/mode/set", "agent/nodes/select", "agent/nodes/test", "agent/policy/select", "agent/policy/test",
-		"agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle", "agent/routing/profileSelect", "agent/routing/dryRun",
+		"agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle", "agent/routing/ruleMove", "agent/routing/profileSelect", "agent/routing/dryRun",
 		"agent/appProxy/update", "agent/settings/update", "agent/diag/closeConnection", "agent/rollback/apply":
 		return Control
 	case "agent/subscription/add", "agent/subscription/refresh", "agent/subscription/refreshAll", "agent/subscription/importText", "agent/ruleset/update", "agent/ruleset/updateAll":

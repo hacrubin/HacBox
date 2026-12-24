@@ -178,12 +178,13 @@ type ProxyConfig struct {
 
 // ProfileInput represents a single persisted node or CHAIN profile.
 type ProfileInput struct {
-	ID         int64       `json:"id"`
-	GroupID    int64       `json:"groupId"`
-	Name       string      `json:"name"`
-	Protocol   string      `json:"protocol"`
-	Config     ProxyConfig `json:"config"`
-	OrderIndex int         `json:"orderIndex"`
+	ID              int64       `json:"id"`
+	GroupID         int64       `json:"groupId"`
+	Name            string      `json:"name"`
+	Protocol        string      `json:"protocol"`
+	Config          ProxyConfig `json:"config"`
+	OrderIndex      int         `json:"orderIndex"`
+	OwnedPolicyOnly bool        `json:"ownedPolicyOnly,omitempty"`
 }
 
 // PolicyGroupInput represents a user-defined or imported outbound policy group.
@@ -412,6 +413,7 @@ type compilerState struct {
 	orderedProfiles []ProfileInput
 	groupsByTag     map[string]PolicyGroupInput
 	groupsByOrigin  map[int64]map[string]PolicyGroupInput
+	ownedPolicyOnly map[int64]bool
 	orderedGroups   []PolicyGroupInput
 
 	outbounds            []map[string]any
@@ -448,6 +450,7 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 		FinalOutbound:         "proxy",
 	}
 	if isDirect {
+		res.PrimaryTag = "direct"
 		res.FinalOutbound = "direct"
 		return res, nil
 	}
@@ -596,10 +599,23 @@ type BatchUrlTestCompiler struct {
 	orderedProfiles       []ProfileInput
 	profilesByID          map[int64]ProfileInput
 	groupsByOrigin        map[int64]map[string]PolicyGroupInput
+	ownedPolicyOnly       map[int64]bool
 	serverDomainStrategy  string
 	defaultUrlTestUrl     string
 	groundedMu            sync.RWMutex
 	groundedByActiveGroup map[int64]map[string][]int64
+}
+
+// A partially restored subscription still owns its policy namespace, even
+// before the first private policy has arrived. Never borrow another scope.
+func policyScopes(profiles []ProfileInput) map[int64]bool {
+	scopes := make(map[int64]bool)
+	for _, p := range profiles {
+		if p.GroupID > 0 && p.OwnedPolicyOnly {
+			scopes[p.GroupID] = true
+		}
+	}
+	return scopes
 }
 
 // NewBatchUrlTestCompiler constructs a reusable read-only snapshot for batch URLTest compilation.
@@ -643,6 +659,7 @@ func NewBatchUrlTestCompiler(
 		orderedProfiles:       orderedProfiles,
 		profilesByID:          byID,
 		groupsByOrigin:        byOrigin,
+		ownedPolicyOnly:       policyScopes(orderedProfiles),
 		serverDomainStrategy:  serverDomainStrategy,
 		defaultUrlTestUrl:     defaultUrlTestUrl,
 		groundedByActiveGroup: map[int64]map[string][]int64{},
@@ -670,6 +687,7 @@ func (b *BatchUrlTestCompiler) CompileTarget(profileID int64, targetTag string, 
 		profilesByID:         b.profilesByID,
 		orderedProfiles:      b.orderedProfiles,
 		groupsByOrigin:       b.groupsByOrigin,
+		ownedPolicyOnly:      b.ownedPolicyOnly,
 		outbounds:            make([]map[string]any, 0, 2),
 		endpoints:            []map[string]any{},
 		emittedTags:          make(map[string]bool, 4),
@@ -806,6 +824,7 @@ func newCompilerState(req CompileRequest) *compilerState {
 		orderedProfiles:      orderedProfiles,
 		groupsByTag:          byTag,
 		groupsByOrigin:       byOrigin,
+		ownedPolicyOnly:      policyScopes(orderedProfiles),
 		orderedGroups:        orderedGroups,
 		outbounds:            []map[string]any{},
 		endpoints:            []map[string]any{},
@@ -1128,6 +1147,9 @@ func (st *compilerState) lookupPolicyGroup(gTag string, ownerGroupID int64) (pg 
 			pg, found = g, true
 		}
 	}
+	if !found && st.ownedPolicyOnly[ownerGroupID] {
+		return pg, false, false
+	}
 	if !found {
 		if bucket := st.groupsByOrigin[0]; len(bucket) > 0 {
 			if g, ok := bucket[gTag]; ok {
@@ -1390,7 +1412,9 @@ func (st *compilerState) compilePolicyGroup(
 			}
 		}
 		_, selectedNode := parseNodeRefOrTag(pg.Selected)
-		isScopedOrFiltered := selectedNode || skipped || pg.OriginGroupID > 0 ||
+		// A non-empty explicit allowlist must not fall back to an unrelated active node
+		// when all its numeric or nested group references have disappeared.
+		isScopedOrFiltered := len(pg.MemberRefs) > 0 || selectedNode || skipped || pg.OriginGroupID > 0 ||
 			hasPositiveSource ||
 			strings.TrimSpace(pg.IncludeRegex) != "" ||
 			(strings.TrimSpace(pg.ExcludeRegex) != "" && pg.ExcludeRegex != DefaultInfoExcludeRegex)

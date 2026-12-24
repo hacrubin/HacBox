@@ -146,6 +146,10 @@ fun ProxiesScreen(
     val surfaces = LocalPrismSurfaces.current
     val view = LocalView.current
     val isEnglish = isEnglishLanguage(language)
+    val isZhTw = language == com.hacrubin.hacbox.data.model.AppLanguage.ZH_TW ||
+        (language == com.hacrubin.hacbox.data.model.AppLanguage.SYSTEM && java.util.Locale.getDefault().let {
+            it.language.equals("zh", ignoreCase = true) && (it.country.equals("TW", ignoreCase = true) || it.country.equals("HK", ignoreCase = true) || it.script.equals("Hant", ignoreCase = true))
+        })
     val testingProfileIds by testingProfileIdsFlow.collectAsStateWithLifecycle()
     val runtimeGroups = if (policyGroupsEnabled) {
         runtimeGroupsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
@@ -829,125 +833,208 @@ fun ProxiesScreen(
                     )
                     if (overflowExpanded) {
                         val activeGroup = groups.firstOrNull { it.id == selectedGroupId }
-                        val files = fileActions.menuItems(
+                        val importFileItem = fileActions.importAction(
                             strings,
                             activeGroup,
-                            includePolicies = isPolicyView,
                             importAsNewGroup = isPolicyView || activeGroup == null,
                         )
+                        val exportSubItems = activeGroup?.let { grp ->
+                            buildList {
+                                if (!isPolicyView) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.exportAllNodes,
+                                            glyph = HacGlyph.Copy,
+                                            onClick = { onExportAllNodes(selectedGroupId) },
+                                        ),
+                                    )
+                                }
+                                addAll(fileActions.exportSubActions(strings, grp, includePolicies = isPolicyView))
+                            }
+                        }.orEmpty()
                         PrismPopoverMenu(
                             expanded = true,
                             onDismissRequest = { overflowExpanded = false },
                             offset = IntOffset(0, 126),
                             actions = if (isPolicyView) {
-                                listOf(
-                                    PrismMenuAction(
-                                        title = if (isEnglish) "New Policy Group" else "新建策略组",
-                                        glyph = HacGlyph.Add,
-                                        onClick = {
-                                            onOpenPolicyGroupEditor(
-                                                com.hacrubin.hacbox.data.model.PolicyGroupDto(
-                                                    type = "selector",
-                                                    sourceGroupIds = listOf(if (viewedOriginId > 0L) viewedOriginId else -1L),
-                                                    includeAllNodes = true,
-                                                    originGroupId = viewedOriginId,
+                                buildList {
+                                    add(
+                                        PrismMenuAction(
+                                            title = when {
+                                                isEnglish -> "New Policy Group"
+                                                isZhTw -> "新建策略組"
+                                                else -> "新建策略组"
+                                            },
+                                            glyph = HacGlyph.Add,
+                                            onClick = {
+                                                onOpenPolicyGroupEditor(
+                                                    com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                                                        type = "selector",
+                                                        sourceGroupIds = listOf(if (viewedOriginId > 0L) viewedOriginId else -1L),
+                                                        includeAllNodes = true,
+                                                        originGroupId = viewedOriginId,
+                                                    ),
+                                                )
+                                            },
+                                        ),
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.newNodeTitle,
+                                            glyph = HacGlyph.Edit,
+                                            onClick = { onCreateNewProfile(selectedGroupId) },
+                                        ),
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = when {
+                                                isEnglish -> "New Chain Proxy"
+                                                isZhTw -> "新建鏈式代理"
+                                                else -> "新建链式代理"
+                                            },
+                                            glyph = HacGlyph.Link,
+                                            onClick = { onCreateNewChainProfile(selectedGroupId) },
+                                        ),
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.importMenuTitle,
+                                            glyph = HacGlyph.Download,
+                                            subActions = listOf(
+                                                PrismMenuAction(
+                                                    title = strings.scanQrCode,
+                                                    glyph = HacGlyph.QrCode,
+                                                    onClick = { onScanQrCode(selectedGroupId) },
                                                 ),
-                                            )
-                                        },
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.newNodeTitle,
-                                        glyph = HacGlyph.Edit,
-                                        onClick = { onCreateNewProfile(selectedGroupId) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = if (isEnglish) "New Chain Proxy" else "新建链式代理",
-                                        glyph = HacGlyph.Link,
-                                        onClick = { onCreateNewChainProfile(selectedGroupId) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.scanQrCode,
-                                        glyph = HacGlyph.QrCode,
-                                        onClick = { onScanQrCode(selectedGroupId) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = if (isEnglish) "Hide Leading Emoji" else "净化组名 Emoji",
-                                        glyph = HacGlyph.Check,
-                                        selected = stripGroupEmojis,
-                                        onClick = onToggleStripGroupEmojis,
-                                    ),
-                                    PrismMenuAction(
-                                        title = if (isEnglish) "Reset Preset" else "恢复默认模板",
-                                        glyph = HacGlyph.Sync,
-                                        onClick = onApplyPolicyTemplate,
-                                    ),
-                                ) + files
+                                                importFileItem,
+                                            ),
+                                        ),
+                                    )
+                                    if (exportSubItems.isNotEmpty()) {
+                                        add(
+                                            PrismMenuAction(
+                                                title = strings.exportMenuTitle,
+                                                glyph = HacGlyph.Export,
+                                                subActions = exportSubItems,
+                                            ),
+                                        )
+                                    }
+                                    add(
+                                        PrismMenuAction(
+                                            title = when {
+                                                isEnglish -> "Hide Leading Emoji"
+                                                isZhTw -> "淨化組名 Emoji"
+                                                else -> "净化组名 Emoji"
+                                            },
+                                            glyph = HacGlyph.Check,
+                                            selected = stripGroupEmojis,
+                                            onClick = onToggleStripGroupEmojis,
+                                        ),
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = when {
+                                                isEnglish -> "Reset Preset"
+                                                isZhTw -> "恢復預設範本"
+                                                else -> "恢复默认模板"
+                                            },
+                                            glyph = HacGlyph.Sync,
+                                            onClick = onApplyPolicyTemplate,
+                                        ),
+                                    )
+                                }
                             } else {
-                                listOf(
-                                    PrismMenuAction(
-                                        title = strings.sortMenuTitle,
-                                        glyph = HacGlyph.Sort,
-                                        subActions = listOf(
-                                            PrismMenuAction(
-                                                title = strings.defaultOrder,
-                                                selected = sortMode == ProxySortMode.DEFAULT,
-                                                onClick = { onSelectSortMode(ProxySortMode.DEFAULT) },
-                                            ),
-                                            PrismMenuAction(
-                                                title = strings.sortByLatency,
-                                                selected = sortMode == ProxySortMode.LATENCY_ASC,
-                                                onClick = { onSelectSortMode(ProxySortMode.LATENCY_ASC) },
-                                            ),
-                                            PrismMenuAction(
-                                                title = strings.sortByName,
-                                                selected = sortMode == ProxySortMode.NAME_ASC,
-                                                onClick = { onSelectSortMode(ProxySortMode.NAME_ASC) },
-                                            ),
-                                        ),
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.nodeManageMenuTitle,
-                                        glyph = HacGlyph.Tune,
-                                        subActions = listOf(
-                                            PrismMenuAction(
-                                                title = strings.exportAllNodes,
-                                                onClick = { onExportAllNodes(selectedGroupId) },
-                                            ),
-                                            PrismMenuAction(
-                                                title = strings.deduplicateNodes,
-                                                onClick = { onDeduplicateNodes(selectedGroupId) },
-                                            ),
-                                            PrismMenuAction(
-                                                title = strings.clearTestResults,
-                                                onClick = { onClearLatencies(selectedGroupId) },
-                                            ),
-                                            PrismMenuAction(
-                                                title = strings.deleteTimedOutNodes,
-                                                onClick = { onRemoveFailed(selectedGroupId) },
+                                buildList {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.sortMenuTitle,
+                                            glyph = HacGlyph.Sort,
+                                            subActions = listOf(
+                                                PrismMenuAction(
+                                                    title = strings.defaultOrder,
+                                                    selected = sortMode == ProxySortMode.DEFAULT,
+                                                    onClick = { onSelectSortMode(ProxySortMode.DEFAULT) },
+                                                ),
+                                                PrismMenuAction(
+                                                    title = strings.sortByLatency,
+                                                    selected = sortMode == ProxySortMode.LATENCY_ASC,
+                                                    onClick = { onSelectSortMode(ProxySortMode.LATENCY_ASC) },
+                                                ),
+                                                PrismMenuAction(
+                                                    title = strings.sortByName,
+                                                    selected = sortMode == ProxySortMode.NAME_ASC,
+                                                    onClick = { onSelectSortMode(ProxySortMode.NAME_ASC) },
+                                                ),
                                             ),
                                         ),
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.newNodeTitle,
-                                        glyph = HacGlyph.Add,
-                                        onClick = { onCreateNewProfile(selectedGroupId) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = if (isEnglish) "New Chain Proxy" else "新建链式代理",
-                                        glyph = HacGlyph.Link,
-                                        onClick = { onCreateNewChainProfile(selectedGroupId) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.scanQrCode,
-                                        glyph = HacGlyph.QrCode,
-                                        onClick = { onScanQrCode(selectedGroupId) },
-                                    ),
-                                    PrismMenuAction(
-                                        title = strings.importFromClipboard,
-                                        glyph = HacGlyph.Clipboard,
-                                        onClick = { onImportClipboard(selectedGroupId) },
-                                    ),
-                                ) + files
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.nodeManageMenuTitle,
+                                            glyph = HacGlyph.Tune,
+                                            subActions = listOf(
+                                                PrismMenuAction(
+                                                    title = strings.deduplicateNodes,
+                                                    onClick = { onDeduplicateNodes(selectedGroupId) },
+                                                ),
+                                                PrismMenuAction(
+                                                    title = strings.clearTestResults,
+                                                    onClick = { onClearLatencies(selectedGroupId) },
+                                                ),
+                                                PrismMenuAction(
+                                                    title = strings.deleteTimedOutNodes,
+                                                    onClick = { onRemoveFailed(selectedGroupId) },
+                                                ),
+                                            ),
+                                        ),
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.newNodeTitle,
+                                            glyph = HacGlyph.Add,
+                                            onClick = { onCreateNewProfile(selectedGroupId) },
+                                        ),
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = when {
+                                                isEnglish -> "New Chain Proxy"
+                                                isZhTw -> "新建鏈式代理"
+                                                else -> "新建链式代理"
+                                            },
+                                            glyph = HacGlyph.Link,
+                                            onClick = { onCreateNewChainProfile(selectedGroupId) },
+                                        ),
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.importMenuTitle,
+                                            glyph = HacGlyph.Download,
+                                            subActions = listOf(
+                                                PrismMenuAction(
+                                                    title = strings.scanQrCode,
+                                                    glyph = HacGlyph.QrCode,
+                                                    onClick = { onScanQrCode(selectedGroupId) },
+                                                ),
+                                                PrismMenuAction(
+                                                    title = strings.importFromClipboard,
+                                                    glyph = HacGlyph.Clipboard,
+                                                    onClick = { onImportClipboard(selectedGroupId) },
+                                                ),
+                                                importFileItem,
+                                            ),
+                                        ),
+                                    )
+                                    if (exportSubItems.isNotEmpty()) {
+                                        add(
+                                            PrismMenuAction(
+                                                title = strings.exportMenuTitle,
+                                                glyph = HacGlyph.Export,
+                                                subActions = exportSubItems,
+                                            ),
+                                        )
+                                    }
+                                }
                             },
                         )
                     }

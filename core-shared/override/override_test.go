@@ -202,3 +202,61 @@ rules:
 		t.Fatalf("expected warnings for prepend MATCH and unmounted RULE-SET, got: %v", warns)
 	}
 }
+
+func TestDirectModeCompileAndOverrideApplyValidSingBox(t *testing.T) {
+	res, err := topology.Compile(topology.CompileRequest{
+		OutboundMode:        "DIRECT",
+		PolicyGroupsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("topology.Compile DIRECT failed: %v", err)
+	}
+	if res.PrimaryTag != "direct" || res.FinalOutbound != "direct" {
+		t.Fatalf("expected DIRECT compile primary=direct final=direct, got primary=%q final=%q", res.PrimaryTag, res.FinalOutbound)
+	}
+
+	ovCfg := Config{
+		Enabled:      true,
+		PrependRules: []string{"DOMAIN-SUFFIX,openai.com,PROXY", "DOMAIN-SUFFIX,ai.example,AI"},
+		AppendRules:  []string{"MATCH,PROXY"},
+		RemoteDns:    "https://1.1.1.1/dns-query",
+	}
+	baseDoc := map[string]any{
+		"log": map[string]any{"level": "info"},
+		"dns": map[string]any{
+			"servers": []any{
+				map[string]any{"tag": "dns-local", "type": "local"},
+				map[string]any{"tag": "dns-direct", "type": "udp", "server": "223.5.5.5"},
+			},
+			"rules": []any{},
+			"final": "dns-direct",
+		},
+		"inbounds":  []any{map[string]any{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 0}},
+		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+		"route": map[string]any{
+			"rules": []any{map[string]any{"action": "sniff"}},
+			"final": "direct",
+		},
+	}
+	baseRaw, _ := json.Marshal(baseDoc)
+	// Also test passing a stale "proxy" primaryTag to verify ApplyToSingBoxJSON guards !knownTags[primaryTag].
+	for _, primary := range []string{res.PrimaryTag, "proxy"} {
+		patched, _, err := ApplyToSingBoxJSON(string(baseRaw), ovCfg, nil, primary)
+		if err != nil {
+			t.Fatalf("ApplyToSingBoxJSON(primary=%q) failed: %v", primary, err)
+		}
+		ctx := filemanager.WithDefault(context.Background(), t.TempDir(), os.TempDir(), os.Getuid(), os.Getgid())
+		ctx = pause.WithDefaultManager(ctx)
+		ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
+		ctx = box.Context(ctx, include.InboundRegistry(), outboundgroup.NewOutboundRegistry(), include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
+		opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, []byte(patched))
+		if err != nil {
+			t.Fatalf("sing-box unmarshal failed (primary=%q): %v\nJSON:\n%s", primary, err, patched)
+		}
+		inst, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatalf("sing-box box.New failed (primary=%q): %v\nJSON:\n%s", primary, err, patched)
+		}
+		_ = inst.Close()
+	}
+}

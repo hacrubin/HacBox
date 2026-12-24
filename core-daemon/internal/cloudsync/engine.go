@@ -1,15 +1,21 @@
 package cloudsync
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
+	"regexp"
 	"runtime"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 )
 
 const (
@@ -111,7 +117,7 @@ func NormalizeModuleSelection(requested []string) []string {
 		}
 	}
 	if len(want) == 0 {
-		return append([]string(nil), AllModuleIDs...)
+		return nil
 	}
 	out := make([]string, 0, len(want))
 	for _, id := range AllModuleIDs {
@@ -122,29 +128,165 @@ func NormalizeModuleSelection(requested []string) []string {
 	return out
 }
 
+// canonicalHash computes a cross-platform sparse key-sorted canonical JSON SHA-256 digest
+// matching Android `CloudSyncEngine.canonicalHash` byte-for-byte regardless of `omitempty`
+// vs `encodeDefaults` or struct field order.
 func canonicalHash(v any) string {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(b)
+	canonical := canonicalizeJSONBytes(b)
+	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:8])
+}
+
+func canonicalizeJSONBytes(raw []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return raw
+	}
+	var buf bytes.Buffer
+	writeCanonicalJSON(&buf, val)
+	return buf.Bytes()
+}
+
+func isCanonicalZeroOrEmpty(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case bool:
+		return !x
+	case string:
+		return x == ""
+	case json.Number:
+		r, ok := new(big.Rat).SetString(x.String())
+		return ok && r.Sign() == 0
+	case float64:
+		return x == 0
+	case []any:
+		return len(x) == 0
+	case map[string]any:
+		for _, mv := range x {
+			if !isCanonicalZeroOrEmpty(mv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func writeCanonicalJSONString(buf *bytes.Buffer, s string) {
+	var tmp bytes.Buffer
+	enc := json.NewEncoder(&tmp)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	out := tmp.Bytes()
+	if len(out) > 0 && out[len(out)-1] == '\n' {
+		out = out[:len(out)-1]
+	}
+	buf.Write(out)
+}
+
+func normalizeCanonicalNumber(n json.Number) string {
+	s := n.String()
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return s
+	}
+	if r.Sign() == 0 {
+		return "0"
+	}
+	if r.IsInt() {
+		return r.Num().String()
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return s
+}
+
+func writeCanonicalJSON(buf *bytes.Buffer, v any) {
+	switch x := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if x {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case string:
+		writeCanonicalJSONString(buf, x)
+	case json.Number:
+		buf.WriteString(normalizeCanonicalNumber(x))
+	case float64:
+		if x == 0 {
+			buf.WriteString("0")
+		} else {
+			buf.WriteString(strconv.FormatFloat(x, 'f', -1, 64))
+		}
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeCanonicalJSON(buf, item)
+		}
+		buf.WriteByte(']')
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k, mv := range x {
+			if isCanonicalZeroOrEmpty(mv) {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeCanonicalJSONString(buf, k)
+			buf.WriteByte(':')
+			writeCanonicalJSON(buf, x[k])
+		}
+		buf.WriteByte('}')
+	default:
+		b, _ := json.Marshal(x)
+		buf.Write(b)
+	}
+}
+
+func nonNilSlice[T any](in []T) []T {
+	if len(in) == 0 {
+		return make([]T, 0)
+	}
+	out := make([]T, len(in))
+	copy(out, in)
+	return out
 }
 
 func cloneSyncState(in SyncState) SyncState {
 	out := in
-	out.Groups = append([]model.ProxyGroup(nil), in.Groups...)
-	out.Profiles = append([]model.ProxyProfile(nil), in.Profiles...)
-	out.Rules = append([]model.RoutingRule(nil), in.Rules...)
-	out.RoutingProfiles = append([]model.RoutingProfile(nil), in.RoutingProfiles...)
+	out.Groups = nonNilSlice(in.Groups)
+	out.Profiles = nonNilSlice(in.Profiles)
+	out.Rules = nonNilSlice(in.Rules)
+	out.RoutingProfiles = nonNilSlice(in.RoutingProfiles)
 	out.PolicyGroups = make([]model.PolicyGroup, len(in.PolicyGroups))
 	for i, pg := range in.PolicyGroups {
 		cp := pg
-		cp.MemberRefs = append([]string(nil), pg.MemberRefs...)
-		cp.SourceGroupIds = append([]int64(nil), pg.SourceGroupIds...)
+		cp.MemberRefs = nonNilSlice(pg.MemberRefs)
+		cp.SourceGroupIds = nonNilSlice(pg.SourceGroupIds)
 		out.PolicyGroups[i] = cp
 	}
-	out.CustomRuleSets = append([]model.RuleSetEntry(nil), in.CustomRuleSets...)
+	out.CustomRuleSets = nonNilSlice(in.CustomRuleSets)
 	return out
 }
 
@@ -166,6 +308,7 @@ func (subscriptionsModule) Scope() string { return ScopeShared }
 func normalizeSubscriptionsForHash(groups []model.ProxyGroup, profiles []model.ProxyProfile) subscriptionsData {
 	gs := make([]model.ProxyGroup, len(groups))
 	for i, g := range groups {
+		g.PendingSyncRouting = false
 		g.LastUpdatedMs = 0
 		g.UploadBytes = 0
 		g.DownloadBytes = 0
@@ -186,8 +329,15 @@ func normalizeSubscriptionsForHash(groups []model.ProxyGroup, profiles []model.P
 
 func (m subscriptionsModule) Export(local SyncState, platform string, _ *ModuleEnvelope) (ModuleEnvelope, error) {
 	data := subscriptionsData{
-		Groups:   append([]model.ProxyGroup(nil), local.Groups...),
-		Profiles: append([]model.ProxyProfile(nil), local.Profiles...),
+		Groups:   nonNilSlice(append([]model.ProxyGroup(nil), local.Groups...)),
+		Profiles: nonNilSlice(local.Profiles),
+	}
+	for i := range data.Groups {
+		// Preserve subscription ownership through a second-device export.
+		if data.Groups[i].PendingSyncRouting {
+			data.Groups[i].ImportMode = "FULL_CONFIG"
+		}
+		data.Groups[i].PendingSyncRouting = false
 	}
 	raw, err := json.Marshal(data)
 	if err != nil {
@@ -210,13 +360,16 @@ func (subscriptionsModule) Apply(local *SyncState, env ModuleEnvelope, _ string)
 	if err := json.Unmarshal(env.Data, &data); err != nil {
 		return false, fmt.Errorf("decode subscriptions module: %w", err)
 	}
-	local.Groups = append([]model.ProxyGroup(nil), data.Groups...)
-	local.Profiles = append([]model.ProxyProfile(nil), data.Profiles...)
+	local.Groups = nonNilSlice(data.Groups)
+	for i := range local.Groups {
+		local.Groups[i].PendingSyncRouting = false
+	}
+	local.Profiles = nonNilSlice(data.Profiles)
 	return true, nil
 }
 
 func (subscriptionsModule) Compatible(env ModuleEnvelope, _ string) bool {
-	return len(env.Data) > 0 && env.Version >= 1
+	return len(env.Data) > 0 && env.Version == 1
 }
 
 func (subscriptionsModule) LocalCount(local SyncState, _ string) int { return len(local.Profiles) }
@@ -255,8 +408,8 @@ func (m policyGroupsModule) buildData(local SyncState) policyGroupsData {
 	pgs := make([]model.PolicyGroup, len(local.PolicyGroups))
 	for i, pg := range local.PolicyGroups {
 		cp := pg
-		cp.MemberRefs = append([]string(nil), pg.MemberRefs...)
-		cp.SourceGroupIds = append([]int64(nil), pg.SourceGroupIds...)
+		cp.MemberRefs = nonNilSlice(pg.MemberRefs)
+		cp.SourceGroupIds = nonNilSlice(pg.SourceGroupIds)
 		pgs[i] = cp
 	}
 	return policyGroupsData{
@@ -264,6 +417,17 @@ func (m policyGroupsModule) buildData(local SyncState) policyGroupsData {
 		PolicyGroupsEnabled: local.Settings.PolicyGroupsEnabled,
 		StripGroupEmojis:    &strip,
 	}
+}
+
+func normalizePolicyGroupsForHash(in policyGroupsData) policyGroupsData {
+	out := in
+	pgs := make([]model.PolicyGroup, len(in.PolicyGroups))
+	for i, pg := range in.PolicyGroups {
+		pg.ID = 0
+		pgs[i] = pg
+	}
+	out.PolicyGroups = pgs
+	return out
 }
 
 func (m policyGroupsModule) Export(local SyncState, platform string, _ *ModuleEnvelope) (ModuleEnvelope, error) {
@@ -278,7 +442,7 @@ func (m policyGroupsModule) Export(local SyncState, platform string, _ *ModuleEn
 		UpdatedAtMs: model.NowMs(),
 		DeviceName:  DeviceName(),
 		Platform:    platform,
-		Hash:        canonicalHash(data),
+		Hash:        canonicalHash(normalizePolicyGroupsForHash(data)),
 		ItemCount:   len(data.PolicyGroups),
 		Data:        raw,
 	}, nil
@@ -289,11 +453,7 @@ func (policyGroupsModule) Apply(local *SyncState, env ModuleEnvelope, _ string) 
 	if err := json.Unmarshal(env.Data, &data); err != nil {
 		return false, fmt.Errorf("decode policy_groups module: %w", err)
 	}
-	if data.PolicyGroups != nil {
-		local.PolicyGroups = append([]model.PolicyGroup(nil), data.PolicyGroups...)
-	} else {
-		local.PolicyGroups = []model.PolicyGroup{}
-	}
+	local.PolicyGroups = nonNilSlice(data.PolicyGroups)
 	local.Settings.PolicyGroupsEnabled = data.PolicyGroupsEnabled
 	if data.StripGroupEmojis != nil {
 		local.Settings.StripGroupEmojis = *data.StripGroupEmojis
@@ -302,7 +462,7 @@ func (policyGroupsModule) Apply(local *SyncState, env ModuleEnvelope, _ string) 
 }
 
 func (policyGroupsModule) Compatible(env ModuleEnvelope, _ string) bool {
-	return len(env.Data) > 0 && env.Version >= 1
+	return len(env.Data) > 0 && env.Version == 1
 }
 func (policyGroupsModule) LocalCount(local SyncState, _ string) int { return len(local.PolicyGroups) }
 func (policyGroupsModule) RemoteCount(env ModuleEnvelope, _ string) int {
@@ -316,7 +476,7 @@ func (policyGroupsModule) RemoteCount(env ModuleEnvelope, _ string) int {
 	return 0
 }
 func (m policyGroupsModule) LocalHash(local SyncState, _ string) string {
-	return canonicalHash(m.buildData(local))
+	return canonicalHash(normalizePolicyGroupsForHash(m.buildData(local)))
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +488,39 @@ type routingData struct {
 	Rules                  []model.RoutingRule    `json:"rules"`
 	ActiveRoutingProfileID string                 `json:"activeRoutingProfileId,omitempty"`
 	RuleSetSource          string                 `json:"ruleSetSource,omitempty"`
+	FullConfigFinals       map[int64]string       `json:"fullConfigFinals,omitempty"`
+}
+
+func fullConfigFinals(groups []model.ProxyGroup) map[int64]string {
+	out := map[int64]string{}
+	for _, g := range groups {
+		if g.ID > 0 && strings.EqualFold(g.ImportMode, "FULL_CONFIG") {
+			out[g.ID] = g.FinalOutbound
+		}
+	}
+	return out
+}
+
+// The presence of a global routing module alone proves nothing about a specific
+// subscription. New documents carry the final alongside the rules (even MATCH-only).
+func bindRouting(groups []model.ProxyGroup, data routingData) {
+	owned := map[int64]bool{}
+	for _, r := range data.Rules {
+		owned[r.OriginGroupId] = true
+	}
+	for i := range groups {
+		g := &groups[i]
+		if !strings.EqualFold(g.ImportMode, "FULL_CONFIG") {
+			continue
+		}
+		if ref, ok := data.FullConfigFinals[g.ID]; ok {
+			g.FinalOutbound = ref
+		} else if !owned[g.ID] {
+			g.ImportMode = "NODES_ONLY"
+			g.FinalOutbound = ""
+			g.PendingSyncRouting = true
+		}
+	}
 }
 
 type routingModule struct{}
@@ -338,8 +531,9 @@ func (routingModule) Scope() string { return ScopeShared }
 
 func (routingModule) buildData(local SyncState) routingData {
 	return routingData{
-		RoutingProfiles:        append([]model.RoutingProfile(nil), local.RoutingProfiles...),
-		Rules:                  append([]model.RoutingRule(nil), local.Rules...),
+		FullConfigFinals:       fullConfigFinals(local.Groups),
+		RoutingProfiles:        nonNilSlice(local.RoutingProfiles),
+		Rules:                  nonNilSlice(local.Rules),
 		ActiveRoutingProfileID: local.Settings.ActiveRoutingProfileID,
 		RuleSetSource:          local.Settings.RuleSetSource,
 	}
@@ -366,6 +560,19 @@ func normalizeRoutingForHash(in routingData) routingData {
 	if strings.TrimSpace(out.ActiveRoutingProfileID) == "" {
 		out.ActiveRoutingProfileID = model.DefaultRoutingProfileID
 	}
+	rules := make([]model.RoutingRule, len(out.Rules))
+	for i, r := range out.Rules {
+		r.ID = 0
+		// P2-01: Normalize profileId symmetrically with Android (`""` for subscription-owned rules,
+		// `"default"` for global rules with blank profileId).
+		if r.OriginGroupId > 0 && !r.UserManaged {
+			r.ProfileID = ""
+		} else if strings.TrimSpace(r.ProfileID) == "" {
+			r.ProfileID = model.DefaultRoutingProfileID
+		}
+		rules[i] = r
+	}
+	out.Rules = rules
 	return out
 }
 
@@ -392,9 +599,9 @@ func (routingModule) Apply(local *SyncState, env ModuleEnvelope, _ string) (bool
 	if err := json.Unmarshal(env.Data, &data); err != nil {
 		return false, fmt.Errorf("decode routing module: %w", err)
 	}
-	local.Rules = append([]model.RoutingRule(nil), data.Rules...)
+	local.Rules = nonNilSlice(data.Rules)
 	if len(data.RoutingProfiles) > 0 {
-		local.RoutingProfiles = append([]model.RoutingProfile(nil), data.RoutingProfiles...)
+		local.RoutingProfiles = nonNilSlice(data.RoutingProfiles)
 	}
 	if strings.TrimSpace(data.ActiveRoutingProfileID) != "" {
 		local.Settings.ActiveRoutingProfileID = strings.TrimSpace(data.ActiveRoutingProfileID)
@@ -406,7 +613,7 @@ func (routingModule) Apply(local *SyncState, env ModuleEnvelope, _ string) (bool
 }
 
 func (routingModule) Compatible(env ModuleEnvelope, _ string) bool {
-	return len(env.Data) > 0 && env.Version >= 1
+	return len(env.Data) > 0 && env.Version == 1
 }
 func (routingModule) LocalCount(local SyncState, _ string) int { return len(local.Rules) }
 func (routingModule) RemoteCount(env ModuleEnvelope, _ string) int {
@@ -443,8 +650,12 @@ func normalizeRuleSetsForHash(in []model.RuleSetEntry) customRuleSetsData {
 		r.Ready = false
 		r.FileSizeBytes = 0
 		r.LastUpdatedMs = 0
+		r.LastError = ""
 		out[i] = r
 	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Tag) < strings.ToLower(out[j].Tag)
+	})
 	return customRuleSetsData{CustomRuleSets: out}
 }
 
@@ -474,16 +685,12 @@ func (customRuleSetsModule) Apply(local *SyncState, env ModuleEnvelope, _ string
 	if err := json.Unmarshal(env.Data, &data); err != nil {
 		return false, fmt.Errorf("decode custom_rulesets module: %w", err)
 	}
-	if data.CustomRuleSets == nil {
-		local.CustomRuleSets = []model.RuleSetEntry{}
-	} else {
-		local.CustomRuleSets = append([]model.RuleSetEntry(nil), data.CustomRuleSets...)
-	}
+	local.CustomRuleSets = nonNilSlice(data.CustomRuleSets)
 	return true, nil
 }
 
 func (customRuleSetsModule) Compatible(env ModuleEnvelope, _ string) bool {
-	return len(env.Data) > 0 && env.Version >= 1
+	return len(env.Data) > 0 && env.Version == 1
 }
 func (customRuleSetsModule) LocalCount(local SyncState, _ string) int {
 	return len(local.CustomRuleSets)
@@ -507,27 +714,28 @@ func (customRuleSetsModule) LocalHash(local SyncState, _ string) string {
 // ---------------------------------------------------------------------------
 
 type proxyNetworkData struct {
-	OutboundMode         string `json:"outboundMode"`
-	AllowLan             bool   `json:"allowLan"`
-	StrictRoute          bool   `json:"strictRoute"`
-	Ipv6Mode             string `json:"ipv6Mode"`
-	TunMtu               int    `json:"tunMtu"`
-	TunStack             string `json:"tunStack"`
-	SniffEnabled         bool   `json:"sniffEnabled"`
-	ResolveDestination   bool   `json:"resolveDestination"`
-	BypassLan            bool   `json:"bypassLan"`
-	BypassLanInCore      bool   `json:"bypassLanInCore"`
-	RemoteDns            string `json:"remoteDns"`
-	RemoteDnsStrategy    string `json:"remoteDnsStrategy"`
-	DirectDns            string `json:"directDns"`
-	DirectDnsStrategy    string `json:"directDnsStrategy"`
-	ServerDomainStrategy string `json:"serverDomainStrategy"`
-	EnableDnsRouting     bool   `json:"enableDnsRouting"`
-	EnableFakeDns        bool   `json:"enableFakeDns"`
-	UrlTestUrl           string `json:"urlTestUrl"`
-	UrlTestConcurrency   int    `json:"urlTestConcurrency"`
-	OverrideJson         string `json:"overrideJson,omitempty"`
-	LegacyV1             bool   `json:"legacyV1,omitempty"`
+	OutboundMode           string  `json:"outboundMode"`
+	AllowLan               bool    `json:"allowLan"`
+	StrictRoute            bool    `json:"strictRoute"`
+	Ipv6Mode               string  `json:"ipv6Mode"`
+	TunMtu                 int     `json:"tunMtu"`
+	TunStack               string  `json:"tunStack"`
+	SniffEnabled           bool    `json:"sniffEnabled"`
+	ResolveDestination     bool    `json:"resolveDestination"`
+	BypassLan              bool    `json:"bypassLan"`
+	BypassLanInCore        bool    `json:"bypassLanInCore"`
+	RemoteDns              string  `json:"remoteDns"`
+	RemoteDnsStrategy      string  `json:"remoteDnsStrategy"`
+	DirectDns              string  `json:"directDns"`
+	DirectDnsStrategy      string  `json:"directDnsStrategy"`
+	LocalDnsDomainSuffixes *string `json:"localDnsDomainSuffixes,omitempty"`
+	ServerDomainStrategy   string  `json:"serverDomainStrategy"`
+	EnableDnsRouting       bool    `json:"enableDnsRouting"`
+	EnableFakeDns          bool    `json:"enableFakeDns"`
+	UrlTestUrl             string  `json:"urlTestUrl"`
+	UrlTestConcurrency     int     `json:"urlTestConcurrency"`
+	OverrideJson           string  `json:"overrideJson,omitempty"`
+	LegacyV1               bool    `json:"legacyV1,omitempty"`
 }
 
 type proxyNetworkModule struct{}
@@ -536,34 +744,76 @@ func (proxyNetworkModule) ID() string    { return ModuleProxyNetwork }
 func (proxyNetworkModule) Version() int  { return 1 }
 func (proxyNetworkModule) Scope() string { return ScopeShared }
 
+func strPtrIfNonEmpty(s string) *string {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return nil
+	}
+	return &t
+}
+
 func (proxyNetworkModule) buildData(local SyncState) proxyNetworkData {
 	s := local.Settings
 	return proxyNetworkData{
-		OutboundMode:         s.OutboundMode,
-		AllowLan:             s.AllowLan,
-		StrictRoute:          s.StrictRoute,
-		Ipv6Mode:             s.Ipv6Mode,
-		TunMtu:               s.TunMtu,
-		TunStack:             s.TunStack,
-		SniffEnabled:         s.SniffEnabled,
-		ResolveDestination:   s.ResolveDestination,
-		BypassLan:            s.BypassLan,
-		BypassLanInCore:      s.BypassLanInCore,
-		RemoteDns:            s.RemoteDns,
-		RemoteDnsStrategy:    s.RemoteDnsStrategy,
-		DirectDns:            s.DirectDns,
-		DirectDnsStrategy:    s.DirectDnsStrategy,
-		ServerDomainStrategy: s.ServerDomainStrategy,
-		EnableDnsRouting:     s.EnableDnsRouting,
-		EnableFakeDns:        s.EnableFakeDns,
-		UrlTestUrl:           s.UrlTestUrl,
-		UrlTestConcurrency:   s.UrlTestConcurrency,
-		OverrideJson:         s.OverrideJson,
+		OutboundMode:           s.OutboundMode,
+		AllowLan:               s.AllowLan,
+		StrictRoute:            s.StrictRoute,
+		Ipv6Mode:               s.Ipv6Mode,
+		TunMtu:                 s.TunMtu,
+		TunStack:               s.TunStack,
+		SniffEnabled:           s.SniffEnabled,
+		ResolveDestination:     s.ResolveDestination,
+		BypassLan:              s.BypassLan,
+		BypassLanInCore:        s.BypassLanInCore,
+		RemoteDns:              s.RemoteDns,
+		RemoteDnsStrategy:      s.RemoteDnsStrategy,
+		DirectDns:              s.DirectDns,
+		DirectDnsStrategy:      s.DirectDnsStrategy,
+		LocalDnsDomainSuffixes: strPtrIfNonEmpty(s.LocalDnsDomainSuffixes),
+		ServerDomainStrategy:   s.ServerDomainStrategy,
+		EnableDnsRouting:       s.EnableDnsRouting,
+		EnableFakeDns:          s.EnableFakeDns,
+		UrlTestUrl:             s.UrlTestUrl,
+		UrlTestConcurrency:     s.UrlTestConcurrency,
+		OverrideJson:           s.OverrideJson,
 	}
 }
 
-func (m proxyNetworkModule) Export(local SyncState, platform string, _ *ModuleEnvelope) (ModuleEnvelope, error) {
+func normalizeProxyNetworkForHash(in proxyNetworkData) proxyNetworkData {
+	if in.LocalDnsDomainSuffixes != nil {
+		trimmed := strings.TrimSpace(*in.LocalDnsDomainSuffixes)
+		if trimmed == "" {
+			in.LocalDnsDomainSuffixes = nil
+		} else {
+			in.LocalDnsDomainSuffixes = &trimmed
+		}
+	}
+	in.LegacyV1 = false
+	return in
+}
+
+func (m proxyNetworkModule) Export(local SyncState, platform string, prev *ModuleEnvelope) (ModuleEnvelope, error) {
 	data := m.buildData(local)
+	// P1-07: `localDnsDomainSuffixes` is Android-owned (Desktop has no UI to edit it).
+	// When pushing from Desktop onto an existing remote proxy_network module, ALWAYS preserve
+	// the latest remote value (including an explicit empty string "" cleared on Android) so a
+	// stale Desktop cache never resurrects suffixes Android already deleted!
+	if !strings.EqualFold(platform, "android") && prev != nil && len(prev.Data) > 0 {
+		var prevObj map[string]json.RawMessage
+		if json.Unmarshal(prev.Data, &prevObj) == nil {
+			if rawSuffix, hasKey := prevObj["localDnsDomainSuffixes"]; hasKey {
+				var s string
+				if json.Unmarshal(rawSuffix, &s) == nil {
+					trimmed := strings.TrimSpace(s)
+					data.LocalDnsDomainSuffixes = &trimmed
+				} else {
+					data.LocalDnsDomainSuffixes = nil
+				}
+			} else {
+				data.LocalDnsDomainSuffixes = nil
+			}
+		}
+	}
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return ModuleEnvelope{}, err
@@ -574,7 +824,7 @@ func (m proxyNetworkModule) Export(local SyncState, platform string, _ *ModuleEn
 		UpdatedAtMs: model.NowMs(),
 		DeviceName:  DeviceName(),
 		Platform:    platform,
-		Hash:        canonicalHash(data),
+		Hash:        canonicalHash(normalizeProxyNetworkForHash(data)),
 		ItemCount:   1,
 		Data:        raw,
 	}, nil
@@ -616,6 +866,20 @@ func (proxyNetworkModule) Apply(local *SyncState, env ModuleEnvelope, _ string) 
 	if data.DirectDnsStrategy != "" {
 		dst.DirectDnsStrategy = data.DirectDnsStrategy
 	}
+	// Preserve Android's localDnsDomainSuffixes across Desktop pull->push round-trips,
+	// including clearing to "" when Android explicitly cleared it.
+	var rawObj map[string]json.RawMessage
+	if json.Unmarshal(env.Data, &rawObj) == nil {
+		if _, hasSuffixes := rawObj["localDnsDomainSuffixes"]; hasSuffixes {
+			if data.LocalDnsDomainSuffixes != nil {
+				dst.LocalDnsDomainSuffixes = strings.TrimSpace(*data.LocalDnsDomainSuffixes)
+			} else {
+				dst.LocalDnsDomainSuffixes = ""
+			}
+		} else if !data.LegacyV1 {
+			dst.LocalDnsDomainSuffixes = ""
+		}
+	}
 	if data.ServerDomainStrategy != "" {
 		dst.ServerDomainStrategy = data.ServerDomainStrategy
 	}
@@ -634,12 +898,12 @@ func (proxyNetworkModule) Apply(local *SyncState, env ModuleEnvelope, _ string) 
 }
 
 func (proxyNetworkModule) Compatible(env ModuleEnvelope, _ string) bool {
-	return len(env.Data) > 0 && env.Version >= 1
+	return len(env.Data) > 0 && env.Version == 1
 }
 func (proxyNetworkModule) LocalCount(_ SyncState, _ string) int       { return 1 }
 func (proxyNetworkModule) RemoteCount(_ ModuleEnvelope, _ string) int { return 1 }
 func (m proxyNetworkModule) LocalHash(local SyncState, _ string) string {
-	return canonicalHash(m.buildData(local))
+	return canonicalHash(normalizeProxyNetworkForHash(m.buildData(local)))
 }
 
 // ---------------------------------------------------------------------------
@@ -896,6 +1160,11 @@ func (appearanceModule) buildData(local SyncState) appearanceData {
 	}
 }
 
+func normalizeAppearanceForHash(in appearanceData) appearanceData {
+	in.DashboardStyle = strings.ToLower(strings.TrimSpace(in.DashboardStyle))
+	return in
+}
+
 func (m appearanceModule) Export(local SyncState, platform string, _ *ModuleEnvelope) (ModuleEnvelope, error) {
 	data := m.buildData(local)
 	raw, err := json.Marshal(data)
@@ -908,7 +1177,7 @@ func (m appearanceModule) Export(local SyncState, platform string, _ *ModuleEnve
 		UpdatedAtMs: model.NowMs(),
 		DeviceName:  DeviceName(),
 		Platform:    platform,
-		Hash:        canonicalHash(data),
+		Hash:        canonicalHash(normalizeAppearanceForHash(data)),
 		ItemCount:   1,
 		Data:        raw,
 	}, nil
@@ -941,12 +1210,12 @@ func (appearanceModule) Apply(local *SyncState, env ModuleEnvelope, _ string) (b
 }
 
 func (appearanceModule) Compatible(env ModuleEnvelope, _ string) bool {
-	return len(env.Data) > 0 && env.Version >= 1
+	return len(env.Data) > 0 && env.Version == 1
 }
 func (appearanceModule) LocalCount(_ SyncState, _ string) int       { return 1 }
 func (appearanceModule) RemoteCount(_ ModuleEnvelope, _ string) int { return 1 }
 func (m appearanceModule) LocalHash(local SyncState, _ string) string {
-	return canonicalHash(m.buildData(local))
+	return canonicalHash(normalizeAppearanceForHash(m.buildData(local)))
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +1231,12 @@ func (e *Engine) NormalizePayload(p *SyncPayload) map[string]ModuleEnvelope {
 	}
 	for k, v := range p.Modules {
 		out[k] = v
+	}
+
+	// For v2 modular backups, `Modules` is authoritative (even when empty): a module absent
+	// from `Modules` was never uploaded and must never be synthesized from v1 fields.
+	if p.EngineVersion >= EngineVersion {
+		return out
 	}
 
 	// Project any missing canonical modules from v1 top-level fields.
@@ -991,11 +1266,12 @@ func (e *Engine) NormalizePayload(p *SyncPayload) map[string]ModuleEnvelope {
 			StripGroupEmojis:    p.SharedSettings.StripGroupEmojis,
 		}
 		if raw, err := json.Marshal(d); err == nil {
-			out[ModulePolicyGroups] = synthMeta(policyGroupsModule{}, raw, len(d.PolicyGroups), d)
+			out[ModulePolicyGroups] = synthMeta(policyGroupsModule{}, raw, len(d.PolicyGroups), normalizePolicyGroupsForHash(d))
 		}
 	}
 	if _, ok := out[ModuleRouting]; !ok {
 		d := routingData{
+			FullConfigFinals:       fullConfigFinals(p.Groups),
 			RoutingProfiles:        p.RoutingProfiles,
 			Rules:                  p.Rules,
 			ActiveRoutingProfileID: p.SharedSettings.ActiveRoutingProfileID,
@@ -1014,30 +1290,30 @@ func (e *Engine) NormalizePayload(p *SyncPayload) map[string]ModuleEnvelope {
 	if _, ok := out[ModuleProxyNetwork]; !ok {
 		s := p.SharedSettings
 		d := proxyNetworkData{
-			OutboundMode:         s.OutboundMode,
-			AllowLan:             s.AllowLan,
-			StrictRoute:          s.StrictRoute,
-			Ipv6Mode:             s.Ipv6Mode,
-			TunMtu:               s.TunMtu,
-			TunStack:             s.TunStack,
-			SniffEnabled:         s.SniffEnabled,
-			ResolveDestination:   s.ResolveDestination,
-			BypassLan:            s.BypassLan,
-			BypassLanInCore:      s.BypassLanInCore,
-			RemoteDns:            s.RemoteDns,
-			RemoteDnsStrategy:    s.RemoteDnsStrategy,
-			DirectDns:            s.DirectDns,
-			DirectDnsStrategy:    s.DirectDnsStrategy,
-			ServerDomainStrategy: s.ServerDomainStrategy,
-			EnableDnsRouting:     s.EnableDnsRouting,
-			EnableFakeDns:        s.EnableFakeDns,
-			UrlTestUrl:           s.UrlTestUrl,
-			UrlTestConcurrency:   s.UrlTestConcurrency,
-			OverrideJson:         s.OverrideJson,
-			LegacyV1:             p.EngineVersion < EngineVersion,
+			OutboundMode:           s.OutboundMode,
+			AllowLan:               s.AllowLan,
+			StrictRoute:            s.StrictRoute,
+			Ipv6Mode:               s.Ipv6Mode,
+			TunMtu:                 s.TunMtu,
+			TunStack:               s.TunStack,
+			SniffEnabled:           s.SniffEnabled,
+			ResolveDestination:     s.ResolveDestination,
+			BypassLan:              s.BypassLan,
+			BypassLanInCore:        s.BypassLanInCore,
+			RemoteDns:              s.RemoteDns,
+			RemoteDnsStrategy:      s.RemoteDnsStrategy,
+			DirectDns:              s.DirectDns,
+			DirectDnsStrategy:      s.DirectDnsStrategy,
+			LocalDnsDomainSuffixes: strPtrIfNonEmpty(s.LocalDnsDomainSuffixes),
+			ServerDomainStrategy:   s.ServerDomainStrategy,
+			EnableDnsRouting:       s.EnableDnsRouting,
+			EnableFakeDns:          s.EnableFakeDns,
+			UrlTestUrl:             s.UrlTestUrl,
+			UrlTestConcurrency:     s.UrlTestConcurrency,
+			OverrideJson:           s.OverrideJson,
+			LegacyV1:               p.EngineVersion < EngineVersion,
 		}
-		hashData := d
-		hashData.LegacyV1 = false
+		hashData := normalizeProxyNetworkForHash(d)
 		if raw, err := json.Marshal(d); err == nil {
 			out[ModuleProxyNetwork] = synthMeta(proxyNetworkModule{}, raw, 1, hashData)
 		}
@@ -1065,11 +1341,436 @@ func (e *Engine) NormalizePayload(p *SyncPayload) map[string]ModuleEnvelope {
 			ProxyGridColumns: s.ProxyGridColumns,
 		}
 		if raw, err := json.Marshal(d); err == nil {
-			out[ModuleAppearance] = synthMeta(appearanceModule{}, raw, 1, d)
+			out[ModuleAppearance] = synthMeta(appearanceModule{}, raw, 1, normalizeAppearanceForHash(d))
 		}
 	}
 
 	return out
+}
+
+var syncRuleSetTagRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._!-]{0,63}$`)
+
+func validateSyncRuleSetTag(raw string) (string, bool) {
+	tag := strings.ToLower(strings.TrimSpace(raw))
+	if tag == "" || strings.Contains(tag, "..") || !syncRuleSetTagRe.MatchString(tag) {
+		return "", false
+	}
+	switch tag {
+	case "geosite-private", "geosite-cn", "geosite-geolocation-!cn", "geosite-telegram",
+		"geosite-category-ai-!cn", "geosite-category-ads-all", "geoip-cn":
+		return "", false
+	}
+	return tag, true
+}
+
+func canProjectV1(modules map[string]ModuleEnvelope) bool {
+	subs, hasSubs := modules[ModuleSubscriptions]
+	routing, hasRouting := modules[ModuleRouting]
+	if !hasSubs || subs.Version != 1 || !hasRouting || routing.Version != 1 {
+		return false
+	}
+	for _, id := range AllModuleIDs {
+		env, exists := modules[id]
+		if !exists {
+			continue
+		}
+		if env.Version == 1 && validateModuleStructure(id, env) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func validateModuleStructure(id string, env ModuleEnvelope) error {
+	return validateModuleStructureForPlatform(id, env, "")
+}
+
+func validateModuleStructureForPlatform(id string, env ModuleEnvelope, targetPlatform string) error {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(env.Data, &obj); err != nil || obj == nil {
+		return fmt.Errorf("module %s payload is not a JSON object", id)
+	}
+	checkArrayField := func(raw json.RawMessage, field string) (int, error) {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return 0, fmt.Errorf("module %s missing required %s field", id, field)
+		}
+		if bytes.Equal(trimmed, []byte("null")) {
+			return 0, nil
+		}
+		var arr []json.RawMessage
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return 0, fmt.Errorf("module %s has invalid %s field", id, field)
+		}
+		return len(arr), nil
+	}
+	switch id {
+	case ModuleSubscriptions:
+		gRaw, okG := obj["groups"]
+		pRaw, okP := obj["profiles"]
+		if !okG || !okP {
+			return fmt.Errorf("subscriptions module missing required groups/profiles fields")
+		}
+		if _, err := checkArrayField(gRaw, "groups"); err != nil {
+			return err
+		}
+		pCount, err := checkArrayField(pRaw, "profiles")
+		if err != nil {
+			return err
+		}
+		// P1-05 & P1-08 (T11): Reject negative itemCount and ANY non-zero itemCount mismatch
+		// (both empty-array truncation and non-empty truncation like 100 -> 1).
+		if env.ItemCount < 0 {
+			return fmt.Errorf("subscriptions module has negative itemCount %d", env.ItemCount)
+		}
+		if env.ItemCount > 0 && pCount != env.ItemCount {
+			return fmt.Errorf("subscriptions module declares %d nodes but contains %d profiles", env.ItemCount, pCount)
+		}
+		var decoded subscriptionsData
+		if err := json.Unmarshal(env.Data, &decoded); err != nil {
+			return fmt.Errorf("subscriptions module decode failed: %w", err)
+		}
+		groupIDs := make(map[int64]struct{}, len(decoded.Groups))
+		for _, g := range decoded.Groups {
+			if g.ID <= 0 || g.ID == 1<<63-1 {
+				return fmt.Errorf("invalid subscription group id")
+			}
+			if g.ID > 0 {
+				if _, dup := groupIDs[g.ID]; dup {
+					return fmt.Errorf("subscriptions module contains duplicate group id %d", g.ID)
+				}
+				groupIDs[g.ID] = struct{}{}
+			}
+		}
+		profileIDs := make(map[int64]struct{}, len(decoded.Profiles))
+		for _, p := range decoded.Profiles {
+			if p.ID <= 0 || p.ID == 1<<63-1 {
+				return fmt.Errorf("invalid subscription profile id")
+			}
+			if p.ID > 0 {
+				if _, dup := profileIDs[p.ID]; dup {
+					return fmt.Errorf("subscriptions module contains duplicate profile id %d", p.ID)
+				}
+				profileIDs[p.ID] = struct{}{}
+			}
+			// P1-08 (T12): Any positive groupId reference MUST resolve to a declared group even
+			// when `groups` is empty.
+			if p.GroupID > 0 {
+				if _, exists := groupIDs[p.GroupID]; !exists {
+					return fmt.Errorf("subscriptions module profile %d references unknown groupId %d", p.ID, p.GroupID)
+				}
+			}
+		}
+	case ModuleRouting:
+		rRaw, ok := obj["rules"]
+		if !ok {
+			return fmt.Errorf("routing module missing required rules field")
+		}
+		rCount, err := checkArrayField(rRaw, "rules")
+		if err != nil {
+			return err
+		}
+		if env.ItemCount < 0 {
+			return fmt.Errorf("routing module has negative itemCount %d", env.ItemCount)
+		}
+		if env.ItemCount > 0 && rCount != env.ItemCount {
+			return fmt.Errorf("routing module declares %d items but contains %d rules", env.ItemCount, rCount)
+		}
+		var decoded routingData
+		if err := json.Unmarshal(env.Data, &decoded); err != nil {
+			return fmt.Errorf("routing module decode failed: %w", err)
+		}
+		// P1-10A (T27): Reject duplicate positive rule IDs and duplicate routing profile IDs.
+		seenRuleIDs := make(map[int64]struct{}, len(decoded.Rules))
+		for _, r := range decoded.Rules {
+			if strings.TrimSpace(r.Outbound) == "" {
+				return fmt.Errorf("routing rule %d missing outbound", r.ID)
+			}
+			if r.ID > 0 {
+				if _, dup := seenRuleIDs[r.ID]; dup || r.ID == 1<<63-1 {
+					return fmt.Errorf("routing module contains duplicate rule id %d", r.ID)
+				}
+				seenRuleIDs[r.ID] = struct{}{}
+			}
+		}
+		seenRPIDs := make(map[string]struct{}, len(decoded.RoutingProfiles))
+		for _, rp := range decoded.RoutingProfiles {
+			id := strings.TrimSpace(rp.ID)
+			if id == "" {
+				return fmt.Errorf("blank routing profile id")
+			}
+			if id != "" {
+				if _, dup := seenRPIDs[id]; dup {
+					return fmt.Errorf("routing module contains duplicate routing profile id %q", id)
+				}
+				seenRPIDs[id] = struct{}{}
+			}
+		}
+	case ModulePolicyGroups:
+		pgRaw, ok := obj["policyGroups"]
+		if !ok {
+			return fmt.Errorf("policy_groups module missing required policyGroups field")
+		}
+		pgCount, err := checkArrayField(pgRaw, "policyGroups")
+		if err != nil {
+			return err
+		}
+		if env.ItemCount < 0 {
+			return fmt.Errorf("policy_groups module has negative itemCount %d", env.ItemCount)
+		}
+		if env.ItemCount > 0 && pgCount != env.ItemCount {
+			return fmt.Errorf("policy_groups module declares %d items but contains %d policyGroups", env.ItemCount, pgCount)
+		}
+		var decoded policyGroupsData
+		if err := json.Unmarshal(env.Data, &decoded); err != nil {
+			return fmt.Errorf("policy_groups module decode failed: %w", err)
+		}
+		// P1-10A: Enforce composite uniqueness (tag, originGroupId) and non-empty tag.
+		type pgKey struct {
+			tag    string
+			origin int64
+		}
+		seenPG := make(map[pgKey]struct{}, len(decoded.PolicyGroups))
+		seenIDs := map[int64]bool{}
+		for _, pg := range decoded.PolicyGroups {
+			cleanTag := strings.TrimSpace(pg.Tag)
+			if pg.ID > 0 && (pg.ID == 1<<63-1 || seenIDs[pg.ID]) {
+				return fmt.Errorf("invalid or duplicate policy group id")
+			}
+			seenIDs[pg.ID] = true
+			if cleanTag == "" || strings.EqualFold(cleanTag, "direct") || strings.EqualFold(cleanTag, "block") {
+				return fmt.Errorf("policy_groups module contains blank group tag")
+			}
+			origin := pg.OriginGroupId
+			if origin < 0 {
+				origin = 0
+			}
+			k := pgKey{tag: cleanTag, origin: origin}
+			if _, dup := seenPG[k]; dup {
+				return fmt.Errorf("policy_groups module contains duplicate group (%q, origin=%d)", cleanTag, origin)
+			}
+			seenPG[k] = struct{}{}
+		}
+	case ModuleCustomRuleSets:
+		rsRaw, ok := obj["customRuleSets"]
+		if !ok {
+			return fmt.Errorf("custom_rulesets module missing required customRuleSets field")
+		}
+		rsCount, err := checkArrayField(rsRaw, "customRuleSets")
+		if err != nil {
+			return err
+		}
+		if env.ItemCount < 0 {
+			return fmt.Errorf("custom_rulesets module has negative itemCount %d", env.ItemCount)
+		}
+		if env.ItemCount > 0 && rsCount != env.ItemCount {
+			return fmt.Errorf("custom_rulesets module declares %d items but contains %d customRuleSets", env.ItemCount, rsCount)
+		}
+		var decoded customRuleSetsData
+		if err := json.Unmarshal(env.Data, &decoded); err != nil {
+			return fmt.Errorf("custom_rulesets module decode failed: %w", err)
+		}
+		// P1-10B (T27): Validate every element's tag/uniqueness/source URL so invalid entries
+		// cannot pass array-length checks and later be dropped into a silent wipe.
+		seenTags := make(map[string]struct{}, len(decoded.CustomRuleSets))
+		for _, rs := range decoded.CustomRuleSets {
+			tag, okTag := validateSyncRuleSetTag(rs.Tag)
+			if !okTag {
+				return fmt.Errorf("custom_rulesets module contains invalid or bundled tag %q", rs.Tag)
+			}
+			if _, dup := seenTags[tag]; dup {
+				return fmt.Errorf("custom_rulesets module contains duplicate tag %q", tag)
+			}
+			seenTags[tag] = struct{}{}
+			if !strings.EqualFold(strings.TrimSpace(rs.SourceType), "CATALOG") && strings.TrimSpace(rs.URL) == "" {
+				return fmt.Errorf("custom_rulesets module entry %q is missing source URL", tag)
+			}
+		}
+	case ModuleProxyNetwork:
+		// P1-10C (T27): Reject empty `{}` proxy_network objects that would reset valid settings.
+		modeRaw, hasMode := obj["outboundMode"]
+		var modeStr string
+		if !hasMode || json.Unmarshal(modeRaw, &modeStr) != nil {
+			return fmt.Errorf("proxy_network module missing required outboundMode")
+		}
+		switch strings.ToUpper(strings.TrimSpace(modeStr)) {
+		case "RULE", "GLOBAL", "DIRECT":
+		default:
+			return fmt.Errorf("proxy_network module has invalid outboundMode %q", modeStr)
+		}
+		for _, key := range []string{"strictRoute", "allowLan", "bypassLan", "bypassLanInCore", "sniffEnabled", "resolveDestination", "enableDnsRouting", "enableFakeDns"} {
+			if v := string(obj[key]); v != "true" && v != "false" {
+				return fmt.Errorf("proxy_network missing %s", key)
+			}
+		}
+		var decoded proxyNetworkData
+		if err := json.Unmarshal(env.Data, &decoded); err != nil {
+			return fmt.Errorf("proxy_network module decode failed: %w", err)
+		}
+	case ModulePerApp:
+		byPlatRaw, hasPlat := obj["byPlatform"]
+		if !hasPlat {
+			return fmt.Errorf("per_app module missing required byPlatform object")
+		}
+		var platMap map[string]json.RawMessage
+		if err := json.Unmarshal(byPlatRaw, &platMap); err != nil || platMap == nil {
+			return fmt.Errorf("per_app module has invalid byPlatform object")
+		}
+		for platform, raw := range platMap {
+			switch platform {
+			case "android", "windows", "linux", "darwin":
+			default:
+				continue
+			}
+			// When validating a pull/inspect for a specific OS, do not let a legacy/foreign
+			// platform slice block applying this platform's own valid per-app snapshot.
+			if targetPlatform != "" && !strings.EqualFold(platform, targetPlatform) {
+				var objCheck map[string]json.RawMessage
+				if json.Unmarshal(raw, &objCheck) != nil || objCheck == nil {
+					return fmt.Errorf("invalid per_app snapshot for %s", platform)
+				}
+				continue
+			}
+			var flags struct {
+				Enabled *bool `json:"perAppEnabled"`
+				Bypass  *bool `json:"perAppBypassMode"`
+			}
+			if json.Unmarshal(raw, &flags) != nil || flags.Enabled == nil || flags.Bypass == nil {
+				return fmt.Errorf("invalid per_app snapshot for %s", platform)
+			}
+		}
+		var decoded perAppData
+		if err := json.Unmarshal(env.Data, &decoded); err != nil {
+			return fmt.Errorf("per_app module decode failed: %w", err)
+		}
+	case ModuleAppearance:
+		var decoded appearanceData
+		if err := json.Unmarshal(env.Data, &decoded); err != nil {
+			return fmt.Errorf("appearance module decode failed: %w", err)
+		}
+		if len(obj) == 0 || (strings.TrimSpace(decoded.ThemeMode) == "" && strings.TrimSpace(decoded.Language) == "") {
+			return fmt.Errorf("appearance module missing required themeMode/language fields")
+		}
+	}
+	return nil
+}
+
+func decodeSubsFromEnvelope(env ModuleEnvelope, exists bool) (*subscriptionsData, bool) {
+	if !exists || env.Version != 1 {
+		return nil, false
+	}
+	if validateModuleStructure(ModuleSubscriptions, env) != nil {
+		return nil, false
+	}
+	var data subscriptionsData
+	if json.Unmarshal(env.Data, &data) != nil {
+		return nil, false
+	}
+	return &data, true
+}
+
+func emptyGroupReconciliation() preservedGroupReconciliation {
+	return preservedGroupReconciliation{
+		confirmed:   map[int64]int64{},
+		remap:       map[int64]int64{},
+		staleIDs:    map[int64]struct{}{},
+		validNewIDs: map[int64]struct{}{},
+	}
+}
+
+func emptyNodeReconciliation() preservedNodeReconciliation {
+	return preservedNodeReconciliation{
+		confirmed:   map[int64]int64{},
+		remap:       map[int64]int64{},
+		staleIDs:    map[int64]struct{}{},
+		validNewIDs: map[int64]struct{}{},
+	}
+}
+
+func reconcileModuleEnvelope(
+	id string,
+	env ModuleEnvelope,
+	nodeRec preservedNodeReconciliation,
+	groupRec preservedGroupReconciliation,
+) (ModuleEnvelope, error) {
+	if env.Version != 1 {
+		return env, nil
+	}
+	// P1-07 (T10): Validate structural integrity BEFORE decoding/re-serializing any preserved
+	// remote module so a corrupted module is never laundered into a valid empty module.
+	if err := validateModuleStructure(id, env); err != nil {
+		return env, fmt.Errorf("cannot reconcile corrupted remote module %s: %w", id, err)
+	}
+	switch id {
+	case ModuleRouting:
+		var data routingData
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return env, fmt.Errorf("decode routing module: %w", err)
+		}
+		kept := make([]model.RoutingRule, 0, len(data.Rules))
+		for _, r := range data.Rules {
+			mappedOrigin, ok := groupRec.remapOriginGroupID(r.OriginGroupId)
+			if !ok {
+				continue
+			}
+			r.OriginGroupId = mappedOrigin
+			r.Outbound = nodeRec.reconcileRuleOutbound(r.Outbound)
+			kept = append(kept, r)
+		}
+		data.Rules = nonNilSlice(kept)
+		finals := map[int64]string{}
+		for id, ref := range data.FullConfigFinals {
+			if gid, ok := groupRec.confirmed[id]; ok {
+				finals[gid] = nodeRec.reconcileFinal(ref)
+			}
+		}
+		data.FullConfigFinals = finals
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return env, fmt.Errorf("encode routing module: %w", err)
+		}
+		env.Data = raw
+		env.ItemCount = len(data.Rules)
+		env.Hash = canonicalHash(normalizeRoutingForHash(data))
+	case ModulePolicyGroups:
+		var data policyGroupsData
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return env, fmt.Errorf("decode policy_groups module: %w", err)
+		}
+		kept := make([]model.PolicyGroup, 0, len(data.PolicyGroups))
+		for _, pg := range data.PolicyGroups {
+			mappedOrigin, ok := groupRec.remapOriginGroupID(pg.OriginGroupId)
+			if !ok {
+				continue
+			}
+			pg.OriginGroupId = mappedOrigin
+			kept = append(kept, nodeRec.reconcilePolicyGroup(pg, &groupRec))
+		}
+		data.PolicyGroups = nonNilSlice(kept)
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return env, fmt.Errorf("encode policy_groups module: %w", err)
+		}
+		env.Data = raw
+		env.ItemCount = len(data.PolicyGroups)
+		env.Hash = canonicalHash(normalizePolicyGroupsForHash(data))
+	case ModuleProxyNetwork:
+		var data proxyNetworkData
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return env, fmt.Errorf("decode proxy_network module: %w", err)
+		}
+		nextOverride := nodeRec.reconcileOverrideJSON(data.OverrideJson)
+		if nextOverride != data.OverrideJson {
+			data.OverrideJson = nextOverride
+			raw, err := json.Marshal(data)
+			if err != nil {
+				return env, fmt.Errorf("encode proxy_network module: %w", err)
+			}
+			env.Data = raw
+			env.Hash = canonicalHash(normalizeProxyNetworkForHash(data))
+		}
+	}
+	return env, nil
 }
 
 // ComposePushPayload builds a v2-enriched, v1-backward-compatible SyncPayload by updating ONLY
@@ -1085,7 +1786,32 @@ func (e *Engine) ComposePushPayload(
 		platform = runtime.GOOS
 	}
 	selected := NormalizeModuleSelection(selectedModules)
-	modules := e.NormalizePayload(prevRemote)
+	if len(selected) == 0 {
+		return SyncPayload{}, nil, fmt.Errorf("unknown sync module selection")
+	}
+	modules := e.NormalizePayload(remoteOrNil(prevRemote))
+	prevSubsEnv, hasPrevSubs := modules[ModuleSubscriptions]
+	depMods := []string{ModuleRouting, ModulePolicyGroups, ModuleProxyNetwork}
+	if hasPrevSubs && prevSubsEnv.Version == 1 && validateModuleStructure(ModuleSubscriptions, prevSubsEnv) != nil {
+		pushingSubs := slices.Contains(selected, ModuleSubscriptions)
+		if !pushingSubs {
+			for _, depID := range depMods {
+				if slices.Contains(selected, depID) {
+					return SyncPayload{}, nil, fmt.Errorf("remote subscriptions module is corrupted; cannot push %s without replacing subscriptions", depID)
+				}
+			}
+		} else {
+			for _, depID := range depMods {
+				if !slices.Contains(selected, depID) {
+					if depEnv, exists := modules[depID]; exists && depEnv.Version == 1 {
+						return SyncPayload{}, nil, fmt.Errorf("remote subscriptions module is corrupted; include %s when replacing subscriptions", depID)
+					}
+				}
+			}
+		}
+	}
+	prevRemoteSubs, prevRemoteSubsOK := decodeSubsFromEnvelope(prevSubsEnv, hasPrevSubs)
+	var pushed []string
 
 	for _, id := range selected {
 		mod, ok := e.byID[id]
@@ -1094,6 +1820,10 @@ func (e *Engine) ComposePushPayload(
 		}
 		var prevEnv *ModuleEnvelope
 		if existing, exists := modules[id]; exists {
+			if existing.Version > mod.Version() {
+				// Preserve higher-version remote module envelope untouched instead of downgrading to v1.
+				continue
+			}
 			cp := existing
 			prevEnv = &cp
 		}
@@ -1102,6 +1832,49 @@ func (e *Engine) ComposePushPayload(
 			return SyncPayload{}, nil, fmt.Errorf("export sync module %s: %w", id, err)
 		}
 		modules[id] = env
+		pushed = append(pushed, id)
+	}
+
+	// P1-01 & P1-07: Maintain node/group reference consistency across cloud modules on split pushes,
+	// rejecting corrupted remote dependent modules instead of laundering them into valid empties.
+	if slices.Contains(pushed, ModuleSubscriptions) {
+		groupRec := emptyGroupReconciliation()
+		nodeRec := emptyNodeReconciliation()
+		if prevRemoteSubsOK {
+			groupRec = buildPreservedGroupReconciliation(prevRemoteSubs.Groups, local.Groups)
+			nodeRec = buildPreservedNodeReconciliationWithGroups(
+				prevRemoteSubs.Profiles, local.Profiles, &groupRec, prevRemoteSubs.Groups, local.Groups,
+			)
+		}
+		for _, depID := range depMods {
+			if slices.Contains(pushed, depID) {
+				continue
+			}
+			if preserved, exists := modules[depID]; exists {
+				nextEnv, err := reconcileModuleEnvelope(depID, preserved, nodeRec, groupRec)
+				if err != nil {
+					return SyncPayload{}, nil, err
+				}
+				modules[depID] = nextEnv
+			}
+		}
+	} else if prevRemoteSubsOK {
+		groupRec := buildPreservedGroupReconciliation(local.Groups, prevRemoteSubs.Groups)
+		nodeRec := buildPreservedNodeReconciliationWithGroups(
+			local.Profiles, prevRemoteSubs.Profiles, &groupRec, local.Groups, prevRemoteSubs.Groups,
+		)
+		for _, depID := range depMods {
+			if !slices.Contains(pushed, depID) {
+				continue
+			}
+			if newlyPushed, exists := modules[depID]; exists {
+				nextEnv, err := reconcileModuleEnvelope(depID, newlyPushed, nodeRec, groupRec)
+				if err != nil {
+					return SyncPayload{}, nil, err
+				}
+				modules[depID] = nextEnv
+			}
+		}
 	}
 
 	// Project the merged modular state into a canonical v1-compatible top-level payload so older
@@ -1116,11 +1889,31 @@ func (e *Engine) ComposePushPayload(
 		projected.CustomRuleSets = append([]model.RuleSetEntry(nil), prevRemote.CustomRuleSets...)
 		projected.Settings = MergePayloadIntoSettings(projected.Settings, prevRemote)
 	}
-	// Apply every known module in `modules` onto `projected` to keep v1 fields 100% in sync.
+	// Apply every compatible known module in `modules` onto `projected` to keep v1 fields 100% in sync,
+	// propagating any apply/decode failure instead of silently ignoring it (P1-07).
 	for _, mod := range e.ordered {
-		if env, ok := modules[mod.ID()]; ok {
-			_, _ = mod.Apply(&projected, env, platform)
+		if env, ok := modules[mod.ID()]; ok && env.Version == mod.Version() && validateModuleStructure(mod.ID(), env) == nil {
+			if _, err := mod.Apply(&projected, env, platform); err != nil {
+				return SyncPayload{}, nil, fmt.Errorf("project sync module %s: %w", mod.ID(), err)
+			}
 		}
+	}
+	// V1 readers cannot see module selection. Never project a standalone
+	// FULL_CONFIG final into a document that does not include its routing.
+	if env, ok := modules[ModuleRouting]; ok && env.Version == 1 && validateModuleStructure(ModuleRouting, env) == nil {
+		var data routingData
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return SyncPayload{}, nil, err
+		}
+		bindRouting(projected.Groups, data)
+	} else if slices.Contains(pushed, ModuleSubscriptions) {
+		for i := range projected.Groups {
+			projected.Groups[i].ImportMode = "NODES_ONLY"
+			projected.Groups[i].FinalOutbound = ""
+		}
+	}
+	for i := range projected.Groups {
+		projected.Groups[i].PendingSyncRouting = false
 	}
 
 	// Merge PlatformSnapshots across all platforms (preserving Android/macOS/Linux/Windows).
@@ -1145,18 +1938,22 @@ func (e *Engine) ComposePushPayload(
 
 	strip := projected.Settings.StripGroupEmojis
 	now := model.NowMs()
+	effectiveSchema := SchemaVersion
+	if !canProjectV1(modules) {
+		effectiveSchema = 0
+	}
 	payload := SyncPayload{
-		SchemaVersion:   SchemaVersion,
+		SchemaVersion:   effectiveSchema,
 		EngineVersion:   EngineVersion,
 		UpdatedAtMs:     now,
 		DeviceName:      DeviceName(),
 		Platform:        platform,
-		Groups:          projected.Groups,
-		Profiles:        projected.Profiles,
-		Rules:           projected.Rules,
-		RoutingProfiles: projected.RoutingProfiles,
-		PolicyGroups:    projected.PolicyGroups,
-		CustomRuleSets:  projected.CustomRuleSets,
+		Groups:          nonNilSlice(projected.Groups),
+		Profiles:        nonNilSlice(projected.Profiles),
+		Rules:           nonNilSlice(projected.Rules),
+		RoutingProfiles: nonNilSlice(projected.RoutingProfiles),
+		PolicyGroups:    nonNilSlice(projected.PolicyGroups),
+		CustomRuleSets:  nonNilSlice(projected.CustomRuleSets),
 		SharedSettings: SharedSettings{
 			OutboundMode:           projected.Settings.OutboundMode,
 			AllowLan:               projected.Settings.AllowLan,
@@ -1173,6 +1970,7 @@ func (e *Engine) ComposePushPayload(
 			RemoteDnsStrategy:      projected.Settings.RemoteDnsStrategy,
 			DirectDns:              projected.Settings.DirectDns,
 			DirectDnsStrategy:      projected.Settings.DirectDnsStrategy,
+			LocalDnsDomainSuffixes: strings.TrimSpace(projected.Settings.LocalDnsDomainSuffixes),
 			ServerDomainStrategy:   projected.Settings.ServerDomainStrategy,
 			EnableDnsRouting:       projected.Settings.EnableDnsRouting,
 			EnableFakeDns:          projected.Settings.EnableFakeDns,
@@ -1193,8 +1991,10 @@ func (e *Engine) ComposePushPayload(
 		PlatformSnapshots: platSnaps,
 		Modules:           modules,
 	}
-	return payload, selected, nil
+	return payload, pushed, nil
 }
+
+func remoteOrNil(p *SyncPayload) *SyncPayload { return p }
 
 // ApplyPullPayload selectively restores ONLY `selectedModules` from `remote` onto `local`,
 // skipping incompatible platform modules and leaving all unselected local domains untouched.
@@ -1212,28 +2012,1046 @@ func (e *Engine) ApplyPullPayload(
 		return next, nil, fmt.Errorf("empty remote payload")
 	}
 	selected := NormalizeModuleSelection(selectedModules)
+	if len(selected) == 0 {
+		return local, nil, fmt.Errorf("unknown sync module selection")
+	}
 	modules := e.NormalizePayload(remote)
-	var applied []string
+	subEnv, subPresent := modules[ModuleSubscriptions]
+	includeSubscriptions := slices.Contains(selected, ModuleSubscriptions) && subPresent && subEnv.Version == 1
+
+	// P1-08: Validate structural completeness of every selected v1 module BEFORE mutating state.
 	for _, id := range selected {
 		mod, ok := e.byID[id]
 		if !ok {
 			continue
 		}
 		env, exists := modules[id]
-		if !exists {
+		if !exists || env.Version != mod.Version() {
 			continue
+		}
+		if err := validateModuleStructureForPlatform(id, env, platform); err != nil {
+			return local, nil, err
+		}
+	}
+
+	// When pulling routing, policy_groups, or proxy_network WITHOUT subscriptions, reconcile
+	// incoming remote `node:<id>` and `sourceGroupIds` references against local groups/profiles
+	// using remote's read-only subscriptions module (or fail closed if absent).
+	var incomingGroupRec *preservedGroupReconciliation
+	var incomingNodeRec *preservedNodeReconciliation
+	var remoteSubsData *subscriptionsData
+	if !includeSubscriptions {
+		if subData, ok := decodeSubsFromEnvelope(subEnv, subPresent); ok {
+			remoteSubsData = subData
+			gRec := buildPreservedGroupReconciliation(subData.Groups, local.Groups)
+			nRec := buildPreservedNodeReconciliationWithGroups(subData.Profiles, local.Profiles, &gRec, subData.Groups, local.Groups)
+			incomingGroupRec = &gRec
+			incomingNodeRec = &nRec
+		} else {
+			gRec := emptyGroupReconciliation()
+			nRec := emptyNodeReconciliation()
+			incomingGroupRec = &gRec
+			incomingNodeRec = &nRec
+		}
+	}
+
+	var routes routingData
+	if env, ok := modules[ModuleRouting]; ok && env.Version == 1 && slices.Contains(selected, ModuleRouting) {
+		if err := json.Unmarshal(env.Data, &routes); err != nil {
+			return local, nil, err
+		}
+	}
+	var applied []string
+	overrideWasImported := false
+	for _, id := range selected {
+		mod, ok := e.byID[id]
+		if !ok {
+			continue
+		}
+		env, exists := modules[id]
+		if !exists || env.Version != mod.Version() {
+			continue
+		}
+		var preservedSubRules []model.RoutingRule
+		var preservedSubPolicyGroups []model.PolicyGroup
+		if !includeSubscriptions && id == ModuleRouting {
+			for _, r := range next.Rules {
+				if r.OriginGroupId > 0 {
+					preservedSubRules = append(preservedSubRules, r)
+				}
+			}
+		}
+		if !includeSubscriptions && id == ModulePolicyGroups {
+			for _, pg := range next.PolicyGroups {
+				if pg.OriginGroupId > 0 {
+					preservedSubPolicyGroups = append(preservedSubPolicyGroups, pg)
+				}
+			}
+		}
+		if id == ModuleProxyNetwork {
+			var netData proxyNetworkData
+			if json.Unmarshal(env.Data, &netData) == nil && (!netData.LegacyV1 || netData.OverrideJson != "") {
+				overrideWasImported = true
+			}
 		}
 		didApply, err := mod.Apply(&next, env, platform)
 		if err != nil {
 			return local, nil, err
 		}
 		if didApply {
+			if !includeSubscriptions && id == ModuleRouting {
+				remoteRulesAll := append([]model.RoutingRule(nil), next.Rules...)
+				if incomingNodeRec != nil {
+					for i := range next.Rules {
+						next.Rules[i].Outbound = incomingNodeRec.reconcileRuleOutbound(next.Rules[i].Outbound)
+					}
+				}
+				// P1-06 (T23): If a previously demoted local subscription matches a remote
+				// FULL_CONFIG subscription, restore its exclusive rules AND promote its ImportMode
+				// + FinalOutbound atomically now that `routing` is being pulled!
+				restoredSubGroupIDs := make(map[int64]bool)
+				var restoredSubRules []model.RoutingRule
+				if remoteSubsData != nil && incomingGroupRec != nil {
+					localIdxByID := make(map[int64]int, len(next.Groups))
+					for idx, lg := range next.Groups {
+						localIdxByID[lg.ID] = idx
+					}
+					for _, rg := range remoteSubsData.Groups {
+						if !strings.EqualFold(rg.ImportMode, "FULL_CONFIG") && strings.TrimSpace(rg.FinalOutbound) == "" {
+							continue
+						}
+						localGID, ok := incomingGroupRec.confirmed[rg.ID]
+						if !ok {
+							continue
+						}
+						idx, exists := localIdxByID[localGID]
+						if !exists || !next.Groups[idx].PendingSyncRouting || strings.EqualFold(next.Groups[idx].ImportMode, "FULL_CONFIG") {
+							continue
+						}
+						start := len(restoredSubRules)
+						for _, r := range remoteRulesAll {
+							if r.OriginGroupId != rg.ID {
+								continue
+							}
+							r.ID = 0
+							r.OriginGroupId = localGID
+							if incomingNodeRec != nil {
+								r.Outbound = incomingNodeRec.reconcileRuleOutbound(r.Outbound)
+							}
+							restoredSubRules = append(restoredSubRules, r)
+						}
+						ref, bound := routes.FullConfigFinals[rg.ID]
+						if !bound {
+							if len(restoredSubRules) == start {
+								continue
+							}
+							ref = rg.FinalOutbound
+						}
+						restoredSubGroupIDs[localGID] = true
+						next.Groups[idx].ImportMode = "FULL_CONFIG"
+						next.Groups[idx].PendingSyncRouting = false
+						next.Groups[idx].FinalOutbound = incomingNodeRec.reconcileFinal(ref)
+					}
+				}
+				filteredPreserved := make([]model.RoutingRule, 0, len(preservedSubRules))
+				for _, r := range preservedSubRules {
+					if !restoredSubGroupIDs[r.OriginGroupId] {
+						filteredPreserved = append(filteredPreserved, r)
+					}
+				}
+				filteredPreserved = append(filteredPreserved, restoredSubRules...)
+				next.Rules = mergeGlobalRulesPreservingSubRules(next.Rules, filteredPreserved)
+			}
+			if !includeSubscriptions && id == ModulePolicyGroups {
+				if incomingNodeRec != nil {
+					for i := range next.PolicyGroups {
+						next.PolicyGroups[i] = incomingNodeRec.reconcilePolicyGroup(next.PolicyGroups[i], incomingGroupRec)
+					}
+				}
+				eligible := map[int64]bool{}
+				for _, g := range local.Groups {
+					eligible[g.ID] = g.PendingSyncRouting || strings.EqualFold(g.ImportMode, "FULL_CONFIG")
+				}
+				for _, pg := range preservedSubPolicyGroups {
+					delete(eligible, pg.OriginGroupId)
+				}
+				for _, pg := range next.PolicyGroups {
+					if gid, ok := incomingGroupRec.confirmed[pg.OriginGroupId]; ok && eligible[gid] {
+						pg.ID = 0
+						pg.OriginGroupId = gid
+						preservedSubPolicyGroups = append(preservedSubPolicyGroups, pg)
+					}
+				}
+				next.PolicyGroups = mergeGlobalPolicyGroupsPreservingSubGroups(next.PolicyGroups, preservedSubPolicyGroups)
+			}
+			// P1-04: Only reconcile overrideJson against remote->local mapping when overrideJson
+			// was actually imported from remote (never rewrite local override on legacy v1 backups).
+			if !includeSubscriptions && id == ModuleProxyNetwork && overrideWasImported && incomingNodeRec != nil {
+				next.Settings.OverrideJson = incomingNodeRec.reconcileOverrideJSON(next.Settings.OverrideJson)
+			}
 			applied = append(applied, id)
+		}
+	}
+	if slices.Contains(applied, ModuleSubscriptions) {
+		groupRec := buildPreservedGroupReconciliation(local.Groups, next.Groups)
+		nodeRec := buildPreservedNodeReconciliationWithGroups(local.Profiles, next.Profiles, &groupRec, local.Groups, next.Groups)
+		reconcileSelectedSettings(&next.Settings, nodeRec, groupRec, next.Groups, next.Profiles)
+		routingApplied := slices.Contains(applied, ModuleRouting)
+		policyApplied := slices.Contains(applied, ModulePolicyGroups)
+		if routingApplied {
+			bindRouting(next.Groups, routes)
+		} else {
+			keptRules := make([]model.RoutingRule, 0, len(next.Rules))
+			keptByOrigin := make(map[int64]int)
+			for _, r := range next.Rules {
+				mappedOrigin, ok := groupRec.remapOriginGroupID(r.OriginGroupId)
+				if !ok {
+					// Old subscription was removed or its group ID was reassigned to a different subscription.
+					continue
+				}
+				r.OriginGroupId = mappedOrigin
+				r.Outbound = nodeRec.reconcileRuleOutbound(r.Outbound)
+				keptRules = append(keptRules, r)
+				if mappedOrigin > 0 {
+					keptByOrigin[mappedOrigin]++
+				}
+			}
+			next.Rules = keptRules
+
+			// P1-06 (T23): Never activate FULL_CONFIG + FinalOutbound (e.g. "direct") without its
+			// exclusive routing rules. Preserve local FULL_CONFIG metadata when refreshing a matched
+			// local FULL_CONFIG subscription; demote new/unmatched ones to NODES_ONLY until routing arrives.
+			localByID := make(map[int64]model.ProxyGroup, len(local.Groups))
+			for _, lg := range local.Groups {
+				localByID[lg.ID] = lg
+			}
+			newToOldLocal := make(map[int64]model.ProxyGroup, len(groupRec.confirmed))
+			for oldID, newID := range groupRec.confirmed {
+				if lg, ok := localByID[oldID]; ok {
+					newToOldLocal[newID] = lg
+				}
+			}
+			for i := range next.Groups {
+				g := &next.Groups[i]
+				if !strings.EqualFold(g.ImportMode, "FULL_CONFIG") && strings.TrimSpace(g.FinalOutbound) == "" {
+					continue
+				}
+				matchedLocal, ok := newToOldLocal[g.ID]
+				if ok && strings.EqualFold(matchedLocal.ImportMode, "FULL_CONFIG") &&
+					(keptByOrigin[g.ID] > 0 || strings.TrimSpace(matchedLocal.FinalOutbound) != "") {
+					g.ImportMode = matchedLocal.ImportMode
+					g.FinalOutbound = nodeRec.reconcileFinal(matchedLocal.FinalOutbound)
+				} else {
+					g.ImportMode = "NODES_ONLY"
+					g.FinalOutbound = ""
+					g.PendingSyncRouting = true
+				}
+			}
+		}
+		if !policyApplied {
+			keptPGs := make([]model.PolicyGroup, 0, len(next.PolicyGroups))
+			for _, pg := range next.PolicyGroups {
+				mappedOrigin, ok := groupRec.remapOriginGroupID(pg.OriginGroupId)
+				if !ok {
+					continue
+				}
+				pg.OriginGroupId = mappedOrigin
+				keptPGs = append(keptPGs, nodeRec.reconcilePolicyGroup(pg, &groupRec))
+			}
+			next.PolicyGroups = keptPGs
+		}
+		if !overrideWasImported {
+			// P1-03 & P1-04: Reconcile preserved local overrideJson node refs whenever subscriptions
+			// changed and overrideJson remained local (including legacy v1 proxy_network backups).
+			next.Settings.OverrideJson = nodeRec.reconcileOverrideJSON(next.Settings.OverrideJson)
 		}
 	}
 	next.Settings.SyncLastAtMs = model.NowMs()
 	next.Settings.SyncLastDevice = remote.DeviceName
 	return next, applied, nil
+}
+
+type preservedGroupReconciliation struct {
+	confirmed   map[int64]int64
+	remap       map[int64]int64
+	staleIDs    map[int64]struct{}
+	validNewIDs map[int64]struct{}
+}
+
+func (r preservedGroupReconciliation) remapOriginGroupID(originID int64) (int64, bool) {
+	if originID <= 0 {
+		return 0, true
+	}
+	nextID, ok := r.confirmed[originID]
+	return nextID, ok
+}
+
+func (r preservedGroupReconciliation) reconcileSourceGroupIDs(ids []int64) ([]int64, bool) {
+	hadExplicitPositive := false
+	hasActiveSentinel := false
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, gid := range ids {
+		if gid < 0 {
+			if gid == -1 {
+				hasActiveSentinel = true
+			}
+			if _, dup := seen[gid]; !dup {
+				seen[gid] = struct{}{}
+				out = append(out, gid)
+			}
+			continue
+		}
+		if gid == 0 {
+			continue
+		}
+		hadExplicitPositive = true
+		mapped, ok := r.confirmed[gid]
+		if !ok {
+			continue
+		}
+		if _, dup := seen[mapped]; dup {
+			continue
+		}
+		seen[mapped] = struct{}{}
+		out = append(out, mapped)
+	}
+	restrictedAllLost := hadExplicitPositive && !hasActiveSentinel && len(out) == 0
+	return out, restrictedAllLost
+}
+
+func buildPreservedGroupReconciliation(previousGroups, newGroups []model.ProxyGroup) preservedGroupReconciliation {
+	validNewIDs := make(map[int64]struct{}, len(newGroups))
+	usedNew := make(map[int64]bool, len(newGroups))
+	matched := make(map[int64]int64, len(previousGroups))
+
+	urlKey := func(g model.ProxyGroup) (string, bool) {
+		u := strings.TrimSpace(g.SubscriptionUrl)
+		if u == "" {
+			return "", false
+		}
+		return strings.ToUpper(strings.TrimSpace(string(g.Type))) + "\x00" + u, true
+	}
+	nameKey := func(g model.ProxyGroup) string {
+		return strings.ToUpper(strings.TrimSpace(string(g.Type))) + "\x00" + strings.ToLower(strings.TrimSpace(g.Name))
+	}
+
+	byURL := make(map[string][]model.ProxyGroup, len(newGroups))
+	byName := make(map[string][]model.ProxyGroup, len(newGroups))
+	for _, g := range newGroups {
+		if g.ID <= 0 {
+			continue
+		}
+		validNewIDs[g.ID] = struct{}{}
+		if uk, ok := urlKey(g); ok {
+			byURL[uk] = append(byURL[uk], g)
+		}
+		nk := nameKey(g)
+		byName[nk] = append(byName[nk], g)
+	}
+
+	// Tier 1: Exact subscription URL match (1-to-1)
+	for _, old := range previousGroups {
+		if old.ID <= 0 {
+			continue
+		}
+		uk, ok := urlKey(old)
+		if !ok {
+			continue
+		}
+		var avail []model.ProxyGroup
+		var sameIDHit *model.ProxyGroup
+		for i := range byURL[uk] {
+			cand := &byURL[uk][i]
+			if usedNew[cand.ID] {
+				continue
+			}
+			avail = append(avail, *cand)
+			if cand.ID == old.ID {
+				sameIDHit = cand
+			}
+		}
+		if sameIDHit != nil {
+			matched[old.ID] = sameIDHit.ID
+			usedNew[sameIDHit.ID] = true
+		} else if len(avail) == 1 {
+			matched[old.ID] = avail[0].ID
+			usedNew[avail[0].ID] = true
+		}
+	}
+	// Tier 2: Unambiguous (type, name) match without conflicting URLs
+	for _, old := range previousGroups {
+		if old.ID <= 0 {
+			continue
+		}
+		if _, done := matched[old.ID]; done {
+			continue
+		}
+		oldURL := strings.TrimSpace(old.SubscriptionUrl)
+		nk := nameKey(old)
+		var avail []model.ProxyGroup
+		var sameIDHit *model.ProxyGroup
+		for i := range byName[nk] {
+			cand := &byName[nk][i]
+			if usedNew[cand.ID] {
+				continue
+			}
+			cURL := strings.TrimSpace(cand.SubscriptionUrl)
+			if oldURL != "" && cURL != "" && oldURL != cURL {
+				continue
+			}
+			avail = append(avail, *cand)
+			if cand.ID == old.ID {
+				sameIDHit = cand
+			}
+		}
+		if sameIDHit != nil {
+			matched[old.ID] = sameIDHit.ID
+			usedNew[sameIDHit.ID] = true
+		} else if len(avail) == 1 {
+			matched[old.ID] = avail[0].ID
+			usedNew[avail[0].ID] = true
+		}
+	}
+
+	remap := make(map[int64]int64)
+	staleIDs := make(map[int64]struct{})
+	for _, old := range previousGroups {
+		if old.ID <= 0 {
+			continue
+		}
+		if newID, ok := matched[old.ID]; ok {
+			if newID != old.ID {
+				remap[old.ID] = newID
+			}
+		} else {
+			staleIDs[old.ID] = struct{}{}
+		}
+	}
+	return preservedGroupReconciliation{
+		confirmed:   matched,
+		remap:       remap,
+		staleIDs:    staleIDs,
+		validNewIDs: validNewIDs,
+	}
+}
+
+type preservedNodeReconciliation struct {
+	confirmed   map[int64]int64
+	remap       map[int64]int64
+	staleIDs    map[int64]struct{}
+	validNewIDs map[int64]struct{}
+}
+
+func (r preservedNodeReconciliation) reconcileProfileID(id int64) (int64, bool) {
+	if id <= 0 {
+		return 0, false
+	}
+	nextID, ok := r.confirmed[id]
+	return nextID, ok
+}
+
+func profileAccountSecret(p model.ProxyProfile) string {
+	return store.AccountIdentityDigest(p.Config, p.Protocol)
+}
+
+func extractUpstreamDetourSignature(p model.ProxyProfile, profilesByID map[int64]model.ProxyProfile) string {
+	resolveRef := func(ref string) string {
+		trimmed := strings.TrimSpace(ref)
+		if trimmed == "" {
+			return ""
+		}
+		pid, isNode := parseNodeRefID(trimmed)
+		if !isNode {
+			return trimmed
+		}
+		target, ok := profilesByID[pid]
+		if !ok {
+			return "missing:" + strconv.FormatInt(pid, 10)
+		}
+		proto := strings.ToUpper(strings.TrimSpace(string(target.Protocol)))
+		if proto == "" {
+			proto = strings.ToUpper(strings.TrimSpace(string(target.Config.Protocol)))
+		}
+		return fmt.Sprintf("%s|%s:%d|%s", proto, strings.ToLower(strings.TrimSpace(target.Config.Server)), target.Config.ServerPort, profileAccountSecret(target))
+	}
+	var segs []string
+	if d := resolveRef(p.Config.DetourRef); d != "" {
+		segs = append(segs, d)
+	}
+	var hops []string
+	for _, h := range p.Config.ChainHops {
+		if r := resolveRef(h); r != "" {
+			hops = append(hops, r)
+		}
+	}
+	if len(hops) > 0 {
+		segs = append(segs, strings.Join(hops, "->"))
+	}
+	return strings.Join(segs, "||")
+}
+
+func buildPreservedNodeReconciliation(previousProfiles, newProfiles []model.ProxyProfile) preservedNodeReconciliation {
+	return buildPreservedNodeReconciliationWithGroups(previousProfiles, newProfiles, nil, nil, nil)
+}
+
+func buildPreservedNodeReconciliationWithGroups(
+	previousProfiles, newProfiles []model.ProxyProfile,
+	groupRec *preservedGroupReconciliation,
+	previousGroups, newGroups []model.ProxyGroup,
+) preservedNodeReconciliation {
+	rawRemap := store.BuildProfileIDRemap(previousProfiles, newProfiles)
+	oldByID := make(map[int64]model.ProxyProfile, len(previousProfiles))
+	for _, p := range previousProfiles {
+		if p.ID > 0 {
+			oldByID[p.ID] = p
+		}
+	}
+	newByID := make(map[int64]model.ProxyProfile, len(newProfiles))
+	validNewIDs := make(map[int64]struct{}, len(newProfiles))
+	for _, p := range newProfiles {
+		if p.ID > 0 {
+			newByID[p.ID] = p
+			validNewIDs[p.ID] = struct{}{}
+		}
+	}
+	oldGroupByID := make(map[int64]model.ProxyGroup, len(previousGroups))
+	for _, g := range previousGroups {
+		if g.ID > 0 {
+			oldGroupByID[g.ID] = g
+		}
+	}
+	newGroupByID := make(map[int64]model.ProxyGroup, len(newGroups))
+	for _, g := range newGroups {
+		if g.ID > 0 {
+			newGroupByID[g.ID] = g
+		}
+	}
+
+	confirmed := make(map[int64]int64, len(rawRemap))
+	for oldID, newID := range rawRemap {
+		oldP, okOld := oldByID[oldID]
+		newP, okNew := newByID[newID]
+		if !okOld || !okNew {
+			continue
+		}
+		oldProto := strings.ToUpper(strings.TrimSpace(string(oldP.Protocol)))
+		if oldProto == "" {
+			oldProto = strings.ToUpper(strings.TrimSpace(string(oldP.Config.Protocol)))
+		}
+		newProto := strings.ToUpper(strings.TrimSpace(string(newP.Protocol)))
+		if newProto == "" {
+			newProto = strings.ToUpper(strings.TrimSpace(string(newP.Config.Protocol)))
+		}
+		if oldProto != "" && newProto != "" && oldProto != newProto {
+			continue
+		}
+		oldSrv := strings.ToLower(strings.TrimSpace(oldP.Config.Server))
+		newSrv := strings.ToLower(strings.TrimSpace(newP.Config.Server))
+		bothHaveEndpoint := oldSrv != "" && oldP.Config.ServerPort > 0 && newSrv != "" && newP.Config.ServerPort > 0
+		sameEndpoint := bothHaveEndpoint && oldSrv == newSrv && oldP.Config.ServerPort == newP.Config.ServerPort
+
+		oldProv := strings.TrimSpace(oldP.Config.SourceProvider)
+		newProv := strings.TrimSpace(newP.Config.SourceProvider)
+		sameNamedProv := oldProv != "" && oldProv == newProv
+
+		oldGrp, hasOldGrp := oldGroupByID[oldP.GroupID]
+		newGrp, hasNewGrp := newGroupByID[newP.GroupID]
+		oldSubURL := ""
+		if hasOldGrp {
+			oldSubURL = strings.TrimSpace(oldGrp.SubscriptionUrl)
+		}
+		newSubURL := ""
+		if hasNewGrp {
+			newSubURL = strings.TrimSpace(newGrp.SubscriptionUrl)
+		}
+		explicitlyDifferentSub := oldSubURL != "" && newSubURL != "" && oldSubURL != newSubURL
+		sameMatchedGrp := false
+		explicitlyDifferentMatchedGrp := false
+		if groupRec != nil && oldP.GroupID > 0 && newP.GroupID > 0 {
+			if mappedG, ok := groupRec.confirmed[oldP.GroupID]; ok && mappedG == newP.GroupID {
+				sameMatchedGrp = true
+			} else {
+				explicitlyDifferentMatchedGrp = true
+			}
+		}
+		sameSubURL := oldSubURL != "" && oldSubURL == newSubURL
+		// P1-03: `sourceProvider` is a local provider label that can collide across distinct
+		// subscriptions; it only proves shared provenance when subscription URLs and group
+		// reconciliation do not contradict it.
+		provenSameProv := sameSubURL || (sameNamedProv && !explicitlyDifferentSub && !explicitlyDifferentMatchedGrp)
+		sameName := strings.EqualFold(strings.TrimSpace(oldP.Name), strings.TrimSpace(newP.Name))
+
+		oldSec := profileAccountSecret(oldP)
+		newSec := profileAccountSecret(newP)
+		anySecPresent := oldSec != "" || newSec != ""
+		secMatches := anySecPresent && oldSec == newSec
+		if anySecPresent && !secMatches {
+			// P1-03, P1-04 & P1-06: Reject mapping across differing account secrets (including
+			// WireGuard private key / local addresses, MASQUE, OpenVPN, SSH, Snell, etc.) if
+			// subscriptions/groups explicitly differ, or without exact same name + same endpoint/proven same subscription.
+			if explicitlyDifferentSub || explicitlyDifferentMatchedGrp || !sameName || (!sameEndpoint && !provenSameProv) {
+				continue
+			}
+		}
+		if explicitlyDifferentSub && !anySecPresent {
+			// Unauthenticated / secret-less nodes across explicitly different subscription URLs
+			// cannot prove shared account identity and must never cross-match.
+			continue
+		}
+		oldDetour := extractUpstreamDetourSignature(oldP, oldByID)
+		newDetour := extractUpstreamDetourSignature(newP, newByID)
+		if oldDetour != newDetour {
+			continue
+		}
+		if bothHaveEndpoint && !sameEndpoint && !secMatches {
+			hasGroupInfo := groupRec != nil || len(previousGroups) > 0 || len(newGroups) > 0
+			if explicitlyDifferentSub || (!provenSameProv && (!hasGroupInfo || !sameMatchedGrp)) {
+				continue
+			}
+		}
+		confirmed[oldID] = newID
+	}
+	// Confirm numeric links from leaves to roots. Reject cycles, dangling links and
+	// parents of any upstream whose identity failed reconciliation.
+	links := func(p model.ProxyProfile) []int64 {
+		var out []int64
+		for _, ref := range append([]string{p.Config.DetourRef}, p.Config.ChainHops...) {
+			if id, ok := parseNodeRefID(ref); ok {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	// Match CHAINs only after their ordered dependencies have been mapped. A
+	// name/arity match can consume the wrong candidate before the DAG check.
+	type chainKey struct {
+		group                                                      int64
+		protocol, name, provider, source, account, hops, signature string
+	}
+	keyFor := func(p model.ProxyProfile, gid int64, ids []int64, byID map[int64]model.ProxyProfile) chainKey {
+		protocol := p.Protocol
+		if protocol == "" {
+			protocol = p.Config.Protocol
+		}
+		return chainKey{gid, strings.ToUpper(strings.TrimSpace(string(protocol))), strings.TrimSpace(p.Name), strings.TrimSpace(p.Config.SourceProvider), strings.TrimSpace(p.Config.SourceName), profileAccountSecret(p), fmt.Sprint(ids), extractUpstreamDetourSignature(p, byID)}
+	}
+	chains := map[chainKey]int64{}
+	for _, p := range newByID {
+		if len(p.Config.ChainHops) == 0 {
+			continue
+		}
+		key := keyFor(p, p.GroupID, links(p), newByID)
+		if _, duplicate := chains[key]; duplicate {
+			chains[key] = 0
+		} else {
+			chains[key] = p.ID
+		}
+	}
+	tentative := confirmed
+	confirmed = make(map[int64]int64, len(oldByID))
+	used := map[int64]bool{}
+	dependents := map[int64][]int64{}
+	pending := map[int64]int{}
+	var ready []int64
+	for id, p := range oldByID {
+		refs := links(p)
+		pending[id] = len(refs)
+		if len(refs) == 0 {
+			ready = append(ready, id)
+		}
+		for _, child := range refs {
+			dependents[child] = append(dependents[child], id)
+		}
+	}
+	for len(ready) > 0 {
+		id := ready[0]
+		ready = ready[1:]
+		p := oldByID[id]
+		refs := links(p)
+		for i, child := range refs {
+			refs[i] = confirmed[child]
+		}
+		next := tentative[id]
+		if len(p.Config.ChainHops) > 0 {
+			gid := p.GroupID
+			if groupRec != nil && gid > 0 {
+				gid = groupRec.confirmed[gid]
+				if gid <= 0 {
+					continue
+				}
+			}
+			next = chains[keyFor(p, gid, refs, oldByID)]
+		} else if next > 0 {
+			target := newByID[next]
+			if len(target.Config.ChainHops) > 0 || !slices.Equal(refs, links(target)) {
+				continue
+			}
+		}
+		if next <= 0 || used[next] {
+			continue
+		}
+		confirmed[id] = next
+		used[next] = true
+		for _, parent := range dependents[id] {
+			pending[parent]--
+			if pending[parent] == 0 {
+				ready = append(ready, parent)
+			}
+		}
+	}
+	remap := make(map[int64]int64)
+	staleIDs := make(map[int64]struct{})
+	for oldID := range oldByID {
+		if newID, ok := confirmed[oldID]; ok {
+			if newID != oldID {
+				remap[oldID] = newID
+			}
+		} else {
+			staleIDs[oldID] = struct{}{}
+		}
+	}
+	return preservedNodeReconciliation{
+		confirmed:   confirmed,
+		remap:       remap,
+		staleIDs:    staleIDs,
+		validNewIDs: validNewIDs,
+	}
+}
+
+func reconcileSelectedSettings(
+	dst *model.AppSettings,
+	nodeRec preservedNodeReconciliation,
+	groupRec preservedGroupReconciliation,
+	newGroups []model.ProxyGroup,
+	newProfiles []model.ProxyProfile,
+) {
+	profileGroup := make(map[int64]int64, len(newProfiles))
+	profilesByGroup := make(map[int64][]int64, len(newGroups))
+	for _, p := range newProfiles {
+		if p.ID > 0 {
+			profileGroup[p.ID] = p.GroupID
+			profilesByGroup[p.GroupID] = append(profilesByGroup[p.GroupID], p.ID)
+		}
+	}
+	if len(newProfiles) == 0 {
+		dst.SelectedProfileId = 0
+		dst.LastProfileByGroup = nil
+		if len(newGroups) > 0 {
+			if gid, ok := groupRec.remapOriginGroupID(dst.SelectedGroupId); ok && gid > 0 {
+				dst.SelectedGroupId = gid
+			} else {
+				dst.SelectedGroupId = newGroups[0].ID
+			}
+		}
+		return
+	}
+
+	if nextPid, ok := nodeRec.reconcileProfileID(dst.SelectedProfileId); ok {
+		dst.SelectedProfileId = nextPid
+		if owningGid, exists := profileGroup[nextPid]; exists && owningGid > 0 {
+			dst.SelectedGroupId = owningGid
+		}
+	} else {
+		var fallbackGroup int64
+		if gid, ok := groupRec.remapOriginGroupID(dst.SelectedGroupId); ok && len(profilesByGroup[gid]) > 0 {
+			fallbackGroup = gid
+		}
+		if fallbackGroup == 0 {
+			for _, g := range newGroups {
+				if len(profilesByGroup[g.ID]) > 0 {
+					fallbackGroup = g.ID
+					break
+				}
+			}
+		}
+		if fallbackGroup > 0 && len(profilesByGroup[fallbackGroup]) > 0 {
+			dst.SelectedGroupId = fallbackGroup
+			dst.SelectedProfileId = profilesByGroup[fallbackGroup][0]
+		} else {
+			dst.SelectedProfileId = newProfiles[0].ID
+			dst.SelectedGroupId = newProfiles[0].GroupID
+		}
+	}
+
+	if len(dst.LastProfileByGroup) > 0 {
+		nextLast := make(map[int64]int64, len(dst.LastProfileByGroup))
+		for oldGid, oldPid := range dst.LastProfileByGroup {
+			mappedPid, ok := nodeRec.reconcileProfileID(oldPid)
+			if !ok {
+				continue
+			}
+			actualGid := profileGroup[mappedPid]
+			if actualGid <= 0 {
+				continue
+			}
+			targetGid := actualGid
+			if mappedGid, okG := groupRec.remapOriginGroupID(oldGid); okG && mappedGid == actualGid {
+				targetGid = mappedGid
+			}
+			nextLast[targetGid] = mappedPid
+		}
+		dst.LastProfileByGroup = nextLast
+	}
+}
+
+func parseNodeRefID(ref string) (int64, bool) {
+	trimmed := strings.TrimSpace(ref)
+	var num string
+	if rest, ok := strings.CutPrefix(trimmed, "node:"); ok {
+		num = rest
+	} else if rest, ok := strings.CutPrefix(trimmed, "node_"); ok {
+		num = rest
+	} else {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(num, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+func (r preservedNodeReconciliation) reconcileFinal(ref string) string {
+	id, isNode := parseNodeRefID(ref)
+	if !isNode {
+		return ref
+	}
+	if next, ok := r.confirmed[id]; ok {
+		return "node:" + strconv.FormatInt(next, 10)
+	}
+	return "block"
+}
+func (r preservedNodeReconciliation) reconcileRuleOutbound(outbound string) string {
+	trimmed := strings.TrimSpace(outbound)
+	rest, ok := strings.CutPrefix(trimmed, "node:")
+	if !ok {
+		return outbound
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id <= 0 {
+		return outbound
+	}
+	nextID, ok := r.confirmed[id]
+	if !ok {
+		return "proxy"
+	}
+	return "node:" + strconv.FormatInt(nextID, 10)
+}
+
+func (r preservedNodeReconciliation) reconcilePolicyGroup(pg model.PolicyGroup, groupRec *preservedGroupReconciliation) model.PolicyGroup {
+	hadExplicitMembers := false
+	seen := make(map[string]struct{}, len(pg.MemberRefs))
+	nextMembers := make([]string, 0, len(pg.MemberRefs))
+	for _, ref := range pg.MemberRefs {
+		if strings.TrimSpace(ref) != "" {
+			hadExplicitMembers = true
+		}
+		resolved := ref
+		if id, isNode := parseNodeRefID(ref); isNode {
+			nextID, ok := r.confirmed[id]
+			if !ok {
+				continue
+			}
+			resolved = "node:" + strconv.FormatInt(nextID, 10)
+		}
+		if _, dup := seen[resolved]; dup {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		nextMembers = append(nextMembers, resolved)
+	}
+	pg.MemberRefs = nextMembers
+	restrictedAllLost := false
+	if groupRec != nil {
+		var nextSourceIDs []int64
+		nextSourceIDs, restrictedAllLost = groupRec.reconcileSourceGroupIDs(pg.SourceGroupIds)
+		pg.SourceGroupIds = nextSourceIDs
+	}
+	// P1-02, P1-04 & P1-07 (T07/T24): Fail closed to explicit "block" whenever ANY policy group
+	// restricted to explicit subscription groups loses ALL allowed subscriptions, OR a pure manual
+	// policy group with explicit members loses ALL of its explicit members (with no dynamic source).
+	lostAllExplicitMembers := hadExplicitMembers && len(pg.MemberRefs) == 0 && !pg.IncludeAllNodes && len(pg.SourceGroupIds) == 0
+	if restrictedAllLost {
+		pg.IncludeAllNodes = false
+	}
+	if (restrictedAllLost || lostAllExplicitMembers) && len(pg.MemberRefs) == 0 {
+		pg.MemberRefs = []string{"block"}
+		pg.Selected = ""
+	}
+	if selID, isNode := parseNodeRefID(pg.Selected); isNode {
+		if nextID, ok := r.confirmed[selID]; ok {
+			pg.Selected = "node:" + strconv.FormatInt(nextID, 10)
+		} else {
+			pg.Selected = ""
+		}
+	}
+	return pg
+}
+
+// reconcileOverrideJSON remaps confirmed `node:<id>` references and drops stale/unverified
+// numeric IDs inside `appendNodeGroups[*].memberRefs` while keeping unknown JSON fields intact.
+func (r preservedNodeReconciliation) reconcileOverrideJSON(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &root); err != nil || root == nil {
+		return raw
+	}
+	rawGroups, ok := root["appendNodeGroups"]
+	if !ok {
+		return raw
+	}
+	var groups []json.RawMessage
+	if err := json.Unmarshal(rawGroups, &groups); err != nil {
+		return raw
+	}
+	changed := false
+	for i, item := range groups {
+		var grp map[string]json.RawMessage
+		if err := json.Unmarshal(item, &grp); err != nil || grp == nil {
+			continue
+		}
+		rawRefs, hasRefs := grp["memberRefs"]
+		if !hasRefs {
+			continue
+		}
+		var refs []any
+		if err := json.Unmarshal(rawRefs, &refs); err != nil {
+			continue
+		}
+		next := make([]any, 0, len(refs))
+		seen := make(map[string]struct{}, len(refs))
+		grpChanged := false
+		for _, v := range refs {
+			s, isStr := v.(string)
+			if !isStr {
+				next = append(next, v)
+				continue
+			}
+			if id, isNode := parseNodeRefID(s); isNode {
+				nextID, ok := r.confirmed[id]
+				if !ok {
+					grpChanged = true
+					continue
+				}
+				nextRef := "node:" + strconv.FormatInt(nextID, 10)
+				if nextRef != s {
+					grpChanged = true
+				}
+				if _, dup := seen[nextRef]; dup {
+					grpChanged = true
+					continue
+				}
+				seen[nextRef] = struct{}{}
+				next = append(next, nextRef)
+			} else {
+				if _, dup := seen[s]; dup {
+					grpChanged = true
+					continue
+				}
+				seen[s] = struct{}{}
+				next = append(next, s)
+			}
+		}
+		if grpChanged {
+			changed = true
+			encodedRefs, err := json.Marshal(next)
+			if err != nil {
+				return raw
+			}
+			grp["memberRefs"] = encodedRefs
+			encodedGrp, err := json.Marshal(grp)
+			if err != nil {
+				return raw
+			}
+			groups[i] = encodedGrp
+		}
+	}
+	if !changed {
+		return raw
+	}
+	encodedGroups, err := json.Marshal(groups)
+	if err != nil {
+		return raw
+	}
+	root["appendNodeGroups"] = encodedGroups
+	out, err := json.Marshal(root)
+	if err != nil {
+		return raw
+	}
+	return string(out)
+}
+
+func mergeGlobalRulesPreservingSubRules(remoteRules, preservedSubRules []model.RoutingRule) []model.RoutingRule {
+	usedIDs := make(map[int64]struct{}, len(preservedSubRules)+len(remoteRules))
+	var maxID int64
+	out := make([]model.RoutingRule, 0, len(preservedSubRules)+len(remoteRules))
+	for _, r := range preservedSubRules {
+		if r.ID > 0 {
+			usedIDs[r.ID] = struct{}{}
+			if r.ID > maxID {
+				maxID = r.ID
+			}
+		}
+	}
+	for _, r := range remoteRules {
+		if r.OriginGroupId > 0 {
+			continue
+		}
+		cp := r
+		cp.OriginGroupId = 0
+		if cp.ID <= 0 {
+			maxID++
+			cp.ID = maxID
+		} else if _, clash := usedIDs[cp.ID]; clash {
+			maxID++
+			cp.ID = maxID
+		}
+		usedIDs[cp.ID] = struct{}{}
+		if cp.ID > maxID {
+			maxID = cp.ID
+		}
+		out = append(out, cp)
+	}
+	out = append(out, preservedSubRules...)
+	return out
+}
+
+func mergeGlobalPolicyGroupsPreservingSubGroups(remoteGroups, preservedSubGroups []model.PolicyGroup) []model.PolicyGroup {
+	usedIDs := make(map[int64]struct{}, len(preservedSubGroups)+len(remoteGroups))
+	var maxID int64
+	out := make([]model.PolicyGroup, 0, len(preservedSubGroups)+len(remoteGroups))
+	for _, pg := range preservedSubGroups {
+		if pg.ID > 0 {
+			usedIDs[pg.ID] = struct{}{}
+			if pg.ID > maxID {
+				maxID = pg.ID
+			}
+		}
+	}
+	for _, pg := range remoteGroups {
+		if pg.OriginGroupId > 0 {
+			continue
+		}
+		cp := pg
+		cp.OriginGroupId = 0
+		if cp.ID <= 0 {
+			maxID++
+			cp.ID = maxID
+		} else if _, clash := usedIDs[cp.ID]; clash {
+			maxID++
+			cp.ID = maxID
+		}
+		usedIDs[cp.ID] = struct{}{}
+		if cp.ID > maxID {
+			maxID = cp.ID
+		}
+		out = append(out, cp)
+	}
+	out = append(out, preservedSubGroups...)
+	return out
 }
 
 // InspectWithLocal parses remote metadata and enriches it with per-module presence,
@@ -1282,22 +3100,19 @@ func (e *Engine) InspectWithLocal(
 			if mEnv, ok := normMods[id]; ok {
 				info.Present = true
 				info.Version = mEnv.Version
-				info.Compatible = mod.Compatible(mEnv, platform)
+				structValid := validateModuleStructureForPlatform(id, mEnv, platform) == nil
+				info.Compatible = structValid && mod.Compatible(mEnv, platform)
 				info.ItemCount = mod.RemoteCount(mEnv, platform)
 				info.UpdatedAtMs = mEnv.UpdatedAtMs
 				info.DeviceName = mEnv.DeviceName
 				info.Platform = mEnv.Platform
 				remoteHash := mEnv.Hash
-				if id == ModulePerApp {
-					var pa perAppData
-					if json.Unmarshal(mEnv.Data, &pa) == nil {
-						if rp, ok := pa.ByPlatform[platform]; ok && len(rp) > 0 {
-							info.Platform = platform
-							var ds DesktopPlatformSnapshot
-							if json.Unmarshal(rp, &ds) == nil {
-								remoteHash = canonicalHash(ds)
-							}
-						}
+				if info.Compatible {
+					if computed := computeRemoteModuleHash(id, mEnv, platform); computed != "" {
+						remoteHash = computed
+					}
+					if id == ModulePerApp {
+						info.Platform = platform
 					}
 				}
 				info.Changed = info.Compatible && (remoteHash == "" || remoteHash != localHash)
@@ -1309,7 +3124,7 @@ func (e *Engine) InspectWithLocal(
 				platMatch := strings.EqualFold(mm.Platform, platform) || slices.ContainsFunc(mm.Platforms, func(p string) bool {
 					return strings.EqualFold(p, platform)
 				})
-				info.Compatible = mod.Scope() == ScopeShared || platMatch
+				info.Compatible = mm.Version == mod.Version() && (mod.Scope() == ScopeShared || platMatch)
 				info.ItemCount = mm.ItemCount
 				info.UpdatedAtMs = mm.UpdatedAtMs
 				info.DeviceName = mm.DeviceName
@@ -1342,4 +3157,50 @@ func (e *Engine) InspectWithLocal(
 	}
 	meta.Modules = infos
 	return meta, nil
+}
+
+func computeRemoteModuleHash(id string, mEnv ModuleEnvelope, platform string) string {
+	switch id {
+	case ModuleSubscriptions:
+		var d subscriptionsData
+		if json.Unmarshal(mEnv.Data, &d) == nil {
+			return canonicalHash(normalizeSubscriptionsForHash(d.Groups, d.Profiles))
+		}
+	case ModulePolicyGroups:
+		var d policyGroupsData
+		if json.Unmarshal(mEnv.Data, &d) == nil {
+			return canonicalHash(normalizePolicyGroupsForHash(d))
+		}
+	case ModuleRouting:
+		var d routingData
+		if json.Unmarshal(mEnv.Data, &d) == nil {
+			return canonicalHash(normalizeRoutingForHash(d))
+		}
+	case ModuleCustomRuleSets:
+		var d customRuleSetsData
+		if json.Unmarshal(mEnv.Data, &d) == nil {
+			return canonicalHash(normalizeRuleSetsForHash(d.CustomRuleSets))
+		}
+	case ModuleProxyNetwork:
+		var d proxyNetworkData
+		if json.Unmarshal(mEnv.Data, &d) == nil {
+			return canonicalHash(normalizeProxyNetworkForHash(d))
+		}
+	case ModulePerApp:
+		var pa perAppData
+		if json.Unmarshal(mEnv.Data, &pa) == nil {
+			if rp, ok := pa.ByPlatform[platform]; ok && len(rp) > 0 {
+				var ds DesktopPlatformSnapshot
+				if json.Unmarshal(rp, &ds) == nil {
+					return canonicalHash(ds)
+				}
+			}
+		}
+	case ModuleAppearance:
+		var d appearanceData
+		if json.Unmarshal(mEnv.Data, &d) == nil {
+			return canonicalHash(normalizeAppearanceForHash(d))
+		}
+	}
+	return ""
 }

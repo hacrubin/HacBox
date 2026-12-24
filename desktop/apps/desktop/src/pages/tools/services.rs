@@ -330,8 +330,13 @@ pub fn view_tailscale(
                     let auth_url = state.tailscale_status.auth_url.clone().unwrap_or_default();
                     let open_u = auth_url.clone();
                     let copy_u = auth_url.clone();
-                    (
-                        s.tailscale_needs_login.to_string(),
+                    let has_key = state
+                        .settings
+                        .tailscale
+                        .as_ref()
+                        .and_then(|t| t.auth_key.as_deref())
+                        .is_some_and(|k| !k.trim().is_empty());
+                    let desc = if !auth_url.is_empty() {
                         if is_en {
                             "Complete authentication in your browser to authorize this device."
                         } else if is_tw {
@@ -339,35 +344,96 @@ pub fn view_tailscale(
                         } else {
                             "请在浏览器中完成登录授权以加入您的 Tailnet。"
                         }
-                        .to_string(),
-                        (!auth_url.is_empty()).then(|| {
-                            prism_pill_button(
-                                theme,
-                                "ts-open-auth-url",
-                                s.tailscale_open_browser_login,
-                                Some(HacGlyph::Link),
-                                PrismButtonVariant::Primary,
-                                PrismButtonSize::Md,
-                                false,
-                                move |st: &mut HacAppState, tx: &mut Tx| {
-                                    st.open_url_via_tx(tx, open_u.clone());
-                                },
-                            )
-                        }),
-                        (!auth_url.is_empty()).then(|| {
-                            prism_pill_button(
-                                theme,
-                                "ts-copy-auth-url",
-                                s.tailscale_copy_login_link,
-                                Some(HacGlyph::Copy),
-                                PrismButtonVariant::Ghost,
-                                PrismButtonSize::Md,
-                                false,
-                                move |st: &mut HacAppState, tx: &mut Tx| {
-                                    st.copy_text_with_toast(tx, copy_u.clone());
-                                },
-                            )
-                        }),
+                    } else if has_key {
+                        if is_en {
+                            "Auth key did not sign in. Check if it expired or switch to browser sign-in."
+                        } else if is_tw {
+                            "認證金鑰尚未生效，請檢查是否過期或改用瀏覽器登入。"
+                        } else {
+                            "认证密钥尚未生效，请检查是否过期或改用浏览器登录。"
+                        }
+                    } else if is_en {
+                        "Requesting browser sign-in link from control server..."
+                    } else if is_tw {
+                        "正在向控制伺服器取得瀏覽器登入連結…"
+                    } else {
+                        "正在向控制服务器获取浏览器登录链接…"
+                    };
+                    let primary_btn = if !auth_url.is_empty() {
+                        Some(prism_pill_button(
+                            theme,
+                            "ts-open-auth-url",
+                            s.tailscale_open_browser_login,
+                            Some(HacGlyph::Link),
+                            PrismButtonVariant::Primary,
+                            PrismButtonSize::Md,
+                            false,
+                            move |st: &mut HacAppState, tx: &mut Tx| {
+                                st.open_url_via_tx(tx, open_u.clone());
+                            },
+                        ))
+                    } else if has_key {
+                        let label = if is_en {
+                            "Switch to Browser Login"
+                        } else if is_tw {
+                            "改用瀏覽器登入"
+                        } else {
+                            "改用浏览器登录"
+                        };
+                        Some(prism_pill_button(
+                            theme,
+                            "ts-switch-browser-login",
+                            label,
+                            Some(HacGlyph::Link),
+                            PrismButtonVariant::Primary,
+                            PrismButtonSize::Md,
+                            false,
+                            |st: &mut HacAppState| {
+                                st.settings
+                                    .tailscale
+                                    .get_or_insert_with(Default::default)
+                                    .auth_key = None;
+                                super::settings::save_single_field(st, "tailscale.authKey", true);
+                            },
+                        ))
+                    } else {
+                        let label = if is_en {
+                            "Retry Login Link"
+                        } else if is_tw {
+                            "重新取得連結"
+                        } else {
+                            "重新获取链接"
+                        };
+                        Some(prism_pill_button(
+                            theme,
+                            "ts-retry-auth-url",
+                            label,
+                            Some(HacGlyph::Sync),
+                            PrismButtonVariant::Primary,
+                            PrismButtonSize::Md,
+                            false,
+                            |st: &mut HacAppState| st.dispatch(AppCommand::TailscaleLogout),
+                        ))
+                    };
+                    let secondary_btn = (!auth_url.is_empty()).then(|| {
+                        prism_pill_button(
+                            theme,
+                            "ts-copy-auth-url",
+                            s.tailscale_copy_login_link,
+                            Some(HacGlyph::Copy),
+                            PrismButtonVariant::Ghost,
+                            PrismButtonSize::Md,
+                            false,
+                            move |st: &mut HacAppState, tx: &mut Tx| {
+                                st.copy_text_with_toast(tx, copy_u.clone());
+                            },
+                        )
+                    });
+                    (
+                        s.tailscale_needs_login.to_string(),
+                        desc.to_string(),
+                        primary_btn,
+                        secondary_btn,
                     )
                 }
                 TailscalePhase::NeedsApproval => (

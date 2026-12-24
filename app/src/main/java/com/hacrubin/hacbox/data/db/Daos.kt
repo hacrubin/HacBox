@@ -131,6 +131,9 @@ interface RoutingRuleDao {
     @Query("UPDATE routing_rules SET enabled = :enabled WHERE id = :id")
     suspend fun setEnabled(id: Long, enabled: Boolean)
 
+    @Query("UPDATE routing_rules SET orderIndex = :orderIndex WHERE id = :id")
+    suspend fun updateOrder(id: Long, orderIndex: Int)
+
     @Query("DELETE FROM routing_rules")
     suspend fun deleteAll()
 
@@ -451,6 +454,21 @@ interface CustomRuleSetDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entry: CustomRuleSetEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entries: List<CustomRuleSetEntity>)
+
     @Query("DELETE FROM custom_rule_sets WHERE tag = :tag")
     suspend fun deleteByTag(tag: String)
+
+    @Query("DELETE FROM custom_rule_sets")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface SyncTxDao {
+    @Query("SELECT * FROM sync_tx_state WHERE id = 1 LIMIT 1")
+    suspend fun get(): SyncTxStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(state: SyncTxStateEntity)
 }

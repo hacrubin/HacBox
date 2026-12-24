@@ -21,6 +21,7 @@ import com.hacrubin.hacbox.ui.i18n.HacBoxStrings
 import com.hacrubin.hacbox.ui.i18n.StringsZhCn
 import com.hacrubin.hacbox.ui.i18n.resolveStrings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -28,20 +29,28 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 /**
  * Foreground service driving resumable APK downloads independently of the Compose screen lifecycle.
  */
 class UpdateDownloadService : Service() {
+    private data class ServiceCommand(
+        val action: String?,
+        val startId: Int,
+        val epoch: Int,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val commands = Mutex()
-    private var transfer: Job? = null
-    private var transferStartId = 0
+    private val commandQueue = Channel<ServiceCommand>(Channel.UNLIMITED)
+    private val stateLock = Any()
+    private var activeTransfer: Job? = null
+    private var activeTransferFinished = true
+    private var activeStartId = 0
+    private var serviceEpoch = 0
     private val app: HacBoxApp
         get() = application as HacBoxApp
     private var strings: HacBoxStrings = StringsZhCn
@@ -52,6 +61,18 @@ class UpdateDownloadService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "HacBox updates", NotificationManager.IMPORTANCE_LOW),
         )
+        scope.launch {
+            for (cmd in commandQueue) {
+                try {
+                    handleCommand(cmd)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    runCatching { app.updates.fail(error.message ?: "下载服务异常") }
+                    notifyState()
+                }
+            }
+        }
         scope.launch {
             combine(app.updates.state, app.updates.speed) { _, _ -> Unit }
                 .sample(1000L)
@@ -66,50 +87,157 @@ class UpdateDownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Every startForegroundService invocation must promote immediately before disk/network work.
         promote()
-        scope.launch {
-            commands.withLock {
-                if (intent?.action == ACTION_PAUSE) {
-                    app.updates.pause()
-                    transfer?.cancelAndJoin()
+        val cmdEpoch = synchronized(stateLock) { serviceEpoch }
+        // Single-consumer FIFO channel strictly preserves onStartCommand() arrival order (e.g. pause -> resume).
+        commandQueue.trySend(ServiceCommand(intent?.action, startId, cmdEpoch))
+        return START_REDELIVER_INTENT
+    }
+
+    private suspend fun handleCommand(cmd: ServiceCommand) {
+        val cmdEpoch = cmd.epoch
+        val startId = cmd.startId
+        if (synchronized(stateLock) { serviceEpoch != cmdEpoch }) {
+            return
+        }
+        if (cmd.action == ACTION_PAUSE) {
+            app.updates.pause()
+            val toCancel = synchronized(stateLock) {
+                activeTransferFinished = true
+                activeTransfer.also { activeTransfer = null }
+            }
+            toCancel?.cancelAndJoin()
+            synchronized(stateLock) {
+                if (activeTransfer == null && serviceEpoch == cmdEpoch) {
                     stopForeground(STOP_FOREGROUND_DETACH)
                     notifyState()
                     stopSelfResult(startId)
-                    return@withLock
                 }
-                transferStartId = startId
-                if (transfer?.isActive == true) return@withLock
+            }
+            return
+        }
+        val (existing, finished) = synchronized(stateLock) {
+            activeStartId = startId
+            activeTransfer to activeTransferFinished
+        }
+        // Treat any launched transfer that has not finished (including one still entering transfer())
+        // as active so duplicate resume commands never block the command queue or clobber READY.
+        if (existing != null && existing.isActive && !finished) {
+            return
+        }
+        if (existing != null) {
+            synchronized(stateLock) {
+                if (activeTransfer === existing) {
+                    activeTransfer = null
+                    activeTransferFinished = true
+                }
+            }
+            // Safe to join only after finished == true (transfer body already returned).
+            existing.join()
+        }
+        if (app.updates.state.value.download.phase == DownloadPhase.READY) {
+            synchronized(stateLock) {
+                if (activeTransfer == null && serviceEpoch == cmdEpoch) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    notifyState()
+                    stopSelfResult(startId)
+                }
+            }
+            return
+        }
 
-                val settings = app.settingsRepository.current()
-                strings = resolveStrings(settings.language)
-                promote()
-                transfer = scope.launch {
-                    try {
-                        val proxyPort = UpdateNetwork.proxyPort(settings, app.coreController.coreState.value)
-                        app.updates.transfer(proxyPort)
-                    } catch (_: CancellationException) {
-                        app.updates.pause()
-                    } catch (error: Exception) {
-                        app.updates.fail(error.message ?: "下载失败，可继续下载")
-                    } finally {
+        val settings = app.settingsRepository.current()
+        if (synchronized(stateLock) { serviceEpoch != cmdEpoch }) {
+            return
+        }
+        strings = resolveStrings(settings.language)
+        val published = CompletableDeferred<Unit>()
+        var transferStarted = false
+        lateinit var launched: Job
+        launched = scope.launch {
+            try {
+                published.await()
+                transferStarted = true
+                val proxyPort = UpdateNetwork.proxyPort(settings, app.coreController.coreState.value)
+                app.updates.transfer(proxyPort)
+            } catch (_: CancellationException) {
+                if (transferStarted) {
+                    app.updates.pause()
+                }
+            } catch (error: Exception) {
+                app.updates.fail(error.message ?: "下载失败，可继续下载")
+            } finally {
+                synchronized(stateLock) {
+                    if (activeTransfer === launched) {
+                        activeTransferFinished = true
+                        activeTransfer = null
                         stopForeground(STOP_FOREGROUND_DETACH)
                         notifyState()
-                        stopSelfResult(transferStartId)
+                        stopSelfResult(activeStartId)
                     }
                 }
             }
         }
-        return START_REDELIVER_INTENT
+        val accepted = synchronized(stateLock) {
+            if (serviceEpoch != cmdEpoch) {
+                false
+            } else {
+                activeTransfer = launched
+                activeTransferFinished = false
+                true
+            }
+        }
+        if (!accepted) {
+            launched.cancel()
+            published.complete(Unit)
+            return
+        }
+        try {
+            promote()
+            published.complete(Unit)
+        } catch (t: Throwable) {
+            // P2-02: Cancel before unblocking `published` so no uncaught exception escapes the
+            // SupervisorJob child coroutine, and stop foreground/self cleanly on this epoch.
+            synchronized(stateLock) {
+                if (activeTransfer === launched) {
+                    activeTransfer = null
+                    activeTransferFinished = true
+                    if (serviceEpoch == cmdEpoch) {
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                        stopSelfResult(startId)
+                    }
+                }
+            }
+            launched.cancel()
+            published.complete(Unit)
+            throw t
+        }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        app.updates.pause()
-        transfer?.cancel()
+        val (toCancel, timedOutEpoch) = synchronized(stateLock) {
+            val nextEpoch = ++serviceEpoch
+            activeTransferFinished = true
+            activeTransfer.also { activeTransfer = null } to nextEpoch
+        }
+        toCancel?.cancel()
         stopForeground(STOP_FOREGROUND_DETACH)
         notifyState()
         stopSelf()
+        scope.launch {
+            if (synchronized(stateLock) { serviceEpoch == timedOutEpoch }) {
+                runCatching { app.updates.pause() }
+                notifyState()
+            }
+        }
     }
 
     override fun onDestroy() {
+        synchronized(stateLock) {
+            serviceEpoch++
+            activeTransferFinished = true
+            activeTransfer = null
+        }
+        commandQueue.close()
         if (app.updates.state.value.download.active) {
             app.updates.pause()
         }

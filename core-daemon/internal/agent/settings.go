@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 )
 
 var (
@@ -18,7 +20,7 @@ var (
 
 func AllowedSetting(key string) bool {
 	switch key {
-	case "mixedPort", "tunMtu", "urlTestConcurrency", "systemProxyEnabled", "tunEnabled", "winBridgeEnabled", "allowLan", "strictRoute", "sniffEnabled", "resolveDestination", "bypassLan", "bypassLanInCore", "enableDnsRouting", "enableFakeDns", "perAppEnabled", "policyGroupsEnabled", "ipv6Mode", "tunStack", "remoteDns", "directDns", "remoteDnsStrategy", "directDnsStrategy", "serverDomainStrategy":
+	case "mixedPort", "tunMtu", "urlTestConcurrency", "systemProxyEnabled", "tunEnabled", "winBridgeEnabled", "allowLan", "strictRoute", "sniffEnabled", "resolveDestination", "bypassLan", "bypassLanInCore", "enableDnsRouting", "enableFakeDns", "perAppEnabled", "policyGroupsEnabled", "ipv6Mode", "tunStack", "ruleSetSource", "remoteDns", "directDns", "remoteDnsStrategy", "directDnsStrategy", "serverDomainStrategy", "tailscaleDetourMode", "tailscaleAcceptRoutes", "tailscaleExitNodeAllowLanAccess":
 		return true
 	}
 	return false
@@ -28,6 +30,7 @@ func PatchSettings(current model.AppSettings, patch map[string]json.RawMessage) 
 	if len(patch) == 0 {
 		return current, ErrInvalid
 	}
+	flat := make(map[string]json.RawMessage, len(patch))
 	for key, v := range patch {
 		if !AllowedSetting(key) {
 			return current, ErrDenied
@@ -35,11 +38,43 @@ func PatchSettings(current model.AppSettings, patch map[string]json.RawMessage) 
 		if string(v) == "null" {
 			return current, ErrConfig
 		}
+		switch key {
+		case "tailscaleDetourMode", "tailscaleAcceptRoutes", "tailscaleExitNodeAllowLanAccess":
+		default:
+			flat[key] = v
+		}
 	}
-	b, err := json.Marshal(patch)
 	next := current
-	if err != nil || json.Unmarshal(b, &next) != nil {
-		return current, ErrConfig
+	if len(flat) > 0 {
+		b, err := json.Marshal(flat)
+		if err != nil || json.Unmarshal(b, &next) != nil {
+			return current, ErrConfig
+		}
+	}
+	if raw, ok := patch["tailscaleDetourMode"]; ok {
+		var mode string
+		if json.Unmarshal(raw, &mode) != nil {
+			return current, ErrConfig
+		}
+		mode = strings.ToUpper(strings.TrimSpace(mode))
+		if mode != "DIRECT" && mode != "PROXY" {
+			return current, ErrConfig
+		}
+		next.Tailscale.DetourMode = mode
+	}
+	if raw, ok := patch["tailscaleAcceptRoutes"]; ok {
+		var flag bool
+		if json.Unmarshal(raw, &flag) != nil {
+			return current, ErrConfig
+		}
+		next.Tailscale.AcceptRoutes = flag
+	}
+	if raw, ok := patch["tailscaleExitNodeAllowLanAccess"]; ok {
+		var flag bool
+		if json.Unmarshal(raw, &flag) != nil {
+			return current, ErrConfig
+		}
+		next.Tailscale.ExitNodeAllowLanAccess = flag
 	}
 	if next.TunEnabled && next.WinBridgeEnabled {
 		if patch["tunEnabled"] != nil && patch["winBridgeEnabled"] != nil {
@@ -66,6 +101,22 @@ func PatchSettings(current model.AppSettings, patch map[string]json.RawMessage) 
 	}
 	if patch["tunStack"] != nil && !slices.Contains([]string{"system", "gvisor", "mixed"}, next.TunStack) {
 		return current, ErrConfig
+	}
+	if patch["ruleSetSource"] != nil && !slices.Contains([]string{"JSDELIVR_FIRST", "GITHUB_FIRST"}, next.RuleSetSource) {
+		return current, ErrConfig
+	}
+	for k, v := range map[string]string{"remoteDns": next.RemoteDns, "directDns": next.DirectDns} {
+		if patch[k] != nil {
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" || agentmcp.RedactDNS(trimmed) != trimmed {
+				return current, ErrConfig
+			}
+			if k == "remoteDns" {
+				next.RemoteDns = trimmed
+			} else {
+				next.DirectDns = trimmed
+			}
+		}
 	}
 	for k, v := range map[string]string{"remoteDnsStrategy": next.RemoteDnsStrategy, "directDnsStrategy": next.DirectDnsStrategy, "serverDomainStrategy": next.ServerDomainStrategy} {
 		if patch[k] != nil && !slices.Contains([]string{"AUTO", "PREFER_IPV4", "PREFER_IPV6", "IPV4_ONLY", "IPV6_ONLY"}, v) {

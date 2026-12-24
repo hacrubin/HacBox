@@ -22,6 +22,7 @@ import com.hacrubin.hacbox.service.CoreController
 import com.hacrubin.hacbox.ui.components.clearCountryLandmarkCache
 import com.hacrubin.hacbox.ui.screens.InstalledAppsCache
 import com.hacrubin.hacbox.ui.screens.SingBoxDashboardActivity
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -47,6 +48,11 @@ class HacBoxApp : Application() {
     private val dashboardSnapshotSeq = AtomicLong(0L)
     private val processToken: String = UUID.randomUUID().toString()
     private val processStartElapsedMs: Long = SystemClock.elapsedRealtime()
+    private val startupRecoveryDone = CompletableDeferred<Unit>()
+
+    suspend fun awaitStartupRecovery() {
+        startupRecoveryDone.await()
+    }
 
     @Volatile
     private var latestNativeDashboardEnabled: Boolean? = null
@@ -96,12 +102,19 @@ class HacBoxApp : Application() {
         repository = HacBoxRepository(this, database, settingsRepository)
         coreController = CoreController(repository)
         coreController.bindNetworkMonitor(this)
-        cloudSync = CloudSyncManager(repository, settingsRepository, coreController)
+        cloudSync = CloudSyncManager(this, repository, settingsRepository, coreController)
         mainProcessInitialized = true
 
         appScope.launch {
-            RuleSetManager.ensureBundledRuleSets(this@HacBoxApp)
-            repository.ensureDefaults()
+            try {
+                RuleSetManager.ensureBundledRuleSets(this@HacBoxApp)
+                runCatching { cloudSync.recoverInterruptedSync() }.onFailure { err ->
+                    android.util.Log.e("HacBoxApp", "Startup cloud sync recovery failed", err)
+                }
+                repository.ensureDefaults()
+            } finally {
+                startupRecoveryDone.complete(Unit)
+            }
         }
 
         // Keep launcher App Shortcuts synchronized with live VPN state and in-app language.

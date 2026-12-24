@@ -132,6 +132,7 @@ data class TopologyProfileInputDto(
     val protocol: String,
     val config: ProxyConfig,
     val orderIndex: Int = 0,
+    val ownedPolicyOnly: Boolean = false,
 )
 
 @Serializable

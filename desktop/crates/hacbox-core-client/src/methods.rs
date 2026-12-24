@@ -245,7 +245,9 @@ pub fn default_timeout_ms(method: &str) -> u64 {
         | rpc_method::SUBSCRIPTION_REFRESH
         | rpc_method::SUBSCRIPTION_REFRESH_ALL
         | rpc_method::RULESET_UPDATE
-        | rpc_method::RULESET_UPDATE_ALL => LONG_RUNNING_RPC_TIMEOUT_MS,
+        | rpc_method::RULESET_UPDATE_ALL
+        | rpc_method::SYNC_PUSH
+        | rpc_method::SYNC_PULL => LONG_RUNNING_RPC_TIMEOUT_MS,
         _ => DEFAULT_RPC_TIMEOUT_MS,
     }
 }

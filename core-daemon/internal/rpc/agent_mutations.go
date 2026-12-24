@@ -105,6 +105,29 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 			return err
 		}
 		return agent.ErrInvalid
+	case "agent/routing/ruleMove":
+		if p.Position == nil || *p.Position < 0 {
+			return agent.ErrInvalid
+		}
+		group, _ := view.GetGroup(groupID)
+		scoped, _ := store.ResolveRouting(group, view.Rules(), view.RoutingProfiles(), st.PolicyGroupsEnabled, st.ActiveRoutingProfileID)
+		currentIdx := slices.IndexFunc(scoped, func(r model.RoutingRule) bool {
+			return formatID(r.ID) == p.ID
+		})
+		if currentIdx < 0 || *p.Position >= len(scoped) {
+			return agent.ErrInvalid
+		}
+		reordered := slices.Clone(scoped)
+		moved := reordered[currentIdx]
+		reordered = slices.Delete(reordered, currentIdx, currentIdx+1)
+		reordered = slices.Insert(reordered, *p.Position, moved)
+		for idx, r := range reordered {
+			r.OrderIndex = idx
+			if _, err := view.SaveRule(r); err != nil {
+				return err
+			}
+		}
+		return nil
 	case "agent/routing/ruleSave", "agent/routing/dryRun":
 		if method == "agent/routing/dryRun" && p.MatchType == "" && p.Value == "" {
 			return nil

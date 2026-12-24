@@ -262,7 +262,7 @@ impl LinuxUpdateApplier {
 impl UpdateApplier for LinuxUpdateApplier {
     fn can_auto_apply(&self, package_path: &Path) -> bool {
         let lower = package_path.to_string_lossy().to_ascii_lowercase();
-        lower.ends_with(".appimage") || lower.ends_with(".deb") || lower.ends_with(".tar.gz")
+        lower.ends_with(".appimage") || lower.ends_with(".deb")
     }
 
     fn apply_update(&self, req: &UpdateApplyRequest) -> PlatformResult<UpdateApplyOutcome> {
@@ -273,6 +273,9 @@ impl UpdateApplier for LinuxUpdateApplier {
             .unwrap_or_else(|| Path::new("."));
         let writable = Self::is_dir_writable(parent);
         let plan = plan_linux_update_apply(req, kind, writable, Self::has_pkexec())?;
+        let result_path = req.updates_dir.join("last-apply-result.json");
+        let log_path = req.updates_dir.join("apply-update.log");
+        let _ = std::fs::remove_file(&result_path);
 
         match plan {
             LinuxUpdateActionPlan::ManualInstallRequired {
@@ -282,14 +285,33 @@ impl UpdateApplier for LinuxUpdateApplier {
                 package_path,
                 reason,
             }),
-            LinuxUpdateActionPlan::PkexecDebInstall { program, args, .. } => {
-                Command::new(&program)
-                    .args(&args)
+            LinuxUpdateActionPlan::PkexecDebInstall {
+                package_path,
+                ..
+            } => {
+                let relaunch_args = if req.relaunch_args.is_empty() {
+                    vec!["--show".to_string()]
+                } else {
+                    req.relaunch_args.clone()
+                };
+                let script_path = req.updates_dir.join("apply-linux-deb.sh");
+                let script = build_deb_install_script(
+                    req.current_pid,
+                    &package_path,
+                    &req.executable_path,
+                    &relaunch_args,
+                    &req.target_version,
+                    &result_path,
+                    &log_path,
+                )?;
+                std::fs::write(&script_path, script)?;
+                Command::new("/bin/sh")
+                    .arg(&script_path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
-                    .map_err(|e| PlatformError::Other(format!("failed to spawn {program}: {e}")))?;
+                    .map_err(|e| PlatformError::Other(format!("failed to spawn .deb updater: {e}")))?;
                 Ok(UpdateApplyOutcome::RestartRequired)
             }
             LinuxUpdateActionPlan::AppImageAtomicSwap {
@@ -307,12 +329,15 @@ impl UpdateApplier for LinuxUpdateApplier {
                     std::fs::set_permissions(&package_path, perms)?;
                 }
                 let script_path = req.updates_dir.join("apply-linux-appimage.sh");
-                let script = build_appimage_swap_script(
+                let script = build_appimage_swap_script_with_result(
                     req.current_pid,
                     &target_appimage,
                     &backup_path,
                     &package_path,
                     &relaunch_args,
+                    &req.target_version,
+                    &result_path,
+                    &log_path,
                 )?;
                 std::fs::write(&script_path, script)?;
                 Command::new("/bin/sh")
@@ -346,6 +371,19 @@ fn sh_single_quote(s: &str) -> PlatformResult<String> {
     Ok(format!("'{}'", s.replace('\'', r"'\''")))
 }
 
+fn json_escape_for_sh(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn build_appimage_swap_script(
     pid: u32,
     target_appimage: &Path,
@@ -353,9 +391,37 @@ pub fn build_appimage_swap_script(
     package_path: &Path,
     relaunch_args: &[String],
 ) -> PlatformResult<String> {
+    let updates_dir = package_path.parent().unwrap_or_else(|| Path::new("."));
+    build_appimage_swap_script_with_result(
+        pid,
+        target_appimage,
+        backup_path,
+        package_path,
+        relaunch_args,
+        "",
+        &updates_dir.join("last-apply-result.json"),
+        &updates_dir.join("apply-update.log"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_appimage_swap_script_with_result(
+    pid: u32,
+    target_appimage: &Path,
+    backup_path: &Path,
+    package_path: &Path,
+    relaunch_args: &[String],
+    target_version: &str,
+    result_path: &Path,
+    log_path: &Path,
+) -> PlatformResult<String> {
     let cur = sh_single_quote(&target_appimage.to_string_lossy())?;
     let bak = sh_single_quote(&backup_path.to_string_lossy())?;
     let pkg = sh_single_quote(&package_path.to_string_lossy())?;
+    let res = sh_single_quote(&result_path.to_string_lossy())?;
+    let log = sh_single_quote(&log_path.to_string_lossy())?;
+    let ver_json = sh_single_quote(&json_escape_for_sh(target_version))?;
+    let log_json = sh_single_quote(&json_escape_for_sh(&log_path.to_string_lossy()))?;
     let mut quoted_args = Vec::with_capacity(relaunch_args.len());
     for a in relaunch_args {
         quoted_args.push(sh_single_quote(a)?);
@@ -368,21 +434,105 @@ pub fn build_appimage_swap_script(
          CUR={cur}\n\
          BAK={bak}\n\
          PKG={pkg}\n\
+         RES={res}\n\
+         LOG={log}\n\
+         VER={ver_json}\n\
+         LOGJ={log_json}\n\
+         write_res() {{\n\
+           TS=$(($(date +%s) * 1000))\n\
+           printf '{{\"ok\":%s,\"targetVersion\":\"%s\",\"error\":\"%s\",\"timestampMs\":%s,\"logPath\":\"%s\"}}\\n' \"$1\" \"$VER\" \"$2\" \"$TS\" \"$LOGJ\" > \"$RES\"\n\
+         }}\n\
          i=0\n\
          while kill -0 \"$PID\" 2>/dev/null && [ $i -lt 60 ]; do\n\
            sleep 0.25\n\
            i=$((i + 1))\n\
          done\n\
+         if kill -0 \"$PID\" 2>/dev/null; then\n\
+           write_res false 'Timed out waiting for HacBox to exit before AppImage swap'\n\
+           exit 1\n\
+         fi\n\
+         if ! chmod 0755 \"$PKG\" 2>>\"$LOG\"; then\n\
+           write_res false 'Failed to mark downloaded AppImage executable'\n\
+           \"$CUR\" {relaunch_tail} >/dev/null 2>&1 &\n\
+           exit 1\n\
+         fi\n\
          rm -f \"$BAK\"\n\
-         if mv \"$CUR\" \"$BAK\"; then\n\
-           if mv \"$PKG\" \"$CUR\"; then\n\
-             chmod 0755 \"$CUR\"\n\
-             rm -f \"$BAK\"\n\
+         if mv \"$CUR\" \"$BAK\" 2>>\"$LOG\"; then\n\
+           if mv \"$PKG\" \"$CUR\" 2>>\"$LOG\"; then\n\
+             rm -f \"$BAK\" 2>>\"$LOG\" || true\n\
+             write_res true ''\n\
              \"$CUR\" {relaunch_tail} >/dev/null 2>&1 &\n\
            else\n\
-             mv \"$BAK\" \"$CUR\" || true\n\
+             if mv \"$BAK\" \"$CUR\" 2>>\"$LOG\"; then\n\
+               write_res false 'AppImage atomic swap failed and rolled back'\n\
+               \"$CUR\" {relaunch_tail} >/dev/null 2>&1 &\n\
+             else\n\
+               write_res false 'AppImage atomic swap failed and rollback also failed'\n\
+             fi\n\
              exit 1\n\
            fi\n\
+         else\n\
+           write_res false 'Failed to move existing AppImage for backup'\n\
+           \"$CUR\" {relaunch_tail} >/dev/null 2>&1 &\n\
+           exit 1\n\
+         fi\n"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_deb_install_script(
+    pid: u32,
+    package_path: &Path,
+    relaunch_exe: &Path,
+    relaunch_args: &[String],
+    target_version: &str,
+    result_path: &Path,
+    log_path: &Path,
+) -> PlatformResult<String> {
+    let pkg = sh_single_quote(&package_path.to_string_lossy())?;
+    let exe = sh_single_quote(&relaunch_exe.to_string_lossy())?;
+    let res = sh_single_quote(&result_path.to_string_lossy())?;
+    let log = sh_single_quote(&log_path.to_string_lossy())?;
+    let ver_json = sh_single_quote(&json_escape_for_sh(target_version))?;
+    let log_json = sh_single_quote(&json_escape_for_sh(&log_path.to_string_lossy()))?;
+    let mut quoted_args = Vec::with_capacity(relaunch_args.len());
+    for a in relaunch_args {
+        quoted_args.push(sh_single_quote(a)?);
+    }
+    let relaunch_tail = quoted_args.join(" ");
+    Ok(format!(
+        "#!/bin/sh\n\
+         set -u\n\
+         PID={pid}\n\
+         PKG={pkg}\n\
+         EXE={exe}\n\
+         RES={res}\n\
+         LOG={log}\n\
+         VER={ver_json}\n\
+         LOGJ={log_json}\n\
+         write_res() {{\n\
+           TS=$(($(date +%s) * 1000))\n\
+           printf '{{\"ok\":%s,\"targetVersion\":\"%s\",\"error\":\"%s\",\"timestampMs\":%s,\"logPath\":\"%s\"}}\\n' \"$1\" \"$VER\" \"$2\" \"$TS\" \"$LOGJ\" > \"$RES\"\n\
+         }}\n\
+         i=0\n\
+         while kill -0 \"$PID\" 2>/dev/null && [ $i -lt 60 ]; do\n\
+           sleep 0.25\n\
+           i=$((i + 1))\n\
+         done\n\
+         if kill -0 \"$PID\" 2>/dev/null; then\n\
+           write_res false 'Timed out waiting for HacBox to exit before .deb installation'\n\
+           exit 1\n\
+         fi\n\
+         if pkexec /bin/sh -c 'apt-get install -y -- \"$1\" && if systemctl is-active --quiet hacbox-core.service 2>/dev/null; then systemctl restart hacbox-core.service; fi' _ \"$PKG\" >>\"$LOG\" 2>&1; then\n\
+           rm -f \"$PKG\" || true\n\
+           write_res true ''\n\
+         else\n\
+           write_res false 'pkexec .deb package installation or service restart failed'\n\
+         fi\n\
+         if [ -x \"$EXE\" ]; then\n\
+           \"$EXE\" {relaunch_tail} >/dev/null 2>&1 &\n\
+         elif command -v hacbox >/dev/null 2>&1; then\n\
+           hacbox {relaunch_tail} >/dev/null 2>&1 &\n\
          fi\n"
     ))
 }
@@ -453,5 +603,42 @@ mod tests {
         assert!(!is_safe_archive_entry_path("../etc/passwd"));
         assert!(!is_safe_archive_entry_path("/etc/passwd"));
         assert!(!is_safe_archive_entry_path("a/../../evil"));
+    }
+
+    #[test]
+    fn linux_applier_capabilities_and_helper_scripts_write_results_and_wait_pid() {
+        let applier = LinuxUpdateApplier { appimage_env: None };
+        assert!(applier.can_auto_apply(Path::new("/tmp/HacBox.AppImage")));
+        assert!(applier.can_auto_apply(Path::new("/tmp/hacbox.deb")));
+        assert!(!applier.can_auto_apply(Path::new("/tmp/HacBox.tar.gz")));
+
+        let deb_script = build_deb_install_script(
+            4242,
+            Path::new("/tmp/hacbox.deb"),
+            Path::new("/usr/bin/hacbox"),
+            &["--show".into()],
+            "0.3.1",
+            Path::new("/tmp/last-apply-result.json"),
+            Path::new("/tmp/apply-update.log"),
+        )
+        .unwrap();
+        assert!(deb_script.contains("PID=4242"));
+        assert!(deb_script.contains("last-apply-result.json"));
+        assert!(deb_script.contains("hacbox-core.service"));
+        assert!(deb_script.contains("pkexec"));
+
+        let app_script = build_appimage_swap_script_with_result(
+            4242,
+            Path::new("/home/u/HacBox.AppImage"),
+            Path::new("/home/u/HacBox.AppImage.hacbox-bak"),
+            Path::new("/tmp/HacBox-new.AppImage"),
+            &["--show".into()],
+            "0.3.1",
+            Path::new("/tmp/last-apply-result.json"),
+            Path::new("/tmp/apply-update.log"),
+        )
+        .unwrap();
+        assert!(app_script.contains("write_res true"));
+        assert!(app_script.contains("write_res false"));
     }
 }

@@ -37,6 +37,9 @@ internal data class AgentAction(
 @Serializable
 internal data class AgentSelection(val id: Long, val origin: Long, val tag: String, val selected: String)
 
+@Serializable
+internal data class AgentRuleOrder(val id: Long, val orderIndex: Int)
+
 // Only a subscription refresh can change node IDs across groups. Other operations
 // snapshot the affected configuration, excluding traffic history and permissions.
 @Serializable
@@ -44,6 +47,7 @@ internal data class AgentSnapshot(
     val settings: JsonObject = JsonObject(emptyMap()),
     val ruleId: Long? = null,
     val rules: List<RoutingRuleEntity>? = null,
+    val ruleOrders: List<AgentRuleOrder>? = null,
     val selection: AgentSelection? = null,
     val policies: List<PolicyGroupEntity>? = null,
     val groups: List<ProxyGroupEntity>? = null,
@@ -95,7 +99,7 @@ internal class AgentAuditStore(noBackupFilesDir: File) {
 
     private fun AgentSnapshot.files(): List<String> = tags.flatMap { tag ->
         require(RuleSetManager.validateTag(tag) == tag)
-        listOf("$tag.srs", "$tag.json")
+        listOf("$tag.srs", "$tag.json", "$tag.src")
     }
 
     fun save(method: String, scope: String, snapshot: AgentSnapshot, ruleDir: File? = null, keep: String = ""): String = synchronized(lock) {

@@ -160,18 +160,24 @@ func RedactGroups(groups []model.ProxyGroup) []map[string]any {
 }
 
 func RedactSettings(s model.AppSettings) map[string]any {
+	detourMode := "DIRECT"
+	if strings.EqualFold(s.Tailscale.DetourMode, "PROXY") {
+		detourMode = "PROXY"
+	}
 	return map[string]any{
 		"outboundMode": s.OutboundMode, "systemProxyEnabled": s.SystemProxyEnabled, "tunEnabled": s.TunEnabled,
 		"winBridgeEnabled": s.WinBridgeEnabled, "mixedPort": s.MixedPort, "allowLan": s.AllowLan, "strictRoute": s.StrictRoute,
-		"ipv6Mode": s.Ipv6Mode, "tunMtu": s.TunMtu, "tunStack": s.TunStack, "sniffEnabled": s.SniffEnabled,
-		"resolveDestination": s.ResolveDestination, "bypassLan": s.BypassLan, "bypassLanInCore": s.BypassLanInCore,
+		"ipv6Mode": s.Ipv6Mode, "tunMtu": s.TunMtu, "tunStack": s.TunStack, "ruleSetSource": s.RuleSetSource,
+		"sniffEnabled": s.SniffEnabled, "resolveDestination": s.ResolveDestination, "bypassLan": s.BypassLan, "bypassLanInCore": s.BypassLanInCore,
 		"remoteDns": agentmcp.RedactDNS(s.RemoteDns), "directDns": agentmcp.RedactDNS(s.DirectDns),
 		"remoteDnsStrategy": s.RemoteDnsStrategy, "directDnsStrategy": s.DirectDnsStrategy, "serverDomainStrategy": s.ServerDomainStrategy,
 		"enableDnsRouting": s.EnableDnsRouting, "enableFakeDns": s.EnableFakeDns, "perAppEnabled": s.PerAppEnabled,
 		"perAppBypassMode": s.PerAppBypassMode, "urlTestConcurrency": s.UrlTestConcurrency,
 		"selectedProfileId": s.SelectedProfileId, "selectedGroupId": s.SelectedGroupId,
 		"activeRoutingProfileId": s.ActiveRoutingProfileID, "policyGroupsEnabled": s.PolicyGroupsEnabled,
-		"hasWebdavPassword": s.WebdavPassword != "", "hasSyncPassword": s.SyncEncryptionPassword != "",
+		"tailscaleDetourMode": detourMode, "tailscaleAcceptRoutes": s.Tailscale.AcceptRoutes,
+		"tailscaleExitNodeAllowLanAccess": s.Tailscale.ExitNodeAllowLanAccess,
+		"hasWebdavPassword":               s.WebdavPassword != "", "hasSyncPassword": s.SyncEncryptionPassword != "",
 		"hasTailscaleAuthKey": s.Tailscale.AuthKey != "", "hasClashSecret": s.ExternalController.Secret != "",
 		"hasNativeSecret": s.ExternalController.Native.Secret != "",
 	}

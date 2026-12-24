@@ -6,7 +6,11 @@ import com.hacrubin.hacbox.data.db.CustomRuleSetEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -22,7 +26,11 @@ import okhttp3.Request
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.zip.InflaterInputStream
 import com.hacrubin.hacbox.service.CoreBridge
@@ -30,9 +38,108 @@ import com.hacrubin.hacbox.service.CoreBridge
 /**
  * Manages bundled & updatable sing-box binary rule-sets (.srs) in filesDir/rulesets.
  * Bundled assets guarantee 100% offline-first out-of-the-box China/Global/Ad/AI/Telegram routing,
- * while updateAllRuleSets() lets users pull the latest SagerNet .srs releases on demand.
+ * Live replacements go through the journaled publisher shared by the UI, MCP and cloud sync.
  */
 object RuleSetManager {
+    /** Shared mutex serializing rule-set file publication across UI, MCP, and CloudSync. */
+    internal val fileMutex = Mutex()
+
+    enum class LocalSourceStatus {
+        MATCHED,
+        MISMATCHED,
+        LEGACY_UNKNOWN,
+    }
+
+    data class StagedRuleSet(
+        val entity: CustomRuleSetEntity,
+        val tempFile: File,
+        val format: String,
+    )
+
+    @Serializable
+    internal data class JournalTagBackup(
+        val tag: String,
+        val srsBackupName: String? = null,
+        val jsonBackupName: String? = null,
+        val srcBackupName: String? = null,
+    )
+
+    @Serializable
+    internal data class JournalExpectedSource(
+        val deleted: Boolean = false,
+        val sourceType: String = "",
+        val format: String = "",
+        val url: String = "",
+    )
+
+    @Serializable
+    internal data class RuleSetPublishJournal(
+        val txId: String,
+        val backups: List<JournalTagBackup>,
+        val expectedSources: Map<String, JournalExpectedSource>,
+        val stagedTempNames: List<String> = emptyList(),
+        val localEdit: Boolean = false,
+    )
+
+    internal data class BatchPublishHandle(
+        val dir: File,
+        val journal: RuleSetPublishJournal,
+        val journalFile: File,
+        val backups: List<RuleSetFileBackup>,
+        val stagedTempFiles: List<File>,
+    )
+
+    private const val PUBLISH_JOURNAL_FILE = ".publish-journal.json"
+    private val journalJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    internal fun canonicalSourceTriple(entry: CustomRuleSetEntity): Triple<String, String, String> {
+        val sourceType = entry.sourceType.trim().uppercase().ifBlank {
+            if (entry.url.isBlank()) "CATALOG" else "REMOTE_URL"
+        }
+        val format = if (sourceType == "CATALOG") "binary" else normalizeFormat(entry.format, entry.url)
+        return Triple(sourceType, format, entry.url.trim())
+    }
+
+    private fun sourceStampText(sourceType: String, format: String, url: String): String =
+        "${sourceType.trim().uppercase()}\n${format.trim().lowercase()}\n${url.trim()}"
+
+    internal fun inspectLocalSourceInDir(dir: File, entry: CustomRuleSetEntity): LocalSourceStatus {
+        val safeTag = validateTag(entry.tag) ?: return LocalSourceStatus.MISMATCHED
+        val stamp = File(dir, "$safeTag.src")
+        if (!stamp.isFile) return LocalSourceStatus.LEGACY_UNKNOWN
+        val (expectedType, expectedFmt, expectedUrl) = canonicalSourceTriple(entry)
+        val expected = sourceStampText(expectedType, expectedFmt, expectedUrl)
+        val actual = runCatching { stamp.readText(Charsets.UTF_8) }.getOrNull() ?: return LocalSourceStatus.MISMATCHED
+        return if (actual == expected) LocalSourceStatus.MATCHED else LocalSourceStatus.MISMATCHED
+    }
+
+    fun inspectLocalSource(context: Context, entry: CustomRuleSetEntity): LocalSourceStatus =
+        inspectLocalSourceInDir(rulesetDirReadOnly(context), entry)
+
+    fun localSourceMatches(context: Context, entry: CustomRuleSetEntity): Boolean =
+        inspectLocalSource(context, entry) == LocalSourceStatus.MATCHED
+
+    private fun writeTextAtomicallySynced(dest: File, text: String) {
+        val dir = dest.parentFile ?: error("Missing parent dir for ${dest.name}")
+        dir.mkdirs()
+        val tmp = File(dir, "${dest.name}.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(text.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+    }
+
+    internal fun writeSourceStampInDir(dir: File, tag: String, sourceType: String, format: String, url: String) {
+        writeTextAtomicallySynced(File(dir, "$tag.src"), sourceStampText(sourceType, format, url))
+    }
+
     private const val ASSETS_DIR = "rulesets"
     private const val LOCAL_DIR = "rulesets"
     // Matches locked sing-box@v1.14.6 constant.RuleSetVersionCurrent = 5 (supports v1..v5).
@@ -48,18 +155,23 @@ object RuleSetManager {
         val tag: String,
         val srsState: FileBackupState,
         val jsonState: FileBackupState,
+        val srcState: FileBackupState = FileBackupState.Absent,
     )
 
-    suspend fun backupLocalFiles(context: Context, rawTag: String): Result<RuleSetFileBackup> = withContext(Dispatchers.IO) {
-        val tag = validateTag(rawTag) ?: return@withContext Result.failure(IllegalArgumentException("Invalid rule-set tag: $rawTag"))
-        val dir = rulesetDir(context)
+    internal fun backupLocalFilesInDir(dir: File, rawTag: String): Result<RuleSetFileBackup> {
+        val tag = validateTag(rawTag) ?: return Result.failure(IllegalArgumentException("Invalid rule-set tag: $rawTag"))
+        dir.mkdirs()
         fun stageOne(src: File): FileBackupState {
             if (!src.exists()) return FileBackupState.Absent
             if (!src.isFile) return FileBackupState.Unreadable("${src.name} is not a regular file")
             val bak = File(dir, "${src.name}.${System.nanoTime()}.bak")
             return runCatching {
                 src.inputStream().use { input ->
-                    bak.outputStream().use { output -> input.copyTo(output) }
+                    FileOutputStream(bak).use { output ->
+                        input.copyTo(output)
+                        output.flush()
+                        output.fd.sync()
+                    }
                 }
                 FileBackupState.Present(bak)
             }.getOrElse { err ->
@@ -69,22 +181,24 @@ object RuleSetManager {
         }
         val srsState = stageOne(File(dir, "$tag.srs"))
         val jsonState = stageOne(File(dir, "$tag.json"))
-        val backup = RuleSetFileBackup(tag = tag, srsState = srsState, jsonState = jsonState)
+        val srcState = stageOne(File(dir, "$tag.src"))
+        val backup = RuleSetFileBackup(tag = tag, srsState = srsState, jsonState = jsonState, srcState = srcState)
         val unreadable = buildList {
             if (srsState is FileBackupState.Unreadable) add("$tag.srs: ${srsState.reason}")
             if (jsonState is FileBackupState.Unreadable) add("$tag.json: ${jsonState.reason}")
+            if (srcState is FileBackupState.Unreadable) add("$tag.src: ${srcState.reason}")
         }
-        if (unreadable.isNotEmpty()) {
-            cleanupBackup(backup)
+        return if (unreadable.isNotEmpty()) {
+            cleanupBackupInDir(backup)
             Result.failure(IllegalStateException("Failed to back up rule-set $tag: ${unreadable.joinToString("; ")}"))
         } else {
             Result.success(backup)
         }
     }
 
-    suspend fun restoreLocalFiles(context: Context, backup: RuleSetFileBackup): Result<Unit> = withContext(Dispatchers.IO) {
-        val tag = validateTag(backup.tag) ?: return@withContext Result.failure(IllegalArgumentException("Invalid rule-set tag"))
-        val dir = rulesetDir(context)
+    internal fun restoreLocalFilesInDir(dir: File, backup: RuleSetFileBackup, keepBackup: Boolean = false): Result<Unit> {
+        val tag = validateTag(backup.tag) ?: return Result.failure(IllegalArgumentException("Invalid rule-set tag"))
+        dir.mkdirs()
         val errors = mutableListOf<String>()
         fun restoreOne(dest: File, state: FileBackupState) {
             when (state) {
@@ -96,26 +210,24 @@ object RuleSetManager {
                     val tmp = File(dir, "${dest.name}.${System.nanoTime()}.restore")
                     val restored = runCatching {
                         state.backupFile.inputStream().use { input ->
-                            tmp.outputStream().use { output -> input.copyTo(output) }
-                        }
-                        if (!tmp.renameTo(dest)) {
-                            // Windows/FAT/scoped fallback: copy directly only if atomic rename fails
-                            dest.outputStream().use { out ->
-                                tmp.inputStream().use { inp -> inp.copyTo(out) }
+                            FileOutputStream(tmp).use { output ->
+                                input.copyTo(output)
+                                output.flush()
+                                output.fd.sync()
                             }
-                            tmp.delete()
                         }
+                        Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                         true
                     }.getOrDefault(false)
                     if (restored) {
-                        state.backupFile.delete()
+                        if (!keepBackup) state.backupFile.delete()
                     } else {
                         tmp.delete()
                         errors += "failed to restore ${dest.name} (backup kept at ${state.backupFile.name})"
                     }
                 }
                 is FileBackupState.Absent -> {
-                    if (dest.exists() && !dest.delete()) {
+                    if (dest.exists() && !dest.delete() && dest.exists()) {
                         errors += "failed to remove newly created ${dest.name}"
                     }
                 }
@@ -123,17 +235,284 @@ object RuleSetManager {
         }
         restoreOne(File(dir, "$tag.srs"), backup.srsState)
         restoreOne(File(dir, "$tag.json"), backup.jsonState)
-        if (errors.isNotEmpty()) {
+        restoreOne(File(dir, "$tag.src"), backup.srcState)
+        return if (errors.isNotEmpty()) {
             Result.failure(IllegalStateException("Rule-set restore incomplete for $tag: ${errors.joinToString("; ")}"))
         } else {
             Result.success(Unit)
         }
     }
 
-    suspend fun cleanupBackup(backup: RuleSetFileBackup) = withContext(Dispatchers.IO) {
+    internal fun cleanupBackupInDir(backup: RuleSetFileBackup) {
         if (backup.srsState is FileBackupState.Present) backup.srsState.backupFile.delete()
         if (backup.jsonState is FileBackupState.Present) backup.jsonState.backupFile.delete()
+        if (backup.srcState is FileBackupState.Present) backup.srcState.backupFile.delete()
     }
+
+    internal fun deleteLocalRuleSetInDir(dir: File, rawTag: String): Result<Unit> {
+        val safeTag = validateTag(rawTag)
+            ?: return Result.failure(IllegalArgumentException("Invalid rule-set tag"))
+        if (isBundledTag(safeTag)) {
+            return Result.failure(IllegalArgumentException("Cannot delete bundled rule-set $safeTag"))
+        }
+        val errs = mutableListOf<String>()
+        for (ext in listOf("srs", "json", "src")) {
+            val file = File(dir, "$safeTag.$ext")
+            if (file.exists() && !file.delete() && file.exists()) {
+                errs += "failed to delete ${file.name}"
+            }
+        }
+        if (errs.isNotEmpty()) {
+            return Result.failure(java.io.IOException("Delete rule-set $safeTag failed: ${errs.joinToString("; ")}"))
+        }
+        return Result.success(Unit)
+    }
+
+    /**
+     * P1-02 (Android): Whole-batch transactional file publisher backed by an on-disk WAL journal.
+     * Backs up EVERY touched tag (.srs/.json/.src) and writes `.publish-journal.json` BEFORE
+     * mutating any live file. Backups remain intact until [commitBatchPublishInDir] is called
+     * AFTER Room commits; any error or process crash before commit restores the entire batch.
+     */
+    internal fun beginBatchPublishInDir(
+        dir: File,
+        stagedByTag: Map<String, StagedRuleSet>,
+        removeTags: Collection<String>,
+        staleFailedTags: Collection<String>,
+        backfillStamps: Collection<CustomRuleSetEntity>,
+        expectedFinalEntries: Collection<CustomRuleSetEntity>,
+        txId: String = UUID.randomUUID().toString(),
+        localTags: Set<String> = emptySet(),
+        beforeTagPublish: ((String) -> Unit)? = null,
+    ): BatchPublishHandle {
+        dir.mkdirs()
+        val journalFile = File(dir, PUBLISH_JOURNAL_FILE)
+        check(!journalFile.exists()) { "Unfinished rule-set recovery" }
+        val touchedTags = LinkedHashSet<String>()
+        require(localTags.all { validateTag(it) == it })
+        if (localTags.isNotEmpty()) {
+            require(txId.isNotBlank() && localTags.containsAll(stagedByTag.keys))
+            touchedTags.addAll(localTags)
+        }
+        removeTags.mapNotNull(::validateTag).filterNot(::isBundledTag).forEach { touchedTags += it }
+        stagedByTag.keys.mapNotNull(::validateTag).filterNot(::isBundledTag).forEach { touchedTags += it }
+        staleFailedTags.mapNotNull(::validateTag).filterNot(::isBundledTag).forEach { touchedTags += it }
+        backfillStamps.mapNotNull { validateTag(it.tag) }.filterNot(::isBundledTag).forEach { touchedTags += it }
+
+        val backups = mutableListOf<RuleSetFileBackup>()
+        try {
+            for (tag in touchedTags) {
+                backups += backupLocalFilesInDir(dir, tag).getOrThrow()
+            }
+        } catch (t: Throwable) {
+            backups.forEach(::cleanupBackupInDir)
+            throw t
+        }
+
+        val finalByTag = expectedFinalEntries.associateBy { validateTag(it.tag).orEmpty() }
+        val expectedSources = LinkedHashMap<String, JournalExpectedSource>(touchedTags.size)
+        for (tag in touchedTags) {
+            val finalEntry = finalByTag[tag]
+            if (finalEntry == null) {
+                expectedSources[tag] = JournalExpectedSource(deleted = true)
+            } else {
+                val (st, fmt, url) = canonicalSourceTriple(finalEntry)
+                expectedSources[tag] = JournalExpectedSource(
+                    deleted = false,
+                    sourceType = st,
+                    format = fmt,
+                    url = url,
+                )
+            }
+        }
+        val journalBackups = backups.map { bk ->
+            JournalTagBackup(
+                tag = bk.tag,
+                srsBackupName = (bk.srsState as? FileBackupState.Present)?.backupFile?.name,
+                jsonBackupName = (bk.jsonState as? FileBackupState.Present)?.backupFile?.name,
+                srcBackupName = (bk.srcState as? FileBackupState.Present)?.backupFile?.name,
+            )
+        }
+        val stagedTemps = stagedByTag.values.map { it.tempFile }
+        val journal = RuleSetPublishJournal(
+            txId = txId,
+            backups = journalBackups,
+            expectedSources = expectedSources,
+            stagedTempNames = stagedTemps.map { it.name },
+            localEdit = localTags.isNotEmpty(),
+        )
+        val handle = BatchPublishHandle(
+            dir = dir,
+            journal = journal,
+            journalFile = journalFile,
+            backups = backups,
+            stagedTempFiles = stagedTemps,
+        )
+
+        try {
+            writeTextAtomicallySynced(journalFile, journalJson.encodeToString(journal))
+            for (tag in removeTags.mapNotNull(::validateTag).filterNot(::isBundledTag)) {
+                beforeTagPublish?.invoke(tag)
+                deleteLocalRuleSetInDir(dir, tag).getOrThrow()
+            }
+            for ((rawTag, staged) in stagedByTag) {
+                val tag = validateTag(rawTag) ?: error("Invalid rule-set tag: $rawTag")
+                if (isBundledTag(tag) && tag !in localTags) continue
+                require(tag == staged.entity.tag && (!isBundledTag(tag) || staged.format == "binary"))
+                beforeTagPublish?.invoke(tag)
+                val ext = if (staged.format == "source") ".json" else ".srs"
+                val altExt = if (staged.format == "source") ".srs" else ".json"
+                val dest = File(dir, "$tag$ext")
+                Files.move(staged.tempFile.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                Files.deleteIfExists(File(dir, "$tag$altExt").toPath())
+                if (!isBundledTag(tag)) {
+                    val (st, fmt, url) = canonicalSourceTriple(staged.entity)
+                    writeSourceStampInDir(dir, tag, st, fmt, url)
+                }
+            }
+            for (tag in staleFailedTags.mapNotNull(::validateTag).filterNot(::isBundledTag)) {
+                beforeTagPublish?.invoke(tag)
+                deleteLocalRuleSetInDir(dir, tag).getOrThrow()
+            }
+            for (entry in backfillStamps) {
+                val tag = validateTag(entry.tag) ?: continue
+                if (isBundledTag(tag)) continue
+                beforeTagPublish?.invoke(tag)
+                val (st, fmt, url) = canonicalSourceTriple(entry)
+                writeSourceStampInDir(dir, tag, st, fmt, url)
+            }
+        } catch (t: Throwable) {
+            rollbackBatchPublishInDir(handle).exceptionOrNull()?.let(t::addSuppressed)
+            throw t
+        }
+        return handle
+    }
+
+    internal fun commitBatchPublishInDir(handle: BatchPublishHandle, keepBackups: Boolean = false) {
+        check(!handle.journalFile.exists() || handle.journalFile.delete()) { "Could not retire rule-set journal" }
+        if (!keepBackups) handle.backups.forEach(::cleanupBackupInDir)
+        handle.stagedTempFiles.forEach { runCatching { it.delete() } }
+    }
+
+    internal fun rollbackBatchPublishInDir(handle: BatchPublishHandle): Result<Unit> {
+        val errs = mutableListOf<String>()
+        for (bk in handle.backups) {
+            restoreLocalFilesInDir(handle.dir, bk, keepBackup = true).exceptionOrNull()?.let { errs += it.message.orEmpty() }
+        }
+        handle.stagedTempFiles.forEach { runCatching { it.delete() } }
+        if (errs.isEmpty()) {
+            return runCatching { commitBatchPublishInDir(handle) }
+        }
+        return Result.failure(IllegalStateException(errs.joinToString("; ")))
+    }
+
+    /**
+     * P1-02 & P1-03 (T04/T19): Crash recovery invoked ONLY under [fileMutex] at startup / sync entry,
+     * NEVER from read-only preview or VPN path resolution.
+     * Determines whether Room committed using the authoritative Room `lastCommittedTxId`
+     * (written inside the exact same SQLite transaction as the business rows).
+     */
+    internal fun recoverPendingJournalInDir(
+        dir: File,
+        currentDbRuleSets: Collection<CustomRuleSetEntity>,
+        lastCommittedTxId: String? = null,
+        cleanupOrphanedBackups: Boolean = false,
+    ): Boolean {
+        val journalFile = File(dir, PUBLISH_JOURNAL_FILE)
+        if (!journalFile.isFile) {
+            if (cleanupOrphanedBackups) {
+                dir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.name.endsWith(".bak")) {
+                        runCatching { file.delete() }
+                    }
+                }
+            }
+            return false
+        }
+        val journal = journalJson.decodeFromString<RuleSetPublishJournal>(journalFile.readText(Charsets.UTF_8))
+        val tags = journal.backups.map { it.tag }
+        check(tags.toSet() == journal.expectedSources.keys && tags.size == journal.expectedSources.size &&
+            tags.all { validateTag(it) == it && (journal.localEdit || !isBundledTag(it)) }) { "Invalid publication journal tags" }
+        fun safeName(name: String, suffix: String) =
+            name == File(name).name && '\\' !in name && name.endsWith(suffix)
+        check(journal.stagedTempNames.all { safeName(it, ".tmp") }) { "Invalid staged filename" }
+        for (backup in journal.backups) {
+            fun checkBackup(name: String?, ext: String) {
+                check(name == null || (safeName(name, ".bak") && name.startsWith("${backup.tag}.$ext."))) {
+                    "Invalid rule-set backup name"
+                }
+            }
+            checkBackup(backup.srsBackupName, "srs")
+            checkBackup(backup.jsonBackupName, "json")
+            checkBackup(backup.srcBackupName, "src")
+        }
+        // A local snapshot can intentionally restore a missing file or legacy stamp.
+        // Only the Room transaction marker can distinguish it from an interrupted edit.
+        check(!journal.localEdit || lastCommittedTxId != null)
+        val roomCommitted = if (lastCommittedTxId != null) {
+            lastCommittedTxId.isNotEmpty() && lastCommittedTxId == journal.txId
+        } else {
+            val dbByTag = currentDbRuleSets.associateBy { validateTag(it.tag).orEmpty() }
+            journal.expectedSources.all { (tag, expected) ->
+                val actual = dbByTag[tag]
+                if (expected.deleted) {
+                    actual == null
+                } else {
+                    if (actual == null) {
+                        false
+                    } else {
+                        val (st, fmt, url) = canonicalSourceTriple(actual)
+                        st == expected.sourceType && fmt == expected.format && url == expected.url
+                    }
+                }
+            }
+        }
+        val backups = journal.backups.map { jb ->
+            fun toState(name: String?): FileBackupState =
+                if (name.isNullOrBlank()) FileBackupState.Absent
+                else File(dir, name).let { f ->
+                    if (f.isFile) FileBackupState.Present(f) else FileBackupState.Unreadable("missing backup $name")
+                }
+            RuleSetFileBackup(
+                tag = jb.tag,
+                srsState = toState(jb.srsBackupName),
+                jsonState = toState(jb.jsonBackupName),
+                srcState = toState(jb.srcBackupName),
+            )
+        }
+        if (roomCommitted && !journal.localEdit) {
+            for ((tag, expected) in journal.expectedSources) {
+                if (expected.deleted) {
+                    deleteLocalRuleSetInDir(dir, tag).getOrThrow()
+                } else {
+                    val expectedFile = File(dir, if (expected.format == "source") "$tag.json" else "$tag.srs")
+                    if (expectedFile.isFile) {
+                        writeSourceStampInDir(dir, tag, expected.sourceType, expected.format, expected.url)
+                    }
+                }
+            }
+        } else if (!roomCommitted) {
+            // Keep every backup until the entire rollback has succeeded. A second crash
+            // can then replay the same journal, including already restored tags.
+            for (bk in backups) restoreLocalFilesInDir(dir, bk, keepBackup = true).getOrThrow()
+        }
+        check(journalFile.delete()) { "Could not retire recovered rule-set journal" }
+        backups.forEach(::cleanupBackupInDir)
+        journal.stagedTempNames.forEach { name -> runCatching { File(dir, name).delete() } }
+        return true
+    }
+
+    fun recoverPendingJournal(
+        context: Context,
+        currentDbRuleSets: Collection<CustomRuleSetEntity>,
+        lastCommittedTxId: String? = null,
+        cleanupOrphanedBackups: Boolean = false,
+    ): Boolean = recoverPendingJournalInDir(
+        rulesetDirReadOnly(context),
+        currentDbRuleSets,
+        lastCommittedTxId,
+        cleanupOrphanedBackups = cleanupOrphanedBackups,
+    )
 
     val BUNDLED_GEOSITE_TAGS: List<String> = listOf(
         "geosite-private",
@@ -202,6 +581,9 @@ object RuleSetManager {
     fun rulesetDir(context: Context): File =
         File(context.filesDir, LOCAL_DIR).apply { mkdirs() }
 
+    fun rulesetDirReadOnly(context: Context): File =
+        File(context.filesDir, LOCAL_DIR)
+
     /**
      * Copies any missing or corrupted bundled .srs files from APK assets into filesDir/rulesets.
      * Existing valid files (including user-updated newer copies) are preserved untouched.
@@ -220,8 +602,7 @@ object RuleSetManager {
                     }
                 }
                 if (isValidSrsFile(tmp)) {
-                    if (dest.exists()) dest.delete()
-                    tmp.renameTo(dest)
+                    Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                 } else {
                     tmp.delete()
                 }
@@ -231,15 +612,36 @@ object RuleSetManager {
     }
 
     /**
-     * Returns tag -> absolute path for every requested tag that exists as a valid .srs or .json
-     * rule-set on disk. All custom rule-sets are passed as type="local" for offline-safe startup.
+     * Pure read-only resolver mapping every requested tag that exists as a valid .srs or .json
+     * rule-set on disk to its absolute path. NEVER triggers crash recovery or modifies disk state
+     * (P1-02 / T17 / T18). When [customRuleSets] is provided, refuses files whose `.src` provenance
+     * stamp explicitly contradicts the DB record.
      */
-    fun resolveRuleSetPaths(context: Context, tags: Collection<String>): Map<String, String> {
-        val dir = ensureBundledRuleSets(context)
+    internal fun resolveRuleSetPathsInDir(
+        dir: File,
+        tags: Collection<String>,
+        customRuleSets: Collection<CustomRuleSetEntity>? = null,
+    ): Map<String, String> {
+        if (!dir.isDirectory) return emptyMap()
+        val dbByTag = customRuleSets?.associateBy { validateTag(it.tag).orEmpty() }
         val result = linkedMapOf<String, String>()
         for (rawTag in tags) {
             val tag = validateTag(rawTag) ?: continue
             if (result.containsKey(tag)) continue
+            val dbEntry = dbByTag?.get(tag)
+            if (dbEntry != null && !isBundledTag(tag)) {
+                if (inspectLocalSourceInDir(dir, dbEntry) == LocalSourceStatus.MISMATCHED) {
+                    // Never serve a file whose on-disk provenance contradicts the DB source URL/format.
+                    continue
+                }
+                val (_, fmt, _) = canonicalSourceTriple(dbEntry)
+                val targetFile = File(dir, if (fmt == "source") "$tag.json" else "$tag.srs")
+                val valid = if (fmt == "source") isValidJsonRuleSetFile(targetFile) else isValidSrsFile(targetFile)
+                if (valid) {
+                    result[tag] = targetFile.absolutePath
+                }
+                continue
+            }
             val srsFile = File(dir, "$tag.srs")
             if (isValidSrsFile(srsFile)) {
                 result[tag] = srsFile.absolutePath
@@ -253,6 +655,25 @@ object RuleSetManager {
         return result
     }
 
+    /**
+     * Strictly read-only path resolution for config previews and MCP `agent/route/explain` (P1-02).
+     * Never copies bundled assets and never modifies or recovers publish journals.
+     */
+    fun resolveRuleSetPathsReadOnly(
+        context: Context,
+        tags: Collection<String>,
+        customRuleSets: Collection<CustomRuleSetEntity>? = null,
+    ): Map<String, String> = resolveRuleSetPathsInDir(rulesetDirReadOnly(context), tags, customRuleSets)
+
+    fun resolveRuleSetPaths(
+        context: Context,
+        tags: Collection<String>,
+        customRuleSets: Collection<CustomRuleSetEntity>? = null,
+    ): Map<String, String> {
+        val dir = ensureBundledRuleSets(context)
+        return resolveRuleSetPathsInDir(dir, tags, customRuleSets)
+    }
+
     fun inspectLocalFile(context: Context, tag: String, format: String): Pair<Long, Boolean> {
         val safeTag = validateTag(tag) ?: return 0L to false
         val dir = rulesetDir(context)
@@ -263,32 +684,26 @@ object RuleSetManager {
         return file.length() to valid
     }
 
-    fun deleteLocalRuleSet(context: Context, tag: String): Result<Unit> {
-        val safeTag = validateTag(tag)
-            ?: return Result.failure(IllegalArgumentException("Invalid rule-set tag"))
-        if (isBundledTag(safeTag)) {
-            return Result.failure(IllegalArgumentException("Cannot delete bundled rule-set $safeTag"))
-        }
-        val dir = rulesetDir(context)
-        val errs = mutableListOf<String>()
-        for (ext in listOf("srs", "json")) {
-            val file = File(dir, "$safeTag.$ext")
-            if (file.exists() && !file.delete() && file.exists()) {
-                errs += "failed to delete ${file.name}"
-            }
-        }
-        if (errs.isNotEmpty()) {
-            return Result.failure(java.io.IOException("Delete rule-set $safeTag failed: ${errs.joinToString("; ")}"))
-        }
-        return Result.success(Unit)
+    fun inspectLocalFileReadOnly(context: Context, tag: String, format: String): Pair<Long, Boolean> {
+        val safeTag = validateTag(tag) ?: return 0L to false
+        val dir = rulesetDirReadOnly(context)
+        if (!dir.isDirectory) return 0L to false
+        val isJson = normalizeFormat(format) == "source"
+        val file = File(dir, if (isJson) "$safeTag.json" else "$safeTag.srs")
+        if (!file.exists() || !file.isFile) return 0L to false
+        val valid = if (isJson) isValidJsonRuleSetFile(file) else isValidSrsFile(file)
+        return file.length() to valid
     }
 
-    suspend fun downloadCustomRuleSet(
+    /**
+     * P1-09: Downloads and core-validates a custom rule-set into a temporary file WITHOUT modifying
+     * live cache files or Room so cloud sync can stage all rule-sets before committing.
+     */
+    suspend fun fetchStagedRuleSet(
         context: Context,
         entry: CustomRuleSetEntity,
         source: RuleSetSource = RuleSetSource.JSDELIVR_FIRST,
-        beforeCommit: () -> Unit = {},
-    ): Result<CustomRuleSetEntity> = withContext(Dispatchers.IO) {
+    ): Result<StagedRuleSet> = withContext(Dispatchers.IO) {
         runCatching {
             val tag = validateTag(entry.tag) ?: error("Invalid rule-set tag")
             val sourceType = entry.sourceType.trim().uppercase().ifBlank {
@@ -317,34 +732,22 @@ object RuleSetManager {
                 )
             val dir = rulesetDir(context)
             val ext = if (format == "source") ".json" else ".srs"
-            val altExt = if (format == "source") ".srs" else ".json"
-            val dest = File(dir, "$tag$ext")
             val tmp = File(dir, "$tag.${System.nanoTime()}$ext.tmp")
-            tmp.writeBytes(bytes)
+            try {
+                FileOutputStream(tmp).use { out ->
+                    out.write(bytes)
+                    out.fd.sync()
+                }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
+            }
             val coreErr = validateTempRuleSetWithCore(tmp, format)
             if (coreErr != null) {
                 tmp.delete()
                 error(coreErr)
             }
-            try {
-                beforeCommit()
-            } catch (error: Throwable) {
-                tmp.delete()
-                throw error
-            }
-            val backup = if (dest.exists()) File(dir, "$tag.${System.nanoTime()}$ext.bak") else null
-            if (backup != null && !dest.renameTo(backup)) {
-                tmp.delete()
-                error("Failed to stage previous rule-set backup")
-            }
-            if (!tmp.renameTo(dest)) {
-                tmp.delete()
-                backup?.renameTo(dest)
-                error("Failed to save rule-set file")
-            }
-            backup?.delete()
-            File(dir, "$tag$altExt").delete()
-            entry.copy(
+            val entity = entry.copy(
                 tag = tag,
                 name = entry.name.trim().ifBlank { tag },
                 sourceType = sourceType,
@@ -353,66 +756,48 @@ object RuleSetManager {
                 lastUpdatedMs = System.currentTimeMillis(),
                 lastError = "",
             )
+            StagedRuleSet(entity = entity, tempFile = tmp, format = format)
         }
     }
 
-    /**
-     * Downloads fresh official SagerNet binary .srs rule-sets (trying jsDelivr CDN first, then GitHub raw)
-     * plus any installed custom rule-sets.
-     */
-    suspend fun updateAllRuleSets(
-        context: Context,
-        source: RuleSetSource = RuleSetSource.JSDELIVR_FIRST,
-        customEntries: List<CustomRuleSetEntity> = emptyList(),
-        onCustomUpdated: (suspend (CustomRuleSetEntity) -> Unit)? = null,
-        failedTagsOut: MutableList<String>? = null,
-    ): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            val dir = rulesetDir(context)
-            var updated = 0
-            for (tag in ALL_BUNDLED_TAGS) {
-                var succeeded = false
-                val bytes = downloadFirstValid(sagerNetUrls(tag, source), "binary")
-                if (bytes != null) {
-                    val dest = File(dir, "$tag.srs")
-                    val tmp = File(dir, "$tag.${System.nanoTime()}.srs.tmp")
-                    tmp.writeBytes(bytes)
-                    if (validateTempRuleSetWithCore(tmp, "binary") != null) {
-                        tmp.delete()
-                    } else {
-                        val backup = if (dest.exists()) File(dir, "$tag.${System.nanoTime()}.srs.bak") else null
-                        if (backup != null && !dest.renameTo(backup)) {
-                            tmp.delete()
-                        } else if (tmp.renameTo(dest)) {
-                            backup?.delete()
-                            updated++
-                            succeeded = true
-                        } else {
-                            tmp.delete()
-                            backup?.renameTo(dest)
-                        }
-                    }
+    internal fun cleanupStagedRuleSet(staged: StagedRuleSet) {
+        runCatching { staged.tempFile.delete() }
+    }
+
+    // Pin the bytes behind the paths used by a single core generation. Replacing
+    // a live tag (including switching formats) must not invalidate rollback JSON.
+    private val runtimeGeneration = Regex("""\.runtime-[a-f0-9-]{36}""")
+
+    internal fun pinRuntimeFiles(dir: File, paths: Map<String, String>, active: File?): Map<String, String> {
+        dir.listFiles()?.filter { it.isDirectory && runtimeGeneration.matches(it.name) && !Files.isSymbolicLink(it.toPath()) && it != active }
+            ?.forEach(::releaseRuntimeFiles)
+        if (paths.isEmpty()) return emptyMap()
+        val generation = File(dir, ".runtime-${UUID.randomUUID()}")
+        check(generation.mkdir()) { "Could not create rule-set snapshot" }
+        try {
+            return paths.mapValues { (tag, path) ->
+                val src = File(path)
+                require(src.parentFile == dir && validateTag(tag) == tag &&
+                    (src.name == "$tag.json" || src.name == "$tag.srs"))
+                val pinned = File(generation, src.name)
+                try {
+                    Files.createLink(pinned.toPath(), src.toPath())
+                } catch (_: Exception) {
+                    // Some Android filesystems disallow hard links.
+                    src.copyTo(pinned)
                 }
-                if (!succeeded) {
-                    failedTagsOut?.add(tag)
-                }
+                pinned.absolutePath
             }
-            for (entry in customEntries) {
-                if (isBundledTag(entry.tag)) continue
-                val res = downloadCustomRuleSet(context, entry, source)
-                res.onSuccess { fresh ->
-                    updated++
-                    onCustomUpdated?.invoke(fresh)
-                }.onFailure { err ->
-                    failedTagsOut?.add(entry.tag)
-                    onCustomUpdated?.invoke(entry.copy(lastError = err.message.orEmpty()))
-                }
-            }
-            if (updated == 0) {
-                error("Failed to download rule-sets from mirror or GitHub")
-            }
-            updated
+        } catch (failure: Throwable) {
+            releaseRuntimeFiles(generation)
+            throw failure
         }
+    }
+
+    internal fun releaseRuntimeFiles(generation: File?) {
+        if (generation == null || !runtimeGeneration.matches(generation.name) || Files.isSymbolicLink(generation.toPath())) return
+        generation.listFiles()?.forEach { it.delete() }
+        generation.delete()
     }
 
     private fun sagerNetUrls(tag: String, source: RuleSetSource): List<String> {

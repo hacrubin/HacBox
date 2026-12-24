@@ -2,6 +2,7 @@ package com.hacrubin.hacbox.service
 
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.TunNetworkUtils
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import kotlinx.serialization.json.*
@@ -31,7 +32,7 @@ private fun safeLabel(text: String, rule: Boolean): String {
 
 internal fun agentLabel(text: String): String = safeLabel(text, rule = false)
 
-private fun domainLabel(text: String): String {
+internal fun domainLabel(text: String): String {
     val host = text.removeSuffix(".").let {
         when {
             it.startsWith("*.") || it.startsWith("+.") -> it.drop(2)
@@ -42,10 +43,31 @@ private fun domainLabel(text: String): String {
     return safeLabel(text, rule = true)
 }
 
-private fun ruleSetLabel(tag: String): String =
+internal fun ruleSetLabel(tag: String): String =
     if (RuleSetManager.validateTag(tag) == null) REDACTED else safeLabel(tag, rule = true)
 
-private val dnsSchemes = setOf("https", "h3", "tls", "tcp", "quic", "udp", "dhcp")
+internal fun agentDomainSuffixList(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val tokens = SingBoxConfigBuilder.splitTokens(trimmed)
+    if (tokens.size > 64) return REDACTED
+    val normalized = tokens.map { token ->
+        val clean = token.trim().trim('.').lowercase()
+        if (clean.isEmpty() || domainLabel(clean) != clean) return REDACTED
+        clean
+    }.distinct()
+    return normalized.joinToString(", ")
+}
+
+internal fun agentCidrList(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val parsed = TunNetworkUtils.parseBypassCidrs(trimmed)
+    if (parsed.invalidTokens.isNotEmpty() || parsed.ipv4.size + parsed.ipv6.size > 64) return REDACTED
+    return (parsed.ipv4.map { it.cidrText } + parsed.ipv6.map { it.cidrText }).joinToString(", ")
+}
+
+private val dnsSchemes = setOf("https", "h3", "tls", "tcp", "quic", "udp")
 
 // DNS URLs are allowed only in the two DNS fields. Never resolve a host during projection.
 internal fun agentDns(raw: String): String {
@@ -73,12 +95,7 @@ internal fun agentDns(raw: String): String {
     return value
 }
 
-// Keep DNS read-only. The mutable settings and backup allowlist is deliberately narrower.
-internal fun AppSettings.agentSettingsView() = buildJsonObject {
-    agentSettings().forEach { (key, value) -> put(key, value) }
-    put("remoteDns", agentDns(remoteDns))
-    put("directDns", agentDns(directDns))
-}
+internal fun AppSettings.agentSettingsView(): JsonObject = agentSettings()
 
 internal fun RoutingRuleEntity.agentRuleView(): JsonObject {
     fun labels(raw: String, project: (String) -> String = ::agentLabel) =

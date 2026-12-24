@@ -59,6 +59,36 @@ func TestScrubResolverAndRuleFields(t *testing.T) {
 			t.Error("unsafe resolver")
 		}
 	}
+	if got := DomainListLabel("campus.edu.cn, corp.example.test"); got != "campus.edu.cn, corp.example.test" {
+		t.Fatalf("unexpected domain list label: %q", got)
+	}
+	if DomainListLabel("https://evil.test/a, campus.edu.cn") != "[redacted]" {
+		t.Fatal("unsafe domain list allowed")
+	}
+	if got := CIDRListLabel("10.0.0.0/8, 172.16.0.0/12, fe80::/10"); got != "10.0.0.0/8, 172.16.0.0/12, fe80::/10" {
+		t.Fatalf("unexpected cidr list label: %q", got)
+	}
+	if CIDRListLabel("10.0.0.0/8, not-a-cidr") != "[redacted]" {
+		t.Fatal("unsafe cidr list allowed")
+	}
+	// Policy group tags with non-ASCII names must survive while ruleset tags apply strict RuleSetLabel.
+	listCall := responseFixture(t, func(*Call) (any, error) {
+		return object{
+			"localDnsDomainSuffixes": "campus.edu.cn, intranet.local",
+			"bypassLanCidrs":         "10.0.0.0/8, 192.168.0.0/16, fe80::/10",
+			"groups":                 []object{{"tag": "节点选择", "type": "selector"}},
+			"ruleSets":               []object{{"tag": "geosite-private", "sourceType": "BUNDLED"}, {"tag": "../escape", "sourceType": "REMOTE"}},
+		}, nil
+	})
+	resp := listCall(readStatus)
+	for _, want := range []string{"campus.edu.cn, intranet.local", "10.0.0.0/8, 192.168.0.0/16, fe80::/10", "节点选择", "geosite-private"} {
+		if !strings.Contains(resp, want) {
+			t.Fatalf("missing expected value %q in %s", want, resp)
+		}
+	}
+	if strings.Contains(resp, "../escape") {
+		t.Fatal("unsafe ruleset tag leaked")
+	}
 }
 
 func TestHTTPToolFailureCodes(t *testing.T) {

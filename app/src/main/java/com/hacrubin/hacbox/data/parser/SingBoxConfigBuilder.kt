@@ -36,12 +36,16 @@ object SingBoxConfigBuilder {
     fun effectiveTunIpv6Enabled(
         mode: com.hacrubin.hacbox.data.model.Ipv6Mode,
         underlyingIpv6Available: Boolean,
-    ): Boolean = when (mode) {
-        com.hacrubin.hacbox.data.model.Ipv6Mode.DISABLE -> false
-        com.hacrubin.hacbox.data.model.Ipv6Mode.ENABLE -> underlyingIpv6Available
-        com.hacrubin.hacbox.data.model.Ipv6Mode.PREFER,
-        com.hacrubin.hacbox.data.model.Ipv6Mode.ONLY,
-        -> true
+        tunIpv6Setting: Boolean = true,
+    ): Boolean {
+        if (!tunIpv6Setting) return false
+        return when (mode) {
+            com.hacrubin.hacbox.data.model.Ipv6Mode.DISABLE -> false
+            com.hacrubin.hacbox.data.model.Ipv6Mode.ENABLE -> underlyingIpv6Available
+            com.hacrubin.hacbox.data.model.Ipv6Mode.PREFER,
+            com.hacrubin.hacbox.data.model.Ipv6Mode.ONLY,
+            -> true
+        }
     }
 
     fun effectiveDirectIpv6Enabled(
@@ -108,7 +112,7 @@ object SingBoxConfigBuilder {
         val useFakeIp = settings.enableFakeDns &&
             settings.serviceMode == ServiceMode.VPN &&
             !isDirectOnly
-        val tunIpv6 = effectiveTunIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available)
+        val tunIpv6 = effectiveTunIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available, settings.tunIpv6Enabled)
         val directIpv6 = effectiveDirectIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available)
         val clientInbounds = buildList {
             if (settings.serviceMode == ServiceMode.VPN) add("tun-in")
@@ -161,12 +165,14 @@ object SingBoxConfigBuilder {
 
             putJsonArray("inbounds") {
                 if (settings.serviceMode == ServiceMode.VPN) {
+                    val tunV4 = com.hacrubin.hacbox.data.model.TunNetworkUtils.resolveTunInet4(settings.tunInet4Address)
+                    val tunV6 = com.hacrubin.hacbox.data.model.TunNetworkUtils.resolveTunInet6(settings.tunInet6Address)
                     addJsonObject {
                         put("type", "tun")
                         put("tag", "tun-in")
                         putJsonArray("address") {
-                            add("172.19.0.1/30")
-                            if (tunIpv6) add("fdfe:dcba:9876::1/126")
+                            add(tunV4.cidr)
+                            if (tunIpv6) add(tunV6.cidr)
                         }
                         put("mtu", settings.tunMtu.coerceIn(1280, 9000))
                         put("auto_route", true)
@@ -777,7 +783,8 @@ object SingBoxConfigBuilder {
             }
         } else {
             val directDnsRuleObjects = mutableListOf<JsonObject>()
-            if (!directIpv6Enabled && clientInbounds.isNotEmpty()) {
+            val suppressDirectV6 = !directIpv6Enabled || (settings.serviceMode == ServiceMode.VPN && !tunIpv6Enabled)
+            if (suppressDirectV6 && clientInbounds.isNotEmpty()) {
                 directDnsRuleObjects += buildJsonObject {
                     putJsonArray("inbound") { clientInbounds.forEach { add(it) } }
                     putJsonArray("query_type") {
@@ -1628,7 +1635,7 @@ object SingBoxConfigBuilder {
         return true
     }
 
-    private fun validateRuleSetDependencies(
+    internal fun validateRuleSetDependencies(
         enabledRules: List<RoutingRuleEntity>,
         availableRuleSets: Set<String>,
         finalOutbound: String,
@@ -1767,7 +1774,7 @@ object SingBoxConfigBuilder {
         val useFakeIp = settings.enableFakeDns &&
             settings.serviceMode == ServiceMode.VPN &&
             !isDirectOnly
-        val tunIpv6 = effectiveTunIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available)
+        val tunIpv6 = effectiveTunIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available, settings.tunIpv6Enabled)
         val directIpv6 = effectiveDirectIpv6Enabled(settings.ipv6Mode, underlyingIpv6Available)
         val clientInbounds = buildList {
             if (settings.serviceMode == ServiceMode.VPN) add("tun-in")
@@ -1852,12 +1859,14 @@ object SingBoxConfigBuilder {
 
             putJsonArray("inbounds") {
                 if (settings.serviceMode == ServiceMode.VPN) {
+                    val tunV4 = com.hacrubin.hacbox.data.model.TunNetworkUtils.resolveTunInet4(settings.tunInet4Address)
+                    val tunV6 = com.hacrubin.hacbox.data.model.TunNetworkUtils.resolveTunInet6(settings.tunInet6Address)
                     addJsonObject {
                         put("type", "tun")
                         put("tag", "tun-in")
                         putJsonArray("address") {
-                            add("172.19.0.1/30")
-                            if (tunIpv6) add("fdfe:dcba:9876::1/126")
+                            add(tunV4.cidr)
+                            if (tunIpv6) add(tunV6.cidr)
                         }
                         put("mtu", settings.tunMtu.coerceIn(1280, 9000))
                         put("auto_route", true)

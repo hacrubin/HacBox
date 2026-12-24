@@ -114,6 +114,7 @@ fun SettingsScreen(
         com.hacrubin.hacbox.data.model.ControllerApplyOutcome.SAVED_STOPPED
     },
     onSetPolicyGroupsEnabled: (Boolean) -> Unit = {},
+    onOpenTunSettings: () -> Unit = {},
     onOpenUpdates: () -> Unit = {},
     onBack: () -> Unit,
 ) {
@@ -126,7 +127,6 @@ fun SettingsScreen(
     var proxyArchMenuOpen by remember { mutableStateOf(false) }
     var serviceModeMenuOpen by remember { mutableStateOf(false) }
     val isEnglish = isEnglishLanguage(settings.language)
-    var stackMenuOpen by remember { mutableStateOf(false) }
     var ipv6MenuOpen by remember { mutableStateOf(false) }
     var ruleSourceMenuOpen by remember { mutableStateOf(false) }
     var remoteStrategyMenuOpen by remember { mutableStateOf(false) }
@@ -410,38 +410,10 @@ fun SettingsScreen(
                             },
                         )
                         PrismHairlineDivider()
-                        PrismDropdownRow(
-                            title = strings.tunStackLabel,
-                            valueText = settings.tunStack,
-                            expanded = stackMenuOpen,
-                            onExpandedChange = { stackMenuOpen = it },
-                            actions = {
-                                listOf("gvisor", "system", "mixed").map { stack ->
-                                    PrismMenuAction(
-                                        title = stack,
-                                        selected = settings.tunStack == stack,
-                                        onClick = { onUpdateCoreSettings { it.copy(tunStack = stack) } },
-                                    )
-                                }
-                            },
-                        )
-                        PrismHairlineDivider()
                         PrismSettingRow(
-                            title = strings.tunMtuLabel,
-                            valueText = "${settings.tunMtu}",
-                            onClick = {
-                                openTextEditor(strings.tunMtuLabel, settings.tunMtu.toString()) { raw ->
-                                    raw.toIntOrNull()?.coerceIn(1280, 9000)?.let { mtu ->
-                                        onUpdateCoreSettings { it.copy(tunMtu = mtu) }
-                                    }
-                                }
-                            },
-                        )
-                        PrismHairlineDivider()
-                        PrismSwitchRow(
-                            title = strings.strictRouteTitle,
-                            checked = settings.strictRoute,
-                            onCheckedChange = { v -> onUpdateCoreSettings { it.copy(strictRoute = v) } },
+                            title = strings.tunSettingsTitle,
+                            valueText = "${settings.tunStack}  ${settings.tunMtu}",
+                            onClick = onOpenTunSettings,
                         )
                         PrismHairlineDivider()
                         PrismSettingRow(
@@ -499,31 +471,11 @@ fun SettingsScreen(
                 }
             }
 
-            item(key = "externalControl") {
-                ExternalControllerRows(
-                    settings = settings,
-                    onUpdate = onUpdateCoreSettings,
-                    onSaveAndAwaitReload = onSaveAndAwaitCoreSettings,
-                )
-            }
-
-            // 4. Route Settings (NekoBox-aligned: Bypass LAN, Bypass LAN in Core, Sniff, Resolve Destination, IPv6 Mode, Rule-Set Source)
+            // 4. Route Settings (NekoBox-aligned: Sniff, Resolve Destination, IPv6 Mode, Rule-Set Source)
             item(key = "route") {
                 Column {
                     PrismGroupLabel(strings.routeSection)
                     PrismGroupedCard {
-                        PrismSwitchRow(
-                            title = strings.bypassLanTitle,
-                            checked = settings.bypassLan,
-                            onCheckedChange = { v -> onUpdateCoreSettings { it.copy(bypassLan = v) } },
-                        )
-                        PrismHairlineDivider()
-                        PrismSwitchRow(
-                            title = strings.bypassLanInCoreTitle,
-                            checked = settings.bypassLanInCore,
-                            onCheckedChange = { v -> onUpdateCoreSettings { it.copy(bypassLanInCore = v) } },
-                        )
-                        PrismHairlineDivider()
                         PrismSwitchRow(
                             title = strings.trafficSniffTitle,
                             checked = settings.sniffEnabled,
@@ -546,7 +498,14 @@ fun SettingsScreen(
                                     PrismMenuAction(
                                         title = strings.ipv6ModeOptionLabel(mode),
                                         selected = settings.ipv6Mode == mode,
-                                        onClick = { onUpdateCoreSettings { it.copy(ipv6Mode = mode) } },
+                                        onClick = {
+                                            onUpdateCoreSettings { cur ->
+                                                cur.copy(
+                                                    ipv6Mode = mode,
+                                                    tunIpv6Enabled = if (mode == Ipv6Mode.ONLY) true else cur.tunIpv6Enabled,
+                                                )
+                                            }
+                                        },
                                     )
                                 }
                             },
@@ -709,7 +668,16 @@ fun SettingsScreen(
                 }
             }
 
-            // 7. About & Updates
+            // 7. External Control
+            item(key = "externalControl") {
+                ExternalControllerRows(
+                    settings = settings,
+                    onUpdate = onUpdateCoreSettings,
+                    onSaveAndAwaitReload = onSaveAndAwaitCoreSettings,
+                )
+            }
+
+            // 8. About & Updates
             item(key = "about") {
                 Column {
                     PrismGroupLabel(strings.aboutSection)

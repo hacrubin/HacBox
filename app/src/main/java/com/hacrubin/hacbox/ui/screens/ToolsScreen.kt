@@ -3,6 +3,7 @@ package com.hacrubin.hacbox.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -33,6 +34,7 @@ import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.PrismFloatingHeader
+import com.hacrubin.hacbox.ui.components.PrismGroupLabel
 import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
@@ -145,7 +147,7 @@ fun ToolsScreen(
                     )
                 }
 
-                // Group 2: Routing, Rule Sets (1-tap depth), Per-App Proxy
+                // Group 2: Routing & Split Tunneling (Routing Rules, Rule Sets, Per-App Proxy)
                 item(key = "routing_control") {
                     val perAppValue = if (!settings.perAppEnabled) {
                         strings.perAppDisabledSub
@@ -155,6 +157,35 @@ fun ToolsScreen(
                         strings.perAppAllowSub(settings.perAppPackages.size)
                     }
 
+                    Column {
+                        PrismGroupLabel(strings.toolsRoutingSection)
+                        PrismGroupedCard {
+                            PrismSettingRow(
+                                title = strings.routingRulesTitle,
+                                glyph = HacGlyph.Route,
+                                valueText = strings.routingRulesSub(enabledRuleCount, ""),
+                                onClick = onOpenRouting,
+                            )
+                            PrismHairlineDivider(startIndent = 52.dp)
+                            PrismSettingRow(
+                                title = strings.toolsRuleSetsTitle,
+                                glyph = HacGlyph.RuleSets,
+                                valueText = strings.toolsRuleSetsCount(totalRuleSetsCount),
+                                onClick = onOpenRuleSets,
+                            )
+                            PrismHairlineDivider(startIndent = 52.dp)
+                            PrismSettingRow(
+                                title = strings.perAppProxyTitle,
+                                glyph = HacGlyph.Apps,
+                                valueText = perAppValue,
+                                onClick = onOpenAppProxy,
+                            )
+                        }
+                    }
+                }
+
+                // Group 3: Network & Services (Tailscale, MCP Service)
+                item(key = "network_services") {
                     val tailscaleSummary = when {
                         !settings.tailscale.enabled -> strings.tailscaleOff
                         coreState != CoreState.RUNNING -> strings.tailscaleIdle
@@ -166,45 +197,27 @@ fun ToolsScreen(
                         else -> strings.tailscaleConnecting
                     }
 
-                    PrismGroupedCard {
-                        PrismSettingRow(
-                            title = strings.routingRulesTitle,
-                            glyph = HacGlyph.Route,
-                            valueText = strings.routingRulesSub(enabledRuleCount, ""),
-                            onClick = onOpenRouting,
-                        )
-                        PrismHairlineDivider(startIndent = 52.dp)
-                        PrismSettingRow(
-                            title = strings.toolsRuleSetsTitle,
-                            glyph = HacGlyph.RuleSets,
-                            valueText = strings.toolsRuleSetsCount(totalRuleSetsCount),
-                            onClick = onOpenRuleSets,
-                        )
-                        PrismHairlineDivider(startIndent = 52.dp)
-                        PrismSettingRow(
-                            title = strings.perAppProxyTitle,
-                            glyph = HacGlyph.Apps,
-                            valueText = perAppValue,
-                            onClick = onOpenAppProxy,
-                        )
-                        PrismHairlineDivider(startIndent = 52.dp)
-                        PrismSettingRow(
-                            title = strings.tailscaleTitle,
-                            glyph = HacGlyph.Tailscale,
-                            valueText = tailscaleSummary,
-                            onClick = onOpenTailscale,
-                        )
-                        PrismHairlineDivider(startIndent = 52.dp)
-                        PrismSettingRow(
-                            title = strings.mcp.title,
-                            glyph = HacGlyph.Code,
-                            valueText = if (settings.remoteMcp.enabled) "MCP" else strings.mcp.off,
-                            onClick = onOpenAgent,
-                        )
+                    Column {
+                        PrismGroupLabel(strings.toolsServicesSection)
+                        PrismGroupedCard {
+                            PrismSettingRow(
+                                title = strings.tailscaleTitle,
+                                glyph = HacGlyph.Tailscale,
+                                valueText = tailscaleSummary,
+                                onClick = onOpenTailscale,
+                            )
+                            PrismHairlineDivider(startIndent = 52.dp)
+                            PrismSettingRow(
+                                title = strings.mcp.title,
+                                glyph = HacGlyph.Mcp,
+                                valueText = if (settings.remoteMcp.enabled) strings.mcp.statusReady else strings.mcp.off,
+                                onClick = onOpenAgent,
+                            )
+                        }
                     }
                 }
 
-                // Group 3: Settings, Cloud Sync, App & Core Updates
+                // Group 4: App & Data (Settings, Cloud Sync, App & Core Updates)
                 item(key = "settings_and_updates") {
                     val syncStatus = if (settings.webdavUrl.isNotBlank()) {
                         strings.cloudSyncProviderWebDav
@@ -216,26 +229,29 @@ fun ToolsScreen(
                     } else {
                         "v${BuildConfig.VERSION_NAME}"
                     }
-                    PrismGroupedCard {
-                        PrismSettingRow(
-                            title = strings.settingsAppearanceTitle,
-                            glyph = HacGlyph.Settings,
-                            onClick = onOpenSettings,
-                        )
-                        PrismHairlineDivider(startIndent = 52.dp)
-                        PrismSettingRow(
-                            title = strings.cloudSyncTitle,
-                            glyph = HacGlyph.Cloud,
-                            valueText = syncStatus,
-                            onClick = onOpenCloudSync,
-                        )
-                        PrismHairlineDivider(startIndent = 52.dp)
-                        PrismSettingRow(
-                            title = strings.toolsUpdatesTitle,
-                            glyph = HacGlyph.Update,
-                            valueText = updateValue,
-                            onClick = onOpenAppUpdates,
-                        )
+                    Column {
+                        PrismGroupLabel(strings.toolsSystemSection)
+                        PrismGroupedCard {
+                            PrismSettingRow(
+                                title = strings.settingsAppearanceTitle,
+                                glyph = HacGlyph.Settings,
+                                onClick = onOpenSettings,
+                            )
+                            PrismHairlineDivider(startIndent = 52.dp)
+                            PrismSettingRow(
+                                title = strings.cloudSyncTitle,
+                                glyph = HacGlyph.Cloud,
+                                valueText = syncStatus,
+                                onClick = onOpenCloudSync,
+                            )
+                            PrismHairlineDivider(startIndent = 52.dp)
+                            PrismSettingRow(
+                                title = strings.toolsUpdatesTitle,
+                                glyph = HacGlyph.Update,
+                                valueText = updateValue,
+                                onClick = onOpenAppUpdates,
+                            )
+                        }
                     }
                 }
             }

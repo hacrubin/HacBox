@@ -809,6 +809,7 @@ pub fn view_routing(
                     ),
             );
         return col()
+            .key("page-routing")
             .w_full()
             .h_full()
             .min_h(0.0)
@@ -858,13 +859,18 @@ pub fn view_routing(
         }
     };
 
-    prism_sticky_page_for(
-        Some(header),
-        Some(profile_card),
-        "routing-rules-scroll",
-        body,
-        is_gpu,
-    )
+    col()
+        .key("page-routing")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(prism_sticky_page_for(
+            Some(header),
+            Some(profile_card),
+            "routing-rules-scroll",
+            body,
+            is_gpu,
+        ))
 }
 
 #[cfg(test)]
@@ -970,9 +976,29 @@ mod tests {
 
         let mut rt = Runtime::new(st, routing_view, (1120.0, 740.0), Env::new(false, 1.0));
         rt.frame(0.0);
+        assert!(rt.find("page-routing").is_some());
+        assert!(rt.find("routing-rules-scroll").is_some());
         assert!(rt.find("routing-update-rulesets").is_none());
         assert!(rt.find("routing-open-rulesets").is_some());
         assert!(rt.find("routing-reset-defaults").is_some());
         assert!(rt.find("routing-add-rule").is_some());
+
+        // >60 rules virtualized branch must keep the same `"page-routing"` root key.
+        rt.update(|s, _| {
+            s.rules = (1..=65)
+                .map(|id| RoutingRule {
+                    id,
+                    profile_id: Some("default".to_string()),
+                    name: format!("Rule {id}"),
+                    outbound: "PROXY".to_string(),
+                    enabled: true,
+                    order_index: id,
+                    ..Default::default()
+                })
+                .collect();
+        });
+        rt.frame(0.016);
+        assert!(rt.find("page-routing").is_some());
+        assert!(rt.find("routing-virtual-viewport").is_some());
     }
 }

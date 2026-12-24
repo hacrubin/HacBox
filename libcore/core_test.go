@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -30,6 +31,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route/rule"
+	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
@@ -2439,4 +2441,139 @@ func TestTrafficTrackerDomainRootAggregationAndDrain(t *testing.T) {
 	tracker.removeEntry(e1)
 	tracker.removeEntry(e2)
 	tracker.removeEntry(e3)
+}
+
+func TestDefaultInterfaceDetailsSyncsInterfaceFinderForTailscale(t *testing.T) {
+	tmpDir := setupTempDirs(t)
+	_ = tmpDir
+	SetDefaultInterfaceDetails("wlan0", 7, 1500, "10.0.2.15/24, 2001:db8::10/64, 127.0.0.1/8, ::1/128, invalid")
+	defer SetDefaultInterface("", 0)
+
+	minimalCfg := `{"log":{"level":"info"},"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
+	if err := Start(minimalCfg, -1, nil); err != nil {
+		t.Fatalf("Start minimal config: %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	instanceMu.RLock()
+	nm := mainBox.Network()
+	instanceMu.RUnlock()
+	if nm == nil {
+		t.Fatal("expected non-nil NetworkManager")
+	}
+
+	finder := nm.InterfaceFinder()
+	ifaces := finder.Interfaces()
+	if len(ifaces) != 1 {
+		t.Fatalf("initial InterfaceFinder len = %d, want 1 (%+v)", len(ifaces), ifaces)
+	}
+	got := ifaces[0]
+	if got.Name != "wlan0" || got.Index != 7 || got.MTU != 1500 {
+		t.Fatalf("unexpected initial interface metadata: %+v", got)
+	}
+	if got.Flags&net.FlagUp == 0 {
+		t.Fatalf("expected FlagUp set on Android interface, got flags=%v", got.Flags)
+	}
+	if len(got.Addresses) != 2 || got.Addresses[0].String() != "10.0.2.15/24" || got.Addresses[1].String() != "2001:db8::10/64" {
+		t.Fatalf("unexpected initial interface addresses: %+v", got.Addresses)
+	}
+
+	// Non-primary CheckConfig must not hijack or clear activeInterfaceFinder.
+	if err := CheckConfig(minimalCfg); err != nil {
+		t.Fatalf("CheckConfig failed: %v", err)
+	}
+
+	// Callback invoking DefaultInterface() must not deadlock when SetDefaultInterfaceDetails runs.
+	var callbackUpdates atomic.Int32
+	el := finder.RegisterInterfaceUpdateCallback(func(updated []control.Interface) {
+		_ = nm.InterfaceMonitor().DefaultInterface()
+		callbackUpdates.Add(1)
+	})
+	defer finder.UnregisterInterfaceUpdateCallback(el)
+
+	SetDefaultInterfaceDetails("rmnet_data0", 11, 1410, "198.51.100.42/32")
+	if callbackUpdates.Load() != 1 {
+		t.Fatalf("expected 1 live interface update callback, got %d", callbackUpdates.Load())
+	}
+	ifaces = finder.Interfaces()
+	if len(ifaces) != 1 || ifaces[0].Name != "rmnet_data0" || ifaces[0].Index != 11 || ifaces[0].MTU != 1410 {
+		t.Fatalf("unexpected updated interface: %+v", ifaces)
+	}
+	if len(ifaces[0].Addresses) != 1 || ifaces[0].Addresses[0].String() != "198.51.100.42/32" {
+		t.Fatalf("unexpected updated addresses: %+v", ifaces[0].Addresses)
+	}
+
+	// Clearing interface must propagate empty list so Tailscale netmon observes offline state.
+	SetDefaultInterface("", 0)
+	if len(finder.Interfaces()) != 0 {
+		t.Fatalf("expected empty InterfaceFinder after clear, got %+v", finder.Interfaces())
+	}
+
+	// Stopping must unregister activeInterfaceFinder cleanly.
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	defaultIfaceMu.RLock()
+	staleFinder := activeInterfaceFinder
+	defaultIfaceMu.RUnlock()
+	if staleFinder != nil {
+		t.Fatal("expected activeInterfaceFinder cleared after Stop")
+	}
+}
+
+func TestTailscaleEndpointUnpausesControlClientWithAndroidInterfaceDetails(t *testing.T) {
+	setupTempDirs(t)
+	var controlHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		controlHits.Add(1)
+		http.Error(w, "stub control", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	SetDefaultInterface("", 0)
+	defer SetDefaultInterface("", 0)
+
+	cfg := fmt.Sprintf(`{
+		"log":{"level":"warn"},
+		"dns":{"servers":[{"tag":"dns-direct","type":"local"}]},
+		"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],
+		"endpoints":[{"type":"tailscale","tag":"tailscale","state_directory":"ts-test","control_url":%q,"hostname":"test-phone"}],
+		"outbounds":[{"type":"direct","tag":"direct"}],
+		"route":{"auto_detect_interface":true,"default_domain_resolver":"dns-direct","final":"direct"}
+	}`, srv.URL)
+
+	if err := Start(cfg, -1, nil); err != nil {
+		t.Fatalf("Start with tailscale endpoint: %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	// Even when started while no interface was synced yet, publishing Android interface details
+	// live must trigger InterfaceFinder -> netMon.Poll() and immediately unpause controlclient.
+	time.Sleep(150 * time.Millisecond)
+	SetDefaultInterfaceDetails("wlan0", 7, 1500, "198.51.100.10/24")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if controlHits.Load() > 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("Tailscale controlclient never contacted control_url (%s) after live interface update; status=%s", srv.URL, GetTailscaleStatusJson())
+}
+
+func TestOwnedDetourScopeAcrossMobileBridge(t *testing.T) {
+	raw := `{"activeProfileId":1,"activeGroupId":7,"outboundMode":"RULE",
+ "profiles":[{"id":1,"groupId":7,"protocol":"VLESS","ownedPolicyOnly":true,
+ "config":{"protocol":"VLESS","server":"exit.example.test","serverPort":443,"uuid":"11111111-1111-1111-1111-111111111111","detourRef":"pg:Entry"}}],
+ "allPolicyGroups":[{"tag":"Entry","type":"selector","memberRefs":["direct"],"selected":"direct"}]}`
+	if _, err := CompileTopologyJson(raw); err == nil || !strings.Contains(err.Error(), "Entry") {
+		t.Fatalf("runtime borrowed a global policy: %v", err)
+	}
+	if _, err := CompileUrlTestTopologyJson(raw, 1, "probe"); err == nil || !strings.Contains(err.Error(), "Entry") {
+		t.Fatalf("URLTest borrowed a global policy: %v", err)
+	}
+	if _, err := CompileTopologyJson(strings.Replace(raw, `"ownedPolicyOnly":true`, `"ownedPolicyOnly":false`, 1)); err != nil {
+		t.Fatalf("manual detour: %v", err)
+	}
 }

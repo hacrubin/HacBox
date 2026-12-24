@@ -81,16 +81,21 @@ Use `rule list` to discover routing profiles. Use `group list` to find the numer
 
 ```sh
 hacbox-cli rule list --json
+hacbox-cli rule move <rule-id> <position> --dry-run --json
 hacbox-cli routing profile-select <profile-id> --dry-run --json
+hacbox-cli ruleset list --json
 hacbox-cli group list --json
 hacbox-cli subscription refresh <group-id> --dry-run --json
 hacbox-cli ruleset update <tag> --dry-run --json
+hacbox-cli diag dns example.org --server physical --json
 ```
 
 | Permission | MCP tool | Actions |
 | --- | --- | --- |
 | Read only | `hacbox_nodes` | `group-list` |
-| Proxy control | `hacbox_routing` | `profile-select` with `profile` |
+| Read only | `hacbox_routing` | `ruleset-list` |
+| Read only | `hacbox_diagnostics` | `dns-lookup` with `domain` and optional `server` (`auto`, `direct`, `remote`, `local`, `physical`, `tailscale`) |
+| Proxy control | `hacbox_routing` | `profile-select` with `profile`, `move` with `id` and `position` |
 | Admin | `hacbox_nodes` | `subscription-refresh` with `groupId` or `subscription-refresh-all` |
 | Admin | `hacbox_routing` | `ruleset-update` with `tag` or `ruleset-update-all` |
 

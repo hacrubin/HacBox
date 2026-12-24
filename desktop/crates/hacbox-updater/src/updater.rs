@@ -111,6 +111,7 @@ struct PrevProxyRetryState {
 
 struct UpdaterInner {
     state: DesktopUpdateState,
+    state_revision: u64,
     checking_active: bool,
     downloading_active: bool,
     check_cancel: Option<CancelToken>,
@@ -147,6 +148,7 @@ impl DesktopUpdater {
             state_path,
             inner: Arc::new(Mutex::new(UpdaterInner {
                 state: initial,
+                state_revision: 0,
                 checking_active: false,
                 downloading_active: false,
                 check_cancel: None,
@@ -192,13 +194,43 @@ impl DesktopUpdater {
         let snap = {
             let mut inner = self.inner.lock().unwrap();
             mutate(&mut inner.state);
-            inner.state.clone()
+            inner.state_revision += 1;
+            inner.state.revision = inner.state_revision;
+            let snap = inner.state.clone();
+            if persist && let Ok(text) = serde_json::to_string_pretty(&snap) {
+                let _ = fs::write(&self.state_path, text);
+            }
+            snap
         };
-        if persist && let Ok(text) = serde_json::to_string_pretty(&snap) {
-            let _ = fs::write(&self.state_path, text);
-        }
         self.emit(snap.clone());
         snap
+    }
+
+    fn update_state_if_download_current<F>(
+        &self,
+        dl_seq: u64,
+        persist: bool,
+        mutate: F,
+    ) -> Option<DesktopUpdateState>
+    where
+        F: FnOnce(&mut DesktopUpdateState),
+    {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.download_seq != dl_seq {
+                return None;
+            }
+            mutate(&mut inner.state);
+            inner.state_revision += 1;
+            inner.state.revision = inner.state_revision;
+            let snap = inner.state.clone();
+            if persist && let Ok(text) = serde_json::to_string_pretty(&snap) {
+                let _ = fs::write(&self.state_path, text);
+            }
+            snap
+        };
+        self.emit(snap.clone());
+        Some(snap)
     }
 
     fn partial_path(&self, version: &str) -> PathBuf {
@@ -563,6 +595,7 @@ impl DesktopUpdater {
                     st.sha256_verified = Some(keep_ready && cur_sha_verified);
                     if !keep_ready && !keep_paused {
                         st.ready_file_path.clear();
+                        st.download_validator.clear();
                         st.downloaded_bytes = 0;
                         st.total_bytes = total_bytes;
                     }
@@ -826,20 +859,19 @@ impl DesktopUpdater {
                     .map(|h| h == asset.sha256.to_ascii_lowercase())
                     .unwrap_or(false);
             if cached_ok {
-                if self.is_download_stale(dl_seq) {
-                    return self.get_state();
-                }
                 let size = fs::metadata(&dest_file).map(|m| m.len()).unwrap_or(0);
-                return self.update_state(true, |st| {
-                    st.phase = DesktopUpdatePhase::Ready;
-                    st.ready_file_path = dest_file.to_string_lossy().into_owned();
-                    st.target_version = release.latest_version.clone();
-                    st.downloaded_bytes = size;
-                    st.total_bytes = size;
-                    st.speed_bytes_per_sec = 0;
-                    st.sha256_verified = Some(!asset.sha256.is_empty());
-                    st.error = None;
-                });
+                return self
+                    .update_state_if_download_current(dl_seq, true, |st| {
+                        st.phase = DesktopUpdatePhase::Ready;
+                        st.ready_file_path = dest_file.to_string_lossy().into_owned();
+                        st.target_version = release.latest_version.clone();
+                        st.downloaded_bytes = size;
+                        st.total_bytes = size;
+                        st.speed_bytes_per_sec = 0;
+                        st.sha256_verified = Some(!asset.sha256.is_empty());
+                        st.error = None;
+                    })
+                    .unwrap_or_else(|| self.get_state());
             }
             let _ = fs::remove_file(&dest_file);
         }
@@ -848,9 +880,11 @@ impl DesktopUpdater {
             return self.get_state();
         }
 
+        let mut validator = self.inner.lock().unwrap().state.download_validator.clone();
         let mut resume_from = fs::metadata(&part_file).map(|m| m.len()).unwrap_or(0);
-        if asset.size > 0 && resume_from >= asset.size {
+        if asset.size > 0 && resume_from > asset.size {
             resume_from = 0;
+            validator.clear();
             let _ = fs::remove_file(&part_file);
         }
 
@@ -869,115 +903,224 @@ impl DesktopUpdater {
             st.downloaded_bytes = resume_from;
             st.total_bytes = asset.size;
             st.speed_bytes_per_sec = 0;
+            st.download_validator = validator.clone();
             st.error = None;
         });
 
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "User-Agent".into(),
-            format!("HacBox-Desktop-Updater/{}", self.config.current_version),
-        );
-        if resume_from > 0 {
-            headers.insert("Range".into(), format!("bytes={resume_from}-"));
-        }
-
         let outcome = (|| -> Result<DesktopUpdateState, UpdateNetError> {
-            let (mut resp, via_proxy) = self.fetch_download_with_fallback(
-                &asset.download_url,
-                &headers,
-                proxy_port,
-                &cancel,
-            )?;
-            if self.is_download_stale(dl_seq) {
-                return Err(UpdateNetError::Cancelled("download_cancelled".into()));
-            }
-            self.update_state(false, |st| {
-                st.via_proxy = Some(via_proxy);
-            });
-
-            if !(200..300).contains(&resp.status) {
-                return Err(UpdateNetError::Http(format!(
-                    "下载失败（HTTP {}）",
-                    resp.status
-                )));
-            }
-
-            let is_partial = resp.status == 206 && resume_from > 0;
-            if !is_partial && resume_from > 0 {
-                resume_from = 0;
-                let _ = fs::remove_file(&part_file);
-            }
-            let content_len = resp.content_length.unwrap_or(0);
-            let total_bytes = if is_partial {
-                resume_from.saturating_add(content_len)
-            } else if content_len > 0 {
-                content_len
-            } else {
-                asset.size
-            };
-
-            let mut file = if is_partial {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&part_file)
-            } else {
-                File::create(&part_file)
-            }
-            .map_err(|e| UpdateNetError::Transport(format!("创建更新临时文件失败: {e}")))?;
-
             let mut downloaded = resume_from;
-            let mut last_tick = Instant::now();
-            let mut last_tick_bytes = downloaded;
-            let mut buf = [0u8; 32 * 1024];
+            let mut total_bytes = asset.size;
 
-            loop {
-                cancel.check()?;
-                if self.is_download_stale(dl_seq) {
-                    return Err(UpdateNetError::Cancelled("download_cancelled".into()));
-                }
-                match resp.reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        file.write_all(&buf[..n]).map_err(|e| {
-                            UpdateNetError::Transport(format!("写入更新文件失败: {e}"))
-                        })?;
-                        downloaded = downloaded.saturating_add(n as u64);
-                        let elapsed = last_tick.elapsed();
-                        if elapsed >= Duration::from_millis(220) {
-                            let secs = elapsed.as_secs_f64();
-                            let speed = if secs > 0.0 {
-                                ((downloaded - last_tick_bytes) as f64 / secs).round() as u64
-                            } else {
-                                0
-                            };
-                            last_tick = Instant::now();
-                            last_tick_bytes = downloaded;
-                            self.update_state(false, |st| {
-                                st.downloaded_bytes = downloaded;
-                                st.total_bytes = if total_bytes > 0 {
-                                    total_bytes
+            // Allow one automatic recovery from HTTP 416 (Range Not Satisfiable) by resetting
+            // the stale partial file and restarting cleanly from byte 0.
+            let need_transfer = asset.size == 0 || resume_from < asset.size;
+            if need_transfer {
+                let mut completed_transfer = false;
+                for attempt in 0..2 {
+                    let mut headers = BTreeMap::new();
+                    headers.insert(
+                        "User-Agent".into(),
+                        format!("HacBox-Desktop-Updater/{}", self.config.current_version),
+                    );
+                    headers.insert("Accept-Encoding".into(), "identity".into());
+                    if resume_from > 0 {
+                        headers.insert("Range".into(), format!("bytes={resume_from}-"));
+                        if !validator.is_empty() {
+                            headers.insert("If-Range".into(), validator.clone());
+                        }
+                    }
+
+                    let (mut resp, via_proxy) = self.fetch_download_with_fallback(
+                        &asset.download_url,
+                        &headers,
+                        proxy_port,
+                        &cancel,
+                    )?;
+                    if self.is_download_stale(dl_seq) {
+                        return Err(UpdateNetError::Cancelled("download_cancelled".into()));
+                    }
+                    self.update_state(false, |st| {
+                        st.via_proxy = Some(via_proxy);
+                    });
+
+                    if resp.status == 416 && attempt == 0 && resume_from > 0 {
+                        let _ = fs::remove_file(&part_file);
+                        resume_from = 0;
+                        downloaded = 0;
+                        validator.clear();
+                        self.update_state(true, |st| {
+                            st.downloaded_bytes = 0;
+                            st.download_validator.clear();
+                        });
+                        continue;
+                    }
+
+                    if resp.status != 200 && resp.status != 206 {
+                        return Err(UpdateNetError::Http(format!(
+                            "下载失败（HTTP {}）",
+                            resp.status
+                        )));
+                    }
+
+                    let is_partial = resp.status == 206 && resume_from > 0;
+                    let parsed_range = resp.content_range.as_deref().and_then(parse_content_range);
+                    if resp.status == 206 {
+                        match parsed_range {
+                            Some((start, _)) if start == resume_from => {}
+                            _ => {
+                                let _ = fs::remove_file(&part_file);
+                                resume_from = 0;
+                                downloaded = 0;
+                                validator.clear();
+                                self.update_state(true, |st| {
+                                    st.downloaded_bytes = 0;
+                                    st.download_validator.clear();
+                                });
+                                if attempt == 0 {
+                                    continue;
+                                }
+                                return Err(UpdateNetError::Transport(
+                                    "服务器返回的续传位置无效，请重试".into(),
+                                ));
+                            }
+                        }
+                    }
+
+                    if !is_partial && resume_from > 0 {
+                        resume_from = 0;
+                        let _ = fs::remove_file(&part_file);
+                    }
+
+                    let new_validator = resp
+                        .etag
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty() && !v.starts_with("W/"))
+                        .or_else(|| {
+                            resp.last_modified
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                        })
+                        .unwrap_or("")
+                        .to_string();
+                    if is_partial
+                        && !validator.is_empty()
+                        && !new_validator.is_empty()
+                        && validator != new_validator
+                    {
+                        let _ = fs::remove_file(&part_file);
+                        self.update_state(true, |st| {
+                            st.downloaded_bytes = 0;
+                            st.download_validator.clear();
+                        });
+                        return Err(UpdateNetError::Transport(
+                            "服务器安装包已变化，请重新检查更新".into(),
+                        ));
+                    }
+                    validator = new_validator;
+                    self.update_state(false, |st| {
+                        st.download_validator = validator.clone();
+                    });
+
+                    let content_len = resp.content_length.unwrap_or(0);
+                    total_bytes = parsed_range
+                        .map(|(_, total)| total)
+                        .filter(|&t| t > 0)
+                        .or_else(|| {
+                            if content_len > 0 {
+                                Some(if is_partial {
+                                    resume_from.saturating_add(content_len)
                                 } else {
-                                    downloaded
-                                };
-                                st.speed_bytes_per_sec = speed;
-                            });
-                        }
+                                    content_len
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(asset.size);
+                    if asset.size > 0 && total_bytes > 0 && total_bytes != asset.size {
+                        return Err(UpdateNetError::Transport(
+                            "安装包大小与更新信息不符，请重新检查更新".into(),
+                        ));
                     }
-                    Err(e) => {
-                        if cancel.is_cancelled() {
-                            return Err(UpdateNetError::Cancelled(cancel.reason()));
-                        }
-                        return Err(UpdateNetError::Transport(format!("下载中断: {e}")));
-                    }
-                }
-            }
-            let _ = file.flush();
-            drop(file);
 
-            if self.is_download_stale(dl_seq) {
-                let _ = fs::remove_file(&part_file);
-                return Err(UpdateNetError::Cancelled("download_cancelled".into()));
+                    let mut file = if is_partial {
+                        OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&part_file)
+                    } else {
+                        File::create(&part_file)
+                    }
+                    .map_err(|e| UpdateNetError::Transport(format!("创建更新临时文件失败: {e}")))?;
+
+                    downloaded = resume_from;
+                    let mut last_tick = Instant::now();
+                    let mut last_tick_bytes = downloaded;
+                    let mut buf = [0u8; 32 * 1024];
+
+                    loop {
+                        cancel.check()?;
+                        if self.is_download_stale(dl_seq) {
+                            return Err(UpdateNetError::Cancelled("download_cancelled".into()));
+                        }
+                        match resp.reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                file.write_all(&buf[..n]).map_err(|e| {
+                                    UpdateNetError::Transport(format!("写入更新文件失败: {e}"))
+                                })?;
+                                downloaded = downloaded.saturating_add(n as u64);
+                                let elapsed = last_tick.elapsed();
+                                if elapsed >= Duration::from_millis(220) {
+                                    let secs = elapsed.as_secs_f64();
+                                    let speed = if secs > 0.0 {
+                                        ((downloaded - last_tick_bytes) as f64 / secs).round()
+                                            as u64
+                                    } else {
+                                        0
+                                    };
+                                    last_tick = Instant::now();
+                                    last_tick_bytes = downloaded;
+                                    self.update_state(false, |st| {
+                                        st.downloaded_bytes = downloaded;
+                                        st.total_bytes = if total_bytes > 0 {
+                                            total_bytes
+                                        } else {
+                                            downloaded
+                                        };
+                                        st.speed_bytes_per_sec = speed;
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                if cancel.is_cancelled() {
+                                    return Err(UpdateNetError::Cancelled(cancel.reason()));
+                                }
+                                return Err(UpdateNetError::Transport(format!("下载中断: {e}")));
+                            }
+                        }
+                    }
+                    let _ = file.flush();
+                    drop(file);
+
+                    if self.is_download_stale(dl_seq) {
+                        let _ = fs::remove_file(&part_file);
+                        return Err(UpdateNetError::Cancelled("download_cancelled".into()));
+                    }
+                    if total_bytes > 0 && downloaded != total_bytes {
+                        return Err(UpdateNetError::Transport("下载连接中断，可继续下载".into()));
+                    }
+                    if downloaded == 0 {
+                        return Err(UpdateNetError::Transport("安装包为空".into()));
+                    }
+                    completed_transfer = true;
+                    break;
+                }
+                if !completed_transfer {
+                    return Err(UpdateNetError::Transport("无法恢复下载，请重试".into()));
+                }
             }
 
             self.update_state(false, |st| {
@@ -1012,7 +1155,7 @@ impl DesktopUpdater {
             let final_size = fs::metadata(&dest_file)
                 .map(|m| m.len())
                 .unwrap_or(downloaded);
-            Ok(self.update_state(true, |st| {
+            match self.update_state_if_download_current(dl_seq, true, |st| {
                 st.phase = DesktopUpdatePhase::Ready;
                 st.ready_file_path = dest_file.to_string_lossy().into_owned();
                 st.target_version = release.latest_version.clone();
@@ -1021,7 +1164,13 @@ impl DesktopUpdater {
                 st.speed_bytes_per_sec = 0;
                 st.sha256_verified = Some(!asset.sha256.is_empty());
                 st.error = None;
-            }))
+            }) {
+                Some(snap) => Ok(snap),
+                None => {
+                    let _ = fs::remove_file(&dest_file);
+                    Err(UpdateNetError::Cancelled("download_cancelled".into()))
+                }
+            }
         })();
 
         match outcome {
@@ -1092,6 +1241,7 @@ impl DesktopUpdater {
                 .unwrap_or(0);
             st.phase = DesktopUpdatePhase::Idle;
             st.ready_file_path.clear();
+            st.download_validator.clear();
             st.downloaded_bytes = 0;
             st.total_bytes = total;
             st.speed_bytes_per_sec = 0;
@@ -1137,33 +1287,42 @@ impl DesktopUpdater {
             (pkg, sha, ver)
         };
 
-        if !expected_sha.is_empty() {
-            let actual = sha256_file(&pkg_path).map_err(|e| {
-                let msg = format!("读取安装包失败: {e}");
-                self.update_state(false, |st| {
-                    st.phase = DesktopUpdatePhase::Ready;
-                    st.error = Some(msg.clone());
-                });
-                msg
-            })?;
-            if actual != expected_sha {
-                // Invalidate state BEFORE attempting file removal so EBUSY/locked-file errors
-                // can never leave a corrupted archive stuck in INSTALLING or READY!
-                let err_msg = match fs::remove_file(&pkg_path) {
-                    Ok(()) => "安装包 SHA-256 复核失败，已清理损坏文件，请重新下载".to_string(),
-                    Err(rm_err) => format!(
-                        "安装包 SHA-256 复核失败，且清理损坏文件受阻（{rm_err}），请重新下载"
-                    ),
-                };
-                self.update_state(true, |st| {
-                    st.phase = DesktopUpdatePhase::Failed;
-                    st.ready_file_path.clear();
-                    st.downloaded_bytes = 0;
-                    st.sha256_verified = Some(false);
-                    st.error = Some(err_msg.clone());
-                });
-                return Err(err_msg);
-            }
+        if expected_sha.is_empty() {
+            let msg = "该版本缺少 SHA-256 校验信息，为保证安全不支持自动原地安装，请前往发布页手动核验后下载".to_string();
+            self.update_state(false, |st| {
+                st.phase = DesktopUpdatePhase::Ready;
+                st.sha256_verified = Some(false);
+                st.error = Some(msg.clone());
+            });
+            return Err(msg);
+        }
+
+        let actual = sha256_file(&pkg_path).map_err(|e| {
+            let msg = format!("读取安装包失败: {e}");
+            self.update_state(false, |st| {
+                st.phase = DesktopUpdatePhase::Ready;
+                st.error = Some(msg.clone());
+            });
+            msg
+        })?;
+        if actual != expected_sha {
+            // Invalidate state BEFORE attempting file removal so EBUSY/locked-file errors
+            // can never leave a corrupted archive stuck in INSTALLING or READY!
+            let err_msg = match fs::remove_file(&pkg_path) {
+                Ok(()) => "安装包 SHA-256 复核失败，已清理损坏文件，请重新下载".to_string(),
+                Err(rm_err) => {
+                    format!("安装包 SHA-256 复核失败，且清理损坏文件受阻（{rm_err}），请重新下载")
+                }
+            };
+            self.update_state(true, |st| {
+                st.phase = DesktopUpdatePhase::Failed;
+                st.ready_file_path.clear();
+                st.download_validator.clear();
+                st.downloaded_bytes = 0;
+                st.sha256_verified = Some(false);
+                st.error = Some(err_msg.clone());
+            });
+            return Err(err_msg);
         }
 
         let Some(applier) = &self.config.applier else {
@@ -1223,6 +1382,20 @@ impl DesktopUpdater {
                 Err(msg)
             }
         }
+    }
+}
+
+fn parse_content_range(raw: &str) -> Option<(u64, u64)> {
+    let rest = raw.trim().strip_prefix("bytes ")?;
+    let (span, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = span.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    let total: u64 = total_str.trim().parse().ok()?;
+    if start <= end && end < total {
+        Some((start, total))
+    } else {
+        None
     }
 }
 
@@ -1471,6 +1644,7 @@ mod tests {
                         206 => "Partial Content",
                         403 => "Forbidden",
                         404 => "Not Found",
+                        416 => "Range Not Satisfiable",
                         429 => "Too Many Requests",
                         500 => "Internal Server Error",
                         _ => "Status",
@@ -1721,7 +1895,10 @@ mod tests {
                         .unwrap_or(0);
                     return MockHttpResp {
                         status: 206,
-                        headers: vec![],
+                        headers: vec![(
+                            "Content-Range".into(),
+                            format!("bytes {start}-{}/{}", data_srv.len() - 1, data_srv.len()),
+                        )],
                         body: data_srv[start..].to_vec(),
                         delay_ms: 0,
                         stall_body: false,
@@ -2002,6 +2179,9 @@ mod tests {
                 Ok(HttpResponseStream {
                     status: 200,
                     content_length: Some(body.len() as u64),
+                    content_range: None,
+                    etag: None,
+                    last_modified: None,
                     reader: Box::new(std::io::Cursor::new(body)),
                 })
             }
@@ -2051,6 +2231,9 @@ mod tests {
                 Ok(HttpResponseStream {
                     status: 200,
                     content_length: Some(body.len() as u64),
+                    content_range: None,
+                    etag: None,
+                    last_modified: None,
                     reader: Box::new(std::io::Cursor::new(body)),
                 })
             }
@@ -2077,6 +2260,9 @@ mod tests {
         let stream = HttpResponseStream {
             status: 200,
             content_length: Some(huge.len() as u64),
+            content_range: None,
+            etag: None,
+            last_modified: None,
             reader: Box::new(std::io::Cursor::new(huge)),
         };
         let err = crate::network::read_metadata_response(
@@ -2402,6 +2588,152 @@ mod tests {
             .as_deref()
             .expect("failed last-apply-result.json must surface error on restart");
         assert!(err.contains("hacbox-core.exe") && err.contains("apply-update.log"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_416_resets_stale_partial_and_recovers_cleanly() {
+        let dir = temp_dir("http-416");
+        let full_data: Vec<u8> = (0..512u32).map(|i| ((i * 7) % 251) as u8).collect();
+        let full_sha = sha256_hex(&full_data);
+        let data_srv = full_data.clone();
+        let sha_srv = full_sha.clone();
+        let range_hits = Arc::new(AtomicUsize::new(0));
+        let range_hits_srv = Arc::clone(&range_hits);
+        let origin_slot = Arc::new(Mutex::new(String::new()));
+        let origin_srv = Arc::clone(&origin_slot);
+
+        let (origin, _) = spawn_mock_http_server(Arc::new(move |path, hdrs| {
+            let base = origin_srv.lock().unwrap().clone();
+            if path == "/updates/latest.json" {
+                return MockHttpResp::ok_json(json!({
+                    "schemaVersion": 1,
+                    "desktop": {
+                        "win32-x64": {
+                            "tag": "v0.3.10",
+                            "version": "0.3.10",
+                            "assets": {
+                                "win32-x64-zip": {
+                                    "name": "HacBox-0.3.10-win-x64.zip",
+                                    "size": 0,
+                                    "downloadUrl": format!("{base}/pkg.zip"),
+                                    "sha256": sha_srv
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            if path == "/pkg.zip" {
+                if hdrs.contains_key("range") {
+                    range_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    return MockHttpResp::status(416, "range not satisfiable");
+                }
+                return MockHttpResp {
+                    status: 200,
+                    headers: vec![("ETag".into(), "\"v10\"".into())],
+                    body: data_srv.clone(),
+                    delay_ms: 0,
+                    stall_body: false,
+                };
+            }
+            MockHttpResp::status(404, "missing")
+        }));
+        *origin_slot.lock().unwrap() = origin.clone();
+
+        let u = DesktopUpdater::new(base_cfg(
+            &dir,
+            DesktopTarget::Win32X64,
+            Some(format!("{origin}/updates/latest.json")),
+            format!("{origin}/releases"),
+        ));
+        u.check(CheckOptions::default());
+        // Seed stale oversized .part file (asset.size is 0 in manifest so server returns 416).
+        let part = dir.join("updates").join("pending-0.3.10.part");
+        fs::write(&part, vec![0xAA; 900]).unwrap();
+
+        let st = u.download();
+        assert_eq!(range_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(st.phase, DesktopUpdatePhase::Ready);
+        assert_eq!(st.sha256_verified, Some(true));
+        assert_eq!(fs::read(&st.ready_file_path).unwrap(), full_data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_sha256_is_blocked_at_install_and_untrusted_github_api_url_rejected() {
+        let dir = temp_dir("sha-fail-closed");
+        let origin_slot = Arc::new(Mutex::new(String::new()));
+        let origin_srv = Arc::clone(&origin_slot);
+        let (origin, _) = spawn_mock_http_server(Arc::new(move |path, _| {
+            let base = origin_srv.lock().unwrap().clone();
+            if path == "/releases" {
+                return MockHttpResp::ok_json(json!([
+                    {
+                        "tag_name": "v0.3.11",
+                        "draft": false,
+                        "prerelease": false,
+                        "html_url": "https://evil.example/releases/v0.3.11",
+                        "assets": [
+                            {
+                                "id": 1,
+                                "name": "HacBox-0.3.11-win-x64.zip",
+                                "size": 7,
+                                "browser_download_url": "https://evil.example/hacrubin/HacBox/releases/download/v0.3.11/evil.zip"
+                            },
+                            {
+                                "id": 2,
+                                "name": "HacBox-0.3.11-win-x64.msi",
+                                "size": 7,
+                                "browser_download_url": format!("{base}/pkg.msi")
+                            }
+                        ]
+                    }
+                ]));
+            }
+            if path == "/pkg.msi" {
+                return MockHttpResp {
+                    status: 200,
+                    headers: vec![],
+                    body: b"payload".to_vec(),
+                    delay_ms: 0,
+                    stall_body: false,
+                };
+            }
+            MockHttpResp::status(404, "missing")
+        }));
+        *origin_slot.lock().unwrap() = origin.clone();
+
+        let u = DesktopUpdater::new(base_cfg(
+            &dir,
+            DesktopTarget::Win32X64,
+            None,
+            format!("{origin}/releases"),
+        ));
+        let st = u.check(CheckOptions::default());
+        let rel = st.release.expect("release parsed");
+        // Untrusted foreign ZIP must be skipped; only trusted loopback MSI survives.
+        assert_eq!(
+            rel.update_asset.as_ref().map(|a| a.name.as_str()),
+            Some("HacBox-0.3.11-win-x64.msi")
+        );
+        // Untrusted html_url must fall back to official GitHub releases URL.
+        assert_eq!(rel.html_url, crate::GITHUB_RELEASES_URL);
+
+        let dl = u.download();
+        assert_eq!(dl.phase, DesktopUpdatePhase::Ready);
+        assert_eq!(dl.sha256_verified, Some(false));
+        // Fail-closed: install_and_restart MUST refuse unverified packages without SHA-256!
+        let err = u.install_and_restart().unwrap_err();
+        assert!(err.contains("SHA-256"));
+
+        // P2-03: State revisions must increase strictly monotonically across state transitions.
+        let r1 = u.get_state().revision;
+        let r2 = u.cancel().revision;
+        assert!(
+            r2 > r1,
+            "expected monotonic revision increase: r1={r1} r2={r2}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

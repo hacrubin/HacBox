@@ -3,6 +3,7 @@ package userfile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -28,5 +29,31 @@ func TestLockWaitOnlyRetriesContention(t *testing.T) {
 		if lockContended(err) {
 			t.Fatalf("retrying non-contention error: %v", err)
 		}
+	}
+}
+
+func TestReplaceWithBriefWindowsReader(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows file sharing")
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Replace(path, []byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { time.Sleep(25 * time.Millisecond); closed <- reader.Close() }()
+	err = Replace(path, []byte("after"))
+	if closeErr := <-closed; closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "after" {
+		t.Fatalf("unexpected replacement %q: %v", b, err)
 	}
 }

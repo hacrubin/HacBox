@@ -89,6 +89,7 @@ enum class HacGlyph {
     Export,
     Deduplicate,
     Tailscale,
+    Mcp,
     Logout,
 }
 
@@ -917,6 +918,57 @@ private fun DrawScope.drawGlyph(
             drawCircle(dimTint, rDim, Offset(6.2f * u, 17.8f * u))
             drawCircle(tint, rSolid, Offset(12.0f * u, 17.8f * u))
             drawCircle(dimTint, rDim, Offset(17.8f * u, 17.8f * u))
+        }
+
+        HacGlyph.Mcp -> {
+            val mcpStroke = Stroke(
+                width = 2.05f * u,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+            )
+            // First connector arch + center diagonal rail
+            drawPath(
+                Path().apply {
+                    moveTo(4.2f * u, 12.3f * u)
+                    lineTo(11.8f * u, 4.7f * u)
+                    arcTo(
+                        rect = Rect(
+                            left = (13.6f - 2.55f) * u,
+                            top = (6.5f - 2.55f) * u,
+                            right = (13.6f + 2.55f) * u,
+                            bottom = (6.5f + 2.55f) * u,
+                        ),
+                        startAngleDegrees = -135f,
+                        sweepAngleDegrees = 180f,
+                        forceMoveTo = false,
+                    )
+                    lineTo(7.8f * u, 15.9f * u)
+                },
+                tint,
+                style = mcpStroke,
+            )
+            // Second linked connector arch + plug tail
+            drawPath(
+                Path().apply {
+                    moveTo(15.4f * u, 8.3f * u)
+                    arcTo(
+                        rect = Rect(
+                            left = (17.2f - 2.55f) * u,
+                            top = (10.1f - 2.55f) * u,
+                            right = (17.2f + 2.55f) * u,
+                            bottom = (10.1f + 2.55f) * u,
+                        ),
+                        startAngleDegrees = -135f,
+                        sweepAngleDegrees = 180f,
+                        forceMoveTo = false,
+                    )
+                    lineTo(13.5f * u, 17.4f * u)
+                    quadraticTo(12.8f * u, 18.1f * u, 13.5f * u, 18.8f * u)
+                    lineTo(14.8f * u, 20.1f * u)
+                },
+                tint,
+                style = mcpStroke,
+            )
         }
 
         HacGlyph.Logout -> {

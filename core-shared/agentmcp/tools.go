@@ -20,10 +20,10 @@ var tools = []tool{
 		{"select", "nodes/select", "id", ""}, {"test", "nodes/test", "", "id group"}, {"policy-select", "policy/select", "group target", ""}, {"policy-test", "policy/test", "group", ""},
 		{"subscription-refresh", "subscription/refresh", "groupId", ""}, {"subscription-refresh-all", "subscription/refreshAll", "", ""},
 	}},
-	{"hacbox_routing", "Static explain by host or ip. Add requires matchType, value and outbound. Toggle by id + enabled. Ruleset updates require admin.", []action{
+	{"hacbox_routing", "Static explain by host or ip. Add requires matchType, value and outbound. Toggle by id + enabled. Move by id + position. Ruleset list (read) and updates (admin).", []action{
 		{"list", "routing/get", "", "profile"}, {"explain", "route/explain", "", "host ip port protocol process"}, {"profile-select", "routing/profileSelect", "profile", ""},
-		{"add", "routing/ruleSave", "matchType value outbound", "name"}, {"remove", "routing/ruleDelete", "id", ""}, {"toggle", "routing/ruleToggle", "id enabled", ""},
-		{"ruleset-update", "ruleset/update", "tag", ""}, {"ruleset-update-all", "ruleset/updateAll", "", ""},
+		{"add", "routing/ruleSave", "matchType value outbound", "name"}, {"remove", "routing/ruleDelete", "id", ""}, {"toggle", "routing/ruleToggle", "id enabled", ""}, {"move", "routing/ruleMove", "id position", ""},
+		{"ruleset-list", "ruleset/list", "", ""}, {"ruleset-update", "ruleset/update", "tag", ""}, {"ruleset-update-all", "ruleset/updateAll", "", ""},
 	}},
 	{"hacbox_proxy_control", "Core lifecycle (start on desktop only) and mode (RULE, GLOBAL, DIRECT).", []action{
 		{"start", "core/start", "", ""}, {"stop", "core/stop", "", ""}, {"reload", "core/reload", "", ""}, {"reset-network", "core/resetNetwork", "", ""}, {"mode-get", "mode/get", "", ""}, {"mode-set", "mode/set", "mode", ""},
@@ -31,9 +31,9 @@ var tools = []tool{
 	{"hacbox_app_proxy", "Search installed apps by keyword. Add/remove by app. Mode depends on platform.", []action{
 		{"list", "appProxy/list", "", ""}, {"installed", "appProxy/installed", "keyword", "offset limit"}, {"add", "appProxy/update", "app", "mode"}, {"remove", "appProxy/update", "app", "mode"}, {"mode-set", "appProxy/update", "mode", ""},
 	}},
-	{"hacbox_diagnostics", "Redacted diagnostics. DNS by domain, UDP via optional outbound. Close a connection by id.", []action{
+	{"hacbox_diagnostics", "Redacted diagnostics. DNS by domain and optional server (auto/direct/remote/local/physical/tailscale), UDP via optional outbound. Close a connection by id.", []action{
 		{"logs", "diag/logs", "", "level limit"}, {"connections", "diag/connections", "", "limit"}, {"recent-connections", "diag/recent", "", "limit failuresOnly"},
-		{"dns-lookup", "diag/dns", "domain", ""}, {"udp-test", "diag/udp", "", "outbound"}, {"egress", "diag/egress", "", ""}, {"traffic", "diag/traffic", "", ""}, {"close-conn", "diag/closeConnection", "id", ""},
+		{"dns-lookup", "diag/dns", "domain", "server"}, {"udp-test", "diag/udp", "", "outbound"}, {"egress", "diag/egress", "", ""}, {"traffic", "diag/traffic", "", ""}, {"close-conn", "diag/closeConnection", "id", ""},
 	}},
 	{"hacbox_tailscale", "Peer status and disco ping by peer IP. Set exit node by stable id or none.", []action{
 		{"status", "tailscale/status", "", ""}, {"ping", "tailscale/ping", "peer", ""}, {"exit-node-set", "tailscale/exitNodeSet", "id", ""},
@@ -54,8 +54,10 @@ func property(k string) object {
 	switch k {
 	case "limit":
 		return object{"type": "integer", "minimum": 1, "maximum": 200}
-	case "offset", "groupId", "port":
+	case "offset", "groupId", "port", "position":
 		return object{"type": "integer", "minimum": 0}
+	case "server":
+		return object{"type": "string", "description": "DNS server: auto, direct, remote, local, physical, or tailscale."}
 	case "settings":
 		return object{"type": "object", "minProperties": 1}
 	case "dryRun":

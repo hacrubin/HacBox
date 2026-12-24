@@ -10,7 +10,6 @@ import com.hacrubin.hacbox.data.model.PolicyTemplate
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
-import com.hacrubin.hacbox.data.model.TopologyProfileInputDto
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.service.CoreBridge
 
@@ -69,7 +68,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
         )
         val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
         val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
-        val ruleSetPaths = RuleSetManager.resolveRuleSetPaths(context, requestedTags)
+        val ruleSetPaths = RuleSetManager.resolveRuleSetPathsReadOnly(context, requestedTags, getAllCustomRuleSets())
         val config = if (isDirectMode) ProxyConfig() else decodeConfig(profile!!)
         fun applyCandidatePolicyEdits(groups: List<PolicyGroupDto>, scopeOriginId: Long?): List<PolicyGroupDto> {
             var next = groups
@@ -129,16 +128,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
             )
         var resolvedPrimaryTag = "proxy"
         baseJson = if (needsTopologyCompiler) {
-            val allProfiles = getAllProfiles().map { p ->
-                TopologyProfileInputDto(
-                    id = p.id,
-                    groupId = p.groupId,
-                    name = p.name,
-                    protocol = p.protocol,
-                    config = decodeConfig(p),
-                    orderIndex = p.orderIndex,
-                )
-            }
+        val allProfiles = topologyProfiles()
             val existingAllPolicyGroups = allEffectivePolicyGroups()
             val allPolicyGroups = applyCandidatePolicyEdits(
                 template?.allGroups(existingAllPolicyGroups) ?: existingAllPolicyGroups,

@@ -6,11 +6,13 @@ import com.hacrubin.hacbox.data.model.DomainStrategyOption
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.model.Ipv6Mode
 import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.RuleSetSource
+import com.hacrubin.hacbox.data.model.TunNetworkUtils
+import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.belongsToPolicyScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
-import java.net.InetAddress
 
 // The bridge only returns these public codes. Exception text may contain config or credentials.
 internal enum class AgentError {
@@ -71,6 +73,7 @@ internal data class AgentParams(
     val outbound: String = "",
     val profile: String = "",
     val enabled: Boolean? = null,
+    val position: Int? = null,
     val snapshotId: String? = null,
     val limit: Int = 50,
     val offset: Int = 0,
@@ -79,22 +82,36 @@ internal data class AgentParams(
 
 internal fun AppSettings.agentSettings(): JsonObject = buildJsonObject {
     put("mixedPort", mixedPort)
+    put("allowLan", allowLan)
+    put("appendHttpProxy", appendHttpProxy)
     put("tunMtu", tunMtu)
+    put("tunIpv6Enabled", tunIpv6Enabled)
+    put("tunInet4Address", TunNetworkUtils.parseTunInet4(tunInet4Address)?.cidr ?: "[redacted]")
+    put("tunInet6Address", TunNetworkUtils.parseTunInet6(tunInet6Address)?.cidr ?: "[redacted]")
+    put("allowBypassVpn", allowBypassVpn)
     put("urlTestConcurrency", urlTestConcurrency)
     put("strictRoute", strictRoute)
     put("sniffEnabled", sniffEnabled)
     put("resolveDestination", resolveDestination)
     put("bypassLan", bypassLan)
+    put("bypassLanCidrs", agentCidrList(bypassLanCidrs))
     put("bypassLanInCore", bypassLanInCore)
     put("enableDnsRouting", enableDnsRouting)
     put("enableFakeDns", enableFakeDns)
+    put("remoteDns", agentDns(remoteDns))
+    put("directDns", agentDns(directDns))
+    put("localDnsDomainSuffixes", agentDomainSuffixList(localDnsDomainSuffixes))
     put("perAppEnabled", perAppEnabled)
     put("policyGroupsEnabled", policyGroupsEnabled)
     put("ipv6Mode", ipv6Mode.name)
     put("tunStack", tunStack)
+    put("ruleSetSource", ruleSetSource.name)
     put("remoteDnsStrategy", remoteDnsStrategy.name)
     put("directDnsStrategy", directDnsStrategy.name)
     put("serverDomainStrategy", serverDomainStrategy.name)
+    put("tailscaleDetourMode", if (tailscale.detourMode.equals("PROXY", true)) "PROXY" else "DIRECT")
+    put("tailscaleAcceptRoutes", tailscale.acceptRoutes)
+    put("tailscaleExitNodeAllowLanAccess", tailscale.exitNodeAllowLanAccess)
 }
 
 internal fun AppSettings.patchAgentSettings(patch: JsonObject): AppSettings {
@@ -107,28 +124,75 @@ internal fun AppSettings.patchAgentSettings(patch: JsonObject): AppSettings {
         require(!it.jsonPrimitive.isString)
         it.jsonPrimitive.int.also { n -> require(n in range) }
     } ?: current
+    fun text(key: String): String? = patch[key]?.let {
+        require(it.jsonPrimitive.isString)
+        it.jsonPrimitive.content
+    }
     fun strategy(key: String, current: DomainStrategyOption) =
         patch[key]?.let { Json.decodeFromJsonElement<DomainStrategyOption>(it) } ?: current
+    fun dns(key: String, current: String): String = text(key)?.let { raw ->
+        val trimmed = raw.trim()
+        require(trimmed.isNotEmpty() && agentDns(trimmed) == trimmed)
+        trimmed
+    } ?: current
+    fun localSuffixes(current: String): String = text("localDnsDomainSuffixes")?.let { raw ->
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return@let ""
+        val rawTokens = SingBoxConfigBuilder.splitTokens(trimmed)
+        require(rawTokens.size <= 64)
+        rawTokens.map { token ->
+            val clean = token.trim().trim('.').lowercase()
+            require(clean.isNotEmpty() && !clean.contains("://") && clean.none(Char::isWhitespace) && domainLabel(clean) == clean)
+            clean
+        }.distinct().joinToString(", ")
+    } ?: current
+    fun bypassCidrs(current: String): String = text("bypassLanCidrs")?.let { raw ->
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return@let ""
+        val parsed = TunNetworkUtils.parseBypassCidrs(trimmed)
+        require(parsed.invalidTokens.isEmpty() && parsed.ipv4.size + parsed.ipv6.size <= 64)
+        (parsed.ipv4.map { it.cidrText } + parsed.ipv6.map { it.cidrText }).joinToString(", ")
+    } ?: current
+    val nextTailscale = tailscale.copy(
+        detourMode = text("tailscaleDetourMode")?.let { raw ->
+            raw.trim().uppercase().also { require(it == "DIRECT" || it == "PROXY") }
+        } ?: tailscale.detourMode,
+        acceptRoutes = flag("tailscaleAcceptRoutes", tailscale.acceptRoutes),
+        exitNodeAllowLanAccess = flag("tailscaleExitNodeAllowLanAccess", tailscale.exitNodeAllowLanAccess),
+    )
     return copy(
         mixedPort = number("mixedPort", mixedPort, 1024..65535),
+        allowLan = flag("allowLan", allowLan),
+        appendHttpProxy = flag("appendHttpProxy", appendHttpProxy),
         tunMtu = number("tunMtu", tunMtu, 1280..9000),
+        tunIpv6Enabled = flag("tunIpv6Enabled", tunIpv6Enabled),
+        tunInet4Address = text("tunInet4Address")?.let { requireNotNull(TunNetworkUtils.parseTunInet4(it)).cidr } ?: tunInet4Address,
+        tunInet6Address = text("tunInet6Address")?.let { requireNotNull(TunNetworkUtils.parseTunInet6(it)).cidr } ?: tunInet6Address,
+        allowBypassVpn = flag("allowBypassVpn", allowBypassVpn),
         urlTestConcurrency = number("urlTestConcurrency", urlTestConcurrency, 1..64),
         strictRoute = flag("strictRoute", strictRoute),
         sniffEnabled = flag("sniffEnabled", sniffEnabled),
         resolveDestination = flag("resolveDestination", resolveDestination),
         bypassLan = flag("bypassLan", bypassLan),
+        bypassLanCidrs = bypassCidrs(bypassLanCidrs),
         bypassLanInCore = flag("bypassLanInCore", bypassLanInCore),
         enableDnsRouting = flag("enableDnsRouting", enableDnsRouting),
         enableFakeDns = flag("enableFakeDns", enableFakeDns),
+        remoteDns = dns("remoteDns", remoteDns),
+        directDns = dns("directDns", directDns),
+        localDnsDomainSuffixes = localSuffixes(localDnsDomainSuffixes),
         perAppEnabled = flag("perAppEnabled", perAppEnabled),
         policyGroupsEnabled = flag("policyGroupsEnabled", policyGroupsEnabled),
         ipv6Mode = patch["ipv6Mode"]?.let { Json.decodeFromJsonElement<Ipv6Mode>(it) } ?: ipv6Mode,
-        tunStack = patch["tunStack"]?.jsonPrimitive?.content?.also { require(it in setOf("gvisor", "mixed", "system")) } ?: tunStack,
+        tunStack = text("tunStack")?.also { require(it in setOf("gvisor", "mixed", "system")) } ?: tunStack,
+        ruleSetSource = patch["ruleSetSource"]?.let { Json.decodeFromJsonElement<RuleSetSource>(it) } ?: ruleSetSource,
         remoteDnsStrategy = strategy("remoteDnsStrategy", remoteDnsStrategy),
         directDnsStrategy = strategy("directDnsStrategy", directDnsStrategy),
         serverDomainStrategy = strategy("serverDomainStrategy", serverDomainStrategy),
+        tailscale = nextTailscale,
     ).also {
-        if (it.mixedPort != mixedPort && ExternalControllerSettings.effectiveSettingsConflictError(
+        require(it.tunIpv6Enabled || it.ipv6Mode != Ipv6Mode.ONLY)
+        if ((it.mixedPort != mixedPort || it.allowLan != allowLan) && ExternalControllerSettings.effectiveSettingsConflictError(
                 it.overrideJson, it.policyGroupsEnabled, it.mixedPort, it.allowLan,
                 it.externalController, it.remoteMcp.loopbackPort,
             ) != null
@@ -184,9 +248,7 @@ internal fun AgentParams.rule(origin: Long, profileId: String, index: Int): Rout
         "domain-suffix" -> rule.copy(domainSuffixes = value)
         "domain-keyword" -> rule.copy(domainKeywords = value)
         "cidr" -> {
-            val host = value.substringBefore('/')
-            require(host.matches(Regex("[0-9a-fA-F:.]+")) && (':' in host || host.count { it == '.' } == 3))
-            require(value.substringAfter('/').toInt() in 0..(InetAddress.getByName(host).address.size * 8))
+            require(TunNetworkUtils.isValidCidr(value, allowDefaultRoute = true))
             rule.copy(ipCidrs = value)
         }
         "port" -> rule.copy(ports = value.also { require(it.toInt() in 1..65535) })
@@ -199,6 +261,13 @@ internal fun AgentParams.rule(origin: Long, profileId: String, index: Int): Rout
 
 internal fun AppSettings.agentBackup(keys: Set<String>): JsonObject = buildJsonObject {
     agentSettings().filterKeys { it in keys }.forEach { (key, value) -> put(key, value) }
+    // Preserve raw user values for text settings that might carry legacy formatting or custom paths.
+    if ("remoteDns" in keys) put("remoteDns", remoteDns)
+    if ("directDns" in keys) put("directDns", directDns)
+    if ("localDnsDomainSuffixes" in keys) put("localDnsDomainSuffixes", localDnsDomainSuffixes)
+    if ("bypassLanCidrs" in keys) put("bypassLanCidrs", bypassLanCidrs)
+    if ("tunInet4Address" in keys) put("tunInet4Address", tunInet4Address)
+    if ("tunInet6Address" in keys) put("tunInet6Address", tunInet6Address)
     if ("selection" in keys) putJsonObject("selection") {
         put("node", selectedProfileId)
         put("group", selectedGroupId)
@@ -217,8 +286,17 @@ internal fun AppSettings.agentBackup(keys: Set<String>): JsonObject = buildJsonO
 }
 
 internal fun AppSettings.restoreAgentBackup(backup: JsonObject): AppSettings {
-    val patch = JsonObject(backup.filterKeys { it in agentSettings() })
+    val rawRestoreKeys = setOf("remoteDns", "directDns", "localDnsDomainSuffixes", "bypassLanCidrs", "tunInet4Address", "tunInet6Address")
+    val patch = JsonObject(backup.filterKeys { it in agentSettings() && it !in rawRestoreKeys })
     var next = if (patch.isEmpty()) this else patchAgentSettings(patch)
+    next = next.copy(
+        remoteDns = backup["remoteDns"]?.jsonPrimitive?.content ?: next.remoteDns,
+        directDns = backup["directDns"]?.jsonPrimitive?.content ?: next.directDns,
+        localDnsDomainSuffixes = backup["localDnsDomainSuffixes"]?.jsonPrimitive?.content ?: next.localDnsDomainSuffixes,
+        bypassLanCidrs = backup["bypassLanCidrs"]?.jsonPrimitive?.content ?: next.bypassLanCidrs,
+        tunInet4Address = backup["tunInet4Address"]?.jsonPrimitive?.content ?: next.tunInet4Address,
+        tunInet6Address = backup["tunInet6Address"]?.jsonPrimitive?.content ?: next.tunInet6Address,
+    )
     backup["selection"]?.jsonObject?.let {
         next = next.copy(
             selectedProfileId = it.getValue("node").jsonPrimitive.long,
@@ -237,6 +315,6 @@ internal fun AppSettings.restoreAgentBackup(backup: JsonObject): AppSettings {
         outboundMode = backup["mode"]?.let { Json.decodeFromJsonElement<OutboundMode>(it) } ?: next.outboundMode,
         activeRoutingProfileId = backup["profile"]?.jsonPrimitive?.content ?: next.activeRoutingProfileId,
         overrideJson = backup["override"]?.jsonPrimitive?.content ?: next.overrideJson,
-        tailscale = tailscale.copy(exitNode = backup["exit"]?.jsonPrimitive?.content ?: tailscale.exitNode),
+        tailscale = next.tailscale.copy(exitNode = backup["exit"]?.jsonPrimitive?.content ?: next.tailscale.exitNode),
     )
 }

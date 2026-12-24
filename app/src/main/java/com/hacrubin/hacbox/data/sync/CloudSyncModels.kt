@@ -22,14 +22,46 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 
 const val SYNC_SCHEMA_VERSION = 1
+const val SYNC_ENGINE_VERSION = 2
 const val SYNC_KDF_PBKDF2_SHA256 = "pbkdf2-sha256"
 const val SYNC_KDF_ITERATIONS = 120_000
+
+object SyncModuleIds {
+    const val SUBSCRIPTIONS = "subscriptions"
+    const val POLICY_GROUPS = "policy_groups"
+    const val ROUTING = "routing"
+    const val CUSTOM_RULESETS = "custom_rulesets"
+    const val PROXY_NETWORK = "proxy_network"
+    const val PER_APP = "per_app"
+    const val APPEARANCE = "appearance"
+
+    const val SCOPE_SHARED = "shared"
+    const val SCOPE_PLATFORM = "platform"
+
+    val ALL: List<String> = listOf(
+        SUBSCRIPTIONS,
+        POLICY_GROUPS,
+        ROUTING,
+        CUSTOM_RULESETS,
+        PROXY_NETWORK,
+        PER_APP,
+        APPEARANCE,
+    )
+
+    fun normalize(requested: Collection<String>?): List<String> {
+        if (requested.isNullOrEmpty()) return ALL
+        val want = requested.map { it.trim().lowercase() }.toSet()
+        val ordered = ALL.filter { it in want }
+        return ordered
+    }
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 val CloudSyncJson: Json = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
     explicitNulls = false
+    coerceInputValues = true
     prettyPrint = true
 }
 
@@ -38,6 +70,7 @@ val CloudSyncCompactJson: Json = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
     explicitNulls = false
+    coerceInputValues = true
     prettyPrint = false
 }
 
@@ -47,6 +80,7 @@ enum class CloudSyncErrorCode {
     DECRYPT_FAILED,
     AUTH_REQUIRED,
     NETWORK_ERROR,
+    CONFLICT,
     INVALID_DATA,
 }
 
@@ -56,6 +90,45 @@ class CloudSyncException(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
+@Serializable
+data class ModuleEnvelopeDto(
+    val version: Int = 1,
+    val scope: String = SyncModuleIds.SCOPE_SHARED,
+    val updatedAtMs: Long = 0L,
+    val deviceName: String = "",
+    val platform: String = "android",
+    val hash: String = "",
+    val itemCount: Int = 0,
+    val data: JsonElement,
+)
+
+@Serializable
+data class ModuleMetaDto(
+    val version: Int = 1,
+    val scope: String = SyncModuleIds.SCOPE_SHARED,
+    val updatedAtMs: Long = 0L,
+    val deviceName: String = "",
+    val platform: String = "android",
+    val platforms: List<String>? = null,
+    val hash: String = "",
+    val itemCount: Int = 0,
+)
+
+@Serializable
+data class SyncRuleSetEntryDto(
+    val tag: String = "",
+    val name: String = "",
+    val sourceType: String = "REMOTE_URL",
+    val format: String = "binary",
+    val url: String = "",
+    val mirrorAware: Boolean = true,
+    val autoUpdateIntervalHr: Int = 24,
+    val fileSizeBytes: Long = 0L,
+    val lastUpdatedMs: Long = 0L,
+    val lastError: String = "",
+    val ready: Boolean = false,
+)
+
 /**
  * Outer wire document stored on WebDAV.
  * Matches Go `core-daemon/internal/cloudsync/schema.go` Envelope byte-for-byte.
@@ -63,6 +136,7 @@ class CloudSyncException(
 @Serializable
 data class SyncEnvelopeDto(
     val schemaVersion: Int = SYNC_SCHEMA_VERSION,
+    val engineVersion: Int = 0,
     val encrypted: Boolean = false,
     val kdf: String? = null,
     val iterations: Int? = null,
@@ -76,6 +150,7 @@ data class SyncEnvelopeDto(
     val groupCount: Int = 0,
     val profileCount: Int = 0,
     val ruleCount: Int = 0,
+    val moduleMetas: Map<String, ModuleMetaDto>? = null,
 )
 
 @Serializable
@@ -90,6 +165,7 @@ data class SyncRoutingProfileDto(
 @Serializable
 data class SyncPayloadDto(
     val schemaVersion: Int = SYNC_SCHEMA_VERSION,
+    val engineVersion: Int = 0,
     val updatedAtMs: Long = 0L,
     val deviceName: String = "",
     val platform: String = "android",
@@ -98,8 +174,10 @@ data class SyncPayloadDto(
     val rules: List<SyncRoutingRuleDto> = emptyList(),
     val routingProfiles: List<SyncRoutingProfileDto> = emptyList(),
     val policyGroups: List<com.hacrubin.hacbox.data.model.PolicyGroupDto> = emptyList(),
+    val customRuleSets: List<SyncRuleSetEntryDto> = emptyList(),
     val sharedSettings: SharedSettingsDto = SharedSettingsDto(),
     val platformSnapshots: Map<String, JsonElement> = emptyMap(),
+    val modules: Map<String, ModuleEnvelopeDto> = emptyMap(),
 )
 
 /**
@@ -200,6 +278,8 @@ data class SharedSettingsDto(
     val seedColorIndex: Int = 0,
     val language: String = AppLanguage.SYSTEM.name,
     val proxySortMode: String = ProxySortMode.DEFAULT.name,
+    val dashboardStyle: String = "",
+    val proxyGridColumns: Int = 0,
     val policyGroupsEnabled: Boolean = false,
     val stripGroupEmojis: Boolean? = null,
     val overrideJson: String = "",
@@ -215,9 +295,25 @@ data class AndroidPlatformSnapshotDto(
     val perAppProxyPackages: List<String>? = null,
 )
 
+data class RemoteModuleInfo(
+    val id: String,
+    val scope: String,
+    val version: Int = 1,
+    val present: Boolean = false,
+    val compatible: Boolean = false,
+    val itemCount: Int = 0,
+    val localCount: Int = 0,
+    val updatedAtMs: Long = 0L,
+    val deviceName: String = "",
+    val platform: String = "",
+    val changed: Boolean = false,
+)
+
 data class CloudRemoteMeta(
     val exists: Boolean,
     val encrypted: Boolean = false,
+    val schemaVersion: Int = 0,
+    val engineVersion: Int = 0,
     val updatedAtMs: Long = 0L,
     val deviceName: String = "",
     val platform: String = "",
@@ -225,10 +321,12 @@ data class CloudRemoteMeta(
     val profileCount: Int = 0,
     val ruleCount: Int = 0,
     val sizeBytes: Long = 0L,
+    val modules: List<RemoteModuleInfo> = emptyList(),
 )
 
 data class CloudSyncPushResult(
     val meta: CloudRemoteMeta,
+    val modules: List<String> = emptyList(),
 )
 
 data class CloudSyncPullResult(
@@ -238,6 +336,9 @@ data class CloudSyncPullResult(
     val deviceName: String,
     val platform: String,
     val updatedAtMs: Long,
+    val appliedModules: List<String> = emptyList(),
+    val failedRuleSets: List<String> = emptyList(),
+    val conflictWarning: String? = null,
 )
 
 object CloudSyncMapper {
@@ -415,6 +516,38 @@ object CloudSyncMapper {
             originGroupId = dto.originGroupId.coerceAtLeast(0L),
         )
 
+    fun toSyncRuleSetEntry(entity: com.hacrubin.hacbox.data.db.CustomRuleSetEntity): SyncRuleSetEntryDto =
+        SyncRuleSetEntryDto(
+            tag = entity.tag,
+            name = entity.name,
+            sourceType = entity.sourceType.ifBlank { "REMOTE_URL" },
+            format = entity.format.ifBlank { "binary" },
+            url = entity.url,
+            mirrorAware = entity.mirrorAware,
+            autoUpdateIntervalHr = entity.autoUpdateIntervalHours.coerceIn(1, 720),
+            fileSizeBytes = entity.fileSizeBytes,
+            lastUpdatedMs = entity.lastUpdatedMs,
+            lastError = entity.lastError,
+            ready = entity.fileSizeBytes > 0L,
+        )
+
+    fun fromSyncRuleSetEntry(dto: SyncRuleSetEntryDto): com.hacrubin.hacbox.data.db.CustomRuleSetEntity? {
+        val cleanTag = com.hacrubin.hacbox.data.repo.RuleSetManager.validateTag(dto.tag) ?: return null
+        if (com.hacrubin.hacbox.data.repo.RuleSetManager.isBundledTag(cleanTag)) return null
+        return com.hacrubin.hacbox.data.db.CustomRuleSetEntity(
+            tag = cleanTag,
+            name = dto.name.trim().ifBlank { cleanTag },
+            sourceType = dto.sourceType.trim().ifBlank { "REMOTE_URL" },
+            format = if (dto.format.equals("source", ignoreCase = true)) "source" else "binary",
+            url = dto.url.trim(),
+            mirrorAware = dto.mirrorAware,
+            autoUpdateIntervalHours = dto.autoUpdateIntervalHr.coerceIn(1, 720),
+            fileSizeBytes = 0L,
+            lastUpdatedMs = 0L,
+            lastError = "",
+        )
+    }
+
     fun buildPayload(
         settings: AppSettings,
         groups: List<ProxyGroupEntity>,
@@ -503,6 +636,8 @@ object CloudSyncMapper {
                 seedColorIndex = settings.seedColorIndex,
                 language = settings.language.name,
                 proxySortMode = settings.proxySortMode.name,
+                dashboardStyle = settings.dashboardStyle.name,
+                proxyGridColumns = settings.proxyGridColumns,
                 policyGroupsEnabled = settings.policyGroupsEnabled,
                 stripGroupEmojis = settings.stripGroupEmojis,
                 overrideJson = settings.overrideJson,

@@ -227,7 +227,7 @@ func ApplyToSingBoxJSON(
 			}
 		}
 	}
-	if strings.TrimSpace(primaryTag) == "" {
+	if strings.TrimSpace(primaryTag) == "" || !knownTags[primaryTag] {
 		if knownTags["proxy"] {
 			primaryTag = "proxy"
 		} else {

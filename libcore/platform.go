@@ -2,8 +2,10 @@ package libcore
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -20,6 +22,7 @@ var _ adapter.PlatformInterface = (*platformBridge)(nil)
 type platformBridge struct {
 	android        AndroidPlatform
 	tunFd          int32
+	isPrimary      bool
 	networkManager adapter.NetworkManager
 	myTunName      string
 	myTunAddress   []netip.Addr
@@ -32,8 +35,29 @@ func newPlatformBridge(android AndroidPlatform, tunFd int32) *platformBridge {
 	}
 }
 
+func newPrimaryPlatformBridge(android AndroidPlatform, tunFd int32) *platformBridge {
+	return &platformBridge{
+		android:   android,
+		tunFd:     tunFd,
+		isPrimary: true,
+	}
+}
+
 func (p *platformBridge) Initialize(networkManager adapter.NetworkManager) error {
 	p.networkManager = networkManager
+	if networkManager != nil {
+		if updater, ok := networkManager.InterfaceFinder().(interfaceListUpdater); ok {
+			defaultIfaceMu.Lock()
+			if p.isPrimary {
+				activeInterfaceFinder = updater
+			}
+			snapshot := cloneDefaultInterfaceListLocked()
+			defaultIfaceMu.Unlock()
+			if len(snapshot) > 0 {
+				updater.UpdateInterfaces(snapshot)
+			}
+		}
+	}
 	return nil
 }
 
@@ -231,33 +255,121 @@ func (p *platformBridge) CreateBridge(options adapter.BridgeOptions) (adapter.Br
 	return nil, os.ErrInvalid
 }
 
+type interfaceListUpdater interface {
+	UpdateInterfaces(interfaces []control.Interface)
+}
+
 var (
-	defaultIfaceMu   sync.RWMutex
-	defaultIfaceInfo *control.Interface
+	defaultIfaceMu        sync.RWMutex
+	defaultIfaceInfo      *control.Interface
+	activeInterfaceFinder interfaceListUpdater
 )
 
-func setAndroidDefaultInterface(name string, index int32) {
-	defaultIfaceMu.Lock()
-	if name != "" && index > 0 {
-		defaultIfaceInfo = &control.Interface{
-			Name:  name,
-			Index: int(index),
+func parseInterfacePrefixes(prefixesCsv string) []netip.Prefix {
+	if strings.TrimSpace(prefixesCsv) == "" {
+		return nil
+	}
+	parts := strings.Split(prefixesCsv, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, raw := range parts {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
 		}
-	} else {
-		defaultIfaceInfo = nil
+		var prefix netip.Prefix
+		if p, err := netip.ParsePrefix(tok); err == nil {
+			addr := p.Addr().Unmap()
+			if addr != p.Addr() && p.Bits() >= 96 {
+				prefix = netip.PrefixFrom(addr, p.Bits()-96)
+			} else {
+				prefix = p
+			}
+		} else if a, err := netip.ParseAddr(tok); err == nil {
+			addr := a.Unmap()
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		} else {
+			continue
+		}
+		addr := prefix.Addr()
+		if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
+			continue
+		}
+		out = append(out, prefix)
+	}
+	return out
+}
+
+func cloneControlInterface(src *control.Interface) *control.Interface {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Addresses) > 0 {
+		cp.Addresses = append([]netip.Prefix(nil), src.Addresses...)
+	}
+	if len(src.HardwareAddr) > 0 {
+		cp.HardwareAddr = append(net.HardwareAddr(nil), src.HardwareAddr...)
+	}
+	return &cp
+}
+
+func cloneDefaultInterfaceListLocked() []control.Interface {
+	if defaultIfaceInfo == nil {
+		return nil
+	}
+	return []control.Interface{*cloneControlInterface(defaultIfaceInfo)}
+}
+
+func clearActiveInterfaceFinder(networkManager adapter.NetworkManager) {
+	if networkManager == nil {
+		return
+	}
+	updater, ok := networkManager.InterfaceFinder().(interfaceListUpdater)
+	if !ok {
+		return
+	}
+	defaultIfaceMu.Lock()
+	if activeInterfaceFinder == updater {
+		activeInterfaceFinder = nil
 	}
 	defaultIfaceMu.Unlock()
 }
 
+func setAndroidDefaultInterface(name string, index int32) {
+	setAndroidDefaultInterfaceDetails(name, index, 0, "")
+}
+
+func setAndroidDefaultInterfaceDetails(name string, index int32, mtu int32, prefixesCsv string) {
+	name = strings.TrimSpace(name)
+	defaultIfaceMu.Lock()
+	if name != "" && index > 0 {
+		if mtu <= 0 {
+			mtu = 1500
+		}
+		defaultIfaceInfo = &control.Interface{
+			Index:     int(index),
+			MTU:       int(mtu),
+			Name:      name,
+			Flags:     net.FlagUp | net.FlagRunning | net.FlagMulticast,
+			Addresses: parseInterfacePrefixes(prefixesCsv),
+		}
+	} else {
+		defaultIfaceInfo = nil
+	}
+	updater := activeInterfaceFinder
+	snapshot := cloneDefaultInterfaceListLocked()
+	defaultIfaceMu.Unlock()
+
+	if updater != nil {
+		updater.UpdateInterfaces(snapshot)
+	}
+}
+
 func getAndroidDefaultInterface() *control.Interface {
 	defaultIfaceMu.RLock()
-	cur := defaultIfaceInfo
+	cur := cloneControlInterface(defaultIfaceInfo)
 	defaultIfaceMu.RUnlock()
-	if cur == nil {
-		return nil
-	}
-	cp := *cur
-	return &cp
+	return cur
 }
 
 type androidInterfaceMonitor struct {

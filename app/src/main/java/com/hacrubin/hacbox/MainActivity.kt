@@ -1596,72 +1596,18 @@ private fun HacBoxRoot(
                                         app.coreController.reloadIfRunning(context)
                                     }
                                 },
+                                onReorderRules = { orderedIds ->
+                                    scope.launch {
+                                        app.repository.reorderRoutingRules(orderedIds)
+                                        app.coreController.reloadIfRunning(context)
+                                    }
+                                },
                                 onOpenRuleSets = { navigateSingleTop("rule_sets") },
                                 onOpenOverrides = { navigateSingleTop("overrides") },
                                 onUpdateRuleSets = {
                                     scope.launch {
                                         val loadingJob = launch { snackbarHostState.showSnackbar(strings.updatingRuleSets) }
-                                        val finalRes = run {
-                                            val customList = app.repository.getAllCustomRuleSets()
-                                            val tags = (RuleSetManager.ALL_BUNDLED_TAGS + customList.map { it.tag }).distinct()
-                                            val backups = mutableListOf<RuleSetManager.RuleSetFileBackup>()
-                                            var backupFailure: Throwable? = null
-                                            for (t in tags) {
-                                                val bk = RuleSetManager.backupLocalFiles(context, t)
-                                                if (bk.isFailure) {
-                                                    backupFailure = bk.exceptionOrNull()
-                                                    break
-                                                }
-                                                backups += bk.getOrThrow()
-                                            }
-                                            if (backupFailure != null) {
-                                                backups.forEach { RuleSetManager.cleanupBackup(it) }
-                                                Result.failure(backupFailure)
-                                            } else {
-                                                val failedTags = mutableListOf<String>()
-                                                val res = RuleSetManager.updateAllRuleSets(
-                                                    context = context,
-                                                    source = settings.ruleSetSource,
-                                                    customEntries = customList,
-                                                    onCustomUpdated = { app.repository.saveCustomRuleSet(it) },
-                                                    failedTagsOut = failedTags,
-                                                )
-                                                val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
-                                                    app.coreController.coreState.value == CoreState.STARTING
-                                                val check = if (res.isSuccess && isRunning) {
-                                                    app.repository.validateCandidateConfig(context, settings)
-                                                } else {
-                                                    Result.success("")
-                                                }
-                                                val reloadOk = if (res.isSuccess && check.isSuccess && isRunning) {
-                                                    app.coreController.reloadAndAwaitIfRunning(context)
-                                                } else {
-                                                    true
-                                                }
-                                                if (res.isFailure || check.isFailure || !reloadOk) {
-                                                    val primaryErr = res.exceptionOrNull() ?: check.exceptionOrNull()
-                                                        ?: IllegalStateException(app.coreController.lastError.value ?: "Updated rule-sets failed live reload")
-                                                    val rbErrs = mutableListOf<String>()
-                                                    backups.forEach { bk ->
-                                                        RuleSetManager.restoreLocalFiles(context, bk).exceptionOrNull()?.let { rbErrs += it.message.orEmpty() }
-                                                    }
-                                                    customList.forEach { prev ->
-                                                        runCatching { app.repository.saveCustomRuleSet(prev) }.exceptionOrNull()?.let { rbErrs += it.message.orEmpty() }
-                                                    }
-                                                    if (!reloadOk) {
-                                                        app.coreController.reloadIfRunning(context)
-                                                    }
-                                                    if (rbErrs.isNotEmpty()) {
-                                                        Result.failure(IllegalStateException("${primaryErr.message} (rollback issues: ${rbErrs.joinToString("; ")})", primaryErr))
-                                                    } else {
-                                                        Result.failure(primaryErr)
-                                                    }
-                                                } else {
-                                                    backups.forEach { RuleSetManager.cleanupBackup(it) }
-                                                    Result.success(res.getOrThrow() to failedTags.size)
-                                                }
-                                            }
-                                        }
+                                        val finalRes = app.cloudSync.updateAllLocalRuleSets(settings.ruleSetSource, includeCustom = true)
                                         loadingJob.cancel()
                                         snackbarHostState.currentSnackbarData?.dismiss()
                                         val msg = finalRes.fold(
@@ -1735,7 +1681,23 @@ private fun HacBoxRoot(
                                         }
                                     }
                                 },
+                                onOpenTunSettings = { navigateSingleTop("tun_settings") },
                                 onOpenUpdates = { navigateSingleTop("updates/app") },
+                                onBack = { navController.popBackStack() },
+                            )
+                        }
+                    }
+
+                    composable("tun_settings") { entry ->
+                        PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
+                            com.hacrubin.hacbox.ui.screens.TunSettingsScreen(
+                                settings = settings,
+                                onUpdateCoreSettings = { transform ->
+                                    app.coreController.updateSettingsAndReload(context, transform)
+                                },
+                                onShowMessage = { msg ->
+                                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                                },
                                 onBack = { navController.popBackStack() },
                             )
                         }
@@ -1773,52 +1735,7 @@ private fun HacBoxRoot(
                                 singBoxVersion = app.coreController.singBoxVersion,
                                 initialTab = initialTab,
                                 onUpdateRuleSets = {
-                                    val backups = mutableListOf<RuleSetManager.RuleSetFileBackup>()
-                                    var backupFailure: Throwable? = null
-                                    for (t in RuleSetManager.ALL_BUNDLED_TAGS) {
-                                        val bk = RuleSetManager.backupLocalFiles(context, t)
-                                        if (bk.isFailure) {
-                                            backupFailure = bk.exceptionOrNull()
-                                            break
-                                        }
-                                        backups += bk.getOrThrow()
-                                    }
-                                    if (backupFailure != null) {
-                                        backups.forEach { RuleSetManager.cleanupBackup(it) }
-                                        Result.failure(backupFailure)
-                                    } else {
-                                        val res = RuleSetManager.updateAllRuleSets(context, settings.ruleSetSource)
-                                        val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
-                                            app.coreController.coreState.value == CoreState.STARTING
-                                        val check = if (res.isSuccess && isRunning) {
-                                            app.repository.validateCandidateConfig(context, settings)
-                                        } else {
-                                            Result.success("")
-                                        }
-                                        val reloadOk = if (res.isSuccess && check.isSuccess && isRunning) {
-                                            app.coreController.reloadAndAwaitIfRunning(context)
-                                        } else {
-                                            true
-                                        }
-                                        if (res.isFailure || check.isFailure || !reloadOk) {
-                                            val primaryErr = res.exceptionOrNull() ?: check.exceptionOrNull()
-                                                ?: IllegalStateException(app.coreController.lastError.value ?: "Updated rule-sets failed live reload")
-                                            val rbErrs = backups.mapNotNull { bk ->
-                                                RuleSetManager.restoreLocalFiles(context, bk).exceptionOrNull()?.message
-                                            }
-                                            if (!reloadOk) {
-                                                app.coreController.reloadIfRunning(context)
-                                            }
-                                            if (rbErrs.isNotEmpty()) {
-                                                Result.failure(IllegalStateException("${primaryErr.message} (rollback issues: ${rbErrs.joinToString("; ")})", primaryErr))
-                                            } else {
-                                                Result.failure(primaryErr)
-                                            }
-                                        } else {
-                                            backups.forEach { RuleSetManager.cleanupBackup(it) }
-                                            res
-                                        }
-                                    }
+                                    app.cloudSync.updateAllLocalRuleSets(settings.ruleSetSource, includeCustom = false).map { it.first }
                                 },
                                 onShowMessage = { msg ->
                                     scope.launch { snackbarHostState.showSnackbar(msg) }
@@ -1834,151 +1751,17 @@ private fun HacBoxRoot(
                                 customRuleSetsFlow = app.repository.customRuleSetsFlow,
                                 settings = settings,
                                 onSaveAndDownload = { rsEntry ->
-                                    val normalizedTag = RuleSetManager.validateTag(rsEntry.tag) ?: rsEntry.tag.trim().lowercase()
-                                    val backupRes = RuleSetManager.backupLocalFiles(context, normalizedTag)
-                                    if (backupRes.isFailure) {
-                                        Result.failure(backupRes.exceptionOrNull() ?: IllegalStateException("Rule-set backup failed"))
-                                    } else {
-                                        val backup = backupRes.getOrThrow()
-                                        val prevEntry = app.repository.getAllCustomRuleSets()
-                                            .firstOrNull { it.tag.equals(normalizedTag, ignoreCase = true) }
-                                        val res = RuleSetManager.downloadCustomRuleSet(
-                                            context = context,
-                                            entry = rsEntry,
-                                            source = settings.ruleSetSource,
-                                        )
-                                        if (res.isSuccess) {
-                                            val saved = res.getOrThrow()
-                                            val commitResult = runCatching {
-                                                app.repository.saveCustomRuleSet(saved)
-                                                val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
-                                                    app.coreController.coreState.value == CoreState.STARTING
-                                                if (isRunning) {
-                                                    app.repository.validateCandidateConfig(context, settings).getOrThrow()
-                                                    if (!app.coreController.reloadAndAwaitIfRunning(context)) {
-                                                        error(app.coreController.lastError.value ?: "Rule-set live reload failed")
-                                                    }
-                                                }
-                                                saved
-                                            }
-                                            if (commitResult.isFailure) {
-                                                val primaryErr = commitResult.exceptionOrNull()
-                                                    ?: IllegalStateException("Rule-set commit failed")
-                                                val rbErrs = mutableListOf<String>()
-                                                RuleSetManager.restoreLocalFiles(context, backup).exceptionOrNull()?.let { rbErrs += it.message.orEmpty() }
-                                                if (prevEntry != null) {
-                                                    runCatching { app.repository.saveCustomRuleSet(prevEntry) }.exceptionOrNull()?.let { rbErrs += it.message.orEmpty() }
-                                                } else {
-                                                    runCatching { app.repository.deleteCustomRuleSet(normalizedTag) }.exceptionOrNull()?.let { rbErrs += it.message.orEmpty() }
-                                                }
-                                                app.coreController.reloadIfRunning(context)
-                                                if (rbErrs.isNotEmpty()) {
-                                                    Result.failure(IllegalStateException("${primaryErr.message} (rollback issues: ${rbErrs.joinToString("; ")})", primaryErr))
-                                                } else {
-                                                    Result.failure(primaryErr)
-                                                }
-                                            } else {
-                                                RuleSetManager.cleanupBackup(backup)
-                                                commitResult
-                                            }
-                                        } else {
-                                            RuleSetManager.cleanupBackup(backup)
-                                            res
-                                        }
-                                    }
+                                    app.cloudSync.saveLocalRuleSet(rsEntry, settings.ruleSetSource)
                                 },
                                 onDeleteCustom = { tag ->
-                                    val normalizedTag = RuleSetManager.validateTag(tag) ?: tag.trim().lowercase()
-                                    val referencingRules = app.repository.getAllRules().filter { rule ->
-                                        rule.ruleSets
-                                            .split(',', ';', '\n', '\r')
-                                            .any { it.trim().equals(normalizedTag, ignoreCase = true) }
-                                    }
-                                    if (referencingRules.isNotEmpty()) {
-                                        val names = referencingRules.take(3).joinToString(", ") {
-                                            it.name.ifBlank { "#${it.id}" }
-                                        }
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar("规则集 $normalizedTag 仍被路由规则引用：$names")
-                                        }
-                                    } else {
-                                        val delRes = RuleSetManager.deleteLocalRuleSet(context, normalizedTag)
-                                        if (delRes.isFailure) {
-                                            scope.launch {
-                                                snackbarHostState.showSnackbar(
-                                                    delRes.exceptionOrNull()?.message ?: "Failed to delete rule-set file",
-                                                )
-                                            }
-                                        } else {
-                                            app.repository.deleteCustomRuleSet(normalizedTag)
-                                            app.coreController.reloadIfRunning(context)
-                                        }
+                                    app.cloudSync.deleteLocalRuleSet(tag).onFailure { error ->
+                                        scope.launch { snackbarHostState.showSnackbar(error.message.orEmpty()) }
                                     }
                                 },
                                 onUpdateAll = {
                                     scope.launch {
                                         val loadingJob = launch { snackbarHostState.showSnackbar(strings.updatingRuleSets) }
-                                        val finalRes = run {
-                                            val customList = app.repository.getAllCustomRuleSets()
-                                            val tags = (RuleSetManager.ALL_BUNDLED_TAGS + customList.map { it.tag }).distinct()
-                                            val backups = mutableListOf<RuleSetManager.RuleSetFileBackup>()
-                                            var backupFailure: Throwable? = null
-                                            for (t in tags) {
-                                                val bk = RuleSetManager.backupLocalFiles(context, t)
-                                                if (bk.isFailure) {
-                                                    backupFailure = bk.exceptionOrNull()
-                                                    break
-                                                }
-                                                backups += bk.getOrThrow()
-                                            }
-                                            if (backupFailure != null) {
-                                                backups.forEach { RuleSetManager.cleanupBackup(it) }
-                                                Result.failure(backupFailure)
-                                            } else {
-                                                val failedTags = mutableListOf<String>()
-                                                val res = RuleSetManager.updateAllRuleSets(
-                                                    context = context,
-                                                    source = settings.ruleSetSource,
-                                                    customEntries = customList,
-                                                    onCustomUpdated = { app.repository.saveCustomRuleSet(it) },
-                                                    failedTagsOut = failedTags,
-                                                )
-                                                val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
-                                                    app.coreController.coreState.value == CoreState.STARTING
-                                                val check = if (res.isSuccess && isRunning) {
-                                                    app.repository.validateCandidateConfig(context, settings)
-                                                } else {
-                                                    Result.success("")
-                                                }
-                                                val reloadOk = if (res.isSuccess && check.isSuccess && isRunning) {
-                                                    app.coreController.reloadAndAwaitIfRunning(context)
-                                                } else {
-                                                    true
-                                                }
-                                                if (res.isFailure || check.isFailure || !reloadOk) {
-                                                    val primaryErr = res.exceptionOrNull() ?: check.exceptionOrNull()
-                                                        ?: IllegalStateException(app.coreController.lastError.value ?: "Updated rule-sets failed live reload")
-                                                    val rbErrs = mutableListOf<String>()
-                                                    backups.forEach { bk ->
-                                                        RuleSetManager.restoreLocalFiles(context, bk).exceptionOrNull()?.let { rbErrs += it.message.orEmpty() }
-                                                    }
-                                                    customList.forEach { prev ->
-                                                        runCatching { app.repository.saveCustomRuleSet(prev) }.exceptionOrNull()?.let { rbErrs += it.message.orEmpty() }
-                                                    }
-                                                    if (!reloadOk) {
-                                                        app.coreController.reloadIfRunning(context)
-                                                    }
-                                                    if (rbErrs.isNotEmpty()) {
-                                                        Result.failure(IllegalStateException("${primaryErr.message} (rollback issues: ${rbErrs.joinToString("; ")})", primaryErr))
-                                                    } else {
-                                                        Result.failure(primaryErr)
-                                                    }
-                                                } else {
-                                                    backups.forEach { RuleSetManager.cleanupBackup(it) }
-                                                    Result.success(res.getOrThrow() to failedTags.size)
-                                                }
-                                            }
-                                        }
+                                        val finalRes = app.cloudSync.updateAllLocalRuleSets(settings.ruleSetSource, includeCustom = true)
                                         loadingJob.cancel()
                                         snackbarHostState.currentSnackbarData?.dismiss()
                                         val msg = finalRes.fold(
@@ -2186,10 +1969,12 @@ private fun HacBoxRoot(
                                 policyGroups = policyGroups,
                                 onValidateChain = { editId, editName, cfg ->
                                     val tempId = if (editId > 0L) editId else 999_999_999L
+                                    val scoped = com.hacrubin.hacbox.data.repo.HacBoxRepository.ownedPolicyScopes(groups)
                                     val inputs = allProfiles.filter { it.id != editId }.map { p ->
                                         com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
                                             id = p.id,
                                             groupId = p.groupId,
+                                            ownedPolicyOnly = p.groupId in scoped,
                                             name = p.name,
                                             protocol = p.protocol,
                                             config = app.repository.decodeConfig(p),
@@ -2198,6 +1983,7 @@ private fun HacBoxRoot(
                                     } + com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
                                         id = tempId,
                                         groupId = targetGroupId,
+                                        ownedPolicyOnly = targetGroupId in scoped,
                                         name = editName.ifBlank { "Chain" },
                                         protocol = cfg.protocol.name,
                                         config = cfg,
@@ -2259,10 +2045,12 @@ private fun HacBoxRoot(
                                 policyGroups = policyGroups,
                                 onValidateConfig = { editId, editName, cfg ->
                                     val tempId = if (editId > 0L) editId else 999_999_999L
+                                    val scoped = com.hacrubin.hacbox.data.repo.HacBoxRepository.ownedPolicyScopes(groups)
                                     val inputs = allProfiles.filter { it.id != editId }.map { p ->
                                         com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
                                             id = p.id,
                                             groupId = p.groupId,
+                                            ownedPolicyOnly = p.groupId in scoped,
                                             name = p.name,
                                             protocol = p.protocol,
                                             config = app.repository.decodeConfig(p),
@@ -2271,6 +2059,7 @@ private fun HacBoxRoot(
                                     } + com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
                                         id = tempId,
                                         groupId = targetGroupId,
+                                        ownedPolicyOnly = targetGroupId in scoped,
                                         name = editName.ifBlank { "Preview" },
                                         protocol = cfg.protocol.name,
                                         config = cfg,

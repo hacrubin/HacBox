@@ -42,23 +42,43 @@ class GroupFileActions internal constructor(
     private val open: (Long) -> Unit,
     private val save: (ProxyGroupEntity, Boolean, Boolean) -> Unit,
 ) {
+    internal fun importAction(
+        strings: HacBoxStrings,
+        group: ProxyGroupEntity? = null,
+        importAsNewGroup: Boolean = group == null,
+    ): PrismMenuAction {
+        val importTargetId = if (importAsNewGroup) 0L else (group?.id ?: 0L)
+        return PrismMenuAction(
+            title = if (importAsNewGroup) strings.importLocalFile else strings.importFileToGroup,
+            glyph = HacGlyph.Folder,
+            onClick = { open(importTargetId) },
+        )
+    }
+
+    internal fun exportSubActions(
+        strings: HacBoxStrings,
+        group: ProxyGroupEntity,
+        includePolicies: Boolean = false,
+    ): List<PrismMenuAction> = listOf(
+        PrismMenuAction(strings.exportTxtFile, HacGlyph.Export) { save(group, false, false) },
+        PrismMenuAction(strings.exportYamlFile, HacGlyph.Export) { save(group, true, includePolicies) },
+    )
+
     internal fun menuItems(
         strings: HacBoxStrings,
         group: ProxyGroupEntity? = null,
         includePolicies: Boolean = false,
         importAsNewGroup: Boolean = group == null,
     ): List<PrismMenuAction> = buildList {
-        val importTargetId = if (importAsNewGroup) 0L else (group?.id ?: 0L)
-        add(
-            PrismMenuAction(
-                title = if (importAsNewGroup) strings.importLocalFile else strings.importFileToGroup,
-                glyph = HacGlyph.Folder,
-                onClick = { open(importTargetId) },
-            ),
-        )
+        add(importAction(strings, group, importAsNewGroup))
         if (group != null) {
-            add(PrismMenuAction(strings.exportTxtFile, HacGlyph.Export) { save(group, false, false) })
-            add(PrismMenuAction(strings.exportYamlFile, HacGlyph.Export) { save(group, true, includePolicies) })
+            add(
+                PrismMenuAction(
+                    title = strings.exportMenuTitle,
+                    glyph = HacGlyph.Export,
+                    subActions = exportSubActions(strings, group, includePolicies),
+                ),
+            )
         }
     }
 }

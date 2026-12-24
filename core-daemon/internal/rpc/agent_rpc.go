@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ type agentParams struct {
 	Text       string
 	GroupID    int64
 	Enabled    *bool
+	Position   *int
 	Limit      int
 	Settings   map[string]json.RawMessage
 	DryRun     bool
@@ -168,6 +170,26 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 	switch method {
 	case "agent/mode/get":
 		return map[string]any{"outboundMode": s.store.Settings().OutboundMode}, nil
+	case "agent/ruleset/list":
+		entries := s.rules.PreviewEntries(s.store.CustomRuleSets())
+		out := make([]map[string]any, 0, len(entries))
+		for _, rs := range entries {
+			sourceType := "REMOTE"
+			if engine.IsBundledRuleSetTag(rs.Tag) || strings.EqualFold(rs.SourceType, "BUNDLED") {
+				sourceType = "BUNDLED"
+			} else if strings.EqualFold(rs.SourceType, "CATALOG") {
+				sourceType = "CATALOG"
+			}
+			out = append(out, map[string]any{
+				"tag":           agentmcp.RuleSetLabel(rs.Tag),
+				"sourceType":    sourceType,
+				"format":        rs.Format,
+				"ready":         rs.Ready,
+				"sizeBytes":     rs.FileSizeBytes,
+				"lastUpdatedMs": rs.LastUpdatedMs,
+			})
+		}
+		return out, nil
 	case "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping":
 		return s.agentDiagnostics(method, raw)
 	case "agent/ping":
@@ -304,37 +326,20 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	var backups []engine.RuleSetFileBackup
 	pending, updates := restore.Files, restore.Entries
 	if ruleset {
-		s.rulesMu.Lock()
-		defer s.rulesMu.Unlock()
-		custom := s.store.CustomRuleSets()
+		// P2-01: Fetch remote rule-sets OUTSIDE lockRuleSetWriter() so 90s network I/O
+		// never starves cross-process `.publish.lock` handoffs (3s timeout in NewServer).
+		var customBefore []model.RuleSetEntry
 		var targets []model.RuleSetEntry
-		if method == "agent/rollback/apply" {
-			for _, file := range pending {
-				backups = append(backups, s.rules.BackupLocalFiles(file.Tag))
-			}
-		} else {
-			for _, rs := range s.rules.PreviewEntries(custom) {
+		if method != "agent/rollback/apply" && !dry {
+			customBefore = s.store.CustomRuleSets()
+			for _, rs := range s.rules.PreviewEntries(customBefore) {
 				if method == "agent/ruleset/updateAll" || rs.Tag == p.Tag {
 					targets = append(targets, rs)
-					backups = append(backups, s.rules.BackupLocalFiles(rs.Tag))
 				}
 			}
-		}
-		if len(backups) == 0 {
-			return nil, agent.ErrInvalid
-		}
-		for _, b := range backups {
-			if err := b.Err(); err != nil {
-				return nil, err
+			if len(targets) == 0 {
+				return nil, agent.ErrInvalid
 			}
-			for _, entry := range custom {
-				if entry.Tag == b.Tag {
-					entries = append(entries, entry)
-				}
-			}
-		}
-		// Download the entire batch before taking opMu or changing the live cache.
-		if !dry && len(targets) > 0 {
 			st := s.store.Settings()
 			proxyPort := 0
 			if s.engine.IsRunning() && !strings.EqualFold(st.OutboundMode, "DIRECT") {
@@ -356,6 +361,49 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				pending = append(pending, file)
 				if !engine.IsBundledRuleSetTag(rs.Tag) {
 					updates = append(updates, updated)
+				}
+			}
+		}
+
+		if dry {
+			s.rulesMu.Lock()
+			defer s.rulesMu.Unlock()
+		} else {
+			release, err := s.lockRuleSetWriter()
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+		}
+		custom := s.store.CustomRuleSets()
+		if method == "agent/rollback/apply" {
+			for _, file := range pending {
+				backups = append(backups, s.rules.BackupLocalFiles(file.Tag))
+			}
+		} else if dry {
+			for _, rs := range s.rules.PreviewEntries(custom) {
+				if method == "agent/ruleset/updateAll" || rs.Tag == p.Tag {
+					backups = append(backups, s.rules.BackupLocalFiles(rs.Tag))
+				}
+			}
+		} else {
+			if !reflect.DeepEqual(custom, customBefore) {
+				return nil, errors.New("custom rule-sets were modified concurrently during download; please retry")
+			}
+			for _, rs := range targets {
+				backups = append(backups, s.rules.BackupLocalFiles(rs.Tag))
+			}
+		}
+		if len(backups) == 0 {
+			return nil, agent.ErrInvalid
+		}
+		for _, b := range backups {
+			if err := b.Err(); err != nil {
+				return nil, err
+			}
+			for _, entry := range custom {
+				if entry.Tag == b.Tag {
+					entries = append(entries, entry)
 				}
 			}
 		}

@@ -443,7 +443,7 @@ export async function buildUpdateFeed(
     fetchText,
     repository = DEFAULT_REPOSITORY,
     generatedAt = new Date().toISOString(),
-    desktopTargets = ['win32-x64', 'linux-x64']
+    desktopTargets = ['win32-x64', 'linux-x64', 'linux-arm64']
   }
 ) {
   if (!Array.isArray(releases)) {

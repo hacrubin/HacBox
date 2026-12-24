@@ -214,19 +214,22 @@ type ProxyGroup struct {
 	HostsJson            string    `json:"hostsJson,omitempty"`     // Static DNS hosts imported from FULL_CONFIG subscription
 	FinalOutbound        string    `json:"finalOutbound,omitempty"` // Canonical MATCH or route.final target owned by this group
 	RoutingProfileID     string    `json:"routingProfileId,omitempty"`
+	// Local-only provenance. Cleared at the subscription module boundary.
+	PendingSyncRouting bool `json:"pendingSyncRouting,omitempty"`
 }
 
 type ProxyProfile struct {
-	ID         int64         `json:"id"`
-	GroupID    int64         `json:"groupId"`
-	Name       string        `json:"name"`
-	Protocol   ProxyProtocol `json:"protocol"`
-	Config     ProxyConfig   `json:"config"`
-	LatencyMs  int           `json:"latencyMs"`
-	OrderIndex int           `json:"orderIndex"`
-	CreatedAt  int64         `json:"createdAt"`
-	TxBytes    int64         `json:"txBytes"`
-	RxBytes    int64         `json:"rxBytes"`
+	OwnedPolicyOnly bool          `json:"-"` // Derived at read time from the owning group, never from imported profile JSON.
+	ID              int64         `json:"id"`
+	GroupID         int64         `json:"groupId"`
+	Name            string        `json:"name"`
+	Protocol        ProxyProtocol `json:"protocol"`
+	Config          ProxyConfig   `json:"config"`
+	LatencyMs       int           `json:"latencyMs"`
+	OrderIndex      int           `json:"orderIndex"`
+	CreatedAt       int64         `json:"createdAt"`
+	TxBytes         int64         `json:"txBytes"`
+	RxBytes         int64         `json:"rxBytes"`
 }
 
 type RoutingRule struct {
@@ -378,6 +381,7 @@ type AppSettings struct {
 	RemoteDnsStrategy       string          `json:"remoteDnsStrategy"` // AUTO | PREFER_IPV4 | PREFER_IPV6 | IPV4_ONLY | IPV6_ONLY
 	DirectDns               string          `json:"directDns"`
 	DirectDnsStrategy       string          `json:"directDnsStrategy"`
+	LocalDnsDomainSuffixes  string          `json:"localDnsDomainSuffixes,omitempty"`
 	ServerDomainStrategy    string          `json:"serverDomainStrategy"`
 	EnableDnsRouting        bool            `json:"enableDnsRouting"`
 	EnableFakeDns           bool            `json:"enableFakeDns"`

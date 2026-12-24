@@ -304,6 +304,37 @@ func TestAgentRuleAndAdminRollback(t *testing.T) {
 	if !reflect.DeepEqual(before, s.store.Rules()) {
 		t.Fatal("rule order changed after restore")
 	}
+	// Rule reordering + rollback must preserve original order and reject out-of-range positions.
+	if len(before) >= 2 {
+		movedID := fmt.Sprintf("%d", before[len(before)-1].ID)
+		c.call(t, "agent/routing/ruleMove", map[string]any{"id": movedID, "position": len(before)}, -32602)
+		c.call(t, "agent/routing/ruleMove", map[string]any{"id": movedID, "position": 0}, 0)
+		if after := s.store.Rules(); after[0].ID != before[len(before)-1].ID {
+			t.Fatalf("ruleMove did not move rule %s to index 0", movedID)
+		}
+		c.call(t, "agent/rollback/apply", nil, 0)
+		if !reflect.DeepEqual(before, s.store.Rules()) {
+			t.Fatal("ruleMove rollback failed")
+		}
+	}
+	// Safe Tailscale + ruleSetSource settings patch & rollback without exposing authKey.
+	_, _ = s.store.UpdateSettings(func(st *model.AppSettings) { st.Tailscale.AuthKey = "tskey-fixture-secret" })
+	c.call(t, "agent/settings/update", map[string]any{"settings": map[string]any{
+		"ruleSetSource":                   "GITHUB_FIRST",
+		"tailscaleDetourMode":             "PROXY",
+		"tailscaleAcceptRoutes":           true,
+		"tailscaleExitNodeAllowLanAccess": true,
+	}}, 0)
+	gotSettings := c.call(t, "agent/settings/get", nil, 0)
+	if !bytes.Contains(gotSettings, []byte(`"GITHUB_FIRST"`)) || !bytes.Contains(gotSettings, []byte(`"tailscaleDetourMode":"PROXY"`)) || bytes.Contains(gotSettings, []byte("tskey-fixture-secret")) {
+		t.Fatalf("unexpected settings view: %s", gotSettings)
+	}
+	c.call(t, "agent/settings/update", map[string]any{"settings": map[string]any{"remoteDns": "https://user:pw@resolver.example.test"}}, -32005)
+	c.call(t, "agent/rollback/apply", nil, 0)
+	stAfter := s.store.Settings()
+	if stAfter.RuleSetSource != "JSDELIVR_FIRST" || stAfter.Tailscale.DetourMode != "DIRECT" || stAfter.Tailscale.AcceptRoutes || stAfter.Tailscale.ExitNodeAllowLanAccess || stAfter.Tailscale.AuthKey != "tskey-fixture-secret" {
+		t.Fatalf("tailscale safe settings rollback corrupted state: %+v", stAfter.Tailscale)
+	}
 	c.call(t, "agent/settings/update", map[string]any{"settings": map[string]string{"webdavPassword": "not-allowed"}}, -32003)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"version":2,"rules":[{"domain_suffix":["example.test"]}]}`))
@@ -313,6 +344,10 @@ func TestAgentRuleAndAdminRollback(t *testing.T) {
 	entry := model.RuleSetEntry{URL: server.URL + "/index.json", Tag: tag, SourceType: "REMOTE_URL", Format: "source"}
 	if _, err := s.store.SaveCustomRuleSet(entry); err != nil {
 		t.Fatal(err)
+	}
+	rsList := c.call(t, "agent/ruleset/list", nil, 0)
+	if !bytes.Contains(rsList, []byte(`"geosite-private"`)) || !bytes.Contains(rsList, []byte(`"agent-test"`)) || bytes.Contains(rsList, []byte(server.URL)) {
+		t.Fatalf("unexpected ruleset list or URL leak: %s", rsList)
 	}
 	res := c.call(t, "agent/ruleset/update", map[string]string{"tag": tag}, 0)
 	if !s.rules.BackupLocalFiles(tag).HasJson || bytes.Contains(res, []byte(server.URL)) {
@@ -372,4 +407,28 @@ func TestAgentServiceIsolation(t *testing.T) {
 	active := loginAgent(t, s)
 	s.broadcast("event/stateSync", s.stateSnapshot())
 	active.call(t, "agent/status", nil, 0)
+}
+
+func TestProjectAppSettingsFieldsSupportsTailscaleSubfields(t *testing.T) {
+	base := model.DefaultAppSettings()
+	base.Tailscale.Enabled = true
+	base.Tailscale.Hostname = "desk-node"
+	base.Tailscale.ControlUrl = "https://headscale.example"
+	base.Tailscale.AuthKey = "tskey-auth-fixture-1234"
+	base.Tailscale.ExitNode = "peer-1"
+
+	incoming := model.DefaultAppSettings()
+	incoming.Tailscale.AuthKey = ""
+	incoming.Tailscale.Hostname = "should-not-overwrite"
+
+	projected := projectAppSettingsFields(base, incoming, []string{"tailscale.authKey"})
+	if projected.Tailscale.AuthKey != "" {
+		t.Fatalf("expected tailscale.authKey cleared, got %q", projected.Tailscale.AuthKey)
+	}
+	if projected.Tailscale.Hostname != "desk-node" ||
+		projected.Tailscale.ControlUrl != "https://headscale.example" ||
+		projected.Tailscale.ExitNode != "peer-1" ||
+		!projected.Tailscale.Enabled {
+		t.Fatalf("unrelated tailscale fields were clobbered: %+v", projected.Tailscale)
+	}
 }

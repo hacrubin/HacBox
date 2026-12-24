@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hacbox_platform::{DesktopTarget, classify_desktop_asset_key, is_prerelease_tag};
+use hacbox_platform::{
+    DesktopTarget, classify_desktop_asset_key, compare_semver, is_prerelease_tag,
+};
 use serde::Deserialize;
 
 use crate::models::{
-    DesktopReleaseInfo, GITHUB_RELEASES_URL, ReleaseAssetInfo, STATIC_FEED_SCHEMA_VERSION,
+    DesktopReleaseInfo, GITHUB_RELEASES_API_URL, GITHUB_RELEASES_URL, ReleaseAssetInfo,
+    STATIC_FEED_SCHEMA_VERSION,
 };
 use crate::network::{
     CancelToken, NetworkTimings, UpdateNetError, UpdateTransport, fetch_update_metadata,
@@ -365,7 +368,13 @@ pub fn fetch_from_github_api_with_preference(
         decode_github_releases,
     )?;
 
-    let published: Vec<&RawGitHubRelease> = raw_list
+    let allow_loopback = if api_url != GITHUB_RELEASES_API_URL {
+        Some(api_url)
+    } else {
+        None
+    };
+
+    let mut published: Vec<&RawGitHubRelease> = raw_list
         .iter()
         .filter(|r| {
             !r.draft.unwrap_or(false)
@@ -373,26 +382,41 @@ pub fn fetch_from_github_api_with_preference(
                 && !is_prerelease_tag(r.tag_name.as_deref().unwrap_or(""))
         })
         .collect();
+    published.sort_by(|a, b| {
+        let ta = a.tag_name.as_deref().unwrap_or("");
+        let tb = b.tag_name.as_deref().unwrap_or("");
+        compare_semver(tb, ta).then_with(|| {
+            b.published_at
+                .as_deref()
+                .unwrap_or("")
+                .cmp(a.published_at.as_deref().unwrap_or(""))
+        })
+    });
 
     let prefix = target.asset_prefix();
-    let chosen =
-        published
-            .iter()
-            .copied()
-            .find(|r| {
+    let chosen = published
+        .iter()
+        .copied()
+        .find(|r| {
+            r.assets.as_deref().unwrap_or(&[]).iter().any(|a| {
+                classify_desktop_asset_key(a.name.as_deref().unwrap_or(""))
+                    .is_some_and(|k| k.starts_with(prefix))
+                    && a.browser_download_url
+                        .as_deref()
+                        .is_some_and(|u| is_trusted_release_download_url(u, allow_loopback))
+            })
+        })
+        .or_else(|| {
+            published.iter().copied().find(|r| {
                 r.assets.as_deref().unwrap_or(&[]).iter().any(|a| {
-                    classify_desktop_asset_key(a.name.as_deref().unwrap_or(""))
-                        .is_some_and(|k| k.starts_with(prefix))
+                    classify_desktop_asset_key(a.name.as_deref().unwrap_or("")).is_some()
+                        && a.browser_download_url
+                            .as_deref()
+                            .is_some_and(|u| is_trusted_release_download_url(u, allow_loopback))
                 })
             })
-            .or_else(|| {
-                published.iter().copied().find(|r| {
-                    r.assets.as_deref().unwrap_or(&[]).iter().any(|a| {
-                        classify_desktop_asset_key(a.name.as_deref().unwrap_or("")).is_some()
-                    })
-                })
-            })
-            .or_else(|| published.first().copied());
+        })
+        .or_else(|| published.first().copied());
 
     let Some(chosen) = chosen else {
         return Ok(None);
@@ -421,7 +445,10 @@ pub fn fetch_from_github_api_with_preference(
             continue;
         };
         let download_url = a.browser_download_url.as_deref().unwrap_or("").to_string();
-        if download_url.is_empty() || classified.contains_key(key) {
+        if download_url.is_empty()
+            || !is_trusted_release_download_url(&download_url, allow_loopback)
+            || classified.contains_key(key)
+        {
             continue;
         }
         let asset_id = match &a.id {
@@ -468,9 +495,9 @@ pub fn fetch_from_github_api_with_preference(
         let url = ma
             .browser_download_url
             .as_deref()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && is_trusted_release_download_url(s, allow_loopback))
             .ok_or_else(|| {
-                UpdateNetError::Transport("desktop-release-meta.json 缺少下载地址".into())
+                UpdateNetError::Transport("desktop-release-meta.json 下载地址不受信任或缺失".into())
             })?;
         let meta = fetch_update_metadata(
             transport,
@@ -535,9 +562,11 @@ pub fn fetch_from_github_api_with_preference(
             let url = sa
                 .browser_download_url
                 .as_deref()
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && is_trusted_release_download_url(s, allow_loopback))
                 .ok_or_else(|| {
-                    UpdateNetError::Transport("SHA256SUMS-desktop.txt 缺少下载地址".into())
+                    UpdateNetError::Transport(
+                        "SHA256SUMS-desktop.txt 下载地址不受信任或缺失".into(),
+                    )
                 })?;
             let target_name = ua.name.clone();
             let sums = fetch_update_metadata(
@@ -613,7 +642,7 @@ pub fn fetch_from_github_api_with_preference(
         html_url: chosen
             .html_url
             .clone()
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_trusted_release_html_url(s))
             .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string()),
         update_asset,
         installer_asset,

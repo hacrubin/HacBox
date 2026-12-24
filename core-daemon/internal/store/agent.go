@@ -7,10 +7,19 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
 
+// AgentTailscaleSafe captures only the non-secret Tailscale network preferences
+// editable via MCP, never authKey, controlUrl, enabled, or exitNode.
+type AgentTailscaleSafe struct {
+	DetourMode             string `json:"detourMode"`
+	AcceptRoutes           bool   `json:"acceptRoutes"`
+	ExitNodeAllowLanAccess bool   `json:"exitNodeAllowLanAccess"`
+}
+
 // Only subscription changes require local copies of node credentials.
 // Ordinary control snapshots contain a settings projection, rules and selections.
 type AgentBackup struct {
 	Settings      map[string]json.RawMessage `json:"settings"`
+	TailscaleSafe *AgentTailscaleSafe        `json:"tailscaleSafe,omitempty"`
 	Rules         []model.RoutingRule        `json:"rules"`
 	NextRuleID    int64                      `json:"nextRuleId"`
 	Selected      map[int64]string           `json:"selected"`
@@ -24,7 +33,16 @@ func (s *Store) AgentBackup(include func(string) bool, subscriptions bool) (Agen
 	if subscriptions {
 		d = clonePersistedData(d)
 	}
-	b := AgentBackup{Rules: append([]model.RoutingRule(nil), d.Rules...), NextRuleID: d.NextRuleID, Selected: map[int64]string{}}
+	b := AgentBackup{
+		Rules:      append([]model.RoutingRule(nil), d.Rules...),
+		NextRuleID: d.NextRuleID,
+		Selected:   map[int64]string{},
+		TailscaleSafe: &AgentTailscaleSafe{
+			DetourMode:             d.Settings.Tailscale.DetourMode,
+			AcceptRoutes:           d.Settings.Tailscale.AcceptRoutes,
+			ExitNodeAllowLanAccess: d.Settings.Tailscale.ExitNodeAllowLanAccess,
+		},
+	}
 	for _, g := range d.PolicyGroups {
 		b.Selected[g.ID] = g.Selected
 	}
@@ -68,6 +86,11 @@ func (s *Store) RestoreAgentBackup(b AgentBackup, include func(string) bool) err
 	st.PerAppProxyEntries = nil
 	if err = json.Unmarshal(raw, &st); err != nil {
 		return err
+	}
+	if b.TailscaleSafe != nil {
+		st.Tailscale.DetourMode = b.TailscaleSafe.DetourMode
+		st.Tailscale.AcceptRoutes = b.TailscaleSafe.AcceptRoutes
+		st.Tailscale.ExitNodeAllowLanAccess = b.TailscaleSafe.ExitNodeAllowLanAccess
 	}
 	// Normalization can disable an existing controller on a port conflict.
 	// A rollback has no permission to change that device-local setting.

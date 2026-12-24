@@ -119,22 +119,32 @@ func TailscalePing(ctx context.Context, b *box.Box, peer string) (any, error) {
 	return nil, ErrInvalid
 }
 
+type certFlight struct {
+	done chan struct{}
+	cert *tls.Certificate
+	err  error
+}
+
 // certProvider calls LocalBackend.GetCertPEMWithValidity directly instead of
 // /localapi/v0/cert/ (which is excluded on Android by Tailscale's !android
 // build tag) and caches the parsed certificate in memory to avoid repeating
-// PEM parsing or ACME calls on every TLS handshake.
+// PEM parsing or ACME calls on every TLS handshake. In-flight ACME fetches
+// are single-flighted on parent so one caller timeout never aborts issuance.
 type certProvider struct {
-	domain  string
-	fetch   func(context.Context, string) (*ipnlocal.TLSCertKeyPair, error)
-	logf    func(int, string)
-	fetchMu sync.Mutex
-	mu      sync.Mutex
-	cert    *tls.Certificate
-	expiry  time.Time
+	parent     context.Context
+	domain     string
+	fetch      func(context.Context, string) (*ipnlocal.TLSCertKeyPair, error)
+	logf       func(int, string)
+	mu         sync.Mutex
+	cert       *tls.Certificate
+	expiry     time.Time
+	retryAfter time.Time
+	flight     *certFlight
 }
 
-func newCertProvider(srv *tsnet.Server, domain string, logf func(int, string)) *certProvider {
+func newCertProvider(parent context.Context, srv *tsnet.Server, domain string, logf func(int, string)) *certProvider {
 	return &certProvider{
+		parent: parent,
 		domain: domain,
 		fetch: func(ctx context.Context, d string) (*ipnlocal.TLSCertKeyPair, error) {
 			lb := srv.ExportLocalBackend()
@@ -147,29 +157,12 @@ func newCertProvider(srv *tsnet.Server, domain string, logf func(int, string)) *
 	}
 }
 
-func (p *certProvider) cached(now time.Time) *tls.Certificate {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cert != nil && now.Add(24*time.Hour).Before(p.expiry) {
-		return p.cert
+func (p *certProvider) fetchOnce() (*tls.Certificate, time.Time, error) {
+	base := p.parent
+	if base == nil {
+		base = context.Background()
 	}
-	return nil
-}
-
-func (p *certProvider) get(ctx context.Context) (*tls.Certificate, error) {
-	now := time.Now()
-	if cert := p.cached(now); cert != nil {
-		return cert, nil
-	}
-	p.fetchMu.Lock()
-	defer p.fetchMu.Unlock()
-	if cert := p.cached(time.Now()); cert != nil {
-		return cert, nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	fetchCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	fetchCtx, cancel := context.WithTimeout(base, 45*time.Second)
 	defer cancel()
 	pair, err := p.fetch(fetchCtx, p.domain)
 	if err != nil || pair == nil || len(pair.CertPEM) == 0 || len(pair.KeyPEM) == 0 {
@@ -177,16 +170,16 @@ func (p *certProvider) get(ctx context.Context) (*tls.Certificate, error) {
 			p.logf(3, fmt.Sprintf("[agentmcp] TLS cert fetch failed: %s", sanitizeLogReason(err)))
 		}
 		if err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
-		return nil, unavailable
+		return nil, time.Time{}, unavailable
 	}
 	cert, err := tls.X509KeyPair(pair.CertPEM, pair.KeyPEM)
 	if err != nil {
 		if p.logf != nil {
 			p.logf(3, "[agentmcp] TLS cert keypair parse failed")
 		}
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	expiry := time.Now().Add(time.Hour)
 	if len(cert.Certificate) > 0 {
@@ -195,14 +188,65 @@ func (p *certProvider) get(ctx context.Context) (*tls.Certificate, error) {
 			expiry = leaf.NotAfter
 		}
 	}
-	p.mu.Lock()
-	p.cert = &cert
-	p.expiry = expiry
-	p.mu.Unlock()
 	if p.logf != nil {
 		p.logf(4, fmt.Sprintf("[agentmcp] TLS cert ready (cached=%v)", pair.Cached))
 	}
-	return &cert, nil
+	return &cert, expiry, nil
+}
+
+func (p *certProvider) startFlightLocked() *certFlight {
+	if p.flight != nil {
+		return p.flight
+	}
+	f := &certFlight{done: make(chan struct{})}
+	p.flight = f
+	go func() {
+		cert, expiry, err := p.fetchOnce()
+		p.mu.Lock()
+		if err == nil && cert != nil {
+			p.cert = cert
+			p.expiry = expiry
+			p.retryAfter = time.Time{}
+		} else if p.cert != nil {
+			// Back off background renewal retries while an existing valid cert can still serve handshakes.
+			p.retryAfter = time.Now().Add(5 * time.Minute)
+		}
+		f.cert, f.err = cert, err
+		if p.flight == f {
+			p.flight = nil
+		}
+		p.mu.Unlock()
+		close(f.done)
+	}()
+	return f
+}
+
+func (p *certProvider) get(ctx context.Context) (*tls.Certificate, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now()
+	p.mu.Lock()
+	if p.cert != nil && now.Before(p.expiry) {
+		cert := p.cert
+		if !now.Add(24*time.Hour).Before(p.expiry) && p.flight == nil && !now.Before(p.retryAfter) {
+			_ = p.startFlightLocked()
+		}
+		p.mu.Unlock()
+		return cert, nil
+	}
+	if ctx.Err() != nil {
+		p.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	f := p.startFlightLocked()
+	p.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.cert, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (p *certProvider) warm(ctx context.Context) {
@@ -296,7 +340,7 @@ func (m *Manager) watch(parent context.Context, b *box.Box, cfg Config) func() {
 		providerMu.Lock()
 		defer providerMu.Unlock()
 		if sharedProvider == nil || sharedProvider.domain != domain {
-			sharedProvider = newCertProvider(srv, domain, m.emitLog)
+			sharedProvider = newCertProvider(ctx, srv, domain, m.emitLog)
 			go sharedProvider.warm(ctx)
 		}
 		return sharedProvider

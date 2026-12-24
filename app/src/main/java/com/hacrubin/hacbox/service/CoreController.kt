@@ -1358,16 +1358,7 @@ class CoreController(
 
             val config = repository.decodeConfig(profile)
             val testJson = if (config.protocol == ProxyProtocol.CHAIN || config.detourRef.isNotBlank()) {
-                val allProfiles = repository.getAllProfiles().map { p ->
-                    com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
-                        id = p.id,
-                        groupId = p.groupId,
-                        name = p.name,
-                        protocol = p.protocol,
-                        config = repository.decodeConfig(p),
-                        orderIndex = p.orderIndex,
-                    )
-                }
+                val allProfiles = repository.topologyProfiles()
                 val (policyGroups, _) = repository.effectivePolicyGroupsForSub(profile.groupId)
                 val allPolicyGroups = repository.allEffectivePolicyGroups()
                 val compiledRes = CoreBridge.compileUrlTestTopology(
@@ -1484,16 +1475,7 @@ class CoreController(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
         val settings = repository.settings.current()
-        val allProfiles = repository.getAllProfiles().map { p ->
-            com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
-                id = p.id,
-                groupId = p.groupId,
-                name = p.name,
-                protocol = p.protocol,
-                config = repository.decodeConfig(p),
-                orderIndex = p.orderIndex,
-            )
-        }
+        val allProfiles = repository.topologyProfiles()
         val activeProfile = repository.getProfile(settings.selectedProfileId) ?: repository.getAllProfiles().firstOrNull()
         val activeGroupId = activeProfile?.groupId?.takeIf { it > 0L } ?: settings.selectedGroupId
         val editOrigin = dto.originGroupId.coerceAtLeast(0L)
@@ -1855,16 +1837,7 @@ class CoreController(
         val (effectiveGroups, _) = repository.effectivePolicyGroupsForSub(targetGroupId)
         if (effectiveGroups.isEmpty()) return@withContext Result.success(Unit)
         val groupsWithOverrides = CoreBridge.applyPolicyGroupOverrides(effectiveGroups, candidateSettings.overrideJson)
-        val allProfiles = repository.getAllProfiles().map { p ->
-            com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
-                id = p.id,
-                groupId = p.groupId,
-                name = p.name,
-                protocol = p.protocol,
-                config = repository.decodeConfig(p),
-                orderIndex = p.orderIndex,
-            )
-        }
+        val allProfiles = repository.topologyProfiles()
         val compiledRes = CoreBridge.compileTopology(
             com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
                 activeProfileId = activeProfileId,
@@ -1908,16 +1881,7 @@ class CoreController(
         val (effectiveGroups, isSubOwned) = repository.effectivePolicyGroupsForSub(targetGroupId)
         if (effectiveGroups.isEmpty()) return@withContext Result.success(null)
         val groupsWithOverrides = CoreBridge.applyPolicyGroupOverrides(effectiveGroups, candidateSettings.overrideJson)
-        val allProfiles = repository.getAllProfiles().map { p ->
-            com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
-                id = p.id,
-                groupId = p.groupId,
-                name = p.name,
-                protocol = p.protocol,
-                config = repository.decodeConfig(p),
-                orderIndex = p.orderIndex,
-            )
-        }
+        val allProfiles = repository.topologyProfiles()
         val compiledRes = CoreBridge.compileTopology(
             com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
                 activeProfileId = target.id,

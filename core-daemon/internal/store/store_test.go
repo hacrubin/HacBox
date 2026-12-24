@@ -530,24 +530,25 @@ func TestFinalOutboundWaitsForOwnedPolicySync(t *testing.T) {
 	const groupID = 5
 	group := model.ProxyGroup{ID: groupID, Name: "Plan", Type: model.GroupSubscription, ImportMode: "FULL_CONFIG", FinalOutbound: target}
 	foreign := model.PolicyGroup{ID: 1, Tag: "shared"}
-	if err := s.ReplaceSyncedState(state, []model.ProxyGroup{group}, nil, nil, []model.PolicyGroup{foreign}, nil, nil); err != nil {
+	rule := model.RoutingRule{ID: 1, Name: "Owned", Enabled: true, Domains: "example.test", OriginGroupId: groupID, Outbound: target}
+	if err := s.ReplaceSyncedState(state, []model.ProxyGroup{group}, nil, []model.RoutingRule{rule}, []model.PolicyGroup{foreign}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	s, err = Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, final := s.EffectiveRoutingForGroup(groupID, true, ""); final != "block" {
+	if rules, final := s.EffectiveRoutingForGroup(groupID, true, ""); final != "block" || len(rules) != 1 || rules[0].Outbound != "block" {
 		t.Fatal("missing subscription policy resolved to an unrelated global policy")
 	}
 	if g, _ := s.GetGroup(groupID); g.FinalOutbound != target {
 		t.Fatal("partial sync destroyed a pending final route")
 	}
 	owned := model.PolicyGroup{ID: 2, Tag: "shared", OriginGroupId: groupID}
-	if err := s.ReplaceSyncedState(state, s.Groups(), nil, nil, []model.PolicyGroup{owned}, nil, nil); err != nil {
+	if err := s.ReplaceSyncedState(state, s.Groups(), nil, s.Rules(), []model.PolicyGroup{owned}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, final := s.EffectiveRoutingForGroup(groupID, true, ""); final != target {
+	if rules, final := s.EffectiveRoutingForGroup(groupID, true, ""); final != target || len(rules) != 1 || rules[0].Outbound != target {
 		t.Fatal("owned policy sync did not restore the subscription route")
 	}
 	if err := s.DeletePolicyGroup(owned.ID); err != nil {

@@ -15,6 +15,7 @@ import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.GroupType
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.repo.RuleSetManager
+import com.hacrubin.hacbox.data.repo.belongsToPolicyScope
 import com.hacrubin.hacbox.data.repo.validateCandidateConfig
 import com.hacrubin.hacbox.libcore.AgentHostBridge
 import com.hacrubin.hacbox.libcore.Libcore
@@ -159,13 +160,14 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                     settings.copy(activeRoutingProfileId = views.profile(p.profile).id), setOf("profile"),
                 )
                 "agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle" -> changeRules()
+                "agent/routing/ruleMove" -> moveRule()
                 "agent/nodes/select" -> selectNode()
                 "agent/nodes/test" -> testNode()
                 "agent/policy/test", "agent/policy/select" -> policy()
                 "agent/tailscale/exitNodeSet" -> exitNode()
-                "agent/ruleset/update", "agent/ruleset/updateAll" -> updateRulesets()
+                "agent/ruleset/update", "agent/ruleset/updateAll" -> app.cloudSync.withRuleSetMutation(preview = p.dryRun) { updateRulesets() }
                 "agent/subscription/refresh", "agent/subscription/refreshAll" -> refresh()
-                "agent/rollback/apply" -> restore()
+                "agent/rollback/apply" -> app.cloudSync.withRuleSetMutation(preview = p.dryRun) { restore() }
                 else -> error("unsupported method")
             }
             return buildJsonObject {
@@ -197,7 +199,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                                 require(groups.any { it.tag == rule.outbound.substringAfter(':') })
                             }
                             if (rule.ruleSets.isNotBlank()) {
-                                require(RuleSetManager.resolveRuleSetPaths(app, listOf(rule.ruleSets)).containsKey(rule.ruleSets))
+                                require(RuleSetManager.resolveRuleSetPathsReadOnly(app, listOf(rule.ruleSets), repo.getAllCustomRuleSets()).containsKey(rule.ruleSets))
                             }
                             repo.saveRule(rule)
                         }
@@ -215,6 +217,35 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 }
             } catch (_: PreviewComplete) {
                 // Rolling the Room transaction back also restores generated row IDs.
+            }
+            reload = true
+        }
+
+        private suspend fun moveRule() {
+            val targetPos = requireNotNull(p.position)
+            require(targetPos >= 0)
+            try {
+                db.withTransaction {
+                    val (origin, profile) = views.ruleScope(settings)
+                    val scoped = db.routingRuleDao().getByOriginGroup(origin)
+                        .filter { it.belongsToPolicyScope(origin, profile) }
+                        .sortedWith(compareBy({ it.orderIndex }, { it.id }))
+                    val currentIdx = scoped.indexOfFirst { it.id.toString() == p.id }
+                    require(currentIdx >= 0 && targetPos < scoped.size)
+                    val beforeOrders = scoped.map { AgentRuleOrder(it.id, it.orderIndex) }
+                    val reordered = scoped.toMutableList()
+                    val moved = reordered.removeAt(currentIdx)
+                    reordered.add(targetPos, moved)
+                    reordered.forEachIndexed { idx, rule ->
+                        db.routingRuleDao().updateOrder(rule.id, idx)
+                    }
+                    repo.validateCandidateConfig(app, settings).checkedAgentConfig()
+                    check(repo.settings.current() == settings)
+                    if (p.dryRun) throw PreviewComplete()
+                    backup(AgentSnapshot(ruleOrders = beforeOrders))
+                }
+            } catch (_: PreviewComplete) {
+                // Rolling the Room transaction back restores original orderIndex values.
             }
             reload = true
         }
@@ -285,21 +316,12 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             val before = AgentSnapshot(tags = tags, entries = tags.mapNotNull(entries::get), adminOnly = true)
             backup(before)
             if (p.dryRun) return
-            try {
-                val updated = tags.map { tag ->
-                    authorize()
-                    val entry = entries[tag] ?: CustomRuleSetEntity(tag = tag, sourceType = "CATALOG")
-                    RuleSetManager.downloadCustomRuleSet(app, entry, settings.ruleSetSource, ::authorize).getOrThrow()
-                }
-                db.withTransaction {
-                    updated.filter { it.tag in entries }.forEach { repo.saveCustomRuleSet(it) }
-                    repo.validateCandidateConfig(app, settings).checkedAgentConfig()
-                    authorize()
-                }
-            } catch (failure: Exception) {
-                audit.restoreFiles(snapshotId, before, RuleSetManager.rulesetDir(app))
-                throw failure
-            }
+            app.cloudSync.refreshLocalRuleSets(
+                tags.map { entries[it] ?: CustomRuleSetEntity(tag = it, sourceType = "CATALOG") },
+                settings.ruleSetSource,
+                awaitReload = false, // Deferred until the MCP response is sent.
+                authorize = ::authorize,
+            )
             reload = true
         }
 
@@ -342,6 +364,13 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                     settings.agentBackup(saved.settings.keys),
                     ruleId = saved.ruleId,
                     rules = saved.rules?.let { repo.getAllRules().filter { saved.ruleId == null || it.id == saved.ruleId } },
+                    ruleOrders = saved.ruleOrders?.let { savedOrders ->
+                        val byId = repo.getAllRules().associateBy { it.id }
+                        savedOrders.map { entry ->
+                            val current = requireNotNull(byId[entry.id])
+                            AgentRuleOrder(current.id, current.orderIndex)
+                        }
+                    },
                     selection = saved.selection?.let { selection(it.tag, it.origin).also { row -> require(row.id == it.id) } },
                     policies = saved.policies?.let { repo.getAllPolicyGroups() },
                     groups = saved.groups?.let { repo.getAllGroups() },
@@ -362,46 +391,59 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 if (!p.dryRun) controller.setTailscaleExitNode(stableId, exit, ::authorize).getOrThrow()
                 return
             }
-            try {
-                if (saved.tags.isNotEmpty() && !p.dryRun) audit.restoreFiles(id, saved, RuleSetManager.rulesetDir(app))
-                repo.restoreAgentConfiguration(saved.nodes) {
-                    saved.groups?.let { groups ->
-                        db.groupDao().deleteAll()
-                        groups.forEach { db.groupDao().insert(it) }
-                        db.profileDao().insertAll(requireNotNull(saved.nodes))
-                    }
-                    saved.policies?.let {
-                        db.policyGroupDao().deleteAll()
-                        db.policyGroupDao().insertAll(it)
-                    }
-                    saved.selection?.let {
-                        val current = selection(it.tag, it.origin)
-                        require(current.id == it.id)
-                        db.policyGroupDao().updateSelectedForOrigin(it.tag, it.selected, it.origin)
-                    }
-                    saved.rules?.let { rules ->
-                        if (saved.ruleId == null) db.routingRuleDao().deleteAll()
-                        else before.rules.orEmpty().forEach { repo.deleteRule(it) }
-                        rules.forEach { repo.saveRule(it) }
-                    }
+            if (saved.tags.isNotEmpty() && !p.dryRun) {
+                // Rule-set snapshots are independent from settings/subscription snapshots.
+                require(saved.entries.all { it.tag in saved.tags && !RuleSetManager.isBundledTag(it.tag) })
+                app.cloudSync.publishLocalRuleSets(saved.tags.toSet(), awaitReload = false, authorize = ::authorize) { dir ->
+                    audit.restoreFiles(id, saved, dir)
+                    saved.tags.filterNot(RuleSetManager::isBundledTag).forEach { repo.deleteCustomRuleSet(it) }
                     saved.entries.forEach { repo.saveCustomRuleSet(it) }
-                    if ("selection" in saved.settings && next.selectedProfileId > 0) {
-                        requireNotNull(repo.getProfile(next.selectedProfileId))
-                    }
-                    repo.validateCandidateConfig(app, next).checkedAgentConfig()
-                    if (p.dryRun) throw PreviewComplete()
-                    authorize()
-                    if (next != settings) repo.settings.update {
-                        check(it == settings)
+                }
+                reload = true
+                return
+            }
+            try {
+                repo.settings.withWriteLock { live, publish ->
+                    check(live == settings) { "Settings changed during rollback" }
+                    repo.restoreAgentConfiguration(saved.nodes) {
+                        saved.groups?.let { groups ->
+                            db.groupDao().deleteAll()
+                            groups.forEach { db.groupDao().insert(it) }
+                            db.profileDao().insertAll(requireNotNull(saved.nodes))
+                        }
+                        saved.policies?.let {
+                            db.policyGroupDao().deleteAll()
+                            db.policyGroupDao().insertAll(it)
+                        }
+                        saved.selection?.let {
+                            val current = selection(it.tag, it.origin)
+                            require(current.id == it.id)
+                            db.policyGroupDao().updateSelectedForOrigin(it.tag, it.selected, it.origin)
+                        }
+                        saved.rules?.let { rules ->
+                            if (saved.ruleId == null) db.routingRuleDao().deleteAll()
+                            else before.rules.orEmpty().forEach { repo.deleteRule(it) }
+                            rules.forEach { repo.saveRule(it) }
+                        }
+                        saved.ruleOrders?.let { orders ->
+                            val existing = repo.getAllRules().mapTo(HashSet()) { it.id }
+                            orders.forEach { entry ->
+                                require(entry.id in existing)
+                                db.routingRuleDao().updateOrder(entry.id, entry.orderIndex)
+                            }
+                        }
+                        saved.entries.forEach { repo.saveCustomRuleSet(it) }
+                        if ("selection" in saved.settings && next.selectedProfileId > 0) {
+                            requireNotNull(repo.getProfile(next.selectedProfileId))
+                        }
+                        repo.validateCandidateConfig(app, next).checkedAgentConfig()
+                        if (p.dryRun) throw PreviewComplete()
                         authorize()
-                        next
+                        if (next != settings) publish(next)
                     }
                 }
             } catch (_: PreviewComplete) {
                 // Do not commit a preview.
-            } catch (failure: Exception) {
-                if (saved.tags.isNotEmpty() && !p.dryRun) audit.restoreFiles(snapshotId, before, RuleSetManager.rulesetDir(app))
-                throw failure
             }
             reload = true
         }

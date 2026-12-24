@@ -44,6 +44,13 @@ object CoreBridge {
         val tempDir: String,
     )
 
+    private data class DefaultInterfaceSnapshot(
+        val name: String,
+        val index: Int,
+        val mtu: Int,
+        val prefixesCsv: String,
+    )
+
     private const val MAX_PRE_INIT_LOGS = 64
 
     private val setupLock = Any()
@@ -55,6 +62,9 @@ object CoreBridge {
 
     @Volatile
     private var configuredPaths: CorePaths? = null
+
+    @Volatile
+    private var pendingDefaultInterface: DefaultInterfaceSnapshot? = null
 
     @Volatile
     private var libcoreInitialized = false
@@ -189,6 +199,16 @@ object CoreBridge {
                 appendNative = { level, message -> Libcore.appendLog(level, message) },
                 clearNative = { Libcore.clearLogs() },
                 onPublished = {
+                    pendingDefaultInterface?.let { snap ->
+                        runCatching {
+                            Libcore.setDefaultInterfaceDetails(
+                                snap.name,
+                                snap.index,
+                                snap.mtu,
+                                snap.prefixesCsv,
+                            )
+                        }
+                    }
                     if (desiredLogStreamEnabled) {
                         runCatching { Libcore.setLogStreamEnabled(true) }
                     }
@@ -284,9 +304,15 @@ object CoreBridge {
         runCatching { Libcore.networkWake() }
     }
 
-    fun setDefaultInterface(name: String, index: Int) {
+    fun setDefaultInterface(
+        name: String,
+        index: Int,
+        mtu: Int = 0,
+        prefixesCsv: String = "",
+    ) {
+        pendingDefaultInterface = DefaultInterfaceSnapshot(name, index, mtu, prefixesCsv)
         if (!libcoreInitialized) return
-        runCatching { Libcore.setDefaultInterface(name, index) }
+        runCatching { Libcore.setDefaultInterfaceDetails(name, index, mtu, prefixesCsv) }
     }
 
     fun setPhysicalDnsServers(handle: Long, serversCsv: String) {

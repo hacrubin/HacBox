@@ -126,7 +126,7 @@ internal data class StaticUpdateFeedDto(
 /**
  * Open-source in-app updater backed by the static GitHub Pages update feed
  * with automatic fallback to public GitHub Releases REST API:
- * - Prefers `hacrubin.github.io/hacbox/updates/latest.json` (single CDN request, no API rate limit)
+ * - Prefers `hacrubin.github.io/HacBox/updates/latest.json` (single CDN request, no API rate limit)
  * - Falls back to GitHub Releases REST API (`hacrubin/HacBox`) if the static feed is unavailable or invalid
  * - Selects the matching APK asset for the current device ABI
  * - Verifies SHA-256 checksums via feed manifest, GitHub asset digest, `release-meta.json`, or `SHA256SUMS.txt`
@@ -136,7 +136,7 @@ object UpdateManager {
     const val GITHUB_OWNER = "hacrubin"
     const val GITHUB_REPO = "HacBox"
     const val GITHUB_RELEASES_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
-    const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=8"
+    const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=20"
     const val STATIC_UPDATE_FEED_URL = "https://$GITHUB_OWNER.github.io/$GITHUB_REPO/updates/latest.json"
 
     private const val STATIC_FEED_SCHEMA_VERSION = 1
@@ -413,11 +413,15 @@ object UpdateManager {
             }) { "GitHub Releases 资源信息不完整" }
             parsed
         }
-        val chosenRelease = selectAndroidRelease(releases.filterNot { it.draft })
+        val allowLoopback = apiUrl.takeIf { it != GITHUB_RELEASES_API_URL }
+        val chosenRelease = selectAndroidRelease(releases.filterNot { it.draft }, allowLoopback)
             ?: return AppUpdateResult(checkedAt = Instant.now().toString())
 
         val supportedAbis = runCatching { Build.SUPPORTED_ABIS.toList() }.getOrDefault(emptyList())
-        val apkDto = selectBestApkAsset(chosenRelease.assets, supportedAbis)
+        val trustedAssets = chosenRelease.assets.filter {
+            isTrustedDownloadUrl(it.browserDownloadUrl, allowLoopback)
+        }
+        val apkDto = selectBestApkAsset(trustedAssets, supportedAbis)
         val metaAsset = chosenRelease.assets.firstOrNull {
             it.name.equals("release-meta.json", ignoreCase = true)
         }
@@ -432,7 +436,7 @@ object UpdateManager {
         // transport and decoding before we replace the previously checked release.
         val digest = extractSha256FromDigest(apkDto?.digest.orEmpty())
         val metaDto = metaAsset?.let { asset ->
-            fetchMetadata(asset, proxyPort) { text ->
+            fetchMetadata(asset, proxyPort, allowLoopback) { text ->
                 val meta = json.decodeFromString<ReleaseMetaAssetDto>(text)
                 check(meta.versionCode > 0 && meta.version.isNotBlank()) { "更新版本信息不完整" }
                 val matches = meta.apkName.isBlank() || meta.apkName.equals(apkDto?.name, ignoreCase = true)
@@ -445,7 +449,7 @@ object UpdateManager {
         }
         var resolvedSha = digest.ifBlank { metaDto?.sha256.orEmpty() }
         if (resolvedSha.isBlank() && apkDto != null && shaAsset != null) {
-            resolvedSha = fetchMetadata(shaAsset, proxyPort) { text ->
+            resolvedSha = fetchMetadata(shaAsset, proxyPort, allowLoopback) { text ->
                 parseSha256ForAsset(text, apkDto.name).also {
                     check(it.isNotEmpty()) { "未找到对应安装包的 SHA-256" }
                 }
@@ -468,6 +472,7 @@ object UpdateManager {
             )
         }
 
+        val safeHtmlUrl = chosenRelease.htmlUrl.trim().takeIf { isTrustedHtmlUrl(it) } ?: GITHUB_RELEASES_URL
         return AppUpdateResult(
             checkedAt = Instant.now().toString(),
             app = AppReleaseInfo(
@@ -478,7 +483,7 @@ object UpdateManager {
                 publishedAt = chosenRelease.publishedAt,
                 prerelease = chosenRelease.prerelease,
                 releaseNotes = chosenRelease.body,
-                htmlUrl = chosenRelease.htmlUrl.ifBlank { GITHUB_RELEASES_URL },
+                htmlUrl = safeHtmlUrl,
                 apk = apkInfo,
             ),
         )
@@ -487,9 +492,13 @@ object UpdateManager {
     private suspend fun <T : Any> fetchMetadata(
         asset: GitHubAssetDto,
         proxyPort: Int?,
+        allowLoopbackOriginUrl: String? = null,
         decode: (String) -> T,
     ): T {
         check(asset.browserDownloadUrl.isNotBlank()) { "${asset.name} 缺少下载地址" }
+        check(isTrustedDownloadUrl(asset.browserDownloadUrl, allowLoopbackOriginUrl)) {
+            "${asset.name} 下载地址不受信任"
+        }
         val request = Request.Builder()
             .url(asset.browserDownloadUrl)
             .header("User-Agent", "HacBox-Updater")
@@ -504,14 +513,25 @@ object UpdateManager {
         }
     }
 
-    internal fun selectAndroidRelease(releases: List<GitHubReleaseDto>): GitHubReleaseDto? {
+    internal fun selectAndroidRelease(
+        releases: List<GitHubReleaseDto>,
+        allowLoopbackOriginUrl: String? = null,
+    ): GitHubReleaseDto? {
         val withApk = releases.filter { r ->
             !r.draft &&
                 !r.prerelease &&
                 !isPrereleaseTag(r.tagName) &&
-                r.assets.any { it.name.endsWith(".apk", ignoreCase = true) && it.browserDownloadUrl.isNotBlank() }
+                r.assets.any {
+                    it.name.endsWith(".apk", ignoreCase = true) &&
+                        isTrustedDownloadUrl(it.browserDownloadUrl, allowLoopbackOriginUrl)
+                }
         }
-        return withApk.firstOrNull()
+        return withApk.sortedWith(
+            Comparator { a, b ->
+                val verCmp = compareSemVer(b.tagName, a.tagName)
+                if (verCmp != 0) verCmp else b.publishedAt.compareTo(a.publishedAt)
+            },
+        ).firstOrNull()
     }
 
     internal fun selectBestApkAsset(

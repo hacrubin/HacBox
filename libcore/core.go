@@ -488,7 +488,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	}
 	globalLogHub.SetMaxLevel(maxLogLevel)
 
-	bridge := newPlatformBridge(activePlatform, tunFd)
+	bridge := newPrimaryPlatformBridge(activePlatform, tunFd)
 	ctx = service.ContextWith[adapter.PlatformInterface](ctx, bridge)
 
 	if err := external.Apply(&opts); err != nil {
@@ -516,6 +516,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 		lf.AttachPlatformWriter(globalLogHub)
 	}
 	if err := coreruntime.AttachClashModeIfNeeded(ctx, opts, lf); err != nil {
+		clearActiveInterfaceFinder(instance.Network())
 		_ = instance.Close()
 		cancel()
 		return E.Cause(err, "attach clash mode manager")
@@ -526,6 +527,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	instance.Router().AppendTracker(tracker)
 
 	if err := instance.Start(); err != nil {
+		clearActiveInterfaceFinder(instance.Network())
 		_ = instance.Close()
 		cancel()
 		return E.Cause(err, "start sing-box instance")
@@ -569,6 +571,7 @@ func stopLocked(resetDirectIPv6 bool) error {
 		mainDirectIPv6Pool.CloseAll()
 	}
 	if mainBox != nil {
+		clearActiveInterfaceFinder(mainBox.Network())
 		if err := mainBox.Close(); err != nil {
 			firstErr = err
 		}
@@ -688,6 +691,14 @@ func NetworkWake() {
 // Socket routing continues to rely exclusively on VpnService.protect() via AutoDetectInterfaceControl.
 func SetDefaultInterface(name string, index int32) {
 	setAndroidDefaultInterface(name, index)
+}
+
+// SetDefaultInterfaceDetails records Android's active underlying physical interface together
+// with MTU and comma-separated CIDR prefixes so sing-box's InterfaceFinder and embedded
+// endpoints (e.g. Tailscale netmon) observe an active IPv4/IPv6 interface on Android 11+
+// where netlink interface enumeration is blocked by SELinux.
+func SetDefaultInterfaceDetails(name string, index int32, mtu int32, prefixesCsv string) {
+	setAndroidDefaultInterfaceDetails(name, index, mtu, prefixesCsv)
 }
 
 // TrimMemory closes idle pooled connections and asks the Go runtime and Android bionic

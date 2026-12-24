@@ -545,5 +545,10 @@ pub fn view_tools_workspace(
         el().size(0.0, 0.0)
     };
 
-    prism_split_workspace(stage_width, master, detail)
+    col()
+        .key("page-tools-workspace")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(prism_split_workspace(stage_width, master, detail))
 }

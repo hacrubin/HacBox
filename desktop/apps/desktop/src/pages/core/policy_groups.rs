@@ -950,7 +950,7 @@ pub fn view_policy_groups(
         s.locale,
         &state.settings.language,
     );
-    memo("policy-groups-virtual-body", version, || {
+    let body = memo("policy-groups-virtual-body", version, || {
         let projection = state
             .policy_projection
             .resolve(state, scope, projection_version);
@@ -1006,7 +1006,14 @@ pub fn view_policy_groups(
             )
             .virtual_rows_version(keys_version);
         prism_sticky_page_for(None, None, "policy-groups-scroll", grid, is_gpu)
-    })
+    });
+
+    col()
+        .key("page-policy-groups")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(body)
 }
 
 #[cfg(test)]

@@ -32,6 +32,7 @@ func NewHTTPClient(proxyDialer N.Dialer, timeout time.Duration) *http.Client {
 	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
+		DisableCompression:    true,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          4,
 		IdleConnTimeout:       30 * time.Second,
@@ -128,6 +129,7 @@ func BuildPayload(
 			RemoteDnsStrategy:      settings.RemoteDnsStrategy,
 			DirectDns:              settings.DirectDns,
 			DirectDnsStrategy:      settings.DirectDnsStrategy,
+			LocalDnsDomainSuffixes: strings.TrimSpace(settings.LocalDnsDomainSuffixes),
 			ServerDomainStrategy:   settings.ServerDomainStrategy,
 			EnableDnsRouting:       settings.EnableDnsRouting,
 			EnableFakeDns:          settings.EnableFakeDns,
@@ -186,6 +188,9 @@ func MergePayloadIntoSettings(local model.AppSettings, payload *SyncPayload) mod
 	}
 	if s.DirectDnsStrategy != "" {
 		merged.DirectDnsStrategy = s.DirectDnsStrategy
+	}
+	if strings.TrimSpace(s.LocalDnsDomainSuffixes) != "" {
+		merged.LocalDnsDomainSuffixes = strings.TrimSpace(s.LocalDnsDomainSuffixes)
 	}
 	if s.ServerDomainStrategy != "" {
 		merged.ServerDomainStrategy = s.ServerDomainStrategy
@@ -314,14 +319,17 @@ func MergePayloadIntoSettings(local model.AppSettings, payload *SyncPayload) mod
 	return merged
 }
 
-// DownloadRaw fetches the raw envelope bytes from WebDAV.
-func DownloadRaw(
+// DownloadRawWithMeta fetches the raw envelope bytes and ETag header from WebDAV (P1-12).
+func DownloadRawWithMeta(
 	ctx context.Context,
 	settings *model.AppSettings,
 	proxyDialer N.Dialer,
-) ([]byte, error) {
+) ([]byte, string, error) {
+	return downloadRaw(ctx, settings, proxyDialer, true)
+}
+func downloadRaw(ctx context.Context, settings *model.AppSettings, proxyDialer N.Dialer, forUpdate bool) ([]byte, string, error) {
 	if strings.TrimSpace(settings.WebdavUrl) == "" {
-		return nil, fmt.Errorf("configure a WebDAV server first")
+		return nil, "", fmt.Errorf("configure a WebDAV server first")
 	}
 	cfg := WebDAVConfig{
 		BaseURL:  settings.WebdavUrl,
@@ -330,21 +338,33 @@ func DownloadRaw(
 		FileName: settings.SyncFileName,
 	}
 	directClient := NewHTTPClient(nil, 20*time.Second)
-	raw, err := WebDAVDownload(ctx, directClient, cfg)
-	if err != nil && !errors.Is(err, ErrRemoteNotFound) && !errors.Is(err, ErrAuthFailed) && proxyDialer != nil {
+	raw, etag, err := downloadWebDAV(ctx, directClient, cfg, forUpdate)
+	if err != nil && !errors.Is(err, ErrRemoteNotFound) && !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrRemoteConflict) && proxyDialer != nil {
 		proxyClient := NewHTTPClient(proxyDialer, 25*time.Second)
-		if raw2, err2 := WebDAVDownload(ctx, proxyClient, cfg); err2 == nil || errors.Is(err2, ErrRemoteNotFound) {
-			return raw2, err2
+		if raw2, etag2, err2 := downloadWebDAV(ctx, proxyClient, cfg, forUpdate); err2 == nil || errors.Is(err2, ErrRemoteNotFound) || errors.Is(err2, ErrRemoteConflict) || errors.Is(err2, ErrAuthFailed) {
+			return raw2, etag2, err2
 		}
 	}
+	return raw, etag, err
+}
+
+// DownloadRaw fetches the raw envelope bytes from WebDAV.
+func DownloadRaw(
+	ctx context.Context,
+	settings *model.AppSettings,
+	proxyDialer N.Dialer,
+) ([]byte, error) {
+	raw, _, err := downloadRaw(ctx, settings, proxyDialer, false)
 	return raw, err
 }
 
-func UploadRaw(
+func UploadRawConditional(
 	ctx context.Context,
 	settings *model.AppSettings,
 	proxyDialer N.Dialer,
 	data []byte,
+	expectedETag string,
+	createOnly bool,
 ) error {
 	if strings.TrimSpace(settings.WebdavUrl) == "" {
 		return fmt.Errorf("configure a WebDAV server first")
@@ -356,14 +376,23 @@ func UploadRaw(
 		FileName: settings.SyncFileName,
 	}
 	directClient := NewHTTPClient(nil, 25*time.Second)
-	err := WebDAVUpload(ctx, directClient, cfg, data)
-	if err != nil && !errors.Is(err, ErrAuthFailed) && proxyDialer != nil {
+	err := WebDAVUploadConditional(ctx, directClient, cfg, data, expectedETag, createOnly)
+	if err != nil && !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrRemoteConflict) && proxyDialer != nil {
 		proxyClient := NewHTTPClient(proxyDialer, 25*time.Second)
-		if err2 := WebDAVUpload(ctx, proxyClient, cfg, data); err2 == nil {
-			return nil
+		if err2 := WebDAVUploadConditional(ctx, proxyClient, cfg, data, expectedETag, createOnly); err2 == nil || errors.Is(err2, ErrRemoteConflict) || errors.Is(err2, ErrAuthFailed) {
+			return err2
 		}
 	}
 	return err
+}
+
+func UploadRaw(
+	ctx context.Context,
+	settings *model.AppSettings,
+	proxyDialer N.Dialer,
+	data []byte,
+) error {
+	return UploadRawConditional(ctx, settings, proxyDialer, data, "", false)
 }
 
 func TestProvider(

@@ -637,6 +637,7 @@ pub struct UiStrings {
     pub cloud_sync_last_sync: &'static str,
     pub cloud_sync_status_ok: &'static str,
     pub cloud_sync_status_failed: &'static str,
+    pub cloud_sync_partial_rulesets_failed: &'static str,
 
     // External Controller & Browser Sing-Box Dashboard
     pub controller_address: &'static str,
@@ -1229,7 +1230,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     nav_logs: "内核日志",
     nav_singbox_dashboard: "sing-box 仪表板",
     nav_tailscale: "Tailscale",
-    nav_cloud_sync: "云端同步",
+    nav_cloud_sync: "云同步",
     nav_updates: "检查更新",
     nav_settings: "设置",
     off_label: "已关闭",
@@ -1499,7 +1500,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     tailscale_ping_btn: "Ping 探测",
     tailscale_sign_out_btn: "退出登录",
 
-    cloud_sync_title: "云端同步",
+    cloud_sync_title: "云同步",
     cloud_sync_provider: "同步方式",
     cloud_sync_webdav: "WebDAV",
     cloud_sync_gist: "GitHub Gist",
@@ -1553,7 +1554,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     start_minimized_label: "启动时最小化到托盘",
     controller_title: "外部控制面板 (Clash API)",
     agent_title: "AI Agent 接入",
-    mcp_title: "HTTP / 远程 MCP",
+    mcp_title: "MCP 服务",
     mcp_local: "本机 HTTP",
     mcp_tailnet: "私有 HTTPS",
     mcp_funnel: "公网 Funnel",
@@ -1721,6 +1722,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     cloud_sync_last_sync: "上次同步",
     cloud_sync_status_ok: "同步成功",
     cloud_sync_status_failed: "同步失败",
+    cloud_sync_partial_rulesets_failed: "配置已恢复，但部分规则集下载失败",
 
     controller_address: "监听地址",
     controller_host: "主机",
@@ -2340,7 +2342,7 @@ pub const ZH_TW: UiStrings = UiStrings {
     start_minimized_label: "啟動時縮小至系統匣",
     controller_title: "外部控制面板 (Clash API)",
     agent_title: "AI Agent 接入",
-    mcp_title: "HTTP / 遠端 MCP",
+    mcp_title: "MCP 服務",
     mcp_local: "本機 HTTP",
     mcp_tailnet: "私人 HTTPS",
     mcp_funnel: "公網 Funnel",
@@ -2508,6 +2510,7 @@ pub const ZH_TW: UiStrings = UiStrings {
     cloud_sync_last_sync: "上次同步",
     cloud_sync_status_ok: "同步成功",
     cloud_sync_status_failed: "同步失敗",
+    cloud_sync_partial_rulesets_failed: "設定已恢復，但部分規則集下載失敗",
 
     controller_address: "監聽位址",
     controller_host: "主機",
@@ -3120,7 +3123,7 @@ pub const EN: UiStrings = UiStrings {
     start_minimized_label: "Start Minimized to Tray",
     controller_title: "External Controller (Clash API)",
     agent_title: "AI Agent Access",
-    mcp_title: "HTTP / Remote MCP",
+    mcp_title: "MCP Service",
     mcp_local: "Local HTTP",
     mcp_tailnet: "Tailnet HTTPS",
     mcp_funnel: "Public Funnel",
@@ -3288,6 +3291,7 @@ pub const EN: UiStrings = UiStrings {
     cloud_sync_last_sync: "Last Synced",
     cloud_sync_status_ok: "Sync complete",
     cloud_sync_status_failed: "Sync failed",
+    cloud_sync_partial_rulesets_failed: "Restored with failed rule-set download(s)",
 
     controller_address: "Listen Address",
     controller_host: "Host",

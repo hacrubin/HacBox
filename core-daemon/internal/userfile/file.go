@@ -2,8 +2,11 @@
 package userfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -18,14 +21,36 @@ func Replace(path string, data []byte) error {
 	if _, err = f.Write(data); err == nil {
 		err = ChownNewFile(f, dir)
 	}
+	if err == nil {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(f.Name(), path)
+		err = PublishTemp(f.Name(), path)
 	}
 	if err != nil {
 		_ = os.Remove(f.Name())
+	}
+	return err
+}
+
+// PublishTemp atomically replaces the destination with a completed sibling file.
+// A short-lived Windows reader can deny delete sharing even after the writer
+// closed its own handle. Retry only the rename, never unlink the destination.
+func PublishTemp(tmp, path string) error {
+	err := os.Rename(tmp, path)
+	if runtime.GOOS != "windows" {
+		return err
+	}
+	const sharingViolation = syscall.Errno(32)
+	for delay := 5 * time.Millisecond; delay <= 80*time.Millisecond; delay *= 2 {
+		if !errors.Is(err, os.ErrPermission) && !errors.Is(err, sharingViolation) {
+			break
+		}
+		time.Sleep(delay)
+		err = os.Rename(tmp, path)
 	}
 	return err
 }

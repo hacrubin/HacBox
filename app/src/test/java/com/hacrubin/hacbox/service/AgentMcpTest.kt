@@ -3,8 +3,10 @@ package com.hacrubin.hacbox.service
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
+import com.hacrubin.hacbox.data.model.Ipv6Mode
 import com.hacrubin.hacbox.data.model.NativeApiSettings
 import com.hacrubin.hacbox.data.model.RemoteMcpSettings
+import com.hacrubin.hacbox.data.model.RuleSetSource
 import com.hacrubin.hacbox.data.model.TailscaleConfig
 import com.hacrubin.hacbox.data.sync.CloudSyncMapper
 import com.hacrubin.hacbox.ui.screens.agentClientValue
@@ -209,15 +211,15 @@ class AgentMcpTest {
         assertFalse(view.toString().contains("hidden"))
     }
 
-    @Test fun onlySafeDnsResolversAreReadableAndRemainReadOnly() {
+    @Test fun onlySafeDnsResolversAreReadableAndWritable() {
         for (value in listOf(
             "local", "192.0.2.1", "2001:db8::1", "https://resolver.example.test/dns-query",
             "tls://[2001:db8::1]:853", "quic://resolver.example.test", "udp://192.0.2.1:53",
-            "tcp://resolver.example.test", "dhcp://auto", "h3://resolver.example.test/dns-query",
+            "tcp://resolver.example.test", "h3://resolver.example.test/dns-query",
             "https://example.test/",
         )) assertEquals(value, agentDns(value))
         for (value in listOf(
-            "http://resolver.example.test", "tls://user@resolver.example.test", "udp://example.test:0",
+            "dhcp://auto", "http://resolver.example.test", "tls://user@resolver.example.test", "udp://example.test:0",
             "https://example.test:65536", "https://example.test:", "https://example.test/dns-query?key=x",
             "https://example.test/path", "https://example.test#fragment", "https://example.test/%64ns-query",
             "https://hb_mcp_hidden.example.test", "tls://[fe80::1%25hidden]", "tcp://example.test/dns-query",
@@ -228,9 +230,19 @@ class AgentMcpTest {
         assertEquals("tls://example.test", view.getValue("remoteDns").jsonPrimitive.content)
         assertEquals("[redacted]", view.getValue("directDns").jsonPrimitive.content)
         assertFalse(view.toString().contains("hidden"))
-        for (key in listOf("remoteDns", "directDns")) {
-            assertTrue(runCatching { settings.patchAgentSettings(buildJsonObject { put(key, "local") }) }.isFailure)
-            assertTrue(settings.agentBackup(setOf(key)).isEmpty())
+        // Safe DNS URLs can be written and rolled back (including restoring a user's pre-existing custom URL).
+        val patch = buildJsonObject {
+            put("remoteDns", "https://8.8.8.8/dns-query")
+            put("directDns", "https://223.5.5.5/dns-query")
+        }
+        val updated = settings.patchAgentSettings(patch)
+        assertEquals("https://8.8.8.8/dns-query", updated.remoteDns)
+        assertEquals("https://223.5.5.5/dns-query", updated.directDns)
+        assertEquals(settings, updated.restoreAgentBackup(settings.agentBackup(patch.keys)))
+        // Unsafe or empty DNS URLs remain strictly rejected.
+        for (bad in listOf("", "   ", "https://user:pw@resolver.example.test", "https://example.test/secret", "http://1.1.1.1")) {
+            assertTrue(runCatching { settings.patchAgentSettings(buildJsonObject { put("remoteDns", bad) }) }.isFailure)
+            assertTrue(runCatching { settings.patchAgentSettings(buildJsonObject { put("directDns", bad) }) }.isFailure)
         }
     }
 
@@ -364,5 +376,111 @@ class AgentMcpTest {
         assertEquals(setOf(p.app), active.perAppPackages)
         assertEquals(example, active.restoreAgentBackup(example.agentBackup(setOf("apps"))))
         assertTrue(runCatching { example.agentApps(p.copy(app = "bad package")) }.isFailure)
+    }
+
+    @Test fun extendedNetworkTunAndTailscaleSettingsPatchAndRollback() {
+        val patch = buildJsonObject {
+            put("allowLan", true)
+            put("appendHttpProxy", true)
+            put("tunIpv6Enabled", false)
+            put("allowBypassVpn", true)
+            put("bypassLanCidrs", "10.0.0.0/8, 192.168.0.0/16, fe80::/10")
+            put("tunInet4Address", "172.20.0.1/30")
+            put("tunInet6Address", "fd00:1234::1/126")
+            put("localDnsDomainSuffixes", ".campus.example.edu, CORP.LOCAL, campus.example.edu")
+            put("ruleSetSource", "GITHUB_FIRST")
+            put("tailscaleDetourMode", "PROXY")
+            put("tailscaleAcceptRoutes", true)
+            put("tailscaleExitNodeAllowLanAccess", true)
+        }
+        val next = example.patchAgentSettings(patch)
+        assertTrue(next.allowLan)
+        assertTrue(next.appendHttpProxy)
+        assertFalse(next.tunIpv6Enabled)
+        assertTrue(next.allowBypassVpn)
+        assertEquals("10.0.0.0/8, 192.168.0.0/16, fe80::/10", next.bypassLanCidrs)
+        assertEquals("172.20.0.1/30", next.tunInet4Address)
+        assertEquals("fd00:1234::1/126", next.tunInet6Address)
+        assertEquals("campus.example.edu, corp.local", next.localDnsDomainSuffixes)
+        assertEquals(RuleSetSource.GITHUB_FIRST, next.ruleSetSource)
+        assertEquals("PROXY", next.tailscale.detourMode)
+        assertTrue(next.tailscale.acceptRoutes)
+        assertTrue(next.tailscale.exitNodeAllowLanAccess)
+        // Sensitive Tailscale fields must stay untouched and absent from MCP view.
+        assertEquals("sample-auth", next.tailscale.authKey)
+        assertFalse(next.agentSettingsView().toString().contains("sample-auth"))
+        assertFalse(next.agentSettingsView().containsKey("tailscaleAuthKey"))
+        assertFalse(next.agentSettingsView().containsKey("tailscaleEnabled"))
+        // Rollback must restore every changed field, including safe Tailscale fields.
+        assertEquals(example, next.restoreAgentBackup(example.agentBackup(patch.keys)))
+        // Clearing list fields to empty string works cleanly.
+        val cleared = next.patchAgentSettings(buildJsonObject {
+            put("localDnsDomainSuffixes", "")
+            put("bypassLanCidrs", "")
+        })
+        assertEquals("", cleared.localDnsDomainSuffixes)
+        assertEquals("", cleared.bypassLanCidrs)
+        // Invalid values are strictly rejected.
+        for (bad in listOf(
+            buildJsonObject { put("localDnsDomainSuffixes", "https://evil.invalid/a") },
+            buildJsonObject { put("localDnsDomainSuffixes", "bad domain") },
+            buildJsonObject { put("bypassLanCidrs", "999.999.999.999/99") },
+            buildJsonObject { put("tunInet4Address", "127.0.0.1/30") },
+            buildJsonObject { put("tunInet6Address", "::1/126") },
+            buildJsonObject { put("tailscaleDetourMode", "INVALID") },
+            buildJsonObject { put("ruleSetSource", "UNKNOWN") },
+            buildJsonObject { put("tunIpv6Enabled", false); put("ipv6Mode", "ONLY") },
+        )) {
+            assertTrue(runCatching { example.patchAgentSettings(bad) }.isFailure)
+        }
+        // Enabling IPv6-only while TUN IPv6 is disabled (or disabling TUN IPv6 while IPv6-only) must fail closed.
+        val ipv6Only = example.patchAgentSettings(buildJsonObject { put("tunIpv6Enabled", true); put("ipv6Mode", "ONLY") })
+        assertEquals(Ipv6Mode.ONLY, ipv6Only.ipv6Mode)
+        val disableTunOnOnly = runCatching {
+            ipv6Only.patchAgentSettings(buildJsonObject { put("tunIpv6Enabled", false) })
+        }.exceptionOrNull() as Exception
+        assertEquals("invalid_parameters", Json.parseToJsonElement(agentErrorJson(disableTunOnOnly)).jsonObject.getValue("_agentError").jsonPrimitive.content)
+        val enableOnlyOnDisabledTun = runCatching {
+            example.copy(tunIpv6Enabled = false).patchAgentSettings(buildJsonObject { put("ipv6Mode", "ONLY") })
+        }.exceptionOrNull() as Exception
+        assertEquals("invalid_parameters", Json.parseToJsonElement(agentErrorJson(enableOnlyOnDisabledTun)).jsonObject.getValue("_agentError").jsonPrimitive.content)
+    }
+
+    @Test fun invalidCidrRuleReturnsInvalidParametersWithoutDnsLookup() {
+        val base = AgentParams(scope = "control", matchType = "cidr", outbound = "direct")
+        for (valid in listOf("0.0.0.0/0", "10.0.0.0/8", "192.0.2.1/32", "::/0", "2001:db8::/32", "::ffff:192.0.2.1/128")) {
+            assertEquals(valid, base.copy(value = valid).rule(0, "default", 0).ipCidrs)
+        }
+        for (bad in listOf(
+            "999.999.999.999/99", "10.0.0.1/33", "10.0.0.1/-1", "10.0.0.1/+8",
+            "2001:db8:::1/64", "2001:db8::1/129", "example.invalid/24", "10.0.0.1", "fe80::1%eth0/64",
+        )) {
+            val ex = runCatching { base.copy(value = bad).rule(0, "default", 0) }.exceptionOrNull() as Exception
+            val wire = Json.parseToJsonElement(agentErrorJson(ex)).jsonObject
+            assertEquals("invalid_parameters", wire.getValue("_agentError").jsonPrimitive.content)
+        }
+    }
+
+    @Test fun ruleOrderSnapshotRoundTripsWithoutAdminScope() {
+        val store = AgentAuditStore(temp.root)
+        val snap = AgentSnapshot(ruleOrders = listOf(AgentRuleOrder(1L, 0), AgentRuleOrder(2L, 1)))
+        val id = store.save("agent/routing/ruleMove", "control", snap)
+        assertEquals(snap, store.load(id, "control"))
+    }
+
+    @Test fun ruleSetSnapshotPreservesAndRestoresSourceStamp() {
+        val store = AgentAuditStore(temp.root)
+        val ruleDir = File(temp.root, "rulesets").apply { mkdirs() }
+        val jsonFile = File(ruleDir, "custom-a.json").apply { writeText("""{"version":2,"rules":[]}""") }
+        val srcFile = File(ruleDir, "custom-a.src").apply { writeText("REMOTE_URL\nsource\nhttps://example.test/a.json") }
+        val snap = AgentSnapshot(tags = listOf("custom-a"), adminOnly = true)
+        val id = store.save("agent/ruleset/update", "admin", snap, ruleDir)
+
+        jsonFile.writeText("""{"version":2,"rules":[{"domain":["changed.test"]}]}""")
+        srcFile.writeText("REMOTE_URL\nsource\nhttps://example.test/b.json")
+
+        store.restoreFiles(id, snap, ruleDir)
+        assertEquals("""{"version":2,"rules":[]}""", jsonFile.readText())
+        assertEquals("REMOTE_URL\nsource\nhttps://example.test/a.json", srcFile.readText())
     }
 }

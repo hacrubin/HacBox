@@ -14,6 +14,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -143,6 +145,7 @@ private data class DomainTrafficAgg(
     val totalBytes: Long get() = proxyTotal + directTotal
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TrafficStatsScreen(
     coreController: CoreController,
@@ -422,60 +425,71 @@ fun TrafficStatsScreen(
                 item(key = "overview_chart") {
                     val activeBucket = selectedBarIdx?.let { buckets.getOrNull(it) }
                     FlCard(modifier = Modifier.fillMaxWidth()) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Top,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Column {
-                                Text(
-                                    text = FormatUtils.formatBytes(periodTotal),
-                                    style = MonoMetricStyle.copy(fontSize = 28.sp, fontWeight = FontWeight.Bold),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    if (includeProxy) {
-                                        SplitDotLegend(
-                                            dotColor = primary,
-                                            label = strings.outboundProxyLabel,
-                                            value = FormatUtils.formatBytes(proxyTotal),
-                                        )
-                                    }
-                                    if (includeDirect) {
-                                        SplitDotLegend(
-                                            dotColor = directAccent,
-                                            label = strings.outboundDirectLabel,
-                                            value = FormatUtils.formatBytes(directTotal),
-                                        )
-                                    }
-                                }
-                            }
+                            Text(
+                                text = FormatUtils.formatBytes(periodTotal),
+                                style = MonoMetricStyle.copy(fontSize = 28.sp, fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .padding(end = if (activeBucket != null) 10.dp else 0.dp),
+                            )
                             if (activeBucket != null) {
                                 Surface(
                                     shape = CircleShape,
                                     color = surfaces.block,
+                                    modifier = Modifier.align(Alignment.CenterVertically),
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
                                             text = activeBucket.key,
-                                            style = MonoMetricStyle.copy(fontSize = 11.sp),
+                                            style = MonoMetricStyle.copy(fontSize = 11.5.sp),
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false,
                                         )
                                         Text(
                                             text = FormatUtils.formatBytes(activeBucket.totalBytes),
-                                            style = MonoMetricStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                                            style = MonoMetricStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                                             color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            softWrap = false,
                                         )
                                     }
                                 }
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (includeProxy) {
+                                SplitDotLegend(
+                                    dotColor = primary,
+                                    label = strings.outboundProxyLabel,
+                                    value = FormatUtils.formatBytes(proxyTotal),
+                                )
+                            }
+                            if (includeDirect) {
+                                SplitDotLegend(
+                                    dotColor = directAccent,
+                                    label = strings.outboundDirectLabel,
+                                    value = FormatUtils.formatBytes(directTotal),
+                                )
                             }
                         }
 
@@ -953,11 +967,15 @@ private fun SplitDotLegend(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
         )
         Text(
             text = value,
             style = MonoMetricStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
             color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }

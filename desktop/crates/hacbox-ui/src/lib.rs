@@ -957,8 +957,8 @@ mod tests {
     fn exhaustive_svg_catalogs_rasterize_cleanly() {
         use rune::{SvgRasterOptions, svg_rgba_with_options};
 
-        // 1. All 67 HacGlyph variants (idle + filled) have valid viewBox & SVG body.
-        assert_eq!(HacGlyph::ALL.len(), 67);
+        // 1. All 68 HacGlyph variants (idle + filled) have valid viewBox & SVG body.
+        assert_eq!(HacGlyph::ALL.len(), 68);
         for glyph in HacGlyph::ALL {
             for filled in [false, true] {
                 let icon = glyph.icon(filled);

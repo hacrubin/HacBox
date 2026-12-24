@@ -181,12 +181,20 @@ func (m *Manager) serve(ctx context.Context, ln net.Listener, kind string, verif
 	if m.logf.Load() != nil {
 		errLogger = log.New(&redactedLogWriter{kind: kind, emit: m.emitLog}, "", 0)
 	}
+	readHeaderTimeout := 15 * time.Second
+	readTimeout := 30 * time.Second
+	if kind == "tailnet" || kind == "funnel" {
+		// net/http computes tlsHandshakeTimeout from min(ReadHeaderTimeout, ReadTimeout, WriteTimeout);
+		// keep TLS handshake headroom above the 45s cold ACME issuance budget.
+		readHeaderTimeout = 50 * time.Second
+		readTimeout = 60 * time.Second
+	}
 	srv := &http.Server{
 		Handler:           ep,
 		ErrorLog:          errLogger,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ReadHeaderTimeout: 15 * time.Second,
-		ReadTimeout:       30 * time.Second,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
 		WriteTimeout:      2 * time.Minute,
 		IdleTimeout:       45 * time.Second,
 		MaxHeaderBytes:    16 << 10,

@@ -244,6 +244,37 @@ impl WindowsNativeUpdateApplier {
             }
         }
 
+        // Preflight tar archive entries against Zip-Slip/absolute paths before extracting.
+        let mut list_cmd = Command::new("tar.exe");
+        list_cmd.arg("-tf").arg(pkg_path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            list_cmd.creation_flags(0x0800_0000);
+        }
+        let list_out = list_cmd.output()?;
+        if !list_out.status.success() {
+            let _ = std::fs::remove_dir_all(stage_dir);
+            return Err(PlatformError::Other(format!(
+                "tar.exe 校验更新包条目失败: {}",
+                String::from_utf8_lossy(&list_out.stderr).trim()
+            )));
+        }
+        for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+            let entry = line.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let norm = entry.replace('\\', "/");
+            let has_drive = norm.as_bytes().get(1) == Some(&b':');
+            if norm.starts_with('/') || has_drive || norm.split('/').any(|seg| seg == "..") {
+                let _ = std::fs::remove_dir_all(stage_dir);
+                return Err(PlatformError::Other(format!(
+                    "拒绝包含非法路径的更新包条目: {entry}"
+                )));
+            }
+        }
+
         let mut tar = Command::new("tar.exe");
         tar.arg("-xf").arg(pkg_path).arg("-C").arg(stage_dir);
         #[cfg(windows)]

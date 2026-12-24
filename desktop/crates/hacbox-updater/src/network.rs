@@ -130,6 +130,9 @@ impl CancelToken {
 pub struct HttpResponseStream {
     pub status: u16,
     pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
     pub reader: Box<dyn Read + Send>,
 }
 
@@ -179,19 +182,34 @@ impl UpdateTransport for UreqTransport {
                 let content_length = resp
                     .header("content-length")
                     .and_then(|v| v.trim().parse::<u64>().ok());
+                let content_range = resp.header("content-range").map(str::to_string);
+                let etag = resp.header("etag").map(str::to_string);
+                let last_modified = resp.header("last-modified").map(str::to_string);
                 Ok(HttpResponseStream {
                     status,
                     content_length,
+                    content_range,
+                    etag,
+                    last_modified,
                     reader: resp.into_reader(),
                 })
             }
-            Err(ureq::Error::Status(code, resp)) => Ok(HttpResponseStream {
-                status: code,
-                content_length: resp
+            Err(ureq::Error::Status(code, resp)) => {
+                let content_length = resp
                     .header("content-length")
-                    .and_then(|v| v.trim().parse::<u64>().ok()),
-                reader: resp.into_reader(),
-            }),
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                let content_range = resp.header("content-range").map(str::to_string);
+                let etag = resp.header("etag").map(str::to_string);
+                let last_modified = resp.header("last-modified").map(str::to_string);
+                Ok(HttpResponseStream {
+                    status: code,
+                    content_length,
+                    content_range,
+                    etag,
+                    last_modified,
+                    reader: resp.into_reader(),
+                })
+            }
             Err(ureq::Error::Transport(t)) => {
                 if cancel.is_cancelled() {
                     return Err(UpdateNetError::Cancelled(cancel.reason()));

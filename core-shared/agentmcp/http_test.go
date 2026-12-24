@@ -209,7 +209,7 @@ func TestCatalogAndRedaction(t *testing.T) {
 			for _, key := range strings.Fields(a.required) {
 				args[key] = "x"
 				switch key {
-				case "groupId":
+				case "groupId", "position":
 					args[key] = 1
 				case "enabled":
 					args[key] = true

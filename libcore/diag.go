@@ -7,14 +7,25 @@ import (
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-shared/agentmcp"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/log"
 )
 
-func lookupRemoteDNS(domain string) (any, error) {
+func lookupRemoteDNS(domain, server string) (any, error) {
 	instanceMu.RLock()
 	ctx, inst := mainCtx, mainBox
 	instanceMu.RUnlock()
-	return agentmcp.DNSLookup(ctx, inst, domain)
+	var fallback adapter.DNSTransport
+	if targetTag, ok := agentmcp.ResolveDNSServerAlias(server); ok && targetTag == "dns-physical" {
+		if platform := getCurrentPlatform(); platform != nil {
+			fallback = &physicalDNS{
+				TransportAdapter: dns.NewTransportAdapter(physicalDNSType, "dns-physical", nil),
+				platform:         platform,
+			}
+		}
+	}
+	return agentmcp.DNSLookupServer(ctx, inst, domain, server, fallback)
 }
 
 func testRemoteUDP(ctx context.Context, outbound string) (any, error) {

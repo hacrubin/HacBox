@@ -402,11 +402,16 @@ data class AppSettings(
     val allowLan: Boolean = false,
     val strictRoute: Boolean = true,
     val ipv6Mode: Ipv6Mode = Ipv6Mode.ENABLE,
+    val tunIpv6Enabled: Boolean = true,
     val tunMtu: Int = 9000,
     val tunStack: String = "gvisor",
+    val tunInet4Address: String = TunNetworkUtils.DEFAULT_TUN_INET4,
+    val tunInet6Address: String = TunNetworkUtils.DEFAULT_TUN_INET6,
+    val allowBypassVpn: Boolean = false,
     val sniffEnabled: Boolean = true,
     val resolveDestination: Boolean = false,
     val bypassLan: Boolean = true,
+    val bypassLanCidrs: String = TunNetworkUtils.DEFAULT_BYPASS_LAN_CIDRS,
     val bypassLanInCore: Boolean = true,
     val ruleSetSource: RuleSetSource = RuleSetSource.JSDELIVR_FIRST,
     val remoteDns: String = "https://1.1.1.1/dns-query",
@@ -453,6 +458,8 @@ data class AppSettings(
     val syncEncryptionPassword: String = "",
     val syncLastAtMs: Long = 0L,
     val syncLastDevice: String = "",
+    val lastAppliedSyncTxId: String = "",
+    val syncModules: Set<String> = DEFAULT_SYNC_MODULES,
     val webdavUrl: String = "",
     val webdavUsername: String = "",
     val webdavPassword: String = "",
@@ -484,5 +491,14 @@ data class AppSettings(
 
     companion object {
         const val DEFAULT_SYNC_FILE_NAME = "hacbox-sync-v1.json"
+        val DEFAULT_SYNC_MODULES: Set<String> = linkedSetOf(
+            "subscriptions",
+            "policy_groups",
+            "routing",
+            "custom_rulesets",
+            "proxy_network",
+            "per_app",
+            "appearance",
+        )
     }
 }

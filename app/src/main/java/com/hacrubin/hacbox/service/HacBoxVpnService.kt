@@ -293,6 +293,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
     @Volatile
     private var lastGoodRuntime: LastGoodRuntime? = null
+    private var activeRuleFiles: java.io.File? = null
+    private var candidateRuleFiles: java.io.File? = null
     @Volatile
     private var isScreenInteractive: Boolean = true
     @Volatile
@@ -508,7 +510,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         knownLinkProperties: LinkProperties? = null,
     ) {
         if (network == null) {
-            CoreBridge.setDefaultInterface("", 0)
+            CoreBridge.setDefaultInterface("", 0, 0, "")
             return
         }
         val lp = knownLinkProperties ?: runCatching { cm?.getLinkProperties(network) }.getOrNull()
@@ -516,10 +518,35 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         if (ifName.isEmpty()) {
             return
         }
+        val netIf = runCatching { NetworkInterface.getByName(ifName) }.getOrNull()
         val idx = runCatching { Os.if_nametoindex(ifName) }.getOrDefault(0).takeIf { it > 0 }
-            ?: runCatching { NetworkInterface.getByName(ifName)?.index ?: 0 }.getOrDefault(0).takeIf { it > 0 }
+            ?: netIf?.index?.takeIf { it > 0 }
             ?: 1
-        CoreBridge.setDefaultInterface(ifName, idx)
+        val lpMtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) lp?.mtu ?: 0 else 0
+        val mtu = lpMtu.takeIf { it > 0 }
+            ?: runCatching { netIf?.mtu ?: 0 }.getOrDefault(0).takeIf { it > 0 }
+            ?: 1500
+        val prefixes = LinkedHashSet<String>()
+        lp?.linkAddresses?.forEach { la ->
+            val addr = la.address ?: return@forEach
+            if (addr.isLoopbackAddress || addr.isAnyLocalAddress) return@forEach
+            val host = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+            if (host.isNotEmpty() && la.prefixLength > 0) {
+                prefixes.add("$host/${la.prefixLength}")
+            }
+        }
+        if (prefixes.isEmpty()) {
+            runCatching { netIf?.interfaceAddresses }.getOrNull()?.forEach { ia ->
+                val addr = ia.address ?: return@forEach
+                if (addr.isLoopbackAddress || addr.isAnyLocalAddress) return@forEach
+                val host = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+                val prefixLen = ia.networkPrefixLength.toInt()
+                if (host.isNotEmpty() && prefixLen > 0) {
+                    prefixes.add("$host/$prefixLen")
+                }
+            }
+        }
+        CoreBridge.setDefaultInterface(ifName, idx, mtu, prefixes.joinToString(","))
     }
 
     private fun extractPhysicalDnsServers(lp: LinkProperties?, allowIpv6: Boolean = lastUnderlyingIpv6): List<String> {
@@ -564,6 +591,31 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 return@withLock
             }
         }
+        // Ensure any cold-start crash recovery of rule-set journals / pending sync settings
+        // completes before VPN reads settings or rule-set files (P1-02 / T17).
+        app.awaitStartupRecovery()
+        repo.configurationMutex.withLock {
+            try {
+                app.cloudSync.recoverUnderConfigurationLock()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                controller.onServiceError(e.message ?: "Cloud sync recovery failed")
+                if (!CoreBridge.isRunning()) stopCoreAndSelfLocked()
+                return
+            }
+            try {
+                startWithRecoveredConfiguration(isReloadOnly)
+            } finally {
+                RuleSetManager.releaseRuntimeFiles(candidateRuleFiles)
+                candidateRuleFiles = null
+            }
+        }
+    }
+
+    private suspend fun startWithRecoveredConfiguration(isReloadOnly: Boolean) {
+        val controller = app.coreController
+        val repo = app.repository
         // Capture settingsCommitSeq BEFORE reading DataStore so settingsRevision >= targetRev
         // establishes a strict happens-before guarantee that settings reflects that commit.
         // Build and validate the full candidate config BEFORE stopping the live core so any
@@ -603,7 +655,18 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
         val hasPackageRules = rules.any { SingBoxConfigBuilder.splitTokens(it.packages).isNotEmpty() }
         val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
-        val ruleSetPaths = RuleSetManager.resolveRuleSetPaths(this, requestedTags)
+        val ruleSetPaths = try {
+            RuleSetManager.fileMutex.withLock {
+                val paths = RuleSetManager.resolveRuleSetPaths(this, requestedTags, repo.getAllCustomRuleSets())
+                RuleSetManager.pinRuntimeFiles(RuleSetManager.rulesetDir(this), paths, activeRuleFiles)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handlePreStopFailureLocked(isReloadOnly, settings, observedSettingsRev, e.message ?: "Rule-set snapshot failed")
+            return
+        }
+        candidateRuleFiles = ruleSetPaths.values.firstOrNull()?.let { java.io.File(it).parentFile }
 
         // In "Proxy Selected Only" (allowlist) mode with 0 valid installed apps selected,
         // skip creating TUN altogether so zero apps (including Douyin/WeChat) are hijacked
@@ -658,6 +721,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val tunIpv6Enabled = SingBoxConfigBuilder.effectiveTunIpv6Enabled(
             effectiveSettings.ipv6Mode,
             configUnderlyingIpv6,
+            effectiveSettings.tunIpv6Enabled,
         )
         val initialDirectIpv6 = SingBoxConfigBuilder.effectiveDirectIpv6Enabled(
             effectiveSettings.ipv6Mode,
@@ -673,18 +737,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         var primaryTag = "proxy"
         val baseSingBoxJson = try {
             if (needsTopologyCompiler) {
-                val rawProfiles = repo.getAllProfiles()
-                val allProfiles = rawProfiles.map { p ->
-                    val cfg = repo.decodeConfig(p)
-                    com.hacrubin.hacbox.data.model.TopologyProfileInputDto(
-                        id = p.id,
-                        groupId = p.groupId,
-                        name = p.name,
-                        protocol = p.protocol,
-                        config = cfg,
-                        orderIndex = p.orderIndex,
-                    )
-                }
+                val allProfiles = repo.topologyProfiles()
                 val existingGroups = repo.allEffectivePolicyGroups()
                 val allPolicyGroups = template?.allGroups(existingGroups) ?: existingGroups
                 val compiledRes = CoreBridge.compileTopology(
@@ -714,7 +767,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 val compiled = compiledRes.getOrThrow()
                 compiledProfileIds = compiled.tagToProfileId.values
                 if (effectiveSettings.externalController.enabled) {
-                    val byId = rawProfiles.associateBy { it.id }
+                    val byId = allProfiles.associateBy { it.id }
                     compiled.tagToProfileId.forEach { (tag, id) ->
                         byId[id]?.let { profileNames[tag] = it.name }
                     }
@@ -914,6 +967,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             ""
         }
         val nativeDashLive = activeController.native.enabled && activeController.native.dashboard && assetsReady
+        RuleSetManager.releaseRuntimeFiles(activeRuleFiles)
+        activeRuleFiles = candidateRuleFiles
+        candidateRuleFiles = null
         lastGoodRuntime = LastGoodRuntime(
             singBoxJsonGzip = compressUtf8Gzip(singBoxJson),
             profileNames = profileNames,
@@ -1017,6 +1073,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         // Field-level CAS rollback: revert only runtime fields changed by attemptedSettings
         // that still hold attemptedSettings's value so independent commits stay intact.
         app.repository.settings.update { cur ->
+            // An old runtime's numeric IDs are invalid after replacing the subscription graph.
+            if (cur.lastAppliedSyncTxId != lastGoodSettings.lastAppliedSyncTxId) return@update cur
             var next = cur
             if (lastGoodSettings.overrideJson != attemptedSettings.overrideJson && cur.overrideJson == attemptedSettings.overrideJson) {
                 next = next.copy(overrideJson = lastGoodSettings.overrideJson)
@@ -1221,50 +1279,59 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         validAllowedPackages: List<String> = emptyList(),
         tunIpv6Enabled: Boolean = settings.ipv6Enabled,
     ): ParcelFileDescriptor? {
+        val tunV4 = com.hacrubin.hacbox.data.model.TunNetworkUtils.resolveTunInet4(settings.tunInet4Address)
+        val tunV6 = com.hacrubin.hacbox.data.model.TunNetworkUtils.resolveTunInet6(settings.tunInet6Address)
         val builder = Builder()
             .setSession("HacBox - $sessionName")
             .setMtu(settings.tunMtu.coerceIn(1280, 9000))
-            .addAddress("172.19.0.1", 30)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer("172.19.0.2")
+            .addAddress(tunV4.hostAddress, tunV4.prefixLen)
+            .addDnsServer(tunV4.dnsServer)
 
-        if (tunIpv6Enabled) {
-            builder.addAddress("fdfe:dcba:9876::1", 126)
-            builder.addRoute("::", 0)
-            // Single IPv4 TUN DNS 172.19.0.2 serves both A & AAAA inside sing-box (aligned with NekoBox),
-            // avoiding Android dual-DNS duplicate queries; add IPv6 DNS only in IPv6-only mode.
-            if (settings.ipv6Mode == Ipv6Mode.ONLY) {
-                builder.addDnsServer("fdfe:dcba:9876::2")
-            }
+        if (settings.allowBypassVpn) {
+            builder.allowBypass()
         }
 
-        // NekoBox bypassLan: exclude common private LAN subnets directly at Android TUN layer on Android 13+
-        // (keeping 172.19.0.0/30, 198.18.0.0/15, fc00::/18 FakeIP & fdfe:dcba:9876::/126 intact for TUN!).
-        if (settings.bypassLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            // Split 172.16.0.0/12 around 172.19.0.0/16 so 172.19.0.0/30 (TUN + DNS 172.19.0.2) is never excluded.
-            // Keep 100.64.0.0/10 inside VPN TUN when Tailscale is enabled so tailnet CGNAT IPs reach sing-box.
-            val lanPrefixesV4 = buildList {
-                add("10.0.0.0" to 8)
-                if (!settings.tailscale.enabled) {
-                    add("100.64.0.0" to 10)
+        if (settings.bypassLan) {
+            val useNativeExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            val plan = com.hacrubin.hacbox.data.model.TunNetworkUtils.buildBypassRoutePlan(
+                rawCidrs = settings.bypassLanCidrs,
+                tunV4 = tunV4,
+                tunV6 = tunV6,
+                tailscaleEnabled = settings.tailscale.enabled,
+                computeLegacyComplementV4 = !useNativeExclude,
+            )
+            if (useNativeExclude) {
+                builder.addRoute("0.0.0.0", 0)
+                plan.excludeV4.forEach { prefix ->
+                    runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName(prefix.addressText), prefix.prefixLen)) }
                 }
-                add("169.254.0.0" to 16)
-                add("172.16.0.0" to 15)
-                add("172.18.0.0" to 16)
-                add("172.20.0.0" to 14)
-                add("172.24.0.0" to 13)
-                add("192.168.0.0" to 16)
-                add("224.0.0.0" to 4)
-                add("240.0.0.0" to 4)
-            }
-            lanPrefixesV4.forEach { (addr, prefixLen) ->
-                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefixLen)) }
+            } else if (plan.complementRoutesV4.isNotEmpty()) {
+                plan.complementRoutesV4.forEach { prefix ->
+                    runCatching { builder.addRoute(prefix.addressText, prefix.prefixLen) }
+                }
+            } else {
+                builder.addRoute("0.0.0.0", 0)
             }
             if (tunIpv6Enabled) {
-                // Exclude link-local fe80::/10 and multicast ff00::/8 at OS TUN layer; NEVER exclude fc00::/7
-                // because fc00::/7 overlaps both sing-box IPv6 FakeIP (fc00::/18) and our TUN address (fdfe::/126).
-                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10)) }
-                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("ff00::"), 8)) }
+                builder.addAddress(tunV6.hostAddress, tunV6.prefixLen)
+                builder.addRoute("::", 0)
+                if (useNativeExclude) {
+                    plan.excludeV6.forEach { prefix ->
+                        runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByAddress(prefix.addressBytes), prefix.prefixLen)) }
+                    }
+                }
+                if (settings.ipv6Mode == Ipv6Mode.ONLY) {
+                    builder.addDnsServer(tunV6.dnsServer)
+                }
+            }
+        } else {
+            builder.addRoute("0.0.0.0", 0)
+            if (tunIpv6Enabled) {
+                builder.addAddress(tunV6.hostAddress, tunV6.prefixLen)
+                builder.addRoute("::", 0)
+                if (settings.ipv6Mode == Ipv6Mode.ONLY) {
+                    builder.addDnsServer(tunV6.dnsServer)
+                }
             }
         }
 
@@ -1695,6 +1762,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             }
         }
         CoreBridge.stop()
+        RuleSetManager.releaseRuntimeFiles(activeRuleFiles)
+        activeRuleFiles = null
         CoreBridge.setPlatform(null)
         runCatching { tunPfd?.close() }
         tunPfd = null
@@ -1791,12 +1860,12 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java) ?: return@launch
             val latest = resolvePhysicalInternetNetwork(cm)
             if (latest == null) {
-                activeUnderlyingNetwork?.let { handlePhysicalNetworkLost(cm, it) }
+                activeUnderlyingNetwork?.let { handlePhysicalNetworkLost(cm, it, gen) }
                 return@launch
             }
             val caps = runCatching { cm.getNetworkCapabilities(latest) }.getOrNull()
             if (!isPhysicalInternetCapabilities(caps)) return@launch
-            handlePhysicalNetworkCandidate(cm, latest, knownLinkProperties = null, source = reason)
+            handlePhysicalNetworkCandidate(cm, latest, knownLinkProperties = null, source = reason, expectedGen = gen)
         }
     }
 
@@ -1805,7 +1874,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         network: Network,
         knownLinkProperties: LinkProperties?,
         source: String,
+        expectedGen: Long,
     ) {
+        if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen || !CoreBridge.isRunning()) return
         val resolvedLp = knownLinkProperties ?: runCatching { cm.getLinkProperties(network) }.getOrNull()
         val mode = activeCoreIpv6Mode
         val adaptiveIpv6 = mode == Ipv6Mode.ENABLE || mode == Ipv6Mode.PREFER
@@ -1818,6 +1889,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         } else {
             prevIpv6
         }
+        if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen || !CoreBridge.isRunning()) return
         val directIpv6Changed = adaptiveIpv6 && probedIpv6 != prevIpv6
         if (directIpv6Changed) {
             lastUnderlyingIpv6 = probedIpv6
@@ -1835,10 +1907,12 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             knownLinkProperties = resolvedLp,
             allowIpv6 = probedIpv6,
         )
+        if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen || !CoreBridge.isRunning()) return
         val decision = synchronized(networkStateLock) {
+            if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen) return
             networkStateMachine.onPhysicalNetworkUpdate(snapshot, source)
         }
-        applyUnderlyingDecision(cm, network, lp, snapshot, decision)
+        applyUnderlyingDecision(cm, network, lp, snapshot, decision, expectedGen)
 
         // If IPv6 disappeared in-place on the same network handle (without triggering a switch
         // reset), close only active direct-IPv6 connections so healthy IPv4 and proxied flows
@@ -1848,9 +1922,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
     }
 
-    private fun handlePhysicalNetworkLost(cm: ConnectivityManager, lostNetwork: Network) {
+    private fun handlePhysicalNetworkLost(cm: ConnectivityManager, lostNetwork: Network, expectedGen: Long) {
+        if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen || !CoreBridge.isRunning()) return
         val lostHandle = lostNetwork.networkHandle
         val decision = synchronized(networkStateLock) {
+            if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen) return
             networkStateMachine.onNetworkLost(lostHandle)
         }
         if (!decision.clearUnderlying) return
@@ -1860,11 +1936,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val replacement = resolvePhysicalInternetNetwork(cm, excludeHandle = lostHandle)
             ?.takeIf { it.networkHandle != lostHandle }
         if (replacement != null) {
-            handlePhysicalNetworkCandidate(cm, replacement, knownLinkProperties = null, source = "lost-replacement")
+            handlePhysicalNetworkCandidate(cm, replacement, knownLinkProperties = null, source = "lost-replacement", expectedGen = expectedGen)
             return
         }
 
-        applyUnderlyingDecision(cm, network = null, lp = null, snapshot = null, decision = decision)
+        applyUnderlyingDecision(cm, network = null, lp = null, snapshot = null, decision = decision, expectedGen = expectedGen)
     }
 
     private fun applyUnderlyingDecision(
@@ -1873,7 +1949,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         lp: LinkProperties?,
         snapshot: UnderlyingNetworkSnapshot?,
         decision: UnderlyingNetworkDecision,
+        expectedGen: Long,
     ) {
+        if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen || !CoreBridge.isRunning()) {
+            return
+        }
         decision.transitionLog?.let { CoreBridge.appendLog(4, it) }
 
         if (decision.adoptNetwork && network != null) {
@@ -1941,10 +2021,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             },
             probeKernelDefaultLocalAddr = ::probeDefaultPhysicalLocalAddr,
             onBestNetworkChanged = { network, knownLp, source ->
-                handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = knownLp, source = source)
+                handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = knownLp, source = source, expectedGen = gen)
             },
             onBestNetworkLost = { lostNetwork ->
-                handlePhysicalNetworkLost(cm, lostNetwork)
+                handlePhysicalNetworkLost(cm, lostNetwork, expectedGen = gen)
             },
         )
         if (monitor.register(initialNetwork)) {

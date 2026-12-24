@@ -50,6 +50,7 @@ pub struct TraySnapshot {
     pub has_update: bool,
     pub update_ready: bool,
     pub latest_version: String,
+    pub update_revision: u64,
 }
 
 impl Default for TraySnapshot {
@@ -77,6 +78,7 @@ impl Default for TraySnapshot {
             has_update: false,
             update_ready: false,
             latest_version: String::new(),
+            update_revision: 0,
         }
     }
 }
@@ -225,7 +227,13 @@ impl TraySnapshot {
         }
     }
 
-    pub fn apply_update_state(&mut self, upd: &DesktopUpdateState) {
+    pub fn apply_update_state(&mut self, upd: &DesktopUpdateState) -> bool {
+        if upd.revision > 0 && upd.revision < self.update_revision {
+            return false;
+        }
+        if upd.revision > 0 {
+            self.update_revision = upd.revision;
+        }
         self.has_update = upd.has_update;
         self.update_ready = upd.phase == DesktopUpdatePhase::Ready;
         self.latest_version = upd
@@ -233,6 +241,7 @@ impl TraySnapshot {
             .as_ref()
             .map(|r| r.latest_version.clone())
             .unwrap_or_default();
+        true
     }
 
     pub fn tooltip(&self) -> String {
@@ -592,34 +601,46 @@ impl TrayController {
     }
 
     pub fn update_from_core(&self, snap: &StateSnapshot) {
+        let guard = self.tray.lock().unwrap();
         let (menu, tip, connected) = {
             let mut s = self.snapshot.lock().unwrap();
             s.apply_core_snapshot(snap);
             (build_tray_menu(&s), s.tooltip(), s.connected)
         };
-        self.apply_visuals(menu, &tip, connected);
+        self.apply_visuals_locked(&guard, menu, &tip, connected);
     }
 
     pub fn update_sys_proxy_check(&self, check: SystemProxyCheck) {
+        let guard = self.tray.lock().unwrap();
         let (menu, tip, connected) = {
             let mut s = self.snapshot.lock().unwrap();
             s.sys_proxy_check = check;
             (build_tray_menu(&s), s.tooltip(), s.connected)
         };
-        self.apply_visuals(menu, &tip, connected);
+        self.apply_visuals_locked(&guard, menu, &tip, connected);
     }
 
     pub fn update_from_updater(&self, upd: &DesktopUpdateState) {
+        // P2-03: Hold `tray` lock across revision check, snapshot mutation, AND final menu publish
+        // so out-of-order threads can never overwrite a newer tray menu with a stale revision.
+        let guard = self.tray.lock().unwrap();
         let (menu, tip, connected) = {
             let mut s = self.snapshot.lock().unwrap();
-            s.apply_update_state(upd);
+            if !s.apply_update_state(upd) {
+                return;
+            }
             (build_tray_menu(&s), s.tooltip(), s.connected)
         };
-        self.apply_visuals(menu, &tip, connected);
+        self.apply_visuals_locked(&guard, menu, &tip, connected);
     }
 
-    fn apply_visuals(&self, menu: Vec<TrayItem>, tooltip: &str, connected: bool) {
-        let guard = self.tray.lock().unwrap();
+    fn apply_visuals_locked(
+        &self,
+        guard: &std::sync::MutexGuard<'_, Option<Tray>>,
+        menu: Vec<TrayItem>,
+        tooltip: &str,
+        connected: bool,
+    ) {
         let Some(tray) = guard.as_ref() else {
             return;
         };
@@ -733,5 +754,35 @@ mod tests {
             }
             other => panic!("expected check item, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tray_update_state_drops_out_of_order_stale_revisions() {
+        let mut snap = TraySnapshot::default();
+        let newer = DesktopUpdateState {
+            phase: DesktopUpdatePhase::Ready,
+            has_update: true,
+            release: Some(hacbox_updater::DesktopReleaseInfo {
+                latest_version: "0.3.9".into(),
+                ..Default::default()
+            }),
+            revision: 11,
+            ..Default::default()
+        };
+        let older = DesktopUpdateState {
+            phase: DesktopUpdatePhase::Downloading,
+            has_update: true,
+            release: Some(hacbox_updater::DesktopReleaseInfo {
+                latest_version: "0.3.8".into(),
+                ..Default::default()
+            }),
+            revision: 10,
+            ..Default::default()
+        };
+        assert!(snap.apply_update_state(&newer));
+        assert!(!snap.apply_update_state(&older));
+        assert_eq!(snap.update_revision, 11);
+        assert!(snap.update_ready);
+        assert_eq!(snap.latest_version, "0.3.9");
     }
 }

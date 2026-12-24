@@ -21,7 +21,7 @@ pub const TOOLS: [(&str, &str); 9] = [
     ),
     (
         ROUTING,
-        "Inspect routing rules, select a profile by ID or name, change rules or explain a route. Check warnings for external rule sets. Updating rule sets requires admin access.",
+        "Inspect routing rules, select a profile by ID or name, add/remove/toggle/move rules, list rule sets or explain a route. Check warnings for external rule sets. Updating rule sets requires admin access.",
     ),
     (
         PROXY,
@@ -33,7 +33,7 @@ pub const TOOLS: [(&str, &str); 9] = [
     ),
     (
         DIAG,
-        "Read sanitized diagnostics, test DNS or UDP, or close one connection by id or all with id 'all'. Recent history holds up to 200 entries.",
+        "Read sanitized diagnostics, test DNS (with optional server: auto/direct/remote/local/physical/tailscale) or UDP, or close one connection by id or all with id 'all'. Recent history holds up to 200 entries.",
     ),
     (
         TAILSCALE,
@@ -212,7 +212,7 @@ impl Operation {
                     "off" => false,
                     _ => return Err(Error::Args),
                 }),
-                "offset" | "limit" | "port" | "groupId" => {
+                "offset" | "limit" | "port" | "groupId" | "position" => {
                     json!(value.parse::<u64>().map_err(|_| Error::Args)?)
                 }
                 _ => json!(value),
@@ -260,7 +260,7 @@ impl Operation {
                 "groupId" => v
                     .as_i64()
                     .is_some_and(|id| (1..=MAX_SAFE_INTEGER).contains(&id)),
-                "offset" => v.as_u64().is_some_and(|n| n <= i32::MAX as u64),
+                "offset" | "position" => v.as_u64().is_some_and(|n| n <= i32::MAX as u64),
                 "limit" => v.as_u64().is_some_and(|n| n > 0 && n <= i32::MAX as u64),
                 "ip" => v
                     .as_str()
@@ -351,6 +351,12 @@ pub const OPERATIONS: &[Operation] = &[
     .args(&["profile"])
     .modifies(),
     Operation::new(
+        "ruleset list",
+        ROUTING,
+        "ruleset-list",
+        "agent/ruleset/list",
+    ),
+    Operation::new(
         "ruleset update",
         ROUTING,
         "ruleset-update",
@@ -375,6 +381,9 @@ pub const OPERATIONS: &[Operation] = &[
         .modifies(),
     Operation::new("rule toggle", ROUTING, "toggle", "agent/routing/ruleToggle")
         .args(&["id", "enabled"])
+        .modifies(),
+    Operation::new("rule move", ROUTING, "move", "agent/routing/ruleMove")
+        .args(&["id", "position"])
         .modifies(),
     Operation::new("app-proxy list", APP, "list", "agent/appProxy/list"),
     Operation::new(
@@ -420,7 +429,9 @@ pub const OPERATIONS: &[Operation] = &[
         "agent/diag/recent",
     )
     .optional(&["limit", "failuresOnly"]),
-    Operation::new("diag dns", DIAG, "dns-lookup", "agent/diag/dns").args(&["domain"]),
+    Operation::new("diag dns", DIAG, "dns-lookup", "agent/diag/dns")
+        .args(&["domain"])
+        .optional(&["server"]),
     Operation::new("diag udp", DIAG, "udp-test", "agent/diag/udp").optional(&["outbound"]),
     Operation::new(
         "diag close-conn",
@@ -472,6 +483,8 @@ const SETTINGS_TYPES: &[(&str, Names)] = &[
             "enableFakeDns",
             "perAppEnabled",
             "policyGroupsEnabled",
+            "tailscaleAcceptRoutes",
+            "tailscaleExitNodeAllowLanAccess",
         ],
     ),
     (
@@ -479,11 +492,13 @@ const SETTINGS_TYPES: &[(&str, Names)] = &[
         &[
             "ipv6Mode",
             "tunStack",
+            "ruleSetSource",
             "remoteDns",
             "directDns",
             "remoteDnsStrategy",
             "directDnsStrategy",
             "serverDomainStrategy",
+            "tailscaleDetourMode",
         ],
     ),
 ];
@@ -534,7 +549,10 @@ fn property(tool: &str, k: &str) -> Value {
         "groupId" => {
             json!({"type":"integer","minimum":1,"maximum":MAX_SAFE_INTEGER,"description":"Use the numeric ID of a subscription from group-list."})
         }
-        "offset" => json!({"type":"integer","minimum":0,"maximum":i32::MAX}),
+        "offset" | "position" => json!({"type":"integer","minimum":0,"maximum":i32::MAX}),
+        "server" => {
+            json!({"type":"string","minLength":1,"description":"DNS server: auto, direct, remote, local, physical, or tailscale."})
+        }
         "limit" => json!({"type":"integer","minimum":1,"maximum":i32::MAX}),
         "enabled" | "failuresOnly" => json!({"type":"boolean"}),
         "dryRun" => {

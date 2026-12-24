@@ -36,6 +36,8 @@ type persistedData struct {
 	Groups            []model.ProxyGroup     `json:"groups"`
 	Profiles          []model.ProxyProfile   `json:"profiles"`
 	Rules             []model.RoutingRule    `json:"rules"`
+	RulesInitialized  bool                   `json:"rulesInitialized,omitempty"`
+	LastSyncTxID      string                 `json:"lastSyncTxId,omitempty"`
 	RoutingProfiles   []model.RoutingProfile `json:"routingProfiles,omitempty"`
 	PolicyGroups      []model.PolicyGroup    `json:"policyGroups,omitempty"`
 	CustomRuleSets    []model.RuleSetEntry   `json:"customRuleSets,omitempty"`
@@ -178,6 +180,16 @@ func Open(dataDir string) (*Store, error) {
 		if err := json.Unmarshal(raw, &d); err != nil || d.Version <= 0 {
 			return nil, errors.New("invalid persisted state")
 		}
+		// P1-05 (T22): Legacy v0.2.x (578cd13) persisted user-emptied rules as `"rules": null`
+		// because clonePersistedData copied empty slices onto a nil slice. Detect whether the
+		// `"rules"` key existed in the JSON object so upgrading users keep 0 rules while truly
+		// ancient files omitting `"rules"` entirely still receive DefaultRoutingRules().
+		var rawTop map[string]json.RawMessage
+		if json.Unmarshal(raw, &rawTop) == nil {
+			if _, hasRulesKey := rawTop["rules"]; hasRulesKey {
+				d.RulesInitialized = true
+			}
+		}
 		s.data = d
 		s.normalizeLocked()
 		return s, nil
@@ -213,8 +225,9 @@ func defaultPersistedData() persistedData {
 				OrderIndex: 0,
 			},
 		},
-		Profiles: []model.ProxyProfile{},
-		Rules:    rules,
+		Profiles:         []model.ProxyProfile{},
+		Rules:            rules,
+		RulesInitialized: true,
 		RoutingProfiles: []model.RoutingProfile{
 			{
 				ID:              model.DefaultRoutingProfileID,
@@ -255,10 +268,21 @@ func (s *Store) normalizeLocked() {
 	} else {
 		s.data.Settings.Tailscale.DetourMode = "PROXY"
 	}
-	for i := range s.data.PolicyGroups {
-		if s.data.PolicyGroups[i].ID >= s.data.NextPolicyGroupID {
-			s.data.NextPolicyGroupID = s.data.PolicyGroups[i].ID + 1
+	// Full backups can come from clients with local-only policy row IDs. Allocate
+	// replacements above every explicit ID before exposing edit/delete by ID.
+	for _, pg := range s.data.PolicyGroups {
+		if pg.ID >= s.data.NextPolicyGroupID {
+			s.data.NextPolicyGroupID = pg.ID + 1
 		}
+	}
+	seenPolicyIDs := make(map[int64]bool, len(s.data.PolicyGroups))
+	for i := range s.data.PolicyGroups {
+		id := s.data.PolicyGroups[i].ID
+		if id <= 0 || seenPolicyIDs[id] {
+			s.data.PolicyGroups[i].ID = s.data.NextPolicyGroupID
+			s.data.NextPolicyGroupID++
+		}
+		seenPolicyIDs[s.data.PolicyGroups[i].ID] = true
 		if s.data.PolicyGroups[i].MemberRefs == nil {
 			s.data.PolicyGroups[i].MemberRefs = []string{}
 		}
@@ -306,13 +330,22 @@ func (s *Store) normalizeLocked() {
 		}
 		seenRuleIDs[s.data.Rules[i].ID] = true
 	}
-	if len(s.data.Rules) == 0 {
-		rules := DefaultRoutingRules()
-		for i := range rules {
-			rules[i].ID = s.data.NextRuleID
-			s.data.NextRuleID++
+	// P1-03 (T05 & T06): Distinguish first-time / legacy-null initialization from an explicit
+	// user-cleared or cloud-synced empty `rules: []` list so partial syncs and restarts never
+	// resurrect default direct routing rules.
+	if !s.data.RulesInitialized {
+		if s.data.Rules == nil {
+			rules := DefaultRoutingRules()
+			for i := range rules {
+				rules[i].ID = s.data.NextRuleID
+				s.data.NextRuleID++
+			}
+			s.data.Rules = rules
 		}
-		s.data.Rules = rules
+		s.data.RulesInitialized = true
+	}
+	if s.data.Rules == nil {
+		s.data.Rules = []model.RoutingRule{}
 	}
 	if s.data.Settings.LightweightMode != "CORE" {
 		s.data.Settings.LightweightMode = "TRAY"
@@ -529,6 +562,23 @@ func sameProfileEndpoint(a, b model.ProxyProfile) bool {
 		reflect.DeepEqual(a.Config, b.Config)
 }
 
+// SyncSnapshot captures a single consistent read-locked snapshot of all sync-relevant store
+// domains so concurrent subscription refreshes can never produce a mixed profiles/rules push.
+func (s *Store) SyncSnapshot() (
+	model.AppSettings,
+	[]model.ProxyGroup,
+	[]model.ProxyProfile,
+	[]model.RoutingRule,
+	[]model.RoutingProfile,
+	[]model.PolicyGroup,
+	[]model.RuleSetEntry,
+) {
+	s.mu.RLock()
+	snap := clonePersistedData(s.data)
+	s.mu.RUnlock()
+	return snap.Settings, snap.Groups, snap.Profiles, snap.Rules, snap.RoutingProfiles, snap.PolicyGroups, snap.CustomRuleSets
+}
+
 // PrepareSubscription stages node replacement, reference remapping, groups
 // and rules in one isolated view. No file is written until validation succeeds.
 func (s *Store) PrepareSubscription() (*Store, func() error) {
@@ -702,7 +752,7 @@ func (s *Store) saveLocked() error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(f.Name(), s.filePath)
+		err = userfile.PublishTemp(f.Name(), s.filePath)
 	}
 	if err != nil {
 		_ = os.Remove(f.Name())
@@ -759,7 +809,11 @@ func clonePersistedData(in persistedData) persistedData {
 	cp.Settings = cloneSettings(in.Settings)
 	cp.Groups = append([]model.ProxyGroup(nil), in.Groups...)
 	cp.Profiles = cloneProxyProfiles(in.Profiles)
-	cp.Rules = append([]model.RoutingRule(nil), in.Rules...)
+	if in.Rules != nil {
+		cp.Rules = append([]model.RoutingRule{}, in.Rules...)
+	} else {
+		cp.Rules = nil
+	}
 	if in.PolicyGroups != nil {
 		cp.PolicyGroups = make([]model.PolicyGroup, len(in.PolicyGroups))
 		for i, g := range in.PolicyGroups {
@@ -875,6 +929,7 @@ func (s *Store) UpdateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
 			prev := s.data.Groups[i]
 			// Imported routing data is updated only with the full document.
 			g.FinalOutbound = prev.FinalOutbound
+			g.PendingSyncRouting = prev.PendingSyncRouting && g.SubscriptionUrl == prev.SubscriptionUrl && g.ImportMode == prev.ImportMode
 			downgradedFromFull := strings.EqualFold(prev.ImportMode, "FULL_CONFIG") &&
 				!strings.EqualFold(g.ImportMode, "FULL_CONFIG")
 			if downgradedFromFull {
@@ -1007,6 +1062,13 @@ func (s *Store) Profiles() []model.ProxyProfile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := cloneProxyProfiles(s.data.Profiles)
+	scoped := map[int64]bool{}
+	for _, g := range s.data.Groups {
+		scoped[g.ID] = g.PendingSyncRouting || strings.EqualFold(g.ImportMode, "FULL_CONFIG")
+	}
+	for i := range out {
+		out[i].OwnedPolicyOnly = scoped[out[i].GroupID]
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].GroupID != out[j].GroupID {
 			return out[i].GroupID < out[j].GroupID
@@ -1144,13 +1206,154 @@ func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.Pr
 	return added, remap, nil
 }
 
-func profileCredFingerprint(c model.ProxyConfig) string {
+// AccountIdentityDigest returns a protocol-aware in-memory SHA-256 digest covering all
+// client-account credentials and identity fields (WireGuard private key & local addresses,
+// MASQUE, OpenVPN, OpenConnect, SSH, Snell, Hysteria2 obfs, Realm, Chain, Custom, etc.).
+// Protocol-specific fields with non-empty defaults (like WgLocalAddresses) are strictly gated
+// so non-WireGuard unauthenticated nodes still produce "". Never logged or persisted.
+func AccountIdentityDigest(c model.ProxyConfig, protocolOverride model.ProxyProtocol) string {
+	proto := strings.ToUpper(strings.TrimSpace(string(protocolOverride)))
+	if proto == "" {
+		proto = strings.ToUpper(strings.TrimSpace(string(c.Protocol)))
+	}
+	var parts []string
+	add := func(key, val string) {
+		if t := strings.TrimSpace(val); t != "" {
+			parts = append(parts, key+"="+t)
+		}
+	}
+	addSorted := func(key string, vals []string) {
+		norm := make([]string, 0, len(vals))
+		for _, v := range vals {
+			if t := strings.ToLower(strings.TrimSpace(v)); t != "" {
+				norm = append(norm, t)
+			}
+		}
+		if len(norm) == 0 {
+			return
+		}
+		sort.Strings(norm)
+		parts = append(parts, key+"="+strings.Join(norm, ","))
+	}
+	add("uuid", c.UUID)
+	add("pw", c.Password)
+	add("user", c.Username)
+	add("vlessEnc", c.VlessEncryption)
+	add("obfsType", c.ObfsType)
+	add("obfsPw", c.ObfsPassword)
+	add("ssrParam", c.SsrProtocolParam)
+	add("realmId", c.RealmId)
+	add("realmTok", c.RealmToken)
+	if c.RealityEnabled || strings.TrimSpace(c.RealityPublicKey) != "" || strings.TrimSpace(c.RealityShortId) != "" {
+		add("realityPub", c.RealityPublicKey)
+		add("realitySid", c.RealityShortId)
+	}
+	add("juicityPin", c.JuicityPinnedCertSha256)
+	if dt := strings.TrimSpace(c.DetourRef); dt != "" && !strings.HasPrefix(dt, "node:") && !strings.HasPrefix(dt, "node_") {
+		add("detour", dt)
+	}
+
+	if proto == string(model.ProtocolWireGuard) || strings.TrimSpace(c.WgPrivateKey) != "" || strings.TrimSpace(c.WgPeerPublicKey) != "" || strings.TrimSpace(c.WgPreSharedKey) != "" {
+		add("wgPriv", c.WgPrivateKey)
+		add("wgPeer", c.WgPeerPublicKey)
+		add("wgPsk", c.WgPreSharedKey)
+		addSorted("wgAddr", c.WgLocalAddresses)
+		if len(c.WgReserved) > 0 {
+			res := make([]string, len(c.WgReserved))
+			for i, n := range c.WgReserved {
+				res[i] = strconv.Itoa(n)
+			}
+			parts = append(parts, "wgRes="+strings.Join(res, ","))
+		}
+	}
+	if proto == string(model.ProtocolMasque) || strings.TrimSpace(c.MasquePrivateKey) != "" || strings.TrimSpace(c.MasquePublicKey) != "" || strings.TrimSpace(c.MasqueUri) != "" {
+		add("masqPriv", c.MasquePrivateKey)
+		add("masqPub", c.MasquePublicKey)
+		addSorted("masqAddr", c.MasqueLocalAddresses)
+		add("masqUri", c.MasqueUri)
+	}
+	if proto == string(model.ProtocolOpenVPN) || strings.TrimSpace(c.OvpnClientCert) != "" || strings.TrimSpace(c.OvpnClientKey) != "" || strings.TrimSpace(c.OvpnStaticKey) != "" || strings.TrimSpace(c.OvpnTlsCryptKey) != "" {
+		add("ovpnCert", c.OvpnClientCert)
+		add("ovpnKey", c.OvpnClientKey)
+		add("ovpnStatic", c.OvpnStaticKey)
+		add("ovpnCrypt", c.OvpnTlsCryptKey)
+		add("ovpnCa", c.OvpnCaCert)
+		addSorted("ovpnFp", c.OvpnPeerFingerprints)
+		addSorted("ovpnAddr", c.OvpnLocalAddresses)
+	}
+	if proto == string(model.ProtocolOpenConnect) || strings.TrimSpace(c.OcAuthGroup) != "" || strings.TrimSpace(c.OcCookie) != "" || strings.TrimSpace(c.OcCertificate) != "" || strings.TrimSpace(c.OcKey) != "" {
+		add("ocGroup", c.OcAuthGroup)
+		add("ocCookie", c.OcCookie)
+		add("ocCert", c.OcCertificate)
+		add("ocKey", c.OcKey)
+		add("ocPath", c.OcPath)
+		add("ocFp", c.OcFingerprint)
+	}
+	if proto == string(model.ProtocolSSH) || strings.TrimSpace(c.SshPrivateKey) != "" || strings.TrimSpace(c.SshPrivateKeyPassphrase) != "" {
+		add("sshKey", c.SshPrivateKey)
+		add("sshPass", c.SshPrivateKeyPassphrase)
+		addSorted("sshHost", c.SshHostKey)
+	}
+	if proto == string(model.ProtocolSnell) || strings.TrimSpace(c.SnellUserKey) != "" {
+		add("snellKey", c.SnellUserKey)
+	}
+	if proto == string(model.ProtocolShadowsocksR) {
+		add("ssrProto", c.SsrProtocol)
+		add("ssrObfs", c.SsrObfs)
+		add("ssrObfsParam", c.SsrObfsParam)
+	}
+	if proto == string(model.ProtocolMieru) || strings.TrimSpace(c.MieruDialerProtocol) != "" || strings.TrimSpace(c.MieruDialerHost) != "" || c.MieruDialerPort > 0 || strings.TrimSpace(c.MieruDialerUsername) != "" || strings.TrimSpace(c.MieruDialerPassword) != "" {
+		add("mieruRange", c.MieruPortRange)
+		add("mieruDProto", strings.ToLower(c.MieruDialerProtocol))
+		add("mieruDHost", strings.ToLower(c.MieruDialerHost))
+		if c.MieruDialerPort > 0 {
+			parts = append(parts, "mieruDPort="+strconv.Itoa(c.MieruDialerPort))
+		}
+		if c.MieruDialerUdpAssociate {
+			parts = append(parts, "mieruDUdp=1")
+		}
+		add("mieruDUser", c.MieruDialerUsername)
+		add("mieruDPass", c.MieruDialerPassword)
+	}
+	if proto == string(model.ProtocolCustom) || strings.TrimSpace(c.RawSingBoxJson) != "" {
+		add("raw", c.RawSingBoxJson)
+	}
+	if proto == string(model.ProtocolChain) || len(c.ChainHops) > 0 {
+		hops := make([]string, 0, len(c.ChainHops))
+		for _, h := range c.ChainHops {
+			t := strings.TrimSpace(h)
+			if t == "" {
+				continue
+			}
+			// Numeric hop IDs vary across devices and re-imports; upstream node identity
+			// is verified semantically by extractUpstreamDetourSignature + leaf-to-root DAG check.
+			if rest, ok := strings.CutPrefix(t, "node:"); ok {
+				if id, err := strconv.ParseInt(rest, 10, 64); err == nil && id > 0 {
+					hops = append(hops, "<node>")
+					continue
+				}
+			} else if rest, ok := strings.CutPrefix(t, "node_"); ok {
+				if id, err := strconv.ParseInt(rest, 10, 64); err == nil && id > 0 {
+					hops = append(hops, "<node>")
+					continue
+				}
+			}
+			hops = append(hops, t)
+		}
+		if len(hops) > 0 {
+			parts = append(parts, "hops="+strings.Join(hops, ","))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return fmt.Sprintf("sha256:%x", sum)
+}
+
+func profileCredFingerprint(c model.ProxyConfig, protocolOverride model.ProxyProtocol) string {
 	parts := []string{
-		strings.TrimSpace(c.UUID),
-		strings.TrimSpace(c.Password),
-		strings.TrimSpace(c.Username),
-		strings.TrimSpace(c.WgPeerPublicKey),
-		strings.TrimSpace(c.RealmId),
+		AccountIdentityDigest(c, protocolOverride),
 		strings.TrimSpace(c.Sni),
 		strings.TrimSpace(c.TransportHost),
 		strings.TrimSpace(c.TransportPath),
@@ -1188,7 +1391,7 @@ func BuildProfileIDRemap(oldList, newList []model.ProxyProfile) map[int64]int64 
 		return fmt.Sprintf("%s\x00%s\x00%d", protoOf(p), strings.ToLower(strings.TrimSpace(p.Config.Server)), p.Config.ServerPort)
 	}
 	epCredKey := func(p model.ProxyProfile) string {
-		return epKey(p) + "\x00" + profileCredFingerprint(p.Config)
+		return epKey(p) + "\x00" + profileCredFingerprint(p.Config, p.Protocol)
 	}
 	fullKey := func(p model.ProxyProfile) string {
 		return fmt.Sprintf("%s\x00%s\x00%s\x00%s", strings.TrimSpace(p.Name), provOf(p), srcNameOf(p), epCredKey(p))
@@ -2166,6 +2369,10 @@ func (s *Store) ResetAllProfileTraffic() error {
 func (s *Store) Rules() []model.RoutingRule {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.rulesLocked()
+}
+
+func (s *Store) rulesLocked() []model.RoutingRule {
 	out := append([]model.RoutingRule(nil), s.data.Rules...)
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].OrderIndex != out[j].OrderIndex {
@@ -2224,13 +2431,14 @@ func (s *Store) DeleteRule(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
-	next := s.data.Rules[:0]
+	next := make([]model.RoutingRule, 0, len(s.data.Rules))
 	for _, r := range s.data.Rules {
 		if r.ID != id {
 			next = append(next, r)
 		}
 	}
 	s.data.Rules = next
+	s.data.RulesInitialized = true
 	return s.commitLocked(prev)
 }
 
@@ -2272,7 +2480,8 @@ func (s *Store) RestoreRoutingState(bk RoutingStateBackup) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
-	s.data.Rules = append([]model.RoutingRule(nil), bk.Rules...)
+	s.data.Rules = append([]model.RoutingRule{}, bk.Rules...)
+	s.data.RulesInitialized = true
 	s.data.RoutingProfiles = append([]model.RoutingProfile(nil), bk.RoutingProfiles...)
 	s.data.Settings.ActiveRoutingProfileID = bk.ActiveRoutingProfileID
 	s.data.NextRuleID = bk.NextRuleID
@@ -2351,6 +2560,10 @@ func (s *Store) ResetDefaultRules(profileID ...string) ([]model.RoutingRule, err
 func (s *Store) RoutingProfiles() []model.RoutingProfile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.routingProfilesLocked()
+}
+
+func (s *Store) routingProfilesLocked() []model.RoutingProfile {
 	out := append([]model.RoutingProfile(nil), s.data.RoutingProfiles...)
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].OrderIndex != out[j].OrderIndex {
@@ -2602,9 +2815,24 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	d.Settings.ExternalController = prev.Settings.ExternalController
 	// Always preserve the local device's Tailscale configuration across backup imports.
 	d.Settings.Tailscale = prev.Settings.Tailscale
+	var rawTop map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &rawTop) == nil {
+		if _, hasRulesKey := rawTop["rules"]; hasRulesKey {
+			d.RulesInitialized = true
+		}
+	}
+	if d.Rules != nil {
+		d.RulesInitialized = true
+	}
 	s.data = d
 	s.normalizeLocked()
 	return s.commitLocked(prev)
+}
+
+func (s *Store) LastSyncTxID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.LastSyncTxID
 }
 
 // ReplaceSyncedState atomically applies a Cloud Sync restore across settings, subscriptions,
@@ -2618,6 +2846,21 @@ func (s *Store) ReplaceSyncedState(
 	routingProfiles []model.RoutingProfile,
 	customRuleSets []model.RuleSetEntry,
 ) error {
+	return s.ReplaceSyncedStateWithTx(settings, groups, profiles, rules, policyGroups, routingProfiles, customRuleSets, "")
+}
+
+// ReplaceSyncedStateWithTx persists a Cloud Sync restore together with the authoritative `txID`
+// inside the same atomic state file write so crash recovery can verify commit completion (P1-11).
+func (s *Store) ReplaceSyncedStateWithTx(
+	settings model.AppSettings,
+	groups []model.ProxyGroup,
+	profiles []model.ProxyProfile,
+	rules []model.RoutingRule,
+	policyGroups []model.PolicyGroup,
+	routingProfiles []model.RoutingProfile,
+	customRuleSets []model.RuleSetEntry,
+	txID string,
+) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
@@ -2625,7 +2868,11 @@ func (s *Store) ReplaceSyncedState(
 	s.data.Settings = settings
 	s.data.Groups = append([]model.ProxyGroup(nil), groups...)
 	s.data.Profiles = cloneProxyProfiles(profiles)
-	s.data.Rules = append([]model.RoutingRule(nil), rules...)
+	s.data.Rules = append([]model.RoutingRule{}, rules...)
+	s.data.RulesInitialized = true
+	if strings.TrimSpace(txID) != "" {
+		s.data.LastSyncTxID = strings.TrimSpace(txID)
+	}
 	if policyGroups != nil {
 		s.data.PolicyGroups = append([]model.PolicyGroup(nil), policyGroups...)
 	}
@@ -3138,13 +3385,34 @@ func (s *Store) EffectivePolicyGroupsForSub(groupID int64) ([]model.PolicyGroup,
 // else built-in "default") and returns its ordered rules plus the fallback outbound.
 // A full configuration can specify just a final target without any preceding rules.
 func (s *Store) EffectiveRoutingForGroup(groupID int64, policyMode bool, globalProfileID string) ([]model.RoutingRule, string) {
-	grp, _ := s.GetGroup(groupID)
-	if policyMode && grp.FinalOutbound != "" {
-		s.mu.RLock()
-		grp.FinalOutbound = s.effectiveFinalLocked(grp)
-		s.mu.RUnlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var grp model.ProxyGroup
+	for _, g := range s.data.Groups {
+		if g.ID == groupID {
+			grp = g
+			break
+		}
 	}
-	rules, profile := ResolveRouting(grp, s.Rules(), s.RoutingProfiles(), policyMode, globalProfileID)
+	if policyMode && grp.FinalOutbound != "" {
+		grp.FinalOutbound = s.effectiveFinalLocked(grp)
+	}
+	rules, profile := ResolveRouting(grp, s.rulesLocked(), s.routingProfilesLocked(), policyMode, globalProfileID)
+	// During a split restore, an owned rule must not bind to a same-name
+	// global policy. Keep the original target in storage until its owner arrives.
+	if policyMode && grp.ID > 0 && strings.EqualFold(grp.ImportMode, "FULL_CONFIG") && profile.OriginGroupId == grp.ID {
+		owned := make(map[string]bool)
+		for _, pg := range s.data.PolicyGroups {
+			if pg.OriginGroupId == grp.ID {
+				owned[pg.Tag] = true
+			}
+		}
+		for i, r := range rules {
+			if tag, ok := strings.CutPrefix(strings.TrimSpace(r.Outbound), "pg:"); ok && !owned[tag] {
+				rules[i].Outbound = "block"
+			}
+		}
+	}
 	return rules, profile.DefaultOutbound
 }
 

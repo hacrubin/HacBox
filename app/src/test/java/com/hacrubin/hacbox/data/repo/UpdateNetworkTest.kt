@@ -77,6 +77,8 @@ class UpdateNetworkTest {
         }
     }
 
+    private val trustedReleaseBase = "https://github.com/hacrubin/HacBox/releases/download/v1.2.3"
+
     private fun release(base: String, extra: String = ""): String = """
         [{
           "tag_name":"v1.2.3",
@@ -97,7 +99,7 @@ class UpdateNetworkTest {
 
     @Test
     fun splitBodySurvivesAlternatingProxyAndDirectChecks() = runBlocking {
-        val json = release("http://127.0.0.1")
+        val json = release(trustedReleaseBase)
         Endpoint { Reply(json, delayMs = 80) }.use { origin ->
             Endpoint { Reply(json, delayMs = 80) }.use { proxy ->
                 for (port in listOf(proxy.port, null, null, proxy.port)) {
@@ -112,7 +114,7 @@ class UpdateNetworkTest {
 
     @Test
     fun proxyErrorsAndInvalidBodiesFallBackToDirect() = runBlocking {
-        val json = release("http://127.0.0.1")
+        val json = release(trustedReleaseBase)
         val failures = listOf(
             Reply(json, truncate = true),
             Reply("<html>sign in</html>"),
@@ -134,7 +136,7 @@ class UpdateNetworkTest {
 
     @Test
     fun directCanWinWhileProxyBodyIsStillPending() = runBlocking {
-        val json = release("http://127.0.0.1")
+        val json = release(trustedReleaseBase)
         Endpoint { Reply(json, delayMs = 60) }.use { origin ->
             Endpoint { Reply(json, delayMs = 6000) }.use { proxy ->
                 val result = withTimeout(4000) {
@@ -271,7 +273,7 @@ class UpdateNetworkTest {
             }
         """.trimIndent()
         Endpoint { Reply(feedJson) }.use { feed ->
-            Endpoint { Reply(release("http://127.0.0.1")) }.use { api ->
+            Endpoint { Reply(release(trustedReleaseBase)) }.use { api ->
                 val result = UpdateManager.checkForUpdates(null, api.url, "${feed.url}/updates/latest.json").getOrThrow()
                 assertEquals("2.0.0", result.app?.latestVersion)
                 assertEquals(20099, result.app?.versionCode)
@@ -314,7 +316,7 @@ class UpdateNetworkTest {
                 """.trimIndent(),
             ),
         )
-        Endpoint { Reply(release("http://127.0.0.1")) }.use { api ->
+        Endpoint { Reply(release(trustedReleaseBase)) }.use { api ->
             for (bad in badFeeds) {
                 Endpoint { bad }.use { feed ->
                     val res = UpdateManager.checkForUpdates(null, api.url, "${feed.url}/latest.json").getOrThrow()
@@ -407,7 +409,7 @@ class UpdateNetworkTest {
 
         // When GitHub API confirms the newer 1.2.3 release, it wins over the stale feed.
         Endpoint { Reply(staleFeed) }.use { feed ->
-            Endpoint { Reply(release("http://127.0.0.1")) }.use { api ->
+            Endpoint { Reply(release(trustedReleaseBase)) }.use { api ->
                 val res = UpdateManager.checkForUpdates(
                     proxyPort = null,
                     apiUrl = api.url,
@@ -427,7 +429,7 @@ class UpdateNetworkTest {
             [{
               "tag_name": "v1.5.0-beta.1",
               "prerelease": true,
-              "assets": [{"name": "HacBox-v1.5.0-beta.1-arm64-v8a.apk", "browser_download_url": "http://127.0.0.1/beta.apk"}]
+              "assets": [{"name": "HacBox-v1.5.0-beta.1-arm64-v8a.apk", "browser_download_url": "https://github.com/hacrubin/HacBox/releases/download/v1.5.0-beta.1/beta.apk"}]
             }]
         """.trimIndent()
         val betaFeed = """
@@ -450,6 +452,67 @@ class UpdateNetworkTest {
                 val res = UpdateManager.checkForUpdates(null, api.url, "${feed.url}/latest.json").getOrThrow()
                 assertNull(res.app)
             }
+        }
+    }
+
+    @Test
+    fun githubApiFallbackRejectsUntrustedDownloadUrlsSanitizesHtmlUrlAndPicksHighestSemVer() = runBlocking {
+        val apiPayload = """
+            [
+              {
+                "tag_name": "v1.2.0",
+                "html_url": "https://evil.example/phish",
+                "assets": [{
+                  "name": "HacBox-v1.2.0-arm64-v8a.apk",
+                  "browser_download_url": "https://github.com/hacrubin/HacBox/releases/download/v1.2.0/HacBox-v1.2.0-arm64-v8a.apk",
+                  "digest": "sha256:$hash"
+                }]
+              },
+              {
+                "tag_name": "v1.10.0",
+                "html_url": "https://evil.example/phish-v10",
+                "assets": [{
+                  "name": "HacBox-v1.10.0-arm64-v8a.apk",
+                  "browser_download_url": "https://github.com/hacrubin/HacBox/releases/download/v1.10.0/HacBox-v1.10.0-arm64-v8a.apk",
+                  "digest": "sha256:$hash"
+                }]
+              },
+              {
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/hacrubin/HacBox/releases/tag/v9.9.9",
+                "assets": [{
+                  "name": "HacBox-v9.9.9-arm64-v8a.apk",
+                  "browser_download_url": "https://evil.example/HacBox-v9.9.9-arm64-v8a.apk",
+                  "digest": "sha256:$hash"
+                }]
+              }
+            ]
+        """.trimIndent()
+        Endpoint { Reply(apiPayload) }.use { api ->
+            val res = UpdateManager.checkForUpdates(null, api.url, null).getOrThrow()
+            assertEquals("1.10.0", res.app?.latestVersion)
+            assertEquals(UpdateManager.GITHUB_RELEASES_URL, res.app?.htmlUrl)
+        }
+
+        // Untrusted SHA256SUMS.txt URL must fail closed rather than silently skipping checksum resolution.
+        val evilMetaPayload = """
+            [{
+              "tag_name": "v2.0.0",
+              "assets": [
+                {
+                  "name": "HacBox-v2.0.0-arm64-v8a.apk",
+                  "browser_download_url": "https://github.com/hacrubin/HacBox/releases/download/v2.0.0/HacBox-v2.0.0-arm64-v8a.apk"
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://evil.example/SHA256SUMS.txt"
+                }
+              ]
+            }]
+        """.trimIndent()
+        Endpoint { Reply(evilMetaPayload) }.use { api ->
+            val res = UpdateManager.checkForUpdates(null, api.url, null)
+            assertFalse(res.isSuccess)
         }
     }
 }

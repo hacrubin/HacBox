@@ -58,6 +58,15 @@ data class McpStrings(
     val success: String,
     val rejected: String,
     val failure: String,
+    val transportsSection: String,
+    val permissionsSection: String,
+    val securitySection: String,
+    val tempLeaseLabel: String,
+    val tempLeaseOff: String,
+    val tempLease15m: String,
+    val tempLease60m: String,
+    val statusRunning: (Int) -> String,
+    val statusReady: String,
 )
 
 @Immutable
@@ -122,6 +131,8 @@ interface HacBoxStrings {
     val importFileToGroup: String
     val exportTxtFile: String
     val exportYamlFile: String
+    val importMenuTitle: String
+    val exportMenuTitle: String
     val documentPickerUnavailable: String
     val groupFileTooLarge: String
     val groupFileInvalid: String
@@ -608,6 +619,9 @@ interface HacBoxStrings {
     val toolsRuleSetsTitle: String
     val toolsRuleSetsCount: (Int) -> String
     val toolsUpdatesTitle: String
+    val toolsRoutingSection: String
+    val toolsServicesSection: String
+    val toolsSystemSection: String
     val dashboardActionConnect: String
     val dashboardActionDisconnect: String
     val dashboardDurationLabel: String
@@ -697,6 +711,53 @@ interface HacBoxStrings {
     val tailscaleNotSetValue: String
     val tailscaleNotLoadedInConfig: String
     val tailscaleNotLoadedDesc: String
+    val tailscaleUseBrowserLogin: String
+    val tailscaleRetryLogin: String
+    val tailscaleSwitchToProxyDetour: String
+    val tailscaleAuthKeyWaitingHint: String
+    val tailscaleFetchingAuthUrlHint: String
+    val tailscaleDirectDetourHint: String
+    val tailscaleResetLoginBtn: String
+    // Modular Cloud Sync v2
+    val syncModulesSection: String
+    val syncDetailsSection: String
+    val syncModSubscriptions: String
+    val syncModPolicyGroups: String
+    val syncModRouting: String
+    val syncModCustomRuleSets: String
+    val syncModProxyNetwork: String
+    val syncModPerApp: String
+    val syncModAppearance: String
+    val syncBadgeChanged: String
+    val syncBadgeSynced: String
+    val syncBadgeIncompatible: String
+    val syncBadgeAbsent: String
+    val syncSelectAll: String
+    val syncTestConnection: String
+    val syncConnectionOk: String
+    // Fine-grained TUN Settings
+    val tunSettingsTitle: String
+    val tunIpv6Title: String
+    val tunRoutingSection: String
+    val tunBypassPrivateTitle: String
+    val tunPrivateCidrsTitle: String
+    val tunPrivateCidrsEmpty: String
+    val tunAllowBypassVpnTitle: String
+    val tunAddressSection: String
+    val tunInet4Title: String
+    val tunInet6Title: String
+    val tunMtuInvalid: String
+    val tunCidrInvalid: String
+    val tunInet4Invalid: String
+    val tunInet6Invalid: String
+    val tunResetDefaultsTitle: String
+    val tunResetDefaultsHint: String
+    val tunResetDefaultsConfirm: String
+    val tunDefaultsRestored: String
+    // Routing reorder
+    val routingReorderTitle: String
+    val routingReorderDone: String
+    val routingReorderHint: String
     fun dashboardStyleLabel(style: DashboardStyle): String = when (style) {
         DashboardStyle.CLASSIC -> dashboardStyleClassic
         DashboardStyle.LANDMARK -> dashboardStyleLandmark
@@ -762,7 +823,7 @@ interface HacBoxStrings {
 
 object StringsZhCn : HacBoxStrings {
     override val mcp = McpStrings(
-        title = "HTTP / 远程 MCP",
+        title = "MCP 服务",
         off = "已关闭",
         ready = "已就绪",
         waiting = "等待 Tailscale 登录及 HTTPS",
@@ -771,7 +832,7 @@ object StringsZhCn : HacBoxStrings {
         failed = "未能应用，请检查端口和权限",
         active = "活跃请求",
         requests = "累计请求",
-        loopback = "本机回环 HTTP",
+        loopback = "本机 HTTP",
         tailnet = "Tailscale 私有 HTTPS",
         publicHttps = "Funnel 公网 HTTPS",
         warning = "这会在公网开放控制入口。持有地址和令牌的人将获得所选权限，建议保持只读。",
@@ -792,7 +853,7 @@ object StringsZhCn : HacBoxStrings {
         copyUrl = "复制 MCP 地址",
         copyToken = "复制 Bearer 令牌",
         copyConfig = "复制客户端 JSON",
-        help = "Muse / Cherry Studio / Chatbox 请选择 Streamable HTTP，填入 MCP 地址。认证选 Bearer 并粘贴令牌，或将 Authorization 请求头设为 Bearer 加空格和令牌。",
+        help = "支持 Streamable HTTP 的客户端填入 MCP 地址并使用 Bearer 令牌认证。",
         rotateToken = "轮换令牌",
         rotatePath = "轮换 Funnel 路径",
         confirmRotate = "旧值将立即失效，请更新已连接的客户端。",
@@ -805,6 +866,15 @@ object StringsZhCn : HacBoxStrings {
         success = "已完成",
         rejected = "已拒绝",
         failure = "操作未完成",
+        transportsSection = "传输方式",
+        permissionsSection = "权限与安全",
+        securitySection = "审计与凭据",
+        tempLeaseLabel = "临时写权限",
+        tempLeaseOff = "关闭",
+        tempLease15m = "15 分钟",
+        tempLease60m = "1 小时",
+        statusRunning = { n -> if (n > 0) "运行中  $n 活跃请求" else "运行中" },
+        statusReady = "已开启",
     )
     override val tabDashboard = "仪表盘"
     override val tabProxies = "代理"
@@ -857,9 +927,11 @@ object StringsZhCn : HacBoxStrings {
     override val noNodesHint = "在配置页导入订阅或添加节点"
     override val importFromClipboard = "从剪贴板导入"
     override val importLocalFile = "从本地文件导入"
-    override val importFileToGroup = "从文件导入到此分组"
-    override val exportTxtFile = "导出为 TXT 文件"
-    override val exportYamlFile = "导出为 YAML 文件"
+    override val importFileToGroup = "从文件导入"
+    override val exportTxtFile = "导出为 TXT"
+    override val exportYamlFile = "导出为 YAML"
+    override val importMenuTitle = "导入"
+    override val exportMenuTitle = "导出"
     override val documentPickerUnavailable = "找不到文件选择器"
     override val groupFileTooLarge = "文件大小不能超过 16 MiB"
     override val groupFileInvalid = "请选择非空的 UTF-8 文本文件"
@@ -1201,7 +1273,7 @@ object StringsZhCn : HacBoxStrings {
     override val egressLocationLabel = "地区"
     override val egressSourceLabel = "来源"
     override val egressFullIpLabel = "完整 IP"
-    override val cloudSyncTitle = "跨平台云同步"
+    override val cloudSyncTitle = "云同步"
     override val cloudSyncSubtitle = "通过 WebDAV 在 Android、Windows 与 macOS 之间同步配置"
     override val cloudSyncProviderSection = "同步通道"
     override val cloudSyncProviderNone = "未启用"
@@ -1347,6 +1419,9 @@ object StringsZhCn : HacBoxStrings {
     override val toolsRuleSetsTitle = "规则集"
     override val toolsRuleSetsCount: (Int) -> String = { "$it 项" }
     override val toolsUpdatesTitle = "软件与内核更新"
+    override val toolsRoutingSection = "路由与分流"
+    override val toolsServicesSection = "网络服务"
+    override val toolsSystemSection = "系统与数据"
     override val dashboardActionConnect = "连接"
     override val dashboardActionDisconnect = "断开"
     override val dashboardDurationLabel = "连接时长"
@@ -1437,11 +1512,55 @@ object StringsZhCn : HacBoxStrings {
     override val tailscaleNotSetValue = "未设置"
     override val tailscaleNotLoadedInConfig = "当前配置未加载"
     override val tailscaleNotLoadedDesc = "当前运行配置（如完整自定义 JSON）未包含 Tailscale 端点。"
+    override val tailscaleUseBrowserLogin = "改用浏览器登录"
+    override val tailscaleRetryLogin = "重新获取链接"
+    override val tailscaleSwitchToProxyDetour = "切换代理前置"
+    override val tailscaleAuthKeyWaitingHint = "认证密钥未生效，可能已过期或控制服务器不可达"
+    override val tailscaleFetchingAuthUrlHint = "正在向控制服务器获取登录链接…"
+    override val tailscaleDirectDetourHint = "当前为直连，若持续等待可将前置代理切换为「跟随当前代理」"
+    override val tailscaleResetLoginBtn = "重置登录状态"
+    override val syncModulesSection = "同步模块"
+    override val syncDetailsSection = "同步详情"
+    override val syncModSubscriptions = "订阅与代理节点"
+    override val syncModPolicyGroups = "策略组"
+    override val syncModRouting = "分流方案与规则"
+    override val syncModCustomRuleSets = "自定义规则集"
+    override val syncModProxyNetwork = "核心与 DNS 参数"
+    override val syncModPerApp = "分应用名单"
+    override val syncModAppearance = "外观与界面偏好"
+    override val syncBadgeChanged = "有变更"
+    override val syncBadgeSynced = "已一致"
+    override val syncBadgeIncompatible = "跨平台隔离"
+    override val syncBadgeAbsent = "云端未含"
+    override val syncSelectAll = "全选"
+    override val syncTestConnection = "测试连接"
+    override val syncConnectionOk = "WebDAV 连接正常"
+    override val tunSettingsTitle = "TUN 设置"
+    override val tunIpv6Title = "TUN IPv6"
+    override val tunRoutingSection = "路由"
+    override val tunBypassPrivateTitle = "绕过私有网段"
+    override val tunPrivateCidrsTitle = "私有网段"
+    override val tunPrivateCidrsEmpty = "未设置"
+    override val tunAllowBypassVpnTitle = "允许绕过 VPN"
+    override val tunAddressSection = "TUN 地址"
+    override val tunInet4Title = "TUN IPv4 网段"
+    override val tunInet6Title = "TUN IPv6 网段"
+    override val tunMtuInvalid = "MTU 需为 1280 到 9000 之间的整数"
+    override val tunCidrInvalid = "包含无效网段，请使用逗号分隔的标准 CIDR（如 10.0.0.0/8）"
+    override val tunInet4Invalid = "请输入有效的 IPv4 网段（前缀 /8 到 /30，不能为网络或广播地址）"
+    override val tunInet6Invalid = "请输入有效的 IPv6 网段（前缀 /64 到 /126）"
+    override val tunResetDefaultsTitle = "恢复默认 TUN 配置"
+    override val tunResetDefaultsHint = "将恢复默认 MTU、协议栈、私有网段与 TUN 地址。"
+    override val tunResetDefaultsConfirm = "恢复默认"
+    override val tunDefaultsRestored = "已恢复默认 TUN 配置"
+    override val routingReorderTitle = "调整顺序"
+    override val routingReorderDone = "完成"
+    override val routingReorderHint = "拖动右侧手柄调整规则匹配优先级"
 }
 
 object StringsZhTw : HacBoxStrings {
     override val mcp = McpStrings(
-        title = "HTTP / 遠端 MCP",
+        title = "MCP 服務",
         off = "已關閉",
         ready = "已就緒",
         waiting = "等待 Tailscale 登入及 HTTPS",
@@ -1450,7 +1569,7 @@ object StringsZhTw : HacBoxStrings {
         failed = "未能套用，請檢查連接埠和權限",
         active = "使用中請求",
         requests = "累計請求",
-        loopback = "本機回環 HTTP",
+        loopback = "本機 HTTP",
         tailnet = "Tailscale 私人 HTTPS",
         publicHttps = "Funnel 公開 HTTPS",
         warning = "這會在公網開放控制入口。持有位址和權杖的人將取得所選權限，建議維持唯讀。",
@@ -1471,7 +1590,7 @@ object StringsZhTw : HacBoxStrings {
         copyUrl = "複製 MCP 位址",
         copyToken = "複製 Bearer 權杖",
         copyConfig = "複製用戶端 JSON",
-        help = "Muse / Cherry Studio / Chatbox 請選擇 Streamable HTTP，填入 MCP 位址。驗證選 Bearer 並貼上權杖，或將 Authorization 標頭設為 Bearer 加空格和權杖。",
+        help = "支援 Streamable HTTP 的用戶端填入 MCP 位址並使用 Bearer 權杖驗證。",
         rotateToken = "輪替權杖",
         rotatePath = "輪替 Funnel 路徑",
         confirmRotate = "舊值將立即失效，請更新已連線的用戶端。",
@@ -1484,6 +1603,15 @@ object StringsZhTw : HacBoxStrings {
         success = "已完成",
         rejected = "已拒絕",
         failure = "操作未完成",
+        transportsSection = "傳輸方式",
+        permissionsSection = "權限與安全",
+        securitySection = "稽核與憑證",
+        tempLeaseLabel = "臨時寫入權限",
+        tempLeaseOff = "關閉",
+        tempLease15m = "15 分鐘",
+        tempLease60m = "1 小時",
+        statusRunning = { n -> if (n > 0) "執行中  $n 使用中請求" else "執行中" },
+        statusReady = "已開啟",
     )
     override val tabDashboard = "儀表板"
     override val tabProxies = "代理"
@@ -1536,9 +1664,11 @@ object StringsZhTw : HacBoxStrings {
     override val noNodesHint = "在設定檔頁匯入訂閱或新增節點"
     override val importFromClipboard = "從剪貼簿匯入"
     override val importLocalFile = "從本機檔案匯入"
-    override val importFileToGroup = "從檔案匯入此群組"
-    override val exportTxtFile = "匯出為 TXT 檔案"
-    override val exportYamlFile = "匯出為 YAML 檔案"
+    override val importFileToGroup = "從檔案匯入"
+    override val exportTxtFile = "匯出為 TXT"
+    override val exportYamlFile = "匯出為 YAML"
+    override val importMenuTitle = "匯入"
+    override val exportMenuTitle = "匯出"
     override val documentPickerUnavailable = "找不到檔案選擇器"
     override val groupFileTooLarge = "檔案大小不得超過 16 MiB"
     override val groupFileInvalid = "請選擇非空白的 UTF-8 文字檔"
@@ -1880,7 +2010,7 @@ object StringsZhTw : HacBoxStrings {
     override val egressLocationLabel = "地區"
     override val egressSourceLabel = "來源"
     override val egressFullIpLabel = "完整 IP"
-    override val cloudSyncTitle = "跨平台雲端同步"
+    override val cloudSyncTitle = "雲端同步"
     override val cloudSyncSubtitle = "透過 WebDAV 在 Android、Windows 與 macOS 之間同步設定"
     override val cloudSyncProviderSection = "同步通道"
     override val cloudSyncProviderNone = "未啟用"
@@ -2026,6 +2156,9 @@ object StringsZhTw : HacBoxStrings {
     override val toolsRuleSetsTitle = "規則集"
     override val toolsRuleSetsCount: (Int) -> String = { "$it 項" }
     override val toolsUpdatesTitle = "軟體與核心更新"
+    override val toolsRoutingSection = "路由與分流"
+    override val toolsServicesSection = "網路服務"
+    override val toolsSystemSection = "系統與資料"
     override val dashboardActionConnect = "連線"
     override val dashboardActionDisconnect = "斷開"
     override val dashboardDurationLabel = "連線時長"
@@ -2116,11 +2249,55 @@ object StringsZhTw : HacBoxStrings {
     override val tailscaleNotSetValue = "未設定"
     override val tailscaleNotLoadedInConfig = "目前設定未載入"
     override val tailscaleNotLoadedDesc = "目前執行設定（如完整自訂 JSON）未包含 Tailscale 端點。"
+    override val tailscaleUseBrowserLogin = "改用瀏覽器登入"
+    override val tailscaleRetryLogin = "重新取得連結"
+    override val tailscaleSwitchToProxyDetour = "切換代理前置"
+    override val tailscaleAuthKeyWaitingHint = "認證金鑰未生效，可能已過期或控制伺服器無法連線"
+    override val tailscaleFetchingAuthUrlHint = "正在向控制伺服器取得登入連結…"
+    override val tailscaleDirectDetourHint = "目前為直連，若持續等待可將前置代理切換為「跟隨目前代理」"
+    override val tailscaleResetLoginBtn = "重設登入狀態"
+    override val syncModulesSection = "同步模組"
+    override val syncDetailsSection = "同步詳情"
+    override val syncModSubscriptions = "訂閱與代理節點"
+    override val syncModPolicyGroups = "策略組"
+    override val syncModRouting = "分流方案與規則"
+    override val syncModCustomRuleSets = "自訂規則集"
+    override val syncModProxyNetwork = "核心與 DNS 參數"
+    override val syncModPerApp = "分應用程式名單"
+    override val syncModAppearance = "外觀與介面偏好"
+    override val syncBadgeChanged = "有變更"
+    override val syncBadgeSynced = "已一致"
+    override val syncBadgeIncompatible = "跨平台隔離"
+    override val syncBadgeAbsent = "雲端未含"
+    override val syncSelectAll = "全選"
+    override val syncTestConnection = "測試連線"
+    override val syncConnectionOk = "WebDAV 連線正常"
+    override val tunSettingsTitle = "TUN 設定"
+    override val tunIpv6Title = "TUN IPv6"
+    override val tunRoutingSection = "路由"
+    override val tunBypassPrivateTitle = "繞過私有網段"
+    override val tunPrivateCidrsTitle = "私有網段"
+    override val tunPrivateCidrsEmpty = "未設定"
+    override val tunAllowBypassVpnTitle = "允許繞過 VPN"
+    override val tunAddressSection = "TUN 位址"
+    override val tunInet4Title = "TUN IPv4 網段"
+    override val tunInet6Title = "TUN IPv6 網段"
+    override val tunMtuInvalid = "MTU 須為 1280 到 9000 之間的整數"
+    override val tunCidrInvalid = "包含無效網段，請使用逗號分隔的標準 CIDR（如 10.0.0.0/8）"
+    override val tunInet4Invalid = "請輸入有效的 IPv4 網段（前綴 /8 到 /30，不能為網路或廣播位址）"
+    override val tunInet6Invalid = "請輸入有效的 IPv6 網段（前綴 /64 到 /126）"
+    override val tunResetDefaultsTitle = "還原預設 TUN 設定"
+    override val tunResetDefaultsHint = "將還原預設 MTU、協定堆疊、私有網段與 TUN 位址。"
+    override val tunResetDefaultsConfirm = "還原預設"
+    override val tunDefaultsRestored = "已還原預設 TUN 設定"
+    override val routingReorderTitle = "調整順序"
+    override val routingReorderDone = "完成"
+    override val routingReorderHint = "拖曳右側控點調整規則比對優先權"
 }
 
 object StringsEn : HacBoxStrings {
     override val mcp = McpStrings(
-        title = "HTTP / Remote MCP",
+        title = "MCP Service",
         off = "Off",
         ready = "Ready",
         waiting = "Waiting for Tailscale and HTTPS",
@@ -2150,12 +2327,12 @@ object StringsEn : HacBoxStrings {
         copyUrl = "Copy MCP URL",
         copyToken = "Copy bearer token",
         copyConfig = "Copy client JSON",
-        help = "In Muse, Cherry Studio or Chatbox choose Streamable HTTP. Paste the MCP URL and use Bearer authentication, or set the Authorization header to Bearer followed by a space and the token.",
+        help = "In Streamable HTTP clients, paste the MCP URL and authenticate with the Bearer token.",
         rotateToken = "Rotate token",
         rotatePath = "Rotate Funnel path",
         confirmRotate = "The old value will stop working. Update your connected clients.",
         rotate = "Rotate",
-        audit = "View audit",
+        audit = "Audit Log",
         snapshots = "Snapshots",
         restore = "Restore",
         confirmRestore = "Restore the configuration from before this change. The running core may reload.",
@@ -2163,6 +2340,15 @@ object StringsEn : HacBoxStrings {
         success = "Done",
         rejected = "Rejected",
         failure = "Action failed",
+        transportsSection = "Transports",
+        permissionsSection = "Permissions & Safety",
+        securitySection = "Audit & Credentials",
+        tempLeaseLabel = "Temporary Write Lease",
+        tempLeaseOff = "Off",
+        tempLease15m = "15 min",
+        tempLease60m = "1 hour",
+        statusRunning = { n -> if (n > 0) "Running  $n active" else "Running" },
+        statusReady = "Enabled",
     )
     override val tabDashboard = "Dashboard"
     override val tabProxies = "Proxies"
@@ -2215,9 +2401,11 @@ object StringsEn : HacBoxStrings {
     override val noNodesHint = "Import a subscription or add nodes in Profiles"
     override val importFromClipboard = "Import from Clipboard"
     override val importLocalFile = "Import from File"
-    override val importFileToGroup = "Import File into Group"
+    override val importFileToGroup = "Import from File"
     override val exportTxtFile = "Export as TXT"
     override val exportYamlFile = "Export as YAML"
+    override val importMenuTitle = "Import"
+    override val exportMenuTitle = "Export"
     override val documentPickerUnavailable = "No file picker available"
     override val groupFileTooLarge = "File exceeds the 16 MiB limit"
     override val groupFileInvalid = "Choose a nonempty UTF-8 text file"
@@ -2705,6 +2893,9 @@ object StringsEn : HacBoxStrings {
     override val toolsRuleSetsTitle = "Rule Sets"
     override val toolsRuleSetsCount: (Int) -> String = { "$it sets" }
     override val toolsUpdatesTitle = "App & Core Updates"
+    override val toolsRoutingSection = "Routing & Split"
+    override val toolsServicesSection = "Network Services"
+    override val toolsSystemSection = "System & Data"
     override val dashboardActionConnect = "Connect"
     override val dashboardActionDisconnect = "Disconnect"
     override val dashboardDurationLabel = "Duration"
@@ -2795,6 +2986,50 @@ object StringsEn : HacBoxStrings {
     override val tailscaleNotSetValue = "Not Set"
     override val tailscaleNotLoadedInConfig = "Not loaded in current config"
     override val tailscaleNotLoadedDesc = "The active runtime config (such as a full custom JSON) does not include a Tailscale endpoint."
+    override val tailscaleUseBrowserLogin = "Switch to Browser Login"
+    override val tailscaleRetryLogin = "Retry Login Link"
+    override val tailscaleSwitchToProxyDetour = "Use Proxy Detour"
+    override val tailscaleAuthKeyWaitingHint = "Auth key did not sign in. It may be expired or the control server is unreachable."
+    override val tailscaleFetchingAuthUrlHint = "Requesting browser sign-in link from control server…"
+    override val tailscaleDirectDetourHint = "Using Direct detour. Switch Control Plane Proxy to Follow Proxy if sign-in stays pending."
+    override val tailscaleResetLoginBtn = "Reset Sign-In State"
+    override val syncModulesSection = "Sync Modules"
+    override val syncDetailsSection = "Sync Details"
+    override val syncModSubscriptions = "Subscriptions & Nodes"
+    override val syncModPolicyGroups = "Policy Groups"
+    override val syncModRouting = "Routing Profiles & Rules"
+    override val syncModCustomRuleSets = "Custom Rule-Sets"
+    override val syncModProxyNetwork = "Core & DNS Settings"
+    override val syncModPerApp = "Per-App List"
+    override val syncModAppearance = "Appearance & Preferences"
+    override val syncBadgeChanged = "Changed"
+    override val syncBadgeSynced = "Synced"
+    override val syncBadgeIncompatible = "Other OS"
+    override val syncBadgeAbsent = "Not in Cloud"
+    override val syncSelectAll = "Select All"
+    override val syncTestConnection = "Test"
+    override val syncConnectionOk = "WebDAV connected"
+    override val tunSettingsTitle = "TUN Settings"
+    override val tunIpv6Title = "TUN IPv6"
+    override val tunRoutingSection = "Routing"
+    override val tunBypassPrivateTitle = "Bypass Private Subnets"
+    override val tunPrivateCidrsTitle = "Private Subnets"
+    override val tunPrivateCidrsEmpty = "Not set"
+    override val tunAllowBypassVpnTitle = "Allow Bypass VPN"
+    override val tunAddressSection = "TUN Address"
+    override val tunInet4Title = "TUN IPv4 Address"
+    override val tunInet6Title = "TUN IPv6 Address"
+    override val tunMtuInvalid = "MTU must be an integer between 1280 and 9000"
+    override val tunCidrInvalid = "Invalid CIDR entry. Use comma-separated CIDRs such as 10.0.0.0/8."
+    override val tunInet4Invalid = "Enter a valid IPv4 host CIDR (/8–/30, excluding network and broadcast)."
+    override val tunInet6Invalid = "Enter a valid IPv6 host CIDR (/64–/126)."
+    override val tunResetDefaultsTitle = "Reset TUN Defaults"
+    override val tunResetDefaultsHint = "Restore default MTU, stack, private subnets, and TUN addresses."
+    override val tunResetDefaultsConfirm = "Reset"
+    override val tunDefaultsRestored = "TUN defaults restored"
+    override val routingReorderTitle = "Reorder Rules"
+    override val routingReorderDone = "Done"
+    override val routingReorderHint = "Drag handles to adjust rule matching priority"
 }
 
 fun resolveStrings(language: AppLanguage): HacBoxStrings = when (language) {

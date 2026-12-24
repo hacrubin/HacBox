@@ -79,6 +79,53 @@ func RuleSetLabel(tag string) string {
 	return safeLabel(tag, true)
 }
 
+func DomainListLabel(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool { return r == ',' || r == ';' || r == '\n' || r == '\r' })
+	if len(parts) > 64 {
+		return "[redacted]"
+	}
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		if DomainLabel(token) != token {
+			return "[redacted]"
+		}
+		out = append(out, token)
+	}
+	return strings.Join(out, ", ")
+}
+
+func CIDRListLabel(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool { return r == ',' || r == ';' || r == '\n' || r == '\r' })
+	if len(parts) > 64 {
+		return "[redacted]"
+	}
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(token)
+		if err != nil || !prefix.IsValid() {
+			return "[redacted]"
+		}
+		out = append(out, token)
+	}
+	return strings.Join(out, ", ")
+}
+
 // RedactDNS is only for the two resolver settings. Never extend the URL
 // exception to node names, subscriptions, arbitrary paths or query strings.
 func RedactDNS(raw string) string {

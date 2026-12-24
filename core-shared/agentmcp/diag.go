@@ -242,7 +242,30 @@ func maskDNSAnswer(ip netip.Addr, store adapter.FakeIPStore) dnsAnswer {
 	return answer
 }
 
+func ResolveDNSServerAlias(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "", true
+	case "direct", "dns-direct":
+		return "dns-direct", true
+	case "remote", "dns-remote":
+		return "dns-remote", true
+	case "local", "dns-local":
+		return "dns-local", true
+	case "physical", "dns-physical":
+		return "dns-physical", true
+	case "tailscale", "dns-tailscale":
+		return "dns-tailscale", true
+	default:
+		return "", false
+	}
+}
+
 func DNSLookup(ctx context.Context, instance *box.Box, domain string) (any, error) {
+	return DNSLookupServer(ctx, instance, domain, "", nil)
+}
+
+func DNSLookupServer(ctx context.Context, instance *box.Box, domain, server string, fallback adapter.DNSTransport) (any, error) {
 	if instance == nil || ctx == nil {
 		return nil, unavailable
 	}
@@ -252,17 +275,40 @@ func DNSLookup(ctx context.Context, instance *box.Box, domain string) (any, erro
 	if _, ok := dns.IsDomainName(domain); !ok {
 		return nil, ErrInvalid
 	}
+	targetTag, ok := ResolveDNSServerAlias(server)
+	if !ok {
+		return nil, ErrInvalid
+	}
 	router := service.FromContext[adapter.DNSRouter](ctx)
 	if router == nil {
 		return nil, unavailable
+	}
+	mgr := service.FromContext[adapter.DNSTransportManager](ctx)
+	opts := adapter.DNSQueryOptions{DisableCache: true, DisableOptimisticCache: true, Timeout: 5 * time.Second}
+	resolvedServer := ""
+	if targetTag != "" {
+		var transport adapter.DNSTransport
+		if mgr != nil {
+			transport, _ = mgr.Transport(targetTag)
+		}
+		if transport == nil && fallback != nil && fallback.Tag() == targetTag {
+			transport = fallback
+		}
+		if transport == nil && targetTag == "dns-physical" && fallback == nil && mgr != nil {
+			transport, _ = mgr.Transport("dns-local")
+		}
+		if transport == nil {
+			return object{"success": false, "available": false, "addresses": []string{}, "answers": []dnsAnswer{}, "server": targetTag, "durationMs": int64(0)}, nil
+		}
+		opts.Transport = transport
+		resolvedServer = Label(transport.Tag())
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	start := time.Now()
 	probe := &dnsProbe{domain: dns.Fqdn(domain), answers: make(map[netip.Addr]string)}
 	ctx = context.WithValue(ctx, dnsProbeKey{}, probe)
-	ips, err := router.Lookup(ctx, domain, adapter.DNSQueryOptions{DisableCache: true, DisableOptimisticCache: true, Timeout: 5 * time.Second})
-	mgr := service.FromContext[adapter.DNSTransportManager](ctx)
+	ips, err := router.Lookup(ctx, domain, opts)
 	var store adapter.FakeIPStore
 	if mgr != nil {
 		if fake := mgr.FakeIP(); fake != nil {
@@ -279,16 +325,19 @@ func DNSLookup(ctx context.Context, instance *box.Box, domain string) (any, erro
 			masked = append(masked, answer.Masked)
 		}
 	}
-	server := strings.Join(probe.servers(ips), ",")
-	if server == "" {
-		server = "auto"
+	serverName := resolvedServer
+	if serverName == "" {
+		serverName = strings.Join(probe.servers(ips), ",")
+	}
+	if serverName == "" {
+		serverName = "auto"
 		if mgr != nil {
 			if all := mgr.Transports(); len(all) == 1 {
-				server = Label(all[0].Tag())
+				serverName = Label(all[0].Tag())
 			}
 		}
 	}
-	return object{"success": err == nil && len(ips) > 0, "addresses": masked, "answers": answers, "server": server, "durationMs": time.Since(start).Milliseconds()}, nil
+	return object{"success": err == nil && len(ips) > 0, "addresses": masked, "answers": answers, "server": serverName, "durationMs": time.Since(start).Milliseconds()}, nil
 }
 
 func UDPTest(ctx context.Context, instance *box.Box, outbound string) (any, error) {

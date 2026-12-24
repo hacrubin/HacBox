@@ -5,10 +5,12 @@ import com.hacrubin.hacbox.data.db.RoutingProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.repo.EgressIpInspector
+import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.belongsToPolicyScope
 import com.hacrubin.hacbox.data.repo.resolveRoutingProfileId
 import com.hacrubin.hacbox.data.repo.validateCandidateConfig
 import kotlinx.serialization.json.*
+import java.io.File
 
 internal class AgentViews(private val app: HacBoxApp, private val audit: AgentAuditStore) {
     private val repo get() = app.repository
@@ -85,6 +87,35 @@ internal class AgentViews(private val app: HacBoxApp, private val audit: AgentAu
         }
     }
 
+    private suspend fun ruleSets(): JsonArray {
+        val dir = RuleSetManager.rulesetDirReadOnly(app)
+        val custom = repo.getAllCustomRuleSets().associateBy { it.tag }
+        val tags = (RuleSetManager.ALL_BUNDLED_TAGS + custom.keys).distinct()
+        return JsonArray(tags.map { tag ->
+            val entry = custom[tag]
+            val isBundled = RuleSetManager.isBundledTag(tag)
+            val format = if (isBundled || entry == null) "binary" else RuleSetManager.normalizeFormat(entry.format, entry.url)
+            val (sizeBytes, ready) = RuleSetManager.inspectLocalFileReadOnly(app, tag, format)
+            val file = File(dir, if (format == "source") "$tag.json" else "$tag.srs")
+            val sourceType = when {
+                isBundled -> "BUNDLED"
+                entry?.sourceType.equals("CATALOG", ignoreCase = true) -> "CATALOG"
+                else -> "REMOTE"
+            }
+            val lastUpdatedMs = entry?.lastUpdatedMs?.takeIf { it > 0L }
+                ?: file.takeIf { it.exists() }?.lastModified()
+                ?: 0L
+            buildJsonObject {
+                put("tag", ruleSetLabel(tag))
+                put("sourceType", sourceType)
+                put("format", format)
+                put("ready", ready)
+                put("sizeBytes", sizeBytes)
+                put("lastUpdatedMs", lastUpdatedMs)
+            }
+        })
+    }
+
     suspend fun read(method: String, p: AgentParams, s: AppSettings): JsonElement? = when (method) {
         "agent/status" -> buildJsonObject {
             put("state", controller.coreState.value.name)
@@ -145,6 +176,7 @@ internal class AgentViews(private val app: HacBoxApp, private val audit: AgentAu
         })
         "agent/route/explain" -> route(s)
         "agent/routing/get" -> routing(p, s)
+        "agent/ruleset/list" -> ruleSets()
         "agent/appProxy/installed" -> installed(p)
         "agent/appProxy/list" -> buildJsonObject {
             put("enabled", s.perAppEnabled)

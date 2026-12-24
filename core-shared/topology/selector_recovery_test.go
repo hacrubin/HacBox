@@ -134,3 +134,63 @@ func TestSelectorRecoveryForDetour(t *testing.T) {
 		})
 	}
 }
+
+func TestUnresolvedExplicitMembersNeverUseActiveNode(t *testing.T) {
+	for _, ref := range []string{"node:404", "pg:removed", "removed"} {
+		res, err := topology.Compile(topology.CompileRequest{
+			ActiveProfileID: 1, ActiveGroupID: 1, Profiles: sampleProfiles()[:2],
+			PolicyGroupsEnabled: true, OutboundMode: "RULE",
+			PolicyGroups: []topology.PolicyGroupInput{{Tag: "Main", MemberRefs: []string{ref}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.NeedsBlock {
+			t.Fatalf("unresolved %s did not block", ref)
+		}
+		for _, ob := range res.Outbounds {
+			if ob["tag"] == "Main" && !slices.Equal(ob["outbounds"].([]string), []string{"block"}) {
+				t.Fatalf("unresolved %s: %+v", ref, ob)
+			}
+		}
+	}
+}
+
+func TestMissingPrivateDetourNeverBorrowsGlobal(t *testing.T) {
+	p := sampleProfiles()[0]
+	p.ID = 1
+	p.GroupID = 7
+	p.OwnedPolicyOnly = true
+	p.Config.DetourRef = "pg:Entry"
+	global := topology.PolicyGroupInput{Tag: "Entry", Type: "selector", MemberRefs: []string{"direct"}, Selected: "direct"}
+	req := topology.CompileRequest{ActiveProfileID: 1, ActiveGroupID: 7, Profiles: []topology.ProfileInput{p}, AllPolicyGroups: []topology.PolicyGroupInput{global}, OutboundMode: "RULE"}
+	if _, err := topology.Compile(req); err == nil || !strings.Contains(err.Error(), "Entry") {
+		t.Fatalf("expected missing owned detour, got %v", err)
+	}
+	if _, err := topology.CompileForUrlTest(req, 1, "probe"); err == nil {
+		t.Fatal("single probe borrowed global")
+	}
+	if _, err := topology.NewBatchUrlTestCompiler(req.Profiles, req.AllPolicyGroups, "", "").CompileTarget(1, "probe", 7); err == nil {
+		t.Fatal("batch probe borrowed global")
+	}
+	req.Profiles[0].OwnedPolicyOnly = false
+	if _, err := topology.Compile(req); err != nil {
+		t.Fatalf("manual global detour: %v", err)
+	}
+	req.Profiles[0].OwnedPolicyOnly = true
+	relay := sampleProfiles()[1]
+	relay.ID = 2
+	relay.GroupID = 7
+	req.Profiles = append(req.Profiles, relay)
+	req.AllPolicyGroups = append(req.AllPolicyGroups, topology.PolicyGroupInput{OriginGroupID: 7, Tag: "Entry", Type: "selector", MemberRefs: []string{"node:2"}, Selected: "node:2"})
+	built, err := topology.Compile(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ob := range built.Outbounds {
+		if ob["tag"] == "proxy" && ob["detour"] != nil {
+			return
+		}
+	}
+	t.Fatalf("missing private relay: %+v", built.Outbounds)
+}

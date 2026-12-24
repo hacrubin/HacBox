@@ -306,6 +306,7 @@ type Server struct {
 	stateRev  atomic.Uint64
 	bootstrap atomic.Uint32
 
+	syncMu                   sync.Mutex
 	rulesMu                  sync.Mutex
 	settingsMu               sync.Mutex
 	opMu                     sync.Mutex
@@ -421,12 +422,21 @@ type Server struct {
 
 func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 	userfile.SetTargetOwnerFromSpec(userSID)
+	rsm := engine.NewRuleSetManager(dataDir, rulesetDir)
+	publication, err := rsm.LockPublication()
+	if err != nil {
+		return nil, fmt.Errorf("lock rule-set publication: %w", err)
+	}
+	defer publication.Close()
 	st, err := store.Open(dataDir)
 	if err != nil {
 		return nil, err
 	}
 	eng := engine.New(filepath.Join(dataDir, "runtime"), filepath.Join(dataDir, "tmp"))
-	rsm := engine.NewRuleSetManager(dataDir, rulesetDir)
+	// P1-11 (T28): Recover any interrupted rule-set publish journal BEFORE core start or RPC serving.
+	if _, recErr := rsm.RecoverPendingJournal(st.LastSyncTxID()); recErr != nil {
+		return nil, fmt.Errorf("recover rule-set publish journal: %w", recErr)
+	}
 	_ = rsm.EnsureBundled()
 
 	exe, _ := os.Executable()
@@ -822,6 +832,18 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 		wg.Add(1)
 		go func(rq Request) {
 			defer wg.Done()
+			defer func() {
+				// P1-13: Isolate unexpected panics inside RPC handlers so a malformed input
+				// can never terminate the core daemon process.
+				if rec := recover(); rec != nil {
+					s.engine.LogHub().AppendSystem(4, fmt.Sprintf("recovered panic in RPC %s: %v", rq.Method, rec))
+					_ = cc.send(Response{
+						JSONRPC: "2.0",
+						ID:      rq.ID,
+						Error:   &RPCError{Code: -32603, Message: fmt.Sprintf("internal error: %v", rec)},
+					})
+				}
+			}()
 			res, err := s.dispatchFrom(cc, rq.Method, rq.Params)
 			resp := Response{JSONRPC: "2.0", ID: rq.ID}
 			if err != nil {
@@ -3025,6 +3047,15 @@ func projectAppSettingsFields(base, incoming model.AppSettings, fields []string)
 	if _, ok := wanted["agentControl.notifyGuiOnWrite"]; ok {
 		out.AgentControl.NotifyGuiOnWrite = incoming.AgentControl.NotifyGuiOnWrite
 	}
+	var tailscaleSubFields []string
+	for f := range wanted {
+		if sub, ok := strings.CutPrefix(f, "tailscale."); ok && sub != "" {
+			tailscaleSubFields = append(tailscaleSubFields, sub)
+		}
+	}
+	if len(tailscaleSubFields) > 0 {
+		out.Tailscale = projectTailscaleFields(out.Tailscale, incoming.Tailscale, tailscaleSubFields)
+	}
 	outVal := reflect.ValueOf(&out).Elem()
 	inVal := reflect.ValueOf(incoming)
 	t := outVal.Type()
@@ -3486,14 +3517,58 @@ func (s *Server) applyPolicyTemplate(language string) error {
 	return nil
 }
 
+// Keep UI, MCP and sync writers in the same order across service handoffs.
+// Never take this lock from a read-only or dry-run path.
+func (s *Server) lockRuleSetWriter() (func(), error) {
+	s.rulesMu.Lock()
+	if s.rules == nil {
+		return s.rulesMu.Unlock, nil
+	}
+	guard, err := s.rules.LockPublication()
+	if err != nil {
+		s.rulesMu.Unlock()
+		return nil, err
+	}
+	release := func() { guard.Close(); s.rulesMu.Unlock() }
+	if err = s.store.CheckCurrent(); err == nil {
+		_, err = s.rules.RecoverPendingJournal(s.store.LastSyncTxID())
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// Downloads must not hold the cross-process publication lock. Recheck
+// the metadata snapshot after acquiring it, before backing up or publishing.
+func (s *Server) lockFetchedRuleSets(ctx context.Context, before []model.RuleSetEntry) (func(), error) {
+	release, err := s.lockRuleSetWriter()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	if !reflect.DeepEqual(before, s.store.CustomRuleSets()) {
+		release()
+		return nil, errors.New("custom rule-sets changed during download; please retry")
+	}
+	return release, nil
+}
+
 func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error) {
 	return s.dispatchFrom(nil, method, rawParams)
 }
 func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.RawMessage) (any, error) {
 	switch method {
-	case "ruleset/save", "ruleset/update", "ruleset/updateAll", "ruleset/delete":
-		s.rulesMu.Lock()
-		defer s.rulesMu.Unlock()
+	case "ruleset/delete":
+		release, err := s.lockRuleSetWriter()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 	switch method {
 	case "agent/remote/status", "agent/remote/update", "agent/remote/rotate", "agent/remote/copy":
@@ -4748,6 +4823,16 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
+		before := s.store.CustomRuleSets()
+		downloaded, file, err := s.rules.FetchEntry(ctx, entry, settings.RuleSetSource, proxyPort)
+		if err != nil {
+			return nil, err
+		}
+		release, err := s.lockFetchedRuleSets(ctx, before)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		prevBackup := s.rules.BackupLocalFiles(tag)
 		if bkErr := prevBackup.Err(); bkErr != nil {
 			return nil, fmt.Errorf("backup existing rule-set %q failed: %w", tag, bkErr)
@@ -4760,9 +4845,8 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				break
 			}
 		}
-		downloaded, err := s.rules.DownloadEntry(ctx, entry, settings.RuleSetSource, proxyPort)
-		if err != nil {
-			return nil, err
+		if err := s.rules.RestoreLocalFiles(file); err != nil {
+			return nil, errors.Join(err, s.rules.RestoreLocalFiles(prevBackup))
 		}
 		saved, err := s.store.SaveCustomRuleSet(downloaded)
 		if err != nil {
@@ -4813,12 +4897,13 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
+		before := s.store.CustomRuleSets()
 		var target model.RuleSetEntry
 		isCustom := false
 		if engine.IsBundledRuleSetTag(tag) {
 			target = model.RuleSetEntry{Tag: tag, Name: tag, SourceType: "BUNDLED", Format: "binary", MirrorAware: true}
 		} else {
-			for _, rs := range s.store.CustomRuleSets() {
+			for _, rs := range before {
 				if strings.EqualFold(rs.Tag, tag) {
 					target = rs
 					isCustom = true
@@ -4829,13 +4914,21 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				return nil, fmt.Errorf("rule-set %q not found", tag)
 			}
 		}
+		updated, file, err := s.rules.FetchEntry(ctx, target, settings.RuleSetSource, proxyPort)
+		if err != nil {
+			return nil, err
+		}
+		release, err := s.lockFetchedRuleSets(ctx, before)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		prevBackup := s.rules.BackupLocalFiles(tag)
 		if bkErr := prevBackup.Err(); bkErr != nil {
 			return nil, fmt.Errorf("backup existing rule-set %q failed: %w", tag, bkErr)
 		}
-		updated, err := s.rules.DownloadEntry(ctx, target, settings.RuleSetSource, proxyPort)
-		if err != nil {
-			return nil, err
+		if err := s.rules.RestoreLocalFiles(file); err != nil {
+			return nil, errors.Join(err, s.rules.RestoreLocalFiles(prevBackup))
 		}
 		if isCustom {
 			if _, saveErr := s.store.SaveCustomRuleSet(updated); saveErr != nil {
@@ -4935,6 +5028,32 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		prevCustom := s.store.CustomRuleSets()
+		var pending []engine.RuleSetFileBackup
+		var updatedCustom []model.RuleSetEntry
+		for _, entry := range s.rules.PreviewEntries(prevCustom) {
+			updated, file, fetchErr := s.rules.FetchEntry(ctx, entry, settings.RuleSetSource, proxyPort)
+			if fetchErr == nil {
+				pending = append(pending, file)
+			} else {
+				updated = entry
+				updated.LastError = fetchErr.Error()
+			}
+			if !engine.IsBundledRuleSetTag(entry.Tag) {
+				updatedCustom = append(updatedCustom, updated)
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		count := len(pending)
+		if count == 0 {
+			return nil, errors.New("failed to download any rule-set")
+		}
+		release, err := s.lockFetchedRuleSets(ctx, prevCustom)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		backups := make([]engine.RuleSetFileBackup, 0, len(engine.BundledRuleSetTags)+len(prevCustom))
 		for _, tag := range engine.BundledRuleSetTags {
 			bk := s.rules.BackupLocalFiles(tag)
@@ -4967,12 +5086,10 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			}
 			return nil
 		}
-		count, updatedCustom, err := s.rules.UpdateAll(ctx, settings.RuleSetSource, proxyPort, prevCustom...)
-		if err != nil {
-			if rbErr := rollbackAll(); rbErr != nil {
-				return nil, fmt.Errorf("%w (rollback failed: %v)", err, rbErr)
+		for _, file := range pending {
+			if err := s.rules.RestoreLocalFiles(file); err != nil {
+				return nil, errors.Join(err, rollbackAll())
 			}
-			return nil, err
 		}
 		var metaErrs []string
 		for _, rs := range updatedCustom {
@@ -5453,21 +5570,20 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 	case "sync/inspect":
 		return s.handleSyncInspect()
 
-	case "sync/push":
+	case "sync/push", "sync/pull":
 		var p struct {
 			Modules []string `json:"modules"`
 		}
 		if len(rawParams) > 0 {
-			_ = json.Unmarshal(rawParams, &p)
+			if err := json.Unmarshal(rawParams, &p); err != nil {
+				return nil, fmt.Errorf("invalid sync options: %w", err)
+			}
 		}
-		return s.handleSyncPush(p.Modules)
-
-	case "sync/pull":
-		var p struct {
-			Modules []string `json:"modules"`
+		if p.Modules != nil && len(p.Modules) == 0 {
+			return nil, errors.New("select at least one sync module")
 		}
-		if len(rawParams) > 0 {
-			_ = json.Unmarshal(rawParams, &p)
+		if method == "sync/push" {
+			return s.handleSyncPush(p.Modules)
 		}
 		return s.handleSyncPull(p.Modules)
 
@@ -5502,14 +5618,15 @@ func (s *Server) handleSyncTest() (any, error) {
 }
 
 func (s *Server) currentSyncStateFromStore(st *store.Store) cloudsync.SyncState {
+	settings, groups, profiles, rules, rps, pgs, ruleSets := st.SyncSnapshot()
 	return cloudsync.SyncState{
-		Settings:        st.Settings(),
-		Groups:          st.Groups(),
-		Profiles:        st.Profiles(),
-		Rules:           st.Rules(),
-		RoutingProfiles: st.RoutingProfiles(),
-		PolicyGroups:    st.PolicyGroups(),
-		CustomRuleSets:  st.CustomRuleSets(),
+		Settings:        settings,
+		Groups:          groups,
+		Profiles:        profiles,
+		Rules:           rules,
+		RoutingProfiles: rps,
+		PolicyGroups:    pgs,
+		CustomRuleSets:  ruleSets,
 	}
 }
 
@@ -5528,78 +5645,118 @@ func (s *Server) handleSyncInspect() (any, error) {
 	return cloudsync.DefaultEngine().InspectWithLocal(raw, st.SyncEncryptionPassword, local, runtime.GOOS)
 }
 
+var errSyncBusy = errors.New("cloud sync already in progress; please retry")
+
 func (s *Server) handleSyncPush(requestedModules []string) (any, error) {
-	local := s.currentSyncStateFromStore(s.store)
-	st := local.Settings
-	modules := requestedModules
-	if len(modules) == 0 {
-		modules = st.SyncModules
+	if !s.syncMu.TryLock() {
+		return nil, errSyncBusy
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer s.syncMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	// Read existing remote document to preserve unselected modules, other-platform snapshots
-	// (e.g. Android per-app packages), and any unknown future v3+ modules.
-	// Only treat REMOTE_NOT_FOUND as an empty first-time remote; fail closed on network/auth/decrypt errors.
-	var prevPayload *cloudsync.SyncPayload
-	prevRaw, dlErr := cloudsync.DownloadRaw(ctx, &st, s.activeProxyDialer())
-	if dlErr != nil {
-		if !errors.Is(dlErr, cloudsync.ErrRemoteNotFound) {
-			return nil, fmt.Errorf("read existing remote snapshot before push: %w", dlErr)
+	// P1-12 (T29): Optimistic concurrency control with ETag If-Match / If-None-Match: *
+	// and up to 3 automatic re-download + merge retries so simultaneous cross-device pushes
+	// never silently clobber each other's updates.
+	for attempt := 1; attempt <= 3; attempt++ {
+		local := s.currentSyncStateFromStore(s.store)
+		st := local.Settings
+		modules := requestedModules
+		if len(modules) == 0 {
+			modules = st.SyncModules
 		}
-	} else {
-		dec, decErr := cloudsync.DecodeEnvelope(prevRaw, st.SyncEncryptionPassword)
-		if decErr != nil {
-			return nil, fmt.Errorf("decode existing remote snapshot before push: %w", decErr)
-		}
-		prevPayload = dec
-	}
 
-	payload, appliedModules, err := cloudsync.DefaultEngine().ComposePushPayload(local, prevPayload, modules, runtime.GOOS)
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := cloudsync.EncodeEnvelope(payload, st.SyncEncryptionPassword)
-	if err != nil {
-		return nil, err
-	}
-	if err := cloudsync.UploadRaw(ctx, &st, s.activeProxyDialer(), encoded); err != nil {
-		return nil, err
-	}
-
-	if _, err := s.store.UpdateSettings(func(cur *model.AppSettings) {
-		cur.SyncProvider = cloudsync.ProviderWebDAV
-		cur.SyncLastAtMs = payload.UpdatedAtMs
-		cur.SyncLastDevice = payload.DeviceName
-		if len(requestedModules) > 0 {
-			cur.SyncModules = appliedModules
+		var prevPayload *cloudsync.SyncPayload
+		var remoteETag string
+		remoteExisted := false
+		prevRaw, etag, dlErr := cloudsync.DownloadRawWithMeta(ctx, &st, s.activeProxyDialer())
+		if dlErr != nil {
+			if errors.Is(dlErr, cloudsync.ErrRemoteConflict) && attempt < 3 {
+				continue
+			}
+			if !errors.Is(dlErr, cloudsync.ErrRemoteNotFound) {
+				return nil, fmt.Errorf("read existing remote snapshot before push: %w", dlErr)
+			}
+		} else {
+			dec, decErr := cloudsync.DecodeEnvelope(prevRaw, st.SyncEncryptionPassword)
+			if decErr != nil {
+				return nil, fmt.Errorf("decode existing remote snapshot before push: %w", decErr)
+			}
+			prevPayload = dec
+			if !cloudsync.StrongETag(etag) {
+				return nil, errors.New("WebDAV requires a strong ETag to safely replace this backup")
+			}
+			remoteETag = etag
+			remoteExisted = true
 		}
-	}); err != nil {
-		return nil, err
+
+		payload, appliedModules, err := cloudsync.DefaultEngine().ComposePushPayload(local, prevPayload, modules, runtime.GOOS)
+		if err != nil {
+			return nil, err
+		}
+		if len(appliedModules) == 0 {
+			return nil, errors.New("selected modules have newer versions in cloud backup; update HacBox before pushing")
+		}
+		encoded, err := cloudsync.EncodeEnvelope(payload, st.SyncEncryptionPassword)
+		if err != nil {
+			return nil, err
+		}
+		if err := cloudsync.UploadRawConditional(ctx, &st, s.activeProxyDialer(), encoded, remoteETag, !remoteExisted); err != nil {
+			if errors.Is(err, cloudsync.ErrRemoteConflict) && attempt < 3 {
+				continue
+			}
+			return nil, err
+		}
+
+		if _, err := s.store.UpdateSettings(func(cur *model.AppSettings) {
+			cur.SyncProvider = cloudsync.ProviderWebDAV
+			cur.SyncLastAtMs = payload.UpdatedAtMs
+			cur.SyncLastDevice = payload.DeviceName
+			if slices.Contains(appliedModules, cloudsync.ModuleProxyNetwork) {
+				cur.LocalDnsDomainSuffixes = payload.SharedSettings.LocalDnsDomainSuffixes
+			}
+			if len(requestedModules) > 0 {
+				cur.SyncModules = cloudsync.NormalizeModuleSelection(requestedModules)
+			}
+		}); err != nil {
+			return nil, err
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return map[string]any{
+			"ok":           true,
+			"updatedAtMs":  payload.UpdatedAtMs,
+			"groupCount":   len(payload.Groups),
+			"profileCount": len(payload.Profiles),
+			"ruleCount":    len(payload.Rules),
+			"modules":      appliedModules,
+			"encrypted":    strings.TrimSpace(st.SyncEncryptionPassword) != "",
+			"state":        snap,
+		}, nil
 	}
-	snap := s.stateSnapshot()
-	s.broadcast("event/stateSync", snap)
-	return map[string]any{
-		"ok":           true,
-		"updatedAtMs":  payload.UpdatedAtMs,
-		"groupCount":   len(payload.Groups),
-		"profileCount": len(payload.Profiles),
-		"ruleCount":    len(payload.Rules),
-		"modules":      appliedModules,
-		"encrypted":    strings.TrimSpace(st.SyncEncryptionPassword) != "",
-		"state":        snap,
-	}, nil
+	return nil, cloudsync.ErrRemoteConflict
 }
 
 func (s *Server) handleSyncPull(requestedModules []string) (any, error) {
+	if !s.syncMu.TryLock() {
+		return nil, errSyncBusy
+	}
+	defer s.syncMu.Unlock()
+
 	st := s.store.Settings()
 	modules := requestedModules
 	if len(modules) == 0 {
 		modules = st.SyncModules
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	defer cancel()
-	raw, err := cloudsync.DownloadRaw(ctx, &st, s.activeProxyDialer())
+	// P2-05: Unified 75s total budget covering WebDAV download + pre-commit rule-set fetches
+	// (comfortably inside Desktop's 90s LONG_RUNNING_RPC_TIMEOUT_MS).
+	totalCtx, totalCancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer totalCancel()
+
+	dlRawCtx, dlRawCancel := context.WithTimeout(totalCtx, 30*time.Second)
+	raw, err := cloudsync.DownloadRaw(dlRawCtx, &st, s.activeProxyDialer())
+	dlRawCancel()
 	if err != nil {
 		return nil, err
 	}
@@ -5607,43 +5764,270 @@ func (s *Server) handleSyncPull(requestedModules []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var appliedModules []string
-	if err := s.applyStagedRuntimeMutation("cloud sync pull", func(staged *store.Store) (bool, error) {
-		localStaged := s.currentSyncStateFromStore(staged)
-		merged, applied, applyErr := cloudsync.DefaultEngine().ApplyPullPayload(localStaged, payload, modules, runtime.GOOS)
-		if applyErr != nil {
-			return false, applyErr
-		}
-		appliedModules = applied
-		if err := staged.ReplaceSyncedState(
-			merged.Settings,
-			merged.Groups,
-			merged.Profiles,
-			merged.Rules,
-			merged.PolicyGroups,
-			merged.RoutingProfiles,
-			merged.CustomRuleSets,
-		); err != nil {
-			return false, err
-		}
-		activeGroupID := s.activeRoutingGroupIDFromStore(staged, staged.Settings())
-		_ = s.repairDanglingSelectorsForGroup(staged, activeGroupID, nil, false)
-		return true, nil
-	}); err != nil {
+
+	// Pre-compute candidate custom rule-set fetch targets OUTSIDE rulesMu / opMu so network I/O
+	// never holds core locks, and so new/changed rule-set files are ready on disk BEFORE sing-box
+	// config validation & core reload (P1-06).
+	prevCustomRuleSets := s.store.CustomRuleSets()
+	previewLocal := s.currentSyncStateFromStore(s.store)
+	previewMerged, previewApplied, err := cloudsync.DefaultEngine().ApplyPullPayload(previewLocal, payload, modules, runtime.GOOS)
+	if err != nil {
 		return nil, err
 	}
+
+	ruleSetsWillApply := slices.Contains(previewApplied, cloudsync.ModuleCustomRuleSets)
+	prevByTag := make(map[string]model.RuleSetEntry, len(prevCustomRuleSets))
+	for _, prev := range prevCustomRuleSets {
+		prevByTag[strings.ToLower(strings.TrimSpace(prev.Tag))] = prev
+	}
+
+	fetchedEntries := make(map[string]model.RuleSetEntry)
+	fetchedFiles := make(map[string]engine.RuleSetFileBackup)
+	fetchErrors := make(map[string]string)
+	newOrChangedTags := make(map[string]bool)
+	var failedRuleSets []string
+
+	if ruleSetsWillApply && s.rules != nil {
+		proxyPort := 0
+		if s.engine.IsRunning() && !strings.EqualFold(previewLocal.Settings.OutboundMode, "DIRECT") {
+			proxyPort = previewLocal.Settings.MixedPort
+		}
+		ruleSetSource := previewMerged.Settings.RuleSetSource
+		if strings.TrimSpace(ruleSetSource) == "" {
+			ruleSetSource = previewLocal.Settings.RuleSetSource
+		}
+		for _, entry := range previewMerged.CustomRuleSets {
+			if engine.IsBundledRuleSetTag(entry.Tag) {
+				continue
+			}
+			tagKey := strings.ToLower(strings.TrimSpace(entry.Tag))
+			prev, existed := prevByTag[tagKey]
+			newOrChanged := !existed ||
+				strings.TrimSpace(prev.URL) != strings.TrimSpace(entry.URL) ||
+				!strings.EqualFold(strings.TrimSpace(prev.SourceType), strings.TrimSpace(entry.SourceType)) ||
+				!strings.EqualFold(strings.TrimSpace(prev.Format), strings.TrimSpace(entry.Format))
+			if newOrChanged {
+				newOrChangedTags[tagKey] = true
+			}
+			_, ready := s.rules.LocalFileInfo(entry.Tag, entry.Format)
+			if !ready || newOrChanged {
+				entryCtx, entryCancel := context.WithTimeout(totalCtx, 25*time.Second)
+				downloaded, file, dlErr := s.rules.FetchEntry(entryCtx, entry, ruleSetSource, proxyPort)
+				entryCancel()
+				if dlErr == nil {
+					fetchedEntries[tagKey] = downloaded
+					fetchedFiles[tagKey] = file
+				} else {
+					fetchErrors[tagKey] = dlErr.Error()
+					failedRuleSets = append(failedRuleSets, entry.Tag)
+				}
+			}
+		}
+	}
+
+	// P1-06, P1-07, P1-08, P1-09 & P2-04:
+	// Run the entire lock-protected publish + commit + rollback phase inside a scoped closure so
+	// `rulesMu -> opMu` are held through file publish, validation (even when stopped), commit, and
+	// any rollback, and strictly released BEFORE `stateSnapshot()` / `broadcast()`.
+	var appliedModules []string
+	if err := func() error {
+		release, err := s.lockRuleSetWriter()
+		if err != nil {
+			return err
+		}
+		defer release()
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		if err := totalCtx.Err(); err != nil {
+			return fmt.Errorf("cloud sync pull timed out before commit: %w", err)
+		}
+
+		txBytes := make([]byte, 16)
+		_, _ = rand.Read(txBytes)
+		txID := hex.EncodeToString(txBytes)
+
+		var batchHandle *engine.BatchPublishHandle
+		var filesChanged bool
+		var restoreFiles func() error
+
+		if ruleSetsWillApply && s.rules != nil {
+			// P1-07: Reject stale sync downloads if the user modified/added/deleted any custom rule-set
+			// while sync/pull was fetching over the network.
+			if !reflect.DeepEqual(s.store.CustomRuleSets(), prevCustomRuleSets) {
+				return errors.New("custom rule-sets were modified concurrently during cloud sync pull; please retry")
+			}
+
+			keptTags := make(map[string]bool, len(previewMerged.CustomRuleSets))
+			for _, entry := range previewMerged.CustomRuleSets {
+				keptTags[strings.ToLower(strings.TrimSpace(entry.Tag))] = true
+			}
+
+			var removeTags []string
+			for tagKey, prev := range prevByTag {
+				if !keptTags[tagKey] && !engine.IsBundledRuleSetTag(prev.Tag) {
+					removeTags = append(removeTags, prev.Tag)
+				}
+			}
+			var staleFailedTags []string
+			for tagKey := range fetchErrors {
+				if newOrChangedTags[tagKey] {
+					for _, entry := range previewMerged.CustomRuleSets {
+						if strings.ToLower(strings.TrimSpace(entry.Tag)) == tagKey && !engine.IsBundledRuleSetTag(entry.Tag) {
+							staleFailedTags = append(staleFailedTags, entry.Tag)
+							break
+						}
+					}
+				}
+			}
+
+			// P1-11 (T28): Persist on-disk WAL backups + `.publish-journal.json` linked to `txID`
+			// BEFORE mutating any live rule-set file so a daemon kill before Store commit recovers cleanly.
+			var pubErr error
+			batchHandle, pubErr = s.rules.BeginBatchPublish(txID, fetchedFiles, removeTags, staleFailedTags)
+			if pubErr != nil {
+				return pubErr
+			}
+			if batchHandle != nil {
+				filesChanged = true
+				var filesRestored bool
+				restoreFiles = func() error {
+					if filesRestored {
+						return nil
+					}
+					filesRestored = true
+					return s.rules.RollbackBatchPublish(batchHandle)
+				}
+			}
+		}
+
+		var opts stagedOptions
+		if filesChanged && restoreFiles != nil {
+			opts.restoreFiles = restoreFiles
+		}
+		commitErr := s.commitStagedLocked("cloud sync pull", func(staged *store.Store) (bool, error) {
+			localStaged := s.currentSyncStateFromStore(staged)
+			merged, applied, applyErr := cloudsync.DefaultEngine().ApplyPullPayload(localStaged, payload, modules, runtime.GOOS)
+			if applyErr != nil {
+				return false, applyErr
+			}
+			appliedModules = applied
+			if ruleSetsWillApply && len(merged.CustomRuleSets) > 0 {
+				for i := range merged.CustomRuleSets {
+					tagKey := strings.ToLower(strings.TrimSpace(merged.CustomRuleSets[i].Tag))
+					if dl, ok := fetchedEntries[tagKey]; ok {
+						merged.CustomRuleSets[i] = dl
+					} else if errMsg, failed := fetchErrors[tagKey]; failed {
+						merged.CustomRuleSets[i].LastError = errMsg
+						merged.CustomRuleSets[i].LastUpdatedMs = 0
+						merged.CustomRuleSets[i].Ready = false
+					}
+				}
+			}
+			if err := staged.ReplaceSyncedStateWithTx(
+				merged.Settings,
+				merged.Groups,
+				merged.Profiles,
+				merged.Rules,
+				merged.PolicyGroups,
+				merged.RoutingProfiles,
+				merged.CustomRuleSets,
+				txID,
+			); err != nil {
+				return false, err
+			}
+			activeGroupID := s.activeRoutingGroupIDFromStore(staged, staged.Settings())
+			_ = s.repairDanglingSelectorsForGroup(staged, activeGroupID, nil, false)
+
+			// P1-08 & P1-04: Even when the core is currently stopped, validate required rule-set
+			// dependencies (including `policy_groups`-only pulls that activate FULL_CONFIG rules).
+			if s.state != model.StateRunning && (ruleSetsWillApply ||
+				slices.Contains(applied, cloudsync.ModuleRouting) ||
+				slices.Contains(applied, cloudsync.ModulePolicyGroups) ||
+				slices.Contains(applied, cloudsync.ModuleSubscriptions) ||
+				slices.Contains(applied, cloudsync.ModuleProxyNetwork) ||
+				slices.Contains(applied, cloudsync.ModulePerApp)) {
+				stagedSettings := staged.Settings()
+				isDirect := strings.EqualFold(stagedSettings.OutboundMode, "DIRECT")
+				activeID := int64(-1)
+				hasStartableNode := isDirect
+				if !isDirect {
+					if prof, ok := staged.GetProfile(stagedSettings.SelectedProfileId); ok {
+						activeID = prof.ID
+						hasStartableNode = true
+					} else if all := staged.Profiles(); len(all) > 0 {
+						activeID = all[0].ID
+						hasStartableNode = true
+					}
+				}
+				if trimmedOverride := strings.TrimSpace(stagedSettings.OverrideJson); trimmedOverride != "" {
+					var wrapper struct {
+						Enabled        bool   `json:"enabled"`
+						JSONMergePatch string `json:"jsonMergePatch"`
+					}
+					if !strings.HasPrefix(trimmedOverride, "{") {
+						return false, errors.New("cloud sync pull validation failed: override must be a JSON object")
+					}
+					if err := json.Unmarshal([]byte(trimmedOverride), &wrapper); err != nil {
+						return false, fmt.Errorf("cloud sync pull validation failed: invalid override JSON: %w", err)
+					}
+					if !hasStartableNode && wrapper.Enabled {
+						// No topology is available yet. Check the enabled patch even if
+						// the user restored proxy_network before policy_groups.
+						stagedSettings.PolicyGroupsEnabled = true
+					}
+					if patch := strings.TrimSpace(wrapper.JSONMergePatch); patch != "" {
+						var patchObj map[string]any
+						if err := json.Unmarshal([]byte(patch), &patchObj); err != nil || patchObj == nil {
+							return false, fmt.Errorf("cloud sync pull validation failed: override jsonMergePatch must be a JSON object")
+						}
+					}
+				}
+				// Validate a disposable direct-mode preview before the first node is
+				// imported. The user's mode and selection must remain unchanged.
+				if !hasStartableNode {
+					stagedSettings.OutboundMode = "DIRECT"
+				}
+				built, err := s.buildRuntimeFromStore(staged, activeID, stagedSettings, stagedSettings.OverrideJson)
+				if err != nil {
+					return false, err
+				}
+				if err := s.engine.CheckConfigWithController(built.ConfigJSON, stagedSettings.ExternalController); err != nil {
+					return false, fmt.Errorf("cloud sync pull validation failed: %w", err)
+				}
+			}
+			return true, nil
+		}, opts)
+
+		if commitErr != nil {
+			// P1-09: Rollback runs while STILL holding both opMu and rulesMu!
+			if filesChanged && restoreFiles != nil {
+				commitErr = errors.Join(commitErr, restoreFiles())
+			}
+			return commitErr
+		}
+		if batchHandle != nil && s.rules != nil {
+			if err := s.rules.CommitBatchPublish(batchHandle); err != nil {
+				return fmt.Errorf("retire committed rule-set journal: %w", err)
+			}
+		}
+		return nil
+	}(); err != nil {
+		return nil, err
+	}
+
 	snap := s.stateSnapshot()
 	s.broadcast("event/stateSync", snap)
 	return map[string]any{
-		"ok":           true,
-		"updatedAtMs":  payload.UpdatedAtMs,
-		"deviceName":   payload.DeviceName,
-		"platform":     payload.Platform,
-		"groupCount":   len(payload.Groups),
-		"profileCount": len(payload.Profiles),
-		"ruleCount":    len(payload.Rules),
-		"modules":      appliedModules,
-		"state":        snap,
+		"ok":             true,
+		"updatedAtMs":    payload.UpdatedAtMs,
+		"deviceName":     payload.DeviceName,
+		"platform":       payload.Platform,
+		"groupCount":     len(payload.Groups),
+		"profileCount":   len(payload.Profiles),
+		"ruleCount":      len(payload.Rules),
+		"modules":        appliedModules,
+		"failedRuleSets": failedRuleSets,
+		"state":          snap,
 	}, nil
 }
 

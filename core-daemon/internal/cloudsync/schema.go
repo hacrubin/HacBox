@@ -30,6 +30,7 @@ var (
 	ErrAuthFailed     = errors.New("WebDAV authentication failed")
 	ErrPasswordNeeded = errors.New("cloud backup is encrypted; enter your sync password to decrypt")
 	ErrDecryptFailed  = errors.New("failed to decrypt cloud backup; check your sync password")
+	ErrRemoteConflict = errors.New("cloud backup was modified concurrently by another device")
 )
 
 // ModuleEnvelope stores one independently versioned, decoupled sync domain.
@@ -118,6 +119,7 @@ type SharedSettings struct {
 	RemoteDnsStrategy      string `json:"remoteDnsStrategy"`
 	DirectDns              string `json:"directDns"`
 	DirectDnsStrategy      string `json:"directDnsStrategy"`
+	LocalDnsDomainSuffixes string `json:"localDnsDomainSuffixes,omitempty"`
 	ServerDomainStrategy   string `json:"serverDomainStrategy"`
 	EnableDnsRouting       bool   `json:"enableDnsRouting"`
 	EnableFakeDns          bool   `json:"enableFakeDns"`
@@ -221,12 +223,27 @@ func sortStrings(ss []string) {
 	}
 }
 
-func EncodeEnvelope(payload SyncPayload, passphrase string) ([]byte, error) {
-	if payload.SchemaVersion <= 0 {
-		payload.SchemaVersion = SchemaVersion
+func isV2PartialOnly(payload SyncPayload) bool {
+	if payload.EngineVersion < EngineVersion {
+		return false
 	}
+	return !canProjectV1(payload.Modules)
+}
+
+func EncodeEnvelope(payload SyncPayload, passphrase string) ([]byte, error) {
+	// P1-06: Never re-promote a v2 payload whose schemaVersion was explicitly downgraded to 0
+	// (or whose v1 core modules fail unified structural eligibility).
+	effectiveSchema := payload.SchemaVersion
+	if isV2PartialOnly(payload) {
+		effectiveSchema = 0
+	} else if payload.EngineVersion >= EngineVersion && effectiveSchema <= 0 {
+		effectiveSchema = 0
+	} else if effectiveSchema <= 0 {
+		effectiveSchema = SchemaVersion
+	}
+	payload.SchemaVersion = effectiveSchema
 	env := Envelope{
-		SchemaVersion: SchemaVersion,
+		SchemaVersion: effectiveSchema,
 		EngineVersion: payload.EngineVersion,
 		UpdatedAtMs:   payload.UpdatedAtMs,
 		DeviceName:    payload.DeviceName,
@@ -284,7 +301,7 @@ func ParseRemoteMeta(raw []byte) (*RemoteMeta, error) {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("invalid cloud sync document: %w", err)
 	}
-	if env.SchemaVersion <= 0 {
+	if env.SchemaVersion <= 0 && env.EngineVersion < EngineVersion {
 		return nil, fmt.Errorf("unsupported cloud sync schema version: %d", env.SchemaVersion)
 	}
 	meta := &RemoteMeta{
@@ -314,17 +331,73 @@ func ParseRemoteMeta(raw []byte) (*RemoteMeta, error) {
 	return meta, nil
 }
 
+// validateRawV1PayloadJSON checks required v1 top-level fields BEFORE Go struct zero-value
+// defaults expand missing keys (e.g. `{"payload":{}}`) into nil/empty slices (P1-09 / T26).
+func validateRawV1PayloadJSON(rawPayload json.RawMessage, effectiveEngineVersion int) error {
+	if effectiveEngineVersion >= EngineVersion {
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(rawPayload, &obj); err != nil || obj == nil {
+		return errors.New("legacy v1 cloud sync payload is not a JSON object")
+	}
+	for _, key := range []string{"groups", "profiles", "rules"} {
+		val, exists := obj[key]
+		if !exists {
+			return fmt.Errorf("legacy v1 cloud sync payload missing required '%s' field", key)
+		}
+		trimmed := strings.TrimSpace(string(val))
+		if trimmed == "null" {
+			continue
+		}
+		var arr []json.RawMessage
+		if err := json.Unmarshal(val, &arr); err != nil {
+			return fmt.Errorf("legacy v1 cloud sync payload has invalid '%s' field", key)
+		}
+	}
+	return nil
+}
+
+func validateLegacyCounts(env Envelope, payload *SyncPayload) error {
+	if (env.GroupCount > 0 && env.GroupCount != len(payload.Groups)) ||
+		(env.ProfileCount > 0 && env.ProfileCount != len(payload.Profiles)) ||
+		(env.RuleCount > 0 && env.RuleCount != len(payload.Rules)) {
+		return errors.New("legacy backup item counts do not match")
+	}
+	return nil
+}
 func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 	var env Envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("invalid cloud sync document: %w", err)
 	}
-	if env.SchemaVersion <= 0 {
+	if env.SchemaVersion <= 0 && env.EngineVersion < EngineVersion {
 		return nil, fmt.Errorf("unsupported cloud sync schema version: %d", env.SchemaVersion)
 	}
 	if !env.Encrypted {
 		if env.Payload == nil {
 			return nil, errors.New("cloud sync document missing payload")
+		}
+		effEngine := env.EngineVersion
+		if env.Payload.EngineVersion > effEngine {
+			effEngine = env.Payload.EngineVersion
+		}
+		if effEngine < EngineVersion {
+			var rawEnv struct {
+				Payload json.RawMessage `json:"payload"`
+			}
+			if err := json.Unmarshal(raw, &rawEnv); err != nil {
+				return nil, fmt.Errorf("invalid cloud sync document: %w", err)
+			}
+			if err := validateRawV1PayloadJSON(rawEnv.Payload, effEngine); err != nil {
+				return nil, err
+			}
+			if err := validateLegacyCounts(env, env.Payload); err != nil {
+				return nil, err
+			}
+		}
+		if env.EngineVersion >= EngineVersion && env.Payload.EngineVersion < EngineVersion {
+			env.Payload.EngineVersion = env.EngineVersion
 		}
 		return env.Payload, nil
 	}
@@ -332,6 +405,9 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 	pass := strings.TrimSpace(passphrase)
 	if pass == "" {
 		return nil, ErrPasswordNeeded
+	}
+	if kdf := strings.TrimSpace(env.KDF); kdf != "" && !strings.EqualFold(kdf, DefaultKDF) {
+		return nil, fmt.Errorf("%w: unsupported KDF %q", ErrDecryptFailed, kdf)
 	}
 	salt, err := base64.StdEncoding.DecodeString(env.Salt)
 	if err != nil {
@@ -345,9 +421,17 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}
+	// P1-13: Validate salt/nonce/ciphertext/iterations BEFORE pbkdf2 / gcm.Open so malformed
+	// backups return a structured error and can NEVER trigger cipher.gcm.Open panic or CPU DoS.
+	if len(salt) < 8 || len(salt) > 64 {
+		return nil, ErrDecryptFailed
+	}
 	iters := env.Iterations
-	if iters <= 0 {
+	if iters == 0 {
 		iters = DefaultIterations
+	}
+	if iters < 1 || iters > 1_000_000 {
+		return nil, ErrDecryptFailed
 	}
 	key, err := pbkdf2.Key(sha256.New, pass, salt, iters, 32)
 	if err != nil {
@@ -361,6 +445,9 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}
+	if len(nonce) != gcm.NonceSize() || len(ciphertext) < gcm.Overhead() {
+		return nil, ErrDecryptFailed
+	}
 	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
 		return nil, ErrDecryptFailed
@@ -368,6 +455,21 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 	var payload SyncPayload
 	if err := json.Unmarshal(plain, &payload); err != nil {
 		return nil, fmt.Errorf("decrypted payload invalid: %w", err)
+	}
+	effEngine := env.EngineVersion
+	if payload.EngineVersion > effEngine {
+		effEngine = payload.EngineVersion
+	}
+	if effEngine < EngineVersion {
+		if err := validateRawV1PayloadJSON(plain, effEngine); err != nil {
+			return nil, err
+		}
+		if err := validateLegacyCounts(env, &payload); err != nil {
+			return nil, err
+		}
+	}
+	if env.EngineVersion >= EngineVersion && payload.EngineVersion < EngineVersion {
+		payload.EngineVersion = env.EngineVersion
 	}
 	return &payload, nil
 }

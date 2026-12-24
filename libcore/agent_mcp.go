@@ -180,16 +180,16 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 		return nil, agentmcp.RPCFailure(-32003)
 	}
 	var p struct {
-		ID, Domain, Outbound, Peer, Level string
-		Limit                             int
-		FailuresOnly, DryRun              bool
+		ID, Domain, Server, Outbound, Peer, Level string
+		Limit                                     int
+		FailuresOnly, DryRun                      bool
 	}
 	if json.Unmarshal(c.Params, &p) != nil {
 		return nil, agentmcp.ErrInvalid
 	}
 	switch c.Method {
 	case "agent/diag/dns":
-		return lookupRemoteDNS(p.Domain)
+		return lookupRemoteDNS(p.Domain, p.Server)
 	case "agent/diag/udp":
 		return testRemoteUDP(c.Ctx, p.Outbound)
 	case "agent/diag/recent":

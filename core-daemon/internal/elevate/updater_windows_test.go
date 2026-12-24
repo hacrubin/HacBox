@@ -63,6 +63,43 @@ func TestExtractZipAndZipSlipGuard(t *testing.T) {
 	if err := ExtractZip(badZip, filepath.Join(dir, "out-bad")); err == nil {
 		t.Fatal("expected Zip-Slip path to be rejected")
 	}
+
+	// Verify symlink entries are rejected
+	symZip := filepath.Join(dir, "sym.zip")
+	sf, err := os.Create(symZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	szw := zip.NewWriter(sf)
+	hdr := &zip.FileHeader{Name: "link.exe"}
+	hdr.SetMode(os.ModeSymlink | 0o777)
+	sw, _ := szw.CreateHeader(hdr)
+	_, _ = sw.Write([]byte("C:\\Windows\\System32\\cmd.exe"))
+	_ = szw.Close()
+	_ = sf.Close()
+	if err := ExtractZip(symZip, filepath.Join(dir, "out-sym")); err == nil {
+		t.Fatal("expected symlink zip entry to be rejected")
+	}
+}
+
+func TestExtractServiceExecutablePathExactMatching(t *testing.T) {
+	got := extractServiceExecutablePath(`"C:\Program Files\HacBox\resources\bin\hacbox-core.exe" --service --data-dir "C:\Data"`)
+	if got != `C:\Program Files\HacBox\resources\bin\hacbox-core.exe` {
+		t.Fatalf("unexpected quoted exe path: %q", got)
+	}
+	gotUnquoted := extractServiceExecutablePath(`C:\Program Files\HacBox\resources\bin\hacbox-core.exe --service`)
+	if gotUnquoted != `C:\Program Files\HacBox\resources\bin\hacbox-core.exe` {
+		t.Fatalf("unexpected unquoted exe path: %q", gotUnquoted)
+	}
+	// Substring lookalikes (both quoted and unquoted) must NOT equal the target executable path.
+	lookalike := extractServiceExecutablePath(`"C:\Program Files\HacBox\resources\bin\hacbox-core.exe.old" --service`)
+	if filepath.Clean(lookalike) == filepath.Clean(`C:\Program Files\HacBox\resources\bin\hacbox-core.exe`) {
+		t.Fatalf("quoted substring lookalike falsely matched target")
+	}
+	unquotedLookalike := extractServiceExecutablePath(`C:\Program Files\HacBox\resources\bin\hacbox-core.exe.bak --service`)
+	if filepath.Clean(unquotedLookalike) == filepath.Clean(`C:\Program Files\HacBox\resources\bin\hacbox-core.exe`) {
+		t.Fatalf("unquoted substring lookalike falsely matched target: %q", unquotedLookalike)
+	}
 }
 
 func TestDiffCoreBinariesAndMirrorDirectory(t *testing.T) {
