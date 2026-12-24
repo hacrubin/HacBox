@@ -2577,3 +2577,29 @@ func TestOwnedDetourScopeAcrossMobileBridge(t *testing.T) {
 		t.Fatalf("manual detour: %v", err)
 	}
 }
+
+func TestAndroidOverrideModeAndGroupWarnings(t *testing.T) {
+	const base = `{"outbounds":[{"tag":"Main","type":"selector","outbounds":["node_2"]}],"route":{"final":"Main"}}`
+	const cfg = `{"enabled":true,"appendRules":["MATCH,DIRECT"],"jsonMergePatch":"{\"route\":{\"final\":\"direct\"}}"}`
+	for _, mode := range []string{"GLOBAL", "RULE"} {
+		raw, err := ApplyConfigOverrideModeJson(base, cfg, "", "Main", mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ Route struct{ Final string } }
+		if json.Unmarshal([]byte(raw), &got) != nil || (got.Route.Final == "Main") != (mode == "GLOBAL") {
+			t.Fatal(raw)
+		}
+	}
+	const bad = `{"enabled":true,"appendNodeGroups":[{"targetGroupTag":"Main","memberRefs":["node:99"]}]}`
+	if CheckGroupInjections(base, bad) == nil || CheckGroupInjections(base, strings.ReplaceAll(bad, "node:99", "node:2")) != nil {
+		t.Fatal("wrong injection diagnostics")
+	}
+}
+
+func TestAndroidOverrideOnlyRuleSets(t *testing.T) {
+	got := OverrideRuleSetsJson(`{"enabled":true,"prependRules":["RULE-SET,private-test,DIRECT"],"appendRules":["GEOSITE,cn,Main"]}`)
+	if got != `["geosite-cn","private-test"]` {
+		t.Fatal(got)
+	}
+}

@@ -36,6 +36,8 @@ type agentManager struct {
 	reset  sync.Mutex
 	mu     sync.Mutex
 	writes sync.Mutex
+	probes sync.Mutex
+	probe  *agentProbe
 	status sync.Mutex
 	ep     *agentEndpoint
 

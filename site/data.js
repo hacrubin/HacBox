@@ -31,6 +31,7 @@ export const PROTOCOLS = [
   { name: 'AmneziaWG', cat: 'vpn', zh: '扩展参数版 WireGuard 隧道协议', en: 'Extended-parameter WireGuard tunnel protocol' },
   { name: 'OpenVPN', cat: 'vpn', zh: '直接导入 .ovpn 配置文件与证书指纹验证', en: 'Direct .ovpn profile import and cert verification' },
   { name: 'OpenConnect', cat: 'vpn', zh: '支持 AnyConnect / ocserv 组认证与 Cookie 接入', en: 'AnyConnect / ocserv group auth and cookie login' },
+  { name: 'Tailscale', cat: 'vpn', zh: '内嵌 Tailscale 组网，支持浏览器授权登录、对等测速、出口节点与自建 Headscale', en: 'Embedded Tailscale mesh with browser login, peer ping, Exit Nodes, and custom Headscale' },
   // Legacy & Chain
   { name: 'ShadowsocksR', cat: 'legacy', zh: '兼容经典混淆与协议插件参数', en: 'Classic SSR protocol and obfs compatibility' },
   { name: 'SSH', cat: 'legacy', zh: '支持私钥口令、Host Key 校验与客户端标识', en: 'Private key passphrase & host key verification' },
@@ -323,6 +324,162 @@ export const RELEASES = [
     ]
   }
 ]
+
+export const MEMORY_BENCHMARKS = {
+  window: {
+    yMax: 800,
+    ticks: [0, 200, 400, 600, 800],
+    hasPeak: true,
+    summaryZh: '统一 50 节点与 4 策略组配置下，依次浏览并滚动代理、订阅、工具/规则与设置页：HacBox 交互后常驻 121–135 MB、真实峰值 208–226 MB，显著低于主流桌面客户端的 387–550 MB 常驻与 466–792 MB 峰值。',
+    summaryEn: 'After navigating and scrolling Proxies (50 nodes), Profiles, Rules/Tools, and Settings: HacBox settles at 121–135 MB (peak 208–226 MB) vs 387–550 MB settled and 466–792 MB peak on mainstream desktop clients.',
+    rows: [
+      {
+        id: 'hb-policy',
+        icon: 'hacbox',
+        nameZh: 'HacBox',
+        nameEn: 'HacBox',
+        tagZh: '策略组模式',
+        tagEn: 'Policy Groups',
+        stack: 'Pure Rust',
+        mb: 121.5,
+        peakMb: 207.5,
+        detailZh: 'HacBox 策略组模式：逛完所有页面并静置后常驻 121.5 MB；真实交互峰值 207.5 MB（界面 122.2 + 核心 16.7 MB，含透明代理扫描应用时的临时子进程）',
+        detailEn: 'HacBox Policy Groups: 121.5 MB settled after full walkthrough; 207.5 MB interactive peak (UI 122.2 + Core 16.7 MB, incl. transient app-scan helpers)',
+        tone: 'primary'
+      },
+      {
+        id: 'hb-nodes',
+        icon: 'hacbox',
+        nameZh: 'HacBox',
+        nameEn: 'HacBox',
+        tagZh: '节点模式',
+        tagEn: 'Nodes Mode',
+        stack: 'Pure Rust',
+        mb: 135.1,
+        peakMb: 226.0,
+        detailZh: 'HacBox 节点模式：逛完所有页面并静置后常驻 135.1 MB；真实交互峰值 226.0 MB（界面 134.1 + 核心 18.1 MB，含透明代理扫描应用时的临时子进程）',
+        detailEn: 'HacBox Nodes Mode: 135.1 MB settled after full walkthrough; 226.0 MB interactive peak (UI 134.1 + Core 18.1 MB, incl. transient app-scan helpers)',
+        tone: 'primary'
+      },
+      {
+        id: 'clash-party',
+        icon: './icons/clash-party.png',
+        nameZh: 'Clash Party',
+        nameEn: 'Clash Party',
+        tagZh: 'v2.0.6',
+        tagEn: 'v2.0.6',
+        stack: 'Electron',
+        mb: 387.2,
+        peakMb: 466.4,
+        detailZh: 'Clash Party v2.0.6：交互后常驻 387.2 MB；峰值 466.4 MB（6 个进程：4 个 Electron 进程 454.4 MB + Mihomo 核心 11.2 MB）',
+        detailEn: 'Clash Party v2.0.6: 387.2 MB settled; 466.4 MB peak across 6 procs (4× Electron 454.4 MB + Mihomo core 11.2 MB)',
+        tone: 'neutral'
+      },
+      {
+        id: 'flclash',
+        icon: './icons/flclash.png',
+        nameZh: 'FlClash',
+        nameEn: 'FlClash',
+        tagZh: 'v0.9.7',
+        tagEn: 'v0.9.7',
+        stack: 'Flutter',
+        mb: 409.5,
+        peakMb: 792.3,
+        detailZh: 'FlClash v0.9.7：交互后常驻 409.5 MB；实测峰值 792.3 MB（3 个进程：Flutter 界面 771.0 MB + Mihomo 核心 20.5 MB）',
+        detailEn: 'FlClash v0.9.7: 409.5 MB settled; 792.3 MB peak across 3 procs (Flutter UI 771.0 MB + Mihomo core 20.5 MB)',
+        tone: 'neutral'
+      },
+      {
+        id: 'nyanpasu',
+        icon: './icons/nyanpasu.png',
+        nameZh: 'Clash Nyanpasu',
+        nameEn: 'Clash Nyanpasu',
+        tagZh: 'v2.0.1',
+        tagEn: 'v2.0.1',
+        stack: 'WebView2',
+        mb: 549.9,
+        peakMb: 565.5,
+        detailZh: 'Clash Nyanpasu v2.0.1：打开代理与设置页后常驻 549.9 MB；峰值 565.5 MB（9 个进程：Rust 壳 9.5 MB + 6 个 WebView2 541.8 MB + 核心 13.4 MB）',
+        detailEn: 'Clash Nyanpasu v2.0.1: 549.9 MB settled after browsing Proxies & Settings; 565.5 MB peak across 9 procs (Shell 9.5 + 6× WebView2 541.8 + Core 13.4 MB)',
+        tone: 'neutral'
+      }
+    ]
+  },
+  background: {
+    yMax: 65,
+    ticks: [0, 20, 40, 60],
+    hasPeak: false,
+    summaryZh: '关窗进托盘时 HacBox 自动释放 GPU 并保留原生状态以瞬间唤起；开启纯内核轻量化模式可彻底退出界面进程，后台常驻低至 12.8 MB。',
+    summaryEn: 'Close-to-tray releases the GPU context for instant reopen; Core-Only lightweight mode exits the UI process completely, idling as low as 12.8 MB.',
+    rows: [
+      {
+        id: 'hb-core-nodes',
+        icon: 'hacbox',
+        nameZh: 'HacBox',
+        nameEn: 'HacBox',
+        tagZh: '纯内核 节点',
+        tagEn: 'Core Nodes',
+        stack: 'Core Only',
+        mb: 12.8,
+        detailZh: 'HacBox 纯内核轻量化（节点模式）：完全退出 GUI，仅 sing-box 核心 12.8 MB（含控制台宿主 14.2 MB）',
+        detailEn: 'HacBox Core-Only (Nodes): GUI exited, sing-box core only at 12.8 MB (14.2 MB incl. host)',
+        tone: 'primary'
+      },
+      {
+        id: 'hb-core-policy',
+        icon: 'hacbox',
+        nameZh: 'HacBox',
+        nameEn: 'HacBox',
+        tagZh: '纯内核 策略组',
+        tagEn: 'Core Groups',
+        stack: 'Core Only',
+        mb: 13.2,
+        detailZh: 'HacBox 纯内核轻量化（策略组模式）：完全退出 GUI，仅 sing-box 核心 13.2 MB（含控制台宿主 14.6 MB）',
+        detailEn: 'HacBox Core-Only (Policy Groups): GUI exited, sing-box core only at 13.2 MB (14.6 MB incl. host)',
+        tone: 'primary'
+      },
+      {
+        id: 'nyanpasu-tray',
+        icon: './icons/nyanpasu.png',
+        nameZh: 'Clash Nyanpasu',
+        nameEn: 'Clash Nyanpasu',
+        tagZh: '关窗托盘',
+        tagEn: 'Tray (Cold)',
+        stack: 'WebView2 Off',
+        mb: 22.8,
+        detailZh: 'Clash Nyanpasu 关窗进托盘：默认销毁 WebView2（Rust 壳 9.0 MB + 核心 13.0 MB），重开需重新加载前端',
+        detailEn: 'Clash Nyanpasu Tray: destroys WebView2 (Shell 9.0 MB + Core 13.0 MB); cold-reloads UI on reopen',
+        tone: 'neutral'
+      },
+      {
+        id: 'hb-tray-policy',
+        icon: 'hacbox',
+        nameZh: 'HacBox',
+        nameEn: 'HacBox',
+        tagZh: '托盘 策略组',
+        tagEn: 'Tray Groups',
+        stack: 'GPU Released',
+        mb: 53.8,
+        detailZh: 'HacBox 关窗托盘（策略组模式）：自动释放 GPU 上下文（界面 37.8 MB + 核心 15.1 MB），保留原生状态即点即开',
+        detailEn: 'HacBox Tray (Policy Groups): GPU released (UI 37.8 MB + Core 15.1 MB), instant native reopen',
+        tone: 'primary-soft'
+      },
+      {
+        id: 'hb-tray-nodes',
+        icon: 'hacbox',
+        nameZh: 'HacBox',
+        nameEn: 'HacBox',
+        tagZh: '托盘 节点',
+        tagEn: 'Tray Nodes',
+        stack: 'GPU Released',
+        mb: 56.7,
+        detailZh: 'HacBox 关窗托盘（节点模式）：自动释放 GPU 上下文（界面 40.4 MB + 核心 15.4 MB），保留原生状态即点即开',
+        detailEn: 'HacBox Tray (Nodes): GPU released (UI 40.4 MB + Core 15.4 MB), instant native reopen',
+        tone: 'primary-soft'
+      }
+    ]
+  }
+}
 
 export const ACKNOWLEDGEMENTS = [
   { name: 'SagerNet/sing-box', url: 'https://github.com/SagerNet/sing-box' },

@@ -24,6 +24,20 @@ import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 
 class AgentMcpTest {
+    @Test
+    fun policyVisibilityAndDryRunRequireReachableLeaves() {
+        val child = com.hacrubin.hacbox.data.model.OutboundGroupSnapshot(tag = "Child",
+            all = listOf("node_2"), selected = "node_2", resolved = "node_2", chain = listOf("node_2"))
+        val parent = child.copy(tag = "Parent", all = listOf("Child", "direct"))
+        val row = agentPolicyRow(child, hidden = true)
+        assertTrue(row.getValue("hidden").jsonPrimitive.boolean)
+        assertEquals("node_2", row.getValue("resolved").jsonPrimitive.content)
+        assertTrue(hasProbeTarget(listOf(child, parent), "Parent"))
+        assertFalse(hasProbeTarget(listOf(child), "unknown"))
+        assertFalse(hasProbeTarget(listOf(parent, child.copy(all = listOf("Parent", "block"))), "Parent"))
+        assertFalse(hasProbeTarget(listOf(parent.copy(all = listOf("direct"))), "Parent"))
+    }
+
     @get:Rule val temp = TemporaryFolder()
 
     private fun fake(c: Char) = AgentSecrets("hb_mcp_" + c.toString().repeat(64), c.toString().repeat(32))
@@ -387,7 +401,7 @@ class AgentMcpTest {
             put("bypassLanCidrs", "10.0.0.0/8, 192.168.0.0/16, fe80::/10")
             put("tunInet4Address", "172.20.0.1/30")
             put("tunInet6Address", "fd00:1234::1/126")
-            put("localDnsDomainSuffixes", ".campus.example.edu, CORP.LOCAL, campus.example.edu")
+            put("localDnsDomainSuffixes", ".office.example.test, CORP.LOCAL, office.example.test")
             put("ruleSetSource", "GITHUB_FIRST")
             put("tailscaleDetourMode", "PROXY")
             put("tailscaleAcceptRoutes", true)
@@ -401,7 +415,7 @@ class AgentMcpTest {
         assertEquals("10.0.0.0/8, 192.168.0.0/16, fe80::/10", next.bypassLanCidrs)
         assertEquals("172.20.0.1/30", next.tunInet4Address)
         assertEquals("fd00:1234::1/126", next.tunInet6Address)
-        assertEquals("campus.example.edu, corp.local", next.localDnsDomainSuffixes)
+        assertEquals("office.example.test, corp.local", next.localDnsDomainSuffixes)
         assertEquals(RuleSetSource.GITHUB_FIRST, next.ruleSetSource)
         assertEquals("PROXY", next.tailscale.detourMode)
         assertTrue(next.tailscale.acceptRoutes)

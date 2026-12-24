@@ -14,6 +14,7 @@ import (
 // RuntimeBuildOutput carries the compiled sing-box JSON together with resolved group metadata
 // needed by core-daemon after starting the instance.
 type RuntimeBuildOutput struct {
+	OutboundMode      string
 	ConfigJSON        string
 	PrimaryTag        string
 	DesiredSelections map[string]string
@@ -250,8 +251,9 @@ func BuildRuntimeConfigWithScopedTopology(
 		for _, p := range profiles {
 			if p.ID == activeProfileID && p.Config.Protocol == model.ProtocolCustom && strings.TrimSpace(p.Config.RawSingBoxJson) != "" {
 				return &RuntimeBuildOutput{
-					ConfigJSON: p.Config.RawSingBoxJson,
-					PrimaryTag: "proxy",
+					OutboundMode: settings.OutboundMode,
+					ConfigJSON:   p.Config.RawSingBoxJson,
+					PrimaryTag:   "proxy",
 				}, nil
 			}
 		}
@@ -298,6 +300,9 @@ func BuildRuntimeConfigWithScopedTopology(
 	if strings.TrimSpace(settings.OverrideJson) != "" {
 		if json.Unmarshal([]byte(settings.OverrideJson), &ovCfg) == nil && ovCfg.Enabled {
 			topoGroups = override.ApplyToPolicyGroups(topoGroups, ovCfg)
+			if settings.PolicyGroupsEnabled && strings.EqualFold(settings.OutboundMode, "RULE") {
+				ruleOutbounds = append(ruleOutbounds, ovCfg.RuleNodeRefs()...)
+			}
 		}
 	}
 
@@ -332,13 +337,21 @@ func BuildRuntimeConfigWithScopedTopology(
 	}
 	activeRuleSetTags := make(map[string]bool)
 	activeRuleSetOrder := make([]string, 0, len(normalizedPaths))
+	addRuleSetTag := func(rawTag string) {
+		tag := strings.ToLower(strings.TrimSpace(rawTag))
+		if _, ok := normalizedPaths[tag]; ok && !activeRuleSetTags[tag] {
+			activeRuleSetTags[tag] = true
+			activeRuleSetOrder = append(activeRuleSetOrder, tag)
+		}
+	}
 	for _, r := range enabledRules {
 		for _, rawTag := range SplitTokens(r.RuleSets) {
-			tag := strings.ToLower(strings.TrimSpace(rawTag))
-			if _, ok := normalizedPaths[tag]; ok && !activeRuleSetTags[tag] {
-				activeRuleSetTags[tag] = true
-				activeRuleSetOrder = append(activeRuleSetOrder, tag)
-			}
+			addRuleSetTag(rawTag)
+		}
+	}
+	if strings.EqualFold(settings.OutboundMode, "RULE") && settings.PolicyGroupsEnabled && strings.TrimSpace(settings.OverrideJson) != "" {
+		for _, rawTag := range override.ExtractReferencedRuleSetTags(settings.OverrideJson) {
+			addRuleSetTag(rawTag)
 		}
 	}
 
@@ -686,6 +699,7 @@ func BuildRuntimeConfigWithScopedTopology(
 		return nil, err
 	}
 	return &RuntimeBuildOutput{
+		OutboundMode:      settings.OutboundMode,
 		ConfigJSON:        string(raw),
 		PrimaryTag:        compiled.PrimaryTag,
 		DesiredSelections: compiled.DesiredSelections,
@@ -711,7 +725,7 @@ func ApplyOverridesToRuntimeBuild(built *RuntimeBuildOutput, overrideJson string
 	if strings.TrimSpace(subHostsJson) != "" {
 		_ = json.Unmarshal([]byte(subHostsJson), &subHosts)
 	}
-	patched, warns, err := override.ApplyToSingBoxJSON(built.ConfigJSON, cfg, subHosts, built.PrimaryTag)
+	patched, warns, err := override.ApplyForMode(built.ConfigJSON, cfg, subHosts, built.PrimaryTag, built.OutboundMode)
 	if err != nil {
 		return err
 	}

@@ -308,6 +308,7 @@ dependencies = [
 name = "hacbox-ui"
 version = "0.3.0"
 dependencies = [
+ "hacbox-platform",
  "image",
  "qrcode",
  "rqrr",

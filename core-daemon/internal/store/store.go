@@ -1656,37 +1656,8 @@ func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
 	for i := range s.data.Rules {
 		s.data.Rules[i].Outbound = rewrite(s.data.Rules[i].Outbound)
 	}
-	if strings.TrimSpace(s.data.Settings.OverrideJson) != "" {
-		var ov map[string]any
-		if err := json.Unmarshal([]byte(s.data.Settings.OverrideJson), &ov); err == nil {
-			if arr, ok := ov["appendNodeGroups"].([]any); ok {
-				changed := false
-				for _, item := range arr {
-					entry, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					refs, ok := entry["memberRefs"].([]any)
-					if !ok {
-						continue
-					}
-					for k, rv := range refs {
-						if rs, ok := rv.(string); ok {
-							nr := rewrite(rs)
-							if nr != rs {
-								refs[k] = nr
-								changed = true
-							}
-						}
-					}
-				}
-				if changed {
-					if raw, mErr := json.Marshal(ov); mErr == nil {
-						s.data.Settings.OverrideJson = string(raw)
-					}
-				}
-			}
-		}
+	if next, changed := override.RemapAppendNodeGroupRefs(s.data.Settings.OverrideJson, remap); changed {
+		s.data.Settings.OverrideJson = next
 	}
 }
 
@@ -1764,6 +1735,25 @@ func (s *Store) UpdateProfileLatency(id int64, latencyMs int) error {
 		}
 	}
 	return nil
+}
+
+// SetProbeLatency refuses results from a deleted, replaced or edited node.
+func (s *Store) SetProbeLatency(expected model.ProxyProfile, ms int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.data.Profiles {
+		if p.ID == expected.ID {
+			if !sameProfileEndpoint(p, expected) {
+				return false
+			}
+			s.data.Profiles[i].LatencyMs = ms
+			if s.onMutate != nil {
+				s.onMutate()
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // SetProfileLatencyMemory updates a profile's latency in memory without triggering
@@ -3216,37 +3206,23 @@ func (s *Store) ReplaceSubscriptionFullConfig(
 	}
 	s.data.PolicyGroups = keptPGs
 
-	keptRules := make([]model.RoutingRule, 0, len(s.data.Rules))
-	var preservedUserSubRules []model.RoutingRule
+	var oldScope, keptRules []model.RoutingRule
 	for _, r := range s.data.Rules {
-		if r.OriginGroupId != groupID {
+		if r.OriginGroupId == groupID {
+			oldScope = append(oldScope, r)
+		} else {
 			keptRules = append(keptRules, r)
-		} else if r.UserManaged || strings.TrimSpace(r.ProfileID) == "__user__" {
-			r.UserManaged = true
-			preservedUserSubRules = append(preservedUserSubRules, r)
 		}
 	}
-	sort.Slice(preservedUserSubRules, func(i, j int) bool {
-		if preservedUserSubRules[i].OrderIndex != preservedUserSubRules[j].OrderIndex {
-			return preservedUserSubRules[i].OrderIndex < preservedUserSubRules[j].OrderIndex
-		}
-		return preservedUserSubRules[i].ID < preservedUserSubRules[j].ID
-	})
-	for i := range preservedUserSubRules {
-		preservedUserSubRules[i].OrderIndex = i
-		keptRules = append(keptRules, preservedUserSubRules[i])
-	}
-	offset := len(preservedUserSubRules)
-	for i, r := range rules {
+	for i := range rules {
+		r := &rules[i]
 		r.ID = s.data.NextRuleID
 		s.data.NextRuleID++
 		r.OriginGroupId = groupID
 		r.ProfileID = ""
 		r.UserManaged = false
-		r.OrderIndex = offset + i
-		keptRules = append(keptRules, r)
 	}
-	s.data.Rules = keptRules
+	s.data.Rules = append(keptRules, mergeSubscriptionRules(oldScope, rules)...)
 
 	for i := range s.data.Groups {
 		if s.data.Groups[i].ID == groupID {
@@ -3282,6 +3258,61 @@ func (s *Store) AllEffectivePolicyGroups() []model.PolicyGroup {
 	return out
 }
 
+// Keep a local rule after its nearest surviving subscription predecessor.
+// Match duplicate rules by occurrence, never by their transient IDs or labels.
+// If all preceding anchors vanished, avoid promoting an exception to the top.
+func mergeSubscriptionRules(old, incoming []model.RoutingRule) []model.RoutingRule {
+	key := func(r model.RoutingRule) model.RoutingRule {
+		r.ID = 0
+		r.Name = ""
+		r.OrderIndex = 0
+		r.ProfileID = ""
+		r.OriginGroupId = 0
+		r.UserManaged = false
+		r.Enabled = false
+		return r
+	}
+	sort.SliceStable(old, func(i, j int) bool {
+		if old[i].OrderIndex == old[j].OrderIndex {
+			return old[i].ID < old[j].ID
+		}
+		return old[i].OrderIndex < old[j].OrderIndex
+	})
+	positions := make(map[model.RoutingRule][]int)
+	for i, r := range incoming {
+		k := key(r)
+		positions[k] = append(positions[k], i+1)
+	}
+	slots := make([][]model.RoutingRule, len(incoming)+1)
+	anchor := 0
+	sawImported := false
+	for _, r := range old {
+		if r.UserManaged || strings.TrimSpace(r.ProfileID) == "__user__" {
+			r.UserManaged = true
+			pos := anchor
+			if pos == 0 && sawImported {
+				pos = len(incoming)
+			}
+			slots[pos] = append(slots[pos], r)
+			continue
+		}
+		sawImported = true
+		k := key(r)
+		if indices := positions[k]; len(indices) > 0 {
+			anchor = indices[0]
+			positions[k] = indices[1:]
+		}
+	}
+	out := append([]model.RoutingRule(nil), slots[0]...)
+	for i, r := range incoming {
+		out = append(out, r)
+		out = append(out, slots[i+1]...)
+	}
+	for i := range out {
+		out[i].OrderIndex = i
+	}
+	return out
+}
 func isSelectionValidForPolicyGroup(sel string, pg model.PolicyGroup, groupID int64, profiles []model.ProxyProfile) bool {
 	s := strings.TrimSpace(sel)
 	if s == "" {

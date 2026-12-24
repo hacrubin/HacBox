@@ -298,3 +298,61 @@ func TestClearLatenciesLiveHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestGlobalModeValidatesOverrideSaveAndSubscriptionRefresh(t *testing.T) {
+	s, _, first, second := newPolicySelectionServer(t, "")
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.OutboundMode = "GLOBAL"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	saveOverride := func(ov string) error {
+		cur := s.store.Settings()
+		cur.OverrideJson = ov
+		raw, err := json.Marshal(map[string]any{"settings": cur})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.dispatch("settings/update", raw)
+		return err
+	}
+
+	// Saving an override with a broken node ref while in GLOBAL mode must still fail RULE-mode validation.
+	if err := saveOverride(`{"enabled":true,"appendRules":["MATCH,node:999"]}`); err == nil {
+		t.Fatal("expected invalid override node ref to be rejected even in GLOBAL mode")
+	}
+	if s.store.Settings().OverrideJson != "" {
+		t.Fatalf("rejected override mutated settings: %q", s.store.Settings().OverrideJson)
+	}
+
+	// Valid override referencing second node succeeds in GLOBAL mode.
+	validOv := fmt.Sprintf(`{"enabled":true,"appendRules":["MATCH,node:%d"]}`, second.ID)
+	if err := saveOverride(validOv); err != nil {
+		t.Fatalf("expected valid override to save in GLOBAL mode, got %v", err)
+	}
+
+	// Refreshing subscription in GLOBAL mode that drops the override-pinned node must fail and preserve existing nodes.
+	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "proxies:\n  - {name: US-1, type: socks5, server: 127.0.0.1, port: 1080}\n")
+	}))
+	defer sub.Close()
+
+	grp, ok := s.store.GetGroup(first.GroupID)
+	if !ok {
+		t.Fatal("missing group")
+	}
+	grp.Type = model.GroupSubscription
+	grp.SubscriptionUrl = sub.URL
+	grp.ImportMode = "NODES_ONLY"
+	grp, err := s.store.UpdateGroup(grp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.refreshSubscriptionGroup(grp); err == nil {
+		t.Fatal("expected subscription refresh in GLOBAL mode to reject dropping override-pinned node")
+	}
+	if _, ok := s.store.GetProfile(second.ID); !ok {
+		t.Fatal("rejected refresh in GLOBAL mode dropped pinned profile")
+	}
+}

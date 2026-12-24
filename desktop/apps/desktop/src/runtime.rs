@@ -17,9 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hacbox_core_client::{
     AgentAction, AgentStatusSummary, CoreClient, CoreClientConfig, CoreEvent, CoreState,
-    CoreStatsSnapshot, CoreStatus, EgressIpInfo, RemoteMcpStatus, SnapshotVersionGuard,
-    StateSnapshot, SystemProxyCheck, VersionedPayloadMeta, decode_state_snapshot_envelope,
-    extract_snapshot_meta, extract_status_meta, rpc_method,
+    CoreStatsSnapshot, CoreStatus, CoreTransportMode, EgressIpInfo, RemoteMcpStatus,
+    SnapshotVersionGuard, StateSnapshot, SystemProxyCheck, VersionedPayloadMeta,
+    decode_state_snapshot_envelope, extract_snapshot_meta, extract_status_meta, rpc_method,
 };
 use hacbox_platform::{
     AppPaths, AutostartHost, PlatformKind, PlatformServices, SystemProxyWatcher, UpdateApplier,
@@ -54,6 +54,17 @@ pub const fn should_clear_proxy_on_shutdown(
     isolated_run: bool,
 ) -> bool {
     !detached_for_core_mode && !isolated_run
+}
+
+/// Pure decision gate for whether the Windows desktop GUI owns HKCU WinINet mutations.
+/// Elevated `HacBoxCoreService` runs in Session 0 and always delegates HKCU system proxy
+/// writes to the interactive GUI, so even `--data-dir` runs MUST manage WinINet when
+/// connected to `CoreTransportMode::Service`.
+pub const fn should_manage_windows_sys_proxy(
+    isolated_run: bool,
+    core_mode: CoreTransportMode,
+) -> bool {
+    !isolated_run || matches!(core_mode, CoreTransportMode::Service)
 }
 
 /// Resolves `PlatformServices` applying optional `--data-dir` CLI override (highest precedence)
@@ -1122,7 +1133,7 @@ impl RuntimeController {
         self.tray.update_from_core(&snap);
 
         #[cfg(target_os = "windows")]
-        if !self.isolated_run {
+        if self.manages_windows_sys_proxy() {
             if force_resync {
                 self.sys_proxy.force_resync(&snap);
             } else {
@@ -1206,7 +1217,7 @@ impl RuntimeController {
                 self.publication
                     .publish(extract_status_meta(Some(&status)), || {
                         #[cfg(target_os = "windows")]
-                        if !self.isolated_run {
+                        if self.manages_windows_sys_proxy() {
                             self.sys_proxy.observe_core_status(&status);
                         }
                         let (egress_trigger, core_managed_check) = {
@@ -1339,9 +1350,7 @@ impl RuntimeController {
             }
             CoreEvent::CoreDisconnected { message } => {
                 #[cfg(target_os = "windows")]
-                if !self.isolated_run {
-                    self.sys_proxy.cancel_pending();
-                }
+                self.sys_proxy.cancel_pending();
                 self.app_handle.update(move |st, _| {
                     st.core_connected = false;
                     st.agent_status = AgentStatusSummary::default();
@@ -1408,7 +1417,7 @@ impl RuntimeController {
             LightweightMode::Core => {
                 let snap = self.latest_snapshot.lock().unwrap().clone();
                 #[cfg(target_os = "windows")]
-                if !self.isolated_run
+                if self.manages_windows_sys_proxy()
                     && let Some(ref s) = snap
                     && !self.sys_proxy.ready_for_background(s)
                 {
@@ -1863,24 +1872,72 @@ impl RuntimeController {
                 }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
-            AppCommand::UpdateSubscription(gid) => match self.core.subscription_refresh(gid) {
-                Ok(val) => {
-                    self.maybe_publish_nested_state(&val);
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
+            AppCommand::UpdateSubscription(gid) => {
+                let this = Arc::clone(self);
+                self.app_handle.update(move |st, _| {
+                    st.refreshing_group_ids.insert(gid);
+                });
+                thread::spawn(move || {
+                    let res = this.core.subscription_refresh(gid);
+                    match res {
+                        Ok(val) => {
+                            this.maybe_publish_nested_state(&val);
+                            if let Ok(snap) = this.core.get_state() {
+                                this.publish_snapshot(snap);
+                            }
+                            this.app_handle.update(move |st, _| {
+                                st.refreshing_group_ids.remove(&gid);
+                                let msg = match st.strings().locale {
+                                    ResolvedLocale::ZhCn => "订阅已更新",
+                                    ResolvedLocale::ZhTw => "訂閱已更新",
+                                    ResolvedLocale::En => "Subscription updated",
+                                };
+                                st.push_toast(ToastTone::Success, msg);
+                            });
+                        }
+                        Err(e) => {
+                            let err_msg = e.to_string();
+                            this.app_handle.update(move |st, _| {
+                                st.refreshing_group_ids.remove(&gid);
+                                st.push_toast(ToastTone::Error, err_msg);
+                            });
+                        }
                     }
-                }
-                Err(e) => self.toast(ToastTone::Error, e.to_string()),
-            },
-            AppCommand::UpdateAllSubscriptions => match self.core.subscription_refresh_all() {
-                Ok(val) => {
-                    self.maybe_publish_nested_state(&val);
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
+                });
+            }
+            AppCommand::UpdateAllSubscriptions => {
+                let this = Arc::clone(self);
+                self.app_handle.update(|st, _| {
+                    st.refreshing_all_subscriptions = true;
+                });
+                thread::spawn(move || {
+                    let res = this.core.subscription_refresh_all();
+                    match res {
+                        Ok(val) => {
+                            this.maybe_publish_nested_state(&val);
+                            if let Ok(snap) = this.core.get_state() {
+                                this.publish_snapshot(snap);
+                            }
+                            this.app_handle.update(|st, _| {
+                                st.refreshing_all_subscriptions = false;
+                                let msg = match st.strings().locale {
+                                    ResolvedLocale::ZhCn => "全部订阅已更新",
+                                    ResolvedLocale::ZhTw => "全部訂閱已更新",
+                                    ResolvedLocale::En => "All subscriptions updated",
+                                };
+                                st.push_toast(ToastTone::Success, msg);
+                            });
+                        }
+                        Err(e) => {
+                            let err_msg = e.to_string();
+                            this.app_handle.update(move |st, _| {
+                                st.refreshing_all_subscriptions = false;
+                                st.push_toast(ToastTone::Error, err_msg);
+                            });
+                        }
                     }
-                }
-                Err(e) => self.toast(ToastTone::Error, e.to_string()),
-            },
+                });
+            }
             AppCommand::SaveGroup(group) => match self.core.group_save(&group) {
                 Ok(snap) => self.publish_snapshot(snap),
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
@@ -2105,12 +2162,68 @@ impl RuntimeController {
                 }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
-            AppCommand::SaveRuleSet(entry) => match self.core.ruleset_save(&entry) {
-                Ok(_) => {
-                    let _ = self.bus.send(AppCommand::RefreshRuleSets);
+            AppCommand::SaveRuleSet(entry) => {
+                let tag = entry.tag.trim().to_ascii_lowercase();
+                if tag.is_empty() {
+                    return;
                 }
-                Err(e) => self.toast(ToastTone::Error, e.to_string()),
-            },
+                if self.updating_all_rulesets.load(Ordering::Acquire) {
+                    let tag_clear = tag.clone();
+                    self.app_handle.update(move |st, _| {
+                        st.updating_ruleset_tags.remove(&tag_clear);
+                    });
+                    return;
+                }
+                let acquired = {
+                    let mut active = self.updating_rulesets.lock().unwrap();
+                    if self.updating_all_rulesets.load(Ordering::Acquire) {
+                        false
+                    } else {
+                        active.insert(tag.clone())
+                    }
+                };
+                if !acquired {
+                    return;
+                }
+                let tag_ui = tag.clone();
+                self.app_handle.update(move |st, _| {
+                    st.updating_ruleset_tags.insert(tag_ui);
+                });
+                let this = Arc::clone(self);
+                thread::spawn(move || {
+                    let res = this.core.ruleset_save(&entry);
+                    if let Ok(list) = this.core.ruleset_list() {
+                        this.app_handle.update(move |st, _| {
+                            st.rule_sets = list;
+                        });
+                    }
+                    this.updating_rulesets.lock().unwrap().remove(&tag);
+                    let tag_done = tag.clone();
+                    this.app_handle.update(move |st, _| {
+                        st.updating_ruleset_tags.remove(&tag_done);
+                    });
+                    match res {
+                        Ok(_) => {
+                            let lang = this
+                                .latest_snapshot
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .map(|s| s.settings.language.clone())
+                                .unwrap_or_default();
+                            let msg = if lang.eq_ignore_ascii_case("EN") {
+                                format!("Rule set '{tag}' downloaded")
+                            } else if lang.eq_ignore_ascii_case("ZH_TW") {
+                                format!("規則集 {tag} 已下載")
+                            } else {
+                                format!("规则集 {tag} 已下载")
+                            };
+                            this.toast(ToastTone::Success, msg);
+                        }
+                        Err(e) => this.toast(ToastTone::Error, e.to_string()),
+                    }
+                });
+            }
             AppCommand::UpdateRuleSet(tag) => {
                 if self.updating_all_rulesets.load(Ordering::Acquire) {
                     return;
@@ -2165,6 +2278,21 @@ impl RuntimeController {
             AppCommand::DeleteRuleSet(tag) => match self.core.ruleset_delete(&tag) {
                 Ok(_) => {
                     let _ = self.bus.send(AppCommand::RefreshRuleSets);
+                    let lang = self
+                        .latest_snapshot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|s| s.settings.language.clone())
+                        .unwrap_or_default();
+                    let msg = if lang.eq_ignore_ascii_case("EN") {
+                        format!("Rule set '{tag}' deleted")
+                    } else if lang.eq_ignore_ascii_case("ZH_TW") {
+                        format!("規則集 {tag} 已刪除")
+                    } else {
+                        format!("规则集 {tag} 已删除")
+                    };
+                    self.toast(ToastTone::Success, msg);
                 }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
@@ -2664,7 +2792,22 @@ impl RuntimeController {
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
             AppCommand::ImportBackup { json } => match self.core.backup_import(&json) {
-                Ok(snap) => self.publish_snapshot(snap),
+                Ok(snap) => {
+                    self.publish_snapshot(snap);
+                    self.app_handle.update(|st, _| {
+                        if matches!(st.modal, ActiveModal::BackupImport) {
+                            st.close_modal();
+                        }
+                        let msg = if st.strings().locale == ResolvedLocale::En {
+                            "Backup imported"
+                        } else if st.strings().locale == ResolvedLocale::ZhTw {
+                            "備份已匯入"
+                        } else {
+                            "备份已导入"
+                        };
+                        st.push_toast(ToastTone::Success, msg);
+                    });
+                }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
 
@@ -2917,7 +3060,7 @@ impl RuntimeController {
             }
             AppCommand::ReclaimSystemProxy => {
                 #[cfg(target_os = "windows")]
-                if !self.isolated_run {
+                if self.manages_windows_sys_proxy() {
                     let current = self.latest_snapshot.lock().unwrap().clone();
                     let Some(mut snap) = current else {
                         return;
@@ -3196,9 +3339,11 @@ impl RuntimeController {
                         )
                         .map_err(|e| e.to_string())?;
                         if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
-                            // Stop running core ONLY after validation succeeds so invalid input
-                            // never disconnects an active session.
-                            let _ = self.core.core_stop();
+                            // Stop running core ONLY when we will actually restart into the new dir;
+                            // in `--data-dir` preview sessions keep the active proxy untouched.
+                            if !self.isolated_run {
+                                let _ = self.core.core_stop();
+                            }
                             hacbox_platform::migrate_data_dir_contents(current_dir, &validated)
                                 .map_err(|e| e.to_string())?;
                         }
@@ -3220,7 +3365,9 @@ impl RuntimeController {
                         )
                         .map_err(|e| e.to_string())?;
                         if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
-                            let _ = self.core.core_stop();
+                            if !self.isolated_run {
+                                let _ = self.core.core_stop();
+                            }
                             hacbox_platform::migrate_data_dir_contents(current_dir, &validated)
                                 .map_err(|e| e.to_string())?;
                         }
@@ -3779,7 +3926,7 @@ impl RuntimeController {
             // Clear WinINet synchronously BEFORE any async RPC or process teardown so OS
             // shutdown/logoff can never leave a stale local proxy behind — EXCEPT when
             // detaching into `LightweightMode::Core` or running under `--data-dir` isolation!
-            if should_clear_proxy_on_shutdown(detached, self.isolated_run) {
+            if should_clear_proxy_on_shutdown(detached, !self.manages_windows_sys_proxy()) {
                 self.sys_proxy.clear_sync();
             }
             self.session_watcher.stop();
@@ -4149,8 +4296,20 @@ impl RuntimeController {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn manages_windows_sys_proxy(&self) -> bool {
+        should_manage_windows_sys_proxy(self.isolated_run, self.core.mode())
+    }
+
     fn uses_core_managed_sys_proxy(&self) -> bool {
-        !cfg!(target_os = "windows") || self.isolated_run
+        #[cfg(target_os = "windows")]
+        {
+            !self.manages_windows_sys_proxy()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            true
+        }
     }
 
     fn expected_sys_proxy_target(snap: &StateSnapshot) -> Option<String> {
@@ -4208,7 +4367,7 @@ impl RuntimeController {
                     // On Windows production mode, wait briefly for our own UserSessionSysProxy
                     // write queue to drain before reading back OS state.
                     #[cfg(target_os = "windows")]
-                    if !this.isolated_run {
+                    if this.manages_windows_sys_proxy() {
                         let wait_start = Instant::now();
                         while !this.sys_proxy.is_idle()
                             && !this.shutdown_started.load(Ordering::Acquire)
@@ -4242,7 +4401,7 @@ impl RuntimeController {
                         };
                         if still_matches && !this.shutdown_started.load(Ordering::Acquire) {
                             #[cfg(target_os = "windows")]
-                            if !this.isolated_run {
+                            if this.manages_windows_sys_proxy() {
                                 this.sys_proxy.note_external_check(&target, check);
                             } else {
                                 this.report_sys_proxy_check(check);

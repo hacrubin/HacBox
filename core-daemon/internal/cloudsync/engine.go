@@ -16,6 +16,7 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
+	"github.com/hacrubin/hacbox/core-shared/override"
 )
 
 const (
@@ -2899,15 +2900,29 @@ func (r preservedNodeReconciliation) reconcileOverrideJSON(raw string) string {
 	if err := json.Unmarshal([]byte(raw), &root); err != nil || root == nil {
 		return raw
 	}
-	rawGroups, ok := root["appendNodeGroups"]
-	if !ok {
-		return raw
+	changed := false
+	for _, field := range []string{"prependRules", "appendRules"} {
+		var lines []string
+		if json.Unmarshal(root[field], &lines) != nil {
+			continue
+		}
+		dirty := false
+		for i, line := range lines {
+			lines[i] = override.RewriteRuleNode(line, func(id int64) string {
+				if mapped := r.confirmed[id]; mapped > 0 {
+					return fmt.Sprintf("node:%d", mapped)
+				}
+				return "REJECT"
+			})
+			dirty = dirty || lines[i] != line
+		}
+		if dirty {
+			root[field], _ = json.Marshal(lines)
+			changed = true
+		}
 	}
 	var groups []json.RawMessage
-	if err := json.Unmarshal(rawGroups, &groups); err != nil {
-		return raw
-	}
-	changed := false
+	haveGroups := json.Unmarshal(root["appendNodeGroups"], &groups) == nil && groups != nil
 	for i, item := range groups {
 		var grp map[string]json.RawMessage
 		if err := json.Unmarshal(item, &grp); err != nil || grp == nil {
@@ -2976,7 +2991,9 @@ func (r preservedNodeReconciliation) reconcileOverrideJSON(raw string) string {
 	if err != nil {
 		return raw
 	}
-	root["appendNodeGroups"] = encodedGroups
+	if haveGroups {
+		root["appendNodeGroups"] = encodedGroups
+	}
 	out, err := json.Marshal(root)
 	if err != nil {
 		return raw

@@ -1,6 +1,6 @@
 //go:build !with_quic
 
-package coreruntime
+package outboundgroup
 
 import "context"
 

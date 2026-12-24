@@ -2817,3 +2817,53 @@ func TestR10ExplicitSuffixEditAndFixedGroupMemberDrift(t *testing.T) {
 		})
 	}
 }
+
+func TestRefreshRetainsInjectedSelectionAndHiddenMetadata(t *testing.T) {
+	s := newTestRPCServer(t)
+	g, err := s.store.CreateGroup(model.ProxyGroup{Name: "sub", Type: model.GroupSubscription, ImportMode: "FULL_CONFIG"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(refresh bool) {
+		body := "proxies:\n  - {name: A, type: socks5, server: 127.0.0.1, port: 54321}\n"
+		if refresh {
+			body += "  - {name: B, type: socks5, server: 127.0.0.1, port: 54322}\n"
+		}
+		body += "proxy-groups:\n  - {name: Main, type: select, hidden: true, proxies: [A, DIRECT]}\nrules:\n  - MATCH,Main\n"
+		if _, _, _, _, _, err := s.applyFullSubscriptionBody(t.Context(), g, body, 0, refresh, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(false)
+	p, err := s.store.SaveProfile(model.ProxyProfile{Name: "Extra", Protocol: model.ProtocolSOCKS5, Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "127.0.0.1", ServerPort: 54323}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := fmt.Sprintf("node:%d", p.ID)
+	id := s.groupProfiles(g.ID)[0].ID
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.SelectedGroupId = g.ID
+		st.SelectedProfileId = id
+		st.PolicyGroupsEnabled = true
+		st.OutboundMode = "RULE"
+		st.OverrideJson = fmt.Sprintf(`{"enabled":true,"appendNodeGroups":[{"targetGroupTag":"*","memberRefs":[%q]}]}`, ref)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.UpdatePolicyGroupSelectionForOrigin("Main", ref, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	apply(true)
+	pgs, _ := s.store.EffectivePolicyGroupsForSub(g.ID)
+	if len(pgs) != 1 || pgs[0].Selected != ref {
+		t.Fatalf("lost injected selection: %+v", pgs)
+	}
+	raw, rpcErr := s.agentRequest(nil, "agent/policy/list", nil)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	rows := raw.([]map[string]any)
+	if len(rows) != 1 || rows[0]["hidden"] != true {
+		t.Fatalf("metadata %+v", rows)
+	}
+}

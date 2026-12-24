@@ -6,6 +6,7 @@ license.workspace = true
 description = "HacBox Desktop pure-Rust Rune + rune-kit design system, themes, i18n, formatters, QR decoder, charts, and Prism widgets."
 
 [dependencies]
+hacbox-platform = { path = "../hacbox-platform" }
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 rqrr = { version = "0.11", default-features = false }
 rune = { workspace = true }

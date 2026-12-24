@@ -8,6 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="stylesheet" href="./styles.css" />
   <link rel="stylesheet" href="./bridge.css" />
+  <link rel="stylesheet" href="./showcase-guide.css" />
 </head>
 <body>
   <!-- Sticky Progressive Frosted Header -->
@@ -38,8 +39,11 @@
 
       <nav class="nav-links" aria-label="Primary">
         <a href="#protocols" data-i18n="navProtocols">协议支持</a>
-        <a href="#highlights" data-i18n="navHighlights">亮点功能</a>
-        <a href="#changelog" data-i18n="navChangelog">更新日志</a>
+        <a href="#gallery" data-i18n="navGallery">界面实拍</a>
+        <a href="#memory" data-platform-only="desktop" data-i18n="navMemory">内存占用</a>
+        <a href="#highlights" data-platform-only="desktop" data-i18n="navHighlights">透明代理</a>
+        <a href="#androidHighlights" data-platform-only="android" data-i18n="navAndroidFeatures" hidden>原生特性</a>
+        <a href="./docs/" data-i18n="navGuide">使用文档</a>
         <a href="#download" data-i18n="navDownload">下载</a>
       </nav>
 
@@ -72,6 +76,16 @@
   <main id="top">
     <section class="hero container">
       <div class="hero-head">
+        <div id="platformSwitch" class="hero-platform-switch" role="group" aria-label="Platform view">
+          <button type="button" data-view-platform="desktop" aria-pressed="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            <span data-i18n="platformDesktop">桌面端</span>
+          </button>
+          <button type="button" data-view-platform="android" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg>
+            <span data-i18n="platformAndroid">Android</span>
+          </button>
+        </div>
         <h1 class="wordmark">
           <span class="sr-only">HacBox</span>
           <svg viewBox="0 0 454 102" fill="none" aria-hidden="true">
@@ -92,7 +106,7 @@
             </g>
           </svg>
         </h1>
-        <p data-i18n="heroSub">基于 sing-box 的跨平台代理客户端</p>
+        <p id="heroSub">纯 Rust 原生界面，基于 <span class="nowrap">sing-box</span> 的跨平台代理客户端</p>
         <div class="hero-actions">
           <a id="heroDownload" href="#download" class="hb-pill-btn hb-pill-primary">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -104,17 +118,86 @@
         </div>
       </div>
       <div class="hero-preview">
-        <img src="./preview.png" width="1536" height="1024" fetchpriority="high" alt="HacBox 桌面端和 Android 仪表盘" />
+        <div id="heroDesktopPreview" class="hero-desktop-stage">
+          <img id="heroPreviewImg" src="./shots/landmark-light.webp" width="1680" height="1038" fetchpriority="high" alt="HacBox 桌面端地标全景仪表盘实拍" />
+        </div>
+        <div id="heroAndroidPreview" class="hero-android-stage" hidden>
+          <div class="hero-phone is-side is-left">
+            <img id="heroPhoneLeft" src="./shots/android-policy-light.webp" width="720" height="1508" alt="HacBox Android 策略组实拍" decoding="async" />
+          </div>
+          <div class="hero-phone is-main">
+            <img id="heroPhoneCenter" src="./shots/android-landmark-light.webp" width="720" height="1508" alt="HacBox Android 地标全景实拍" decoding="async" />
+          </div>
+          <div class="hero-phone is-side is-right">
+            <img id="heroPhoneRight" src="./shots/android-traffic-light.webp" width="720" height="1508" alt="HacBox Android 流量统计实拍" decoding="async" />
+          </div>
+        </div>
       </div>
     </section>
+
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <defs>
+        <linearGradient id="bench-hb-bg" x1="0" y1="0" x2="72" y2="72" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="var(--hb-card)" />
+          <stop offset="100%" stop-color="var(--hb-block)" />
+        </linearGradient>
+        <linearGradient id="bench-hb-cube" x1="16" y1="12" x2="60" y2="57" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="var(--hb-primary)" stop-opacity="0.72" />
+          <stop offset="55%" stop-color="var(--hb-primary)" stop-opacity="1" />
+          <stop offset="100%" stop-color="var(--hb-primary)" stop-opacity="0.86" />
+        </linearGradient>
+        <symbol id="bench-hacbox-icon" viewBox="0 0 72 72">
+          <rect x="0" y="0" width="72" height="72" rx="18" fill="url(#bench-hb-bg)" />
+          <rect x="15" y="12" width="45" height="45" rx="11" fill="url(#bench-hb-cube)" />
+          <rect x="9" y="24" width="39" height="39" rx="10" fill="white" fill-opacity="0.82" />
+          <rect x="9.8" y="24.8" width="37.4" height="37.4" rx="9.5" stroke="white" stroke-opacity="0.92" stroke-width="1.6" fill="none" />
+          <rect x="19" y="31" width="25" height="25" rx="6" fill="var(--hb-primary)" fill-opacity="0.28" />
+          <rect x="0.5" y="0.5" width="71" height="71" rx="17.5" stroke="var(--hb-divider)" stroke-width="1" fill="none" />
+        </symbol>
+      </defs>
+    </svg>
 
     <section id="protocols" class="section container">
       <h2 data-i18n="navProtocols">协议支持</h2>
       <div id="protocolGrid" class="row-list"></div>
     </section>
 
-    <section id="highlights" class="section container spotlight">
-      <h2 data-i18n="navHighlights">亮点功能</h2>
+    <section id="gallery" class="section container">
+      <div class="section-head memory-head">
+        <h2 data-i18n="galleryTitle">界面实拍</h2>
+        <div id="galleryGroupTabs" class="segmented memory-tabs" role="group" aria-label="Screenshot category"></div>
+      </div>
+      <div id="galleryStage"></div>
+    </section>
+
+    <section id="memory" class="section container" data-platform-only="desktop">
+      <div class="section-head memory-head">
+        <h2 data-i18n="memTitle">内存占用</h2>
+        <div id="memoryTabs" class="segmented memory-tabs" role="group" aria-label="Memory scenario">
+          <button type="button" data-memtab="window" aria-pressed="true" data-i18n="memTabWindow">前台交互</button>
+          <button type="button" data-memtab="background" aria-pressed="false" data-i18n="memTabBg">后台常驻</button>
+        </div>
+      </div>
+
+      <div class="mem-stage">
+        <div class="mem-stage-top">
+          <div id="memoryLegend" class="mem-legend"></div>
+          <span class="mem-unit" data-i18n="memUnit">单位：MB（专用工作集，越低越好 ↓）</span>
+        </div>
+
+        <div id="memoryChart" class="mem-chart" role="img" aria-label="Memory comparison chart"></div>
+
+        <div id="memoryDetail" class="mem-detail-bar" aria-live="polite"></div>
+      </div>
+
+      <details class="platform-tip memory-notes">
+        <summary data-i18n="memMethodSummary">测试口径与环境说明</summary>
+        <ul id="memoryMethodList"></ul>
+      </details>
+    </section>
+
+    <section id="highlights" class="section container spotlight" data-platform-only="desktop">
+      <h2 data-i18n="navHighlights">透明代理</h2>
       <div class="bridge-demo">
         <div class="bridge-header">
           <div class="bridge-title">
@@ -147,7 +230,7 @@
         </div>
         <div id="wbContent" tabindex="0" role="region" aria-labelledby="wbDemoLabel"></div>
       </div>
-      <p class="bridge-caption" id="wbDemoLabel" data-i18n="wbDesc">Windows 透明代理演示 · 按应用或进程代理，无需虚拟网卡。</p>
+      <p class="bridge-caption" id="wbDemoLabel" data-i18n="wbDesc">Windows 透明代理交互演示，按应用或进程代理且无需虚拟网卡。</p>
 
       <dialog id="wbDialog" aria-labelledby="wbDialogTitle">
         <form id="wbForm" autocomplete="off">
@@ -166,6 +249,14 @@
       </dialog>
     </section>
 
+    <section id="androidHighlights" class="section container" data-platform-only="android" hidden>
+      <div class="section-head">
+        <h2 data-i18n="androidFeatTitle">Android 原生特性</h2>
+        <a href="./docs/#tun-mobile" data-i18n="androidDocsLink">查看 Android 使用文档 →</a>
+      </div>
+      <div id="androidFeatureList" class="row-list"></div>
+    </section>
+
     <section id="changelog" class="section container">
       <div class="section-head">
         <h2 data-i18n="navChangelog">更新日志</h2>
@@ -178,28 +269,28 @@
     <section id="download" class="section container">
       <h2 data-i18n="dlTitle">下载 HacBox</h2>
       <div class="row-list">
-        <div class="download-row">
+        <div class="download-row" data-dl-row="windows">
           <h3>Windows <span>10 / 11 · x64</span></h3>
           <div class="package-links">
             <a data-package="win32-x64.zip" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.3/HacBox-v0.2.6.3-win-x64.zip">ZIP</a>
           </div>
         </div>
-        <div class="download-row">
-          <h3>Linux <span>x64</span></h3>
+        <div class="download-row" data-dl-row="linux">
+          <h3>Linux <span>x64</span><em class="dl-row-note" data-i18n="comingSoon" hidden>暂未发布</em></h3>
           <div class="package-links">
-            <a data-package="linux-x64.AppImage" href="https://github.com/hacrubin/HacBox/releases">AppImage</a>
-            <a data-package="linux-x64.deb" href="https://github.com/hacrubin/HacBox/releases">DEB</a>
-            <a data-package="linux-x64.tar.gz" href="https://github.com/hacrubin/HacBox/releases">TAR.GZ</a>
+            <a data-package="linux-x64.AppImage">AppImage</a>
+            <a data-package="linux-x64.deb">DEB</a>
+            <a data-package="linux-x64.tar.gz">TAR.GZ</a>
           </div>
         </div>
-        <div class="download-row">
+        <div class="download-row" data-dl-row="android">
           <h3>Android <span>8.0+ · arm64-v8a</span></h3>
           <div class="package-links">
             <a data-package="arm64-v8a.apk" href="https://github.com/hacrubin/HacBox/releases/download/v0.2.6.1/HacBox-v0.2.6.1-arm64-v8a.apk">APK</a>
           </div>
         </div>
       </div>
-      <details class="platform-tip">
+      <details id="linuxPlatformTip" class="platform-tip" hidden>
         <summary data-i18n="linuxTip">Linux 使用 AppImage 或 DEB 安装提示</summary>
         <p data-i18n="linuxSteps">AppImage 下载后赋予可执行权限即可直接运行；Debian / Ubuntu 用户也可直接安装 .deb 包。</p>
         <div class="platform-command">
@@ -213,6 +304,7 @@
   <footer class="site-footer">
     <div class="container footer-inner">
       <span>HacBox</span>
+      <a href="./docs/" data-i18n="navGuide">使用文档</a>
       <details>
         <summary data-i18n="ackLabel">致谢</summary>
         <div id="ackWrap"></div>

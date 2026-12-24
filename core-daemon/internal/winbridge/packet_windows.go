@@ -164,6 +164,8 @@ func (s *bridgeSession) preparePacket(pkt []byte, addr *WinDivertAddress) bool {
 		natEnt := &tcpNatEntry{
 			origDstPort: dstPort,
 			initialSeq:  initialSeq,
+			pid:         pid,
+			execPath:    execPath,
 		}
 		natEnt.lastSeen.Store(s.now.Load())
 		s.natMu.Lock()
@@ -213,12 +215,12 @@ func (s *bridgeSession) preparePacket(pkt []byte, addr *WinDivertAddress) bool {
 
 		// Enqueue synchronously in packetLoop arrival order (non-blocking) so steady-state
 		// UDP flows avoid per-packet goroutine allocation and preserve per-flow FIFO order.
-		if s.cfg.ProxyDialer != nil {
+		if s.cfg.RouteUDP != nil || s.cfg.ProxyDialer != nil {
 			payloadCopy := borrowDatagram(len(payload))
 			copy(payloadCopy, payload)
 			ifIdx := addr.ifIdx()
 			subIdx := binary.LittleEndian.Uint32(addr.Data[4:8])
-			s.dispatchUDP(key, ifIdx, subIdx, payloadCopy)
+			s.dispatchUDP(key, ifIdx, subIdx, execPath, payloadCopy)
 			return false
 		}
 	}

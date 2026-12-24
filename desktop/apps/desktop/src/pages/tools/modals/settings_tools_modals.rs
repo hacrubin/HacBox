@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, PrismSettingRowSpec,
     ResolvedLocale, SegmentOption, TextFieldSpec, ToastTone, UiStrings, chip_row, filter_chip,
-    format_timestamp_datetime, hac_icon, hairline_divider_inset, inline_alert_banner,
-    labeled_password_input, labeled_text_input, labeled_textarea, prism_modal_form_group,
-    prism_pill_button, prism_segmented_control, prism_setting_row, prism_setting_row_static,
-    prism_switch, prism_switch_row, prism_top_icon_button, tiny_tag_pill,
+    format_timestamp_datetime, format_unix_seconds_datetime, hac_icon, hairline_divider_inset,
+    inline_alert_banner, labeled_password_input, labeled_text_input, labeled_textarea,
+    prism_modal_form_group, prism_pill_button, prism_segmented_control, prism_setting_row,
+    prism_setting_row_static, prism_switch, prism_switch_row, prism_top_icon_button, tiny_tag_pill,
 };
 use rune::{Cursor, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, spacer, text};
 
@@ -1117,7 +1117,6 @@ pub(super) fn view_backup_import_modal(
                 let json = st.tools.backup_import_edit.text.trim().to_string();
                 if !json.is_empty() {
                     st.dispatch(AppCommand::ImportBackup { json });
-                    st.close_modal();
                 }
             },
         ),
@@ -2080,7 +2079,7 @@ pub(super) fn view_tailscale_peer_detail_modal(
         ));
     }
     if let Some(last_seen) = peer.last_seen.filter(|&ts| ts > 0) {
-        let ts_str = format_timestamp_datetime(last_seen);
+        let ts_str = format_unix_seconds_datetime(last_seen);
         rows.push(prism_setting_row_static(
             theme,
             &PrismSettingRowSpec::new(
@@ -2093,7 +2092,7 @@ pub(super) fn view_tailscale_peer_detail_modal(
         ));
     }
     if let Some(expiry) = peer.key_expiry.filter(|&ts| ts > 0) {
-        let exp_str = format_timestamp_datetime(expiry);
+        let exp_str = format_unix_seconds_datetime(expiry);
         rows.push(prism_setting_row_static(
             theme,
             &PrismSettingRowSpec::new(

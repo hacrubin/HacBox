@@ -17,6 +17,7 @@ import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxySortMode
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
+import com.hacrubin.hacbox.data.repo.rewriteOverrideTargets
 import com.hacrubin.hacbox.data.model.ThemeMode
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -253,7 +254,8 @@ data class PreservedNodeReconciliation(
     fun reconcileOverrideJson(raw: String): String {
         if (raw.isBlank()) return raw
         val root = runCatching { CloudSyncCompactJson.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return raw
-        val groups = root["appendNodeGroups"] as? JsonArray ?: return raw
+        val patched = rewriteOverrideTargets(root) { id -> confirmed[id]?.let { "node:$it" } ?: "REJECT" }
+        val groups = root["appendNodeGroups"] as? JsonArray ?: return if (patched == root) raw else patched.toString()
         var changed = false
         val updated = groups.map { item ->
             val group = item as? JsonObject ?: return@map item
@@ -290,8 +292,8 @@ data class PreservedNodeReconciliation(
                 group
             }
         }
-        if (!changed) return raw
-        return JsonObject(root + ("appendNodeGroups" to JsonArray(updated))).toString()
+        if (!changed) return if (patched == root) raw else patched.toString()
+        return JsonObject(patched + ("appendNodeGroups" to JsonArray(updated))).toString()
     }
 }
 

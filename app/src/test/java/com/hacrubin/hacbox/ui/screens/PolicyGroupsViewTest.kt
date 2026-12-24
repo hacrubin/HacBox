@@ -135,4 +135,41 @@ class PolicyGroupsViewTest {
         assertEquals(302, policyHeaderIndex(groups, "Region", emptySet(), 1, true))
         assertEquals(-1, policyHeaderIndex(groups, "Missing", emptySet(), 1, true))
     }
+
+    @Test
+    fun resolvedProtocolReflectsLeafNodeProtocolInsteadOfNodeName() {
+        val vmessNode = first.copy(id = 1, name = "[Tokyo] VMess", protocol = "VMESS", latencyMs = 50)
+        val ssNode = first.copy(id = 2, name = "[Tokyo] SS", protocol = "SHADOWSOCKS", latencyMs = 20)
+        val chainNode = first.copy(id = 3, name = "Relay Chain", protocol = "CHAIN", latencyMs = 15)
+
+        val offline = models(nodes = listOf(vmessNode, ssNode))
+        assertEquals("[Tokyo] SS", offline.first().resolvedName)
+        assertEquals("SS", offline.first().resolvedProtocol)
+
+        val onlineVmess = OutboundGroupSnapshot(
+            tag = "Select",
+            type = "selector",
+            selected = "Region",
+            all = listOf("Region", "direct"),
+            chain = listOf("Region", "node_1"),
+            delayMs = 50,
+        )
+        val onlineModels = models(
+            runtime = listOf(onlineVmess),
+            nodes = listOf(vmessNode, ssNode, chainNode),
+        )
+        assertEquals("[Tokyo] VMess", onlineModels.first().resolvedName)
+        assertEquals("VMess", onlineModels.first().resolvedProtocol)
+
+        val directModels = models(
+            groups = listOf(selector.copy(selected = "direct"), region),
+            nodes = listOf(vmessNode, ssNode),
+        )
+        assertEquals("Direct", directModels.first().resolvedProtocol)
+
+        val chainModels = models(
+            nodes = listOf(vmessNode, ssNode, chainNode),
+        )
+        assertEquals("CHAIN", chainModels.first().resolvedProtocol)
+    }
 }

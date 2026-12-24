@@ -6,7 +6,8 @@ use hacbox_core_client::ProxyGroup;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
     empty_state, format_bytes, format_timestamp_date, format_timestamp_datetime, hac_icon,
-    prism_pill_button, prism_popover_menu, profile_traffic_bar, tiny_tag_pill,
+    prism_pill_button, prism_popover_menu, prism_ring_spinner_paced, profile_traffic_bar,
+    tiny_tag_pill,
 };
 use rune::{Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -44,6 +45,7 @@ fn build_profile_card(
     active: bool,
     theme: &HacTheme,
     s: &'static UiStrings,
+    is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
     let gid = group.id;
@@ -153,18 +155,38 @@ fn build_profile_card(
     }
 
     if is_sub {
-        right_actions = right_actions.child(micro_icon_button(
-            theme,
-            format!("prof-update-{gid}"),
-            HacGlyph::Sync,
-            s.refresh,
-            false,
-            false,
-            move |st: &mut HacAppState| {
-                st.close_popover();
-                st.dispatch(AppCommand::UpdateSubscription(gid));
-            },
-        ));
+        let is_refreshing =
+            state.refreshing_all_subscriptions || state.refreshing_group_ids.contains(&gid);
+        if is_refreshing {
+            right_actions = right_actions.child(
+                el().key(format!("prof-update-{gid}"))
+                    .size(28.0, 28.0)
+                    .radius(14.0)
+                    .fill(t.primary_soft)
+                    .center()
+                    .child(prism_ring_spinner_paced(
+                        theme,
+                        format!("prof-update-spin-{gid}"),
+                        15.0,
+                        is_gpu,
+                    )),
+            );
+        } else {
+            right_actions = right_actions.child(micro_icon_button(
+                theme,
+                format!("prof-update-{gid}"),
+                HacGlyph::Sync,
+                s.refresh,
+                false,
+                false,
+                move |st: &mut HacAppState| {
+                    st.close_popover();
+                    if st.refreshing_group_ids.insert(gid) {
+                        st.dispatch(AppCommand::UpdateSubscription(gid));
+                    }
+                },
+            ));
+        }
     }
 
     let more_key_press = more_key.clone();
@@ -464,7 +486,9 @@ fn mount_open_profile_menu(
                 format!("prof-menu-refresh-{gid}"),
                 s.refresh,
                 move |st: &mut HacAppState| {
-                    st.dispatch(AppCommand::UpdateSubscription(gid));
+                    if st.refreshing_group_ids.insert(gid) {
+                        st.dispatch(AppCommand::UpdateSubscription(gid));
+                    }
                 },
             )
             .glyph(HacGlyph::Sync),
@@ -565,6 +589,7 @@ pub fn view_profiles(
     let avail_w = (stage_w - gutter * 2.0).clamp(320.0, 1600.0);
     let cols = (((avail_w + 16.0) / 366.0).floor() as usize).clamp(1, 3);
 
+    let is_gpu = cx.renderer_kind().is_gpu();
     let active_group_id = state.active_outbound_group_id();
     let mut rows = Vec::new();
     for chunk in groups.chunks(cols) {
@@ -576,7 +601,7 @@ pub fn view_profiles(
         for group in chunk {
             let count = node_counts.get(&group.id).copied().unwrap_or(0);
             let active = group.id == active_group_id;
-            let card = build_profile_card(state, group, count, active, theme, s);
+            let card = build_profile_card(state, group, count, active, theme, s, is_gpu);
             line = line.child(
                 el().key(format!("profile-cell-{}", group.id))
                     .grow(1.0)

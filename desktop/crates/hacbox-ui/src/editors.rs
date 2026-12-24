@@ -776,8 +776,8 @@ pub fn modal_sheet<S: 'static>(
         .role("dialog")
         .label(spec.title.to_owned())
         .w(sheet_w)
-        .padding(24.0)
-        .gap(14.0)
+        .padding(22.0)
+        .gap(16.0)
         .radius(t.radii.card_hero)
         .continuous_corners()
         .fill(t.card)
@@ -786,7 +786,6 @@ pub fn modal_sheet<S: 'static>(
         .box_shadow(t.shadows.popover_ambient)
         .hit()
         .child(header)
-        .child(el().w_full().shrink_by(0.0).child(hairline_divider(theme)))
         .child(col().w_full().min_h(0.0).shrink().gap(12.0).children(body));
 
     if let Some(mh) = spec.max_height.filter(|h| *h > 120.0) {
@@ -794,18 +793,16 @@ pub fn modal_sheet<S: 'static>(
     }
 
     if !footer.is_empty() {
-        sheet = sheet
-            .child(el().w_full().shrink_by(0.0).child(hairline_divider(theme)))
-            .child(
-                row()
-                    .w_full()
-                    .shrink_by(0.0)
-                    .pt(2.0)
-                    .justify_end()
-                    .center_y()
-                    .gap(8.0)
-                    .children(footer),
-            );
+        sheet = sheet.child(
+            row()
+                .w_full()
+                .shrink_by(0.0)
+                .pt(4.0)
+                .justify_end()
+                .center_y()
+                .gap(10.0)
+                .children(footer),
+        );
     }
 
     let backdrop = el()

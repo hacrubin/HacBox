@@ -126,39 +126,74 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// Formats a Unix timestamp in milliseconds as UTC `YYYY-MM-DD` (returns `"--"` for `<= 0`).
+fn utc_calendar_from_unix_secs(total_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = total_secs.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let secs_of_day = total_secs.rem_euclid(86_400) as u32;
+    (
+        y,
+        m,
+        d,
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    )
+}
+
+fn local_calendar_from_unix_ms(unix_ms: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let total_secs = unix_ms.div_euclid(1000);
+    hacbox_platform::os_local_calendar_from_unix_secs(total_secs)
+        .unwrap_or_else(|| utc_calendar_from_unix_secs(total_secs))
+}
+
+/// Formats a Unix timestamp in milliseconds as UTC `YYYY-MM-DD HH:MM:SS`.
+pub fn format_timestamp_datetime_utc(unix_ms: i64) -> String {
+    if unix_ms <= 0 {
+        return "--".to_owned();
+    }
+    let (y, m, d, h, min, s) = utc_calendar_from_unix_secs(unix_ms.div_euclid(1000));
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}")
+}
+
+/// Formats a Unix timestamp in milliseconds as system-local `YYYY-MM-DD` (returns `"--"` for `<= 0`).
 pub fn format_timestamp_date(unix_ms: i64) -> String {
     if unix_ms <= 0 {
         return "--".to_owned();
     }
-    let total_secs = unix_ms / 1000;
-    let days = total_secs.div_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
+    let (y, m, d, _, _, _) = local_calendar_from_unix_ms(unix_ms);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Formats a Unix timestamp in milliseconds as UTC `HH:MM:SS` (returns `"--"` for `<= 0`).
+/// Formats a Unix timestamp in milliseconds as system-local `HH:MM:SS` (returns `"--"` for `<= 0`).
 pub fn format_timestamp_hms(unix_ms: i64) -> String {
     if unix_ms <= 0 {
         return "--".to_owned();
     }
-    let secs_of_day = (unix_ms / 1000).rem_euclid(86_400);
-    let h = secs_of_day / 3600;
-    let m = (secs_of_day % 3600) / 60;
-    let s = secs_of_day % 60;
+    let (_, _, _, h, m, s) = local_calendar_from_unix_ms(unix_ms);
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-/// Formats a Unix timestamp in milliseconds as UTC `YYYY-MM-DD HH:MM:SS`.
+/// Formats a Unix timestamp in milliseconds as system-local `YYYY-MM-DD HH:MM:SS`.
 pub fn format_timestamp_datetime(unix_ms: i64) -> String {
     if unix_ms <= 0 {
         return "--".to_owned();
     }
-    format!(
-        "{} {}",
-        format_timestamp_date(unix_ms),
-        format_timestamp_hms(unix_ms)
-    )
+    let (y, m, d, h, min, s) = local_calendar_from_unix_ms(unix_ms);
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}")
+}
+
+/// Formats a Unix timestamp in seconds (e.g. Tailscale `LastSeen`/`KeyExpiry`) as system-local
+/// `YYYY-MM-DD HH:MM:SS`. Defensively passes millisecond-scale inputs (`>= 100_000_000_000`) through.
+pub fn format_unix_seconds_datetime(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "--".to_owned();
+    }
+    let unix_ms = if unix_secs < 100_000_000_000 {
+        unix_secs.saturating_mul(1000)
+    } else {
+        unix_secs
+    };
+    format_timestamp_datetime(unix_ms)
 }
 
 /// Masks middle octets/segments of an IPv4 or IPv6 address for privacy display.

@@ -2328,6 +2328,8 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 			CoreExecPath: s.execPath,
 			MixedPort:    settings.MixedPort,
 			ProxyDialer:  winbridge.MixedUDPDialer(settings.MixedPort),
+			RouteTCP:     s.engine.RouteBridgeTCP,
+			RouteUDP:     s.engine.RouteBridgeUDP,
 			BypassMode:   false, // Transparent Proxy is strictly Allowlist ("proxy selected apps only")
 			Entries:      activeBridgeEntries,
 			LogFunc:      s.logDiagnostic,
@@ -3270,6 +3272,8 @@ func (s *Server) hotSyncWinBridgeLocked(settings model.AppSettings) error {
 		CoreExecPath: s.execPath,
 		MixedPort:    settings.MixedPort,
 		ProxyDialer:  winbridge.MixedUDPDialer(settings.MixedPort),
+		RouteTCP:     s.engine.RouteBridgeTCP,
+		RouteUDP:     s.engine.RouteBridgeUDP,
 		BypassMode:   false,
 		Entries:      latestEntries,
 		LogFunc:      s.logDiagnostic,
@@ -3874,6 +3878,19 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				}
 			} else if err := s.engine.CheckConfigWithController(built.ConfigJSON, external); err != nil {
 				return nil, err
+			}
+			if overrideOrPolicyChanged && candidate.PolicyGroupsEnabled && strings.TrimSpace(candidate.OverrideJson) != "" &&
+				(strings.EqualFold(candidate.OutboundMode, "GLOBAL") || strings.EqualFold(candidate.OutboundMode, "DIRECT")) {
+				ruleCandidate := candidate
+				ruleCandidate.OutboundMode = "RULE"
+				ruleBuilt, ruleHasNode, ruleErr := s.buildCandidateRuntimeConfig(ruleCandidate, ruleCandidate.OverrideJson)
+				if ruleErr != nil {
+					if ruleHasNode {
+						return nil, ruleErr
+					}
+				} else if err := s.engine.CheckConfigWithController(ruleBuilt.ConfigJSON, external); err != nil {
+					return nil, err
+				}
 			}
 		}
 
@@ -5539,10 +5556,22 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 		defer cancel()
+		expected := make(map[int64]model.ProxyProfile)
+		s.opMu.Lock()
+		gen := s.runtimeGen
+		for _, prof := range s.store.Profiles() {
+			expected[prof.ID] = prof
+		}
+		s.opMu.Unlock()
 		var dirty int32
 		delays, err := s.engine.TestOutboundGroupStream(ctx, strings.TrimSpace(p.GroupTag), st.UrlTestUrl, timeoutMs, conc, func(tag string, ms int) {
 			if pid, ok := topology.ParseProfileIDFromTag(tag); ok {
-				s.store.SetProfileLatencyMemory(pid, ms)
+				s.opMu.Lock()
+				fresh := s.runtimeGen == gen && s.store.SetProbeLatency(expected[pid], ms)
+				s.opMu.Unlock()
+				if !fresh {
+					return
+				}
 				atomic.StoreInt32(&dirty, 1)
 				s.broadcast("event/urlTestResult", map[string]any{
 					"profileId": pid,
@@ -6385,6 +6414,20 @@ func (s *Server) checkAndAutoUpdateDueSubscriptions() int {
 }
 
 func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
+	s.opMu.Lock()
+	probeGen := s.runtimeGen
+	s.opMu.Unlock()
+	publish := func(profile model.ProxyProfile, ms int, live bool) bool {
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		if probeGen != s.runtimeGen || !s.store.SetProbeLatency(profile, ms) {
+			return false
+		}
+		if !live && s.engine.IsRunning() {
+			s.engine.SetOutboundDelay(topology.NodeTag(profile.ID), ms)
+		}
+		return true
+	}
 	targets := make([]model.ProxyProfile, 0, len(profileIDs))
 	byTag := make(map[string]*model.ProxyProfile)
 	var tags []string
@@ -6416,7 +6459,10 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 			if testErr != nil {
 				ms = 0
 			}
-			_ = s.store.UpdateProfileLatency(pid, ms)
+			if !publish(targets[0], ms, true) {
+				return nil, store.ErrStagedRevisionConflict
+			}
+			_ = s.store.Flush()
 			errText := ""
 			if testErr != nil {
 				errText = engine.SanitizeProbeError(testErr)
@@ -6441,9 +6487,8 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 		for _, tag := range tags {
 			id := byTag[tag].ID
 			if cerr, failed := compileErrors[id]; failed {
-				s.store.SetProfileLatencyMemory(id, 0)
-				if s.engine.IsRunning() {
-					s.engine.SetOutboundDelay(topology.NodeTag(id), 0)
+				if !publish(*byTag[tag], 0, false) {
+					continue
 				}
 				results[id] = 0
 				s.broadcast("event/urlTestResult", map[string]any{
@@ -6485,9 +6530,8 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 				return
 			}
 			id := target.ID
-			s.store.SetProfileLatencyMemory(id, r.LatencyMs)
-			if s.engine.IsRunning() {
-				s.engine.SetOutboundDelay(topology.NodeTag(id), r.LatencyMs)
+			if !publish(*target, r.LatencyMs, false) {
+				return
 			}
 			resMu.Lock()
 			results[id] = r.LatencyMs
@@ -6697,6 +6741,16 @@ func (s *Server) repairDanglingSelectorsForGroup(
 			continue
 		}
 		members := groupMembers[pg.Tag]
+		if isLost {
+			if id, ok := parsePolicyNodeSelectionID(previous); ok && containsString(members, topology.NodeTag(id)) {
+				if _, exists := staged.GetProfile(id); exists {
+					if err := staged.UpdatePolicyGroupSelectionForOrigin(pg.Tag, fmt.Sprintf("node:%d", id), pg.OriginGroupId); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+		}
 		if wasNodeRef && !isLost && containsString(members, topology.NodeTag(oldNodeID)) {
 			continue
 		}

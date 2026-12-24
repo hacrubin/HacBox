@@ -50,6 +50,7 @@ func defaultDataDir() string {
 	// `--data-dir` CLI flag was supplied.
 	raw, err := os.ReadFile(filepath.Join(base, "data-dir.json"))
 	if err == nil {
+		raw = []byte(strings.TrimPrefix(string(raw), "\uFEFF"))
 		var ptr struct {
 			DataDir string `json:"dataDir"`
 		}

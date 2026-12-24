@@ -53,6 +53,7 @@ type FallbackOutboundOptions struct {
 // TrustTunnel, Juicity, and MASQUE. Hy2 adds handshake-aware dual-stack fallback.
 func NewOutboundRegistry() *outbound.Registry {
 	registry := include.OutboundRegistry()
+	RegisterURLTest(registry)
 	RegisterFallback(registry)
 	registerHysteria2(registry)
 	xhttp.RegisterOutbounds(registry)
@@ -83,6 +84,7 @@ var (
 type Fallback struct {
 	outbound.Adapter
 	ctx                          context.Context
+	cancel                       context.CancelFunc
 	outbound                     adapter.OutboundManager
 	logger                       log.ContextLogger
 	pause                        pause.Manager
@@ -134,9 +136,11 @@ func NewFallback(
 	if interval > idleTimeout {
 		idleTimeout = interval * 3
 	}
+	fallbackCtx, cancel := context.WithCancel(ctx)
 	return &Fallback{
 		Adapter:                      outbound.NewAdapter(TypeFallback, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
-		ctx:                          ctx,
+		ctx:                          fallbackCtx,
+		cancel:                       cancel,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
 		logger:                       logger,
 		tags:                         slices.Clone(options.Outbounds),
@@ -184,6 +188,9 @@ func (f *Fallback) Close() error {
 	defer f.access.Unlock()
 	if f.closed.Swap(true) {
 		return nil
+	}
+	if f.cancel != nil {
+		f.cancel()
 	}
 	if f.ticker != nil {
 		f.ticker.Stop()
@@ -298,7 +305,7 @@ func (f *Fallback) urlTest(ctx context.Context, force bool) (map[string]uint16, 
 		return map[string]uint16{}, nil
 	}
 	defer f.checking.Store(false)
-	result := group.URLTestOutbounds(ctx, f.outbound, f.history, f.logger, f.outbounds, f.link, f.interval, force)
+	result := urlTestOutbounds(ctx, f.ctx, f.outbound, f.history, f.logger, f.outbounds, f.link, f.interval, force)
 	f.performUpdateCheck()
 	if f.history != nil {
 		f.history.NotifyUpdated()

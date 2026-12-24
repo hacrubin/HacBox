@@ -2,13 +2,11 @@ package coreruntime
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"runtime/metrics"
 	"strconv"
 	"strings"
@@ -22,12 +20,8 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/group"
-	"github.com/sagernet/sing-mux"
-	"github.com/sagernet/sing-snell"
-	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/service"
 )
 
@@ -292,32 +286,11 @@ func refreshAutoGroups(om adapter.OutboundManager, history *urltest.HistoryStora
 // ProbeStatusOK checks the response promised by connectivity-check URLs.
 // Other targets are user-defined latency probes and may intentionally redirect.
 func ProbeStatusOK(path string, status int) bool {
-	switch path {
-	case "/generate_204", "/gen_204":
-		return status == http.StatusNoContent
-	default:
-		return status >= 200 && status < 400
-	}
+	return outboundgroup.ProbeStatusOK(path, status)
 }
 
 func probeDialerBounded(parentCtx context.Context, boxCtx context.Context, testURL string, dialer N.Dialer, timeout time.Duration) (uint16, error) {
-	probeCtx, cancel := context.WithTimeout(parentCtx, timeout)
-	defer cancel()
-	type res struct {
-		delay uint16
-		err   error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		d, err := compactURLTest(probeCtx, boxCtx, testURL, dialer)
-		ch <- res{delay: d, err: err}
-	}()
-	select {
-	case r := <-ch:
-		return r.delay, r.err
-	case <-probeCtx.Done():
-		return 0, probeCtx.Err()
-	}
+	return outboundgroup.ProbeDialerBounded(parentCtx, boxCtx, testURL, dialer, timeout)
 }
 
 // WaitForEndpoint waits for OpenConnect's asynchronous login before a cold-start probe.
@@ -339,206 +312,7 @@ func WaitForEndpointWithManagers(
 	om adapter.OutboundManager,
 	em adapter.EndpointManager,
 ) error {
-	endpoints := collectOpenConnectEndpoints(dialer, om, em)
-	for _, ep := range endpoints {
-		if err := waitSingleOpenConnect(ctx, ep); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func waitSingleOpenConnect(ctx context.Context, ep adapter.OpenConnectEndpoint) error {
-	for {
-		updated := ep.StatusUpdated()
-		status := ep.OpenConnectStatus()
-		switch status.State {
-		case adapter.OpenConnectStateConnected:
-			return nil
-		case adapter.OpenConnectStateAuthPending:
-			return errors.New("OpenConnect requires interactive authentication")
-		case adapter.OpenConnectStateError:
-			return errors.New("OpenConnect login failed")
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-updated:
-		}
-	}
-}
-
-func collectOpenConnectEndpoints(
-	dialer N.Dialer,
-	om adapter.OutboundManager,
-	em adapter.EndpointManager,
-) []adapter.OpenConnectEndpoint {
-	if dialer == nil {
-		return nil
-	}
-	visited := make(map[string]struct{})
-	seenPtr := make(map[any]struct{})
-	queue := []N.Dialer{dialer}
-	var endpoints []adapter.OpenConnectEndpoint
-	enqueue := func(d N.Dialer) {
-		if d == nil {
-			return
-		}
-		if ob, ok := d.(adapter.Outbound); ok {
-			if tag := ob.Tag(); tag != "" {
-				if _, seen := visited[tag]; seen {
-					return
-				}
-				visited[tag] = struct{}{}
-			}
-		} else {
-			if _, seen := seenPtr[d]; seen {
-				return
-			}
-			seenPtr[d] = struct{}{}
-		}
-		queue = append(queue, d)
-	}
-	if ob, ok := dialer.(adapter.Outbound); ok {
-		if tag := ob.Tag(); tag != "" {
-			visited[tag] = struct{}{}
-		}
-	}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if ep, ok := cur.(adapter.OpenConnectEndpoint); ok {
-			endpoints = append(endpoints, ep)
-		}
-		if group, ok := cur.(adapter.OutboundGroup); ok {
-			enqueue(group.Selected(N.NetworkTCP))
-			continue
-		}
-		if ob, ok := cur.(adapter.Outbound); ok {
-			for _, depTag := range ob.Dependencies() {
-				if depTag == "" {
-					continue
-				}
-				if _, seen := visited[depTag]; seen {
-					continue
-				}
-				if em != nil {
-					if ep, found := em.Get(depTag); found && ep != nil {
-						enqueue(ep)
-						continue
-					}
-				}
-				if om != nil {
-					if nextOb, found := om.Outbound(depTag); found && nextOb != nil {
-						enqueue(nextOb)
-					}
-				}
-			}
-		}
-	}
-	return endpoints
-}
-
-// compactURLTest performs a single-packet-ClientHello URLTest probe (classic X25519/P-256/P-384
-// curves instead of Go 1.24+ X25519MLKEM768 ~1750B ClientHello that exceeds 1460B TCP MSS and
-// stalls on PMTU/NAT/middlebox-constrained Wi-Fi or cellular paths).
-func compactURLTest(ctx context.Context, boxCtx context.Context, rawURL string, dialer N.Dialer) (uint16, error) {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return 0, err
-	}
-	if parsedURL.Scheme == "" {
-		parsedURL.Scheme = "http"
-		rawURL = parsedURL.String()
-	}
-	if parsedURL.Hostname() == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-		return 0, errors.New("invalid HTTP probe URL")
-	}
-	tlsCtx := boxCtx
-	if tlsCtx == nil {
-		tlsCtx = ctx
-	}
-	if err := WaitForEndpointWithManagers(ctx, dialer,
-		service.FromContext[adapter.OutboundManager](tlsCtx),
-		service.FromContext[adapter.EndpointManager](tlsCtx),
-	); err != nil {
-		return 0, err
-	}
-	port := parsedURL.Port()
-	if port == "" {
-		port = "80"
-		if parsedURL.Scheme == "https" {
-			port = "443"
-		}
-	}
-	target := M.ParseSocksaddrHostPortStr(parsedURL.Hostname(), port)
-	// Match sing-box URLTest timing for live nodes. A multiplexed outbound
-	// needs a warm session, and a lazy handshake starts at the first write.
-	probe := func(ctx context.Context, method string) (int, time.Duration, error) {
-		req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
-		if err != nil {
-			return 0, 0, err
-		}
-		start := time.Now()
-		conn, err := dialer.DialContext(ctx, N.NetworkTCP, target)
-		if err != nil {
-			return 0, 0, err
-		}
-		defer conn.Close()
-		if N.NeedHandshakeForWrite(conn) {
-			start = time.Now()
-		}
-		tr := &http.Transport{
-			DialContext: func(context.Context, string, string) (net.Conn, error) {
-				return conn, nil
-			},
-			TLSClientConfig: &tls.Config{
-				Time:             ntp.TimeFuncFromContext(tlsCtx),
-				RootCAs:          adapter.RootPoolFromContext(tlsCtx),
-				CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
-			},
-			DisableKeepAlives:     true,
-			DisableCompression:    true,
-			ForceAttemptHTTP2:     false,
-			TLSHandshakeTimeout:   5 * time.Second,
-			ResponseHeaderTimeout: 6 * time.Second,
-		}
-		defer tr.CloseIdleConnections()
-
-		client := &http.Client{
-			Transport: tr,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-		resp, err := client.Do(req)
-		elapsed := time.Since(start)
-		if err != nil {
-			return 0, 0, err
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode, elapsed, nil
-	}
-	if ob, ok := common.Cast[adapter.OutboundWithMultiplex](dialer); ok && ob.MultiplexEnabled() {
-		warm := adapter.ContextWithKeepSession(ctx)
-		warm = mux.ContextWithKeepSession(warm)
-		warm = withQUICProbeSession(warm)
-		warm = snell.ContextWithKeepSession(warm)
-		if _, _, err := probe(warm, http.MethodHead); err != nil {
-			return 0, err
-		}
-	}
-	status, elapsed, err := probe(ctx, http.MethodHead)
-	if err == nil && (status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
-		status, elapsed, err = probe(ctx, http.MethodGet)
-	}
-	if err != nil {
-		return 0, err
-	}
-	if !ProbeStatusOK(parsedURL.Path, status) {
-		return 0, fmt.Errorf("HTTP response: unexpected status %d", status)
-	}
-	return uint16(min(max(elapsed.Milliseconds(), 1), 65535)), nil
+	return outboundgroup.WaitForEndpointWithManagers(ctx, dialer, om, em)
 }
 
 // SetOutboundDelay synchronizes an externally measured latency (e.g. standalone single-node or

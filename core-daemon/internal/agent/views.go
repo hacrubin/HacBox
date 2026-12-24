@@ -265,7 +265,7 @@ func RedactPolicy(state model.StateSnapshot) []map[string]any {
 		if len(offlineMembers[g.Tag]) > 0 {
 			members = offlineMembers[g.Tag]
 		}
-		row := map[string]any{"id": g.ID, "tag": label(g.Tag), "type": g.Type, "selected": label(g.Selected), "members": labels(members)}
+		row := map[string]any{"id": g.ID, "tag": label(g.Tag), "hidden": g.Hidden, "type": g.Type, "selected": label(g.Selected), "members": labels(members)}
 		if runtime, ok := live[g.Tag]; ok {
 			row["selected"], row["members"] = label(runtime.Selected), labels(runtime.All)
 			row["resolved"], row["chain"], row["delayMs"] = label(runtime.Resolved), labels(runtime.Chain), runtime.DelayMs
@@ -275,7 +275,7 @@ func RedactPolicy(state model.StateSnapshot) []map[string]any {
 	}
 	for _, g := range state.RuntimeGroups {
 		if _, ok := live[g.Tag]; ok {
-			out = append(out, map[string]any{"tag": label(g.Tag), "type": g.Type, "selected": label(g.Selected), "members": labels(g.All),
+			out = append(out, map[string]any{"tag": label(g.Tag), "hidden": false, "type": g.Type, "selected": label(g.Selected), "members": labels(g.All),
 				"resolved": label(g.Resolved), "chain": labels(g.Chain), "delayMs": g.DelayMs})
 		}
 	}
@@ -292,7 +292,7 @@ func redactRule(r model.RoutingRule) map[string]any {
 		"id": r.ID, "name": label(r.Name), "enabled": r.Enabled, "orderIndex": r.OrderIndex,
 		"profileId": r.ProfileID, "originGroupId": r.OriginGroupId, "outbound": label(r.Outbound),
 		"domains": projectLabels(config.SplitTokens(r.Domains), domainLabel), "domainSuffixes": projectLabels(config.SplitTokens(r.DomainSuffixes), domainLabel),
-		"domainKeywords": labels(config.SplitTokens(r.DomainKeywords)), "ipCidrs": labels(config.SplitTokens(r.IpCidrs)),
+		"domainKeywords": labels(config.SplitTokens(r.DomainKeywords)), "domainRegexes": labels(config.SplitTokens(r.DomainRegexes)), "ipCidrs": labels(config.SplitTokens(r.IpCidrs)),
 		"ports": labels(config.SplitTokens(r.Ports)), "network": r.Network, "ruleSets": projectLabels(config.SplitTokens(r.RuleSets), ruleSetLabel),
 		"processNames": labels(config.SplitTokens(r.ProcessNames)), "hasProcessPaths": r.ProcessPaths != "" || r.ProcessPathRegexes != "",
 	}

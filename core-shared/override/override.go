@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,9 +45,8 @@ func UnparseableOverrideProtectedNodeIDs(overrideJSON string) map[int64]bool {
 	return out
 }
 
-// RemapAppendNodeGroupRefs rewrites node:<id> references inside overrideJSON.appendNodeGroups
-// (whether enabled or temporarily disabled) using remapped, preserving order and deduplicating
-// memberRefs while leaving all other override fields untouched.
+// RemapAppendNodeGroupRefs also updates explicit Mihomo outbound fields. Never
+// substitute inside a matcher, comment, JSON patch or unrelated extension.
 func RemapAppendNodeGroupRefs(overrideJSON string, remapped map[int64]int64) (string, bool) {
 	trimmed := strings.TrimSpace(overrideJSON)
 	if trimmed == "" || len(remapped) == 0 {
@@ -56,10 +56,7 @@ func RemapAppendNodeGroupRefs(overrideJSON string, remapped map[int64]int64) (st
 	if err := json.Unmarshal([]byte(trimmed), &root); err != nil || root == nil {
 		return overrideJSON, false
 	}
-	rawGroups, ok := root["appendNodeGroups"].([]any)
-	if !ok || len(rawGroups) == 0 {
-		return overrideJSON, false
-	}
+	rawGroups, _ := root["appendNodeGroups"].([]any)
 	anyChanged := false
 	for i, item := range rawGroups {
 		entry, ok := item.(map[string]any)
@@ -105,10 +102,29 @@ func RemapAppendNodeGroupRefs(overrideJSON string, remapped map[int64]int64) (st
 			anyChanged = true
 		}
 	}
+	if anyChanged {
+		root["appendNodeGroups"] = rawGroups
+	}
+	for _, key := range []string{"prependRules", "appendRules"} {
+		lines, _ := root[key].([]any)
+		for i, v := range lines {
+			if line, ok := v.(string); ok {
+				next := RewriteRuleNode(line, func(id int64) string {
+					if n := remapped[id]; n > 0 && n != id {
+						return fmt.Sprintf("node:%d", n)
+					}
+					return ""
+				})
+				if next != line {
+					lines[i] = next
+					anyChanged = true
+				}
+			}
+		}
+	}
 	if !anyChanged {
 		return overrideJSON, false
 	}
-	root["appendNodeGroups"] = rawGroups
 	encoded, err := json.Marshal(root)
 	if err != nil {
 		return overrideJSON, false
@@ -150,6 +166,74 @@ func (c Config) HasActiveChanges() bool {
 		strings.TrimSpace(c.JsonMergePatch) != ""
 }
 
+// ExtractReferencedRuleSetTags returns a deduplicated, sorted list of lowercase
+// rule-set tags referenced by enabled override PrependRules / AppendRules
+// (via RULE-SET, GEOSITE, GEOIP, or raw sing-box JSON rule_set lines) so callers
+// can resolve and mount locally installed .srs/.json files even when no GUI rule
+// references them.
+func ExtractReferencedRuleSetTags(overrideJSON string) []string {
+	trimmed := strings.TrimSpace(overrideJSON)
+	if trimmed == "" {
+		return nil
+	}
+	var cfg Config
+	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil || !cfg.Enabled {
+		return nil
+	}
+	seen := make(map[string]bool)
+	addTag := func(raw string) {
+		tag := strings.ToLower(strings.TrimSpace(raw))
+		if tag != "" {
+			seen[tag] = true
+		}
+	}
+	scanLines := func(lines []string) {
+		for _, raw := range lines {
+			line := strings.TrimSpace(raw)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if strings.HasPrefix(line, "{") {
+				var obj map[string]any
+				if err := json.Unmarshal([]byte(line), &obj); err == nil {
+					switch v := obj["rule_set"].(type) {
+					case string:
+						addTag(v)
+					case []any:
+						for _, item := range v {
+							if s, ok := item.(string); ok {
+								addTag(s)
+							}
+						}
+					}
+				}
+				continue
+			}
+			atom, ok := subscription.ParseMihomoRuleLine(line)
+			if !ok {
+				continue
+			}
+			switch atom.Kind {
+			case "GEOIP", "GEOSITE":
+				addTag(subscription.MapBuiltinRuleSetTag(atom.Kind, atom.Value))
+			case "RULE-SET":
+				addTag(atom.Value)
+			}
+		}
+	}
+	scanLines(cfg.PrependRules)
+	scanLines(cfg.AppendRules)
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for tag := range seen {
+		out = append(out, tag)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // ApplyToPolicyGroups returns a copy of groups with AppendNodeGroups injected (deduplicated).
 func ApplyToPolicyGroups(groups []topology.PolicyGroupInput, cfg Config) []topology.PolicyGroupInput {
 	if !cfg.Enabled || len(cfg.AppendNodeGroups) == 0 || len(groups) == 0 {
@@ -188,14 +272,62 @@ func ApplyToPolicyGroups(groups []topology.PolicyGroupInput, cfg Config) []topol
 	return out
 }
 
-// ApplyToSingBoxJSON layers subscription hosts plus user overrides (prepend/append rules, static hosts,
-// DNS overrides, and RFC 7396 JSON Merge Patch) onto an already-compiled sing-box v1.14.6 JSON document.
-func ApplyToSingBoxJSON(
-	configJSON string,
-	cfg Config,
-	subHosts map[string][]string,
-	primaryTag string,
-) (string, []string, error) {
+// RewriteRuleNode edits only the parsed outbound field. An empty replacement
+// means that the reference belongs to an unaffected subscription.
+func RewriteRuleNode(line string, replace func(int64) string) string {
+	if strings.HasPrefix(strings.TrimSpace(line), "{") {
+		return line
+	}
+	atom, ok := subscription.ParseMihomoRuleLine(line)
+	if !ok || !strings.HasPrefix(strings.ToLower(atom.Outbound), "node:") {
+		return line
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(atom.Outbound[5:]), 10, 64)
+	if err != nil || id <= 0 {
+		return line
+	}
+	next := replace(id)
+	if next == "" || next == atom.Outbound {
+		return line
+	}
+	fields := strings.Split(line, ",")
+	pos := 2
+	if atom.Kind == "MATCH" {
+		pos = 1
+	}
+	fields[pos] = strings.Replace(fields[pos], atom.Outbound, next, 1)
+	return strings.Join(fields, ",")
+}
+
+// RuleNodeRefs ensures a node referenced only from an override is compiled.
+func (cfg Config) RuleNodeRefs() []string {
+	if !cfg.Enabled {
+		return nil
+	}
+	var refs []string
+	for _, lines := range [][]string{cfg.PrependRules, cfg.AppendRules} {
+		for _, line := range lines {
+			RewriteRuleNode(line, func(id int64) string {
+				refs = append(refs, fmt.Sprintf("node:%d", id))
+				return ""
+			})
+		}
+	}
+	return refs
+}
+
+func ApplyToSingBoxJSON(configJSON string, cfg Config, subHosts map[string][]string, primaryTag string) (string, []string, error) {
+	return ApplyForMode(configJSON, cfg, subHosts, primaryTag, "RULE")
+}
+
+// ApplyForMode keeps routing policy under the control of the mode selected by
+// the user. Filtering happens before rule compilation (including paired DNS).
+func ApplyForMode(configJSON string, cfg Config, subHosts map[string][]string, primaryTag, mode string) (string, []string, error) {
+	restricted := strings.EqualFold(mode, "GLOBAL") || strings.EqualFold(mode, "DIRECT")
+	if restricted {
+		cfg.PrependRules = nil
+		cfg.AppendRules = nil
+	}
 	needHosts := len(subHosts) > 0 || (cfg.Enabled && len(cfg.Hosts) > 0)
 	if !needHosts && !cfg.HasActiveChanges() {
 		return configJSON, nil, nil
@@ -207,8 +339,10 @@ func ApplyToSingBoxJSON(
 	}
 	var warnings []string
 
-	// Collect known outbound tags so override rule targets validate cleanly.
+	// Collect known outbound tags (and Tailscale endpoint tags) so override rule targets
+	// validate cleanly and prependRules never hijack loopback/Tailscale/TUN-self rules.
 	knownTags := map[string]bool{"direct": true, "block": true}
+	tailscaleTags := map[string]bool{}
 	if obs, ok := root["outbounds"].([]any); ok {
 		for _, item := range obs {
 			if m, ok := item.(map[string]any); ok {
@@ -221,8 +355,12 @@ func ApplyToSingBoxJSON(
 	if eps, ok := root["endpoints"].([]any); ok {
 		for _, item := range eps {
 			if m, ok := item.(map[string]any); ok {
-				if tag, ok := m["tag"].(string); ok && tag != "" {
+				tag, _ := m["tag"].(string)
+				if tag != "" {
 					knownTags[tag] = true
+					if typ, _ := m["type"].(string); strings.EqualFold(typ, "tailscale") {
+						tailscaleTags[tag] = true
+					}
 				}
 			}
 		}
@@ -235,55 +373,8 @@ func ApplyToSingBoxJSON(
 		}
 	}
 
-	// 1. Prepend / Append Mihomo rule lines
-	if cfg.Enabled && (len(cfg.PrependRules) > 0 || len(cfg.AppendRules) > 0) {
-		routeObj, _ := root["route"].(map[string]any)
-		if routeObj == nil {
-			routeObj = map[string]any{}
-			root["route"] = routeObj
-		}
-		knownRuleSets := map[string]bool{}
-		if rsList, ok := routeObj["rule_set"].([]any); ok {
-			for _, item := range rsList {
-				if m, ok := item.(map[string]any); ok {
-					if tag, ok := m["tag"].(string); ok && tag != "" {
-						knownRuleSets[tag] = true
-					}
-				}
-			}
-		}
-		existingRules, _ := routeObj["rules"].([]any)
-		prepended, _ := compileRuleLines(cfg.PrependRules, knownTags, knownRuleSets, primaryTag, false, &warnings)
-		appended, appendFinal := compileRuleLines(cfg.AppendRules, knownTags, knownRuleSets, primaryTag, true, &warnings)
-
-		if len(prepended) > 0 {
-			insertAt := findPrependInsertIndex(existingRules)
-			merged := make([]any, 0, len(existingRules)+len(prepended))
-			merged = append(merged, existingRules[:insertAt]...)
-			merged = append(merged, prepended...)
-			merged = append(merged, existingRules[insertAt:]...)
-			existingRules = merged
-		}
-		if len(appended) > 0 {
-			existingRules = append(existingRules, appended...)
-		}
-		routeObj["rules"] = existingRules
-		if appendFinal != "" {
-			routeObj["final"] = appendFinal
-		}
-	}
-
-	// 2. Merge static DNS hosts (subscription hosts + user override hosts)
-	mergedHosts := make(map[string][]string)
-	addHostMap(mergedHosts, subHosts, &warnings)
-	if cfg.Enabled {
-		addHostMap(mergedHosts, cfg.Hosts, &warnings)
-	}
-	if len(mergedHosts) > 0 {
-		injectHostsDNS(root, mergedHosts)
-	}
-
-	// 3. Optional DNS server overrides (directDns / remoteDns)
+	// 1. Optional DNS server overrides (directDns / remoteDns) run before rule compilation
+	// so direct-domain DNS/resolve hygiene sees the effective dns-direct / dns-remote config.
 	if cfg.Enabled {
 		hasLocalDns := hasDnsServerTag(root, "dns-local")
 		resolver := ""
@@ -310,6 +401,70 @@ func ApplyToSingBoxJSON(
 		}
 	}
 
+	// 2. Prepend / Append Mihomo rule lines (with paired DNS/resolve hygiene for FakeIP/Direct)
+	if cfg.Enabled && (len(cfg.PrependRules) > 0 || len(cfg.AppendRules) > 0) {
+		for _, ref := range cfg.RuleNodeRefs() {
+			if _, ok := resolveOverrideTargetTag(ref, knownTags, primaryTag); !ok {
+				return "", warnings, fmt.Errorf("override rule node %q unavailable", ref)
+			}
+		}
+		routeObj, _ := root["route"].(map[string]any)
+		if routeObj == nil {
+			routeObj = map[string]any{}
+			root["route"] = routeObj
+		}
+		knownRuleSets := map[string]string{} // lowercase -> canonical tag
+		if rsList, ok := routeObj["rule_set"].([]any); ok {
+			for _, item := range rsList {
+				if m, ok := item.(map[string]any); ok {
+					if tag, ok := m["tag"].(string); ok && tag != "" {
+						knownRuleSets[strings.ToLower(strings.TrimSpace(tag))] = tag
+					}
+				}
+			}
+		}
+		dnsOpts := inspectDnsRuleOptions(root)
+		existingRules, _ := routeObj["rules"].([]any)
+		prepended, prependDNS, _ := compileRuleLines(cfg.PrependRules, knownTags, knownRuleSets, primaryTag, false, dnsOpts, &warnings)
+		appended, appendDNS, appendFinal := compileRuleLines(cfg.AppendRules, knownTags, knownRuleSets, primaryTag, true, dnsOpts, &warnings)
+
+		if len(prepended) > 0 {
+			insertAt := findPrependInsertIndex(existingRules, tailscaleTags)
+			merged := make([]any, 0, len(existingRules)+len(prepended))
+			merged = append(merged, existingRules[:insertAt]...)
+			merged = append(merged, prepended...)
+			merged = append(merged, existingRules[insertAt:]...)
+			existingRules = merged
+		}
+		if len(appended) > 0 {
+			existingRules = append(existingRules, appended...)
+		}
+		if appendFinal == "block" {
+			// Newer sing-box builds use a reject action, not a synthetic block
+			// outbound. Never fall through to a different node on a stale pin.
+			existingRules = append(existingRules, map[string]any{
+				"network": []string{"tcp", "udp"}, "action": "reject", "no_drop": true,
+			})
+		} else if appendFinal != "" {
+			routeObj["final"] = appendFinal
+		}
+		routeObj["rules"] = existingRules
+		if len(prependDNS) > 0 || len(appendDNS) > 0 {
+			injectOverrideDNSRules(root, prependDNS, appendDNS)
+		}
+	}
+
+	// 3. Merge static DNS hosts (subscription hosts + user override hosts)
+	// Always runs after step 2 so static hosts sit at dns.rules[0] with highest priority.
+	mergedHosts := make(map[string][]string)
+	addHostMap(mergedHosts, subHosts, &warnings)
+	if cfg.Enabled {
+		addHostMap(mergedHosts, cfg.Hosts, &warnings)
+	}
+	if len(mergedHosts) > 0 {
+		injectHostsDNS(root, mergedHosts)
+	}
+
 	// 4. Advanced RFC 7396 JSON Merge Patch
 	if cfg.Enabled && strings.TrimSpace(cfg.JsonMergePatch) != "" {
 		var patch any
@@ -320,7 +475,20 @@ func ApplyToSingBoxJSON(
 		if !ok {
 			return "", warnings, fmt.Errorf("override JSON patch must be a JSON object")
 		}
+		if restricted {
+			// A merge patch replaces entire arrays and can even change an outbound's
+			// implementation without changing its tag. Retain the compiled packet path.
+			for key := range pm {
+				switch strings.ToLower(key) {
+				case "route", "outbounds", "endpoints":
+					delete(pm, key)
+				}
+			}
+		}
 		root = mergePatchObject(root, pm)
+	}
+	if cfg.Enabled && !strings.EqualFold(mode, "DIRECT") {
+		warnings = append(warnings, InjectionWarnings(root, cfg.AppendNodeGroups)...)
 	}
 
 	encoded, err := json.MarshalIndent(root, "", "  ")
@@ -328,6 +496,78 @@ func ApplyToSingBoxJSON(
 		return "", warnings, err
 	}
 	return string(encoded), warnings, nil
+}
+
+// InjectionWarnings checks real, compiled membership, including wildcard
+// expansion and rules whose target or referenced node no longer exists.
+func InjectionWarnings(root map[string]any, rules []GroupNodeAppend) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	members := map[string]map[string]bool{}
+	selectors := map[string]bool{}
+	obs, _ := root["outbounds"].([]any)
+	for _, item := range obs {
+		ob, _ := item.(map[string]any)
+		tag, _ := ob["tag"].(string)
+		children, ok := ob["outbounds"].([]any)
+		if !ok {
+			continue
+		}
+		if ob["type"] == "selector" {
+			selectors[tag] = true
+		}
+		members[tag] = map[string]bool{}
+		for _, raw := range children {
+			if s, ok := raw.(string); ok {
+				members[tag][s] = true
+			}
+		}
+	}
+	var warns []string
+	for i, r := range rules {
+		target := strings.TrimSpace(r.TargetGroupTag)
+		targets := []string{target}
+		if target == "*" {
+			targets = nil
+			for tag := range selectors {
+				targets = append(targets, tag)
+			}
+			sort.Strings(targets)
+		}
+		if len(targets) == 0 || members[targets[0]] == nil {
+			warns = append(warns, fmt.Sprintf("appendNodeGroups[%d]: group %q not found", i, target))
+			continue
+		}
+		if len(r.MemberRefs) == 0 {
+			warns = append(warns, fmt.Sprintf("appendNodeGroups[%d]: no members", i))
+			continue
+		}
+		for j, raw := range r.MemberRefs {
+			tag := strings.TrimSpace(raw)
+			switch strings.ToLower(tag) {
+			case "direct":
+				tag = "direct"
+			case "block", "reject":
+				tag = "block"
+			default:
+				if strings.HasPrefix(tag, "node:") {
+					if id, err := strconv.ParseInt(strings.TrimSpace(tag[5:]), 10, 64); err == nil && id > 0 {
+						tag = fmt.Sprintf("node_%d", id)
+					}
+				} else if strings.HasPrefix(tag, "pg:") {
+					tag = strings.TrimSpace(tag[3:])
+				}
+			}
+			for _, dst := range targets {
+				if !members[dst][tag] {
+					warns = append(warns, fmt.Sprintf("appendNodeGroups[%d].memberRefs[%d]: member unavailable in %q", i, j, dst))
+					break
+				}
+			}
+		}
+	}
+	return warns
 }
 
 // ParseHostsText parses lines like "example.com = 1.2.3.4, 5.6.7.8" or "1.2.3.4 example.com".
@@ -380,15 +620,126 @@ func ParseHostsText(raw string) map[string][]string {
 	return out
 }
 
-func findPrependInsertIndex(rules []any) int {
+type overrideDnsOptions struct {
+	hasDirect         bool
+	directIsLocal     bool
+	hasRemote         bool
+	hasFakeIP         bool
+	fakeIPQueryTypes  []string
+	emitDirectResolve bool
+}
+
+func inspectDnsRuleOptions(root map[string]any) overrideDnsOptions {
+	var opts overrideDnsOptions
+	dnsObj, _ := root["dns"].(map[string]any)
+	if dnsObj == nil {
+		return opts
+	}
+	servers, _ := dnsObj["servers"].([]any)
+	for _, item := range servers {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag, _ := m["tag"].(string)
+		typ, _ := m["type"].(string)
+		switch tag {
+		case "dns-direct":
+			opts.hasDirect = true
+			opts.directIsLocal = strings.EqualFold(typ, "local")
+		case "dns-remote":
+			opts.hasRemote = true
+		case "dns-fakeip":
+			opts.hasFakeIP = true
+			opts.fakeIPQueryTypes = []string{"A"}
+			if v6, _ := m["inet6_range"].(string); strings.TrimSpace(v6) != "" {
+				opts.fakeIPQueryTypes = append(opts.fakeIPQueryTypes, "AAAA")
+			}
+		}
+	}
+	opts.emitDirectResolve = opts.hasFakeIP || (opts.hasDirect && !opts.directIsLocal)
+	return opts
+}
+
+func ruleHasInbound(m map[string]any, target string) bool {
+	switch v := m["inbound"].(type) {
+	case string:
+		return v == target
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && s == target {
+				return true
+			}
+		}
+	case []string:
+		for _, s := range v {
+			if s == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ruleMatchesAnyTag(raw any, tags map[string]bool) bool {
+	if len(tags) == 0 {
+		return false
+	}
+	switch v := raw.(type) {
+	case string:
+		return tags[v]
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && tags[s] {
+				return true
+			}
+		}
+	case []string:
+		for _, s := range v {
+			if tags[s] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isLeadingProtectedRouteRule(m map[string]any, tailscaleTags map[string]bool) bool {
+	action, _ := m["action"].(string)
+	if action == "hijack-dns" || action == "sniff" || action == "resolve" {
+		return true
+	}
+	outbound, _ := m["outbound"].(string)
+	// TUN self-process loop prevention rule (inbound: ["tun-in"], process_path_regex: [...], outbound: "direct")
+	if outbound == "direct" && ruleHasInbound(m, "tun-in") && m["process_path_regex"] != nil {
+		return true
+	}
+	// Tailscale reserved rules: loopback reply on ts endpoint inbound, or preferred_by ts endpoint
+	if ruleMatchesAnyTag(m["preferred_by"], tailscaleTags) {
+		return true
+	}
+	if outbound == "direct" && ruleMatchesAnyTag(m["inbound"], tailscaleTags) {
+		return true
+	}
+	// TUN Per-App allowlist/bypass logical gate: type=logical, mode=and, first sub-rule inbound=["tun-in"], outbound="direct"
+	if outbound == "direct" && m["type"] == "logical" && m["mode"] == "and" {
+		if subRules, ok := m["rules"].([]any); ok && len(subRules) > 0 {
+			if first, ok := subRules[0].(map[string]any); ok && ruleHasInbound(first, "tun-in") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func findPrependInsertIndex(rules []any, tailscaleTags map[string]bool) int {
 	idx := 0
 	for i, item := range rules {
 		m, ok := item.(map[string]any)
 		if !ok {
 			break
 		}
-		action, _ := m["action"].(string)
-		if action == "hijack-dns" || action == "sniff" || action == "resolve" {
+		if isLeadingProtectedRouteRule(m, tailscaleTags) {
 			idx = i + 1
 			continue
 		}
@@ -397,15 +748,123 @@ func findPrependInsertIndex(rules []any) int {
 	return idx
 }
 
+func resolveOverrideTargetTag(raw string, knownTags map[string]bool, primaryTag string) (string, bool) {
+	t := strings.TrimSpace(raw)
+	switch strings.ToUpper(t) {
+	case "DIRECT", "PASS":
+		return "direct", true
+	case "PROXY":
+		return primaryTag, true
+	}
+	lower := strings.ToLower(t)
+	if strings.HasPrefix(lower, "node:") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(t[5:]), 10, 64); err == nil && id > 0 {
+			nodeTag := topology.NodeTag(id)
+			if knownTags[nodeTag] {
+				return nodeTag, true
+			}
+		}
+	}
+	clean := t
+	if strings.HasPrefix(lower, "pg:") {
+		clean = strings.TrimSpace(t[3:])
+	}
+	if knownTags[clean] {
+		return clean, true
+	}
+	return "", false
+}
+
+func compileProcessNameRegex(rawPattern string) (string, error) {
+	if _, err := regexp.Compile(rawPattern); err != nil {
+		return "", err
+	}
+	inner := rawPattern
+	// Strip outer anchors when users write Mihomo patterns like "^chrome.*\\.exe$"
+	// so wrapping with path-separator boundaries still matches full paths.
+	inner = strings.TrimPrefix(inner, "^")
+	inner = strings.TrimSuffix(inner, "$")
+	if runtime.GOOS == "windows" {
+		return `(?i)(^|[\\/])(?:` + inner + `)$`, nil
+	}
+	return `(^|/)(?:` + inner + `)$`, nil
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src)+4)
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func injectOverrideDNSRules(root map[string]any, prependDNS, appendDNS []any) {
+	dnsObj, _ := root["dns"].(map[string]any)
+	if dnsObj == nil {
+		return
+	}
+	existing, _ := dnsObj["rules"].([]any)
+
+	if len(prependDNS) > 0 {
+		// Insert after leading dns-hosts, global AAAA suppression, and Tailscale preferred_by rules.
+		insertAt := 0
+		for i, item := range existing {
+			m, ok := item.(map[string]any)
+			if !ok {
+				break
+			}
+			if m["server"] == "dns-hosts" || m["preferred_by"] != nil {
+				insertAt = i + 1
+				continue
+			}
+			if m["action"] == "predefined" && m["domain"] == nil && m["domain_suffix"] == nil && m["domain_keyword"] == nil && m["domain_regex"] == nil && m["rule_set"] == nil {
+				insertAt = i + 1
+				continue
+			}
+			break
+		}
+		merged := make([]any, 0, len(existing)+len(prependDNS))
+		merged = append(merged, existing[:insertAt]...)
+		merged = append(merged, prependDNS...)
+		merged = append(merged, existing[insertAt:]...)
+		existing = merged
+	}
+
+	if len(appendDNS) > 0 {
+		// Insert right before trailing catch-all rules (rules without domain/rule_set/preferred_by matchers).
+		insertAt := len(existing)
+		for insertAt > 0 {
+			m, ok := existing[insertAt-1].(map[string]any)
+			if !ok {
+				break
+			}
+			if m["domain"] == nil && m["domain_suffix"] == nil && m["domain_keyword"] == nil && m["domain_regex"] == nil && m["rule_set"] == nil && m["preferred_by"] == nil && m["type"] != "logical" {
+				insertAt--
+				continue
+			}
+			break
+		}
+		merged := make([]any, 0, len(existing)+len(appendDNS))
+		merged = append(merged, existing[:insertAt]...)
+		merged = append(merged, appendDNS...)
+		merged = append(merged, existing[insertAt:]...)
+		existing = merged
+	}
+
+	dnsObj["rules"] = existing
+}
+
 func compileRuleLines(
 	lines []string,
 	knownTags map[string]bool,
-	knownRuleSets map[string]bool,
+	knownRuleSets map[string]string,
 	primaryTag string,
 	allowMatchFinal bool,
+	dnsOpts overrideDnsOptions,
 	warnings *[]string,
-) ([]any, string) {
+) ([]any, []any, string) {
 	var out []any
+	var dnsRules []any
 	finalOverride := ""
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
@@ -432,10 +891,6 @@ func compileRuleLines(
 			}
 			t := strings.TrimSpace(atom.Outbound)
 			switch strings.ToUpper(t) {
-			case "DIRECT", "PASS":
-				finalOverride = "direct"
-			case "PROXY":
-				finalOverride = primaryTag
 			case "REJECT", "BLOCK", "REJECT-DROP":
 				if knownTags["block"] {
 					finalOverride = "block"
@@ -443,9 +898,8 @@ func compileRuleLines(
 					*warnings = append(*warnings, fmt.Sprintf("ignored MATCH reject without block outbound: %q", line))
 				}
 			default:
-				clean := strings.TrimPrefix(t, "pg:")
-				if knownTags[clean] {
-					finalOverride = clean
+				if resolved, ok := resolveOverrideTargetTag(t, knownTags, primaryTag); ok {
+					finalOverride = resolved
 				} else {
 					*warnings = append(*warnings, fmt.Sprintf("override MATCH target %q not found; kept default final", t))
 				}
@@ -453,15 +907,25 @@ func compileRuleLines(
 			continue
 		}
 		ruleObj := map[string]any{}
+		var dnsMatcher map[string]any
 		switch atom.Kind {
 		case "DOMAIN":
 			ruleObj["domain"] = []string{atom.Value}
+			dnsMatcher = map[string]any{"domain": []string{atom.Value}}
 		case "DOMAIN-SUFFIX":
-			ruleObj["domain_suffix"] = []string{strings.TrimPrefix(atom.Value, ".")}
+			sfx := strings.TrimPrefix(atom.Value, ".")
+			ruleObj["domain_suffix"] = []string{sfx}
+			dnsMatcher = map[string]any{"domain_suffix": []string{sfx}}
 		case "DOMAIN-KEYWORD":
 			ruleObj["domain_keyword"] = []string{atom.Value}
+			dnsMatcher = map[string]any{"domain_keyword": []string{atom.Value}}
 		case "DOMAIN-REGEX":
+			if _, err := regexp.Compile(atom.Value); err != nil {
+				*warnings = append(*warnings, fmt.Sprintf("ignored invalid DOMAIN-REGEX override %q: %v", line, err))
+				continue
+			}
 			ruleObj["domain_regex"] = []string{atom.Value}
+			dnsMatcher = map[string]any{"domain_regex": []string{atom.Value}}
 		case "IP-CIDR", "IP-CIDR6":
 			ruleObj["ip_cidr"] = []string{atom.Value}
 		case "SRC-IP-CIDR":
@@ -473,9 +937,40 @@ func compileRuleLines(
 				ruleObj["port_range"] = []string{strings.ReplaceAll(atom.Value, "-", ":")}
 			}
 		case "PROCESS-NAME":
-			ruleObj["process_name"] = []string{atom.Value}
+			if runtime.GOOS == "windows" {
+				// sing-box process_name matching is case-sensitive on Windows; compile a case-insensitive
+				// basename regex so "chrome.exe" and "Chrome.exe" match reliably regardless of NTFS casing.
+				ruleObj["process_path_regex"] = []string{`(?i)(^|[\\/])` + regexp.QuoteMeta(atom.Value) + `$`}
+			} else {
+				ruleObj["process_name"] = []string{atom.Value}
+			}
+		case "PROCESS-PATH":
+			if runtime.GOOS == "windows" {
+				ruleObj["process_path_regex"] = []string{`(?i)^` + regexp.QuoteMeta(atom.Value) + `$`}
+			} else {
+				ruleObj["process_path"] = []string{atom.Value}
+			}
+		case "PROCESS-PATH-REGEX":
+			if _, err := regexp.Compile(atom.Value); err != nil {
+				*warnings = append(*warnings, fmt.Sprintf("ignored invalid PROCESS-PATH-REGEX override %q: %v", line, err))
+				continue
+			}
+			ruleObj["process_path_regex"] = []string{atom.Value}
+		case "PROCESS-NAME-REGEX":
+			rx, err := compileProcessNameRegex(atom.Value)
+			if err != nil {
+				*warnings = append(*warnings, fmt.Sprintf("ignored invalid PROCESS-NAME-REGEX override %q: %v", line, err))
+				continue
+			}
+			ruleObj["process_path_regex"] = []string{rx}
 		case "PACKAGE-NAME":
 			ruleObj["package_name"] = []string{atom.Value}
+		case "PACKAGE-NAME-REGEX":
+			if _, err := regexp.Compile(atom.Value); err != nil {
+				*warnings = append(*warnings, fmt.Sprintf("ignored invalid PACKAGE-NAME-REGEX override %q: %v", line, err))
+				continue
+			}
+			ruleObj["package_name_regex"] = []string{atom.Value}
 		case "NETWORK":
 			ruleObj["network"] = []string{strings.ToLower(atom.Value)}
 		case "GEOIP", "GEOSITE":
@@ -484,17 +979,25 @@ func compileRuleLines(
 				*warnings = append(*warnings, fmt.Sprintf("override rule %q: no bundled .srs for %s", line, atom.Value))
 				continue
 			}
-			if !knownRuleSets[tag] {
+			canonical, ok := knownRuleSets[strings.ToLower(strings.TrimSpace(tag))]
+			if !ok {
 				*warnings = append(*warnings, fmt.Sprintf("override rule %q: rule-set %q is not loaded in active config", line, tag))
 				continue
 			}
-			ruleObj["rule_set"] = []string{tag}
+			ruleObj["rule_set"] = []string{canonical}
+			if atom.Kind == "GEOSITE" && !strings.HasPrefix(strings.ToLower(canonical), "geoip-") {
+				dnsMatcher = map[string]any{"rule_set": []string{canonical}}
+			}
 		case "RULE-SET":
-			if !knownRuleSets[atom.Value] {
+			canonical, ok := knownRuleSets[strings.ToLower(strings.TrimSpace(atom.Value))]
+			if !ok {
 				*warnings = append(*warnings, fmt.Sprintf("override rule %q: rule-set %q is not loaded in active config", line, atom.Value))
 				continue
 			}
-			ruleObj["rule_set"] = []string{atom.Value}
+			ruleObj["rule_set"] = []string{canonical}
+			if !strings.HasPrefix(strings.ToLower(canonical), "geoip-") {
+				dnsMatcher = map[string]any{"rule_set": []string{canonical}}
+			}
 		default:
 			*warnings = append(*warnings, fmt.Sprintf("ignored unsupported override rule kind: %s", atom.Kind))
 			continue
@@ -505,29 +1008,57 @@ func compileRuleLines(
 		case "REJECT", "BLOCK":
 			ruleObj["action"] = "reject"
 			ruleObj["no_drop"] = true
+			if dnsMatcher != nil {
+				dr := cloneMap(dnsMatcher)
+				dr["action"] = "predefined"
+				dr["rcode"] = "NOERROR"
+				dnsRules = append(dnsRules, dr)
+			}
 		case "REJECT-DROP":
 			ruleObj["action"] = "reject"
 			ruleObj["method"] = "drop"
-		case "DIRECT", "PASS":
-			ruleObj["action"] = "route"
-			ruleObj["outbound"] = "direct"
-		case "PROXY":
-			ruleObj["action"] = "route"
-			ruleObj["outbound"] = primaryTag
-		default:
-			cleanTag := strings.TrimPrefix(target, "pg:")
-			if knownTags[cleanTag] {
-				ruleObj["action"] = "route"
-				ruleObj["outbound"] = cleanTag
-			} else {
-				*warnings = append(*warnings, fmt.Sprintf("override rule target %q not found; routed to %s", target, primaryTag))
-				ruleObj["action"] = "route"
-				ruleObj["outbound"] = primaryTag
+			if dnsMatcher != nil {
+				dr := cloneMap(dnsMatcher)
+				dr["action"] = "predefined"
+				dr["rcode"] = "NOERROR"
+				dnsRules = append(dnsRules, dr)
 			}
+		default:
+			resolved, ok := resolveOverrideTargetTag(target, knownTags, primaryTag)
+			if !ok {
+				*warnings = append(*warnings, fmt.Sprintf("override rule target %q not found; routed to %s", target, primaryTag))
+				resolved = primaryTag
+			}
+			if resolved == "direct" && dnsMatcher != nil {
+				if dnsOpts.hasDirect {
+					dr := cloneMap(dnsMatcher)
+					dr["server"] = "dns-direct"
+					dnsRules = append(dnsRules, dr)
+				}
+				if dnsOpts.emitDirectResolve {
+					resObj := cloneMap(dnsMatcher)
+					resObj["action"] = "resolve"
+					out = append(out, resObj)
+				}
+			} else if resolved != "direct" && dnsMatcher != nil {
+				if dnsOpts.hasFakeIP && len(dnsOpts.fakeIPQueryTypes) > 0 {
+					dr := cloneMap(dnsMatcher)
+					dr["query_type"] = dnsOpts.fakeIPQueryTypes
+					dr["server"] = "dns-fakeip"
+					dnsRules = append(dnsRules, dr)
+				}
+				if dnsOpts.hasRemote {
+					dr := cloneMap(dnsMatcher)
+					dr["server"] = "dns-remote"
+					dnsRules = append(dnsRules, dr)
+				}
+			}
+			ruleObj["action"] = "route"
+			ruleObj["outbound"] = resolved
 		}
 		out = append(out, ruleObj)
 	}
-	return out, finalOverride
+	return out, dnsRules, finalOverride
 }
 
 func addHostMap(dst, src map[string][]string, warnings *[]string) {
@@ -577,6 +1108,36 @@ func injectHostsDNS(root map[string]any, hosts map[string][]string) {
 		"server": "dns-hosts",
 	}
 	dnsObj["rules"] = append([]any{hostRule}, existingRules...)
+
+	// Also resolve static hosts domains via dns-hosts right after leading sniff/hijack-dns
+	// rules so direct outbounds (which pin domain_resolver to dns-direct) do not bypass
+	// dns-hosts and fail with NXDOMAIN on intranet / custom hosts entries.
+	if routeObj, ok := root["route"].(map[string]any); ok {
+		rRules, _ := routeObj["rules"].([]any)
+		insertAt := 0
+		for i, item := range rRules {
+			m, ok := item.(map[string]any)
+			if !ok {
+				break
+			}
+			action, _ := m["action"].(string)
+			if action == "hijack-dns" || action == "sniff" {
+				insertAt = i + 1
+				continue
+			}
+			break
+		}
+		resolveHostsRule := map[string]any{
+			"domain": domains,
+			"action": "resolve",
+			"server": "dns-hosts",
+		}
+		merged := make([]any, 0, len(rRules)+1)
+		merged = append(merged, rRules[:insertAt]...)
+		merged = append(merged, resolveHostsRule)
+		merged = append(merged, rRules[insertAt:]...)
+		routeObj["rules"] = merged
+	}
 }
 
 func replaceOrPrependDnsServer(dnsObj map[string]any, tag string, srv map[string]any) {

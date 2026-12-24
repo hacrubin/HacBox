@@ -90,6 +90,7 @@ pub enum HacGlyph {
     Deduplicate,
     Tailscale,
     Mcp,
+    Bell,
     Logout,
     // Frameless Windows / Linux custom titlebar caption glyphs
     WinMinimize,
@@ -100,7 +101,7 @@ pub enum HacGlyph {
 
 impl HacGlyph {
     /// Complete slice of every glyph variant (useful for exhaustive tests and icon catalogs).
-    pub const ALL: [HacGlyph; 68] = [
+    pub const ALL: [HacGlyph; 69] = [
         Self::Dashboard,
         Self::Proxies,
         Self::Profiles,
@@ -164,6 +165,7 @@ impl HacGlyph {
         Self::Deduplicate,
         Self::Tailscale,
         Self::Mcp,
+        Self::Bell,
         Self::Logout,
         Self::WinMinimize,
         Self::WinMaximize,
@@ -245,6 +247,7 @@ impl HacGlyph {
             Self::Deduplicate => &IC_DEDUPLICATE,
             Self::Tailscale => &IC_TAILSCALE,
             Self::Mcp => &IC_MCP,
+            Self::Bell => &IC_BELL,
             Self::Logout => &IC_LOGOUT,
             Self::WinMinimize => &IC_WIN_MINIMIZE,
             Self::WinMaximize => &IC_WIN_MAXIMIZE,
@@ -785,6 +788,12 @@ def_icon!(
     IC_MCP,
     "hac-mcp",
     r#"<path d="M4.2 12.3L11.8 4.7A2.55 2.55 0 0 1 15.4 8.3L7.8 15.9" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.4 8.3A2.55 2.55 0 0 1 19 11.9L13.5 17.4Q12.8 18.1 13.5 18.8L14.8 20.1" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+
+def_icon!(
+    IC_BELL,
+    "hac-bell",
+    r#"<path d="M6.4 10.6C6.4 7.5 8.9 5 12 5C15.1 5 17.6 7.5 17.6 10.6V14.2L19.1 16.3C19.5 16.9 19.1 17.7 18.3 17.7H5.7C4.9 17.7 4.5 16.9 4.9 16.3L6.4 14.2V10.6Z" fill="currentColor" fill-opacity="0.11"/><path d="M6.4 10.6C6.4 7.5 8.9 5 12 5C15.1 5 17.6 7.5 17.6 10.6V14.2L19.1 16.3C19.5 16.9 19.1 17.7 18.3 17.7H5.7C4.9 17.7 4.5 16.9 4.9 16.3L6.4 14.2V10.6Z" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.8 18.2C10.2 19.4 11 20.2 12 20.2C13 20.2 13.8 19.4 14.2 18.2" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round"/>"#
 );
 
 def_icon!(

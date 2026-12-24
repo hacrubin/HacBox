@@ -294,7 +294,8 @@ func (s *Server) exportGroupFile(raw json.RawMessage) (any, error) {
 				req.Rules = append(req.Rules, subscription.ParsedRule{
 					Name: r.Name, Enabled: true, Domains: r.Domains,
 					DomainSuffixes: r.DomainSuffixes, DomainKeywords: r.DomainKeywords,
-					IpCidrs: r.IpCidrs, Ports: r.Ports, Packages: packages, Network: r.Network,
+					DomainRegexes: r.DomainRegexes,
+					IpCidrs:       r.IpCidrs, Ports: r.Ports, Packages: packages, Network: r.Network,
 					RuleSets: r.RuleSets, Outbound: r.Outbound,
 				})
 			}

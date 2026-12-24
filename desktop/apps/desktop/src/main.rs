@@ -419,20 +419,25 @@ fn view_titlebar(
         }
 
         if !is_policy_mode {
-            let eff_cols = state.effective_proxy_grid_columns();
-            let next_cols = if eff_cols >= 4 { 1 } else { eff_cols + 1 };
-            let col_glyph = match eff_cols {
+            let max_fit = HacAppState::max_fitting_proxy_grid_columns(stage_w);
+            let actual_cols = state.actual_proxy_grid_columns(stage_w);
+            let next_cols = if actual_cols >= max_fit {
+                1
+            } else {
+                actual_cols + 1
+            };
+            let col_glyph = match actual_cols {
                 1 => HacGlyph::List,
                 2 => HacGlyph::Cols2,
                 3 => HacGlyph::Cols3,
                 _ => HacGlyph::Grid,
             };
             let col_tip = if is_en {
-                format!("Switch Columns ({eff_cols} → {next_cols})")
+                format!("Switch Columns ({actual_cols} → {next_cols})")
             } else if is_tw {
-                format!("切換列數（{eff_cols} → {next_cols} 列）")
+                format!("切換列數（{actual_cols} → {next_cols} 列）")
             } else {
-                format!("切换列数（{eff_cols} → {next_cols} 列）")
+                format!("切换列数（{actual_cols} → {next_cols} 列）")
             };
             actions.push(prism_top_icon_button(
                 theme,
@@ -441,9 +446,9 @@ fn view_titlebar(
                 col_tip,
                 false,
                 false,
-                |st: &mut HacAppState| {
+                move |st: &mut HacAppState| {
                     st.close_popover();
-                    st.cycle_proxy_grid_columns();
+                    st.cycle_proxy_grid_columns_for_max(max_fit);
                 },
             ));
         }
@@ -651,15 +656,38 @@ fn view_titlebar(
         let is_policy_mode = state.settings.policy_groups_enabled.unwrap_or(false);
 
         if has_subs {
-            actions.push(prism_top_icon_button(
-                theme,
-                "titlebar-profiles-refresh-all",
-                HacGlyph::Sync,
-                s.refresh_all_subs,
-                false,
-                false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::UpdateAllSubscriptions),
-            ));
+            if state.refreshing_all_subscriptions {
+                let is_gpu = cx.renderer_kind().is_gpu();
+                actions.push(
+                    rune::el()
+                        .key("titlebar-profiles-refresh-all")
+                        .size(34.0, 34.0)
+                        .radius(17.0)
+                        .fill(theme.tokens.primary_soft)
+                        .center()
+                        .child(hacbox_ui::prism_ring_spinner_paced(
+                            theme,
+                            "titlebar-profiles-refresh-spin",
+                            16.0,
+                            is_gpu,
+                        )),
+                );
+            } else {
+                actions.push(prism_top_icon_button(
+                    theme,
+                    "titlebar-profiles-refresh-all",
+                    HacGlyph::Sync,
+                    s.refresh_all_subs,
+                    false,
+                    false,
+                    |st: &mut HacAppState| {
+                        if !st.refreshing_all_subscriptions {
+                            st.refreshing_all_subscriptions = true;
+                            st.dispatch(AppCommand::UpdateAllSubscriptions);
+                        }
+                    },
+                ));
+            }
         }
         if is_policy_mode {
             actions.push(prism_top_icon_button(
@@ -2432,6 +2460,36 @@ mod tests {
         assert!(!runtime::should_clear_proxy_on_shutdown(true, false));
         assert!(!runtime::should_clear_proxy_on_shutdown(false, true));
         assert!(!runtime::should_clear_proxy_on_shutdown(true, true));
+        // Windows Service delegates HKCU WinINet to GUI even when launched with `--data-dir`.
+        assert!(runtime::should_manage_windows_sys_proxy(
+            false,
+            hacbox_core_client::CoreTransportMode::Stdio
+        ));
+        assert!(!runtime::should_manage_windows_sys_proxy(
+            true,
+            hacbox_core_client::CoreTransportMode::Stdio
+        ));
+        assert!(runtime::should_manage_windows_sys_proxy(
+            true,
+            hacbox_core_client::CoreTransportMode::Service
+        ));
+
+        // Responsive proxy grid column clamping & cycling without dead clicks on narrower widths.
+        let mut grid_st = HacAppState::new(
+            CommandBus::disconnected(),
+            LaunchOptions::default(),
+            "0.3.0.1".into(),
+            String::new(),
+        );
+        // At stage width 720pt: avail = 664pt -> max_fit = 3 columns; default pref 4 clamps to 3.
+        assert_eq!(HacAppState::max_fitting_proxy_grid_columns(720.0), 3);
+        assert_eq!(grid_st.actual_proxy_grid_columns(720.0), 3);
+        grid_st.cycle_proxy_grid_columns_for_max(3);
+        assert_eq!(grid_st.actual_proxy_grid_columns(720.0), 1);
+        grid_st.cycle_proxy_grid_columns_for_max(3);
+        assert_eq!(grid_st.actual_proxy_grid_columns(720.0), 2);
+        grid_st.cycle_proxy_grid_columns_for_max(3);
+        assert_eq!(grid_st.actual_proxy_grid_columns(720.0), 3);
 
         // P1 #6: resolved_app_version falls back to CARGO_PKG_VERSION (or HACBOX_APP_VERSION)
         assert!(!resolved_app_version().is_empty());
@@ -2568,7 +2626,7 @@ mod tests {
             },
             ProxyGroup {
                 id: 2,
-                name: "own".into(),
+                name: "Self-Hosted".into(),
                 group_type: "LOCAL".into(),
                 auto_update: false,
                 total_bytes: 0,
@@ -2735,7 +2793,7 @@ mod tests {
                 2,
                 "JP Tokyo IEPL 01",
                 "VLESS",
-                "own-jp.example.com",
+                "jp01.example.com",
                 443,
                 42,
             ),
@@ -2744,7 +2802,7 @@ mod tests {
                 2,
                 "HK Victoria Home 02",
                 "HYSTERIA2",
-                "own-hk.example.com",
+                "hk02.example.com",
                 8443,
                 24,
             ),
@@ -4805,5 +4863,62 @@ mod tests {
             rt.state.toasts.items().len() > before_toasts,
             "clicking sbdash-copy-url must copy API origin and emit toast feedback"
         );
+    }
+
+    #[test]
+    fn headless_ruleset_modal_update_all_and_custom_form_ux() {
+        let (tx, _rx) = mpsc::channel();
+        let mut st = build_qa_showcase_state();
+        st.bus = CommandBus::new(tx);
+        st.rule_sets = hacbox_core_client::RuleSetsListResponse {
+            entries: vec![hacbox_core_client::RuleSetEntry {
+                tag: "geosite-private".into(),
+                name: "geosite-private".into(),
+                source_type: "BUNDLED".into(),
+                ready: true,
+                ..Default::default()
+            }],
+            catalog: vec![
+                hacbox_core_client::CatalogRuleSet {
+                    tag: "geosite-youtube".into(),
+                    name: "YouTube".into(),
+                    category: "Media".into(),
+                },
+                hacbox_core_client::CatalogRuleSet {
+                    tag: "geosite-netflix".into(),
+                    name: "Netflix".into(),
+                    category: "Media".into(),
+                },
+            ],
+        };
+        st.modal = ActiveModal::RuleSetsDialog;
+        st.updating_all_rulesets = true;
+
+        let mut rt = Runtime::new(st, view_shell, (1180.0, 820.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        // Update-all must spin installed rows, NEVER uninstalled catalog items.
+        assert!(rt.find("modal-rs-sync-spin-0").is_some());
+        assert!(rt.find("modal-rs-cat-spin-geosite-youtube").is_none());
+        assert!(rt.find("modal-rs-cat-spin-geosite-netflix").is_none());
+
+        // Single catalog download spins ONLY that tag.
+        rt.update(|s, _| {
+            s.updating_all_rulesets = false;
+            s.updating_ruleset_tags.insert("geosite-youtube".into());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("modal-rs-cat-spin-geosite-youtube").is_some());
+        assert!(rt.find("modal-rs-cat-spin-geosite-netflix").is_none());
+
+        // Custom add form opens via toggle and can be closed cleanly via cancel button or toggle.
+        assert!(!rt.state.modal_edits.ruleset_add_open);
+        click_key(&mut rt, "modal-rs-toggle-add");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.modal_edits.ruleset_add_open);
+        assert!(rt.find("modal-rs-cancel-custom").is_some());
+        click_key(&mut rt, "modal-rs-cancel-custom");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.modal_edits.ruleset_add_open);
     }
 }

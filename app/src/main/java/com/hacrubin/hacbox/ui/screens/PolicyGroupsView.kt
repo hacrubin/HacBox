@@ -114,6 +114,7 @@ data class PolicyGroupDisplayModel(
     val selectable: Boolean,
     val selectedTag: String,
     val resolvedName: String,
+    val resolvedProtocol: String = "--",
     val chainText: String,
     val dotTone: PillTone,
     val resolvedLatencyMs: Int,
@@ -424,6 +425,18 @@ internal fun buildPolicyGroupDisplayModels(
         val (resolvedChainTags, resolvedDelay) = resolveChain(tag)
         val leafTag = resolvedChainTags.lastOrNull().orEmpty()
         val resolvedName = if (leafTag.isNotBlank()) nameForCompiledTag(leafTag) else (if (isEnglish) "Unassigned" else "未选择")
+        val resolvedProtocol = when {
+            leafTag.equals("direct", ignoreCase = true) -> displayTag("direct")
+            leafTag.equals("block", ignoreCase = true) || leafTag.equals("reject", ignoreCase = true) -> displayTag("block")
+            else -> {
+                val leafProfile = leafTag.removePrefix("node_").toLongOrNull()?.let { profileById[it] }
+                when {
+                    leafProfile?.protocolEnum == ProxyProtocol.CHAIN -> "CHAIN"
+                    leafProfile != null -> leafProfile.protocolEnum.shortTag
+                    else -> "--"
+                }
+            }
+        }
         // Accordion subtitle shows ONLY the group's direct selection (no redundant `→ leaf` chain).
         val directSelectedName = if (selectedTag.isNotBlank()) nameForCompiledTag(selectedTag) else resolvedName
         val chainText = directSelectedName
@@ -529,6 +542,7 @@ internal fun buildPolicyGroupDisplayModels(
             selectable = selectable,
             selectedTag = selectedTag,
             resolvedName = resolvedName,
+            resolvedProtocol = resolvedProtocol,
             chainText = chainText,
             dotTone = dotTone,
             resolvedLatencyMs = resolvedDelay,

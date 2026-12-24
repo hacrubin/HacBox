@@ -602,11 +602,10 @@ pub fn view_proxies(
 
     // 1:1 Electron 4-column fluid grid (`minItemWidth: 205`, default 4 cols at 1280px)
     let win_w = cx.window_width();
-    let avail_w = (state.stage_width(win_w) - 56.0).max(240.0);
+    let stage_w = state.stage_width(win_w);
+    let avail_w = (stage_w - 56.0).max(240.0);
     let gap = 12.0_f32;
-    let preferred_cols = state.effective_proxy_grid_columns();
-    let max_fit = ((avail_w + gap) / (205.0 + gap)).floor().max(1.0) as usize;
-    let cols = preferred_cols.min(max_fit).max(1);
+    let cols = state.actual_proxy_grid_columns(stage_w);
     let cell_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
         .floor()
         .max(200.0);

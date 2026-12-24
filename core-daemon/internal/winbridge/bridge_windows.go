@@ -91,6 +91,8 @@ type natKey struct {
 type tcpNatEntry struct {
 	origDstPort uint16
 	initialSeq  uint32
+	pid         uint32
+	execPath    string
 	accepted    atomic.Bool
 	lastSeen    atomic.Int64
 	activeConns atomic.Int32
@@ -1131,7 +1133,20 @@ func (s *bridgeSession) handleTCPConn(clientConn net.Conn) {
 		entry.activeConns.Add(-1)
 	}()
 
-	if err := relayTCP(s.ctx, clientConn, netip.AddrPortFrom(remoteIP, entry.origDstPort), s.cfg.MixedPort); err != nil && s.ctx.Err() == nil {
+	dst := netip.AddrPortFrom(remoteIP, entry.origDstPort)
+	if s.cfg.RouteTCP != nil {
+		tuneRelay(clientConn, false)
+		stopClient := context.AfterFunc(s.ctx, func() { _ = clientConn.Close() })
+		defer stopClient()
+		host, peeked := peekClientDomain(clientConn, 500*time.Millisecond)
+		src := netip.AddrPortFrom(la.AddrPort().Addr().Unmap(), uint16(ra.Port))
+		if err := s.cfg.RouteTCP(s.ctx, clientConn, src, dst, host, peeked, entry.pid, entry.execPath); err != nil && s.ctx.Err() == nil {
+			s.recordReinjectErr(errRelay)
+		}
+		return
+	}
+
+	if err := relayTCP(s.ctx, clientConn, dst, s.cfg.MixedPort); err != nil && s.ctx.Err() == nil {
 		s.recordReinjectErr(errRelay)
 	}
 }

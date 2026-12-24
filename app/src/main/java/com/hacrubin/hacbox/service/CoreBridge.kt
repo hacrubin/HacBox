@@ -675,15 +675,29 @@ object CoreBridge {
         }.getOrDefault(policyGroups)
     }
 
+    fun overrideRuleSets(settings: com.hacrubin.hacbox.data.model.AppSettings): List<String> {
+        if (!settings.policyGroupsEnabled || settings.overrideJson.isBlank() ||
+            settings.outboundMode != com.hacrubin.hacbox.data.model.OutboundMode.RULE) return emptyList()
+        ensureInitialized()
+        return json.decodeFromString(Libcore.overrideRuleSetsJson(settings.overrideJson))
+    }
+
     fun applyConfigOverride(
         configJson: String,
         overrideJson: String,
         subHostsJson: String = "",
         primaryTag: String = "proxy",
+        mode: String,
     ): Result<String> = runCatching {
         if (overrideJson.isBlank() && subHostsJson.isBlank()) return@runCatching configJson
         ensureInitialized()
-        Libcore.applyConfigOverrideJson(configJson, overrideJson, subHostsJson, primaryTag)
+        Libcore.applyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode)
+    }
+
+    fun checkGroupInjections(configJson: String, overrideJson: String) {
+        if (overrideJson.isBlank()) return
+        ensureInitialized()
+        Libcore.checkGroupInjections(configJson, overrideJson)
     }
 
     fun isOutboundDirect(outboundTag: String): Boolean {

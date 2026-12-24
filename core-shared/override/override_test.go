@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
@@ -258,5 +261,272 @@ func TestDirectModeCompileAndOverrideApplyValidSingBox(t *testing.T) {
 			t.Fatalf("sing-box box.New failed (primary=%q): %v\nJSON:\n%s", primary, err, patched)
 		}
 		_ = inst.Close()
+	}
+}
+
+func TestExtractReferencedRuleSetTags(t *testing.T) {
+	cfg := Config{
+		Enabled: true,
+		PrependRules: []string{
+			"GEOSITE,cn,DIRECT",
+			"GEOIP,CN,DIRECT",
+			"RULE-SET,Custom-AI-Rules,AI",
+			`{"rule_set":["Raw-Json-RS","geosite-cn"],"action":"route","outbound":"direct"}`,
+		},
+		AppendRules: []string{
+			"RULE-SET,extra-block,REJECT",
+		},
+	}
+	raw, _ := json.Marshal(cfg)
+	got := ExtractReferencedRuleSetTags(string(raw))
+	want := []string{"custom-ai-rules", "extra-block", "geoip-cn", "geosite-cn", "raw-json-rs"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ExtractReferencedRuleSetTags = %v, want %v", got, want)
+	}
+	cfg.Enabled = false
+	rawDisabled, _ := json.Marshal(cfg)
+	if got := ExtractReferencedRuleSetTags(string(rawDisabled)); len(got) != 0 {
+		t.Fatalf("disabled override should extract no rule-sets, got %v", got)
+	}
+}
+
+func TestClashOverridesPolicyGroupAdversarial(t *testing.T) {
+	baseDoc := map[string]any{
+		"log": map[string]any{"level": "error"},
+		"dns": map[string]any{
+			"servers": []any{
+				map[string]any{"tag": "dns-local", "type": "local"},
+				map[string]any{"tag": "dns-direct", "type": "udp", "server": "223.5.5.5"},
+				map[string]any{"tag": "dns-remote", "type": "https", "server": "8.8.8.8", "detour": "Main"},
+				map[string]any{"tag": "ts-dns", "type": "tailscale", "endpoint": "ts-ep"},
+				map[string]any{"tag": "dns-fakeip", "type": "fakeip", "inet4_range": "198.18.0.0/15"},
+			},
+			"rules": []any{
+				map[string]any{"inbound": []string{"tun-in", "mixed-in"}, "query_type": []string{"AAAA"}, "action": "predefined", "rcode": "NOERROR"},
+				map[string]any{"preferred_by": "ts-dns", "action": "route", "server": "ts-dns"},
+				map[string]any{"domain_suffix": []string{"cn"}, "server": "dns-direct"},
+				map[string]any{"inbound": []string{"tun-in", "mixed-in"}, "query_type": []string{"A"}, "server": "dns-fakeip"},
+			},
+			"final": "dns-remote",
+		},
+		"inbounds": []any{
+			map[string]any{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 0},
+		},
+		"endpoints": []any{
+			map[string]any{"type": "tailscale", "tag": "ts-ep"},
+		},
+		"outbounds": []any{
+			map[string]any{"type": "socks", "tag": "node_1", "server": "127.0.0.1", "server_port": 1081},
+			map[string]any{"type": "socks", "tag": "node_2", "server": "127.0.0.1", "server_port": 1082},
+			map[string]any{"type": "selector", "tag": "AI", "outbounds": []string{"node_2", "direct"}},
+			map[string]any{"type": "selector", "tag": "Main", "outbounds": []string{"node_1", "AI", "direct"}},
+			map[string]any{"type": "direct", "tag": "direct"},
+		},
+		"route": map[string]any{
+			"rules": []any{
+				map[string]any{"port": []int{53}, "action": "hijack-dns"},
+				map[string]any{"action": "sniff"},
+				map[string]any{"protocol": "dns", "action": "hijack-dns"},
+				map[string]any{"inbound": []string{"tun-in"}, "process_path_regex": []string{`(?i)^C:\\HacBox\\hacbox-core\.exe$`}, "action": "route", "outbound": "direct"},
+				map[string]any{"inbound": []string{"ts-ep"}, "ip_cidr": []string{"127.0.0.1/32", "::1/128"}, "action": "route", "outbound": "direct"},
+				map[string]any{"preferred_by": "ts-ep", "action": "route", "outbound": "ts-ep"},
+				map[string]any{
+					"type": "logical",
+					"mode": "and",
+					"rules": []any{
+						map[string]any{"inbound": []string{"tun-in"}},
+						map[string]any{"type": "logical", "mode": "or", "rules": []any{map[string]any{"process_name": []string{"chrome.exe"}}}, "invert": true},
+					},
+					"action":   "route",
+					"outbound": "direct",
+				},
+				map[string]any{"ip_is_private": true, "action": "route", "outbound": "direct"},
+			},
+			"final": "Main",
+		},
+	}
+	baseRaw, _ := json.Marshal(baseDoc)
+	ovCfg := Config{
+		Enabled: true,
+		PrependRules: []string{
+			"DOMAIN-SUFFIX,corp.example.test,DIRECT",
+			"DOMAIN-SUFFIX,special.cn,AI",
+			"PROCESS-NAME,SwitchAI.exe,AI",
+			`PROCESS-PATH,C:\Tools\Worker.exe,node:2`,
+			"PROCESS-NAME-REGEX,^codex.*\\.exe$,node:1",
+			"PROCESS-PATH-REGEX,[invalid-regex,AI",
+		},
+		AppendRules: []string{
+			"DOMAIN-SUFFIX,fallback-direct.internal,DIRECT",
+			"MATCH,node:2",
+		},
+		Hosts: map[string][]string{"intranet.example.test": {"10.10.10.10"}},
+	}
+
+	patched, warns, err := ApplyToSingBoxJSON(string(baseRaw), ovCfg, nil, "Main")
+	if err != nil {
+		t.Fatalf("ApplyToSingBoxJSON failed: %v", err)
+	}
+	if len(warns) == 0 || !strings.Contains(strings.Join(warns, ";"), "PROCESS-PATH-REGEX") {
+		t.Fatalf("expected warning for invalid PROCESS-PATH-REGEX, got: %v", warns)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(patched), &doc); err != nil {
+		t.Fatalf("unmarshal patched: %v", err)
+	}
+	routeObj := doc["route"].(map[string]any)
+	if routeObj["final"] != "node_2" {
+		t.Fatalf("expected MATCH,node:2 to normalize final to node_2, got %v", routeObj["final"])
+	}
+	rules := routeObj["rules"].([]any)
+	// First 3 rules are hijack-dns/sniff/dns, index 3 is injected dns-hosts resolve rule,
+	// indices 4..7 are leading protected rules (tun selfRegex, ts loopback, ts preferred_by, tun per-app gate).
+	// Prepend rule #1 (corp.example.test resolve + direct) MUST start at index 8 (BEFORE ip_is_private!).
+	hostsResolve := rules[3].(map[string]any)
+	if hostsResolve["action"] != "resolve" || hostsResolve["server"] != "dns-hosts" {
+		t.Fatalf("expected dns-hosts resolve rule at index 3, got: %v", hostsResolve)
+	}
+	firstPrepend := rules[8].(map[string]any)
+	if firstPrepend["action"] != "resolve" {
+		t.Fatalf("expected direct-domain resolve rule at index 8 (after protected rules), got: %v", firstPrepend)
+	}
+	secondPrepend := rules[9].(map[string]any)
+	if secondPrepend["outbound"] != "direct" {
+		t.Fatalf("expected corp.example.test direct route rule at index 9, got: %v", secondPrepend)
+	}
+	// Verify Windows process rules compiled to case-insensitive process_path_regex and node:2 normalized to node_2.
+	foundWorkerNode2 := false
+	foundSwitchAI := false
+	for _, rawRule := range rules {
+		rm := rawRule.(map[string]any)
+		if rm["outbound"] == "node_2" {
+			if rx, ok := rm["process_path_regex"].([]any); ok && len(rx) == 1 && strings.Contains(rx[0].(string), "Worker") {
+				foundWorkerNode2 = true
+			} else if runtime.GOOS != "windows" {
+				if pp, ok := rm["process_path"].([]any); ok && len(pp) == 1 && strings.Contains(pp[0].(string), "Worker") {
+					foundWorkerNode2 = true
+				}
+			}
+		}
+		if rm["outbound"] == "AI" {
+			if rx, ok := rm["process_path_regex"].([]any); ok && len(rx) == 1 && strings.Contains(rx[0].(string), "SwitchAI") {
+				foundSwitchAI = true
+			} else if runtime.GOOS != "windows" {
+				if pn, ok := rm["process_name"].([]any); ok && len(pn) == 1 && pn[0] == "SwitchAI.exe" {
+					foundSwitchAI = true
+				}
+			}
+		}
+	}
+	if !foundWorkerNode2 || !foundSwitchAI {
+		t.Fatalf("expected compiled Worker->node_2 (%v) and SwitchAI->AI (%v) in rules:\n%s", foundWorkerNode2, foundSwitchAI, patched)
+	}
+
+	// Verify DNS rules ordering:
+	// [0] dns-hosts, [1] AAAA predefined, [2] ts-dns preferred_by,
+	// [3] corp.example.test -> dns-direct, [4] special.cn -> dns-fakeip, [5] special.cn -> dns-remote,
+	// [6] existing cn -> dns-direct, [7] append fallback-direct.internal -> dns-direct, [8] catch-all dns-fakeip
+	dnsRules := doc["dns"].(map[string]any)["rules"].([]any)
+	if dnsRules[0].(map[string]any)["server"] != "dns-hosts" {
+		t.Fatalf("expected dns-hosts at index 0, got %v", dnsRules[0])
+	}
+	if dnsRules[3].(map[string]any)["server"] != "dns-direct" {
+		t.Fatalf("expected prepend corp.example.test dns-direct at index 3, got %v", dnsRules[3])
+	}
+	if dnsRules[4].(map[string]any)["server"] != "dns-fakeip" {
+		t.Fatalf("expected prepend special.cn dns-fakeip before cn direct rule, got %v", dnsRules[4])
+	}
+	lastDNS := dnsRules[len(dnsRules)-1].(map[string]any)
+	if lastDNS["server"] != "dns-fakeip" || lastDNS["domain_suffix"] != nil {
+		t.Fatalf("expected catch-all dns-fakeip to stay last (after appendRules DNS), got %v", lastDNS)
+	}
+
+	// Validate entire patched document against real sing-box v1.14.6 unmarshal!
+	// (Strip tailscale endpoint before box.New since tailscale needs real state_directory on disk.)
+	delete(doc, "endpoints")
+	trimmedRoutes := make([]any, 0, len(rules))
+	for _, item := range rules {
+		m := item.(map[string]any)
+		if m["preferred_by"] == "ts-ep" || ruleHasInbound(m, "ts-ep") {
+			continue
+		}
+		trimmedRoutes = append(trimmedRoutes, item)
+	}
+	routeObj["rules"] = trimmedRoutes
+	dnsObj := doc["dns"].(map[string]any)
+	trimmedDnsServers := make([]any, 0)
+	for _, item := range dnsObj["servers"].([]any) {
+		if item.(map[string]any)["tag"] != "ts-dns" {
+			trimmedDnsServers = append(trimmedDnsServers, item)
+		}
+	}
+	dnsObj["servers"] = trimmedDnsServers
+	trimmedDnsRules := make([]any, 0)
+	for _, item := range dnsObj["rules"].([]any) {
+		if item.(map[string]any)["preferred_by"] != "ts-dns" {
+			trimmedDnsRules = append(trimmedDnsRules, item)
+		}
+	}
+	dnsObj["rules"] = trimmedDnsRules
+	validRaw, _ := json.Marshal(doc)
+
+	ctx := filemanager.WithDefault(context.Background(), t.TempDir(), os.TempDir(), os.Getuid(), os.Getgid())
+	ctx = pause.WithDefaultManager(ctx)
+	ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
+	ctx = box.Context(ctx, include.InboundRegistry(), outboundgroup.NewOutboundRegistry(), include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
+	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, validRaw)
+	if err != nil {
+		t.Fatalf("sing-box unmarshal failed: %v\nJSON:\n%s", err, string(validRaw))
+	}
+	inst, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatalf("sing-box box.New failed: %v\nJSON:\n%s", err, string(validRaw))
+	}
+	_ = inst.Close()
+}
+
+func TestProtectedModesAndRuleRefRemap(t *testing.T) {
+	const base = `{"route":{"final":"Main","rules":[{"action":"sniff"}]},"outbounds":[{"type":"selector","tag":"Main","outbounds":["node_2"]},{"tag":"node_2","type":"socks"},{"tag":"direct","type":"direct"}]}`
+	cfg := Config{Enabled: true, PrependRules: []string{"DOMAIN,qa.test,DIRECT"}, AppendRules: []string{"MATCH,DIRECT"}, JsonMergePatch: `{"route":{"final":"direct","rules":null},"outbounds":[],"log":{"level":"warn"}}`}
+	for _, mode := range []string{"GLOBAL", "direct"} {
+		out, _, err := ApplyForMode(base, cfg, nil, "Main", mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var old, next map[string]any
+		json.Unmarshal([]byte(base), &old)
+		json.Unmarshal([]byte(out), &next)
+		if !reflect.DeepEqual(old["route"], next["route"]) || !reflect.DeepEqual(old["outbounds"], next["outbounds"]) || next["log"] == nil {
+			t.Fatal(out)
+		}
+	}
+	raw := `{"enabled":false,"prependRules":["DOMAIN-REGEX,node:2, node:2 ,no-resolve","# MATCH,node:2"],"appendRules":["MATCH,node:2","FINAL,node:2"],"future":"node:2"}`
+	out, changed := RemapAppendNodeGroupRefs(raw, map[int64]int64{2: 3})
+	if !changed || !strings.Contains(out, "DOMAIN-REGEX,node:2, node:3 ,no-resolve") || !strings.Contains(out, "# MATCH,node:2") || !strings.Contains(out, "MATCH,node:3") || !strings.Contains(out, "FINAL,node:3") || !strings.Contains(out, `"future":"node:2"`) {
+		t.Fatal(out)
+	}
+	cfg = Config{Enabled: true, AppendRules: []string{"MATCH,node:99"}}
+	if _, _, err := ApplyForMode(base, cfg, nil, "Main", "RULE"); err == nil {
+		t.Fatal("missing pinned target was reassigned")
+	}
+	cfg = Config{Enabled: true, AppendNodeGroups: []GroupNodeAppend{{TargetGroupTag: "Main", MemberRefs: []string{"node:2"}}, {TargetGroupTag: "Missing", MemberRefs: []string{"node:2"}}, {TargetGroupTag: "*", MemberRefs: []string{"node:99"}}}}
+	if _, w, err := ApplyForMode(base, cfg, nil, "Main", "RULE"); err != nil || len(w) != 2 || !strings.Contains(w[0], "Missing") || !strings.Contains(w[1], "unavailable") {
+		t.Fatalf("warnings=%v err=%v", w, err)
+	}
+	normDoc := map[string]any{
+		"outbounds": []any{
+			map[string]any{"type": "selector", "tag": "Main", "outbounds": []any{"node_2", "direct", "block", "Sub"}},
+		},
+	}
+	if w := InjectionWarnings(normDoc, []GroupNodeAppend{{TargetGroupTag: "Main", MemberRefs: []string{"node: 2", "DIRECT", "REJECT", "pg: Sub"}}}); len(w) != 0 {
+		t.Fatalf("expected normalized refs to produce no warnings, got %v", w)
+	}
+}
+
+func TestUnresolvedCloudFinalRejectsBeforeDefault(t *testing.T) {
+	raw, _, err := ApplyForMode(`{"outbounds":[{"tag":"direct","type":"direct"}],"route":{"final":"direct"}}`, Config{Enabled: true, AppendRules: []string{"MATCH,REJECT"}}, nil, "direct", "RULE")
+	if err != nil || !strings.Contains(raw, `"action": "reject"`) || strings.Contains(raw, `"final": "block"`) {
+		t.Fatal(raw, err)
 	}
 }

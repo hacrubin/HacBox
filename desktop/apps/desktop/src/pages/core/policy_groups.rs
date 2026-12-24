@@ -24,7 +24,7 @@ use crate::commands::AppCommand;
 
 /// Strips leading pictographic emoji / flag indicators / variation selectors when
 /// `settings.strip_group_emojis` is enabled (matching Electron `stripLeadingEmoji`).
-fn display_group_name(raw: &str, strip: bool) -> String {
+pub(super) fn display_group_name(raw: &str, strip: bool) -> String {
     if !strip {
         return raw.to_string();
     }
@@ -77,16 +77,24 @@ fn resolve_candidate<'a>(
     CandidateKind::Raw
 }
 
-fn candidate_name(state: &HacAppState, projection: &Projection, tag: &str, strip: bool) -> String {
+fn candidate_name(
+    state: &HacAppState,
+    projection: &Projection,
+    tag: &str,
+    strip: bool,
+    s: &'static UiStrings,
+) -> String {
     match resolve_candidate(tag, state, projection) {
+        CandidateKind::Direct => s.outbound_direct.to_string(),
+        CandidateKind::Block => s.outbound_block.to_string(),
         CandidateKind::Profile(p) => p.name.clone(),
         CandidateKind::Group(g) => display_group_name(g, strip),
-        _ => display_group_name(tag, strip),
+        CandidateKind::Raw => display_group_name(tag, strip),
     }
 }
 
-const CELL_H: f32 = 72.0;
-const GAP: f32 = 10.0;
+const CELL_H: f32 = 82.0;
+const GAP: f32 = 12.0;
 const HEADER_H: f32 = 58.0;
 const EMPTY_H: f32 = 36.0;
 
@@ -138,6 +146,30 @@ impl<'a> GroupRow<'a> {
     }
 }
 
+fn candidate_latency_display(
+    theme: &HacTheme,
+    latency_ms: i64,
+    testing: bool,
+    timeout_label: &str,
+    show_dash_when_untested: bool,
+) -> (String, Color) {
+    let t = &theme.tokens;
+    if testing {
+        return ("…".to_string(), t.text_faint);
+    }
+    if latency_ms > 0 {
+        let (fg, _) = latency_colors(t, latency_ms);
+        (format_latency_ms(latency_ms, timeout_label), fg)
+    } else if latency_ms == 0 {
+        // Match Node Mode (`proxies.rs` `node_latency_display`): quiet muted gray for timeout.
+        (timeout_label.to_string(), t.text_faint)
+    } else if show_dash_when_untested {
+        ("--".to_string(), t.text_faint)
+    } else {
+        (String::new(), t.text_faint)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_candidate_card(
     state: &HacAppState,
@@ -154,12 +186,21 @@ fn build_candidate_card(
     is_gpu: bool,
 ) -> El {
     let t = &theme.tokens;
-    let bg = if active {
+    let is_direct_mode = state
+        .settings
+        .outbound_mode
+        .trim()
+        .eq_ignore_ascii_case("DIRECT");
+    let bg = if active && !is_direct_mode {
         rune_kit::over(t.primary.alpha(0.11), t.card)
     } else {
         t.card
     };
-    let fg = if active { t.primary } else { t.text };
+    let fg = if active && !is_direct_mode {
+        t.primary
+    } else {
+        t.text
+    };
 
     let (title_text, proto_label, right_text, right_color, profile_id, is_testing) = match kind {
         CandidateKind::Direct => (
@@ -179,13 +220,8 @@ fn build_candidate_card(
             false,
         ),
         CandidateKind::Group(gtag) => {
-            let (lat_str, lat_c) = match delay_ms {
-                Some(ms) => {
-                    let (c, _) = latency_colors(t, ms);
-                    (format_latency_ms(ms, s.timeout), c)
-                }
-                None => (String::new(), t.text_faint),
-            };
+            let (lat_str, lat_c) =
+                candidate_latency_display(theme, delay_ms.unwrap_or(-1), false, s.timeout, false);
             (
                 display_group_name(gtag, strip_emojis),
                 s.pg_member_group.to_string(),
@@ -204,17 +240,11 @@ fn build_candidate_card(
             };
             let effective_ms = delay_ms.unwrap_or(p.latency_ms);
             let testing_now = state.testing_profile_ids.contains(&p.id);
-            let (lat_str, lat_c) = if testing_now {
-                (s.testing.to_string(), t.primary)
-            } else if effective_ms >= 0 {
-                let (c, _) = latency_colors(t, effective_ms);
-                (format_latency_ms(effective_ms, s.timeout), c)
-            } else {
-                (String::new(), t.text_faint)
-            };
+            let (lat_str, lat_c) =
+                candidate_latency_display(theme, effective_ms, testing_now, s.timeout, true);
             (
                 display,
-                protocol_short_tag(protocol(p)).to_string(),
+                protocol_short_tag(protocol(p)),
                 lat_str,
                 lat_c,
                 Some(p.id),
@@ -228,80 +258,94 @@ fn build_candidate_card(
             } else {
                 verbatim.to_string()
             };
-            let (lat_str, lat_c) = match delay_ms {
-                Some(ms) => {
-                    let (c, _) = latency_colors(t, ms);
-                    (format_latency_ms(ms, s.timeout), c)
-                }
-                None => (String::new(), t.text_faint),
-            };
+            let (lat_str, lat_c) =
+                candidate_latency_display(theme, delay_ms.unwrap_or(-1), false, s.timeout, false);
             (display, String::new(), lat_str, lat_c, None, false)
         }
     };
 
-    let mut card_body = col()
-        .key(format!("pg-body-{group_tag}-{member_tag}"))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(6.0);
-
-    let more_btn = profile_id.map(|pid| {
-        let more_key = format!("pg-cand-more-{group_tag}-{pid}");
-        let more_open = state.is_popover_open(&more_key);
-        let mk_press = more_key.clone();
-        el().key(more_key)
-            .role("button")
-            .label(s.edit)
-            .help(s.edit)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .size(22.0, 22.0)
-            .radius(11.0)
-            .fill(if more_open {
-                t.primary_soft
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover_fill(t.hover)
-            .center()
-            .on_press(move |st: &mut HacAppState| st.toggle_popover(mk_press.clone()))
-            .child(hac_icon(
-                HacGlyph::More,
-                12.5,
-                if more_open { t.primary } else { t.text_faint },
-                false,
-            ))
-    });
-
-    let mut row_top_inner = row().w_full().center_y().gap(5.0);
-    if active {
-        row_top_inner = row_top_inner
-            .child(status_dot(t.primary, 5.0).key(format!("pg-selected-{group_tag}-{member_tag}")));
+    // Row 1 (1:1 Node Mode `build_node_card`): optional selected dot + verbatim name | `•••` button
+    let mut title_left = row().grow(1.0).shrink().min_w(0.0).center_y().gap(6.0);
+    if active && !is_direct_mode {
+        title_left = title_left
+            .child(status_dot(t.primary, 6.0).key(format!("pg-selected-{group_tag}-{member_tag}")));
     }
-    row_top_inner = row_top_inner.child(
+    title_left = title_left.child(
         text(title_text)
             .key(format!("pg-title-{group_tag}-{member_tag}"))
-            .font(if active {
-                theme.ty.body_medium
+            .font(if active && !is_direct_mode {
+                theme.ty.row_title_medium
             } else {
-                theme.ty.body
+                theme.ty.row_title
             })
             .color(fg)
             .truncate()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0),
+            .grow(1.0),
     );
 
-    let right_indicator = if is_testing {
-        let spin_id = profile_id.unwrap_or(0);
-        prism_ring_spinner_paced(
-            theme,
-            format!("pg-spin-{group_tag}-{spin_id}"),
-            14.0,
-            is_gpu,
-        )
+    let mut row_top = row()
+        .key(format!("pg-top-{group_tag}-{member_tag}"))
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(6.0)
+        .child(title_left);
+
+    if let Some(pid) = profile_id {
+        let more_key = format!("pg-cand-more-{group_tag}-{pid}");
+        let more_open = state.is_popover_open(&more_key);
+        let mk_press = more_key.clone();
+        row_top = row_top.child(
+            el().key(more_key)
+                .role("button")
+                .label(s.edit)
+                .help(s.edit)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(24.0, 24.0)
+                .radius(12.0)
+                .fill(if more_open {
+                    t.hover
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
+                .center()
+                .on_press(move |st: &mut HacAppState| st.toggle_popover(mk_press.clone()))
+                .child(hac_icon(HacGlyph::More, 14.0, t.text_muted, false)),
+        );
+    }
+
+    // Row 2 (1:1 Node Mode `build_node_card`): muted protocol label | clickable single-node latency
+    let right_indicator = if let Some(pid) = profile_id {
+        let latency_content = if is_testing {
+            prism_ring_spinner_paced(theme, format!("pg-spin-{group_tag}-{pid}"), 15.0, is_gpu)
+        } else {
+            text(right_text.clone())
+                .key(format!("pg-delay-{group_tag}-{member_tag}"))
+                .font(theme.ty.mono_sm)
+                .color(right_color)
+                .single_line()
+        };
+        el().key(format!("pg-ping-{group_tag}-{pid}"))
+            .role("button")
+            .label(if is_testing {
+                s.testing.to_string()
+            } else {
+                right_text
+            })
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(4.0)
+            .py(2.0)
+            .radius(6.0)
+            .hover_fill(t.hover)
+            .on_press(move |st: &mut HacAppState| {
+                st.testing_profile_ids.insert(pid);
+                st.dispatch(AppCommand::TestNode(pid));
+            })
+            .child(latency_content)
     } else {
         text(right_text)
             .key(format!("pg-delay-{group_tag}-{member_tag}"))
@@ -311,33 +355,36 @@ fn build_candidate_card(
     };
 
     let row_bottom = row()
+        .key(format!("pg-bottom-{group_tag}-{member_tag}"))
         .w_full()
         .center_y()
         .justify_between()
-        .gap(6.0)
+        .gap(8.0)
         .child(
             text(proto_label)
                 .key(format!("pg-protocol-{group_tag}-{member_tag}"))
-                .font(theme.ty.micro)
+                .font(theme.ty.caption)
                 .color(t.text_muted)
-                .single_line(),
+                .truncate(),
         )
         .child(right_indicator);
 
-    card_body = card_body.child(row_top_inner).child(row_bottom);
-
-    let mut card = row()
+    let mut card = col()
         .key(format!("pg-cand-{group_tag}-{member_tag}"))
         .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(4.0)
-        .items_start()
+        .h_full()
+        .px(16.0)
+        .py(12.0)
+        .justify_between()
         .radius(t.radii.node)
         .continuous_corners()
         .fill(bg)
         .border(1.0, t.card_border)
-        .hover_fill(if active { bg } else { t.hover });
+        .hover_fill(if active && !is_direct_mode {
+            bg
+        } else {
+            t.hover
+        });
 
     if selectable {
         let g_tag = group_tag.to_string();
@@ -345,10 +392,14 @@ fn build_candidate_card(
         card = card
             .role("button")
             .label(member_tag.to_string())
-            .a11y_selected(active)
+            .a11y_selected(active && !is_direct_mode)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .press_fill(if active { bg } else { t.pressed })
+            .press_fill(if active && !is_direct_mode {
+                bg
+            } else {
+                t.pressed
+            })
             .on_press(move |st: &mut HacAppState| {
                 st.close_popover();
                 st.dispatch(AppCommand::SelectGroupMember {
@@ -359,12 +410,10 @@ fn build_candidate_card(
             });
     }
 
-    card = card.child(card_body);
-
-    if let Some(btn) = more_btn {
-        card = card.child(btn);
+    card = card.child(row_top).child(row_bottom);
+    if is_direct_mode {
+        card = card.opacity(0.68);
     }
-
     card
 }
 
@@ -428,16 +477,13 @@ fn build_header(
         .unwrap_or_else(|| group.selected());
     let testing = state.testing_groups.contains(tag);
 
-    let chain_text = if let Some(rt) = runtime
-        && !rt.chain.is_empty()
-    {
-        rt.chain
-            .iter()
-            .map(|c| candidate_name(state, projection, c, strip_emojis))
-            .collect::<Vec<_>>()
-            .join(" → ")
+    // Align with Android (`PolicyGroupsView.kt`): show ONLY the group's direct selection
+    // (no redundant `→ leaf` chain expansion).
+    let selected_tag = group.selected();
+    let chain_text = if !selected_tag.is_empty() {
+        candidate_name(state, projection, selected_tag, strip_emojis, s)
     } else if !resolved.is_empty() {
-        candidate_name(state, projection, resolved, strip_emojis)
+        candidate_name(state, projection, resolved, strip_emojis, s)
     } else {
         String::new()
     };
@@ -592,6 +638,9 @@ fn build_header(
         .label(tag.to_string())
         .focusable(true)
         .cursor(Cursor::Pointer)
+        .h_full()
+        .pl(20.0)
+        .pr(8.0)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -614,13 +663,14 @@ fn build_header(
         .key(format!("pg-heading-{tag}"))
         .w_full()
         .h(HEADER_H)
-        .px(20.0)
+        .pr(16.0)
         .center_y()
         .justify_between()
-        .gap(10.0)
+        .gap(6.0)
         .radius(t.radii.card_lg)
         .continuous_corners()
         .hover_fill(t.hover)
+        .press_fill(t.pressed)
         .child(header_trigger)
         .child(row().center_y().gap(6.0).child(test_pill).child(more_btn));
 
@@ -827,6 +877,12 @@ fn expansion_version(state: &HacAppState, scope: Scope) -> u64 {
 
 fn display_version(state: &HacAppState, scope: Scope) -> u64 {
     let mut h = DefaultHasher::new();
+    state
+        .settings
+        .outbound_mode
+        .trim()
+        .eq_ignore_ascii_case("DIRECT")
+        .hash(&mut h);
     state
         .settings
         .strip_group_emojis

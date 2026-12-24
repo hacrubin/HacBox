@@ -73,3 +73,70 @@ func TestDecodeEnvelopeWhitespaceWrappedBase64AndFragmentPlus(t *testing.T) {
 		t.Fatalf("fragment '+' corrupted: got %q, want %q", p.Name, "HK+IEPL 01")
 	}
 }
+
+func TestClashMJJPortValidationAndExtendedRuleKinds(t *testing.T) {
+	yamlDoc := `
+proxies:
+  - name: "Valid-Node"
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+  - name: "Bad-Port-Overflow"
+    type: socks5
+    server: 198.51.100.2
+    port: 99999
+  - name: "Bad-Port-Negative"
+    type: socks5
+    server: 198.51.100.3
+    port: -1
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies: ["Valid-Node", "DIRECT"]
+rules:
+  - DOMAIN-REGEX,^api-[0-9]+\.example\.com$,Proxy
+  - DOMAIN-REGEX,[invalid-regex,Proxy
+  - PROCESS-PATH,C:\Tools\Special.exe,Proxy
+  - PROCESS-NAME-REGEX,^worker.*\.exe$,DIRECT
+  - DST-PORT,10000-10010,DIRECT
+  - RULE-SET,geosite-telegram,Proxy
+  - RULE-SET,custom-remote-provider,Proxy
+  - MATCH,Proxy
+`
+	bundle, err := ParseFullConfig(yamlDoc)
+	if err != nil {
+		t.Fatalf("ParseFullConfig failed: %v", err)
+	}
+	if len(bundle.Proxies) != 1 || bundle.Proxies[0].Name != "Valid-Node" {
+		t.Fatalf("expected invalid port >65535 / <0 proxies to be skipped, got %+v", bundle.Proxies)
+	}
+	var gotDomainRx, gotProcPath, gotProcRx, gotPortRange, gotTelegram bool
+	for _, r := range bundle.Rules {
+		if strings.Contains(r.DomainRegexes, `^api-[0-9]+\.example\.com$`) {
+			gotDomainRx = true
+		}
+		if strings.Contains(r.ProcessPaths, `C:\Tools\Special.exe`) {
+			gotProcPath = true
+		}
+		if strings.Contains(r.ProcessPathRegexes, `worker.*`) {
+			gotProcRx = true
+		}
+		if strings.Contains(r.Ports, "10000-10010") {
+			gotPortRange = true
+		}
+		if strings.Contains(r.RuleSets, "geosite-telegram") {
+			gotTelegram = true
+		}
+	}
+	if !gotDomainRx || !gotProcPath || !gotProcRx || !gotPortRange || !gotTelegram {
+		t.Fatalf("missing parsed rules: domainRx=%v procPath=%v procRx=%v portRange=%v telegram=%v rules=%+v",
+			gotDomainRx, gotProcPath, gotProcRx, gotPortRange, gotTelegram, bundle.Rules)
+	}
+	joinedWarns := strings.Join(bundle.Warnings, " | ")
+	if !strings.Contains(joinedWarns, "RULE-SET:custom-remote-provider") {
+		t.Fatalf("expected explicit unmapped rule-set name in warnings, got: %v", bundle.Warnings)
+	}
+	if !strings.Contains(joinedWarns, "invalid DOMAIN-REGEX") {
+		t.Fatalf("expected warning for invalid DOMAIN-REGEX, got: %v", bundle.Warnings)
+	}
+}

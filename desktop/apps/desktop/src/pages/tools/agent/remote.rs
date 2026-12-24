@@ -45,7 +45,7 @@ pub(super) fn append_rows(
     rows.push(prism_setting_row(
         theme,
         &PrismSettingRowSpec::new("agent-remote", s.mcp_title)
-            .glyph(HacGlyph::Link)
+            .glyph(HacGlyph::Code)
             .detached(expanded),
         Some(trailing.child(hac_icon(arrow, 15.0, t.text_faint, false))),
         |st: &mut HacAppState| {

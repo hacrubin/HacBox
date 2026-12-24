@@ -1474,6 +1474,8 @@ pub struct HacAppState {
     pub proxy_sort_local: Option<String>,
     pub testing_profile_ids: HashSet<i64>,
     pub testing_groups: HashSet<String>,
+    pub refreshing_group_ids: HashSet<i64>,
+    pub refreshing_all_subscriptions: bool,
     pub conn_search: String,
     pub log_search: String,
     pub log_level_filter: Option<i32>,
@@ -1668,6 +1670,8 @@ impl HacAppState {
             proxy_sort_local: None,
             testing_profile_ids: HashSet::new(),
             testing_groups: HashSet::new(),
+            refreshing_group_ids: HashSet::new(),
+            refreshing_all_subscriptions: false,
             conn_search: String::new(),
             log_search: String::new(),
             log_level_filter: None,
@@ -1744,10 +1748,25 @@ impl HacAppState {
         }
     }
 
-    /// Cycles node grid columns `1 -> 2 -> 3 -> 4 -> 1` and persists `proxyGridColumns`.
-    pub fn cycle_proxy_grid_columns(&mut self) {
-        let cur = self.effective_proxy_grid_columns();
-        let next = if cur >= 4 { 1 } else { cur + 1 };
+    /// Maximum node grid columns that physically fit inside `stage_w` (1..=4).
+    pub fn max_fitting_proxy_grid_columns(stage_w: f32) -> usize {
+        let avail_w = (stage_w - 56.0).max(240.0);
+        let gap = 12.0_f32;
+        (((avail_w + gap) / (205.0 + gap)).floor().max(1.0) as usize).clamp(1, 4)
+    }
+
+    /// Actual rendered node grid columns clamped to what fits in `stage_w`.
+    pub fn actual_proxy_grid_columns(&self, stage_w: f32) -> usize {
+        self.effective_proxy_grid_columns()
+            .min(Self::max_fitting_proxy_grid_columns(stage_w))
+            .max(1)
+    }
+
+    /// Cycles node grid columns `1 -> ... -> max_fit -> 1` without dead clicks on narrower viewports.
+    pub fn cycle_proxy_grid_columns_for_max(&mut self, max_fit: usize) {
+        let cap = max_fit.clamp(1, 4);
+        let cur = self.effective_proxy_grid_columns().min(cap);
+        let next = if cur >= cap { 1 } else { cur + 1 };
         self.proxy_grid_columns = next;
         self.settings.proxy_grid_columns = next as i32;
         self.settings.extra.remove("proxyGridColumns");
@@ -1756,6 +1775,11 @@ impl HacAppState {
             fields: vec!["proxyGridColumns".into()],
             reload_if_running: false,
         });
+    }
+
+    /// Cycles node grid columns `1 -> 2 -> 3 -> 4 -> 1` and persists `proxyGridColumns`.
+    pub fn cycle_proxy_grid_columns(&mut self) {
+        self.cycle_proxy_grid_columns_for_max(4);
     }
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {

@@ -130,7 +130,7 @@ pub(super) fn view_group(
         prism_switch_row_detached(
             theme,
             "settings-agent-enable",
-            Some(HacGlyph::Mcp),
+            Some(HacGlyph::Logs),
             s.agent_enable,
             live_subtitle.as_deref(),
             enabled,
@@ -286,7 +286,7 @@ pub(super) fn view_group(
         prism_switch_row(
             theme,
             "settings-agent-notify",
-            Some(HacGlyph::Info),
+            Some(HacGlyph::Bell),
             s.agent_notify,
             None,
             config.notify_gui_on_write,
@@ -304,7 +304,7 @@ pub(super) fn view_group(
         prism_setting_row(
             theme,
             &PrismSettingRowSpec::new("agent-open-audit", s.agent_audit)
-                .glyph(HacGlyph::Logs)
+                .glyph(HacGlyph::Clipboard)
                 .show_chevron(true),
             None,
             |st: &mut HacAppState| st.open_agent_audit(),

@@ -12,6 +12,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
+	"github.com/hacrubin/hacbox/core-shared/override"
 	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
@@ -113,35 +114,42 @@ func fullConfigArtifactsEqual(
 		}
 	}
 	type ruleCmp struct {
-		Name           string `json:"name"`
-		Enabled        bool   `json:"enabled"`
-		Domains        string `json:"domains"`
-		DomainSuffixes string `json:"domainSuffixes"`
-		DomainKeywords string `json:"domainKeywords"`
-		IpCidrs        string `json:"ipCidrs"`
-		Ports          string `json:"ports"`
-		ProcessNames   string `json:"processNames"`
-		Packages       string `json:"packages"`
-		Network        string `json:"network"`
-		RuleSets       string `json:"ruleSets"`
-		Outbound       string `json:"outbound"`
+		Name               string `json:"name"`
+		Enabled            bool   `json:"enabled"`
+		Domains            string `json:"domains"`
+		DomainSuffixes     string `json:"domainSuffixes"`
+		DomainKeywords     string `json:"domainKeywords"`
+		DomainRegexes      string `json:"domainRegexes"`
+		IpCidrs            string `json:"ipCidrs"`
+		Ports              string `json:"ports"`
+		ProcessNames       string `json:"processNames"`
+		ProcessPaths       string `json:"processPaths"`
+		ProcessPathRegexes string `json:"processPathRegexes"`
+		Packages           string `json:"packages"`
+		Network            string `json:"network"`
+		RuleSets           string `json:"ruleSets"`
+		Outbound           string `json:"outbound"`
 	}
 	for i := range existingRules {
 		a, errA := json.Marshal(ruleCmp{
 			Name: existingRules[i].Name, Enabled: existingRules[i].Enabled,
 			Domains: existingRules[i].Domains, DomainSuffixes: existingRules[i].DomainSuffixes,
-			DomainKeywords: existingRules[i].DomainKeywords, IpCidrs: existingRules[i].IpCidrs,
-			Ports: existingRules[i].Ports, ProcessNames: existingRules[i].ProcessNames,
-			Packages: existingRules[i].Packages, Network: existingRules[i].Network,
-			RuleSets: existingRules[i].RuleSets, Outbound: existingRules[i].Outbound,
+			DomainKeywords: existingRules[i].DomainKeywords, DomainRegexes: existingRules[i].DomainRegexes,
+			IpCidrs: existingRules[i].IpCidrs, Ports: existingRules[i].Ports,
+			ProcessNames: existingRules[i].ProcessNames, ProcessPaths: existingRules[i].ProcessPaths,
+			ProcessPathRegexes: existingRules[i].ProcessPathRegexes, Packages: existingRules[i].Packages,
+			Network: existingRules[i].Network, RuleSets: existingRules[i].RuleSets,
+			Outbound: existingRules[i].Outbound,
 		})
 		b, errB := json.Marshal(ruleCmp{
 			Name: incomingRules[i].Name, Enabled: incomingRules[i].Enabled,
 			Domains: incomingRules[i].Domains, DomainSuffixes: incomingRules[i].DomainSuffixes,
-			DomainKeywords: incomingRules[i].DomainKeywords, IpCidrs: incomingRules[i].IpCidrs,
-			Ports: incomingRules[i].Ports, ProcessNames: incomingRules[i].ProcessNames,
-			Packages: incomingRules[i].Packages, Network: incomingRules[i].Network,
-			RuleSets: incomingRules[i].RuleSets, Outbound: incomingRules[i].Outbound,
+			DomainKeywords: incomingRules[i].DomainKeywords, DomainRegexes: incomingRules[i].DomainRegexes,
+			IpCidrs: incomingRules[i].IpCidrs, Ports: incomingRules[i].Ports,
+			ProcessNames: incomingRules[i].ProcessNames, ProcessPaths: incomingRules[i].ProcessPaths,
+			ProcessPathRegexes: incomingRules[i].ProcessPathRegexes, Packages: incomingRules[i].Packages,
+			Network: incomingRules[i].Network, RuleSets: incomingRules[i].RuleSets,
+			Outbound: incomingRules[i].Outbound,
 		})
 		if errA != nil || errB != nil || string(a) != string(b) {
 			return false
@@ -435,7 +443,7 @@ func (s runtimeBuilder) validateSubscription(view *store.Store, groupID int64, p
 	if !ok {
 		return fmt.Errorf("no subscription nodes; existing configuration preserved")
 	}
-	if strings.EqualFold(settings.OutboundMode, "DIRECT") {
+	if strings.EqualFold(settings.OutboundMode, "DIRECT") || strings.EqualFold(settings.OutboundMode, "GLOBAL") {
 		settings.OutboundMode = "RULE"
 	}
 	targets := []int64{chosen.ID}
@@ -761,20 +769,23 @@ func buildImportedRules(
 	for i, r := range parsed {
 		target := subscription.NormalizeTargetRef(r.Outbound, groupTags, nameToID)
 		importedRules = append(importedRules, model.RoutingRule{
-			Name:           r.Name,
-			Enabled:        r.Enabled,
-			OrderIndex:     i,
-			Domains:        r.Domains,
-			DomainSuffixes: r.DomainSuffixes,
-			DomainKeywords: r.DomainKeywords,
-			IpCidrs:        r.IpCidrs,
-			Ports:          r.Ports,
-			ProcessNames:   r.Packages,
-			Packages:       r.Packages,
-			Network:        r.Network,
-			RuleSets:       r.RuleSets,
-			Outbound:       target,
-			OriginGroupId:  groupID,
+			Name:               r.Name,
+			Enabled:            r.Enabled,
+			OrderIndex:         i,
+			Domains:            r.Domains,
+			DomainSuffixes:     r.DomainSuffixes,
+			DomainKeywords:     r.DomainKeywords,
+			DomainRegexes:      r.DomainRegexes,
+			IpCidrs:            r.IpCidrs,
+			Ports:              r.Ports,
+			ProcessNames:       r.Packages,
+			ProcessPaths:       r.ProcessPaths,
+			ProcessPathRegexes: r.ProcessPathRegexes,
+			Packages:           r.Packages,
+			Network:            r.Network,
+			RuleSets:           r.RuleSets,
+			Outbound:           target,
+			OriginGroupId:      groupID,
 		})
 	}
 	return importedRules
@@ -876,6 +887,9 @@ func (s runtimeBuilder) build(
 		if r.Enabled {
 			reqTags = append(reqTags, config.SplitTokens(r.RuleSets)...)
 		}
+	}
+	if strings.EqualFold(coreSettings.OutboundMode, "RULE") && policyMode && strings.TrimSpace(overrideJson) != "" {
+		reqTags = append(reqTags, override.ExtractReferencedRuleSetTags(overrideJson)...)
 	}
 	resolve := s.rules.ResolvePaths
 	if s.preview {

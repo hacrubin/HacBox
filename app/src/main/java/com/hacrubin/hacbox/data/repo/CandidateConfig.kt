@@ -67,7 +67,8 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
             globalProfileId = settings.activeRoutingProfileId,
         )
         val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
-        val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
+        val overrideRuleSets = CoreBridge.overrideRuleSets(settings)
+        val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) } + overrideRuleSets
         val ruleSetPaths = RuleSetManager.resolveRuleSetPathsReadOnly(context, requestedTags, getAllCustomRuleSets())
         val config = if (isDirectMode) ProxyConfig() else decodeConfig(profile!!)
         fun applyCandidatePolicyEdits(groups: List<PolicyGroupDto>, scopeOriginId: Long?): List<PolicyGroupDto> {
@@ -118,7 +119,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
             emptyList()
         }
         val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
-        val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode)
+        val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode, if (policyMode) settings.overrideJson else "")
         val hasCustomRuleTargets = targets.any { it.isTopologyTarget() }
         val needsTopologyCompiler = !isDirectMode && (
             usePolicyGroups ||
@@ -155,6 +156,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
                 rules,
                 ruleSetPaths,
                 defaultFinalOutbound = defaultFinalOutbound,
+                overrideRuleSets = overrideRuleSets,
             )
         } else {
             SingBoxConfigBuilder.buildRuntimeConfig(
@@ -163,6 +165,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
                 rules,
                 ruleSetPaths,
                 defaultFinalOutbound = defaultFinalOutbound,
+                overrideRuleSets = overrideRuleSets,
             )
         }
         primaryTag = resolvedPrimaryTag
@@ -175,7 +178,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
     }
 
     val finalJson = if (policyMode) {
-        CoreBridge.applyConfigOverride(baseJson, settings.overrideJson, subHostsJson, primaryTag).getOrThrow()
+        CoreBridge.applyConfigOverride(baseJson, settings.overrideJson, subHostsJson, primaryTag, settings.outboundMode.name).getOrThrow()
     } else {
         baseJson
     }

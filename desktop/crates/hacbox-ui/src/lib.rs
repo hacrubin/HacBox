@@ -44,8 +44,9 @@ pub use flags::{SUPPORTED_FLAG_CODES, country_flag_svg, flag_svg_markup, is_supp
 pub use format::{
     LatencyLevel, country_code_to_flag_emoji, format_bytes, format_bytes_f64, format_country_code,
     format_duration_ms, format_latency_ms, format_speed, format_speed_f64, format_timestamp_date,
-    format_timestamp_datetime, format_timestamp_hms, latency_colors, latency_level, mask_ip,
-    normalize_country_code, protocol_short_tag,
+    format_timestamp_datetime, format_timestamp_datetime_utc, format_timestamp_hms,
+    format_unix_seconds_datetime, latency_colors, latency_level, mask_ip, normalize_country_code,
+    protocol_short_tag,
 };
 pub use i18n::{
     EN, Locale, ProxyHealthBadge, ResolvedLocale, UiStrings, ZH_CN, ZH_TW, resolve_from_tags,
@@ -223,13 +224,24 @@ mod tests {
         assert_eq!(format_latency_ms(42, "Timeout"), "42ms");
 
         assert_eq!(format_timestamp_date(0), "--");
+        assert_eq!(format_unix_seconds_datetime(0), "--");
         // 2026-01-02T03:04:05Z = 1767323045 seconds
-        assert_eq!(format_timestamp_date(1_767_323_045_000), "2026-01-02");
-        assert_eq!(format_timestamp_hms(1_767_323_045_000), "03:04:05");
         assert_eq!(
-            format_timestamp_datetime(1_767_323_045_000),
+            format_timestamp_datetime_utc(1_767_323_045_000),
             "2026-01-02 03:04:05"
         );
+        let local_dt = format_timestamp_datetime(1_767_323_045_000);
+        assert_eq!(
+            local_dt,
+            format!(
+                "{} {}",
+                format_timestamp_date(1_767_323_045_000),
+                format_timestamp_hms(1_767_323_045_000)
+            )
+        );
+        assert_eq!(format_unix_seconds_datetime(1_767_323_045), local_dt);
+        assert_eq!(format_unix_seconds_datetime(1_767_323_045_000), local_dt);
+        assert!(local_dt.starts_with("2026-01-0"));
 
         assert_eq!(mask_ip(""), "--");
         assert_eq!(mask_ip("192.168.1.42"), "192.168.•••.42");
@@ -958,7 +970,7 @@ mod tests {
         use rune::{SvgRasterOptions, svg_rgba_with_options};
 
         // 1. All 68 HacGlyph variants (idle + filled) have valid viewBox & SVG body.
-        assert_eq!(HacGlyph::ALL.len(), 68);
+        assert_eq!(HacGlyph::ALL.len(), 69);
         for glyph in HacGlyph::ALL {
             for filled in [false, true] {
                 let icon = glyph.icon(filled);

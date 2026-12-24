@@ -432,3 +432,35 @@ func TestProjectAppSettingsFieldsSupportsTailscaleSubfields(t *testing.T) {
 		t.Fatalf("unrelated tailscale fields were clobbered: %+v", projected.Tailscale)
 	}
 }
+
+func TestProbeDoesNotSerializeControlOrPermitInvalidGroup(t *testing.T) {
+	s := testAgentServer(t)
+	groups := []model.OutboundGroupSnapshot{{Tag: "ga", All: []string{"auto", "direct"}}, {Tag: "auto", All: []string{"node_1"}}}
+	if !probeableGroup(groups, "ga") || probeableGroup(groups, "absent") {
+		t.Fatal("nested group mismatch")
+	}
+	groups[1].All = []string{"ga", "block"}
+	if probeableGroup(groups, "ga") {
+		t.Fatal("cyclic direct-only group cannot be tested")
+	}
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	key := [3]string{"agent/policy/test", "ga", ""}
+	go func() { done <- s.probeOnce(key, func() error { close(entered); <-release; return nil }) }()
+	<-entered
+	defer func() {
+		close(release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := s.probeOnce([3]string{"agent/nodes/test", "", "1"}, func() error { t.Fatal("overlap"); return nil }); err != errProbeBusy {
+		t.Fatal(err)
+	}
+	if !s.agent.writes.TryLock() {
+		t.Fatal("probe blocked configuration")
+	}
+	s.agent.writes.Unlock()
+	if _, err := s.agentRequest(nil, "agent/mode/set", json.RawMessage(`{"mode":"direct","dryRun":true}`)); err != nil {
+		t.Fatal(err)
+	}
+}

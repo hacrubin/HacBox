@@ -1732,7 +1732,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     controller_copy_address: "复制地址",
     sb_dash_running_tag: "运行中",
     sb_dash_stopped_tag: "未启动",
-    sb_dash_browser_hint: "点击下方按钮在系统默认浏览器中打开本地 sing-box 仪表板（零内置浏览器内存开销）",
+    sb_dash_browser_hint: "点击下方按钮在系统默认浏览器中打开本地 sing-box 仪表板",
 
     tailscale_control_url_label: "控制服务器",
     tailscale_auth_key_label: "认证密钥",
@@ -2520,7 +2520,7 @@ pub const ZH_TW: UiStrings = UiStrings {
     controller_copy_address: "複製位址",
     sb_dash_running_tag: "執行中",
     sb_dash_stopped_tag: "未啟動",
-    sb_dash_browser_hint: "點擊下方按鈕在系統預設瀏覽器中開啟本機 sing-box 儀表板（零內建瀏覽器記憶體開銷）",
+    sb_dash_browser_hint: "點擊下方按鈕在系統預設瀏覽器中開啟本機 sing-box 儀表板",
 
     tailscale_control_url_label: "控制伺服器",
     tailscale_auth_key_label: "認證金鑰",
@@ -3301,7 +3301,7 @@ pub const EN: UiStrings = UiStrings {
     controller_copy_address: "Copy Address",
     sb_dash_running_tag: "Running",
     sb_dash_stopped_tag: "Stopped",
-    sb_dash_browser_hint: "Opens the local sing-box dashboard in your system browser (zero embedded browser overhead)",
+    sb_dash_browser_hint: "Opens the local sing-box dashboard in your system browser",
 
     tailscale_control_url_label: "Control Server",
     tailscale_auth_key_label: "Auth Key",

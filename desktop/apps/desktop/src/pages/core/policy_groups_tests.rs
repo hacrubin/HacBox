@@ -560,3 +560,182 @@ fn check_large_grid(online: bool) {
     assert!(first < Duration::from_secs(10));
     assert!(median < Duration::from_secs(1));
 }
+
+#[test]
+fn header_is_full_height_clickable_and_omits_chain_arrow_and_aligns_cards() {
+    let (mut state, rx) = fixture(2, 0);
+    state.status.state = hacbox_core_client::CoreState::Running;
+    state.profiles[0].name = "[东京] VMess".into();
+    state.profiles[0].protocol = "VMESS".into();
+    state.profiles[1].name = "[美国] SS".into();
+    state.profiles[1].protocol = "SHADOWSOCKS".into();
+    state.profiles[1].latency_ms = 0; // timeout
+    state.set_runtime_groups(vec![
+        OutboundGroupSnapshot {
+            tag: "主选择".into(),
+            group_type: "selector".into(),
+            selected: "自动优选".into(),
+            resolved: "node_1".into(),
+            chain: vec!["自动优选".into(), "node_1".into()],
+            delay_ms: 120,
+            selectable: true,
+            all: vec!["自动优选".into(), "node_1".into(), "node_2".into()],
+            delays: Some([("node_1".into(), 120), ("node_2".into(), 0)].into()),
+        },
+        OutboundGroupSnapshot {
+            tag: "自动优选".into(),
+            group_type: "urltest".into(),
+            selected: "node_1".into(),
+            resolved: "node_1".into(),
+            chain: vec!["node_1".into()],
+            delay_ms: 120,
+            selectable: false,
+            all: vec!["node_1".into(), "node_2".into()],
+            delays: Some([("node_1".into(), 120), ("node_2".into(), 0)].into()),
+        },
+    ]);
+
+    let mut rt = Runtime::new(state, view, (1200.0, 760.0), Env::new(false, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    assert_keyed(&rt);
+
+    // Item 3: Header subtitle shows ONLY direct selection ("自动优选"), zero "→" arrows!
+    let chain_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("pg-chain-主选择"))
+        .expect("pg-chain-主选择");
+    assert_eq!(chain_el.text.as_deref(), Some("自动优选"));
+    assert!(!chain_el.text.unwrap_or_default().contains('→'));
+
+    // Item 2: Header trigger covers full 58px height and left padding — top-edge & bottom-edge clicks work on 1st click!
+    let hdr_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("pg-hdr-自动优选"))
+        .expect("pg-hdr-自动优选")
+        .rect;
+    assert!(
+        hdr_rect[3] >= HEADER_H - 1.0,
+        "header trigger height must fill HEADER_H ({HEADER_H}), got {}",
+        hdr_rect[3]
+    );
+    // Click near top-left edge (x + 6, y + 4) — previously dead zone!
+    rt.pointer_down(hdr_rect[0] + 6.0, hdr_rect[1] + 4.0);
+    rt.pointer_up(hdr_rect[0] + 6.0, hdr_rect[1] + 4.0);
+    rt.frame(0.05);
+    assert!(rt.find("pg-cand-自动优选-node_1").is_some());
+    // Click near bottom edge (x + 6, y + height - 4) to collapse on 1st click!
+    rt.pointer_down(hdr_rect[0] + 6.0, hdr_rect[1] + hdr_rect[3] - 4.0);
+    rt.pointer_up(hdr_rect[0] + 6.0, hdr_rect[1] + hdr_rect[3] - 4.0);
+    rt.frame(0.05);
+    assert!(rt.find("pg-cand-自动优选-node_1").is_none());
+
+    // Item 5a: Single-node latency button on policy candidate card triggers TestNode
+    click(&mut rt, "pg-ping-主选择-1");
+    assert!(matches!(rx.try_recv(), Ok(AppCommand::TestNode(1))));
+    // Timeout latency uses muted text_faint (NOT bright red)
+    let theme = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+    let (_, timeout_color) = candidate_latency_display(&theme, 0, false, "超时", true);
+    assert_eq!(timeout_color, theme.tokens.text_faint);
+}
+
+#[test]
+fn policy_and_node_modals_render_visible_checkbox_labels_and_group_picker() {
+    use crate::app_state::NodeEditorDraft;
+    use hacbox_core_client::RoutingRule;
+
+    let (mut state, _rx) = fixture(2, 1);
+    state.page = crate::app_state::NavPage::PolicyGroups;
+    state.groups[0].name = "Own".into();
+    state.groups.push(ProxyGroup {
+        id: 2,
+        name: "Backup".into(),
+        ..Default::default()
+    });
+    state.profiles[0].name = "[新加坡] VLESS".into();
+    state.rules = vec![
+        RoutingRule {
+            id: 10,
+            name: "国内直连".into(),
+            rule_sets: "geosite-cn".into(),
+            outbound: "direct".into(),
+            ..Default::default()
+        },
+        RoutingRule {
+            id: 11,
+            name: "AI 规则".into(),
+            domains: "openai.com".into(),
+            outbound: "pg:AI 服务".into(),
+            ..Default::default()
+        },
+    ];
+    let mut draft = PolicyGroupDraft::from_policy_group(&state.policy_groups[0], &state.rules);
+    draft.sub_view = 2; // Bind Routing Rules
+    state.open_policy_group_editor(draft);
+
+    let mut rt = Runtime::new(
+        state,
+        crate::view_shell,
+        (1200.0, 760.0),
+        Env::new(false, 1.0),
+    );
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+
+    // Item 4: Rule names, match previews, and localized outbound labels are visibly rendered!
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        texts.iter().any(|t| t == "国内直连"),
+        "missing rule name '国内直连' in {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "AI 规则"),
+        "missing rule name 'AI 规则' in {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "AI 服务"),
+        "expected clean outbound pill 'AI 服务', got {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t == "pg:AI 服务" || t == "direct"),
+        "raw outbound tokens leaked into UI: {texts:?}"
+    );
+    // Clicking the whole row toggles bound_rule_ids
+    click(&mut rt, "modal-pg-bind-rule-10");
+    if let crate::app_state::ActiveModal::PolicyGroupEditor(ref d) = rt.state.modal {
+        assert!(d.bound_rule_ids.contains(&10));
+    } else {
+        panic!("expected PolicyGroupEditor modal");
+    }
+
+    // Sub-view 1: Select/Pinned Nodes renders visible node names!
+    rt.update(|s, _| {
+        if let crate::app_state::ActiveModal::PolicyGroupEditor(ref mut d) = s.modal {
+            d.sub_view = 1;
+        }
+    });
+    rt.frame(0.05);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("[新加坡] VLESS"))
+    );
+    click(&mut rt, "modal-pg-pick-node-1");
+    if let crate::app_state::ActiveModal::PolicyGroupEditor(ref d) = rt.state.modal {
+        assert!(d.member_refs.contains(&"node:1".to_string()));
+    }
+
+    // Item 6: NodeEditor modal exposes Target Group selector
+    rt.update(|s, _| {
+        s.open_node_editor(NodeEditorDraft {
+            group_id: 1,
+            protocol: "VLESS".into(),
+            server_port: "443".into(),
+            ..Default::default()
+        });
+    });
+    rt.frame(0.05);
+    assert!(rt.find("modal-node-group-select").is_some());
+}

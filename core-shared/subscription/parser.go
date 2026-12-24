@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,17 +70,20 @@ type ParsedPolicyGroup struct {
 
 // ParsedRule represents a compact HacBox-compatible routing rule (contiguous Mihomo lines sharing an outbound merged).
 type ParsedRule struct {
-	Name           string `json:"name"`
-	Enabled        bool   `json:"enabled"`
-	Domains        string `json:"domains,omitempty"`
-	DomainSuffixes string `json:"domainSuffixes,omitempty"`
-	DomainKeywords string `json:"domainKeywords,omitempty"`
-	IpCidrs        string `json:"ipCidrs,omitempty"`
-	Ports          string `json:"ports,omitempty"`
-	Packages       string `json:"packages,omitempty"`
-	Network        string `json:"network,omitempty"`
-	RuleSets       string `json:"ruleSets,omitempty"`
-	Outbound       string `json:"outbound"` // raw target name, resolved to "direct"|"block"|"proxy"|"pg:<tag>"|"node:<id>"
+	Name               string `json:"name"`
+	Enabled            bool   `json:"enabled"`
+	Domains            string `json:"domains,omitempty"`
+	DomainSuffixes     string `json:"domainSuffixes,omitempty"`
+	DomainKeywords     string `json:"domainKeywords,omitempty"`
+	DomainRegexes      string `json:"domainRegexes,omitempty"`
+	IpCidrs            string `json:"ipCidrs,omitempty"`
+	Ports              string `json:"ports,omitempty"`
+	Packages           string `json:"packages,omitempty"`
+	ProcessPaths       string `json:"processPaths,omitempty"`
+	ProcessPathRegexes string `json:"processPathRegexes,omitempty"`
+	Network            string `json:"network,omitempty"`
+	RuleSets           string `json:"ruleSets,omitempty"`
+	Outbound           string `json:"outbound"` // raw target name, resolved to "direct"|"block"|"proxy"|"pg:<tag>"|"node:<id>"
 }
 
 // ParsedRuleAtom is a single parsed Mihomo comma-separated rule line (reused by core-shared/override).
@@ -1121,6 +1125,7 @@ func MapBuiltinRuleSetTag(kind, val string) string {
 	v := strings.ToLower(strings.TrimSpace(val))
 	switch strings.ToUpper(kind) {
 	case "GEOIP":
+		v = strings.TrimPrefix(v, "geoip-")
 		switch v {
 		case "cn":
 			return "geoip-cn"
@@ -1128,6 +1133,10 @@ func MapBuiltinRuleSetTag(kind, val string) string {
 			return "geosite-private"
 		}
 	case "GEOSITE":
+		if strings.HasPrefix(v, "geoip-") {
+			return MapBuiltinRuleSetTag("GEOIP", v)
+		}
+		v = strings.TrimPrefix(v, "geosite-")
 		switch v {
 		case "cn", "china":
 			return "geosite-cn"
@@ -1355,30 +1364,21 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 
 func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]ParsedRule, []string) {
 	type ruleAccum struct {
-		outbound       string
-		domains        []string
-		domainSuffixes []string
-		domainKeywords []string
-		ipCidrs        []string
-		ports          []string
-		packages       []string
-		ruleSets       []string
-		network        string
+		outbound           string
+		domains            []string
+		domainSuffixes     []string
+		domainKeywords     []string
+		domainRegexes      []string
+		ipCidrs            []string
+		ports              []string
+		packages           []string
+		processPaths       []string
+		processPathRegexes []string
+		ruleSets           []string
+		network            string
 	}
 	var accs []*ruleAccum
 	unsupported := make(map[string]int)
-
-	getOrAppend := func(outbound, network string) *ruleAccum {
-		if len(accs) > 0 {
-			last := accs[len(accs)-1]
-			if last.outbound == outbound && last.network == network {
-				return last
-			}
-		}
-		a := &ruleAccum{outbound: outbound, network: network}
-		accs = append(accs, a)
-		return a
-	}
 
 	// Rules with disjoint match types (e.g. domains vs ip_cidr) inside one sing-box rule act as AND!
 	// Therefore, each ruleAccum must stay single-dimension so OR semantics match Mihomo 1:1.
@@ -1398,7 +1398,6 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		accs = append(accs, a)
 		return a
 	}
-	_ = getOrAppend
 
 	for _, at := range atoms {
 		switch at.Kind {
@@ -1411,6 +1410,13 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		case "DOMAIN-KEYWORD":
 			a := getForDim(at.Outbound, "domain", "")
 			a.domainKeywords = append(a.domainKeywords, at.Value)
+		case "DOMAIN-REGEX":
+			if _, err := regexp.Compile(at.Value); err != nil {
+				warnings = append(warnings, fmt.Sprintf("skipped invalid DOMAIN-REGEX %q: %v", at.Value, err))
+				continue
+			}
+			a := getForDim(at.Outbound, "domain", "")
+			a.domainRegexes = append(a.domainRegexes, at.Value)
 		case "IP-CIDR", "IP-CIDR6":
 			a := getForDim(at.Outbound, "ip", "")
 			a.ipCidrs = append(a.ipCidrs, at.Value)
@@ -1420,6 +1426,28 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		case "PROCESS-NAME":
 			a := getForDim(at.Outbound, "proc", "")
 			a.packages = append(a.packages, at.Value)
+		case "PROCESS-PATH":
+			a := getForDim(at.Outbound, "proc_path", "")
+			a.processPaths = append(a.processPaths, at.Value)
+		case "PROCESS-PATH-REGEX":
+			if _, err := regexp.Compile(at.Value); err != nil {
+				warnings = append(warnings, fmt.Sprintf("skipped invalid PROCESS-PATH-REGEX %q: %v", at.Value, err))
+				continue
+			}
+			a := getForDim(at.Outbound, "proc_regex", "")
+			a.processPathRegexes = append(a.processPathRegexes, at.Value)
+		case "PROCESS-NAME-REGEX":
+			if _, err := regexp.Compile(at.Value); err != nil {
+				warnings = append(warnings, fmt.Sprintf("skipped invalid PROCESS-NAME-REGEX %q: %v", at.Value, err))
+				continue
+			}
+			inner := strings.TrimSuffix(strings.TrimPrefix(at.Value, "^"), "$")
+			rx := `(^|/)(?:` + inner + `)$`
+			if runtime.GOOS == "windows" {
+				rx = `(?i)(^|[\\/])(?:` + inner + `)$`
+			}
+			a := getForDim(at.Outbound, "proc_regex", "")
+			a.processPathRegexes = append(a.processPathRegexes, rx)
 		case "NETWORK":
 			netVal := strings.ToLower(at.Value)
 			if netVal == "tcp" || netVal == "udp" {
@@ -1460,21 +1488,32 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 			name = fmt.Sprintf("%s #%d", a.outbound, idx)
 		}
 		out = append(out, ParsedRule{
-			Name:           name,
-			Enabled:        true,
-			Domains:        strings.Join(uniqueStrings(a.domains), ","),
-			DomainSuffixes: strings.Join(uniqueStrings(a.domainSuffixes), ","),
-			DomainKeywords: strings.Join(uniqueStrings(a.domainKeywords), ","),
-			IpCidrs:        strings.Join(uniqueStrings(a.ipCidrs), ","),
-			Ports:          strings.Join(uniqueStrings(a.ports), ","),
-			Packages:       strings.Join(uniqueStrings(a.packages), ","),
-			Network:        a.network,
-			RuleSets:       strings.Join(uniqueStrings(a.ruleSets), ","),
-			Outbound:       a.outbound,
+			Name:               name,
+			Enabled:            true,
+			Domains:            strings.Join(uniqueStrings(a.domains), ","),
+			DomainSuffixes:     strings.Join(uniqueStrings(a.domainSuffixes), ","),
+			DomainKeywords:     strings.Join(uniqueStrings(a.domainKeywords), ","),
+			DomainRegexes:      strings.Join(uniqueStrings(a.domainRegexes), ","),
+			IpCidrs:            strings.Join(uniqueStrings(a.ipCidrs), ","),
+			Ports:              strings.Join(uniqueStrings(a.ports), ","),
+			Packages:           strings.Join(uniqueStrings(a.packages), ","),
+			ProcessPaths:       strings.Join(uniqueStrings(a.processPaths), ","),
+			ProcessPathRegexes: strings.Join(uniqueStrings(a.processPathRegexes), ","),
+			Network:            a.network,
+			RuleSets:           strings.Join(uniqueStrings(a.ruleSets), ","),
+			Outbound:           a.outbound,
 		})
 	}
 	if len(unsupported) > 0 {
-		warnings = append(warnings, fmt.Sprintf("skipped %d unmapped Mihomo rule types/sets without local .srs", len(unsupported)))
+		names := make([]string, 0, len(unsupported))
+		for k := range unsupported {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		if len(names) > 6 {
+			names = append(names[:6], fmt.Sprintf("+%d more", len(names)-6))
+		}
+		warnings = append(warnings, fmt.Sprintf("skipped %d unmapped Mihomo rule types/sets without local .srs (%s)", len(unsupported), strings.Join(names, ", ")))
 	}
 	return out, warnings
 }
@@ -1605,21 +1644,26 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 				if ob == "" {
 					continue
 				}
+				portVals := append(anyToStringSlice(rm["port"]), anyToStringSlice(rm["port_range"])...)
 				pr := ParsedRule{
-					Name:           fmt.Sprintf("%s #%d", ob, i+1),
-					Enabled:        true,
-					Domains:        strings.Join(anyToStringSlice(rm["domain"]), ","),
-					DomainSuffixes: strings.Join(anyToStringSlice(rm["domain_suffix"]), ","),
-					DomainKeywords: strings.Join(anyToStringSlice(rm["domain_keyword"]), ","),
-					IpCidrs:        strings.Join(anyToStringSlice(rm["ip_cidr"]), ","),
-					Ports:          strings.Join(anyToStringSlice(rm["port"]), ","),
-					Packages:       strings.Join(append(anyToStringSlice(rm["package_name"]), anyToStringSlice(rm["process_name"])...), ","),
-					Network:        strings.ToLower(strVal(rm["network"])),
-					RuleSets:       strings.Join(anyToStringSlice(rm["rule_set"]), ","),
-					Outbound:       ob,
+					Name:               fmt.Sprintf("%s #%d", ob, i+1),
+					Enabled:            true,
+					Domains:            strings.Join(anyToStringSlice(rm["domain"]), ","),
+					DomainSuffixes:     strings.Join(anyToStringSlice(rm["domain_suffix"]), ","),
+					DomainKeywords:     strings.Join(anyToStringSlice(rm["domain_keyword"]), ","),
+					DomainRegexes:      strings.Join(anyToStringSlice(rm["domain_regex"]), ","),
+					IpCidrs:            strings.Join(anyToStringSlice(rm["ip_cidr"]), ","),
+					Ports:              strings.Join(portVals, ","),
+					Packages:           strings.Join(append(anyToStringSlice(rm["package_name"]), anyToStringSlice(rm["process_name"])...), ","),
+					ProcessPaths:       strings.Join(anyToStringSlice(rm["process_path"]), ","),
+					ProcessPathRegexes: strings.Join(anyToStringSlice(rm["process_path_regex"]), ","),
+					Network:            strings.ToLower(strVal(rm["network"])),
+					RuleSets:           strings.Join(anyToStringSlice(rm["rule_set"]), ","),
+					Outbound:           ob,
 				}
-				if pr.Domains == "" && pr.DomainSuffixes == "" && pr.DomainKeywords == "" &&
-					pr.IpCidrs == "" && pr.Ports == "" && pr.Packages == "" && pr.RuleSets == "" && pr.Network == "" {
+				if pr.Domains == "" && pr.DomainSuffixes == "" && pr.DomainKeywords == "" && pr.DomainRegexes == "" &&
+					pr.IpCidrs == "" && pr.Ports == "" && pr.Packages == "" && pr.ProcessPaths == "" && pr.ProcessPathRegexes == "" &&
+					pr.RuleSets == "" && pr.Network == "" {
 					continue
 				}
 				bundle.Rules = append(bundle.Rules, pr)
@@ -1700,10 +1744,10 @@ func ParseClashProxy(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool
 	name := strings.TrimSpace(strVal(m["name"]))
 	server := strings.TrimSpace(strVal(m["server"]))
 	port := intVal(m["port"], 0)
-	if port <= 0 {
+	if port == 0 {
 		port = parseFirstPort(firstNonEmpty(strVal(m["ports"]), strVal(m["port-range"])))
 	}
-	if server == "" || port <= 0 {
+	if server == "" || port <= 0 || port > 65535 {
 		return ParsedProxy{}, false
 	}
 	// Resolve upstreams against the same nodes accepted by nodes-only imports.

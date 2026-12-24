@@ -327,6 +327,7 @@ class HacBoxRepository(
         val allProfiles = db.profileDao().getAll()
         if (allProfiles.isEmpty()) return
         val resolvedActiveGroupId = if (activeGroupId > 0L) activeGroupId else settings.current().selectedGroupId
+        val overrideJson = settings.current().overrideJson
         val profilesById = allProfiles.associateBy { it.id }
         val nodeRefRegex = Regex(""""node:(\d+)"""")
         val groupIdRegex = Regex("""-?\d+""")
@@ -340,6 +341,7 @@ class HacBoxRepository(
             } ?: return@forEach
 
             val eligibleIds = LinkedHashSet<Long>()
+            injectedNodeIds(overrideJson, entity.tag, entity.type).filterTo(eligibleIds) { it in profilesById }
             nodeRefRegex.findAll(entity.memberRefsJson).forEach { m ->
                 m.groupValues[1].toLongOrNull()?.takeIf { it > 0L && it in profilesById }?.let(eligibleIds::add)
             }
@@ -665,6 +667,8 @@ class HacBoxRepository(
                 }
             }
 
+            val stagedOverride = remapOverrideJson(settings.current().overrideJson, profileIdMap)
+            val liveIds = db.profileDao().getAll().mapTo(HashSet()) { it.id }
             fun remapPrevSelected(raw: String): String {
                 val t = raw.trim()
                 val oldId = when {
@@ -672,7 +676,7 @@ class HacBoxRepository(
                     t.startsWith("node_") -> t.removePrefix("node_").toLongOrNull()
                     else -> return t
                 } ?: return t
-                val newId = profileIdMap[oldId] ?: return ""
+                val newId = profileIdMap[oldId] ?: oldId.takeIf { it !in oldGroupIdSet && it in liveIds } ?: return ""
                 return "node:$newId"
             }
 
@@ -706,6 +710,9 @@ class HacBoxRepository(
                     !isRefresh -> pg.initialSelection(refList)
                     prevSel.isBlank() -> ""
                     explicitMatch -> prevSel
+                    prevSel.startsWith("node:") && prevSel.substring(5).toLongOrNull()?.let {
+                        it in liveIds && it in injectedNodeIds(stagedOverride, pg.tag, pg.type)
+                    } == true -> prevSel
                     pg.includeAllNodes && prevSel.startsWith("node:") -> {
                         val pid = prevSel.removePrefix("node:").toLongOrNull()
                         val matched = if (pid != null) updatedProfiles.firstOrNull { it.id == pid } else null
@@ -764,34 +771,29 @@ class HacBoxRepository(
             }
             insertedGroups = pgEntities.size
 
-            db.routingRuleDao().deleteImportedByOriginGroup(groupId)
-            val preservedUserRules = db.routingRuleDao().getByOriginGroup(groupId)
-            preservedUserRules.forEachIndexed { idx, existing ->
-                if (existing.orderIndex != idx) {
-                    db.routingRuleDao().update(existing.copy(orderIndex = idx))
-                }
-            }
-            val importedOffset = preservedUserRules.size
-            bundle.rules.forEachIndexed { idx, r ->
+            val previousRules = db.routingRuleDao().getByOriginGroup(groupId)
+            val incomingRules = bundle.rules.mapIndexed { idx, r ->
                 val target = normalizeImportedTargetRef(r.outbound, groupTags, nameToId)
-                db.routingRuleDao().insert(
-                    RoutingRuleEntity(
-                        name = r.name.ifBlank { "Rule ${idx + 1}" },
-                        enabled = r.enabled,
-                        orderIndex = importedOffset + idx,
-                        domains = r.domains,
-                        domainSuffixes = r.domainSuffixes,
-                        domainKeywords = r.domainKeywords,
-                        ipCidrs = r.ipCidrs,
-                        ports = r.ports,
-                        packages = r.packages,
-                        network = r.network,
-                        outbound = target,
-                        ruleSets = r.ruleSets,
-                        originGroupId = groupId,
-                        profileId = com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID,
-                    ),
+                RoutingRuleEntity(
+                    name = r.name.ifBlank { "Rule ${idx + 1}" },
+                    enabled = r.enabled,
+                    orderIndex = idx,
+                    domains = r.domains,
+                    domainSuffixes = r.domainSuffixes,
+                    domainKeywords = r.domainKeywords,
+                    ipCidrs = r.ipCidrs,
+                    ports = r.ports,
+                    packages = r.packages,
+                    network = r.network,
+                    outbound = target,
+                    ruleSets = r.ruleSets,
+                    originGroupId = groupId,
+                    profileId = com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID,
                 )
+            }
+            db.routingRuleDao().deleteImportedByOriginGroup(groupId)
+            mergeSubscriptionRules(previousRules, incomingRules).forEach { row ->
+                if (row.id > 0L) db.routingRuleDao().update(row) else db.routingRuleDao().insert(row)
             }
             insertedRules = bundle.rules.size
 
@@ -1471,8 +1473,10 @@ class HacBoxRepository(
         repairDanglingNodePolicySelections(fallbackProfile?.id ?: -1L, newGroupId)
     }
 
-    suspend fun updateLatency(profileId: Long, latencyMs: Int) =
-        db.profileDao().updateLatency(profileId, latencyMs)
+    suspend fun updateLatency(profile: ProxyProfileEntity, latencyMs: Int) =
+        db.profileDao().updateProbeLatency(
+            profile.id, profile.groupId, profile.protocol, profile.server, profile.serverPort, profile.configJson, latencyMs,
+        )
 
     suspend fun clearGroupLatencies(groupId: Long) =
         db.profileDao().clearLatencyByGroup(groupId)
@@ -2472,10 +2476,9 @@ class HacBoxRepository(
     // without publishing its node IDs until the database transaction succeeds.
     private suspend fun publishOverrideRemap(remap: Map<Long, Long>) {
         if (remap.isEmpty()) return
-        val current = settings.current().overrideJson
-        val next = remapOverrideJson(current, remap)
-        if (current != next) {
-            settings.update { if (it.overrideJson == current) it.copy(overrideJson = next) else it }
+        settings.update { current ->
+            val next = remapOverrideJson(current.overrideJson, remap)
+            if (next == current.overrideJson) current else current.copy(overrideJson = next)
         }
     }
 
@@ -3791,7 +3794,8 @@ class HacBoxRepository(
         internal fun remapOverrideJson(raw: String, remap: Map<Long, Long>): String {
             if (raw.isBlank() || remap.isEmpty()) return raw
             val root = runCatching { remapJson.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return raw
-            val groups = root["appendNodeGroups"] as? JsonArray ?: return raw
+            val patched = rewriteOverrideTargets(root) { id -> remap[id]?.takeIf { it != id }?.let { "node:$it" } }
+            val groups = root["appendNodeGroups"] as? JsonArray ?: return if (patched == root) raw else patched.toString()
             val updated = groups.map { item ->
                 val group = item as? JsonObject ?: return@map item
                 val refs = group["memberRefs"] as? JsonArray ?: return@map item
@@ -3809,8 +3813,8 @@ class HacBoxRepository(
                 }
                 if (next == refs) group else JsonObject(group + ("memberRefs" to JsonArray(next)))
             }
-            if (updated == groups) return raw
-            return JsonObject(root + ("appendNodeGroups" to JsonArray(updated))).toString()
+            if (updated == groups) return if (patched == root) raw else patched.toString()
+            return JsonObject(patched + ("appendNodeGroups" to JsonArray(updated))).toString()
         }
 
         private val remapJson = Json {

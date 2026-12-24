@@ -42,6 +42,7 @@ func exportRule(rule ParsedRule, refs clashRefs) ([]string, error) {
 	add(&match, "DOMAIN", rule.Domains)
 	add(&match, "DOMAIN-SUFFIX", rule.DomainSuffixes)
 	add(&match, "DOMAIN-KEYWORD", rule.DomainKeywords)
+	add(&match, "DOMAIN-REGEX", rule.DomainRegexes)
 	add(&match, "IP-CIDR", rule.IpCidrs)
 	add(&match, "RULE-SET", rule.RuleSets)
 	add(&ports, "DST-PORT", rule.Ports)
@@ -132,6 +133,8 @@ func parseCombinedRule(line string) (ParsedRule, bool) {
 				dst = &rule.DomainSuffixes
 			case "DOMAIN-KEYWORD":
 				dst = &rule.DomainKeywords
+			case "DOMAIN-REGEX":
+				dst = &rule.DomainRegexes
 			case "IP-CIDR", "IP-CIDR6":
 				dst = &rule.IpCidrs
 			case "GEOIP", "GEOSITE":

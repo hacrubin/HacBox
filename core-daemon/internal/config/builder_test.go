@@ -348,7 +348,7 @@ func TestSplitHorizonDirectDNSAndRuleOrderValidation(t *testing.T) {
 	saved, err := st.SaveRule(model.RoutingRule{
 		Name:           "Intranet Direct",
 		Enabled:        true,
-		DomainSuffixes: "bbs.example.org, campus.example.edu.cn",
+		DomainSuffixes: "bbs.example.org, internal.example.test",
 		Outbound:       "direct",
 	})
 	if err != nil {

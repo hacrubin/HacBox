@@ -230,6 +230,7 @@ func ExtractManualDirectBypassDomains(rules []model.RoutingRule) []string {
 		}
 		if r.OriginGroupId != 0 ||
 			strings.TrimSpace(r.RuleSets) != "" ||
+			strings.TrimSpace(r.DomainRegexes) != "" ||
 			strings.TrimSpace(r.Ports) != "" ||
 			strings.TrimSpace(r.Network) != "" ||
 			strings.TrimSpace(r.IpCidrs) != "" ||

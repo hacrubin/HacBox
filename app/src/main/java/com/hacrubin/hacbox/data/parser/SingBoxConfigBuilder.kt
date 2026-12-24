@@ -66,6 +66,7 @@ object SingBoxConfigBuilder {
         ruleSetPaths: Map<String, String> = emptyMap(),
         underlyingIpv6Available: Boolean = true,
         defaultFinalOutbound: String = "proxy",
+        overrideRuleSets: List<String> = emptyList(),
     ): String {
         val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
         if (!isDirectOnly && config.protocol == ProxyProtocol.CUSTOM && config.rawSingBoxJson.isNotBlank()) {
@@ -91,6 +92,9 @@ object SingBoxConfigBuilder {
         val blockQuicEnabled = rules.any(::isGlobalQuicBlockRule)
         val normalizedRuleSetPaths = ruleSetPaths.entries.associate { (k, v) -> k.trim().lowercase() to v }
         val activeRuleSetTags = linkedSetOf<String>()
+        if (settings.policyGroupsEnabled && settings.outboundMode == OutboundMode.RULE) {
+            overrideRuleSets.filterTo(activeRuleSetTags) { it in normalizedRuleSetPaths }
+        }
         enabledRules.forEach { r ->
             splitTokens(r.ruleSets).forEach { rawTag ->
                 val tag = rawTag.trim().lowercase()
@@ -1746,6 +1750,7 @@ object SingBoxConfigBuilder {
         ruleSetPaths: Map<String, String> = emptyMap(),
         underlyingIpv6Available: Boolean = true,
         defaultFinalOutbound: String = "proxy",
+        overrideRuleSets: List<String> = emptyList(),
     ): String {
         val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
         if (settings.tailscale.enabled) {
@@ -1763,6 +1768,9 @@ object SingBoxConfigBuilder {
         val blockQuicEnabled = rules.any(::isGlobalQuicBlockRule)
         val normalizedRuleSetPaths = ruleSetPaths.entries.associate { (k, v) -> k.trim().lowercase() to v }
         val activeRuleSetTags = linkedSetOf<String>()
+        if (settings.policyGroupsEnabled && settings.outboundMode == OutboundMode.RULE) {
+            overrideRuleSets.filterTo(activeRuleSetTags) { it in normalizedRuleSetPaths }
+        }
         enabledRules.forEach { r ->
             splitTokens(r.ruleSets).forEach { rawTag ->
                 val tag = rawTag.trim().lowercase()

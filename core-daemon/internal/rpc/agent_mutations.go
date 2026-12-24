@@ -158,8 +158,8 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 			}
 			r.IpCidrs = v
 		case "port":
-			port, err := strconv.Atoi(v)
-			if err != nil || port <= 0 || port > 65535 {
+			ports, portRanges := config.ParseRulePorts(v)
+			if len(ports)+len(portRanges) != len(config.SplitTokens(v)) || (len(ports) == 0 && len(portRanges) == 0) {
 				return agent.ErrConfig
 			}
 			r.Ports = v

@@ -933,6 +933,7 @@ func buildDnsObjectWithTailscaleTags(
 				d := SplitTokens(r.Domains)
 				s := SplitTokens(r.DomainSuffixes)
 				k := SplitTokens(r.DomainKeywords)
+				rx := SplitTokens(r.DomainRegexes)
 
 				if isBlock {
 					if !hasPortOrNet {
@@ -943,7 +944,7 @@ func buildDnsObjectWithTailscaleTags(
 								"rcode":    "NOERROR",
 							})
 						}
-						if len(d) > 0 || len(s) > 0 || len(k) > 0 {
+						if len(d) > 0 || len(s) > 0 || len(k) > 0 || len(rx) > 0 {
 							item := map[string]any{
 								"action": "predefined",
 								"rcode":  "NOERROR",
@@ -956,6 +957,9 @@ func buildDnsObjectWithTailscaleTags(
 							}
 							if len(k) > 0 {
 								item["domain_keyword"] = k
+							}
+							if len(rx) > 0 {
+								item["domain_regex"] = rx
 							}
 							dnsRules = append(dnsRules, item)
 						}
@@ -998,15 +1002,19 @@ func buildDnsObjectWithTailscaleTags(
 					}
 				}
 
-				if len(d) > 0 || len(s) > 0 || len(k) > 0 {
+				if len(d) > 0 || len(s) > 0 || len(k) > 0 || len(rx) > 0 {
 					if !isDirect && suppressHttpsSvcb {
-						addHttpsSvcbSuppression(nil, d, s, k)
-					} else if isDirect && !directIPv6 {
-						qTypes := []string{"HTTPS", "SVCB"}
-						if tunIPv6 {
-							qTypes = []string{"AAAA", "HTTPS", "SVCB"}
+						if len(d) > 0 || len(s) > 0 || len(k) > 0 {
+							addHttpsSvcbSuppression(nil, d, s, k)
 						}
-						addClientQuerySuppression(qTypes, nil, d, s, k)
+					} else if isDirect && !directIPv6 {
+						if len(d) > 0 || len(s) > 0 || len(k) > 0 {
+							qTypes := []string{"HTTPS", "SVCB"}
+							if tunIPv6 {
+								qTypes = []string{"AAAA", "HTTPS", "SVCB"}
+							}
+							addClientQuerySuppression(qTypes, nil, d, s, k)
+						}
 					}
 					matchers := map[string]any{}
 					if len(d) > 0 {
@@ -1017,6 +1025,9 @@ func buildDnsObjectWithTailscaleTags(
 					}
 					if len(k) > 0 {
 						matchers["domain_keyword"] = k
+					}
+					if len(rx) > 0 {
+						matchers["domain_regex"] = rx
 					}
 					if isDirect {
 						appendDirectDnsRules(matchers, isUserManualDirect)
@@ -1280,6 +1291,7 @@ func buildRouteRulesWithDirectResolve(
 	domains := SplitTokens(r.Domains)
 	suffixes := SplitTokens(r.DomainSuffixes)
 	keywords := SplitTokens(r.DomainKeywords)
+	domainRegexes := SplitTokens(r.DomainRegexes)
 	cidrs := SplitTokens(r.IpCidrs)
 	requestedRuleSets := SplitTokens(r.RuleSets)
 	var ruleSets []string
@@ -1293,21 +1305,16 @@ func buildRouteRulesWithDirectResolve(
 			}
 		}
 	}
-	var ports []int
-	for _, p := range SplitTokens(r.Ports) {
-		if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= 65535 {
-			ports = append(ports, n)
-		}
-	}
+	ports, portRanges := ParseRulePorts(r.Ports)
 	procNames := SplitTokens(r.ProcessNames)
 	procPaths := SplitTokens(r.ProcessPaths)
 	procRegexes := SplitTokens(r.ProcessPathRegexes)
 	netType := strings.ToLower(strings.TrimSpace(r.Network))
 
-	hasManualDomains := len(domains) > 0 || len(suffixes) > 0 || len(keywords) > 0
+	hasManualDomains := len(domains) > 0 || len(suffixes) > 0 || len(keywords) > 0 || len(domainRegexes) > 0
 	hasManual := hasManualDomains || len(cidrs) > 0
 	hasRS := len(ruleSets) > 0
-	hasFilters := len(ports) > 0 || len(procNames) > 0 || len(procPaths) > 0 || len(procRegexes) > 0 || netType == "tcp" || netType == "udp"
+	hasFilters := len(ports) > 0 || len(portRanges) > 0 || len(procNames) > 0 || len(procPaths) > 0 || len(procRegexes) > 0 || netType == "tcp" || netType == "udp"
 	if !hasManual && !hasRS && !hasFilters {
 		return nil
 	}
@@ -1317,14 +1324,45 @@ func buildRouteRulesWithDirectResolve(
 		if len(ports) > 0 {
 			obj["port"] = ports
 		}
-		if len(procNames) > 0 {
-			obj["process_name"] = procNames
+		if len(portRanges) > 0 {
+			obj["port_range"] = portRanges
 		}
-		if len(procPaths) > 0 {
-			obj["process_path"] = procPaths
-		}
-		if len(procRegexes) > 0 {
-			obj["process_path_regex"] = procRegexes
+		if runtime.GOOS == "windows" {
+			// sing-box process_name and process_path matching are case-sensitive on Windows.
+			// Compile process_name and process_path into case-insensitive process_path_regex
+			// entries so GUI routing rules match reliably regardless of NTFS or user casing.
+			if len(procNames) > 0 || len(procPaths) > 0 || len(procRegexes) > 0 {
+				var mergedRx []string
+				seenRx := make(map[string]bool, len(procNames)+len(procPaths)+len(procRegexes))
+				addRx := func(pat string) {
+					if pat != "" && !seenRx[pat] {
+						seenRx[pat] = true
+						mergedRx = append(mergedRx, pat)
+					}
+				}
+				for _, name := range procNames {
+					addRx(`(?i)(^|[\\/])` + regexp.QuoteMeta(name) + `$`)
+				}
+				for _, p := range procPaths {
+					addRx(`(?i)^` + regexp.QuoteMeta(p) + `$`)
+				}
+				for _, rx := range procRegexes {
+					addRx(rx)
+				}
+				if len(mergedRx) > 0 {
+					obj["process_path_regex"] = mergedRx
+				}
+			}
+		} else {
+			if len(procNames) > 0 {
+				obj["process_name"] = procNames
+			}
+			if len(procPaths) > 0 {
+				obj["process_path"] = procPaths
+			}
+			if len(procRegexes) > 0 {
+				obj["process_path_regex"] = procRegexes
+			}
 		}
 		if netType == "tcp" || netType == "udp" {
 			obj["network"] = netType
@@ -1375,6 +1413,9 @@ func buildRouteRulesWithDirectResolve(
 			if len(keywords) > 0 {
 				resObj["domain_keyword"] = keywords
 			}
+			if len(domainRegexes) > 0 {
+				resObj["domain_regex"] = domainRegexes
+			}
 			applyResolve(resObj)
 			out = append(out, resObj)
 		}
@@ -1387,6 +1428,9 @@ func buildRouteRulesWithDirectResolve(
 		}
 		if len(keywords) > 0 {
 			obj["domain_keyword"] = keywords
+		}
+		if len(domainRegexes) > 0 {
+			obj["domain_regex"] = domainRegexes
 		}
 		if len(cidrs) > 0 {
 			obj["ip_cidr"] = cidrs
@@ -1437,12 +1481,40 @@ func isGlobalQuicBlockRule(r model.RoutingRule) bool {
 		len(SplitTokens(r.Domains)) == 0 &&
 		len(SplitTokens(r.DomainSuffixes)) == 0 &&
 		len(SplitTokens(r.DomainKeywords)) == 0 &&
+		len(SplitTokens(r.DomainRegexes)) == 0 &&
 		len(SplitTokens(r.IpCidrs)) == 0 &&
 		len(SplitTokens(r.RuleSets)) == 0 &&
 		len(SplitTokens(r.Packages)) == 0 &&
 		len(SplitTokens(r.ProcessNames)) == 0 &&
 		len(SplitTokens(r.ProcessPaths)) == 0 &&
 		len(SplitTokens(r.ProcessPathRegexes)) == 0
+}
+
+// ParseRulePorts splits a rule's Ports string into single TCP/UDP ports (1..65535)
+// and canonical sing-box port ranges ("start:end", accepting both "-" and ":").
+func ParseRulePorts(raw string) (ports []int, portRanges []string) {
+	for _, tok := range SplitTokens(raw) {
+		if n, err := strconv.Atoi(tok); err == nil && n > 0 && n <= 65535 {
+			ports = append(ports, n)
+			continue
+		}
+		sep := "-"
+		if strings.Contains(tok, ":") && !strings.Contains(tok, "-") {
+			sep = ":"
+		}
+		if loStr, hiStr, ok := strings.Cut(tok, sep); ok {
+			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
+			if err1 == nil && err2 == nil && lo > 0 && hi <= 65535 && lo <= hi {
+				if lo == hi {
+					ports = append(ports, lo)
+				} else {
+					portRanges = append(portRanges, fmt.Sprintf("%d:%d", lo, hi))
+				}
+			}
+		}
+	}
+	return ports, portRanges
 }
 
 // isAndroidOnlyPackageRule reports whether a synced rule constrains Android packages without
@@ -1455,18 +1527,36 @@ func isAndroidOnlyPackageRule(r model.RoutingRule) bool {
 		len(SplitTokens(r.ProcessPathRegexes)) == 0
 }
 
-func parsedPortSet(raw string) map[int]struct{} {
-	tokens := SplitTokens(raw)
-	if len(tokens) == 0 {
+func parsedPortIntervals(raw string) [][2]int {
+	ports, ranges := ParseRulePorts(raw)
+	if len(ports) == 0 && len(ranges) == 0 {
 		return nil
 	}
-	out := make(map[int]struct{}, len(tokens))
-	for _, p := range tokens {
-		if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= 65535 {
-			out[n] = struct{}{}
+	out := make([][2]int, 0, len(ports)+len(ranges))
+	for _, p := range ports {
+		out = append(out, [2]int{p, p})
+	}
+	for _, rng := range ranges {
+		if loStr, hiStr, ok := strings.Cut(rng, ":"); ok {
+			lo, err1 := strconv.Atoi(loStr)
+			hi, err2 := strconv.Atoi(hiStr)
+			if err1 == nil && err2 == nil {
+				out = append(out, [2]int{lo, hi})
+			}
 		}
 	}
 	return out
+}
+
+func portIntervalsOverlap(a, b [][2]int) bool {
+	for _, ia := range a {
+		for _, ib := range b {
+			if ia[0] <= ib[1] && ib[0] <= ia[1] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func tokenSetLower(raw string) map[string]struct{} {
@@ -1499,9 +1589,9 @@ func rulesCanOverlap(a, b model.RoutingRule) bool {
 	if (netA == "tcp" || netA == "udp") && (netB == "tcp" || netB == "udp") && netA != netB {
 		return false
 	}
-	portsA := parsedPortSet(a.Ports)
-	portsB := parsedPortSet(b.Ports)
-	if len(portsA) > 0 && len(portsB) > 0 && !setsIntersect(portsA, portsB) {
+	portsA := parsedPortIntervals(a.Ports)
+	portsB := parsedPortIntervals(b.Ports)
+	if len(portsA) > 0 && len(portsB) > 0 && !portIntervalsOverlap(portsA, portsB) {
 		return false
 	}
 	if len(SplitTokens(a.ProcessPaths)) == 0 && len(SplitTokens(a.ProcessPathRegexes)) == 0 &&

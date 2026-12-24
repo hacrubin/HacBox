@@ -26,6 +26,14 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { throw "generate-icons.mjs failed" }
     }
 
+    $resolvedAppVersion = if ($AppVersion) { $AppVersion.Trim().TrimStart('v', 'V') } else { "" }
+    if (-not $resolvedAppVersion) {
+        $cargoToml = Get-Content -Raw (Join-Path $DesktopDir "Cargo.toml")
+        if ($cargoToml -match '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $resolvedAppVersion = $Matches[1]
+        }
+    }
+
     $CoreOutDir = Join-Path $DesktopDir "resources\bin"
     $CoreExe = Join-Path $CoreOutDir "hacbox-core.exe"
     New-Item -ItemType Directory -Path $CoreOutDir -Force | Out-Null
@@ -46,10 +54,14 @@ if (-not $SkipBuild) {
         $prevCgo = $env:CGO_ENABLED
         $prevGoOs = $env:GOOS
         $prevGoArch = $env:GOARCH
+        $prevCoreAppVersion = $env:HACBOX_APP_VERSION
         try {
             $env:HACBOX_TARGET_OS = "windows"
             $env:HACBOX_TARGET_ARCH = "amd64"
             $env:CGO_ENABLED = "0"
+            if ($resolvedAppVersion) {
+                $env:HACBOX_APP_VERSION = $resolvedAppVersion
+            }
             Remove-Item Env:GOOS -ErrorAction SilentlyContinue
             Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
 
@@ -62,15 +74,12 @@ if (-not $SkipBuild) {
             $env:CGO_ENABLED = $prevCgo
             $env:GOOS = $prevGoOs
             $env:GOARCH = $prevGoArch
+            if ($null -eq $prevCoreAppVersion) {
+                Remove-Item Env:HACBOX_APP_VERSION -ErrorAction SilentlyContinue
+            } else {
+                $env:HACBOX_APP_VERSION = $prevCoreAppVersion
+            }
             Pop-Location
-        }
-    }
-
-    $resolvedAppVersion = if ($AppVersion) { $AppVersion.Trim().TrimStart('v', 'V') } else { "" }
-    if (-not $resolvedAppVersion) {
-        $cargoToml = Get-Content -Raw (Join-Path $DesktopDir "Cargo.toml")
-        if ($cargoToml -match '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
-            $resolvedAppVersion = $Matches[1]
         }
     }
 

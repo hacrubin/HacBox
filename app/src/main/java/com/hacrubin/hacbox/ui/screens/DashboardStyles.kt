@@ -224,7 +224,7 @@ internal fun LandmarkDashboardBody(
     }
     val protocolShort = when {
         isDirectMode -> strings.modeDirect
-        settings.policyGroupsEnabled && activePolicyGroup != null -> activePolicyGroup.resolvedName
+        settings.policyGroupsEnabled && activePolicyGroup != null -> activePolicyGroup.resolvedProtocol
         selectedProfile?.protocolEnum == ProxyProtocol.CHAIN -> "CHAIN"
         selectedProfile != null -> selectedProfile.protocolEnum.shortTag
         else -> "--"
@@ -479,7 +479,7 @@ internal fun LandmarkDashboardBody(
                             LandmarkStatColumn(
                                 label = strings.dashboardProtocolLabel,
                                 value = protocolShort,
-                                mono = !settings.policyGroupsEnabled,
+                                mono = true,
                                 modifier = Modifier.weight(0.85f),
                             )
                         }

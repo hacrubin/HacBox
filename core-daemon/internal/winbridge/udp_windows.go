@@ -140,7 +140,7 @@ func (sess *udpSession) drainWriteQueue(s *bridgeSession) {
 
 // dispatchUDP enqueues a UDP datagram without blocking packetLoop, preserving per-flow
 // arrival order while spawning at most one goroutine per new flow or idle drainer.
-func (s *bridgeSession) dispatchUDP(key udpKey, ifIdx, subIdx uint32, payload []byte) {
+func (s *bridgeSession) dispatchUDP(key udpKey, ifIdx, subIdx uint32, execPath string, payload []byte) {
 	s.udpMu.Lock()
 	if s.shuttingDown.Load() || s.ctx.Err() != nil {
 		s.udpMu.Unlock()
@@ -177,11 +177,19 @@ func (s *bridgeSession) dispatchUDP(key udpKey, ifIdx, subIdx uint32, payload []
 	s.udpInflight[key] = pending
 	s.udpMu.Unlock()
 
-	s.relayWG.Go(func() { s.createAndDrainUDP(ctx, key, pending, ifIdx, subIdx) })
+	s.relayWG.Go(func() { s.createAndDrainUDP(ctx, key, pending, ifIdx, subIdx, execPath) })
 }
 
-func (s *bridgeSession) createAndDrainUDP(ctx context.Context, key udpKey, pending *udpPendingCreate, ifIdx, subIdx uint32) {
-	conn, err := s.cfg.ProxyDialer.ListenPacket(ctx, M.SocksaddrFromNetIP(key.dst))
+func (s *bridgeSession) createAndDrainUDP(ctx context.Context, key udpKey, pending *udpPendingCreate, ifIdx, subIdx uint32, execPath string) {
+	var (
+		conn net.PacketConn
+		err  error
+	)
+	if s.cfg.RouteUDP != nil {
+		conn, err = s.cfg.RouteUDP(ctx, key.src, key.dst, key.pid, execPath)
+	} else {
+		conn, err = s.cfg.ProxyDialer.ListenPacket(ctx, M.SocksaddrFromNetIP(key.dst))
+	}
 
 	s.udpMu.Lock()
 	current := s.udpInflight[key] == pending

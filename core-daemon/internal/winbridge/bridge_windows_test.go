@@ -1076,7 +1076,7 @@ func TestBridgeUDPStartBurstSingleflight(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			key := udpKey{src: netip.AddrPortFrom(srcIP, 55555), dst: netip.AddrPortFrom(dstIP, 53)}
-			sess.dispatchUDP(key, 9, 0, payload)
+			sess.dispatchUDP(key, 9, 0, "", payload)
 		}()
 	}
 
@@ -1240,7 +1240,7 @@ func TestBridgeUDPFlushPreservesFIFOOrder(t *testing.T) {
 
 	send := func(payload string) {
 		key := udpKey{src: netip.MustParseAddrPort("192.0.2.1:54555"), dst: netip.MustParseAddrPort("198.51.100.1:53")}
-		sess.dispatchUDP(key, 1, 0, []byte(payload))
+		sess.dispatchUDP(key, 1, 0, "", []byte(payload))
 	}
 
 	firstDone := make(chan struct{})
@@ -1378,4 +1378,138 @@ func TestBridgeUDPReadExitCancelsChildContext(t *testing.T) {
 	if stillPresent {
 		t.Fatal("udpReadLoop exit did not remove session from udpSesses")
 	}
+}
+
+func TestHandleTCPConnPassesProcessAndSNIToRouteTCP(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	type captured struct {
+		dst      netip.AddrPort
+		host     string
+		peeked   []byte
+		pid      uint32
+		execPath string
+	}
+	gotCh := make(chan captured, 1)
+
+	sess := &bridgeSession{
+		bridge: New(),
+		gen:    1,
+		cfg: Config{
+			RouteTCP: func(ctx context.Context, conn net.Conn, src, dst netip.AddrPort, host string, peeked []byte, pid uint32, execPath string) error {
+				gotCh <- captured{
+					dst:      dst,
+					host:     host,
+					peeked:   append([]byte(nil), peeked...),
+					pid:      pid,
+					execPath: execPath,
+				}
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"))
+				return nil
+			},
+		},
+		ctx:    context.Background(),
+		tcpNat: make(map[natKey]*tcpNatEntry),
+	}
+
+	const wantPID uint32 = 4242
+	const wantPath = `C:\Program Files\CustomApp\AppAlpha.EXE`
+
+	go func() {
+		srvConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		ra := srvConn.RemoteAddr().(*net.TCPAddr)
+		rip := ra.AddrPort().Addr().Unmap()
+		local := srvConn.LocalAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+		key := natKey{localIP: local, remoteIP: rip, clientPort: uint16(ra.Port)}
+		ne := &tcpNatEntry{origDstPort: 80, pid: wantPID, execPath: wantPath}
+		ne.lastSeen.Store(time.Now().Unix())
+		sess.natMu.Lock()
+		sess.tcpNat[key] = ne
+		sess.natMu.Unlock()
+		sess.handleTCPConn(srvConn)
+	}()
+
+	c, err := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	req := "GET / HTTP/1.1\r\nHost: api.openai.com\r\n\r\n"
+	if _, err := c.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-gotCh:
+		if got.pid != wantPID || got.execPath != wantPath {
+			t.Fatalf("RouteTCP got pid=%d path=%q, want pid=%d path=%q", got.pid, got.execPath, wantPID, wantPath)
+		}
+		if got.host != "api.openai.com" {
+			t.Fatalf("RouteTCP host = %q, want api.openai.com", got.host)
+		}
+		if got.dst.Port() != 80 {
+			t.Fatalf("RouteTCP dst port = %d, want 80", got.dst.Port())
+		}
+		if string(got.peeked) != req {
+			t.Fatalf("RouteTCP peeked = %q, want %q", string(got.peeked), req)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RouteTCP callback")
+	}
+}
+
+func TestDispatchUDPPassesProcessPathToRouteUDP(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gotCh := make(chan struct {
+		pid  uint32
+		path string
+	}, 1)
+	pc := &fakePacketConn{closed: make(chan struct{})}
+
+	sess := &bridgeSession{
+		bridge: New(),
+		gen:    1,
+		cfg: Config{
+			RouteUDP: func(ctx context.Context, src, dst netip.AddrPort, pid uint32, execPath string) (net.PacketConn, error) {
+				gotCh <- struct {
+					pid  uint32
+					path string
+				}{pid: pid, path: execPath}
+				return pc, nil
+			},
+		},
+		ctx:         ctx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		udpSesses:   make(map[udpKey]*udpSession),
+		udpInflight: make(map[udpKey]*udpPendingCreate),
+	}
+
+	const wantPath = `C:\Games\Launcher\AppBeta.EXE`
+	key := udpKey{
+		src: netip.MustParseAddrPort("192.0.2.1:54559"),
+		dst: netip.MustParseAddrPort("198.51.100.1:5353"),
+		pid: 7788,
+	}
+	sess.dispatchUDP(key, 1, 0, wantPath, []byte("ping"))
+
+	select {
+	case got := <-gotCh:
+		if got.pid != 7788 || got.path != wantPath {
+			t.Fatalf("RouteUDP got pid=%d path=%q, want pid=7788 path=%q", got.pid, got.path, wantPath)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RouteUDP callback")
+	}
+	_ = pc.Close()
+	sess.relayWG.Wait()
 }

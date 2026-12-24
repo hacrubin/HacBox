@@ -18,18 +18,20 @@ use hacbox_core_client::{
 #[cfg(test)]
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
-    AlertTone, HacGlyph, HacTheme, PrismButtonSize, PrismButtonVariant, ProxyHealthBadge,
-    ResolvedLocale, SegmentOption, StatusTone, ThroughputChartSpec, UiStrings, country_flag_svg,
-    format_bytes, format_duration_ms, format_latency_ms, format_speed, hac_icon, hairline_divider,
-    hairline_divider_inset, hero_connect_orb, hero_power_capsule,
+    AlertTone, HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
+    ProxyHealthBadge, ResolvedLocale, SegmentOption, StatusTone, ThroughputChartSpec, UiStrings,
+    country_flag_svg, format_bytes, format_duration_ms, format_latency_ms, format_speed, hac_icon,
+    hairline_divider, hairline_divider_inset, hero_connect_orb, hero_power_capsule,
     infer_country_code_from_node_name, inline_alert_banner, latency_colors, mask_ip,
-    panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_ring_spinner_paced,
-    prism_segmented_control, prism_switch, protocol_color_badge, protocol_short_tag, protocol_tag,
-    pulsing_status_dot, section_header_icon, throughput_line_chart_static, tiny_tag_pill,
+    panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_popover_menu,
+    prism_ring_spinner_paced, prism_segmented_control, prism_switch, protocol_color_badge,
+    protocol_short_tag, protocol_tag, pulsing_status_dot, section_header_icon,
+    throughput_line_chart_static, tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
 use super::micro_icon_button;
+use super::policy_groups::display_group_name;
 use crate::app_state::{DashboardStyle, HacAppState, NavPage};
 use crate::commands::AppCommand;
 
@@ -102,9 +104,16 @@ fn resolved_country_code(state: &HacAppState) -> String {
         if state.settings.policy_groups_enabled.unwrap_or(false)
             && let Some(group) = active_group
             && !group.resolved.trim().is_empty()
-            && let Some(inferred) = infer_country_code_from_node_name(&group.resolved)
         {
-            return inferred.to_string();
+            if let Some(pid) = parse_policy_node_id(&group.resolved)
+                && let Some(profile) = state.profiles.iter().find(|p| p.id == pid)
+                && let Some(inferred) = infer_country_code_from_node_name(&profile.name)
+            {
+                return inferred.to_string();
+            }
+            if let Some(inferred) = infer_country_code_from_node_name(&group.resolved) {
+                return inferred.to_string();
+            }
         }
         if let Some(profile) = state.active_profile()
             && let Some(inferred) = infer_country_code_from_node_name(&profile.name)
@@ -1834,6 +1843,7 @@ fn parse_policy_node_id(raw: &str) -> Option<i64> {
 struct DashboardActiveTarget<'a> {
     headline: String,
     secondary: String,
+    protocol_label: String,
     protocol_badge: Option<String>,
     host_sub: Option<String>,
     latency_ms: i64,
@@ -1845,6 +1855,125 @@ struct DashboardActiveTarget<'a> {
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
+fn dashboard_policy_group_choices(state: &HacAppState) -> Vec<String> {
+    if is_direct_mode(state) || !state.settings.policy_groups_enabled.unwrap_or(false) {
+        return Vec::new();
+    }
+    if state.is_running() && !state.runtime_groups.is_empty() {
+        return state.runtime_groups.iter().map(|g| g.tag.clone()).collect();
+    }
+    let active_sub = state.active_outbound_group_id();
+    let origin = state.policy_origin_for_group(active_sub).unwrap_or(0);
+    let mut groups: Vec<_> = state
+        .policy_groups
+        .iter()
+        .filter(|g| g.origin_group_id.unwrap_or(0) == origin && !g.hidden)
+        .collect();
+    groups.sort_by_key(|g| (g.order_index, g.id));
+    groups.into_iter().map(|g| g.tag.clone()).collect()
+}
+
+fn active_dashboard_node_btn_key(style: DashboardStyle) -> &'static str {
+    match style {
+        DashboardStyle::Landmark => "dash-landmark-node-btn",
+        DashboardStyle::Classic => "dash-switch-node",
+        DashboardStyle::Focus => "dash-focus-node-btn",
+        DashboardStyle::Compact => "dash-compact-node-btn",
+    }
+}
+
+fn on_dashboard_target_press(st: &mut HacAppState, anchor_key: &'static str) {
+    if dashboard_policy_group_choices(st).len() > 1 {
+        st.toggle_popover(anchor_key);
+    } else if st.settings.policy_groups_enabled.unwrap_or(false) {
+        st.navigate(NavPage::PolicyGroups);
+    } else {
+        st.navigate(NavPage::Proxies);
+    }
+}
+
+fn resolve_offline_policy_leaf(
+    state: &HacAppState,
+    origin: i64,
+    start_tag: &str,
+    s: &'static UiStrings,
+) -> (String, String, Option<String>, Option<i64>, i64) {
+    let mut visited = std::collections::HashSet::new();
+    let mut current_tag = start_tag.to_string();
+    for _ in 0..6 {
+        if !visited.insert(current_tag.clone()) {
+            break;
+        }
+        let Some(pg) = state
+            .policy_groups
+            .iter()
+            .find(|g| g.origin_group_id.unwrap_or(0) == origin && g.tag == current_tag)
+        else {
+            break;
+        };
+        let sel = pg.selected.trim();
+        let candidate = if !sel.is_empty() {
+            sel.to_string()
+        } else if let Some(first_ref) = pg.member_refs.first() {
+            first_ref.trim().to_string()
+        } else {
+            String::new()
+        };
+        if candidate.is_empty() {
+            if let Some(p) = state.active_profile() {
+                return (
+                    p.name.clone(),
+                    protocol_short_tag(&p.protocol),
+                    Some(p.protocol.clone()),
+                    Some(p.id),
+                    p.latency_ms,
+                );
+            }
+            return ("--".to_string(), "--".to_string(), None, None, -1);
+        }
+        if candidate.eq_ignore_ascii_case("DIRECT") {
+            return (
+                s.mode_direct.to_string(),
+                s.mode_direct.to_string(),
+                None,
+                None,
+                -1,
+            );
+        }
+        if candidate.eq_ignore_ascii_case("BLOCK") || candidate.eq_ignore_ascii_case("REJECT") {
+            return (
+                s.outbound_block.to_string(),
+                s.outbound_block.to_string(),
+                None,
+                None,
+                -1,
+            );
+        }
+        if let Some(pid) = parse_policy_node_id(&candidate)
+            && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
+        {
+            return (
+                p.name.clone(),
+                protocol_short_tag(&p.protocol),
+                Some(p.protocol.clone()),
+                Some(p.id),
+                p.latency_ms,
+            );
+        }
+        let next_group = candidate.strip_prefix("pg:").unwrap_or(&candidate).trim();
+        if state
+            .policy_groups
+            .iter()
+            .any(|g| g.origin_group_id.unwrap_or(0) == origin && g.tag == next_group)
+        {
+            current_tag = next_group.to_string();
+            continue;
+        }
+        return (next_group.to_string(), "--".to_string(), None, None, -1);
+    }
+    ("--".to_string(), "--".to_string(), None, None, -1)
+}
+
 fn resolve_dashboard_active_target<'a>(
     state: &'a HacAppState,
     s: &'static UiStrings,
@@ -1853,6 +1982,7 @@ fn resolve_dashboard_active_target<'a>(
         return DashboardActiveTarget {
             headline: s.mode_direct.to_string(),
             secondary: s.mode_direct.to_string(),
+            protocol_label: s.mode_direct.to_string(),
             protocol_badge: None,
             host_sub: None,
             latency_ms: -1,
@@ -1864,6 +1994,8 @@ fn resolve_dashboard_active_target<'a>(
             _marker: std::marker::PhantomData,
         };
     }
+
+    let strip_emojis = state.settings.strip_group_emojis.unwrap_or(true);
 
     if state.settings.policy_groups_enabled.unwrap_or(false) {
         let rt_group = if !state.is_running() {
@@ -1884,18 +2016,31 @@ fn resolve_dashboard_active_target<'a>(
             } else {
                 rg.selected.as_str()
             };
-            let (resolved_name, proto_badge, leaf_id, leaf_latency) =
+            let (resolved_name, protocol_label, proto_badge, leaf_id, leaf_latency) =
                 if raw_target.trim().eq_ignore_ascii_case("DIRECT") {
-                    (s.mode_direct.to_string(), None, None, -1)
+                    (
+                        s.mode_direct.to_string(),
+                        s.mode_direct.to_string(),
+                        None,
+                        None,
+                        -1,
+                    )
                 } else if raw_target.trim().eq_ignore_ascii_case("BLOCK")
                     || raw_target.trim().eq_ignore_ascii_case("REJECT")
                 {
-                    (s.outbound_block.to_string(), None, None, -1)
+                    (
+                        s.outbound_block.to_string(),
+                        s.outbound_block.to_string(),
+                        None,
+                        None,
+                        -1,
+                    )
                 } else if let Some(pid) = parse_policy_node_id(raw_target)
                     && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
                 {
                     (
                         p.name.clone(),
+                        protocol_short_tag(&p.protocol),
                         Some(p.protocol.clone()),
                         Some(p.id),
                         p.latency_ms,
@@ -1909,8 +2054,9 @@ fn resolve_dashboard_active_target<'a>(
                         if clean.is_empty() {
                             "--".to_string()
                         } else {
-                            clean.to_string()
+                            display_group_name(clean, strip_emojis)
                         },
+                        "--".to_string(),
                         None,
                         None,
                         -1,
@@ -1924,8 +2070,9 @@ fn resolve_dashboard_active_target<'a>(
             let testing = state.testing_groups.contains(&rg.tag)
                 || leaf_id.is_some_and(|id| state.testing_profile_ids.contains(&id));
             return DashboardActiveTarget {
-                headline: rg.tag.clone(),
+                headline: display_group_name(&rg.tag, strip_emojis),
                 secondary: resolved_name.clone(),
+                protocol_label,
                 protocol_badge: proto_badge,
                 host_sub: Some(resolved_name),
                 latency_ms,
@@ -1938,52 +2085,33 @@ fn resolve_dashboard_active_target<'a>(
             };
         }
 
-        // Offline Policy Group Mode: resolve primary configured group in active scope.
+        // Offline Policy Group Mode: prefer user-selected egress target group, else first in scope.
         let active_sub = state.active_outbound_group_id();
         let origin = state.policy_origin_for_group(active_sub).unwrap_or(0);
-        let cfg_group = state
-            .policy_groups
-            .iter()
-            .filter(|g| g.origin_group_id.unwrap_or(0) == origin && !g.hidden)
-            .min_by_key(|g| (g.order_index, g.id));
+        let target_tag = state.egress_target_group_tag.trim();
+        let cfg_group = (!target_tag.is_empty())
+            .then(|| {
+                state.policy_groups.iter().find(|g| {
+                    g.origin_group_id.unwrap_or(0) == origin && !g.hidden && g.tag == target_tag
+                })
+            })
+            .flatten()
+            .or_else(|| {
+                state
+                    .policy_groups
+                    .iter()
+                    .filter(|g| g.origin_group_id.unwrap_or(0) == origin && !g.hidden)
+                    .min_by_key(|g| (g.order_index, g.id))
+            });
         if let Some(pg) = cfg_group {
-            let sel = pg.selected.trim();
-            let (resolved_name, proto_badge, leaf_id, leaf_latency) =
-                if sel.eq_ignore_ascii_case("DIRECT") {
-                    (s.mode_direct.to_string(), None, None, -1)
-                } else if sel.eq_ignore_ascii_case("BLOCK") || sel.eq_ignore_ascii_case("REJECT") {
-                    (s.outbound_block.to_string(), None, None, -1)
-                } else if let Some(pid) = parse_policy_node_id(sel)
-                    && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
-                {
-                    (
-                        p.name.clone(),
-                        Some(p.protocol.clone()),
-                        Some(p.id),
-                        p.latency_ms,
-                    )
-                } else if !sel.is_empty() {
-                    (
-                        sel.strip_prefix("pg:").unwrap_or(sel).to_string(),
-                        None,
-                        None,
-                        -1,
-                    )
-                } else if let Some(p) = state.active_profile() {
-                    (
-                        p.name.clone(),
-                        Some(p.protocol.clone()),
-                        Some(p.id),
-                        p.latency_ms,
-                    )
-                } else {
-                    ("--".to_string(), None, None, -1)
-                };
+            let (resolved_name, protocol_label, proto_badge, leaf_id, leaf_latency) =
+                resolve_offline_policy_leaf(state, origin, &pg.tag, s);
             let testing = state.testing_groups.contains(&pg.tag)
                 || leaf_id.is_some_and(|id| state.testing_profile_ids.contains(&id));
             return DashboardActiveTarget {
-                headline: pg.tag.clone(),
+                headline: display_group_name(&pg.tag, strip_emojis),
                 secondary: resolved_name.clone(),
+                protocol_label,
                 protocol_badge: proto_badge,
                 host_sub: Some(resolved_name),
                 latency_ms: leaf_latency,
@@ -2007,13 +2135,15 @@ fn resolve_dashboard_active_target<'a>(
         } else {
             format!("{}:{}", p.config.server, p.config.server_port)
         };
+        let proto_short = protocol_short_tag(&p.protocol);
         DashboardActiveTarget {
             headline: if p.name.trim().is_empty() {
                 s.no_node_selected.to_string()
             } else {
                 p.name.clone()
             },
-            secondary: protocol_short_tag(&p.protocol),
+            secondary: proto_short.clone(),
+            protocol_label: proto_short,
             protocol_badge: Some(p.protocol.clone()),
             host_sub: Some(host_text),
             latency_ms: p.latency_ms,
@@ -2028,6 +2158,7 @@ fn resolve_dashboard_active_target<'a>(
         DashboardActiveTarget {
             headline: s.no_node_selected.to_string(),
             secondary: "--".to_string(),
+            protocol_label: "--".to_string(),
             protocol_badge: None,
             host_sub: None,
             latency_ms: -1,
@@ -2039,6 +2170,50 @@ fn resolve_dashboard_active_target<'a>(
             _marker: std::marker::PhantomData,
         }
     }
+}
+
+fn mount_dashboard_policy_group_menu(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let anchor_key = active_dashboard_node_btn_key(state.dashboard_style);
+    if !state.is_popover_open(anchor_key) {
+        return;
+    }
+    let choices = dashboard_policy_group_choices(state);
+    if choices.len() <= 1 {
+        return;
+    }
+    let strip_emojis = state.settings.strip_group_emojis.unwrap_or(true);
+    let active_tag = resolve_dashboard_active_target(state, s).policy_group_tag;
+    let items: Vec<PrismMenuItem<HacAppState>> = choices
+        .into_iter()
+        .map(|tag| {
+            let selected = active_tag.as_deref() == Some(tag.as_str());
+            let label = display_group_name(&tag, strip_emojis);
+            let tag_click = tag.clone();
+            PrismMenuItem::new(
+                format!("dash-pg-switch-{tag}"),
+                label,
+                move |st: &mut HacAppState| {
+                    st.egress_target_group_tag = tag_click.clone();
+                    st.dispatch(AppCommand::SetEgressTargetGroup(tag_click.clone()));
+                },
+            )
+            .selected(selected)
+        })
+        .collect();
+    prism_popover_menu(
+        theme,
+        anchor_key,
+        true,
+        Placement::BottomStart,
+        items,
+        |st: &mut HacAppState| st.close_popover(),
+        layer,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2254,11 +2429,21 @@ fn build_active_node_selector_card(
                 .truncate(),
         );
     }
+    let can_switch_pg = dashboard_policy_group_choices(state).len() > 1;
     let mut right_row = row().center_y().gap(4.0);
     if let Some(btn) = lat_btn {
         right_row = right_row.child(btn);
     }
-    right_row = right_row.child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
+    right_row = right_row.child(hac_icon(
+        if can_switch_pg {
+            HacGlyph::ChevronDown
+        } else {
+            HacGlyph::ChevronRight
+        },
+        14.0,
+        t.text_faint,
+        false,
+    ));
 
     row()
         .w_full()
@@ -2281,7 +2466,9 @@ fn build_active_node_selector_card(
                 .min_w(0.0)
                 .center_y()
                 .gap(12.0)
-                .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
+                .on_press(|st: &mut HacAppState| {
+                    on_dashboard_target_press(st, "dash-switch-node");
+                })
                 .child(
                     el().size(36.0, 36.0)
                         .radius(11.0)
@@ -2336,7 +2523,8 @@ fn build_landmark_layout(
 
     let target = resolve_dashboard_active_target(state, s);
     let headline = target.headline.clone();
-    let protocol_short = target.secondary.clone();
+    let protocol_short = target.protocol_label.clone();
+    let can_switch_pg = dashboard_policy_group_choices(state).len() > 1;
 
     let (sky_top_tint, sky_bot_tint) = match (theme.is_dark(), running) {
         (true, true) => (t.primary.alpha(0.20), t.primary.alpha(0.08)),
@@ -2405,14 +2593,25 @@ fn build_landmark_layout(
                         .cursor(Cursor::Pointer)
                         .center_y()
                         .gap(6.0)
-                        .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
+                        .on_press(|st: &mut HacAppState| {
+                            on_dashboard_target_press(st, "dash-landmark-node-btn");
+                        })
                         .child(
                             text(headline)
                                 .font(theme.ty.hero_title)
                                 .color(t.text)
                                 .truncate(),
                         )
-                        .child(hac_icon(HacGlyph::ChevronRight, 16.0, t.text_muted, false)),
+                        .child(hac_icon(
+                            if can_switch_pg {
+                                HacGlyph::ChevronDown
+                            } else {
+                                HacGlyph::ChevronRight
+                            },
+                            16.0,
+                            t.text_muted,
+                            false,
+                        )),
                 )
                 .child(status_sub),
         )
@@ -3012,6 +3211,7 @@ fn build_focus_minimal_layout(
     let target = resolve_dashboard_active_target(state, s);
     let cc = resolved_country_code(state);
     let node_title = target.headline.clone();
+    let can_switch_pg = dashboard_policy_group_choices(state).len() > 1;
 
     let mut focus_node_left = row()
         .key("dash-focus-node-btn")
@@ -3024,7 +3224,9 @@ fn build_focus_minimal_layout(
         .min_w(160.0)
         .center_y()
         .gap(9.0)
-        .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
+        .on_press(|st: &mut HacAppState| {
+            on_dashboard_target_press(st, "dash-focus-node-btn");
+        })
         .child(country_flag_svg(theme, &cc, 26.0, 17.0))
         .child(
             text(node_title)
@@ -3032,7 +3234,16 @@ fn build_focus_minimal_layout(
                 .color(t.text)
                 .truncate(),
         )
-        .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false));
+        .child(hac_icon(
+            if can_switch_pg {
+                HacGlyph::ChevronDown
+            } else {
+                HacGlyph::ChevronRight
+            },
+            14.0,
+            t.text_faint,
+            false,
+        ));
 
     if !is_direct_mode(state) {
         if target.is_policy_group {
@@ -3163,6 +3374,7 @@ fn build_compact_layout(
         "--:--:--".to_string()
     };
 
+    let can_switch_pg = dashboard_policy_group_choices(state).len() > 1;
     let mut top_left = row()
         .grow(1.0)
         .shrink()
@@ -3180,14 +3392,25 @@ fn build_compact_layout(
                 .center_y()
                 .gap(5.0)
                 .min_w(0.0)
-                .on_press(|st: &mut HacAppState| st.navigate(NavPage::Proxies))
+                .on_press(|st: &mut HacAppState| {
+                    on_dashboard_target_press(st, "dash-compact-node-btn");
+                })
                 .child(
                     text(active_name)
                         .font(theme.ty.card_title)
                         .color(t.text)
                         .truncate(),
                 )
-                .child(hac_icon(HacGlyph::ChevronRight, 14.0, t.text_faint, false)),
+                .child(hac_icon(
+                    if can_switch_pg {
+                        HacGlyph::ChevronDown
+                    } else {
+                        HacGlyph::ChevronRight
+                    },
+                    14.0,
+                    t.text_faint,
+                    false,
+                )),
         );
     if !is_direct_mode(state) {
         let ping_key = if let Some(ref gtag) = target.policy_group_tag {
@@ -3255,7 +3478,7 @@ fn build_compact_layout(
         "--".to_string()
     };
     let port = effective_mixed_port(state);
-    let protocol_short = target.secondary.clone();
+    let protocol_short = target.protocol_label.clone();
 
     let (down, up, timestamps) = collect_speed_series(state);
     let mut left_egress = col()
@@ -3440,8 +3663,9 @@ pub fn view_dashboard(
     theme: &HacTheme,
     s: &'static UiStrings,
     cx: &mut Cx<HacAppState>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
 ) -> El {
+    mount_dashboard_policy_group_menu(state, theme, s, layer);
     let wide = state.stage_width(cx.window_width()) >= 820.0;
     let is_gpu = cx.renderer_kind().is_gpu();
     let notices = build_notices(state, theme, s);
@@ -3695,5 +3919,163 @@ mod tests {
                 "Focus ({vw}x{vh}): 4-metric footer clipped below viewport: footer={f_kpi:?}"
             );
         }
+    }
+
+    #[test]
+    fn policy_mode_dashboard_opens_switcher_popover_and_shows_leaf_protocol() {
+        use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup};
+
+        let (tx, rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.0".to_string(),
+            "/tmp/hacbox".to_string(),
+        );
+        st.platform = PlatformKind::Windows;
+        st.page = NavPage::Dashboard;
+        st.dashboard_style = DashboardStyle::Landmark;
+        st.settings.outbound_mode = "RULE".to_string();
+        st.settings.policy_groups_enabled = Some(true);
+        st.status.state = CoreState::Running;
+        st.profiles.push(ProxyProfile {
+            id: 1,
+            group_id: 1,
+            name: "[新加坡] VMess".to_string(),
+            protocol: "vmess".to_string(),
+            latency_ms: 95,
+            ..Default::default()
+        });
+        st.profiles.push(ProxyProfile {
+            id: 2,
+            group_id: 1,
+            name: "[东京] SS".to_string(),
+            protocol: "shadowsocks".to_string(),
+            latency_ms: 120,
+            ..Default::default()
+        });
+        st.set_runtime_groups(vec![
+            OutboundGroupSnapshot {
+                tag: "主选择".to_string(),
+                group_type: "selector".to_string(),
+                selected: "自动优选".to_string(),
+                resolved: "node_1".to_string(),
+                chain: vec!["自动优选".to_string(), "node_1".to_string()],
+                delay_ms: 95,
+                selectable: true,
+                all: vec!["自动优选".to_string()],
+                delays: None,
+            },
+            OutboundGroupSnapshot {
+                tag: "AI 服务".to_string(),
+                group_type: "selector".to_string(),
+                selected: "node_2".to_string(),
+                resolved: "node_2".to_string(),
+                chain: vec!["node_2".to_string()],
+                delay_ms: 120,
+                selectable: true,
+                all: vec!["node_2".to_string()],
+                delays: None,
+            },
+        ]);
+
+        // Landmark country inference resolves `node_1` -> `[新加坡] VMess` -> "SG"
+        assert_eq!(resolved_country_code(&st), "SG");
+        // Protocol cell must show true protocol ("VMess"), NOT node name ("[新加坡] VMess")
+        let target = resolve_dashboard_active_target(&st, st.strings());
+        assert_eq!(target.headline, "主选择");
+        assert_eq!(target.protocol_label, "VMess");
+
+        fn dash_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_dashboard(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(
+                col()
+                    .key("dash-pg-test-root")
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .fill(theme.tokens.page)
+                    .child(ui),
+                layer,
+            )
+        }
+
+        let mut rt = Runtime::new(st, dash_view, (1200.0, 760.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        // Landmark dock renders "VMess" and does NOT render "[新加坡] VMess" in the protocol slot
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("VMess"))
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("[新加坡] VMess"))
+        );
+
+        // Clicking hero headline opens Policy Group switcher popover (does NOT jump to Proxies!)
+        let (x, y) = rt.find("dash-landmark-node-btn").expect("hero btn");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        assert_eq!(rt.state.page, NavPage::Dashboard);
+        assert!(rt.find("dash-pg-switch-AI 服务").is_some());
+
+        // Picking "AI 服务" switches active target group and updates protocol to "SS"
+        let (sx, sy) = rt.find("dash-pg-switch-AI 服务").expect("AI option");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.05);
+        assert_eq!(rt.state.egress_target_group_tag, "AI 服务");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppCommand::SetEgressTargetGroup(ref tag)) if tag == "AI 服务"
+        ));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("SS"))
+        );
+
+        // Offline nested chain resolution: 主选择 -> pg:自动优选 -> node:1 resolves "VMess"
+        rt.update(|s, _| {
+            s.status.state = CoreState::Stopped;
+            s.set_runtime_groups(vec![]);
+            s.egress_target_group_tag.clear();
+            s.policy_groups = vec![
+                PolicyGroup {
+                    id: 1,
+                    tag: "主选择".to_string(),
+                    selected: "pg:自动优选".to_string(),
+                    order_index: 0,
+                    ..Default::default()
+                },
+                PolicyGroup {
+                    id: 2,
+                    tag: "自动优选".to_string(),
+                    selected: "node:1".to_string(),
+                    order_index: 1,
+                    ..Default::default()
+                },
+            ];
+        });
+        let offline_target = resolve_dashboard_active_target(&rt.state, rt.state.strings());
+        assert_eq!(offline_target.protocol_label, "VMess");
+
+        // Single-group policy mode navigates to NavPage::PolicyGroups (not NavPage::Proxies)
+        rt.update(|s, _| {
+            s.policy_groups.truncate(1);
+            s.close_popover();
+        });
+        rt.frame(0.05);
+        let (x2, y2) = rt.find("dash-landmark-node-btn").expect("hero btn");
+        rt.pointer_down(x2, y2);
+        rt.pointer_up(x2, y2);
+        rt.frame(0.05);
+        assert_eq!(rt.state.page, NavPage::PolicyGroups);
     }
 }

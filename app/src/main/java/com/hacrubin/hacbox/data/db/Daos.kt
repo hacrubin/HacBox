@@ -80,6 +80,13 @@ interface ProxyProfileDao {
     @Query("UPDATE proxy_profiles SET latencyMs = :latencyMs WHERE id = :id")
     suspend fun updateLatency(id: Long, latencyMs: Int)
 
+    @Query("""UPDATE proxy_profiles SET latencyMs = :latencyMs
+        WHERE id = :id AND groupId = :groupId AND protocol = :protocol
+        AND server = :server AND serverPort = :port AND configJson = :config""")
+    suspend fun updateProbeLatency(
+        id: Long, groupId: Long, protocol: String, server: String, port: Int, config: String, latencyMs: Int,
+    ): Int
+
     @Query("UPDATE proxy_profiles SET latencyMs = -1 WHERE groupId = :groupId")
     suspend fun clearLatencyByGroup(groupId: Long)
 

@@ -49,7 +49,8 @@ pub fn default_os_data_dir() -> PathBuf {
 /// Returns `None` if missing, malformed, non-absolute, or pointing to a filesystem root.
 pub fn read_custom_data_dir(default_dir: &Path) -> Option<PathBuf> {
     let raw = fs::read_to_string(default_dir.join(DATA_DIR_POINTER_FILE)).ok()?;
-    let ptr: DataDirPointer = serde_json::from_str(&raw).ok()?;
+    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let ptr: DataDirPointer = serde_json::from_str(cleaned).ok()?;
     let trimmed = ptr.data_dir.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -136,8 +137,48 @@ pub fn path_is_within(child: &Path, parent: &Path) -> bool {
     c.starts_with(&prefix)
 }
 
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn canonicalize_deepest_existing(path: &Path) -> PathBuf {
+    let cleaned = lexical_clean(path);
+    if let Ok(canon) = fs::canonicalize(&cleaned) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon_parent) = fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon_parent.push(seg);
+            }
+            return canon_parent;
+        }
+        cur = parent;
+    }
+    cleaned
+}
+
 fn normalize_for_compare(path: &Path) -> String {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = canonicalize_deepest_existing(path);
     let mut s = resolved.to_string_lossy().into_owned();
     if cfg!(windows) {
         if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
@@ -181,7 +222,7 @@ pub fn validate_custom_data_dir(
             "data directory path contains invalid control characters".into(),
         ));
     }
-    let candidate = PathBuf::from(trimmed);
+    let candidate = lexical_clean(Path::new(trimmed));
     if !candidate.is_absolute() {
         return Err(PlatformError::InvalidInput(
             "data directory must be an absolute path".into(),
@@ -200,13 +241,33 @@ pub fn validate_custom_data_dir(
             "data directory cannot overlap the application installation folder".into(),
         ));
     }
-    if migrate && !paths_equal(&candidate, current_dir) && path_is_within(&candidate, current_dir) {
+    if migrate
+        && !paths_equal(&candidate, current_dir)
+        && (path_is_within(&candidate, current_dir) || path_is_within(current_dir, &candidate))
+    {
         return Err(PlatformError::InvalidInput(
-            "migration target cannot be nested inside the current data directory".into(),
+            "migration target cannot be nested inside or contain the current data directory".into(),
         ));
     }
 
     fs::create_dir_all(&candidate)?;
+    // Re-check overlap after directory creation to defeat symlink/junction tricks.
+    if let Some(inst) = install_dir
+        && !inst.as_os_str().is_empty()
+        && (path_is_within(&candidate, inst) || path_is_within(inst, &candidate))
+    {
+        return Err(PlatformError::InvalidInput(
+            "data directory cannot overlap the application installation folder".into(),
+        ));
+    }
+    if migrate
+        && !paths_equal(&candidate, current_dir)
+        && (path_is_within(&candidate, current_dir) || path_is_within(current_dir, &candidate))
+    {
+        return Err(PlatformError::InvalidInput(
+            "migration target cannot be nested inside or contain the current data directory".into(),
+        ));
+    }
     let probe = candidate.join(format!(".hacbox-write-probe.{}", std::process::id()));
     {
         let mut f = fs::File::create(&probe)?;
@@ -236,9 +297,25 @@ fn is_local_data_entry(name: &str) -> bool {
         || lower.starts_with(".hacbox-write-probe")
 }
 
+/// Transient runtime/cache/journal files that must never be copied across data directories.
+fn is_transient_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cache.db"
+            | "cache.db-wal"
+            | "cache.db-shm"
+            | ".publish-journal.json"
+            | ".sync-ruleset-publish.json"
+    ) || lower.ends_with(".tmp")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".bak")
+        || lower.starts_with(".runtime-")
+}
+
 /// Non-destructively copies persistent state and assets (`hacbox-state.json`, `hacbox-traffic.json`,
 /// `rulesets/`, `runtime/`, `updates/`, `app-icons/`, etc.) from `src` to `dst`, skipping transient
-/// lock/socket/endpoint files, agent credentials and history. Returns the number of files copied.
+/// lock/socket/endpoint/journal/cache files, agent credentials and history. Returns the number of files copied.
 pub fn migrate_data_dir_contents(src: &Path, dst: &Path) -> PlatformResult<usize> {
     if !src.exists() {
         fs::create_dir_all(dst)?;
@@ -247,12 +324,17 @@ pub fn migrate_data_dir_contents(src: &Path, dst: &Path) -> PlatformResult<usize
     if paths_equal(src, dst) {
         return Ok(0);
     }
-    if path_is_within(dst, src) {
+    if path_is_within(dst, src) || path_is_within(src, dst) {
         return Err(PlatformError::InvalidInput(
-            "cannot migrate a data directory into one of its own subdirectories".into(),
+            "cannot migrate a data directory into an overlapping parent or subdirectory".into(),
         ));
     }
     fs::create_dir_all(dst)?;
+    if path_is_within(dst, src) || path_is_within(src, dst) {
+        return Err(PlatformError::InvalidInput(
+            "cannot migrate a data directory into an overlapping parent or subdirectory".into(),
+        ));
+    }
     copy_dir_filtered(src, dst, true)
 }
 
@@ -263,18 +345,10 @@ fn copy_dir_filtered(src: &Path, dst: &Path, is_root: bool) -> PlatformResult<us
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
         if (is_root && is_local_data_entry(&name_str))
+            || is_transient_entry(&name_str)
             || name_str.eq_ignore_ascii_case("agent-remote-secrets.json")
             || name_str.eq_ignore_ascii_case("agent-audit.jsonl")
             || name_str.starts_with(".agent-")
-        {
-            continue;
-        }
-        if !is_root
-            && (name_str.ends_with(".tmp")
-                || name_str.ends_with(".lock")
-                || name_str.eq_ignore_ascii_case("cache.db")
-                || name_str.eq_ignore_ascii_case("cache.db-wal")
-                || name_str.eq_ignore_ascii_case("cache.db-shm"))
         {
             continue;
         }
@@ -288,8 +362,19 @@ fn copy_dir_filtered(src: &Path, dst: &Path, is_root: bool) -> PlatformResult<us
             fs::create_dir_all(&dst_path)?;
             copied += copy_dir_filtered(&src_path, &dst_path, false)?;
         } else if ft.is_file() {
-            fs::copy(&src_path, &dst_path)?;
-            copied += 1;
+            match fs::copy(&src_path, &dst_path) {
+                Ok(_) => copied += 1,
+                Err(err)
+                    if name_str.to_ascii_lowercase().ends_with(".log")
+                        && (err.kind() == std::io::ErrorKind::PermissionDenied
+                            || err.raw_os_error() == Some(32)
+                            || err.raw_os_error() == Some(33)) =>
+                {
+                    // Skip actively locked rotating log files rather than aborting state migration.
+                    continue;
+                }
+                Err(err) => return Err(PlatformError::Io(err)),
+            }
         }
     }
     Ok(copied)
@@ -419,6 +504,78 @@ mod tests {
         assert!(!dst.join("renderer-gpu-probe").exists());
         // Source remains completely untouched.
         assert!(src.join("hacbox-state.json").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validation_blocks_dotdot_traversal_and_parent_migration_and_handles_bom() {
+        let base = unique_tmp_dir("adv-val");
+        let install = base.join("install");
+        let current = base.join("parent").join("current");
+        let sibling = base.join("other");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+
+        // Non-existent path containing `..` resolving inside `install` or `current` MUST be rejected!
+        let sneaky_install = sibling.join("..").join("install").join("nonexistent-sub");
+        assert!(validate_custom_data_dir(&sneaky_install, Some(&install), &current, true).is_err());
+
+        let sneaky_nested = sibling
+            .join("..")
+            .join("parent")
+            .join("current")
+            .join("nonexistent-nested");
+        assert!(validate_custom_data_dir(&sneaky_nested, Some(&install), &current, true).is_err());
+
+        // Migrating into an ancestor containing `current` MUST also be rejected.
+        let parent_dir = base.join("parent");
+        assert!(validate_custom_data_dir(&parent_dir, Some(&install), &current, true).is_err());
+
+        // UTF-8 BOM in data-dir.json must still parse cleanly.
+        let ptr_home = base.join("bom-home");
+        let custom = base.join("bom-target");
+        fs::create_dir_all(&ptr_home).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        let bom_json = format!(
+            "\u{feff}{}",
+            serde_json::json!({ "dataDir": custom.to_string_lossy() })
+        );
+        fs::write(ptr_home.join(DATA_DIR_POINTER_FILE), bom_json).unwrap();
+        assert_eq!(read_custom_data_dir(&ptr_home), Some(custom));
+
+        // Transient journals, .bak files, .runtime-* dirs, and root cache.db* must be skipped.
+        let dst = base.join("clean-dst");
+        fs::create_dir_all(current.join("rulesets").join(".runtime-abc")).unwrap();
+        fs::write(current.join("hacbox-state.json"), b"{}").unwrap();
+        fs::write(current.join("cache.db"), b"root-cache").unwrap();
+        fs::write(current.join("rulesets").join("cn.srs"), b"ok").unwrap();
+        fs::write(current.join("rulesets").join(".publish-journal.json"), b"j").unwrap();
+        fs::write(
+            current.join("rulesets").join(".sync-ruleset-publish.json"),
+            b"j",
+        )
+        .unwrap();
+        fs::write(current.join("rulesets").join("cn.srs.123.bak"), b"b").unwrap();
+        fs::write(
+            current.join("rulesets").join(".runtime-abc").join("cn.srs"),
+            b"snap",
+        )
+        .unwrap();
+        let copied = migrate_data_dir_contents(&current, &dst).unwrap();
+        assert_eq!(copied, 2);
+        assert!(dst.join("hacbox-state.json").is_file());
+        assert!(dst.join("rulesets").join("cn.srs").is_file());
+        assert!(!dst.join("cache.db").exists());
+        assert!(!dst.join("rulesets").join(".publish-journal.json").exists());
+        assert!(
+            !dst.join("rulesets")
+                .join(".sync-ruleset-publish.json")
+                .exists()
+        );
+        assert!(!dst.join("rulesets").join("cn.srs.123.bak").exists());
+        assert!(!dst.join("rulesets").join(".runtime-abc").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

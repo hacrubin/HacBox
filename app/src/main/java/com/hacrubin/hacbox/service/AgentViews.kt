@@ -12,6 +12,38 @@ import com.hacrubin.hacbox.data.repo.validateCandidateConfig
 import kotlinx.serialization.json.*
 import java.io.File
 
+internal fun agentPolicyRow(
+    group: com.hacrubin.hacbox.data.model.OutboundGroupSnapshot,
+    hidden: Boolean,
+): JsonObject = buildJsonObject {
+    put("tag", agentLabel(group.tag))
+    put("type", agentLabel(group.type))
+    put("hidden", hidden)
+    put("selected", agentLabel(group.selected))
+    put("resolved", agentLabel(group.resolved))
+    put("chain", Json.encodeToJsonElement(group.chain.map(::agentLabel)))
+    put("delayMs", group.delayMs)
+    put("members", Json.encodeToJsonElement(group.all.map(::agentLabel)))
+}
+
+internal fun hasProbeTarget(
+    groups: List<com.hacrubin.hacbox.data.model.OutboundGroupSnapshot>,
+    tag: String,
+): Boolean {
+    val byTag = groups.associateBy { it.tag }
+    if (tag !in byTag) return false
+    val seen = mutableSetOf<String>()
+    val pending = ArrayDeque(listOf(tag))
+    while (pending.isNotEmpty()) {
+        val name = pending.removeLast()
+        if (!seen.add(name)) continue
+        val group = byTag[name]
+        if (group != null) pending.addAll(group.all)
+        else if (name.isNotBlank() && name != "direct" && name != "block") return true
+    }
+    return false
+}
+
 internal class AgentViews(private val app: HacBoxApp, private val audit: AgentAuditStore) {
     private val repo get() = app.repository
     private val controller get() = app.coreController
@@ -165,15 +197,12 @@ internal class AgentViews(private val app: HacBoxApp, private val audit: AgentAu
                 put("lastUpdatedMs", group.lastUpdatedMs)
             }
         })
-        "agent/policy/list" -> JsonArray(CoreBridge.getOutboundGroups().map { group ->
-            buildJsonObject {
-                put("tag", agentLabel(group.tag))
-                put("type", agentLabel(group.type))
-                put("selected", agentLabel(group.selected))
-                put("delayMs", group.delayMs)
-                put("members", Json.encodeToJsonElement(group.all.map(::agentLabel)))
-            }
-        })
+        "agent/policy/list" -> {
+            val metadata = repo.effectivePolicyGroupsForSub(activeGroup(s)).first.associateBy { it.tag }
+            JsonArray(CoreBridge.getOutboundGroups().map { group ->
+                agentPolicyRow(group, metadata[group.tag]?.hidden == true)
+            })
+        }
         "agent/route/explain" -> route(s)
         "agent/routing/get" -> routing(p, s)
         "agent/ruleset/list" -> ruleSets()

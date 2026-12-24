@@ -2,8 +2,10 @@
 package winbridge
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"runtime"
 	"strconv"
@@ -23,7 +25,9 @@ type Config struct {
 	CoreExecPath  string
 	OwnerSpec     string // Linux desktop identity when the daemon is elevated.
 	MixedPort     int
-	ProxyDialer   N.Dialer // UDP only. TCP must traverse the mixed inbound.
+	ProxyDialer   N.Dialer // Fallback UDP dialer when RouteUDP is nil.
+	RouteTCP      func(ctx context.Context, conn net.Conn, src, dst netip.AddrPort, host string, peeked []byte, pid uint32, execPath string) error
+	RouteUDP      func(ctx context.Context, src, dst netip.AddrPort, pid uint32, execPath string) (net.PacketConn, error)
 	BypassMode    bool
 	Entries       []model.PerAppEntry
 	LogFunc       func(level int, msg string)

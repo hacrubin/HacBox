@@ -654,7 +654,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         )
         val rules = template?.let { baseRules.map(it::bindRule) } ?: baseRules
         val hasPackageRules = rules.any { SingBoxConfigBuilder.splitTokens(it.packages).isNotEmpty() }
-        val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) }
+        val overrideRuleSets = CoreBridge.overrideRuleSets(settings)
+        val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) } + overrideRuleSets
         val ruleSetPaths = try {
             RuleSetManager.fileMutex.withLock {
                 val paths = RuleSetManager.resolveRuleSetPaths(this, requestedTags, repo.getAllCustomRuleSets())
@@ -698,7 +699,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             emptyList()
         }
         val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
-        val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode)
+        val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode, if (policyMode) settings.overrideJson else "")
         val hasCustomRuleTargets = targets.any { it.isTopologyTarget() }
         val needsTopologyCompiler = !isDirectMode && (
             usePolicyGroups ||
@@ -782,6 +783,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     ruleSetPaths,
                     underlyingIpv6Available = configUnderlyingIpv6,
                     defaultFinalOutbound = defaultFinalOutbound,
+                    overrideRuleSets = overrideRuleSets,
                 )
             } else {
                 SingBoxConfigBuilder.buildRuntimeConfig(
@@ -791,6 +793,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     ruleSetPaths,
                     underlyingIpv6Available = configUnderlyingIpv6,
                     defaultFinalOutbound = defaultFinalOutbound,
+                    overrideRuleSets = overrideRuleSets,
                 )
             }
         } catch (ce: CancellationException) {
@@ -818,6 +821,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 overrideJson = effectiveSettings.overrideJson,
                 subHostsJson = subHostsJson,
                 primaryTag = primaryTag,
+                mode = effectiveSettings.outboundMode.name,
             )
             if (overrideRes.isFailure) {
                 val msg = overrideRes.exceptionOrNull()?.message ?: "Override apply error"

@@ -16,7 +16,7 @@ use hacbox_ui::{
     inline_alert_banner, labeled_text_input, labeled_textarea, prism_checkbox, prism_group_label,
     prism_modal_form_group, prism_pill_button, prism_ring_spinner_paced, prism_segmented_control,
     prism_segmented_control_inset, prism_select, prism_setting_row, prism_switch_row,
-    prism_top_icon_button, search_pill, tiny_tag_pill,
+    prism_top_icon_button, protocol_short_tag, search_pill, tiny_tag_pill,
 };
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
@@ -940,6 +940,123 @@ pub(super) fn view_overrides_modal(
     );
 }
 
+fn format_rule_outbound_label(state: &HacAppState, s: &'static UiStrings, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("direct") {
+        s.outbound_direct.to_string()
+    } else if trimmed.eq_ignore_ascii_case("block") || trimmed.eq_ignore_ascii_case("reject") {
+        s.outbound_block.to_string()
+    } else if trimmed.eq_ignore_ascii_case("proxy") {
+        s.outbound_proxy.to_string()
+    } else if let Some(pg) = trimmed.strip_prefix("pg:") {
+        pg.trim().to_string()
+    } else if let Some(pid_str) = trimmed
+        .strip_prefix("node:")
+        .or_else(|| trimmed.strip_prefix("node_"))
+        && let Ok(pid) = pid_str.trim().parse::<i64>()
+        && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
+    {
+        p.name.clone()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn rule_match_preview(r: &RoutingRule) -> Option<String> {
+    for raw in [
+        r.rule_sets.as_str(),
+        r.domains.as_str(),
+        r.domain_suffixes.as_str(),
+        r.domain_keywords.as_str(),
+        r.process_names.as_str(),
+        r.process_paths.as_str(),
+        r.ip_cidrs.as_str(),
+        r.ports.as_str(),
+        r.network.as_str(),
+    ] {
+        let items: Vec<&str> = raw
+            .split([',', '\n', ';'])
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect();
+        if !items.is_empty() {
+            return if items.len() <= 2 {
+                Some(items.join(", "))
+            } else {
+                Some(format!("{}, {} +{}", items[0], items[1], items.len() - 2))
+            };
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checkbox_picker_row<F>(
+    theme: &HacTheme,
+    key: String,
+    title: String,
+    subtitle: Option<String>,
+    checked: bool,
+    right: El,
+    on_toggle: F,
+) -> El
+where
+    F: Fn(&mut HacAppState) + Clone + 'static,
+{
+    let t = &theme.tokens;
+    let chk_key = format!("{key}-chk");
+    let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(title.clone())
+            .font(if checked {
+                theme.ty.row_title_medium
+            } else {
+                theme.ty.row_title
+            })
+            .color(if checked { t.primary } else { t.text })
+            .truncate(),
+    );
+    if let Some(sub) = subtitle
+        && !sub.trim().is_empty()
+    {
+        text_col = text_col.child(
+            text(sub)
+                .font(theme.ty.mono_sm)
+                .color(t.text_muted)
+                .truncate(),
+        );
+    }
+
+    let on_chk = on_toggle.clone();
+    row()
+        .key(key)
+        .role("button")
+        .label(title.clone())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .on_press(on_toggle)
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(12.0)
+                .child(prism_checkbox(
+                    theme, chk_key, title, checked, false, on_chk,
+                ))
+                .child(text_col),
+        )
+        .child(right)
+}
+
 // ---------------------------------------------------------------------------
 // 2. PolicyGroupEditor (Lossless Clone-Before-Mutate + 4 Node Sources + Sub-Views)
 // ---------------------------------------------------------------------------
@@ -957,7 +1074,7 @@ pub(super) fn view_policy_group_modal(
     let title = if is_edit { s.edit } else { s.policy_group_add };
     let back_label = if is_en { "Back" } else { "返回" };
 
-    // Sub-view 1: Select Manual Nodes
+    // Sub-view 1: Select Manual / Pinned Nodes
     if draft.sub_view == 1 {
         let query = state
             .modal_edits
@@ -965,52 +1082,68 @@ pub(super) fn view_policy_group_modal(
             .text
             .trim()
             .to_ascii_lowercase();
+        let show_group_sub = state.groups.len() > 1;
+        let group_names: BTreeMap<i64, &str> = state
+            .groups
+            .iter()
+            .map(|g| (g.id, g.name.as_str()))
+            .collect();
         let mut list_rows: Vec<El> = Vec::new();
         let mut shown = 0usize;
         for p in &state.profiles {
-            if !query.is_empty() && !p.name.to_ascii_lowercase().contains(&query) {
+            if p.protocol.trim().eq_ignore_ascii_case("CUSTOM") {
+                continue;
+            }
+            let group_label = group_names.get(&p.group_id).copied();
+            if !query.is_empty()
+                && !p.name.to_ascii_lowercase().contains(&query)
+                && !p.protocol.to_ascii_lowercase().contains(&query)
+                && !group_label.is_some_and(|gn| gn.to_ascii_lowercase().contains(&query))
+            {
                 continue;
             }
             shown += 1;
             let node_ref = format!("node:{}", p.id);
             let checked = draft.member_refs.contains(&node_ref);
-            list_rows.push(
-                row()
-                    .w_full()
-                    .px(16.0)
-                    .py(10.0)
-                    .center_y()
-                    .justify_between()
-                    .child(prism_checkbox(
-                        theme,
-                        format!("modal-pg-pick-node-{}", p.id),
-                        p.name.clone(),
-                        checked,
-                        false,
-                        move |st: &mut HacAppState| {
-                            if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
-                                if let Some(pos) = d.member_refs.iter().position(|r| r == &node_ref)
-                                {
-                                    d.member_refs.remove(pos);
-                                } else {
-                                    d.member_refs.push(node_ref.clone());
-                                }
-                            }
-                        },
-                    ))
-                    .child(tiny_tag_pill(theme, p.protocol.clone(), None)),
-            );
-            if shown >= 80 {
+            let subtitle = show_group_sub
+                .then_some(group_label)
+                .flatten()
+                .map(str::to_string);
+            list_rows.push(checkbox_picker_row(
+                theme,
+                format!("modal-pg-pick-node-{}", p.id),
+                p.name.clone(),
+                subtitle,
+                checked,
+                tiny_tag_pill(theme, protocol_short_tag(&p.protocol), None),
+                move |st: &mut HacAppState| {
+                    if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                        if let Some(pos) = d.member_refs.iter().position(|r| r == &node_ref) {
+                            d.member_refs.remove(pos);
+                        } else {
+                            d.member_refs.push(node_ref.clone());
+                        }
+                    }
+                },
+            ));
+            if shown >= 200 {
                 break;
             }
         }
 
+        let picker_title = if draft.node_source == "manual" {
+            s.pg_select_nodes
+        } else if is_en {
+            "Pinned Nodes"
+        } else {
+            "额外固定节点"
+        };
         let body = vec![
             subview_back_header(
                 theme,
                 "modal-pg-sub-back",
                 back_label,
-                s.pg_select_nodes,
+                picker_title,
                 |st: &mut HacAppState| {
                     if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
                         d.sub_view = 0;
@@ -1082,33 +1215,33 @@ pub(super) fn view_policy_group_modal(
             }
             let rid = r.id;
             let checked = draft.bound_rule_ids.contains(&rid);
-            rule_rows.push(
-                row()
-                    .w_full()
-                    .px(16.0)
-                    .py(10.0)
-                    .center_y()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(prism_checkbox(
-                        theme,
-                        format!("modal-pg-bind-rule-{rid}"),
-                        r.name.clone(),
-                        checked,
-                        false,
-                        move |st: &mut HacAppState| {
-                            if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
-                                if let Some(pos) = d.bound_rule_ids.iter().position(|&id| id == rid)
-                                {
-                                    d.bound_rule_ids.remove(pos);
-                                } else {
-                                    d.bound_rule_ids.push(rid);
-                                }
-                            }
-                        },
-                    ))
-                    .child(tiny_tag_pill(theme, r.outbound.clone(), None)),
-            );
+            let preview = rule_match_preview(r);
+            let localized = s.preset_rule_name(r.name.trim());
+            let (display_title, subtitle) = if !localized.is_empty() {
+                (localized.to_string(), preview)
+            } else if let Some(p) = preview {
+                (p, None)
+            } else {
+                (format!("#{rid}"), None)
+            };
+            let outbound_label = format_rule_outbound_label(state, s, &r.outbound);
+            rule_rows.push(checkbox_picker_row(
+                theme,
+                format!("modal-pg-bind-rule-{rid}"),
+                display_title,
+                subtitle,
+                checked,
+                tiny_tag_pill(theme, outbound_label, checked.then_some(t.primary)),
+                move |st: &mut HacAppState| {
+                    if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                        if let Some(pos) = d.bound_rule_ids.iter().position(|&id| id == rid) {
+                            d.bound_rule_ids.remove(pos);
+                        } else {
+                            d.bound_rule_ids.push(rid);
+                        }
+                    }
+                },
+            ));
         }
 
         let body = vec![
@@ -1296,24 +1429,38 @@ pub(super) fn view_policy_group_modal(
         }
     }
 
-    // Drill-in card: Select Nodes (when manual) + Bound Rules
+    // Drill-in card: Select Nodes (manual) or Pinned Nodes (dynamic, 1:1 Android) + Bound Rules
     let mut nav_rows: Vec<El> = Vec::new();
-    if node_source == "manual" {
-        let count_txt = s.nodes_count(manual_node_count);
-        nav_rows.push(prism_setting_row(
-            theme,
-            &PrismSettingRowSpec::new("modal-pg-open-nodes", s.pg_select_nodes)
-                .glyph(HacGlyph::Proxies)
-                .value_text(&count_txt)
-                .show_chevron(true),
-            None,
-            |st: &mut HacAppState| {
-                if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
-                    d.sub_view = 1;
-                }
-            },
-        ));
-    }
+    let (nodes_row_label, count_txt) = if node_source == "manual" {
+        (s.pg_select_nodes, s.nodes_count(manual_node_count))
+    } else {
+        let lbl = if is_en {
+            "Pinned Nodes"
+        } else {
+            "额外固定节点"
+        };
+        let val = if manual_node_count > 0 {
+            s.nodes_count(manual_node_count)
+        } else if is_en {
+            "None".to_string()
+        } else {
+            "无".to_string()
+        };
+        (lbl, val)
+    };
+    nav_rows.push(prism_setting_row(
+        theme,
+        &PrismSettingRowSpec::new("modal-pg-open-nodes", nodes_row_label)
+            .glyph(HacGlyph::Proxies)
+            .value_text(&count_txt)
+            .show_chevron(true),
+        None,
+        |st: &mut HacAppState| {
+            if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                d.sub_view = 1;
+            }
+        },
+    ));
     let rules_txt = format!("{bound_rule_count}");
     nav_rows.push(prism_setting_row(
         theme,
@@ -1818,35 +1965,24 @@ pub(super) fn view_routing_rule_modal(
                 let checked =
                     csv_contains_token(&state.modal_edits.rule_proc_names.text, &proc_token);
                 let token_for_click = proc_token.clone();
-                picker_rows.push(
-                    row()
-                        .w_full()
-                        .px(16.0)
-                        .py(10.0)
-                        .center_y()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(prism_checkbox(
-                            theme,
-                            format!("modal-rule-pick-app-{shown}"),
-                            app.name.clone(),
-                            checked,
-                            false,
-                            move |st: &mut HacAppState| {
-                                let updated = toggle_csv_token(
-                                    &st.modal_edits.rule_proc_names.text,
-                                    &token_for_click,
-                                );
-                                st.modal_edits.rule_proc_names.replace_text(updated);
-                            },
-                        ))
-                        .child(
-                            text(proc_token)
-                                .font(theme.ty.mono_sm)
-                                .color(t.text_muted)
-                                .truncate(),
-                        ),
-                );
+                picker_rows.push(checkbox_picker_row(
+                    theme,
+                    format!("modal-rule-pick-app-{shown}"),
+                    app.name.clone(),
+                    None,
+                    checked,
+                    text(proc_token)
+                        .font(theme.ty.mono_sm)
+                        .color(t.text_muted)
+                        .truncate(),
+                    move |st: &mut HacAppState| {
+                        let updated = toggle_csv_token(
+                            &st.modal_edits.rule_proc_names.text,
+                            &token_for_click,
+                        );
+                        st.modal_edits.rule_proc_names.replace_text(updated);
+                    },
+                ));
                 if shown >= 60 {
                     break;
                 }
@@ -1863,34 +1999,23 @@ pub(super) fn view_routing_rule_modal(
                 let token = proc_item.name.clone();
                 let checked = csv_contains_token(&state.modal_edits.rule_proc_names.text, &token);
                 let token_for_click = token.clone();
-                picker_rows.push(
-                    row()
-                        .w_full()
-                        .px(16.0)
-                        .py(10.0)
-                        .center_y()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(prism_checkbox(
-                            theme,
-                            format!("modal-rule-pick-proc-{shown}"),
-                            proc_item.name.clone(),
-                            checked,
-                            false,
-                            move |st: &mut HacAppState| {
-                                let updated = toggle_csv_token(
-                                    &st.modal_edits.rule_proc_names.text,
-                                    &token_for_click,
-                                );
-                                st.modal_edits.rule_proc_names.replace_text(updated);
-                            },
-                        ))
-                        .child(
-                            text(format!("PID {}", proc_item.pid))
-                                .font(theme.ty.mono_sm)
-                                .color(t.text_muted),
-                        ),
-                );
+                picker_rows.push(checkbox_picker_row(
+                    theme,
+                    format!("modal-rule-pick-proc-{shown}"),
+                    proc_item.name.clone(),
+                    (!proc_item.exec_path.trim().is_empty()).then(|| proc_item.exec_path.clone()),
+                    checked,
+                    text(format!("PID {}", proc_item.pid))
+                        .font(theme.ty.mono_sm)
+                        .color(t.text_muted),
+                    move |st: &mut HacAppState| {
+                        let updated = toggle_csv_token(
+                            &st.modal_edits.rule_proc_names.text,
+                            &token_for_click,
+                        );
+                        st.modal_edits.rule_proc_names.replace_text(updated);
+                    },
+                ));
                 if shown >= 60 {
                     break;
                 }
@@ -2798,6 +2923,18 @@ pub(super) fn view_rule_sets_modal(
         )
     };
 
+    let add_open = state.modal_edits.ruleset_add_open;
+    let add_toggle_label = if add_open {
+        if is_en {
+            "Close Form"
+        } else if s.locale == ResolvedLocale::ZhTw {
+            "收起新增"
+        } else {
+            "收起添加"
+        }
+    } else {
+        s.rule_sets_add_custom
+    };
     let top_actions = row()
         .w_full()
         .center_y()
@@ -2807,9 +2944,17 @@ pub(super) fn view_rule_sets_modal(
         .child(prism_pill_button(
             theme,
             "modal-rs-toggle-add",
-            s.rule_sets_add_custom,
-            Some(HacGlyph::Add),
-            PrismButtonVariant::Primary,
+            add_toggle_label,
+            Some(if add_open {
+                HacGlyph::Close
+            } else {
+                HacGlyph::Add
+            }),
+            if add_open {
+                PrismButtonVariant::Secondary
+            } else {
+                PrismButtonVariant::Primary
+            },
             PrismButtonSize::Sm,
             false,
             |st: &mut HacAppState| {
@@ -2906,61 +3051,81 @@ pub(super) fn view_rule_sets_modal(
                         };
                     },
                 ))
-                .child(prism_pill_button(
-                    theme,
-                    "modal-rs-save-custom",
-                    s.save,
-                    Some(HacGlyph::Check),
-                    PrismButtonVariant::Primary,
-                    PrismButtonSize::Sm,
-                    false,
-                    |st: &mut HacAppState| {
-                        let tag = st.modal_edits.ruleset_tag.text.trim().to_string();
-                        let name = st.modal_edits.ruleset_name.text.trim().to_string();
-                        let url = st.modal_edits.ruleset_url.text.trim().to_string();
-                        if !is_valid_ruleset_tag(&tag) {
-                            st.modal_edits.ruleset_error =
-                                Some(if st.strings().locale == ResolvedLocale::En {
-                                    "Tag must match ^[a-z0-9][a-z0-9_-]{1,47}$".to_string()
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(prism_pill_button(
+                            theme,
+                            "modal-rs-cancel-custom",
+                            s.cancel,
+                            None,
+                            PrismButtonVariant::Ghost,
+                            PrismButtonSize::Sm,
+                            false,
+                            |st: &mut HacAppState| {
+                                st.modal_edits.ruleset_add_open = false;
+                                st.modal_edits.ruleset_error = None;
+                            },
+                        ))
+                        .child(prism_pill_button(
+                            theme,
+                            "modal-rs-save-custom",
+                            s.save,
+                            Some(HacGlyph::Check),
+                            PrismButtonVariant::Primary,
+                            PrismButtonSize::Sm,
+                            false,
+                            |st: &mut HacAppState| {
+                                let tag = st.modal_edits.ruleset_tag.text.trim().to_string();
+                                let name = st.modal_edits.ruleset_name.text.trim().to_string();
+                                let url = st.modal_edits.ruleset_url.text.trim().to_string();
+                                if !is_valid_ruleset_tag(&tag) {
+                                    st.modal_edits.ruleset_error =
+                                        Some(if st.strings().locale == ResolvedLocale::En {
+                                            "Tag must match ^[a-z0-9][a-z0-9_-]{1,47}$".to_string()
+                                        } else {
+                                            "标签须为 2-48 位小写字母、数字、下划线或连字符"
+                                                .to_string()
+                                        });
+                                    return;
+                                }
+                                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                                    st.modal_edits.ruleset_error =
+                                        Some(if st.strings().locale == ResolvedLocale::En {
+                                            "URL must start with https:// or http://".to_string()
+                                        } else {
+                                            "URL 必须以 https:// 或 http:// 开头".to_string()
+                                        });
+                                    return;
+                                }
+                                let fmt = if url.to_ascii_lowercase().ends_with(".json")
+                                    || st.modal_edits.ruleset_format.eq_ignore_ascii_case("source")
+                                {
+                                    "source".to_string()
                                 } else {
-                                    "标签须为 2-48 位小写字母、数字、下划线或连字符".to_string()
-                                });
-                            return;
-                        }
-                        if !(url.starts_with("https://") || url.starts_with("http://")) {
-                            st.modal_edits.ruleset_error =
-                                Some(if st.strings().locale == ResolvedLocale::En {
-                                    "URL must start with https:// or http://".to_string()
-                                } else {
-                                    "URL 必须以 https:// 或 http:// 开头".to_string()
-                                });
-                            return;
-                        }
-                        let fmt = if url.to_ascii_lowercase().ends_with(".json")
-                            || st.modal_edits.ruleset_format.eq_ignore_ascii_case("source")
-                        {
-                            "source".to_string()
-                        } else {
-                            "binary".to_string()
-                        };
-                        let entry = RuleSetEntry {
-                            tag: tag.clone(),
-                            name: if name.is_empty() { tag } else { name },
-                            source_type: "custom".to_string(),
-                            format: fmt,
-                            url: Some(url),
-                            mirror_aware: false,
-                            auto_update_interval_hr: 24,
-                            ..Default::default()
-                        };
-                        st.dispatch(AppCommand::SaveRuleSet(Box::new(entry)));
-                        st.modal_edits.ruleset_add_open = false;
-                        st.modal_edits.ruleset_tag.clear();
-                        st.modal_edits.ruleset_name.clear();
-                        st.modal_edits.ruleset_url.clear();
-                        st.modal_edits.ruleset_error = None;
-                    },
-                )),
+                                    "binary".to_string()
+                                };
+                                let entry = RuleSetEntry {
+                                    tag: tag.clone(),
+                                    name: if name.is_empty() { tag.clone() } else { name },
+                                    source_type: "REMOTE_URL".to_string(),
+                                    format: fmt,
+                                    url: Some(url),
+                                    mirror_aware: false,
+                                    auto_update_interval_hr: 24,
+                                    ..Default::default()
+                                };
+                                st.updating_ruleset_tags.insert(tag);
+                                st.dispatch(AppCommand::SaveRuleSet(Box::new(entry)));
+                                st.modal_edits.ruleset_add_open = false;
+                                st.modal_edits.ruleset_tag.clear();
+                                st.modal_edits.ruleset_name.clear();
+                                st.modal_edits.ruleset_url.clear();
+                                st.modal_edits.ruleset_error = None;
+                            },
+                        )),
+                ),
         ];
         if let Some(err) = state.modal_edits.ruleset_error.as_deref() {
             add_items.push(inline_alert_banner(
@@ -3132,7 +3297,6 @@ pub(super) fn view_rule_sets_modal(
         .trim()
         .to_ascii_lowercase();
     let mut cat_rows: Vec<El> = Vec::new();
-    let mut cat_shown = 0usize;
     for item in &state.rule_sets.catalog {
         if !cat_query.is_empty()
             && !item.tag.to_ascii_lowercase().contains(&cat_query)
@@ -3141,10 +3305,13 @@ pub(super) fn view_rule_sets_modal(
         {
             continue;
         }
-        cat_shown += 1;
         let already = installed_tags.contains(item.tag.as_str());
         let item_tag = item.tag.clone();
         let item_name = item.name.clone();
+        // `UpdateAllRuleSets` only refreshes installed rule sets; never spin uninstalled catalog rows.
+        let item_downloading = state
+            .updating_ruleset_tags
+            .contains(&item.tag.to_ascii_lowercase());
 
         let trailing = if already {
             tiny_tag_pill(
@@ -3152,20 +3319,50 @@ pub(super) fn view_rule_sets_modal(
                 if is_en { "Installed" } else { "已安装" },
                 Some(t.green),
             )
+        } else if item_downloading {
+            row()
+                .key(format!("modal-rs-cat-add-{}", item.tag))
+                .h(30.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .radius(t.radii.pill)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(prism_ring_spinner_paced(
+                    theme,
+                    format!("modal-rs-cat-spin-{}", item.tag),
+                    12.0,
+                    is_gpu,
+                ))
+                .child(
+                    text(if is_en {
+                        "Downloading…"
+                    } else if s.locale == ResolvedLocale::ZhTw {
+                        "下載中…"
+                    } else {
+                        "下载中…"
+                    })
+                    .font(theme.ty.caption_medium)
+                    .color(t.text_muted)
+                    .single_line(),
+                )
         } else {
             prism_pill_button(
                 theme,
-                format!("modal-rs-cat-add-{cat_shown}"),
+                format!("modal-rs-cat-add-{}", item.tag),
                 s.rule_sets_download_btn,
                 Some(HacGlyph::Download),
                 PrismButtonVariant::Secondary,
                 PrismButtonSize::Sm,
-                false,
+                updating_all,
                 move |st: &mut HacAppState| {
+                    st.updating_ruleset_tags
+                        .insert(item_tag.to_ascii_lowercase());
                     st.dispatch(AppCommand::SaveRuleSet(Box::new(RuleSetEntry {
                         tag: item_tag.clone(),
                         name: item_name.clone(),
-                        source_type: "catalog".to_string(),
+                        source_type: "CATALOG".to_string(),
                         format: "binary".to_string(),
                         mirror_aware: true,
                         auto_update_interval_hr: 24,

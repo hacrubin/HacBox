@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HacBox 使用文档</title>
+  <meta name="description" content="HacBox 官方使用文档：策略组多出口分流、免虚拟网卡透明代理、AI Agent CLI 与 MCP、内嵌 Tailscale、模块化 WebDAV 云同步与轻量化模式。" />
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
+  <link rel="stylesheet" href="../styles.css" />
+  <link rel="stylesheet" href="./docs.css" />
+</head>
+<body class="docs-body">
+  <header class="docs-header">
+    <div class="docs-header-inner">
+      <div class="docs-header-left">
+        <button type="button" id="docsMenuBtn" class="ctrl-pill ctrl-icon-btn docs-menu-btn" aria-label="Menu" aria-expanded="false">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+        </button>
+        <a href="../" class="brand-link" aria-label="HacBox Home">
+          <svg class="brand-icon" viewBox="0 0 72 72" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="dhdr-bg" x1="0" y1="0" x2="72" y2="72" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="var(--hb-card)" />
+                <stop offset="100%" stop-color="var(--hb-block)" />
+              </linearGradient>
+              <linearGradient id="dhdr-cube" x1="16" y1="12" x2="60" y2="57" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="var(--hb-primary)" stop-opacity="0.72" />
+                <stop offset="55%" stop-color="var(--hb-primary)" stop-opacity="1" />
+                <stop offset="100%" stop-color="var(--hb-primary)" stop-opacity="0.86" />
+              </linearGradient>
+            </defs>
+            <rect x="0" y="0" width="72" height="72" rx="18" fill="url(#dhdr-bg)" />
+            <rect x="15" y="12" width="45" height="45" rx="11" fill="url(#dhdr-cube)" />
+            <rect x="9" y="24" width="39" height="39" rx="10" fill="white" fill-opacity="0.80" />
+            <rect x="9.8" y="24.8" width="37.4" height="37.4" rx="9.5" stroke="white" stroke-opacity="0.92" stroke-width="1.6" />
+            <rect x="19" y="31" width="25" height="25" rx="6" fill="var(--hb-primary)" fill-opacity="0.28" />
+            <rect x="0.5" y="0.5" width="71" height="71" rx="17.5" stroke="var(--hb-divider)" stroke-width="1" />
+          </svg>
+          <span>HacBox</span>
+        </a>
+        <span class="docs-badge" data-i18n="docsWord">使用文档</span>
+      </div>
+
+      <div class="docs-search-wrap">
+        <label class="docs-search">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
+          </svg>
+          <input id="docsSearch" type="search" autocomplete="off" placeholder="搜索文档内容..." />
+          <kbd>/</kbd>
+        </label>
+        <div id="docsSearchResults" class="docs-search-results" role="listbox" hidden></div>
+      </div>
+
+      <div class="header-controls">
+        <a href="../" class="ctrl-pill docs-home-link" data-i18n="backHome">返回官网</a>
+        <div class="accent-wrap">
+          <button type="button" id="accentTrigger" class="ctrl-pill ctrl-icon-btn" title="强调色" aria-label="强调色" aria-controls="accentPopover" aria-expanded="false">
+            <span class="accent-dot"></span>
+          </button>
+          <div id="accentPopover" class="accent-popover" role="group">
+            <div class="accent-popover-title" data-i18n="accentTitle">强调色</div>
+            <div id="swatchGrid" class="swatch-grid"></div>
+          </div>
+        </div>
+        <button type="button" id="themeToggle" class="ctrl-pill" aria-label="Theme">
+          <span id="themeLabel">浅色</span>
+        </button>
+        <button type="button" id="langToggle" class="ctrl-pill" aria-label="Language">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="docsBackdrop" class="docs-backdrop" hidden></div>
+
+  <div class="docs-shell">
+    <aside id="docsSidebar" class="docs-sidebar" aria-label="Documentation navigation">
+      <nav id="docsNavTree"></nav>
+      <div class="docs-sidebar-foot">
+        <a href="https://github.com/hacrubin/HacBox" target="_blank" rel="noopener">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.53 2.87 8.37 6.84 9.73.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.05 1.53 1.05.9 1.57 2.36 1.12 2.94.86.09-.67.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.72 0 0 .84-.28 2.75 1.05A9.36 9.36 0 0 1 12 6.84c.85 0 1.7.12 2.5.35 1.9-1.33 2.74-1.05 2.74-1.05.55 1.42.2 2.46.1 2.72.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.26 10.26 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z" /></svg>
+          <span>GitHub</span>
+        </a>
+        <a href="https://github.com/hacrubin/HacBox/releases" target="_blank" rel="noopener">Releases ↗</a>
+      </div>
+    </aside>
+
+    <main class="docs-main">
+      <div class="docs-main-inner">
+        <article id="docsArticle" class="docs-article"></article>
+        <nav id="docsPager" class="docs-pager" aria-label="Chapter pagination"></nav>
+      </div>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-inner">
+        <div class="docs-toc-title" data-i18n="onThisPage">本页目录</div>
+        <ul id="docsTocList"></ul>
+        <div class="docs-toc-actions">
+          <button type="button" id="docsBackTop" class="docs-toc-util" data-i18n="backTop">回到顶部 ↑</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <dialog id="docsLightbox" class="docs-lightbox" aria-label="Screenshot preview">
+    <button type="button" id="docsLightboxClose" class="ctrl-pill ctrl-icon-btn docs-lightbox-close" aria-label="Close">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12" /></svg>
+    </button>
+    <img id="docsLightboxImg" alt="" />
+    <p id="docsLightboxCap"></p>
+  </dialog>
+
+  <script type="module" src="./docs.js"></script>
+</body>
+</html>

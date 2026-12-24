@@ -510,7 +510,7 @@ func TestStopIsolatesOutboundAndMetadata(t *testing.T) {
 			old := b.session
 			if scenario == "slowDial" {
 				key := udpKey{src: netip.MustParseAddrPort("192.0.2.2:50123"), dst: netip.MustParseAddrPort("198.51.100.1:53")}
-				old.dispatchUDP(key, 0, 0, []byte("request"))
+				old.dispatchUDP(key, 0, 0, "", []byte("request"))
 				entered = d.started
 			}
 			select {

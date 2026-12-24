@@ -240,6 +240,7 @@ type RoutingRule struct {
 	Domains            string `json:"domains"`
 	DomainSuffixes     string `json:"domainSuffixes"`
 	DomainKeywords     string `json:"domainKeywords"`
+	DomainRegexes      string `json:"domainRegexes,omitempty"`
 	IpCidrs            string `json:"ipCidrs"`
 	RuleSets           string `json:"ruleSets"`
 	Ports              string `json:"ports"`

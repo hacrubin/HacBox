@@ -1061,9 +1061,25 @@ func EvaluateDynamicFilterSignaturesJson(profilesJson string, policyGroupsJson s
 	return string(raw), nil
 }
 
+// OverrideRuleSetsJson keeps Android resolution, pinning and compilation in
+// sync with desktop for rules present only in the override.
+func OverrideRuleSetsJson(raw string) string {
+	tags := override.ExtractReferencedRuleSetTags(raw)
+	if len(tags) == 0 {
+		return "[]"
+	}
+	out, _ := json.Marshal(tags)
+	return string(out)
+}
+
 // ApplyConfigOverrideJson applies prepend/append rules, merged static hosts, DNS overrides,
 // and RFC 7396 JSON Merge Patch onto a compiled sing-box v1.14.6 JSON document.
 func ApplyConfigOverrideJson(configJson string, overrideJson string, subHostsJson string, primaryTag string) (string, error) {
+	return ApplyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, "RULE")
+}
+
+// ApplyConfigOverrideModeJson applies the same mode restrictions as desktop.
+func ApplyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode string) (string, error) {
 	var cfg override.Config
 	if overrideJson != "" {
 		if err := json.Unmarshal([]byte(overrideJson), &cfg); err != nil {
@@ -1074,11 +1090,34 @@ func ApplyConfigOverrideJson(configJson string, overrideJson string, subHostsJso
 	if subHostsJson != "" {
 		_ = json.Unmarshal([]byte(subHostsJson), &subHosts)
 	}
-	out, _, err := override.ApplyToSingBoxJSON(configJson, cfg, subHosts, primaryTag)
+	out, _, err := override.ApplyForMode(configJson, cfg, subHosts, primaryTag, mode)
 	if err != nil {
 		return "", err
 	}
 	return out, nil
+}
+
+// CheckGroupInjections validates the editor draft against compiled membership.
+// Runtime startup keeps unrelated subscription-scoped drafts dormant.
+func CheckGroupInjections(configJson, overrideJson string) error {
+	if strings.TrimSpace(overrideJson) == "" {
+		return nil
+	}
+	var cfg override.Config
+	if err := json.Unmarshal([]byte(overrideJson), &cfg); err != nil {
+		return err
+	}
+	if !cfg.Enabled || len(cfg.AppendNodeGroups) == 0 {
+		return nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(configJson), &root); err != nil {
+		return err
+	}
+	if warnings := override.InjectionWarnings(root, cfg.AppendNodeGroups); len(warnings) > 0 {
+		return fmt.Errorf("%s", warnings[0])
+	}
+	return nil
 }
 
 // GetStatsJson returns live traffic totals (split into proxy & direct), active connection count,

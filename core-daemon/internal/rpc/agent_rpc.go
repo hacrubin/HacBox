@@ -135,6 +135,10 @@ func (s *Server) agentRequest(ep *agentEndpoint, method string, raw json.RawMess
 	var err error
 	if need == agent.Read {
 		value, err = s.agentRead(method, raw, p.Limit, scope)
+	} else if method == "agent/policy/test" || method == "agent/nodes/test" {
+		// Probes may block on the network for tens of seconds. Never queue a hot
+		// selection behind one, or start unbounded overlapping probe batches.
+		value, err = s.agentWrite(ep, method, scope, p)
 	} else {
 		s.agent.writes.Lock()
 		defer s.agent.writes.Unlock()
@@ -145,6 +149,8 @@ func (s *Server) agentRequest(ep *agentEndpoint, method string, raw json.RawMess
 	}
 	// Never expose parser errors, wrapped engine errors or user input on this transport.
 	switch {
+	case errors.Is(err, errProbeBusy):
+		return nil, &RPCError{Code: -32013, Message: errProbeBusy.Error()}
 	case errors.Is(err, agent.ErrAmbiguous):
 		return nil, &RPCError{Code: -32010, Message: agent.ErrAmbiguous.Error()}
 	case errors.Is(err, agent.ErrPortConflict):
@@ -602,6 +608,10 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		result["snapshotId"] = action.SnapshotID
 	}
 	result["canUndo"] = action.CanUndo
+	if method == "agent/policy/test" || method == "agent/nodes/test" {
+		s.agent.writes.Lock()
+		defer s.agent.writes.Unlock()
+	}
 	if err := history.Record(action); err != nil {
 		result["warnings"] = []string{"Change applied but audit recording failed."}
 	}
@@ -646,6 +656,81 @@ func (s *Server) checkAgentDesktopLocked(method string, next *store.Store) error
 	return errAgentNeedsDesktop
 }
 
+func probeableGroup(groups []model.OutboundGroupSnapshot, tag string) bool {
+	byTag := make(map[string][]string, len(groups))
+	for _, g := range groups {
+		byTag[g.Tag] = g.All
+	}
+	if _, ok := byTag[tag]; !ok {
+		return false
+	}
+	seen := map[string]bool{}
+	todo := []string{tag}
+	for len(todo) > 0 {
+		t := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		if children, ok := byTag[t]; ok {
+			todo = append(todo, children...)
+			continue
+		}
+		if t != "" && t != "direct" && t != "block" {
+			return true
+		}
+	}
+	return false
+}
+
+type agentProbe struct {
+	key        [3]string
+	generation uint64
+	done       chan struct{}
+	err        error
+}
+
+// Share network I/O only. Each caller validates its own permissions and
+// records its own receipt. No configuration lock is held while waiting.
+func (s *Server) probeOnce(key [3]string, run func() error) error {
+	s.opMu.Lock()
+	gen := s.runtimeGen
+	s.opMu.Unlock()
+	a := &s.agent
+	a.probes.Lock()
+	if current := a.probe; current != nil {
+		a.probes.Unlock()
+		if current.key != key || current.generation != gen {
+			return errProbeBusy
+		}
+		select {
+		case <-current.done:
+			return current.err
+		case <-s.stopCh:
+			return errAgentCoreStopped
+		}
+	}
+	current := &agentProbe{key: key, generation: gen, done: make(chan struct{}), err: errAgentCoreStopped}
+	a.probe = current
+	a.probes.Unlock()
+	defer func() {
+		a.probes.Lock()
+		a.probe = nil
+		close(current.done)
+		a.probes.Unlock()
+	}()
+	current.err = run()
+	s.opMu.Lock()
+	if gen != s.runtimeGen {
+		current.err = errAgentCoreStopped
+	}
+	s.opMu.Unlock()
+	return current.err
+}
+
+var errProbeBusy = errors.New("latency test already running")
+
 func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentParams, ids []int64, result map[string]any, dry bool) error {
 	if strings.HasPrefix(method, "agent/core/") {
 		s.opMu.Lock()
@@ -673,8 +758,13 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 	if method == "agent/tailscale/exitNodeSet" {
 		return s.agentExitNode(ep, p.ID, dry)
 	}
-	if method == "agent/policy/test" && !s.engine.IsRunning() {
-		return errAgentCoreStopped
+	if method == "agent/policy/test" {
+		if !s.engine.IsRunning() {
+			return errAgentCoreStopped
+		}
+		if !probeableGroup(s.engine.OutboundGroups(), p.Group) {
+			return agent.ErrInvalid
+		}
 	}
 	if dry {
 		return nil
@@ -701,17 +791,29 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 		} else {
 			result["closed"] = s.engine.CloseConnection(p.ID)
 		}
-	case "agent/nodes/test":
-		if _, err := s.runUrlTestBatch(ids); err != nil {
+	case "agent/nodes/test", "agent/policy/test":
+		err := s.probeOnce([3]string{method, p.Group, p.ID}, func() error {
+			if method == "agent/nodes/test" {
+				_, err := s.runUrlTestBatch(ids)
+				return err
+			}
+			raw, _ := json.Marshal(map[string]string{"groupTag": p.Group})
+			_, err := s.dispatch("policy/testGroup", raw)
+			return err
+		})
+		if err != nil {
 			return err
 		}
-		result["nodes"] = agent.RedactNodes(s.stateSnapshot(), p.Group, "")
-	case "agent/policy/test":
-		raw, _ := json.Marshal(map[string]string{"groupTag": p.Group})
-		if _, err := s.dispatch("policy/testGroup", raw); err != nil {
-			return err
+		if !s.agentActive(ep) {
+			return agent.ErrDenied
 		}
-		result["groups"] = agent.RedactPolicy(s.stateSnapshot())
+		snap := s.stateSnapshot()
+		if method == "agent/nodes/test" {
+			result["nodes"] = agent.RedactNodes(snap, p.Group, "")
+		} else {
+			snap.RuntimeGroups = s.engine.OutboundGroups()
+			result["groups"] = agent.RedactPolicy(snap)
+		}
 	default:
 		return agent.ErrDenied
 	}

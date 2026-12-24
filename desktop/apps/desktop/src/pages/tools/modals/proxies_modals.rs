@@ -409,6 +409,63 @@ pub(super) fn view_node_editor_modal(
 
     let mut body: Vec<El> = vec![top_row];
 
+    if !state.groups.is_empty() {
+        let effective_gid =
+            if draft.group_id > 0 && state.groups.iter().any(|g| g.id == draft.group_id) {
+                draft.group_id
+            } else {
+                state
+                    .groups
+                    .iter()
+                    .find(|g| g.id == state.effective_proxy_group_id())
+                    .or_else(|| state.groups.first())
+                    .map(|g| g.id)
+                    .unwrap_or(1)
+            };
+        let selected_gid = effective_gid.to_string();
+        let group_opts: Vec<PrismSelectOption> = state
+            .groups
+            .iter()
+            .map(|g| PrismSelectOption::new(g.id.to_string(), g.name.clone()))
+            .collect();
+        let group_label = if is_en {
+            "Target Group"
+        } else {
+            "所属分组"
+        };
+        body.push(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text(group_label)
+                        .font(theme.ty.caption_medium)
+                        .color(t.text_muted)
+                        .pl(4.0),
+                )
+                .child(prism_select(
+                    theme,
+                    "modal-node-group-select",
+                    group_label,
+                    &group_opts,
+                    &selected_gid,
+                    state.is_popover_open("modal-node-group-select"),
+                    false,
+                    Placement::BottomStart,
+                    |st: &mut HacAppState| st.toggle_popover("modal-node-group-select"),
+                    |st: &mut HacAppState, val: &str| {
+                        if let Ok(gid) = val.parse::<i64>()
+                            && let ActiveModal::NodeEditor(ref mut d) = st.modal
+                        {
+                            d.group_id = gid;
+                        }
+                    },
+                    |st: &mut HacAppState| st.close_popover(),
+                    layer,
+                )),
+        );
+    }
+
     if is_custom {
         body.push(labeled_textarea(
             theme,

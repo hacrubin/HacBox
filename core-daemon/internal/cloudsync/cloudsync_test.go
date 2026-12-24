@@ -990,7 +990,7 @@ func TestRound4IncompleteSubscriptionsAndroidSuffixesAndCanonicalHashVector(t *t
 
 	// User request: Desktop preserves Android's localDnsDomainSuffixes across pull & push even when Desktop edits proxy_network.
 	androidNet := SyncState{Settings: model.DefaultAppSettings()}
-	androidNet.Settings.LocalDnsDomainSuffixes = "campus.edu, corp.local"
+	androidNet.Settings.LocalDnsDomainSuffixes = "office.example.test, corp.local"
 	androidPayload, _, err := eng.ComposePushPayload(androidNet, nil, []string{ModuleProxyNetwork}, "android")
 	if err != nil {
 		t.Fatalf("compose androidNet: %v", err)
@@ -1002,7 +1002,7 @@ func TestRound4IncompleteSubscriptionsAndroidSuffixesAndCanonicalHashVector(t *t
 	if err != nil {
 		t.Fatalf("desktop push proxy_network: %v", err)
 	}
-	if deskPushed.SharedSettings.LocalDnsDomainSuffixes != "campus.edu, corp.local" {
+	if deskPushed.SharedSettings.LocalDnsDomainSuffixes != "office.example.test, corp.local" {
 		t.Fatalf("expected Android localDnsDomainSuffixes preserved on Desktop push, got %q", deskPushed.SharedSettings.LocalDnsDomainSuffixes)
 	}
 	// Case B: Desktop pulls Android backup -> stores LocalDnsDomainSuffixes -> inspect shows changed=false!
@@ -1010,7 +1010,7 @@ func TestRound4IncompleteSubscriptionsAndroidSuffixesAndCanonicalHashVector(t *t
 	if err != nil {
 		t.Fatalf("desktop pull proxy_network: %v", err)
 	}
-	if deskPulled.Settings.LocalDnsDomainSuffixes != "campus.edu, corp.local" {
+	if deskPulled.Settings.LocalDnsDomainSuffixes != "office.example.test, corp.local" {
 		t.Fatalf("expected Desktop settings to retain localDnsDomainSuffixes, got %q", deskPulled.Settings.LocalDnsDomainSuffixes)
 	}
 
@@ -1186,13 +1186,13 @@ func TestRound5RealTopologyCompileLegacyV1OverrideDnsSuffixClearAndStrictV1Schem
 
 	// P1-07: Full 5-step Android DNS suffix lifecycle — Desktop MUST NOT resurrect a suffix Android cleared!
 	phoneSet := SyncState{Settings: model.DefaultAppSettings()}
-	phoneSet.Settings.LocalDnsDomainSuffixes = "campus.edu"
+	phoneSet.Settings.LocalDnsDomainSuffixes = "office.example.test"
 	cloudV1, _, err := eng.ComposePushPayload(phoneSet, nil, []string{ModuleProxyNetwork}, "android")
 	if err != nil {
 		t.Fatalf("step1 phone push: %v", err)
 	}
 	deskCached, _, err := eng.ApplyPullPayload(SyncState{Settings: model.DefaultAppSettings()}, &cloudV1, []string{ModuleProxyNetwork}, "windows")
-	if err != nil || deskCached.Settings.LocalDnsDomainSuffixes != "campus.edu" {
+	if err != nil || deskCached.Settings.LocalDnsDomainSuffixes != "office.example.test" {
 		t.Fatalf("step2 desk pull: %+v err=%v", deskCached.Settings.LocalDnsDomainSuffixes, err)
 	}
 	phoneCleared := SyncState{Settings: model.DefaultAppSettings()}
@@ -1201,7 +1201,7 @@ func TestRound5RealTopologyCompileLegacyV1OverrideDnsSuffixClearAndStrictV1Schem
 	if err != nil {
 		t.Fatalf("step3 phone clear push: %v", err)
 	}
-	// Step 4: Desktop STILL has stale "campus.edu" locally, edits TunMtu=1500, and pushes proxy_network!
+	// Step 4: Desktop STILL has stale "office.example.test" locally, edits TunMtu=1500, and pushes proxy_network!
 	deskCached.Settings.TunMtu = 1500
 	cloudV3, _, err := eng.ComposePushPayload(deskCached, &cloudV2, []string{ModuleProxyNetwork}, "windows")
 	if err != nil {
@@ -1925,5 +1925,14 @@ func TestExtractPropfindETagCanonicalURLMatching(t *testing.T) {
 				t.Fatalf("href=%q: got %q, want %q", tc.href, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReconcileOverrideRuleReferences(t *testing.T) {
+	r := preservedNodeReconciliation{confirmed: map[int64]int64{2: 3}}
+	raw := `{"enabled":true,"prependRules":["DOMAIN-REGEX,node:2,node:2"],"appendRules":["MATCH,node:4"],"opaque":"node:2"}`
+	next := r.reconcileOverrideJSON(raw)
+	if !strings.Contains(next, "DOMAIN-REGEX,node:2,node:3") || !strings.Contains(next, "MATCH,REJECT") || !strings.Contains(next, `"opaque":"node:2"`) {
+		t.Fatal(next)
 	}
 }

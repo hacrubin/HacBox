@@ -13,8 +13,8 @@ func TestBuildBypassDomainsIncludesCustomManualDirectRulesOnly(t *testing.T) {
 			ID:             1,
 			Name:           "Intranet Direct",
 			Enabled:        true,
-			Domains:        "intranet.example.edu.cn",
-			DomainSuffixes: "bbs.example.org, .campus.example.edu.cn",
+			Domains:        "intranet.example.test",
+			DomainSuffixes: "bbs.example.org, .internal.example.test",
 			Outbound:       "direct",
 		},
 		{
@@ -42,7 +42,7 @@ func TestBuildBypassDomainsIncludesCustomManualDirectRulesOnly(t *testing.T) {
 	}
 
 	got := BuildBypassDomains(rules)
-	for _, want := range []string{"intranet.example.edu.cn", "bbs.example.org", "*.bbs.example.org", "campus.example.edu.cn", "*.campus.example.edu.cn"} {
+	for _, want := range []string{"intranet.example.test", "bbs.example.org", "*.bbs.example.org", "internal.example.test", "*.internal.example.test"} {
 		if !slices.Contains(got, want) {
 			t.Fatalf("expected bypass list to contain %q, got %v", want, got)
 		}

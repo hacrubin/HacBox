@@ -1225,7 +1225,7 @@ class CoreController(
                     if (SubscriptionCompat.canSelect(config)) {
                         profile to config
                     } else {
-                        repository.updateLatency(profile.id, 0)
+                        repository.updateLatency(profile, 0)
                         _testingProfileIds.update { it - profile.id }
                         null
                     }
@@ -1272,7 +1272,7 @@ class CoreController(
                         }
                         _testingProfileIds.update { it - profile.id }
                         pendingUpdates += scope.launch {
-                            repository.updateLatency(profile.id, normalized)
+                            repository.updateLatency(profile, normalized)
                         }
                     }
 
@@ -1350,7 +1350,7 @@ class CoreController(
                     if (liveMs == 0) {
                         recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: live probe failed")
                     }
-                    repository.updateLatency(profile.id, liveMs)
+                    repository.updateLatency(profile, liveMs)
                     _runtimeGroups.value = CoreBridge.getOutboundGroups()
                     return
                 }
@@ -1378,7 +1378,7 @@ class CoreController(
                 )
                 val compiled = compiledRes.getOrElse {
                     recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: topology compilation failed")
-                    repository.updateLatency(profile.id, 0)
+                    repository.updateLatency(profile, 0)
                     return
                 }
                 SingBoxConfigBuilder.buildUrlTestConfigFromTopology(compiled, settings)
@@ -1404,7 +1404,7 @@ class CoreController(
                 recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: ${urlTestFailureDetail(err.message)}")
                 0
             }
-            repository.updateLatency(profile.id, latency)
+            repository.updateLatency(profile, latency)
             if (CoreBridge.isRunning()) {
                 CoreBridge.setOutboundDelay(nodeTag, latency)
                 _runtimeGroups.value = CoreBridge.getOutboundGroups()
@@ -1413,7 +1413,7 @@ class CoreController(
             throw e
         } catch (_: Throwable) {
             recordLocalLog(3, "URLTest [${profile.protocolEnum.shortTag}]: probe failed")
-            runCatching { repository.updateLatency(profile.id, 0) }
+            runCatching { repository.updateLatency(profile, 0) }
         } finally {
             _testingProfileIds.update { it - profile.id }
         }
@@ -1540,6 +1540,12 @@ class CoreController(
             tailscale = cur.tailscale.copy(authKey = ""),
         )
         return validateAndBuildCandidateConfig(context, candidate, requireNodeForPreview = true)
+            .mapCatching { compiled ->
+                if (candidate.policyGroupsEnabled && candidate.outboundMode != OutboundMode.DIRECT) {
+                    CoreBridge.checkGroupInjections(compiled, overrideJson)
+                }
+                compiled
+            }
     }
 
     /**
@@ -1562,6 +1568,10 @@ class CoreController(
             val candidate = current.copy(overrideJson = overrideJson)
             val check = validateAndBuildCandidateConfig(appCtx, candidate, requireNodeForPreview = false)
             if (check.isFailure) return@withLock check.map { 0L }
+            if (candidate.policyGroupsEnabled && candidate.outboundMode != OutboundMode.DIRECT) {
+                runCatching { CoreBridge.checkGroupInjections(check.getOrThrow(), overrideJson) }
+                    .onFailure { return@withLock Result.failure<Long>(it) }
+            }
             repository.settings.update { it.copy(overrideJson = overrideJson) }
             Result.success(settingsCommitSeq.incrementAndGet())
         }
@@ -1970,7 +1980,11 @@ class CoreController(
      * strict 5s per-node timeout, and real-time streaming updates into Room + live runtime group snapshots.
      */
     fun testPolicyGroup(groupTag: String, onDone: ((Int) -> Unit)? = null) {
-        if (_testingGroupTags.value.contains(groupTag)) return
+        while (true) {
+            val active = _testingGroupTags.value
+            if (groupTag in active) return
+            if (_testingGroupTags.compareAndSet(active, active + groupTag)) break
+        }
         scope.launch {
             // Seed reachable leaf profile IDs into _testingProfileIds so each node stops spinning
             // and reveals its fresh latency the instant its streamed callback arrives.
@@ -1989,13 +2003,14 @@ class CoreController(
                 }
             }
             collectLeaves(groupTag)
-            _testingGroupTags.update { it + groupTag }
             if (leafIds.isNotEmpty()) {
                 _testingProfileIds.update { it + leafIds }
             }
             val pendingUpdates = java.util.Collections.synchronizedList(mutableListOf<Job>())
             val lastSnapRefreshMs = AtomicLong(0L)
             try {
+                val epoch = _activeControllerStatus.value.runEpoch
+                val expected = repository.getAllProfiles().associateBy { it.id }
                 val settings = repository.settings.current()
                 val concurrency = settings.urlTestConcurrency.coerceIn(1, 64)
                 val res = CoreBridge.testOutboundGroupStream(
@@ -2004,6 +2019,7 @@ class CoreController(
                     concurrency = concurrency,
                     timeoutMs = 5000,
                 ) { tag, ms, _ ->
+                    if (_activeControllerStatus.value.runEpoch != epoch) return@testOutboundGroupStream
                     val normalized = if (ms > 0) ms else 0
                     val pid = tag.removePrefix("node_").toLongOrNull()
                     if (tag.isNotBlank()) {
@@ -2030,7 +2046,9 @@ class CoreController(
                     if (pid != null && pid > 0L) {
                         _testingProfileIds.update { it - pid }
                         pendingUpdates += scope.launch {
-                            repository.updateLatency(pid, normalized)
+                            if (_activeControllerStatus.value.runEpoch == epoch) {
+                                expected[pid]?.let { repository.updateLatency(it, normalized) }
+                            }
                         }
                     }
                     val now = System.currentTimeMillis()

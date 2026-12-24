@@ -280,8 +280,10 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
         }
 
         private suspend fun policy() {
-            val group = CoreBridge.getOutboundGroups().single { it.tag == p.group }
-            if (method.endsWith("/test")) {
+        val groups = CoreBridge.getOutboundGroups()
+        val group = requireNotNull(groups.singleOrNull { it.tag == p.group })
+        if (method.endsWith("/test")) {
+            require(hasProbeTarget(groups, group.tag))
                 authorize()
                 if (!p.dryRun) controller.testPolicyGroup(group.tag)
                 queued = !p.dryRun

@@ -558,3 +558,54 @@ func TestFinalOutboundWaitsForOwnedPolicySync(t *testing.T) {
 		t.Fatal("removing the last policy group bypassed the final route")
 	}
 }
+
+func TestMergeSubscriptionRuleAnchors(t *testing.T) {
+	block := model.RoutingRule{ID: 9, Domains: "qa.test", Outbound: "block", Enabled: true}
+	local := model.RoutingRule{ID: 13, Domains: "qa.test", Outbound: "direct", Enabled: true, UserManaged: true, OrderIndex: 1}
+	fresh := block
+	fresh.ID = 55
+	fresh.Name = "renamed"
+	extra := fresh
+	extra.Domains = "different.test"
+	old := []model.RoutingRule{local, block}
+	for _, incoming := range [][]model.RoutingRule{{fresh}, {extra, fresh}, {fresh, extra}, {extra}} {
+		got := mergeSubscriptionRules(old, incoming)
+		for i, r := range got {
+			if r.OrderIndex != i {
+				t.Fatal(got)
+			}
+		}
+		if got[0].Outbound != "block" || len(got) != len(incoming)+1 {
+			t.Fatal(got)
+		}
+	}
+	second := block
+	second.OrderIndex = 1
+	second.ID = 11
+	local.OrderIndex = 2
+	got := mergeSubscriptionRules([]model.RoutingRule{block, second, local}, []model.RoutingRule{fresh, fresh})
+	if got[2].ID != 13 {
+		t.Fatal(got)
+	}
+}
+func TestRejectProbeAfterProfileReuse(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.SaveProfile(model.ProxyProfile{Name: "A", Config: model.ProxyConfig{Server: "a.test", ServerPort: 443}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.SetProbeLatency(p, 20) {
+		t.Fatal("fresh result lost")
+	}
+	changed := p
+	changed.Config.Server = "b.test"
+	if _, err = s.SaveProfile(changed); err != nil {
+		t.Fatal(err)
+	}
+	if s.SetProbeLatency(p, 55) {
+		t.Fatal("stale result accepted")
+	}
+}
