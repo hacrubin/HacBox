@@ -687,7 +687,7 @@ func BuildRuntimeConfigWithScopedTopology(
 		rsArr := make([]any, 0, len(activeRuleSetOrder))
 		for _, tag := range activeRuleSetOrder {
 			rsPath := normalizedPaths[tag]
-			// Only a disposable sync preview can supply a deferred path.
+			// Only disposable validation previews can supply deferred paths.
 			if rsPath == DeferredRuleSetPath {
 				rsArr = append(rsArr, map[string]any{"type": "inline", "tag": tag, "rules": []any{map[string]any{"domain": []string{"preview.invalid"}}}})
 				continue

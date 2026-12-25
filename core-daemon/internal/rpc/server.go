@@ -2071,49 +2071,36 @@ func (s *Server) startCoreChecked(check func() error) (err error) {
 	return s.startRequestedCoreLocked()
 }
 
-// No host integration or user-supplied listeners run during bootstrap.
-func (s *Server) bootstrapPendingCustomRuleSetsBeforeStart(ctx context.Context) {
-	if s.rules == nil {
-		return
+// pendingBootstrapRuleSets is read-only. A start preview and the actual start
+// must agree on which missing dependencies the selected node can fetch.
+func (s *Server) pendingBootstrapRuleSets(source *store.Store, settings model.AppSettings) (int64, []model.RuleSetEntry) {
+	if s.rules == nil || !strings.EqualFold(settings.OutboundMode, "RULE") {
+		return 0, nil
 	}
-	settings := s.store.Settings()
-	if !strings.EqualFold(settings.OutboundMode, "RULE") {
-		return
+	custom := source.CustomRuleSets()
+	if len(custom) == 0 {
+		return 0, nil
 	}
-	custom := s.store.CustomRuleSets()
-	var missing []model.RuleSetEntry
-	for _, rs := range custom {
-		if engine.IsBundledRuleSetTag(rs.Tag) || rs.LastUpdatedMs > 0 {
-			continue
-		}
-		if _, ready := s.rules.LocalFileInfo(rs.Tag, rs.Format); !ready {
-			missing = append(missing, rs)
-		}
-	}
-	if len(missing) == 0 {
-		return
-	}
-
-	active, ok := s.store.GetProfile(settings.SelectedProfileId)
+	active, ok := source.GetProfile(settings.SelectedProfileId)
 	if !ok {
-		all := s.store.Profiles()
+		all := source.Profiles()
 		if len(all) == 0 {
-			return
+			return 0, nil
 		}
 		active = all[0]
 	}
 	// Raw custom configurations own their listeners and cannot be repurposed
 	// as a loopback-only bootstrap proxy.
 	if active.Config.Protocol == model.ProtocolCustom {
-		return
+		return 0, nil
 	}
-	activeID := active.ID
-	var missingErr *config.MissingRuleSetsError
-	if _, err := s.buildRuntimeFromStore(s.store, activeID, settings, settings.OverrideJson); !errors.As(err, &missingErr) {
-		return
+
+	// Match runtimeBuilder.build even when the selected profile was removed.
+	groupID := active.GroupID
+	if groupID <= 0 {
+		groupID = settings.SelectedGroupId
 	}
-	groupID := s.activeRoutingGroupIDFromStore(s.store, settings)
-	rules, _ := s.store.EffectiveRoutingForGroup(groupID, settings.PolicyGroupsEnabled, settings.ActiveRoutingProfileID)
+	rules, _ := source.EffectiveRoutingForGroup(groupID, settings.PolicyGroupsEnabled, settings.ActiveRoutingProfileID)
 	requested := make(map[string]bool)
 	for _, r := range rules {
 		if r.Enabled {
@@ -2127,8 +2114,28 @@ func (s *Server) bootstrapPendingCustomRuleSetsBeforeStart(ctx context.Context) 
 			requested[tag] = true
 		}
 	}
-	missing = slices.DeleteFunc(missing, func(rs model.RuleSetEntry) bool { return !requested[strings.ToLower(rs.Tag)] })
+
+	var missing []model.RuleSetEntry
+	for _, rs := range custom {
+		if !requested[strings.ToLower(rs.Tag)] || engine.IsBundledRuleSetTag(rs.Tag) || rs.LastUpdatedMs > 0 {
+			continue
+		}
+		if _, ready := s.rules.LocalFileInfo(rs.Tag, rs.Format); !ready {
+			missing = append(missing, rs)
+		}
+	}
+	return active.ID, missing
+}
+
+// No host integration or user-supplied listeners run during bootstrap.
+func (s *Server) bootstrapPendingCustomRuleSetsBeforeStart(ctx context.Context) {
+	settings := s.store.Settings()
+	activeID, missing := s.pendingBootstrapRuleSets(s.store, settings)
 	if len(missing) == 0 || ctx.Err() != nil {
+		return
+	}
+	var missingErr *config.MissingRuleSetsError
+	if _, err := s.buildRuntimeFromStore(s.store, activeID, settings, settings.OverrideJson); !errors.As(err, &missingErr) {
 		return
 	}
 

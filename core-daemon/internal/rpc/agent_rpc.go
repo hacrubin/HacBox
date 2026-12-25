@@ -240,7 +240,7 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 	case "agent/override/preview":
 		view, _ := s.store.PrepareSubscription()
 		warnings := []string{}
-		valid := s.checkOverride(view, &warnings) == nil
+		valid := s.checkOverride(view, &warnings, false) == nil
 		if !valid {
 			warnings = append(warnings, "Invalid RULE configuration or unresolved injection")
 		}
@@ -309,7 +309,7 @@ func snapshotField(key string) bool {
 	return agent.AllowedSetting(key)
 }
 
-func (s *Server) agentCheck(view *store.Store, allowEmpty bool) error {
+func (s *Server) agentCheck(view *store.Store, allowEmpty bool, deferredRuleSets ...string) error {
 	st := view.Settings()
 	if s.checkRemotePort(st) != nil {
 		return agent.ErrPortConflict
@@ -324,6 +324,7 @@ func (s *Server) agentCheck(view *store.Store, allowEmpty bool) error {
 	}
 	builder := s.previewBuilder()
 	builder.allowMissingOverrideNodes = true
+	builder.deferredRuleSets = deferredRuleSets
 	built, ok, err := builder.buildCandidate(view, st, st.OverrideJson)
 	if err != nil || !ok || built == nil || s.engine.CheckConfigWithController(built.ConfigJSON, st.ExternalController) != nil {
 		return agent.ErrConfig
@@ -692,7 +693,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		}
 		if oldOverride != nil {
 			var warnings []string
-			if s.checkOverride(view, &warnings) != nil {
+			if s.checkOverride(view, &warnings, restore.Override != nil) != nil {
 				return false, agent.ErrConfig
 			}
 			result["warnings"] = warnings
@@ -976,8 +977,20 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 			// The desktop may have committed a new configuration while this
 			// operation waited for the previous runtime transition.
 			view, _ := s.store.PrepareSubscription()
-			if err := s.agentCheck(view, false); err != nil {
+			var deferred []string
+			if dry && method == "agent/core/start" && s.state != model.StateRunning {
+				// Use the same dependencies as startCoreChecked, without downloading
+				// files or starting a temporary proxy during a preview.
+				_, pending := s.pendingBootstrapRuleSets(view, view.Settings())
+				for _, entry := range pending {
+					deferred = append(deferred, entry.Tag)
+				}
+			}
+			if err := s.agentCheck(view, false, deferred...); err != nil {
 				return err
+			}
+			if len(deferred) > 0 {
+				result["warnings"] = []string{"Startup will try to download missing custom rule sets through the selected node and validate their contents."}
 			}
 		}
 		if !s.manageSysProxyInCore() && method != "agent/core/resetNetwork" {

@@ -37,6 +37,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -108,7 +109,8 @@ import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 
 private enum class TrafficPeriod { DAY, WEEK, MONTH }
@@ -169,6 +171,21 @@ private data class DomainTrafficAgg(
     val downTotal: Long get() = proxyDown + directDown
     val upTotal: Long get() = proxyUp + directUp
     val totalBytes: Long get() = proxyTotal + directTotal
+}
+
+// Each range owns its own state. A previous collector cannot publish into the
+// next range, and a null result means Room has not delivered the first rows yet.
+@Composable
+private fun <T> Flow<List<T>>.collectTrafficRows(): List<T>? {
+    val owner = LocalLifecycleOwner.current
+    val source = this
+    val rows = remember(source) { mutableStateOf<List<T>?>(null) }
+    LaunchedEffect(source, owner) {
+        owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            source.collect { rows.value = it }
+        }
+    }
+    return rows.value
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -236,58 +253,40 @@ fun TrafficStatsScreen(
         TrafficPeriod.MONTH -> monthStartKey
     }
 
-    // Recreate collectors as well as the result when a query changes. An old
-    // State value must never be relabelled as a different day or range.
-    val dailyRows by androidx.compose.runtime.key(repository, startKey) {
-        remember(repository, startKey) {
-            repository.observeAppTrafficDailySince(startKey)
-        }.collectAsStateWithLifecycle(initialValue = emptyList())
-    }
-
-    val nodeDailyRows by androidx.compose.runtime.key(repository, startKey, rankTab) {
-        remember(repository, startKey, rankTab) {
-            if (rankTab == TrafficRankTab.NODES) {
-                repository.observeNodeTrafficDailySince(startKey)
-            } else {
-                flowOf(emptyList())
-            }
-        }.collectAsStateWithLifecycle(initialValue = emptyList())
-    }
-
-    val domainDailyRows by androidx.compose.runtime.key(repository, startKey, rankTab) {
-        remember(repository, startKey, rankTab) {
-            if (rankTab == TrafficRankTab.DOMAINS) {
-                repository.observeDomainTrafficDailySince(startKey)
-            } else {
-                flowOf(emptyList())
-            }
-        }.collectAsStateWithLifecycle(initialValue = emptyList())
-    }
-
-    val hourlyRows by androidx.compose.runtime.key(repository, todayKey, period) {
-        remember(repository, todayKey, period) {
-            if (period == TrafficPeriod.DAY) {
-                repository.observeTrafficHourlyForDay(todayKey)
-            } else {
-                flowOf(emptyList())
-            }
-        }.collectAsStateWithLifecycle(initialValue = emptyList())
+    // Keep the three rankings warm for this range. Tabs only select which rows to render.
+    val dailyRows = remember(repository, startKey) {
+        repository.observeAppTrafficDailySince(startKey)
+    }.collectTrafficRows()
+    val domainDailyRows = remember(repository, startKey) {
+        repository.observeDomainTrafficDailySince(startKey)
+    }.collectTrafficRows()
+    val nodeDailyRows = remember(repository, startKey) {
+        repository.observeNodeTrafficDailySince(startKey)
+    }.collectTrafficRows()
+    val hourlyRows = if (period == TrafficPeriod.DAY) {
+        remember(repository, todayKey) {
+            repository.observeTrafficHourlyForDay(todayKey)
+        }.collectTrafficRows()
+    } else {
+        emptyList()
     }
 
     val hasAnyHistory by remember(repository) {
         repository.observeHasAnyTrafficHistory()
-    }.collectAsStateWithLifecycle(initialValue = false)
+    }.collectAsStateWithLifecycle(initialValue = null)
 
     LaunchedEffect(period) {
         selectedBarIdx = null
         expandedKey = null
     }
 
-    val query = TrafficQuery(startKey, todayKey, includeProxy, includeDirect, minBytesThreshold, hasAnyHistory)
-    var overview by remember(period, query) { mutableStateOf(TrafficOverviewState()) }
+    // Only a confirmed clear invalidates all rankings. Initial history detection
+    // need not block a table that has already emitted its own rows.
+    val query = TrafficQuery(startKey, todayKey, includeProxy, includeDirect, minBytesThreshold, hasAnyHistory != false)
+    var overviewResult by remember(period, query) { mutableStateOf<TrafficOverviewState?>(null) }
     LaunchedEffect(period, query, dailyRows, hourlyRows) {
-        if (!hasAnyHistory) return@LaunchedEffect
-        overview = withContext(Dispatchers.Default) {
+        if (!query.hasHistory || dailyRows == null || hourlyRows == null) return@LaunchedEffect
+        overviewResult = withContext(Dispatchers.Default) {
             ensureActive()
             val activeDaily = dailyRows.filter { it.dayKey in startKey..todayKey }
             var totalProxyUp = 0L
@@ -377,6 +376,7 @@ fun TrafficStatsScreen(
             )
         }
     }
+    val overview = overviewResult ?: TrafficOverviewState()
     val proxyTotal = overview.proxyTotal
     val directTotal = overview.directTotal
     val downTotal = overview.downTotal
@@ -386,12 +386,10 @@ fun TrafficStatsScreen(
     val appRanking = overview.appRanking
     val maxAppBytes = overview.maxAppBytes
 
-    var domainRanking by remember(query, rankTab) {
-        mutableStateOf<List<DomainTrafficAgg>>(emptyList())
-    }
-    LaunchedEffect(rankTab, hasAnyHistory, domainDailyRows, startKey, todayKey, includeProxy, includeDirect, minBytesThreshold) {
-        if (rankTab != TrafficRankTab.DOMAINS || !hasAnyHistory) return@LaunchedEffect
-        domainRanking = withContext(Dispatchers.Default) {
+    var domainResult by remember(query) { mutableStateOf<List<DomainTrafficAgg>?>(null) }
+    LaunchedEffect(query, domainDailyRows) {
+        if (!query.hasHistory || domainDailyRows == null) return@LaunchedEffect
+        domainResult = withContext(Dispatchers.Default) {
             ensureActive()
             val grouped = LinkedHashMap<String, LongArray>()
             for (row: DomainTrafficDailyEntity in domainDailyRows) {
@@ -421,28 +419,24 @@ fun TrafficStatsScreen(
                 .take(50)
         }
     }
+    val domainRanking = domainResult.orEmpty()
     val maxDomainBytes = remember(domainRanking) {
         domainRanking.firstOrNull()?.totalBytes?.coerceAtLeast(1L) ?: 1L
     }
 
-    var displayedNodes by remember(query, rankTab) {
-        mutableStateOf<List<Pair<NodeTrafficTotal, ProxyProfileEntity?>>>(emptyList())
-    }
-    LaunchedEffect(rankTab, hasAnyHistory, nodeDailyRows, profiles, startKey, todayKey, includeProxy, minBytesThreshold) {
-        if (rankTab != TrafficRankTab.NODES || !hasAnyHistory) return@LaunchedEffect
-        displayedNodes = withContext(Dispatchers.Default) {
-            ensureActive()
-            val ranked = rankNodeTraffic(nodeDailyRows, startKey, todayKey, includeProxy, minBytesThreshold).take(20)
-            if (ranked.isEmpty()) {
-                emptyList()
-            } else {
-                val byId = profiles.associateBy { it.id }
-                ranked.map { it to byId[it.profileId] }
-            }
+    // Profile counters and latency change independently of the ranked daily totals.
+    var nodeResult by remember(query) { mutableStateOf<List<NodeTrafficTotal>?>(null) }
+    LaunchedEffect(query, nodeDailyRows) {
+        if (!query.hasHistory || nodeDailyRows == null) return@LaunchedEffect
+        nodeResult = withContext(Dispatchers.Default) {
+            rankNodeTraffic(nodeDailyRows, startKey, todayKey, includeProxy, minBytesThreshold).take(20)
         }
     }
-    val maxNodeBytes = remember(displayedNodes) {
-        displayedNodes.firstOrNull()?.first?.let { (it.uplinkBytes + it.downlinkBytes).coerceAtLeast(1L) } ?: 1L
+    val displayedNodes = nodeResult.orEmpty()
+    val maxNodeBytes = displayedNodes.firstOrNull()?.let { (it.uplinkBytes + it.downlinkBytes).coerceAtLeast(1L) } ?: 1L
+    val rankedProfiles = remember(profiles, displayedNodes) {
+        val ids = displayedNodes.mapTo(HashSet()) { it.profileId }
+        profiles.asSequence().filter { it.id in ids }.take(ids.size).associateBy { it.id }
     }
 
     // Resolve friendly app names off main thread without blocking frame 0,
@@ -478,6 +472,11 @@ fun TrafficStatsScreen(
     val rankTopShape = remember { RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp) }
     val rankBottomShape = remember { RoundedCornerShape(bottomStart = 26.dp, bottomEnd = 26.dp) }
     val rankFullShape = remember { RoundedCornerShape(26.dp) }
+    val rankingLoading = query.hasHistory && when (rankTab) {
+        TrafficRankTab.APPS -> overviewResult == null
+        TrafficRankTab.DOMAINS -> domainResult == null
+        TrafficRankTab.NODES -> nodeResult == null
+    }
     val activeRankingEmpty = when (rankTab) {
         TrafficRankTab.APPS -> appRanking.isEmpty()
         TrafficRankTab.DOMAINS -> domainRanking.isEmpty()
@@ -727,15 +726,19 @@ fun TrafficStatsScreen(
                                             .padding(horizontal = 20.dp, vertical = 28.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        Text(
-                                            text = when (rankTab) {
-                                                TrafficRankTab.APPS -> strings.trafficAppEmpty
-                                                TrafficRankTab.DOMAINS -> strings.trafficDomainEmpty
-                                                TrafficRankTab.NODES -> strings.trafficNodeHistoryEmpty
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                        if (rankingLoading) {
+                                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Text(
+                                                text = when (rankTab) {
+                                                    TrafficRankTab.APPS -> strings.trafficAppEmpty
+                                                    TrafficRankTab.DOMAINS -> strings.trafficDomainEmpty
+                                                    TrafficRankTab.NODES -> strings.trafficNodeHistoryEmpty
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -817,9 +820,10 @@ fun TrafficStatsScreen(
                     TrafficRankTab.NODES -> {
                         itemsIndexed(
                             items = displayedNodes,
-                            key = { _, (node, _) -> "node:${node.profileId}" },
+                            key = { _, node -> "node:${node.profileId}" },
                             contentType = { _, _ -> "node_row" },
-                        ) { index, (node, profile) ->
+                        ) { index, node ->
+                            val profile = rankedProfiles[node.profileId]
                             val isLast = index == displayedNodes.lastIndex
                             val rowKey = "node:${node.profileId}"
                             val expanded = expandedKey == rowKey
@@ -912,7 +916,7 @@ fun TrafficStatsScreen(
                                         onClick = { thresholdDialogOpen = true },
                                     ),
                                 )
-                                if (hasAnyHistory) {
+                                if (hasAnyHistory == true) {
                                     add(
                                         PrismMenuAction(
                                             title = strings.trafficResetHistoryBtn,

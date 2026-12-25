@@ -1,7 +1,8 @@
 //! Central UI state, navigation/modal models, ring buffers, and guards for HacBox Desktop.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use hacbox_core_client::{
     ActiveConnection, AgentAction, AgentStatusSummary, AppBundleInfo, AppSettings, CloudRemoteMeta,
@@ -1438,6 +1439,74 @@ pub struct ModalEdits {
     pub data_dir_error: Option<String>,
 }
 
+// Index the installed-app snapshot once. Keep only positions, so the icon data
+// stays in the original snapshot and exact paths win over ambiguous filenames.
+#[derive(Default)]
+struct InstalledIconIndex {
+    paths: HashMap<String, usize>,
+    filenames: HashMap<String, usize>,
+    labels: HashMap<String, usize>,
+}
+
+impl InstalledIconIndex {
+    fn path(value: &str) -> String {
+        value.trim().replace('/', "\\").to_ascii_lowercase()
+    }
+
+    fn filename(value: &str) -> String {
+        value
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+
+    fn build(apps: &[InstalledAppInfo]) -> Self {
+        let mut index = Self::default();
+        for (i, app) in apps.iter().enumerate() {
+            if app
+                .icon_data
+                .as_deref()
+                .is_none_or(|icon| icon.trim().is_empty())
+            {
+                continue;
+            }
+            if !app.exec_path.trim().is_empty() {
+                index.paths.entry(Self::path(&app.exec_path)).or_insert(i);
+                index
+                    .filenames
+                    .entry(Self::filename(&app.exec_path))
+                    .or_insert(i);
+            }
+            if !app.name.trim().is_empty() {
+                index
+                    .labels
+                    .entry(app.name.trim().to_ascii_lowercase())
+                    .or_insert(i);
+            }
+        }
+        index
+    }
+
+    fn lookup(&self, path: Option<&str>, app_id: &str, label: &str) -> Option<usize> {
+        let path = path.unwrap_or_default();
+        self.paths
+            .get(&Self::path(path))
+            .or_else(|| {
+                let name = Self::filename(path);
+                let name = if name.is_empty() {
+                    Self::filename(app_id)
+                } else {
+                    name
+                };
+                self.filenames.get(&name)
+            })
+            .or_else(|| self.labels.get(&label.trim().to_ascii_lowercase()))
+            .copied()
+    }
+}
+
 /// Central application state owned by Rune's UI runtime and updated on the UI thread
 /// via `AppHandle::update(...)`.
 pub struct HacAppState {
@@ -1543,6 +1612,8 @@ pub struct HacAppState {
 
     // App scan & local CLI tool sync (with monotonic seq & per-tool concurrency guards)
     pub installed_apps: Vec<InstalledAppInfo>,
+    installed_icon_index: OnceLock<InstalledIconIndex>,
+    traffic_profile_index: OnceLock<HashMap<i64, usize>>,
     pub running_processes: Vec<RunningProcessInfo>,
     pub app_bundles: Vec<AppBundleInfo>,
     pub apps_req_seq: u64,
@@ -1781,6 +1852,8 @@ impl HacAppState {
             cloud_remote_meta: None,
             cloud_sync_busy: false,
             installed_apps: Vec::new(),
+            installed_icon_index: OnceLock::new(),
+            traffic_profile_index: OnceLock::new(),
             running_processes: Vec::new(),
             app_bundles: Vec::new(),
             apps_req_seq: 0,
@@ -2329,6 +2402,7 @@ impl HacAppState {
         self.settings = snap.settings;
         self.groups = snap.groups;
         self.profiles = snap.profiles;
+        self.traffic_profile_index = OnceLock::new();
         self.rules = snap.rules;
         if let Some(rp) = snap.routing_profiles {
             self.routing_profiles = rp;
@@ -3337,6 +3411,30 @@ impl HacAppState {
         self.stats = latest;
     }
 
+    pub(crate) fn installed_app_icon(
+        &self,
+        path: Option<&str>,
+        app_id: &str,
+        label: &str,
+    ) -> Option<&str> {
+        let index = self
+            .installed_icon_index
+            .get_or_init(|| InstalledIconIndex::build(&self.installed_apps));
+        let pos = index.lookup(path, app_id, label)?;
+        self.installed_apps.get(pos)?.icon_data.as_deref()
+    }
+
+    pub(crate) fn traffic_profile(&self, id: i64) -> Option<&ProxyProfile> {
+        let index = self.traffic_profile_index.get_or_init(|| {
+            self.profiles
+                .iter()
+                .enumerate()
+                .map(|(i, profile)| (profile.id, i))
+                .collect()
+        });
+        self.profiles.get(*index.get(&id)?)
+    }
+
     pub fn apply_installed_apps(&mut self, seq: u64, apps: Vec<InstalledAppInfo>) -> bool {
         if seq < self.apps_req_seq {
             return false;
@@ -3344,6 +3442,7 @@ impl HacAppState {
         self.apps_req_seq = seq;
         self.apps_loading = false;
         self.installed_apps = apps;
+        self.installed_icon_index = OnceLock::new();
         true
     }
 

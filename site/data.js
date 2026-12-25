@@ -96,6 +96,26 @@ export const WINBRIDGE_RUNNING = [
 
 export const RELEASES = [
   {
+    version: 'v0.3.1',
+    badgeZh: 'Android / Windows',
+    badgeEn: 'Android & Windows',
+    platform: 'all',
+    titleZh: '云同步兼容性修复、协议连接增强与 Android 流量统计提速',
+    titleEn: 'WebDAV Sync Compatibility, Protocol Stability & Faster Android Traffic Stats',
+    notesZh: [
+      '<strong>修复 WebDAV 云同步问题</strong>：兼容坚果云等服务，不再首次成功、后续失败；日常测速与使用不再误报变更，恢复备份时也会保留本机统计与当前代理模式。',
+      '<strong>提升协议与订阅兼容性</strong>：修复 Cloudflare WARP（MASQUE）连接问题，优化复杂订阅与规则集导入，单个异常不再影响其他正常线路。',
+      '<strong>优化 Android 端连接稳定与流量统计</strong>：改善切换 Wi-Fi / 5G 及息屏唤醒后的自动恢复，新增「忽略电池优化」设置入口，并修复流量统计切换榜单缓慢的问题。',
+      '<strong>优化 Windows 桌面端使用体验</strong>：支持将数据目录放在安装目录内的子文件夹，便携使用更方便。'
+    ],
+    notesEn: [
+      '<strong>WebDAV Cloud Sync Fixes</strong>: Improved compatibility with providers such as Nutstore so repeated uploads succeed reliably; routine speed tests and browsing no longer trigger false change alerts, and restoring backups preserves local stats and your current proxy mode.',
+      '<strong>Better Protocol &amp; Subscription Compatibility</strong>: Fixed Cloudflare WARP (MASQUE) connectivity issues and made complex subscriptions and rule sets more resilient so a single broken entry no longer disrupts working lines.',
+      '<strong>Android Stability &amp; Faster Traffic Stats</strong>: Improved automatic recovery across Wi-Fi / 5G switches and screen wakeups, added an "Ignore Battery Optimization" setting, and fixed slow tab switching in Traffic Stats.',
+      '<strong>Windows Desktop Usability</strong>: Support placing the custom data directory in a dedicated subfolder under the installation directory for easier portable use.'
+    ]
+  },
+  {
     version: 'v0.3.0',
     badgeZh: 'Android / Windows',
     badgeEn: 'Android & Windows',

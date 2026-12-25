@@ -24,6 +24,7 @@ hacbox_*.xml
 /*.jpeg
 
 # Local config & signing secrets
+AGENTS.md
 local.properties
 *.jks
 *.keystore

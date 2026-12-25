@@ -808,7 +808,7 @@ mod tests {
         st.profiles = vec![
             ProxyProfile {
                 id: 101,
-                name: "[洛杉矶] Hy2".to_string(),
+                name: "[US] Node 01".to_string(),
                 protocol: "hysteria2".to_string(),
                 latency_ms: -1,
                 ..Default::default()
@@ -831,8 +831,8 @@ mod tests {
         st.set_runtime_groups(vec![OutboundGroupSnapshot {
             tag: "Proxy".to_string(),
             group_type: "selector".to_string(),
-            selected: "[洛杉矶] Hy2".to_string(),
-            resolved: "[洛杉矶] Hy2".to_string(),
+            selected: "[US] Node 01".to_string(),
+            resolved: "[US] Node 01".to_string(),
             selectable: true,
             all: vec!["node:101".to_string(), "node:102".to_string()],
             ..Default::default()

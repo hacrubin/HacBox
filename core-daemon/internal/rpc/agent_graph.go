@@ -282,12 +282,17 @@ func (s *Server) mutateGraph(view *store.Store, method string, p agentParams, ou
 	return agent.ErrInvalid
 }
 
-func (s *Server) checkOverride(view *store.Store, warnings *[]string) error {
+func (s *Server) checkOverride(view *store.Store, warnings *[]string, restoring bool) error {
 	st := view.Settings()
 	st.OutboundMode = "RULE"
 	st.PolicyGroupsEnabled = true
 	if checkRawOverrideAgainstController(st.OverrideJson, st.ExternalController) != nil {
 		return agent.ErrConfig
+	}
+	// A rollback can restore an inactive override after the last node was removed.
+	// Validate only this disposable candidate in DIRECT, as in agentCheck.
+	if restoring && !s.engine.IsRunning() && !activeOverride(st).Enabled && len(view.Profiles()) == 0 {
+		st.OutboundMode = "DIRECT"
 	}
 	built, ok, err := s.previewBuilder().buildCandidate(view, st, st.OverrideJson)
 	if err != nil || !ok || built == nil || s.engine.CheckConfigWithController(built.ConfigJSON, st.ExternalController) != nil {

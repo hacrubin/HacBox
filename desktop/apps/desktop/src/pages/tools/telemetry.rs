@@ -9,7 +9,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hacbox_core_client::{ActiveConnection, CoreLogEntry, PerAppEntry};
+use hacbox_core_client::{ActiveConnection, AppTrafficRankItem, CoreLogEntry, PerAppEntry};
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     ResolvedLocale, SegmentOption, StatusTone, ToastTone, TrafficStackedBarChartSpec,
@@ -136,11 +136,11 @@ fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
     }
 }
 
-struct RankRowData {
+struct RankRowData<'a> {
     key: String,
     label: String,
     glyph: HacGlyph,
-    icon_data: Option<String>,
+    app: Option<&'a AppTrafficRankItem>,
     protocol_badge: Option<String>,
     proxy_up: u64,
     proxy_down: u64,
@@ -149,55 +149,7 @@ struct RankRowData {
     is_node_tab: bool,
 }
 
-fn find_installed_app_icon(
-    state: &HacAppState,
-    process_path: Option<&str>,
-    app_id: &str,
-    label: &str,
-) -> Option<String> {
-    let norm = |s: &str| s.trim().replace('/', "\\").to_ascii_lowercase();
-    let basename = |s: &str| {
-        s.trim()
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    };
-    let target_path = process_path.map(norm).filter(|p| !p.is_empty());
-    let target_base = process_path
-        .map(basename)
-        .filter(|b| !b.is_empty())
-        .or_else(|| {
-            let b = basename(app_id);
-            (!b.is_empty()).then_some(b)
-        });
-    let label_lower = label.trim().to_ascii_lowercase();
-
-    for app in &state.installed_apps {
-        let Some(ref icon) = app.icon_data else {
-            continue;
-        };
-        if icon.trim().is_empty() {
-            continue;
-        }
-        if let Some(ref tp) = target_path
-            && norm(&app.exec_path) == *tp
-        {
-            return Some(icon.clone());
-        }
-        if let Some(ref tb) = target_base
-            && basename(&app.exec_path) == *tb
-        {
-            return Some(icon.clone());
-        }
-        if !label_lower.is_empty() && app.name.trim().to_ascii_lowercase() == label_lower {
-            return Some(icon.clone());
-        }
-    }
-    None
-}
-
-impl RankRowData {
+impl RankRowData<'_> {
     fn filtered_total(&self, show_proxy: bool, show_direct: bool) -> u64 {
         let p = if show_proxy {
             self.proxy_up.saturating_add(self.proxy_down)
@@ -551,7 +503,7 @@ pub fn view_traffic_stats(
         .child(prism_group_label(theme, s.traffic_ranking_title));
     let mut rank_badges = row().center_y().gap(6.0);
     if rank_tab == 2 {
-        rank_badges = rank_badges.child(tiny_tag_pill(theme, s.traffic_last_30_days, None));
+        rank_badges = rank_badges.child(tiny_tag_pill(theme, s.traffic_node_scope_hint, None));
     }
     if min_bytes > 0 {
         rank_badges = rank_badges.child(prism_pill_button(
@@ -583,7 +535,7 @@ pub fn view_traffic_stats(
         },
     );
 
-    let mut rows_data: Vec<RankRowData> = match rank_tab {
+    let mut rows_data: Vec<RankRowData<'_>> = match rank_tab {
         0 => ts
             .apps
             .iter()
@@ -593,17 +545,11 @@ pub fn view_traffic_stats(
                 } else {
                     a.label.clone()
                 };
-                let icon_data = find_installed_app_icon(
-                    state,
-                    a.process_path.as_deref(),
-                    &a.app_id,
-                    &display_label,
-                );
                 RankRowData {
                     key: format!("app:{}", a.app_id),
                     label: display_label,
                     glyph: HacGlyph::Apps,
-                    icon_data,
+                    app: Some(a),
                     protocol_badge: None,
                     proxy_up: a.proxy_up.max(0) as u64,
                     proxy_down: a.proxy_down.max(0) as u64,
@@ -622,7 +568,7 @@ pub fn view_traffic_stats(
                 key: format!("dom:{}", d.domain),
                 label: d.domain.clone(),
                 glyph: HacGlyph::Proxies,
-                icon_data: None,
+                app: None,
                 protocol_badge: None,
                 proxy_up: d.proxy_up.max(0) as u64,
                 proxy_down: d.proxy_down.max(0) as u64,
@@ -640,7 +586,7 @@ pub fn view_traffic_stats(
                         let matched = pid_str
                             .parse::<i64>()
                             .ok()
-                            .and_then(|pid| state.profiles.iter().find(|p| p.id == pid));
+                            .and_then(|pid| state.traffic_profile(pid));
                         let name = matched
                             .map(|p| p.name.clone())
                             .unwrap_or_else(|| format!("#{pid_str}"));
@@ -651,7 +597,7 @@ pub fn view_traffic_stats(
                             key: format!("node:{pid_str}"),
                             label: name,
                             glyph: HacGlyph::Proxies,
-                            icon_data: None,
+                            app: None,
                             protocol_badge,
                             proxy_up: totals.tx_bytes.max(0) as u64,
                             proxy_down: totals.rx_bytes.max(0) as u64,
@@ -743,14 +689,10 @@ pub fn view_traffic_stats(
                 });
 
             if !item.is_node_tab {
-                top_row = top_row.child(app_icon_tile(
-                    theme,
-                    item.icon_data.as_deref(),
-                    item.glyph,
-                    36.0,
-                    10.0,
-                    17.0,
-                ));
+                let icon = item.app.and_then(|app| {
+                    state.installed_app_icon(app.process_path.as_deref(), &app.app_id, &item.label)
+                });
+                top_row = top_row.child(app_icon_tile(theme, icon, item.glyph, 36.0, 10.0, 17.0));
             }
 
             top_row = top_row.child(
