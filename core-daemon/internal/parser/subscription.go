@@ -1152,10 +1152,8 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.Password = strVal(ob["password"])
 		cfg.NaiveQuic = boolVal(ob["quic"])
 		cfg.NaiveInsecureConcurrency = intVal(ob["insecure_concurrency"], 0)
-		if uotMap, ok := ob["udp_over_tcp"].(map[string]any); ok {
-			cfg.NaiveUot = boolVal(uotMap["enabled"])
-		} else if boolVal(ob["udp_over_tcp"]) {
-			cfg.NaiveUot = true
+		if version := subscription.UOTVersion(ob["udp_over_tcp"]); version == 1 || version == 2 {
+			cfg.NaiveUot, cfg.NaiveUotVersion = true, version
 		}
 		cfg.TlsEnabled = true
 	case "shadowsocksr", "ssr":
@@ -1206,7 +1204,8 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		cfg.MasqueLocalAddresses = anyToStringSlice(ob["local_address"])
 		cfg.MasqueUri = firstNonEmpty(strVal(ob["uri"]), "https://cloudflareaccess.com")
 		cfg.MasqueMtu = intVal(ob["mtu"], 1280)
-		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
+		cfg.MasqueNetwork = normalizeMasqueNetwork(firstNonEmpty(strVal(ob["transport"]), strVal(ob["network"])))
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), strVal(ob["congestion_controller"]), "bbr")
 		cfg.TlsEnabled = true
 	case "socks":
 		cfg.Protocol = model.ProtocolSOCKS5

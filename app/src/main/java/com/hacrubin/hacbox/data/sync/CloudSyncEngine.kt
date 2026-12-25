@@ -14,6 +14,7 @@ import com.hacrubin.hacbox.data.model.Ipv6Mode
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.ProxySortMode
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
@@ -35,6 +36,44 @@ import java.security.MessageDigest
 internal data class SubscriptionsModuleData(
     val groups: List<SyncGroupDto> = emptyList(),
     val profiles: List<SyncProfileDto> = emptyList(),
+)
+
+@Serializable
+private data class HashSubscriptionProfile(
+    val name: String = "",
+    val protocol: String = "",
+    val orderIndex: Int = 0,
+    val config: ProxyConfig = ProxyConfig(),
+)
+
+@Serializable
+private data class HashSubscriptionGroup(
+    val name: String = "",
+    val type: String = "",
+    val subscriptionUrl: String = "",
+    val userAgent: String = "",
+    val autoUpdate: Boolean = false,
+    val autoUpdateIntervalHr: Int = 24,
+    val orderIndex: Int = 0,
+    val importMode: String = "",
+    val hostsJson: String = "",
+    val finalOutbound: String = "",
+    val routingProfileId: String = "",
+    val profiles: List<HashSubscriptionProfile> = emptyList(),
+)
+
+@Serializable
+private data class HashSubscriptionsData(
+    val groups: List<HashSubscriptionGroup> = emptyList(),
+    val orphanProfiles: List<HashSubscriptionProfile> = emptyList(),
+)
+
+@Serializable
+private data class HashProfileBaseSig(
+    val groupKey: String = "",
+    val name: String = "",
+    val protocol: String = "",
+    val config: ProxyConfig = ProxyConfig(),
 )
 
 @Serializable
@@ -176,20 +215,21 @@ data class PreservedGroupReconciliation(
     }
 }
 
+private fun parseNodeId(ref: String): Long? {
+    val trimmed = ref.trim()
+    return when {
+        trimmed.startsWith("node:") -> trimmed.removePrefix("node:").toLongOrNull()?.takeIf { it > 0L }
+        trimmed.startsWith("node_") -> trimmed.removePrefix("node_").toLongOrNull()?.takeIf { it > 0L }
+        else -> null
+    }
+}
+
 data class PreservedNodeReconciliation(
     val confirmed: Map<Long, Long>,
     val remap: Map<Long, Long>,
     val staleIds: Set<Long>,
     val validNewIds: Set<Long>,
 ) {
-    private fun parseNodeId(ref: String): Long? {
-        val trimmed = ref.trim()
-        return when {
-            trimmed.startsWith("node:") -> trimmed.removePrefix("node:").toLongOrNull()?.takeIf { it > 0L }
-            trimmed.startsWith("node_") -> trimmed.removePrefix("node_").toLongOrNull()?.takeIf { it > 0L }
-            else -> null
-        }
-    }
 
     fun reconcileProfileId(id: Long): Long? {
         if (id <= 0L) return null
@@ -251,50 +291,57 @@ data class PreservedNodeReconciliation(
      * remapping confirmed nodes and dropping stale/unverified numeric IDs while preserving all
      * unknown JSON fields untouched.
      */
-    fun reconcileOverrideJson(raw: String): String {
-        if (raw.isBlank()) return raw
-        val root = runCatching { CloudSyncCompactJson.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return raw
-        val patched = rewriteOverrideTargets(root) { id -> confirmed[id]?.let { "node:$it" } ?: "REJECT" }
-        val groups = root["appendNodeGroups"] as? JsonArray ?: return if (patched == root) raw else patched.toString()
-        var changed = false
-        val updated = groups.map { item ->
-            val group = item as? JsonObject ?: return@map item
-            val refs = group["memberRefs"] as? JsonArray ?: return@map item
-            val next = mutableListOf<JsonElement>()
-            val seenStrings = LinkedHashSet<String>()
-            for (value in refs) {
-                if (value is JsonPrimitive && value.isString) {
-                    val id = parseNodeId(value.content)
-                    if (id != null) {
-                        val mapped = confirmed[id]
-                        if (mapped != null) {
-                            val nextRef = "node:$mapped"
-                            if (seenStrings.add(nextRef)) {
-                                next += JsonPrimitive(nextRef)
-                            }
-                            if (nextRef != value.content) changed = true
-                        } else {
-                            changed = true
+    fun reconcileOverrideJson(raw: String): String =
+        rewriteOverrideJson(raw, restoring = true, resolve = confirmed::get)
+}
+
+// Only a restore may remove stale members or duplicates. Inspection preserves the original list.
+private fun rewriteOverrideJson(raw: String, restoring: Boolean, resolve: (Long) -> Long?): String {
+    if (raw.isBlank()) return raw
+    val root = runCatching { CloudSyncCompactJson.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return raw
+    val patched = rewriteOverrideTargets(root) { id ->
+        val mapped = resolve(id) ?: return@rewriteOverrideTargets "REJECT"
+        if (!restoring && mapped == id) null else "node:$mapped"
+    }
+    val groups = root["appendNodeGroups"] as? JsonArray ?: return if (patched == root) raw else patched.toString()
+    var changed = false
+    val updated = groups.map { item ->
+        val group = item as? JsonObject ?: return@map item
+        val refs = group["memberRefs"] as? JsonArray ?: return@map item
+        val next = mutableListOf<JsonElement>()
+        val seenStrings = LinkedHashSet<String>()
+        for (value in refs) {
+            if (value is JsonPrimitive && value.isString) {
+                val id = parseNodeId(value.content)
+                if (id != null) {
+                    val mapped = resolve(id)
+                    if (mapped != null) {
+                        val nextRef = if (!restoring && mapped == id) value.content else "node:$mapped"
+                        if (!restoring || seenStrings.add(nextRef)) {
+                            next += JsonPrimitive(nextRef)
                         }
-                    } else if (seenStrings.add(value.content)) {
-                        next += value
+                        if (nextRef != value.content) changed = true
                     } else {
                         changed = true
                     }
-                } else {
+                } else if (!restoring || seenStrings.add(value.content)) {
                     next += value
+                } else {
+                    changed = true
                 }
-            }
-            if (next.size != refs.size || next != refs) {
-                changed = true
-                JsonObject(group + ("memberRefs" to JsonArray(next)))
             } else {
-                group
+                next += value
             }
         }
-        if (!changed) return if (patched == root) raw else patched.toString()
-        return JsonObject(patched + ("appendNodeGroups" to JsonArray(updated))).toString()
+        if (next.size != refs.size || next != refs) {
+            changed = true
+            JsonObject(group + ("memberRefs" to JsonArray(next)))
+        } else {
+            group
+        }
     }
+    if (!changed) return if (patched == root) raw else patched.toString()
+    return JsonObject(patched + ("appendNodeGroups" to JsonArray(updated))).toString()
 }
 
 /**
@@ -711,24 +758,303 @@ object CloudSyncEngine {
         }
     }
 
-    private fun normalizeSubscriptionsForHash(data: SubscriptionsModuleData): SubscriptionsModuleData =
-        SubscriptionsModuleData(
-            groups = data.groups.map {
-                it.copy(lastUpdatedMs = 0L, uploadBytes = 0L, downloadBytes = 0L, totalBytes = 0L, expireMs = 0L)
-            },
-            profiles = data.profiles.map {
-                it.copy(latencyMs = 0, txBytes = 0L, rxBytes = 0L, createdAt = 0L)
-            },
+    private fun canonicalizeStrictJson(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val el = runCatching { CloudSyncCompactJson.parseToJsonElement(trimmed) }.getOrNull() ?: return trimmed
+        val sb = StringBuilder()
+        appendStrictCanonicalJson(sb, el)
+        return sb.toString()
+    }
+
+    private fun appendStrictCanonicalJson(sb: StringBuilder, el: JsonElement) {
+        when (el) {
+            is JsonNull -> sb.append("null")
+            is JsonPrimitive -> when {
+                el.isString -> sb.append(CloudSyncCompactJson.encodeToString(JsonPrimitive.serializer(), el))
+                el.booleanOrNull != null -> sb.append(if (el.booleanOrNull == true) "true" else "false")
+                else -> {
+                    val norm = runCatching {
+                        val bd = BigDecimal(el.content).stripTrailingZeros()
+                        if (bd.compareTo(BigDecimal.ZERO) == 0) "0" else bd.toPlainString()
+                    }.getOrDefault(el.content)
+                    sb.append(norm)
+                }
+            }
+            is JsonArray -> {
+                sb.append('[')
+                el.forEachIndexed { idx, item ->
+                    if (idx > 0) sb.append(',')
+                    appendStrictCanonicalJson(sb, item)
+                }
+                sb.append(']')
+            }
+            is JsonObject -> {
+                sb.append('{')
+                el.keys.sorted().forEachIndexed { idx, key ->
+                    if (idx > 0) sb.append(',')
+                    sb.append(CloudSyncCompactJson.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(key)))
+                    sb.append(':')
+                    appendStrictCanonicalJson(sb, el[key] ?: JsonNull)
+                }
+                sb.append('}')
+            }
+        }
+    }
+
+    private fun remapNodeRefForSyncHash(raw: String, sigById: Map<Long, String>): String {
+        val trimmed = raw.trim()
+        if (sigById.isEmpty() || trimmed.length <= 5 || !trimmed.startsWith("node:", ignoreCase = true)) {
+            return trimmed
+        }
+        val id = trimmed.substring(5).trim().toLongOrNull() ?: return trimmed
+        val sig = sigById[id] ?: return trimmed
+        return "node-sig:$sig"
+    }
+
+    private fun normalizeProxyConfigForSyncHash(
+        c: ProxyConfig,
+        profileProto: String,
+        sigById: Map<Long, String>?,
+    ): ProxyConfig {
+        val protoEnum = runCatching { ProxyProtocol.valueOf(profileProto.trim().uppercase()) }
+            .getOrDefault(c.protocol)
+        val proto = protoEnum.name
+        val serverPort = if (proto == ProxyProtocol.CHAIN.name || proto == ProxyProtocol.CUSTOM.name) 0 else c.serverPort
+        val method = when (proto) {
+            ProxyProtocol.SHADOWSOCKS.name -> c.method.trim().ifEmpty { "aes-256-gcm" }
+            ProxyProtocol.SHADOWSOCKSR.name -> c.method.trim()
+            else -> ""
+        }
+        val security = if (proto == ProxyProtocol.VMESS.name) c.security.trim().ifEmpty { "auto" } else ""
+        val alterId = if (proto == ProxyProtocol.VMESS.name) c.alterId else 0
+        val packetEncoding = if (proto == ProxyProtocol.VLESS.name || proto == ProxyProtocol.VMESS.name) {
+            c.packetEncoding.trim().lowercase().ifEmpty { "xudp" }
+        } else {
+            ""
+        }
+        val transport = if (proto == ProxyProtocol.VLESS.name || proto == ProxyProtocol.VMESS.name || proto == ProxyProtocol.TROJAN.name) {
+            c.transport.trim().lowercase().ifEmpty { "tcp" }
+        } else {
+            ""
+        }
+        val muxProtocol = if (c.muxEnabled) c.muxProtocol.trim().lowercase().ifEmpty { "h2mux" } else ""
+        val muxMaxConnections = if (c.muxEnabled) c.muxMaxConnections else 0
+        val muxMinStreams = if (c.muxEnabled) c.muxMinStreams else 0
+        val muxMaxStreams = if (c.muxEnabled) c.muxMaxStreams else 0
+        val muxPadding = if (c.muxEnabled) c.muxPadding else false
+        val naiveQuic = if (proto == ProxyProtocol.NAIVE.name) c.naiveQuic else false
+        val naiveUot = if (proto == ProxyProtocol.NAIVE.name) c.naiveUot else false
+        val naiveInsecureConcurrency = if (proto == ProxyProtocol.NAIVE.name) c.naiveInsecureConcurrency.coerceAtLeast(0) else 0
+        val socksVersion = if (proto == ProxyProtocol.SOCKS5.name) c.socksVersion.trim().lowercase().ifEmpty { "5" } else ""
+        val congestionControl = when (proto) {
+            ProxyProtocol.TUIC.name,
+            ProxyProtocol.JUICITY.name,
+            ProxyProtocol.TRUSTTUNNEL.name,
+            ProxyProtocol.MASQUE.name,
+            -> c.congestionControl.trim().lowercase().ifEmpty { "bbr" }
+            else -> ""
+        }
+        val udpRelayMode = if (proto == ProxyProtocol.TUIC.name) c.udpRelayMode.trim().lowercase().ifEmpty { "native" } else ""
+        val zeroRttHandshake = if (proto == ProxyProtocol.TUIC.name) c.zeroRttHandshake else false
+        val wgPrivateKey = if (proto == ProxyProtocol.WIREGUARD.name) c.wgPrivateKey else ""
+        val wgPeerPublicKey = if (proto == ProxyProtocol.WIREGUARD.name) c.wgPeerPublicKey else ""
+        val wgPreSharedKey = if (proto == ProxyProtocol.WIREGUARD.name) c.wgPreSharedKey else ""
+        val wgLocalAddresses = if (proto == ProxyProtocol.WIREGUARD.name) {
+            c.wgLocalAddresses.ifEmpty { listOf("10.0.0.2/32") }
+        } else {
+            emptyList()
+        }
+        val wgReserved = if (proto == ProxyProtocol.WIREGUARD.name) c.wgReserved else emptyList()
+        val wgMtu = if (proto == ProxyProtocol.WIREGUARD.name) (if (c.wgMtu <= 0) 1280 else c.wgMtu) else 0
+        val wgAmnezia = if (proto == ProxyProtocol.WIREGUARD.name) c.wgAmnezia else emptyMap()
+        val masquePrivateKey = if (proto == ProxyProtocol.MASQUE.name) c.masquePrivateKey else ""
+        val masquePublicKey = if (proto == ProxyProtocol.MASQUE.name) c.masquePublicKey else ""
+        val masqueLocalAddresses = if (proto == ProxyProtocol.MASQUE.name) c.masqueLocalAddresses else emptyList()
+        val masqueUri = if (proto == ProxyProtocol.MASQUE.name) c.masqueUri.trim().ifEmpty { "https://cloudflareaccess.com" } else ""
+        val masqueMtu = if (proto == ProxyProtocol.MASQUE.name) (if (c.masqueMtu <= 0) 1280 else c.masqueMtu) else 0
+        val masqueNetwork = if (proto == ProxyProtocol.MASQUE.name) {
+            when (c.masqueNetwork.trim().lowercase()) {
+                "h2", "http2" -> "h2"
+                else -> ""
+            }
+        } else {
+            ""
+        }
+        val detourRef = if (sigById == null) "" else remapNodeRefForSyncHash(c.detourRef, sigById)
+        val chainHops = if (sigById == null) {
+            emptyList()
+        } else {
+            c.chainHops.map { remapNodeRefForSyncHash(it, sigById) }
+        }
+        return c.copy(
+            protocol = protoEnum,
+            server = c.server.trim(),
+            serverPort = serverPort,
+            // Naive defaults an omitted TLS server name to the server.
+            sni = if (protoEnum == ProxyProtocol.NAIVE && c.sni == c.server.trim()) "" else c.sni,
+            method = method,
+            alterId = alterId,
+            security = security,
+            packetEncoding = packetEncoding,
+            transport = transport,
+            muxProtocol = muxProtocol,
+            muxMaxConnections = muxMaxConnections,
+            muxMinStreams = muxMinStreams,
+            muxMaxStreams = muxMaxStreams,
+            muxPadding = muxPadding,
+            naiveQuic = naiveQuic,
+            naiveUot = naiveUot,
+            naiveUotVersion = if (naiveUot && c.naiveUotVersion == 1) 1 else 0,
+            naiveInsecureConcurrency = naiveInsecureConcurrency,
+            socksVersion = socksVersion,
+            congestionControl = congestionControl,
+            udpRelayMode = udpRelayMode,
+            zeroRttHandshake = zeroRttHandshake,
+            wgPrivateKey = wgPrivateKey,
+            wgPeerPublicKey = wgPeerPublicKey,
+            wgPreSharedKey = wgPreSharedKey,
+            wgLocalAddresses = wgLocalAddresses,
+            wgReserved = wgReserved,
+            wgMtu = wgMtu,
+            wgAmnezia = wgAmnezia,
+            masquePrivateKey = masquePrivateKey,
+            masquePublicKey = masquePublicKey,
+            masqueLocalAddresses = masqueLocalAddresses,
+            masqueUri = masqueUri,
+            masqueMtu = masqueMtu,
+            masqueNetwork = masqueNetwork,
+            rawSingBoxJson = canonicalizeStrictJson(c.rawSingBoxJson),
+            detourRef = detourRef,
+            chainHops = chainHops,
         )
+    }
+
+    private fun sortHashProfiles(ps: List<HashSubscriptionProfile>): List<HashSubscriptionProfile> {
+        if (ps.size <= 1) return ps
+        val withHash = ps.map { p ->
+            p to canonicalHash(CloudSyncCompactJson.encodeToString(ProxyConfig.serializer(), p.config))
+        }
+        return withHash.sortedWith(
+            compareBy<Pair<HashSubscriptionProfile, String>>(
+                { it.first.orderIndex },
+                { it.first.name },
+                { it.first.protocol },
+                { it.second },
+            ),
+        ).map { it.first }
+    }
+
+    private fun normalizeSubscriptionsForHash(data: SubscriptionsModuleData): HashSubscriptionsData {
+        val groupKeyById = HashMap<Long, String>(data.groups.size)
+        val groupIdxById = HashMap<Long, Int>(data.groups.size)
+        data.groups.forEachIndexed { idx, g ->
+            val typ = g.type.trim().uppercase().ifEmpty { "MANUAL" }
+            val subUrl = g.subscriptionUrl.trim()
+            val keyVal = if (subUrl.isNotEmpty()) subUrl else g.name.trim()
+            if (g.id > 0L) {
+                groupKeyById[g.id] = "$typ|$keyVal"
+                groupIdxById[g.id] = idx
+            }
+        }
+
+        val profileSigById = HashMap<Long, String>(data.profiles.size)
+        for (p in data.profiles) {
+            if (p.id <= 0L) continue
+            val proto = p.protocol.trim().uppercase().ifEmpty { p.config.protocol.name }
+            val baseCfg = normalizeProxyConfigForSyncHash(p.config, proto, null)
+            profileSigById[p.id] = canonicalHash(
+                CloudSyncCompactJson.encodeToString(
+                    HashProfileBaseSig.serializer(),
+                    HashProfileBaseSig(
+                        groupKey = groupKeyById[p.groupId].orEmpty(),
+                        name = p.name.trim(),
+                        protocol = proto,
+                        config = baseCfg,
+                    ),
+                ),
+            )
+        }
+
+        val groupedProfiles = Array(data.groups.size) { mutableListOf<HashSubscriptionProfile>() }
+        val orphans = mutableListOf<HashSubscriptionProfile>()
+        for (p in data.profiles) {
+            val proto = p.protocol.trim().uppercase().ifEmpty { p.config.protocol.name }
+            val hp = HashSubscriptionProfile(
+                name = p.name.trim(),
+                protocol = proto,
+                orderIndex = p.orderIndex,
+                config = normalizeProxyConfigForSyncHash(p.config, proto, profileSigById),
+            )
+            val idx = groupIdxById[p.groupId]
+            if (idx != null) {
+                groupedProfiles[idx].add(hp)
+            } else {
+                orphans.add(hp)
+            }
+        }
+
+        val outGroups = data.groups.mapIndexed { idx, g ->
+            val typ = g.type.trim().uppercase().ifEmpty { "MANUAL" }
+            val imp = g.importMode.trim().uppercase().ifEmpty { "NODES_ONLY" }
+            val interval = if (g.autoUpdateIntervalHr <= 0) 24 else g.autoUpdateIntervalHr
+            val rpId = g.routingProfileId.trim().let { if (it == "default") "" else it }
+            HashSubscriptionGroup(
+                name = g.name.trim(),
+                type = typ,
+                subscriptionUrl = g.subscriptionUrl.trim(),
+                userAgent = g.userAgent.trim(),
+                autoUpdate = g.autoUpdate,
+                autoUpdateIntervalHr = interval,
+                orderIndex = g.orderIndex,
+                importMode = imp,
+                hostsJson = canonicalizeStrictJson(g.hostsJson),
+                finalOutbound = remapNodeRefForSyncHash(g.finalOutbound, profileSigById),
+                routingProfileId = rpId,
+                profiles = sortHashProfiles(groupedProfiles[idx]),
+            )
+        }
+
+        val sortedGroups = if (outGroups.size <= 1) {
+            outGroups
+        } else {
+            outGroups.map { g ->
+                g to canonicalHash(
+                    CloudSyncCompactJson.encodeToString(
+                        kotlinx.serialization.builtins.ListSerializer(HashSubscriptionProfile.serializer()),
+                        g.profiles,
+                    ),
+                )
+            }.sortedWith(
+                compareBy<Pair<HashSubscriptionGroup, String>>(
+                    { it.first.orderIndex },
+                    { it.first.type },
+                    { it.first.name },
+                    { it.first.subscriptionUrl },
+                    { it.first.userAgent },
+                    { it.first.importMode },
+                    { it.first.routingProfileId },
+                    { it.first.finalOutbound },
+                    { it.first.hostsJson },
+                    { it.second },
+                ),
+            ).map { it.first }
+        }
+
+        return HashSubscriptionsData(
+            groups = sortedGroups,
+            orphanProfiles = sortHashProfiles(orphans),
+        )
+    }
 
     private fun normalizeRoutingForHash(data: RoutingModuleData): RoutingModuleData {
-        val rps = if (data.routingProfiles.isEmpty()) {
+        val rps = (if (data.routingProfiles.isEmpty()) {
             listOf(SyncRoutingProfileDto("default", "Default", "proxy", 0, 0L))
         } else {
             data.routingProfiles.map { rp ->
                 if (rp.id == "default") rp.copy(name = "Default") else rp
             }
-        }
+        }).sortedWith(compareBy({ it.originGroupId }, { it.orderIndex }, { it.id }))
         val activeId = data.activeRoutingProfileId.trim().ifBlank { "default" }
         // Ignore desktop-only process rules and local Room auto-increment IDs when checking equality.
         // P2-01: Normalize profileId symmetrically with Go (`""` for subscription-owned rules,
@@ -743,6 +1069,23 @@ object CloudSyncEngine {
                 }
                 r.copy(id = 0L, profileId = normProfileId)
             }
+            .sortedWith(
+                compareBy(
+                    { it.originGroupId },
+                    { it.profileId },
+                    { it.orderIndex },
+                    { it.name },
+                    { it.outbound },
+                    { it.domains },
+                    { it.domainSuffixes },
+                    { it.domainKeywords },
+                    { it.ipCidrs },
+                    { it.ruleSets },
+                    { it.ports },
+                    { it.packages },
+                    { it.network },
+                ),
+            )
         return data.copy(
             routingProfiles = rps,
             rules = portableRules,
@@ -751,13 +1094,43 @@ object CloudSyncEngine {
     }
 
     private fun normalizePolicyGroupsForHash(data: PolicyGroupsModuleData): PolicyGroupsModuleData =
-        data.copy(policyGroups = data.policyGroups.map { it.copy(id = 0L) })
+        data.copy(
+            policyGroups = data.policyGroups.map { pg ->
+                pg.copy(
+                    id = 0L,
+                    // Runtime active selection (changed by URLTest / Fallback / clicking nodes)
+                    // is ephemeral runtime state, never a declarative config diff.
+                    selected = "",
+                    tag = pg.tag.trim(),
+                    type = pg.type.trim().lowercase().ifEmpty { "selector" },
+                    url = pg.url.trim(),
+                    includeRegex = pg.includeRegex.trim(),
+                    excludeRegex = pg.excludeRegex.trim(),
+                    intervalSec = if (pg.intervalSec <= 0) 600 else pg.intervalSec,
+                    toleranceMs = if (pg.toleranceMs <= 0) 50 else pg.toleranceMs,
+                    idleTimeoutSec = if (pg.idleTimeoutSec <= 0) 1800 else pg.idleTimeoutSec,
+                    sourceGroupIds = pg.sourceGroupIds.distinct().sorted(),
+                )
+            }.sortedWith(compareBy({ it.originGroupId }, { it.orderIndex }, { it.tag }, { it.type })),
+        )
 
     private fun normalizeRuleSetsForHash(entries: List<SyncRuleSetEntryDto>): CustomRuleSetsModuleData =
         CustomRuleSetsModuleData(
             customRuleSets = entries.map {
-                it.copy(ready = false, fileSizeBytes = 0L, lastUpdatedMs = 0L, lastError = "")
-            }.sortedBy { it.tag.lowercase() },
+                val interval = if (it.autoUpdateIntervalHr <= 0) 24 else it.autoUpdateIntervalHr.coerceAtMost(720)
+                it.copy(
+                    tag = it.tag.trim().lowercase(),
+                    name = it.name.trim(),
+                    sourceType = it.sourceType.trim().uppercase().ifEmpty { "REMOTE_URL" },
+                    format = it.format.trim().lowercase().ifEmpty { "binary" },
+                    url = it.url.trim(),
+                    autoUpdateIntervalHr = interval,
+                    ready = false,
+                    fileSizeBytes = 0L,
+                    lastUpdatedMs = 0L,
+                    lastError = "",
+                )
+            }.sortedBy { it.tag },
         )
 
     private val strictOverrideJson = Json {
@@ -814,31 +1187,49 @@ object CloudSyncEngine {
 
     private fun normalizeProxyNetworkForHash(data: ProxyNetworkModuleData): ProxyNetworkHashData =
         ProxyNetworkHashData(
-            outboundMode = data.outboundMode,
+            // Keep the legacy wire field, but mode belongs to this device.
+            outboundMode = "",
             allowLan = data.allowLan,
             strictRoute = data.strictRoute,
-            ipv6Mode = data.ipv6Mode,
+            ipv6Mode = data.ipv6Mode.trim().uppercase(),
             tunMtu = data.tunMtu,
-            tunStack = data.tunStack,
+            tunStack = data.tunStack.trim().lowercase(),
             sniffEnabled = data.sniffEnabled,
             resolveDestination = data.resolveDestination,
             bypassLan = data.bypassLan,
             bypassLanInCore = data.bypassLanInCore,
-            remoteDns = data.remoteDns,
-            remoteDnsStrategy = data.remoteDnsStrategy,
-            directDns = data.directDns,
-            directDnsStrategy = data.directDnsStrategy,
+            remoteDns = data.remoteDns.trim(),
+            remoteDnsStrategy = data.remoteDnsStrategy.trim().uppercase(),
+            directDns = data.directDns.trim(),
+            directDnsStrategy = data.directDnsStrategy.trim().uppercase(),
             localDnsDomainSuffixes = data.localDnsDomainSuffixes?.trim()?.takeIf { it.isNotEmpty() },
-            serverDomainStrategy = data.serverDomainStrategy,
+            serverDomainStrategy = data.serverDomainStrategy.trim().uppercase(),
             enableDnsRouting = data.enableDnsRouting,
             enableFakeDns = data.enableFakeDns,
-            urlTestUrl = data.urlTestUrl,
+            urlTestUrl = data.urlTestUrl.trim(),
             urlTestConcurrency = data.urlTestConcurrency,
-            overrideJson = data.overrideJson.takeIf { it.isNotEmpty() },
+            overrideJson = canonicalizeStrictJson(data.overrideJson).takeIf { it.isNotEmpty() },
         )
 
     private fun normalizeAppearanceForHash(data: AppearanceModuleData): AppearanceModuleData =
-        data.copy(dashboardStyle = data.dashboardStyle.trim().lowercase())
+        data.copy(
+            themeMode = data.themeMode.trim().uppercase(),
+            language = data.language.trim().uppercase(),
+            dashboardStyle = data.dashboardStyle.trim().lowercase(),
+            // ProxySortMode (e.g. clicking "sort by latency" after speed testing) and ProxyGridColumns
+            // (phone 2-col vs desktop 3-col layout) are ephemeral / device-specific view state.
+            proxySortMode = "",
+            proxyGridColumns = 0,
+        )
+
+    private fun normalizeAndroidPerAppForHash(snap: AndroidPlatformSnapshotDto): AndroidPlatformSnapshotDto =
+        AndroidPlatformSnapshotDto(
+            perAppEnabled = snap.perAppEnabled,
+            perAppBypassMode = snap.perAppBypassMode,
+            perAppPackages = snap.perAppPackages.map { it.trim() }.filter { it.isNotEmpty() }.sorted(),
+            perAppBypassPackages = snap.perAppBypassPackages?.map { it.trim() }?.filter { it.isNotEmpty() }?.sorted(),
+            perAppProxyPackages = snap.perAppProxyPackages?.map { it.trim() }?.filter { it.isNotEmpty() }?.sorted(),
+        )
 
     private fun buildLocalAndroidPerApp(settings: AppSettings): AndroidPlatformSnapshotDto =
         AndroidPlatformSnapshotDto(
@@ -852,14 +1243,9 @@ object CloudSyncEngine {
     private fun countAndroidPerApp(snap: AndroidPlatformSnapshotDto): Int =
         snap.perAppPackages.size
 
-    // Pending is local recovery state. Relay the original subscription scope,
-    // while bindRouting still gates activation on the corresponding rules.
     private fun subscriptionData(local: AndroidSyncState) = SubscriptionsModuleData(
-        groups = local.groups.map { group ->
-            val dto = CloudSyncMapper.toSyncGroup(group)
-            if (group.pendingSyncRouting) dto.copy(importMode = "FULL_CONFIG") else dto
-        },
-        profiles = local.profiles.map(CloudSyncMapper::toSyncProfile),
+        groups = local.groups.map(CloudSyncMapper::exportGroup),
+        profiles = local.profiles.map(CloudSyncMapper::exportProfile),
     )
 
     private fun buildLocalModuleData(id: String, local: AndroidSyncState): Pair<Any, Int> = when (id) {
@@ -887,7 +1273,14 @@ object CloudSyncEngine {
         }
         SyncModuleIds.CUSTOM_RULESETS -> {
             val d = CustomRuleSetsModuleData(
-                customRuleSets = local.customRuleSets.map(CloudSyncMapper::toSyncRuleSetEntry),
+                customRuleSets = local.customRuleSets.map {
+                    CloudSyncMapper.toSyncRuleSetEntry(it).copy(
+                        ready = false,
+                        fileSizeBytes = 0L,
+                        lastUpdatedMs = 0L,
+                        lastError = "",
+                    )
+                },
             )
             d to d.customRuleSets.size
         }
@@ -941,7 +1334,7 @@ object CloudSyncEngine {
     private fun hashForModule(id: String, decoded: Any): String = when (id) {
         SyncModuleIds.SUBSCRIPTIONS -> canonicalHash(
             CloudSyncCompactJson.encodeToString(
-                SubscriptionsModuleData.serializer(),
+                HashSubscriptionsData.serializer(),
                 normalizeSubscriptionsForHash(decoded as SubscriptionsModuleData),
             ),
         )
@@ -972,7 +1365,7 @@ object CloudSyncEngine {
         SyncModuleIds.PER_APP -> canonicalHash(
             CloudSyncCompactJson.encodeToString(
                 AndroidPlatformSnapshotDto.serializer(),
-                decoded as AndroidPlatformSnapshotDto,
+                normalizeAndroidPerAppForHash(decoded as AndroidPlatformSnapshotDto),
             ),
         )
         SyncModuleIds.APPEARANCE -> canonicalHash(
@@ -1429,6 +1822,12 @@ object CloudSyncEngine {
                     )
                 }
                 val next = d.copy(
+                    routingProfiles = d.routingProfiles.map { rp ->
+                        rp.copy(
+                            originGroupId = groupRec.remapOriginGroupId(rp.originGroupId) ?: rp.originGroupId,
+                            defaultOutbound = nodeRec.reconcileRuleOutbound(rp.defaultOutbound),
+                        )
+                    },
                     rules = nextRules,
                     fullConfigFinals = d.fullConfigFinals.mapNotNull { (gid, ref) ->
                         groupRec.confirmed[gid]?.let { it to nodeRec.reconcileFinal(ref) }
@@ -1633,9 +2032,8 @@ object CloudSyncEngine {
                     )
                 }
                 SyncModuleIds.CUSTOM_RULESETS -> {
-                    val d = CustomRuleSetsModuleData(
-                        customRuleSets = local.customRuleSets.map(CloudSyncMapper::toSyncRuleSetEntry),
-                    )
+                    val (data, _) = buildLocalModuleData(id, local)
+                    val d = data as CustomRuleSetsModuleData
                     modules[id] = ModuleEnvelopeDto(
                         version = 1,
                         scope = SyncModuleIds.SCOPE_SHARED,
@@ -1903,6 +2301,7 @@ object CloudSyncEngine {
         localProfiles: List<ProxyProfileEntity>? = null,
         localGroups: List<ProxyGroupEntity>? = null,
         localRules: List<RoutingRuleEntity>? = null,
+        localPolicyGroups: List<PolicyGroupDto> = emptyList(),
     ): SelectivePullOutcome {
         val selected = SyncModuleIds.normalize(selectedModules)
         if (selected.isEmpty()) throw CloudSyncException(CloudSyncErrorCode.INVALID_DATA, "Unknown sync module selection")
@@ -1952,6 +2351,8 @@ object CloudSyncEngine {
 
         var nextSettings = localSettings
         var nextGroupsAndProfiles: Pair<List<ProxyGroupEntity>, List<ProxyProfileEntity>>? = null
+        var restoredGroups: PreservedGroupReconciliation? = null
+        var restoredNodes: PreservedNodeReconciliation? = null
         var nextRules: List<RoutingRuleEntity>? = null
         var globalRulesOnly = false
         val restoredSubRuleGroupIds = LinkedHashSet<Long>()
@@ -1968,20 +2369,50 @@ object CloudSyncEngine {
             when (id) {
                 SyncModuleIds.SUBSCRIPTIONS -> {
                     val d = CloudSyncCompactJson.decodeFromJsonElement(SubscriptionsModuleData.serializer(), env.data)
-                    val decodedGroups = d.groups.map(CloudSyncMapper::fromSyncGroup)
-                    val decodedProfiles = d.profiles.map(CloudSyncMapper::fromSyncProfile)
+                    val incomingGroups = d.groups.map(CloudSyncMapper::fromSyncGroup)
+                    val incomingProfiles = d.profiles.map(CloudSyncMapper::fromSyncProfile)
+                    val localToRemote = reconcilePreservedGroupRefs(localGroups.orEmpty(), incomingGroups)
+                    val localNodes = reconcilePreservedNodeRefs(
+                        localProfiles.orEmpty(), incomingProfiles, localToRemote, localGroups.orEmpty(), incomingGroups,
+                    )
+                    restoredGroups = localToRemote
+                    restoredNodes = localNodes
+                    // Measurements are device-local, even when an older backup contains values.
+                    val remoteToLocal = localGroups.orEmpty().mapNotNull { old ->
+                        localToRemote.confirmed[old.id]?.let { it to old }
+                    }.toMap()
+                    val decodedGroups = incomingGroups.map { group ->
+                        val old = remoteToLocal[group.id]?.takeIf { it.subscriptionUrl.trim() == group.subscriptionUrl.trim() }
+                        group.copy(
+                            lastUpdatedMs = old?.lastUpdatedMs ?: 0L,
+                            uploadBytes = old?.uploadBytes ?: -1L,
+                            downloadBytes = old?.downloadBytes ?: -1L,
+                            totalBytes = old?.totalBytes ?: -1L,
+                            expireTimestampMs = old?.expireTimestampMs ?: -1L,
+                        )
+                    }
+                    val byRemoteId = localProfiles.orEmpty().mapNotNull { old ->
+                        localNodes.confirmed[old.id]?.let { it to old }
+                    }.toMap()
+                    val decodedProfiles = incomingProfiles.map { profile ->
+                        val old = byRemoteId[profile.id]?.takeIf {
+                            localToRemote.confirmed[it.groupId] == profile.groupId &&
+                                extractAccountSecret(it) == extractAccountSecret(profile)
+                        }
+                        profile.copy(
+                            latencyMs = old?.takeIf {
+                                it.server.equals(profile.server, ignoreCase = true) && it.serverPort == profile.serverPort
+                            }?.latencyMs ?: -1,
+                            uplinkBytes = old?.uplinkBytes ?: 0L,
+                            downlinkBytes = old?.downlinkBytes ?: 0L,
+                            createdAtMs = old?.createdAtMs ?: nowMs,
+                        )
+                    }
                     // P1-06 (T23): Never activate FULL_CONFIG + finalOutbound (e.g. "direct") without
                     // its attached routing rules. Preserve local FULL_CONFIG routing when refreshing
                     // an already-matched local FULL_CONFIG subscription; demote new/unmatched ones to
                     // NODES_ONLY until the `routing` module is restored.
                     val safeGroups = if (!includeRouting) {
-                        val localById = localGroups.orEmpty().associateBy { it.id }
-                        val localToRemote = reconcilePreservedGroupRefs(localGroups.orEmpty(), decodedGroups)
-                        val localNodes = reconcilePreservedNodeRefs(localProfiles.orEmpty(), decodedProfiles, localToRemote, localGroups.orEmpty(), decodedGroups)
-                        val remoteToLocal = HashMap<Long, ProxyGroupEntity>()
-                        for ((oldLocalId, newRemoteId) in localToRemote.confirmed) {
-                            localById[oldLocalId]?.let { remoteToLocal[newRemoteId] = it }
-                        }
                         val localRuleCounts = localRules?.groupingBy { it.originGroupId }?.eachCount()
                         decodedGroups.map { g ->
                             val hasFullRouting = g.importMode.equals("FULL_CONFIG", ignoreCase = true) || g.finalOutbound.isNotBlank()
@@ -2103,7 +2534,7 @@ object CloudSyncEngine {
                         rawOverride
                     }
                     nextSettings = nextSettings.copy(
-                        outboundMode = runCatching { OutboundMode.valueOf(d.outboundMode) }.getOrDefault(nextSettings.outboundMode),
+                        // Never change the active device's routing mode on restore.
                         allowLan = d.allowLan,
                         strictRoute = d.strictRoute,
                         ipv6Mode = nextIpv6Mode,
@@ -2159,14 +2590,35 @@ object CloudSyncEngine {
                         pureBlackDark = d.pureBlackDark,
                         seedColorIndex = d.seedColorIndex,
                         language = runCatching { AppLanguage.valueOf(d.language) }.getOrDefault(nextSettings.language),
-                        proxySortMode = runCatching { ProxySortMode.valueOf(d.proxySortMode) }.getOrDefault(nextSettings.proxySortMode),
+                        // Sort order and grid size are local view preferences.
                         dashboardStyle = d.dashboardStyle.trim().takeIf { it.isNotBlank() }?.let { rawStyle ->
                             runCatching { DashboardStyle.valueOf(rawStyle.uppercase()) }.getOrNull()
                         } ?: nextSettings.dashboardStyle,
-                        proxyGridColumns = if (d.proxyGridColumns in 1..4) d.proxyGridColumns else nextSettings.proxyGridColumns,
                     )
                     applied += id
                 }
+            }
+        }
+
+        if (localPolicyGroups.isNotEmpty() && nextPolicyGroups != null) {
+            val selections = localPolicyGroups.mapNotNull { pg ->
+                val origin = restoredGroups?.let { it.remapOriginGroupId(pg.originGroupId) ?: return@mapNotNull null }
+                    ?: pg.originGroupId
+                val mapped = restoredNodes?.reconcilePolicyGroup(pg, restoredGroups) ?: pg
+                if (mapped.selected.isBlank()) return@mapNotNull null
+                (origin to pg.tag) to mapped.selected
+            }.toMap()
+            val profiles by lazy(LazyThreadSafetyMode.NONE) {
+                (nextGroupsAndProfiles?.second ?: localProfiles.orEmpty()).associateBy { it.id }
+            }
+            val activeGroupId = restoredGroups?.confirmed?.get(localSettings.selectedGroupId)
+                ?: localSettings.selectedGroupId
+            nextPolicyGroups = nextPolicyGroups.map { pg ->
+                val sel = selections[pg.originGroupId to pg.tag] ?: return@map pg
+                if (sel in pg.memberRefs) return@map pg.copy(selected = sel)
+                val nodeId = parseNodeId(sel) ?: return@map pg
+                val profile = profiles[nodeId] ?: return@map pg
+                if (matchesDynamicMember(pg, profile, activeGroupId)) pg.copy(selected = sel) else pg
             }
         }
 
@@ -2189,6 +2641,22 @@ object CloudSyncEngine {
         )
     }
 
+    private fun matchesDynamicMember(pg: PolicyGroupDto, profile: ProxyProfileEntity, activeGroupId: Long): Boolean {
+        if (profile.protocol == ProxyProtocol.CUSTOM.name) return false
+        if (!pg.includeAllNodes && pg.sourceGroupIds.isEmpty()) return false
+        val active = pg.originGroupId.takeIf { it > 0 } ?: activeGroupId
+        if (pg.sourceGroupIds.isNotEmpty() && profile.groupId !in pg.sourceGroupIds &&
+            !(-1L in pg.sourceGroupIds && profile.groupId == active)
+        ) return false
+        if (pg.includeRegex.isBlank() && pg.excludeRegex.isBlank()) return true
+        val sourceName = if (pg.originGroupId > 0) {
+            runCatching { profileCredJson.decodeFromString<ProxyConfig>(profile.configJson).sourceName.trim() }.getOrNull()
+        } else null
+        return HacBoxRepository.matchesGroupFilters(
+            sourceName?.takeIf { it.isNotBlank() } ?: profile.name, pg.includeRegex, pg.excludeRegex,
+        )
+    }
+
     /**
      * Parses remote metadata and enriches it with per-module presence, platform compatibility,
      * local-vs-remote counts, and drift detection.
@@ -2207,6 +2675,11 @@ object CloudSyncEngine {
             null
         }
         val normMods = decoded?.let { normalizePayload(it) }
+        val subs = decodeSubsEntitiesOrNull(normMods?.get(SyncModuleIds.SUBSCRIPTIONS))
+        val groupRec = subs?.let { reconcilePreservedGroupRefs(it.first, local.groups) } ?: emptyGroupReconciliation()
+        val nodeRec = subs?.let { (groups, profiles) ->
+            reconcilePreservedNodeRefs(profiles, local.profiles, groupRec, groups, local.groups)
+        } ?: emptyNodeReconciliation()
 
         val infos = SyncModuleIds.ALL.map { id ->
             val scope = if (id == SyncModuleIds.PER_APP) SyncModuleIds.SCOPE_PLATFORM else SyncModuleIds.SCOPE_SHARED
@@ -2216,7 +2689,8 @@ object CloudSyncEngine {
             if (normMods != null) {
                 val mEnv = normMods[id]
                 if (mEnv != null) {
-                    val (compatible, rCount, rHash, plat) = inspectDecodedModule(id, mEnv)
+                    val refs = ComparisonReferences(groupRec, nodeRec)
+                    val (compatible, rCount, rHash, plat) = inspectDecodedModule(id, mEnv, refs)
                     RemoteModuleInfo(
                         id = id,
                         scope = scope,
@@ -2228,7 +2702,7 @@ object CloudSyncEngine {
                         updatedAtMs = mEnv.updatedAtMs,
                         deviceName = mEnv.deviceName,
                         platform = plat,
-                        changed = compatible && (rHash.isEmpty() || rHash != lHash),
+                        changed = compatible && (refs.unmatched || rHash.isEmpty() || rHash != lHash),
                     )
                 } else {
                     RemoteModuleInfo(id = id, scope = scope, localCount = lCount)
@@ -2284,6 +2758,34 @@ object CloudSyncEngine {
         return baseMeta.copy(modules = infos)
     }
 
+    // Only referenced identities affect this module. A dangling ID missing from
+    // both snapshots stays literal, without a synthetic ID or a restore fallback.
+    private class ComparisonReferences(
+        val groups: PreservedGroupReconciliation,
+        val nodes: PreservedNodeReconciliation,
+    ) {
+        var unmatched = false
+            private set
+
+        fun group(id: Long): Long {
+            groups.confirmed[id]?.let { return it }
+            if (id in groups.staleIds || id in groups.validNewIds) unmatched = true
+            return id
+        }
+
+        fun node(id: Long): Long {
+            nodes.confirmed[id]?.let { return it }
+            if (id in nodes.staleIds || id in nodes.validNewIds) unmatched = true
+            return id
+        }
+
+        fun ref(raw: String): String {
+            val id = parseNodeId(raw) ?: return raw
+            val mapped = node(id)
+            return if (mapped == id) raw else "node:$mapped"
+        }
+    }
+
     private data class DecodedModuleStats(
         val compatible: Boolean,
         val count: Int,
@@ -2291,7 +2793,9 @@ object CloudSyncEngine {
         val platform: String,
     )
 
-    private fun inspectDecodedModule(id: String, env: ModuleEnvelopeDto): DecodedModuleStats {
+    private fun inspectDecodedModule(
+        id: String, env: ModuleEnvelopeDto, refs: ComparisonReferences,
+    ): DecodedModuleStats {
         if (env.version != 1) return DecodedModuleStats(false, 0, "", env.platform)
         if (validateModuleStructure(id, env, ANDROID_PLATFORM) != null) return DecodedModuleStats(false, 0, "", env.platform)
         return when (id) {
@@ -2301,12 +2805,28 @@ object CloudSyncEngine {
             }.getOrDefault(DecodedModuleStats(false, 0, "", env.platform))
             SyncModuleIds.POLICY_GROUPS -> runCatching {
                 val d = CloudSyncCompactJson.decodeFromJsonElement(PolicyGroupsModuleData.serializer(), env.data)
-                DecodedModuleStats(true, d.policyGroups.size, hashForModule(id, d), env.platform)
+                val aligned = d.copy(policyGroups = d.policyGroups.map { pg ->
+                    pg.copy(
+                        originGroupId = refs.group(pg.originGroupId),
+                        memberRefs = pg.memberRefs.map(refs::ref),
+                        sourceGroupIds = pg.sourceGroupIds.map(refs::group),
+                    )
+                })
+                DecodedModuleStats(true, d.policyGroups.size, hashForModule(id, aligned), env.platform)
             }.getOrDefault(DecodedModuleStats(false, 0, "", env.platform))
             SyncModuleIds.ROUTING -> runCatching {
                 val d = CloudSyncCompactJson.decodeFromJsonElement(RoutingModuleData.serializer(), env.data)
-                val portableCount = d.rules.count { CloudSyncMapper.fromSyncRuleOrNull(it) != null }
-                DecodedModuleStats(true, portableCount, hashForModule(id, d), env.platform)
+                val portable = d.rules.filter { CloudSyncMapper.fromSyncRuleOrNull(it) != null }
+                val aligned = d.copy(
+                    rules = portable.map { rule ->
+                        rule.copy(originGroupId = refs.group(rule.originGroupId), outbound = refs.ref(rule.outbound))
+                    },
+                    routingProfiles = d.routingProfiles.map { rp ->
+                        rp.copy(originGroupId = refs.group(rp.originGroupId), defaultOutbound = refs.ref(rp.defaultOutbound))
+                    },
+                    fullConfigFinals = d.fullConfigFinals.entries.associate { (gid, ref) -> refs.group(gid) to refs.ref(ref) },
+                )
+                DecodedModuleStats(true, portable.size, hashForModule(id, aligned), env.platform)
             }.getOrDefault(DecodedModuleStats(false, 0, "", env.platform))
             SyncModuleIds.CUSTOM_RULESETS -> runCatching {
                 val d = CloudSyncCompactJson.decodeFromJsonElement(CustomRuleSetsModuleData.serializer(), env.data)
@@ -2314,7 +2834,8 @@ object CloudSyncEngine {
             }.getOrDefault(DecodedModuleStats(false, 0, "", env.platform))
             SyncModuleIds.PROXY_NETWORK -> runCatching {
                 val d = CloudSyncCompactJson.decodeFromJsonElement(ProxyNetworkModuleData.serializer(), env.data)
-                DecodedModuleStats(true, 1, hashForModule(id, d), env.platform)
+                val aligned = d.copy(overrideJson = rewriteOverrideJson(d.overrideJson, restoring = false, resolve = refs::node))
+                DecodedModuleStats(true, 1, hashForModule(id, aligned), env.platform)
             }.getOrDefault(DecodedModuleStats(false, 0, "", env.platform))
             SyncModuleIds.PER_APP -> runCatching {
                 val d = CloudSyncCompactJson.decodeFromJsonElement(PerAppModuleData.serializer(), env.data)

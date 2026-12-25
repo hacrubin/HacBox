@@ -24,6 +24,8 @@ type OutboundOptions struct {
 	LocalAddress      badoption.Listable[netip.Prefix] `json:"local_address,omitempty"`
 	URI               string                           `json:"uri,omitempty"`
 	MTU               uint32                           `json:"mtu,omitempty"`
+	Transport         string                           `json:"transport,omitempty"`
+	KeepAlivePeriod   int                              `json:"keepalive_period,omitempty"`
 	CongestionControl string                           `json:"congestion_control,omitempty"`
 	Network           option.NetworkList               `json:"network,omitempty"`
 	option.OutboundTLSOptionsContainer

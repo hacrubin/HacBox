@@ -17,6 +17,46 @@ import java.util.Base64
 
 class ExpandedProtocolsTest {
     @Test
+    fun masqueScalarAddressAndNaiveUdpFlags() {
+        val node = SubscriptionParser.parseContent(
+            """{"outbounds":[{"type":"masque","server":"proxy.example","server_port":2408,"local_address":"10.20.30.40/32","transport":"h2"}]}""",
+        ).single()
+        assertEquals(listOf("10.20.30.40/32"), node.config.masqueLocalAddresses)
+        assertEquals("h2", node.config.masqueNetwork)
+        for ((flags, expected) in listOf(
+            "udp: true" to false, "udp: true, udp-over-tcp: false" to false,
+            "udp: false, udp-over-tcp: true" to false, "udp: true, udp-over-tcp: true" to true,
+        )) {
+            val yaml = "proxies:\n  - {name: N, type: naive, server: n.example, port: 443, username: u, password: p, $flags}\n"
+            assertEquals(flags, expected, SubscriptionParser.parseContent(yaml).single().config.naiveUot)
+        }
+    }
+
+    @Test
+    fun naiveUotWireVersionSurvivesShareAndBuild() {
+        val clash = "proxies:\n  - {name: N, type: naive, server: n.example, port: 443, username: u, password: p, insecure-concurrency: 3, udp: true, udp-over-tcp: true"
+        val native = """{"outbounds":[{"type":"naive","server":"n.example","server_port":443,"username":"u","password":"p","insecure_concurrency":3,"udp_over_tcp":"""
+        for ((raw, version) in listOf(
+            "$clash}" to "1",
+            "$clash, udp-over-tcp-version: 2}" to "2",
+            "${native}true}]}" to "2",
+            """$native{"enabled":true,"version":1}}]}""" to "1",
+        )) {
+            val p = SubscriptionParser.parseContent(raw).single()
+            val link = ShareLinkParser.exportLink(p.name, p.config)
+            val roundTrip = ShareLinkParser.parseLine(link)!!.config
+            for (cfg in listOf(p.config, roundTrip)) {
+                val built = SingBoxConfigBuilder.buildBatchUrlTestConfig(listOf("node" to cfg), AppSettings())
+                val outbounds = Json.parseToJsonElement(built).jsonObject["outbounds"]!!.jsonArray
+                val ob = outbounds.first { it.jsonObject["type"]!!.jsonPrimitive.content == "naive" }.jsonObject
+                assertEquals(3, cfg.naiveInsecureConcurrency)
+                assertEquals("3", ob["insecure_concurrency"]!!.jsonPrimitive.content)
+                assertEquals(version, ob["udp_over_tcp"]!!.jsonObject["version"]!!.jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test
     fun shareLinksParseAndRoundTrip() {
         fun b64u(s: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray(Charsets.UTF_8))
 
@@ -58,13 +98,19 @@ class ExpandedProtocolsTest {
         assertTrue(ShareLinkParser.parseLine(ShareLinkParser.exportLink(tt.name, tt.config))!!.config.trustTunnelQuic)
 
         val masque = ShareLinkParser.parseLine(
-            "masque://198.51.100.14:2408?private_key=PRIV&public_key=PUB&address=172.16.0.2/32,2606:4700:110::2/128&mtu=1280#MQ1",
+            "masque://198.51.100.14:2408?private_key=PRIV&public_key=PUB&address=172.16.0.2/32,2606:4700:110::2/128&mtu=1280&network=h2&congestion-controller=cubic#MQ1",
         )
         assertNotNull(masque)
         assertEquals(ProxyProtocol.MASQUE, masque!!.config.protocol)
         assertEquals("PUB", masque.config.masquePublicKey)
         assertEquals(2, masque.config.masqueLocalAddresses.size)
-        assertEquals("PUB", ShareLinkParser.parseLine(ShareLinkParser.exportLink(masque.name, masque.config))!!.config.masquePublicKey)
+        assertEquals("h2", masque.config.masqueNetwork)
+        assertEquals("cubic", masque.config.congestionControl)
+        assertEquals("", masque.config.sni)
+        val masqueRe = ShareLinkParser.parseLine(ShareLinkParser.exportLink(masque.name, masque.config))!!
+        assertEquals("PUB", masqueRe.config.masquePublicKey)
+        assertEquals("h2", masqueRe.config.masqueNetwork)
+        assertEquals("", masqueRe.config.sni)
     }
 
     @Test
@@ -133,6 +179,8 @@ class ExpandedProtocolsTest {
                 private-key: PRIV
                 public-key: PUB
                 ip: 172.16.0.2
+                network: h2
+                congestion-controller: cubic
         """.trimIndent()
         val clashList = SubscriptionParser.parseContent(clashYaml)
         assertEquals(5, clashList.size)
@@ -147,6 +195,9 @@ class ExpandedProtocolsTest {
         for (want in listOf("shadowsocksr", "juicity", "mieru", "trusttunnel", "masque")) {
             assertTrue("missing outbound type $want in $obTypes", want in obTypes)
         }
+        val masqueOb = root["outbounds"]!!.jsonArray.first { it.jsonObject["type"]!!.jsonPrimitive.content == "masque" }.jsonObject
+        assertEquals("h2", masqueOb["transport"]!!.jsonPrimitive.content)
+        assertNull(masqueOb["tls"]!!.jsonObject["server_name"])
     }
 
     private fun ByteArrayOutputStream.writeQuicVarInt(v: Long) {

@@ -33,7 +33,7 @@ const TypeMieru = "mieru"
 
 // MieruDialerOptions configures an optional front-proxy dialer (matching Mieru protobuf ClientDialer).
 type MieruDialerOptions struct {
-	Protocol           string `json:"protocol,omitempty"`             // "socks5"
+	Protocol           string `json:"protocol,omitempty"` // "socks5"
 	Host               string `json:"host,omitempty"`
 	Port               uint16 `json:"port,omitempty"`
 	Socks5UDPAssociate bool   `json:"socks5_udp_associate,omitempty"`
@@ -46,7 +46,7 @@ type OutboundOptions struct {
 	option.DialerOptions
 	option.ServerOptions
 	PortRange      string              `json:"port_range,omitempty"`
-	Transport      string              `json:"transport,omitempty"`       // "TCP" | "UDP"
+	Transport      string              `json:"transport,omitempty"` // "TCP" | "UDP"
 	Username       string              `json:"username,omitempty"`
 	Password       string              `json:"password,omitempty"`
 	Multiplexing   string              `json:"multiplexing,omitempty"`    // MULTIPLEXING_OFF | LOW | MIDDLE | HIGH
@@ -68,12 +68,12 @@ var (
 
 type Outbound struct {
 	outbound.Adapter
-	ctx           context.Context
-	logger        logger.ContextLogger
-	clientConfig  *mieruclient.ClientConfig
-	mu            sync.Mutex
-	client        mieruclient.Client
-	closed        bool
+	ctx          context.Context
+	logger       logger.ContextLogger
+	clientConfig *mieruclient.ClientConfig
+	mu           sync.Mutex
+	client       mieruclient.Client
+	closed       bool
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options OutboundOptions) (adapter.Outbound, error) {
@@ -378,7 +378,7 @@ func (c *connectedPacketConn) Read(p []byte) (int, error) {
 }
 
 func (c *connectedPacketConn) Write(p []byte) (int, error) {
-	return c.PacketConn.WriteTo(p, c.dst.UDPAddr())
+	return c.PacketConn.WriteTo(p, c.dst)
 }
 
 func (c *connectedPacketConn) RemoteAddr() net.Addr {

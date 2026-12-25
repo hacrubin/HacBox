@@ -2229,7 +2229,12 @@ func ParseClashProxy(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool
 		cfg.Username = strVal(m["username"])
 		cfg.Password = strVal(m["password"])
 		cfg.NaiveQuic = boolVal(m["quic"])
-		cfg.NaiveUot = boolVal(m["udp"]) || boolVal(m["udp-over-tcp"])
+		if boolVal(m["udp"]) {
+			version := ClashUOTVersion(m["udp-over-tcp"], m["udp-over-tcp-version"])
+			if version == 1 || version == 2 {
+				cfg.NaiveUot, cfg.NaiveUotVersion = true, version
+			}
+		}
 		cfg.NaiveInsecureConcurrency = intVal(m["insecure-concurrency"], 0)
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
@@ -2273,7 +2278,7 @@ func ParseClashProxy(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool
 		cfg.Password = strVal(m["password"])
 		cfg.TrustTunnelQuic = boolVal(m["quic"])
 		cfg.TrustTunnelHealthCheck = boolVal(m["health-check"])
-		cfg.CongestionControl = firstNonEmpty(strVal(m["quic-congestion-controller"]), strVal(m["congestion-control"]), "bbr")
+		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-controller"]), strVal(m["quic-congestion-controller"]), strVal(m["congestion-control"]), "bbr")
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
 	case "masque":
@@ -2282,7 +2287,8 @@ func ParseClashProxy(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool
 		cfg.MasquePublicKey = firstNonEmpty(strVal(m["public-key"]), strVal(m["public_key"]))
 		cfg.MasqueUri = firstNonEmpty(strVal(m["uri"]), "https://cloudflareaccess.com")
 		cfg.MasqueMtu = intVal(m["mtu"], 1280)
-		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-control"]), "bbr")
+		cfg.MasqueNetwork = normalizeMasqueNetwork(firstNonEmpty(strVal(m["network"]), strVal(m["transport"])))
+		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-controller"]), strVal(m["congestion-control"]), "bbr")
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
 		var addrs []string
@@ -2299,6 +2305,9 @@ func ParseClashProxy(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool
 			addrs = append(addrs, ipv6)
 		}
 		if la := anyToStringSlice(m["local-address"]); len(la) > 0 {
+			addrs = append(addrs, la...)
+		}
+		if la := anyToStringSlice(m["local_address"]); len(la) > 0 {
 			addrs = append(addrs, la...)
 		}
 		if len(addrs) > 0 {
@@ -2345,6 +2354,17 @@ func ParseClashProxy(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool
 		Config:          cfg,
 		DialerProxyName: dialerProxy,
 	}, true
+}
+
+func normalizeMasqueNetwork(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "h2", "http2":
+		return "h2"
+	case "h3", "http3", "quic":
+		return "h3"
+	default:
+		return ""
+	}
 }
 
 // AmneziaOptionsStrict parses AmneziaWG options, preserving ranges and packet templates as strings.
@@ -2718,10 +2738,8 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.Password = strVal(ob["password"])
 		cfg.NaiveQuic = boolVal(ob["quic"])
 		cfg.NaiveInsecureConcurrency = intVal(ob["insecure_concurrency"], 0)
-		if uotMap, ok := ob["udp_over_tcp"].(map[string]any); ok {
-			cfg.NaiveUot = boolVal(uotMap["enabled"])
-		} else if boolVal(ob["udp_over_tcp"]) {
-			cfg.NaiveUot = true
+		if version := UOTVersion(ob["udp_over_tcp"]); version == 1 || version == 2 {
+			cfg.NaiveUot, cfg.NaiveUotVersion = true, version
 		}
 		cfg.TlsEnabled = true
 	case "shadowsocksr", "ssr":
@@ -2772,7 +2790,8 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 		cfg.MasqueLocalAddresses = anyToStringSlice(ob["local_address"])
 		cfg.MasqueUri = firstNonEmpty(strVal(ob["uri"]), "https://cloudflareaccess.com")
 		cfg.MasqueMtu = intVal(ob["mtu"], 1280)
-		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), "bbr")
+		cfg.MasqueNetwork = normalizeMasqueNetwork(firstNonEmpty(strVal(ob["transport"]), strVal(ob["network"])))
+		cfg.CongestionControl = firstNonEmpty(strVal(ob["congestion_control"]), strVal(ob["congestion_controller"]), "bbr")
 		cfg.TlsEnabled = true
 	case "socks":
 		cfg.Protocol = "SOCKS5"

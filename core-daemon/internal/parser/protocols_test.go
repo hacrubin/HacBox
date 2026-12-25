@@ -185,6 +185,7 @@ proxies:
     password: secret
     quic: true
     udp: true
+    udp-over-tcp: true
     sni: naive.example
   - name: Y-VLESS-XHTTP
     type: vless

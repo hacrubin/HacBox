@@ -100,7 +100,8 @@ data class ProxyConfig(
     val muxPadding: Boolean = false,
     // NaiveProxy
     val naiveQuic: Boolean = false,
-    val naiveUot: Boolean = true,
+    val naiveUot: Boolean = false,
+    val naiveUotVersion: Int = 0,
     val naiveInsecureConcurrency: Int = 0,
     // SOCKS version ("5" | "4a" | "4")
     val socksVersion: String = "",
@@ -166,6 +167,7 @@ data class ProxyConfig(
     val masqueLocalAddresses: List<String> = emptyList(),
     val masqueUri: String = "",
     val masqueMtu: Int = 0,
+    val masqueNetwork: String = "",
     // OpenVPN (pure-Go openvpn-client endpoint)
     val ovpnMode: String = "",
     val ovpnNetwork: String = "",

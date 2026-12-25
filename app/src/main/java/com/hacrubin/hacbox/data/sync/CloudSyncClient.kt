@@ -1087,6 +1087,7 @@ class CloudSyncManager(
                 localProfiles = localSnapBeforePull.profiles,
                 localGroups = localSnapBeforePull.groups,
                 localRules = localSnapBeforePull.rules,
+                localPolicyGroups = localSnapBeforePull.policyGroups,
             )
             if (SyncModuleIds.PROXY_NETWORK in previewOutcome.appliedModules ||
                 SyncModuleIds.POLICY_GROUPS in previewOutcome.appliedModules
@@ -1219,6 +1220,7 @@ class CloudSyncManager(
                                 localProfiles = liveSnap.profiles,
                                 localGroups = liveSnap.groups,
                                 localRules = liveSnap.rules,
+                                localPolicyGroups = liveSnap.policyGroups,
                             )
                             if (SyncModuleIds.PROXY_NETWORK in liveOutcome.appliedModules ||
                                 SyncModuleIds.POLICY_GROUPS in liveOutcome.appliedModules

@@ -348,6 +348,11 @@ interface HacBoxStrings {
     val appearanceSection: String
     val languageLabel: String
     val navBarHapticsTitle: String
+    val ignoreBatteryOptimizationTitle: String
+    val ignoreBatteryOptimizationSub: String
+    val batteryOptimizationEnabled: String
+    val batteryOptimizationDisabled: String
+    val batterySettingsUnavailable: String
     val proxyFloatingTestFabTitle: String
     val dynamicColorTitle: String
     val dynamicColorSub: String
@@ -1174,6 +1179,11 @@ object StringsZhCn : HacBoxStrings {
     override val appearanceSection = "外观与语言"
     override val languageLabel = "应用语言"
     override val navBarHapticsTitle = "底栏震动反馈"
+    override val ignoreBatteryOptimizationTitle = "忽略电池优化"
+    override val ignoreBatteryOptimizationSub = "减少系统在息屏期间对后台网络的限制，提高代理连接稳定性，可能增加耗电量"
+    override val batteryOptimizationEnabled = "已开启"
+    override val batteryOptimizationDisabled = "未开启"
+    override val batterySettingsUnavailable = "无法打开系统设置，请在应用信息中手动调整电池限制。"
     override val proxyFloatingTestFabTitle = "代理页悬浮测速按钮"
     override val dynamicColorTitle = "Material You 动态取色"
     override val dynamicColorSub = "跟随系统壁纸生成色板（关闭则使用 FlClash 纯白风格）"
@@ -1931,6 +1941,11 @@ object StringsZhTw : HacBoxStrings {
     override val appearanceSection = "外觀與語言"
     override val languageLabel = "應用程式語言"
     override val navBarHapticsTitle = "底欄震動回饋"
+    override val ignoreBatteryOptimizationTitle = "忽略電池最佳化"
+    override val ignoreBatteryOptimizationSub = "減少系統在熄屏期間對背景網路的限制，提高代理連線穩定性，可能增加耗電量"
+    override val batteryOptimizationEnabled = "已開啟"
+    override val batteryOptimizationDisabled = "未開啟"
+    override val batterySettingsUnavailable = "無法開啟系統設定，請在應用程式資訊中手動調整電池限制。"
     override val proxyFloatingTestFabTitle = "代理頁懸浮測速按鈕"
     override val dynamicColorTitle = "Material You 動態取色"
     override val dynamicColorSub = "跟隨系統桌布產生色板（關閉則使用 FlClash 純白風格）"
@@ -2688,6 +2703,11 @@ object StringsEn : HacBoxStrings {
     override val appearanceSection = "Appearance & Language"
     override val languageLabel = "Language"
     override val navBarHapticsTitle = "Navigation Bar Haptics"
+    override val ignoreBatteryOptimizationTitle = "Ignore Battery Optimization"
+    override val ignoreBatteryOptimizationSub = "Reduce system limits on background networking while the screen is off; may use more battery"
+    override val batteryOptimizationEnabled = "Enabled"
+    override val batteryOptimizationDisabled = "Disabled"
+    override val batterySettingsUnavailable = "Could not open system settings. Adjust battery restrictions in App info."
     override val proxyFloatingTestFabTitle = "Floating Speed Test Button"
     override val dynamicColorTitle = "Material You Dynamic Color"
     override val dynamicColorSub = "Use wallpaper palette (off for FlClash pure white)"

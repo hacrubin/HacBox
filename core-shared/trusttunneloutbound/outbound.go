@@ -66,19 +66,19 @@ var (
 
 type Outbound struct {
 	outbound.Adapter
-	ctx           context.Context
-	logger        logger.ContextLogger
-	dnsRouter     adapter.DNSRouter
-	queryOpts     adapter.DNSQueryOptions
-	serverAddr    M.Socksaddr
-	serverHost    string
-	authHeader    string
-	transport     http.RoundTripper
-	closeIdleFn   func()
-	closeAllFn    func() error
-	streamMu      sync.Mutex
-	streams       int
-	closeIdle     bool
+	ctx         context.Context
+	logger      logger.ContextLogger
+	dnsRouter   adapter.DNSRouter
+	queryOpts   adapter.DNSQueryOptions
+	serverAddr  M.Socksaddr
+	serverHost  string
+	authHeader  string
+	transport   http.RoundTripper
+	closeIdleFn func()
+	closeAllFn  func() error
+	streamMu    sync.Mutex
+	streams     int
+	closeIdle   bool
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options OutboundOptions) (adapter.Outbound, error) {
@@ -534,7 +534,7 @@ func (c *ttConnectedPacketConn) Read(p []byte) (int, error) {
 }
 
 func (c *ttConnectedPacketConn) Write(p []byte) (int, error) {
-	return c.PacketConn.WriteTo(p, c.dst.UDPAddr())
+	return c.PacketConn.WriteTo(p, c.dst)
 }
 
 func (c *ttConnectedPacketConn) RemoteAddr() net.Addr {

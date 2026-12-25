@@ -86,6 +86,7 @@ type ProxyConfig struct {
 	MuxPadding               bool                `json:"muxPadding,omitempty"`
 	NaiveQuic                bool                `json:"naiveQuic,omitempty"`
 	NaiveUot                 bool                `json:"naiveUot,omitempty"`
+	NaiveUotVersion          int                 `json:"naiveUotVersion,omitempty"`
 	NaiveInsecureConcurrency int                 `json:"naiveInsecureConcurrency,omitempty"`
 	SocksVersion             string              `json:"socksVersion,omitempty"`
 	// Hysteria2 / Hysteria v1 port hopping & obfs
@@ -148,6 +149,7 @@ type ProxyConfig struct {
 	MasqueLocalAddresses []string `json:"masqueLocalAddresses,omitempty"`
 	MasqueUri            string   `json:"masqueUri,omitempty"`
 	MasqueMtu            int      `json:"masqueMtu,omitempty"`
+	MasqueNetwork        string   `json:"masqueNetwork,omitempty"`
 	// OpenVPN (pure-Go openvpn-client endpoint)
 	OvpnMode             string   `json:"ovpnMode,omitempty"`
 	OvpnNetwork          string   `json:"ovpnNetwork,omitempty"`
@@ -362,6 +364,13 @@ func isDanglingCandidateError(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, " not found") || strings.Contains(msg, "has no hops")
+}
+
+// MatchesDynamicMember checks a saved selection with the compiler's source and name filters.
+func MatchesDynamicMember(pg PolicyGroupInput, p ProfileInput, activeGroupID int64) bool {
+	st := compilerState{req: CompileRequest{ActiveGroupID: activeGroupID}, orderedProfiles: []ProfileInput{p}}
+	indices, err := st.dynamicMembers(pg)
+	return err == nil && len(indices) > 0
 }
 
 func (st *compilerState) matchDynamicMembers(pg PolicyGroupInput) ([]int, error) {
@@ -2427,7 +2436,11 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 			ob["insecure_concurrency"] = c.NaiveInsecureConcurrency
 		}
 		if c.NaiveUot {
-			ob["udp_over_tcp"] = map[string]any{"enabled": true}
+			version := 2
+			if c.NaiveUotVersion == 1 {
+				version = 1
+			}
+			ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": version}
 		}
 		putTlsIfEnabled(ob, c, true)
 	case "SHADOWSOCKSR":
@@ -2558,6 +2571,9 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if c.MasqueMtu > 0 {
 			ob["mtu"] = clampInt(c.MasqueMtu, 1200, 1500)
 		}
+		if tr := strings.ToLower(strings.TrimSpace(c.MasqueNetwork)); tr != "" {
+			ob["transport"] = tr
+		}
 		if cc := strings.TrimSpace(c.CongestionControl); cc != "" {
 			ob["congestion_control"] = cc
 		}
@@ -2601,7 +2617,7 @@ func putTlsIfEnabled(ob map[string]any, c ProxyConfig, forceTls bool, disableUtl
 	noUtls := len(disableUtls) > 0 && disableUtls[0]
 	tlsObj := map[string]any{"enabled": true}
 	sni := strings.TrimSpace(c.Sni)
-	if sni == "" {
+	if sni == "" && c.Protocol != "MASQUE" {
 		sni = c.Server
 	}
 	if sni != "" {

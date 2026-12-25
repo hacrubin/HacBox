@@ -97,7 +97,8 @@ type ProxyConfig struct {
 	MuxMaxStreams            int                 `json:"muxMaxStreams,omitempty"`
 	MuxPadding               bool                `json:"muxPadding,omitempty"`
 	NaiveQuic                bool                `json:"naiveQuic,omitempty"`
-	NaiveUot                 bool                `json:"naiveUot,omitempty"`
+	NaiveUot                 bool                `json:"naiveUot"`
+	NaiveUotVersion          int                 `json:"naiveUotVersion,omitempty"`
 	NaiveInsecureConcurrency int                 `json:"naiveInsecureConcurrency,omitempty"`
 	SocksVersion             string              `json:"socksVersion,omitempty"`
 	UpMbps                   int                 `json:"upMbps,omitempty"`
@@ -150,6 +151,7 @@ type ProxyConfig struct {
 	MasqueLocalAddresses     []string            `json:"masqueLocalAddresses,omitempty"`
 	MasqueUri                string              `json:"masqueUri,omitempty"`
 	MasqueMtu                int                 `json:"masqueMtu,omitempty"`
+	MasqueNetwork            string              `json:"masqueNetwork,omitempty"`
 	OvpnMode                 string              `json:"ovpnMode,omitempty"`
 	OvpnNetwork              string              `json:"ovpnNetwork,omitempty"`
 	OvpnCaCert               string              `json:"ovpnCaCert,omitempty"`

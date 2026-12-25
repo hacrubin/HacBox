@@ -260,7 +260,7 @@ func (c *ssrConnectedPacketConn) Read(p []byte) (int, error) {
 }
 
 func (c *ssrConnectedPacketConn) Write(p []byte) (int, error) {
-	return c.PacketConn.WriteTo(p, c.dst.UDPAddr())
+	return c.PacketConn.WriteTo(p, c.dst)
 }
 
 func (c *ssrConnectedPacketConn) RemoteAddr() net.Addr {

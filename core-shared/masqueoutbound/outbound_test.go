@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -44,6 +46,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service/pause"
+	"golang.org/x/net/http2"
 )
 
 func generateECDSAPair(t *testing.T) (privB64, pubB64 string, tlsCert tls.Certificate) {
@@ -106,12 +109,12 @@ func (l *serverLink) IsAttached() bool {
 	l.mu.RUnlock()
 	return ok
 }
-func (l *serverLink) Wait()                                        {}
-func (l *serverLink) ARPHardwareType() header.ARPHardwareType      { return header.ARPHardwareNone }
-func (l *serverLink) AddHeader(*stack.PacketBuffer)                {}
-func (l *serverLink) ParseHeader(*stack.PacketBuffer) bool         { return true }
-func (l *serverLink) Close()                                       {}
-func (l *serverLink) SetOnCloseAction(func())                      {}
+func (l *serverLink) Wait()                                   {}
+func (l *serverLink) ARPHardwareType() header.ARPHardwareType { return header.ARPHardwareNone }
+func (l *serverLink) AddHeader(*stack.PacketBuffer)           {}
+func (l *serverLink) ParseHeader(*stack.PacketBuffer) bool    { return true }
+func (l *serverLink) Close()                                  {}
+func (l *serverLink) SetOnCloseAction(func())                 {}
 func (l *serverLink) WritePackets(list stack.PacketBufferList) (int, tcpip.Error) {
 	sent := 0
 	for _, pb := range list.AsSlice() {
@@ -210,6 +213,10 @@ func startMasqueEchoServerWithProto(
 			}
 			if r.Method != http.MethodConnect || r.Proto != expectedProto {
 				w.WriteHeader(rejectStatus)
+				return
+			}
+			if ua := r.Header.Get("User-Agent"); ua != "" {
+				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			w.Header().Set(http3.CapsuleProtocolHeader, "?1")
@@ -651,5 +658,361 @@ func TestMasqueCloudflareWarpAndProtocolFallback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func startMasqueH2EchoServer(t *testing.T, srvCert tls.Certificate, expectCFHeaders bool, path string) int {
+	t.Helper()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if ua := r.Header.Get("User-Agent"); ua != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if expectCFHeaders {
+			if r.Header.Get("cf-connect-proto") != "cf-connect-ip" || r.Header.Get("pq-enabled") != "false" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		} else if r.Header.Get(":protocol") != "connect-ip" || r.URL.Path != path ||
+			r.Header.Get(http3.CapsuleProtocolHeader) != "?1" || r.Header.Get("cf-connect-proto") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
+		var writeMu sync.Mutex
+		link := &serverLink{
+			sendIP: func(pkt []byte) {
+				var capBuf bytes.Buffer
+				if !expectCFHeaders {
+					pkt = append([]byte{0}, pkt...)
+				}
+				capBuf.Write(quicvarint.Append(nil, 0))
+				capBuf.Write(quicvarint.Append(nil, uint64(len(pkt))))
+				capBuf.Write(pkt)
+				writeMu.Lock()
+				_, _ = w.Write(capBuf.Bytes())
+				flusher.Flush()
+				writeMu.Unlock()
+			},
+		}
+		ipStack, err := tun.NewGVisorStackWithOptions(link, stack.NICOptions{}, true)
+		if err != nil {
+			return
+		}
+		defer ipStack.Close()
+		peerIP := netip.MustParseAddr("198.51.100.10")
+		_ = ipStack.AddProtocolAddress(tun.DefaultNIC, tcpip.ProtocolAddress{
+			Protocol: ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{
+				Address:   tun.AddressFromAddr(peerIP),
+				PrefixLen: 32,
+			},
+		}, stack.AddressProperties{})
+
+		tcpFwd := tcp.NewForwarder(ipStack, 0, 16, func(req *tcp.ForwarderRequest) {
+			var wq waiter.Queue
+			ep, gErr := req.CreateEndpoint(&wq)
+			if gErr != nil {
+				req.Complete(true)
+				return
+			}
+			req.Complete(false)
+			c := gonet.NewTCPConn(&wq, ep)
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		})
+		ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
+
+		udpFwd := udp.NewForwarder(ipStack, func(req *udp.ForwarderRequest) bool {
+			var wq waiter.Queue
+			ep, gErr := req.CreateEndpoint(&wq)
+			if gErr != nil {
+				return false
+			}
+			c := gonet.NewUDPConn(&wq, ep)
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 2048)
+				for {
+					n, err := c.Read(buf)
+					if err != nil {
+						return
+					}
+					if _, err := c.Write(buf[:n]); err != nil {
+						return
+					}
+				}
+			}()
+			return true
+		})
+		ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+
+		br := quicvarint.NewReader(r.Body)
+		for {
+			ct, err := quicvarint.Read(br)
+			if err != nil {
+				return
+			}
+			clen, err := quicvarint.Read(br)
+			if err != nil || clen > 65536 {
+				return
+			}
+			payload := make([]byte, clen)
+			if _, err := io.ReadFull(r.Body, payload); err != nil {
+				return
+			}
+			if ct == 0 && len(payload) > 0 {
+				if payload[0] == 0x00 && len(payload) > 1 && ((payload[1]>>4) == 4 || (payload[1]>>4) == 6) {
+					payload = payload[1:]
+				}
+				link.inject(payload)
+			}
+		}
+	})
+	return startMasqueH2Server(t, srvCert, handler)
+}
+
+func startMasqueH2Server(t *testing.T, srvCert tls.Certificate, handler http.Handler) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{srvCert},
+		NextProtos:   []string{"h2"},
+	}
+	h2Srv := &http2.Server{}
+	go func() {
+		for {
+			rawConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				tc := tls.Server(c, tlsCfg)
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				h2Srv.ServeConn(tc, &http2.ServeConnOpts{Handler: handler})
+			}(rawConn)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func TestMasqueOutboundHTTP2Transport(t *testing.T) {
+	testHTTP2Transport(t, true, "")
+}
+
+func TestMasqueStandardHTTP2(t *testing.T) {
+	// x/net's test server reads this opt-in only at process startup.
+	if os.Getenv("HACBOX_TEST_EXTENDED_CONNECT") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestMasqueStandardHTTP2$", "-test.timeout=25s")
+		cmd.Env = append(os.Environ(), "GODEBUG="+os.Getenv("GODEBUG")+",http2xconnect=1", "HACBOX_TEST_EXTENDED_CONNECT=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("extended CONNECT: %v\n%s", err, out)
+		}
+		return
+	}
+	testHTTP2Transport(t, false, "/tunnel")
+	testHTTP2Transport(t, false, "")
+}
+
+func testHTTP2Transport(t *testing.T, cloudflare bool, path string) {
+	clientPriv, _, _ := generateECDSAPair(t)
+	_, srvPub, srvCert := generateECDSAPair(t)
+	_, wrongPub, _ := generateECDSAPair(t)
+	uri, sni := "https://masque.example"+path, "masque.example"
+	if path == "" {
+		path = "/"
+	}
+	port := startMasqueH2EchoServer(t, srvCert, cloudflare, path)
+	if cloudflare {
+		uri, sni = "https://cloudflareaccess.com", "consumer-masque.cloudflareclient.com"
+	}
+
+	clientBox := newTestBox(t, map[string]any{
+		"log": map[string]any{"disabled": true},
+		"outbounds": []any{
+			map[string]any{
+				"type":          "masque",
+				"tag":           "masque-h2-ok",
+				"server":        "127.0.0.1",
+				"server_port":   port,
+				"private_key":   clientPriv,
+				"public_key":    srvPub,
+				"local_address": []string{"172.16.0.2/32"},
+				"uri":           uri, "transport": "h2", "mtu": 1280,
+				"tls": map[string]any{"enabled": true, "server_name": sni},
+			},
+			map[string]any{
+				"type":          "masque",
+				"tag":           "masque-h2-bad-key",
+				"server":        "127.0.0.1",
+				"server_port":   port,
+				"private_key":   clientPriv,
+				"public_key":    wrongPub,
+				"local_address": []string{"172.16.0.2/32"},
+				"uri":           "https://cloudflareaccess.com",
+				"transport":     "h2",
+				"tls": map[string]any{
+					"enabled": true,
+				},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	out, ok := clientBox.Outbound().Outbound("masque-h2-ok")
+	if !ok {
+		t.Fatal("missing masque-h2-ok")
+	}
+
+	// 1. TCP echo over HTTP/2 CONNECT-IP (Cloudflare cf-connect-ip)
+	conn, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.10", 8080))
+	if err != nil {
+		t.Fatalf("DialContext TCP (h2): %v", err)
+	}
+	msg := []byte("hello-masque-h2-tcp")
+	if _, err := conn.Write(msg); err != nil {
+		t.Fatalf("Write TCP (h2): %v", err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("ReadFull TCP (h2): %v", err)
+	}
+	defer conn.Close()
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("TCP mismatch (h2): got %q want %q", got, msg)
+	}
+
+	// 2. UDP echo over HTTP/2 CONNECT-IP
+	pc, err := out.ListenPacket(ctx, M.ParseSocksaddrHostPort("198.51.100.10", 5353))
+	if err != nil {
+		t.Fatalf("ListenPacket UDP (h2): %v", err)
+	}
+	defer pc.Close()
+	_ = pc.SetDeadline(time.Now().Add(8 * time.Second))
+	udpMsg := []byte("hello-masque-h2-udp")
+	if _, err := pc.WriteTo(udpMsg, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 5353}); err != nil {
+		t.Fatalf("WriteTo UDP (h2): %v", err)
+	}
+	rbuf := make([]byte, 512)
+	n, _, err := pc.ReadFrom(rbuf)
+	if err != nil {
+		t.Fatalf("ReadFrom UDP (h2): %v", err)
+	}
+	if !bytes.Equal(rbuf[:n], udpMsg) {
+		t.Fatalf("UDP mismatch (h2): got %q want %q", rbuf[:n], udpMsg)
+	}
+
+	// Force a stack reset while TCP is still established.
+	done := make(chan struct{})
+	go func() {
+		out.(interface{ InterfaceUpdated(context.Context) }).InterfaceUpdated(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("H2 shutdown blocked on active TCP")
+	}
+
+	// 3. Wrong pinned server public_key must fail TLS verification on HTTP/2 too.
+	badOut, _ := clientBox.Outbound().Outbound("masque-h2-bad-key")
+	if c, err := badOut.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.10", 8080)); err == nil {
+		_ = c.Close()
+		t.Fatal("expected wrong server public_key to fail on HTTP/2")
+	}
+}
+
+func TestMasqueH2NetworkChangeCancelsPendingHeaders(t *testing.T) {
+	_, pub, cert := generateECDSAPair(t)
+	started := make(chan struct{}, 2)
+	port := startMasqueH2Server(t, cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-r.Context().Done()
+	}))
+	testPendingHeaders(t, started, port, pub, "h2", "cloudflareaccess.com")
+}
+
+func TestMasqueNetworkChangeCancelsPendingHeaders(t *testing.T) {
+	_, pub, cert := generateECDSAPair(t)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	started := make(chan struct{}, 2)
+	srv := &http3.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{http3.NextProtoH3}},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started <- struct{}{}
+			<-r.Context().Done()
+		}),
+	}
+	go srv.Serve(pc)
+	defer srv.Close()
+	testPendingHeaders(t, started, pc.LocalAddr().(*net.UDPAddr).Port, pub, "h3", "masque.example")
+}
+
+func testPendingHeaders(t *testing.T, started <-chan struct{}, port int, pub, transport, host string) {
+	t.Helper()
+	clientBox := newTestBox(t, map[string]any{
+		"log": map[string]any{"disabled": true},
+		"outbounds": []any{map[string]any{
+			"type": "masque", "tag": "pending", "server": "127.0.0.1", "server_port": port,
+			"public_key": pub, "transport": transport, "uri": "https://" + host + "/tunnel",
+			"tls": map[string]any{"enabled": true, "server_name": host},
+		}},
+	})
+	out, _ := clientBox.Outbound().Outbound("pending")
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	for i := 0; i < 2; i++ {
+		result := make(chan error, 1)
+		go func() {
+			_, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.10", 8080))
+			result <- err
+		}()
+		select {
+		case <-started:
+		case err := <-result:
+			t.Fatalf("handshake exited early: %v", err)
+		case <-ctx.Done():
+			t.Fatal("no fresh handshake")
+		}
+		if i == 0 {
+			out.(interface{ InterfaceUpdated(context.Context) }).InterfaceUpdated(ctx)
+		} else {
+			_ = out.(io.Closer).Close()
+		}
+		select {
+		case err := <-result:
+			if err == nil {
+				t.Fatal("stale connection published")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("header read was not interrupted")
+		}
 	}
 }

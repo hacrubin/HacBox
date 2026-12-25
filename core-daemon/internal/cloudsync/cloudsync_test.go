@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/parser"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -31,7 +32,7 @@ func TestEnvelopeEncryptDecryptAndCrossPlatformMerge(t *testing.T) {
 	androidSnap := json.RawMessage(`{"perAppEnabled":true,"perAppBypassMode":true,"perAppPackages":["com.tencent.mm"]}`)
 	payload := BuildPayload(
 		local,
-		[]model.ProxyGroup{{ID: 1, Name: "SubA", Type: model.GroupSubscription, SubscriptionUrl: "https://sub.example/a"}},
+		[]model.ProxyGroup{{ID: 1, Name: "SubA", Type: model.GroupSubscription, SubscriptionUrl: "https://sub.example/a", ExpireMs: 999}},
 		[]model.ProxyProfile{{ID: 10, GroupID: 1, Name: "US Hy2", Protocol: model.ProtocolHysteria2, Config: model.ProxyConfig{Protocol: model.ProtocolHysteria2, Server: "us.example.com", ServerPort: 443}}},
 		[]model.RoutingRule{{ID: 1, Name: "Android Rule", Enabled: true, Packages: "com.android.chrome", Outbound: "direct"}},
 		map[string]json.RawMessage{"android": androidSnap},
@@ -62,6 +63,9 @@ func TestEnvelopeEncryptDecryptAndCrossPlatformMerge(t *testing.T) {
 	if len(dec.Profiles) != 1 || dec.Profiles[0].Name != "US Hy2" {
 		t.Fatalf("decoded profiles mismatch: %+v", dec.Profiles)
 	}
+	if dec.Groups[0].ExpireMs != -1 || dec.Profiles[0].LatencyMs != -1 {
+		t.Fatal("legacy export included local measurements")
+	}
 	if string(dec.PlatformSnapshots["android"]) != string(androidSnap) {
 		t.Fatalf("android platform snapshot was not preserved")
 	}
@@ -80,7 +84,7 @@ func TestEnvelopeEncryptDecryptAndCrossPlatformMerge(t *testing.T) {
 	if merged.WebdavPassword != "local-webdav-secret" {
 		t.Fatalf("expected local sync credentials preserved")
 	}
-	if merged.OutboundMode != "GLOBAL" || merged.RemoteDns != "https://8.8.8.8/dns-query" {
+	if merged.OutboundMode != otherMachine.OutboundMode || merged.RemoteDns != "https://8.8.8.8/dns-query" {
 		t.Fatalf("expected shared settings applied: %+v", merged)
 	}
 	if runtime.GOOS == "windows" && len(merged.WinBridgeBundles) != 2 {
@@ -1934,5 +1938,381 @@ func TestReconcileOverrideRuleReferences(t *testing.T) {
 	next := r.reconcileOverrideJSON(raw)
 	if !strings.Contains(next, "DOMAIN-REGEX,node:2,node:3") || !strings.Contains(next, "MATCH,REJECT") || !strings.Contains(next, `"opaque":"node:2"`) {
 		t.Fatal(next)
+	}
+}
+
+func TestDirtyDetectionIgnoresRuntimeTelemetryAndDetectsRealConfigChanges(t *testing.T) {
+	eng := DefaultEngine()
+	baseSettings := model.DefaultAppSettings()
+	baseSettings.OutboundMode = "RULE"
+	baseSettings.ProxySortMode = "DEFAULT"
+	baseSettings.ProxyGridColumns = 2
+	baseSettings.OverrideJson = `{"enabled":true,"appendRules":["DOMAIN,example.com,DIRECT"]}`
+	baseSettings.PerAppEntries = []model.PerAppEntry{
+		{ID: "app-b", Name: "B", ExecPath: `C:\B.exe`, MatchMode: model.MatchModeExactPath, Pattern: `C:\B.exe`, IconPath: `C:\cache\b1.png`, Enabled: true},
+		{ID: "app-a", Name: "A", ExecPath: `C:\A.exe`, MatchMode: model.MatchModeExactPath, Pattern: `C:\A.exe`, IconPath: `C:\cache\a1.png`, Enabled: true},
+	}
+
+	base := SyncState{
+		Settings: baseSettings,
+		Groups: []model.ProxyGroup{
+			{ID: 1, Name: "Airport", Type: model.GroupSubscription, SubscriptionUrl: "https://sub.example/a", AutoUpdate: true, AutoUpdateIntervalHr: 24, OrderIndex: 0},
+			{ID: 2, Name: "Manual", Type: model.GroupManual, OrderIndex: 1},
+		},
+		Profiles: []model.ProxyProfile{
+			{ID: 10, GroupID: 1, Name: "HK-01", Protocol: model.ProtocolVLESS, OrderIndex: 0, LatencyMs: -1, Config: model.ProxyConfig{Protocol: model.ProtocolVLESS, Server: "hk.example.test", ServerPort: 443, UUID: "uuid-hk"}},
+			{ID: 11, GroupID: 2, Name: "Chain-Exit", Protocol: model.ProtocolTrojan, OrderIndex: 0, LatencyMs: -1, Config: model.ProxyConfig{Protocol: model.ProtocolTrojan, Server: "exit.example.test", ServerPort: 443, Password: "pw", DetourRef: "node:10"}},
+		},
+		PolicyGroups: []model.PolicyGroup{
+			{ID: 1, Tag: "Auto", Type: "urltest", Selected: "node:10", IncludeAllNodes: true, SourceGroupIds: []int64{2, 1}},
+		},
+		Rules: []model.RoutingRule{
+			{ID: 1, Name: "DirectCN", Enabled: true, OrderIndex: 0, DomainSuffixes: "cn", Outbound: "direct"},
+		},
+		CustomRuleSets: []model.RuleSetEntry{
+			{Tag: "my-list", Name: "MyList", SourceType: "REMOTE_URL", Format: "binary", URL: "https://example.test/list.srs", MirrorAware: true, AutoUpdateIntervalHr: 24, Ready: true, FileSizeBytes: 2048, LastUpdatedMs: 1000, LastError: "old timeout"},
+		},
+	}
+
+	pushed, _, err := eng.ComposePushPayload(base, nil, AllModuleIDs, "windows")
+	if err != nil {
+		t.Fatalf("compose base: %v", err)
+	}
+	// Export must strip runtime telemetry from subscriptions & custom_rulesets wire payloads.
+	var exportedSubs subscriptionsData
+	if err := json.Unmarshal(pushed.Modules[ModuleSubscriptions].Data, &exportedSubs); err != nil {
+		t.Fatalf("decode exported subs: %v", err)
+	}
+	for _, p := range exportedSubs.Profiles {
+		if p.LatencyMs != -1 || p.TxBytes != 0 || p.RxBytes != 0 || p.CreatedAt != 0 {
+			t.Fatalf("exported profile leaked runtime telemetry: %+v", p)
+		}
+	}
+	var exportedRS customRuleSetsData
+	if err := json.Unmarshal(pushed.Modules[ModuleCustomRuleSets].Data, &exportedRS); err != nil {
+		t.Fatalf("decode exported rulesets: %v", err)
+	}
+	if exportedRS.CustomRuleSets[0].Ready || exportedRS.CustomRuleSets[0].FileSizeBytes != 0 || exportedRS.CustomRuleSets[0].LastError != "" {
+		t.Fatalf("exported ruleset leaked local cache state: %+v", exportedRS.CustomRuleSets[0])
+	}
+
+	rawEnv, err := EncodeEnvelope(pushed, "")
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	// Simulate typical daily usage: URLTest latency updates, traffic counters, policy group selection switch,
+	// clicking "sort by latency", different desktop grid columns, toggling GLOBAL mode, reformatted override JSON,
+	// subscription refresh bumping DB IDs (1->50, 2->60, 10->100, 11->110) + reordered slices + Android default drift,
+	// different machine-local icon paths, and ruleset cache refresh timestamps.
+	afterUsage := cloneSyncState(base)
+	afterUsage.Settings.OutboundMode = "GLOBAL"
+	afterUsage.Settings.ProxySortMode = "LATENCY"
+	afterUsage.Settings.ProxyGridColumns = 4
+	afterUsage.Settings.OverrideJson = "{\n  \"appendRules\": [\"DOMAIN,example.com,DIRECT\"],\n  \"enabled\": true\n}"
+	afterUsage.Settings.PerAppEntries = []model.PerAppEntry{
+		{ID: "app-a", Name: "A", ExecPath: `C:\A.exe`, MatchMode: model.MatchModeExactPath, Pattern: `C:\A.exe`, IconPath: `D:\other-cache\a9.png`, Enabled: true},
+		{ID: "app-b", Name: "B", ExecPath: `C:\B.exe`, MatchMode: model.MatchModeExactPath, Pattern: `C:\B.exe`, IconPath: `D:\other-cache\b9.png`, Enabled: true},
+	}
+	afterUsage.Groups = []model.ProxyGroup{
+		{ID: 60, Name: "Manual", Type: model.GroupManual, OrderIndex: 1, ImportMode: "NODES_ONLY", AutoUpdateIntervalHr: 24},
+		{ID: 50, Name: "Airport", Type: model.GroupSubscription, SubscriptionUrl: "https://sub.example/a", AutoUpdate: true, AutoUpdateIntervalHr: 24, OrderIndex: 0, LastUpdatedMs: 999999, UploadBytes: 500, DownloadBytes: 9000, TotalBytes: 100000, ExpireMs: 1899999999},
+	}
+	afterUsage.Profiles = []model.ProxyProfile{
+		// Reordered slice + bumped IDs + speed test latency/traffic + Android-style non-zero irrelevant defaults.
+		{ID: 110, GroupID: 60, Name: "Chain-Exit", Protocol: model.ProtocolTrojan, OrderIndex: 0, LatencyMs: 42, TxBytes: 12345, RxBytes: 67890, CreatedAt: 88888, Config: model.ProxyConfig{
+			Protocol: model.ProtocolTrojan, Server: "exit.example.test", ServerPort: 443, Password: "pw", DetourRef: "node:100",
+			Method: "aes-256-gcm", Security: "auto", PacketEncoding: "xudp", Transport: "tcp", MuxProtocol: "h2mux", NaiveUot: true, CongestionControl: "bbr", UdpRelayMode: "native", WgLocalAddresses: []string{"10.0.0.2/32"}, WgMtu: 1280,
+		}},
+		{ID: 100, GroupID: 50, Name: "HK-01", Protocol: model.ProtocolVLESS, OrderIndex: 0, LatencyMs: 0, TxBytes: 999, RxBytes: 888, CreatedAt: 77777, Config: model.ProxyConfig{
+			Protocol: model.ProtocolVLESS, Server: "hk.example.test", ServerPort: 443, UUID: "uuid-hk",
+			Method: "aes-256-gcm", Security: "auto", PacketEncoding: "xudp", Transport: "tcp", MuxProtocol: "h2mux", NaiveUot: true, CongestionControl: "bbr", UdpRelayMode: "native", WgLocalAddresses: []string{"10.0.0.2/32"}, WgMtu: 1280,
+		}},
+	}
+	afterUsage.PolicyGroups = []model.PolicyGroup{
+		{ID: 77, Tag: "Auto", Type: "urltest", Selected: "node:110", IncludeAllNodes: true, SourceGroupIds: []int64{50, 60}, IntervalSec: 600, ToleranceMs: 50, IdleTimeoutSec: 1800},
+	}
+	afterUsage.CustomRuleSets = []model.RuleSetEntry{
+		{Tag: "MY-LIST", Name: "MyList", SourceType: "REMOTE_URL", Format: "binary", URL: "https://example.test/list.srs", MirrorAware: true, AutoUpdateIntervalHr: 24, Ready: false, FileSizeBytes: 0, LastUpdatedMs: 999999, LastError: "dns failed"},
+	}
+
+	meta, err := eng.InspectWithLocal(rawEnv, "", afterUsage, "windows")
+	if err != nil {
+		t.Fatalf("inspect after usage: %v", err)
+	}
+	for _, m := range meta.Modules {
+		if m.Changed {
+			t.Fatalf("module %s falsely reported changed=true after runtime telemetry / speed test / sort / mode switch: %+v", m.ID, m)
+		}
+	}
+
+	// Verify real declarative config edits still report changed=true on each affected module.
+	realEdit := cloneSyncState(afterUsage)
+	realEdit.Profiles[1].Config.UUID = "uuid-hk-v2"
+	realEdit.PolicyGroups[0].IncludeRegex = "HK|SG"
+	realEdit.Settings.RemoteDns = "https://8.8.8.8/dns-query"
+	realEdit.Settings.ThemeMode = "DARK"
+	realEdit.Settings.PerAppEntries[0].Enabled = false
+	realEdit.CustomRuleSets[0].URL = "https://example.test/list-v2.srs"
+	realEdit.Rules[0].Outbound = "proxy"
+
+	metaEdit, err := eng.InspectWithLocal(rawEnv, "", realEdit, "windows")
+	if err != nil {
+		t.Fatalf("inspect after real edit: %v", err)
+	}
+	for _, m := range metaEdit.Modules {
+		if !m.Changed {
+			t.Fatalf("module %s missed real declarative config edit: %+v", m.ID, m)
+		}
+	}
+
+	// Cross-platform subscriptions canonical hash vector (matches Android CloudSyncEngineTest byte-for-byte!).
+	crossState := SyncState{
+		Settings: model.DefaultAppSettings(),
+		Groups:   []model.ProxyGroup{{ID: 1, Name: "MainSub", Type: model.GroupSubscription, SubscriptionUrl: "https://sub.example/main", AutoUpdate: true}},
+		Profiles: []model.ProxyProfile{{ID: 1, GroupID: 1, Name: "VLESS-HK", Protocol: model.ProtocolVLESS, OrderIndex: 0, Config: model.ProxyConfig{Server: "hk.example.test", ServerPort: 443, UUID: "11111111-2222-3333-4444-555555555555"}}},
+	}
+	crossHash := subscriptionsModule{}.LocalHash(crossState, "windows")
+	if crossHash != "f732755c732e7a0d" {
+		t.Fatalf("cross-platform subscriptions hash mismatch: got=%s want=f732755c732e7a0d", crossHash)
+	}
+}
+
+func comparisonState(gid, id int64) SyncState {
+	settings := model.DefaultAppSettings()
+	settings.OutboundMode, settings.ProxyGridColumns, settings.ProxySortMode = "RULE", 2, "DEFAULT"
+	ref := fmt.Sprintf("node:%d", id)
+	settings.OverrideJson = fmt.Sprintf(`{"appendRules":["DOMAIN,example.test,%s"],"appendNodeGroups":[{"tag":"extra","memberRefs":["%s"]}]}`, ref, ref)
+	return SyncState{
+		Settings:     settings,
+		Groups:       []model.ProxyGroup{{ID: gid, Type: model.GroupSubscription, Name: "S", SubscriptionUrl: "https://sub.example/test", LastUpdatedMs: 999, UploadBytes: 123, DownloadBytes: 456, TotalBytes: 9999, ExpireMs: 12345}},
+		Profiles:     []model.ProxyProfile{{ID: id, GroupID: gid, Name: "N", Protocol: model.ProtocolNaive, Config: model.ProxyConfig{Protocol: model.ProtocolNaive, Server: "n.example", ServerPort: 443, Username: "u", Password: "p"}, LatencyMs: 35, TxBytes: 123, RxBytes: 456, CreatedAt: 889}},
+		PolicyGroups: []model.PolicyGroup{{ID: 1, Tag: "Choice", Type: "selector", Selected: ref, MemberRefs: []string{ref, "direct"}, SourceGroupIds: []int64{gid}}},
+		Rules:        []model.RoutingRule{{ID: 1, Name: "R", Enabled: true, DomainSuffixes: "example.test", Outbound: ref, ProfileID: "default"}},
+	}
+}
+
+func TestRestoreKeepsDeviceStateAcrossRenumbering(t *testing.T) {
+	eng := DefaultEngine()
+	local, remote := comparisonState(50, 100), comparisonState(1, 10)
+	remote.Settings.OutboundMode, remote.Settings.ProxyGridColumns, remote.Settings.ProxySortMode = "DIRECT", 4, "LATENCY_ASC"
+	remote.PolicyGroups[0].Selected = "direct"
+	remote.Settings.PerAppEntries = []model.PerAppEntry{{ID: "a", ExecPath: "/bin/tool", IconPath: "/cache/secret.png"}}
+	remote.Settings.WinBridgeEntries = remote.Settings.PerAppEntries
+	payload, _, err := eng.ComposePushPayload(remote, nil, AllModuleIDs, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := EncodeEnvelope(payload, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serialized, _ := json.Marshal(payload)
+	if strings.Contains(string(serialized), "secret.png") || remote.Settings.PerAppEntries[0].IconPath == "" {
+		t.Fatal("icon cache path leaked or input was mutated")
+	}
+	// Shared with CloudSyncEngineTest.restoreKeepsDeviceStateAcrossRenumbering.
+	if got := payload.Modules[ModuleSubscriptions].Hash; got != "24a04d05481a4af2" {
+		t.Fatalf("cross-platform Naive subscriptions hash mismatch: %s", got)
+	}
+	if !strings.Contains(string(payload.Modules[ModuleSubscriptions].Data), `"naiveUot":false`) {
+		t.Fatal("an older Android reader would enable UoT")
+	}
+	inspect := func(input SyncState) map[string]bool {
+		meta, err := eng.InspectWithLocal(raw, "", input, "windows")
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes := map[string]bool{}
+		for _, m := range meta.Modules {
+			if m.Compatible {
+				changes[m.ID] = m.Changed
+			}
+		}
+		return changes
+	}
+	changes := inspect(local)
+	for _, id := range []string{ModuleSubscriptions, ModuleRouting, ModulePolicyGroups, ModuleProxyNetwork, ModuleAppearance} {
+		if v, ok := changes[id]; !ok || v {
+			t.Errorf("spurious diff or missing module %s", id)
+		}
+	}
+	edited := cloneSyncState(local)
+	edited.Rules[0].Outbound = "direct"
+	edited.PolicyGroups[0].MemberRefs = []string{"direct"}
+	edited.Settings.OverrideJson = `{"appendRules":["DOMAIN,example.test,REJECT"]}`
+	changes = inspect(edited)
+	for _, id := range []string{ModuleRouting, ModulePolicyGroups, ModuleProxyNetwork} {
+		if !changes[id] {
+			t.Errorf("missed real change %s", id)
+		}
+	}
+	for _, mods := range [][]string{AllModuleIDs, {ModuleProxyNetwork, ModuleAppearance, ModulePolicyGroups}, {ModuleSubscriptions}} {
+		next, _, err := eng.ApplyPullPayload(local, &payload, mods, "windows")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next.Settings.OutboundMode != "RULE" || next.Settings.ProxyGridColumns != 2 || next.Settings.ProxySortMode != "DEFAULT" {
+			t.Fatal("changed device preferences")
+		}
+		p, g := next.Profiles[0], next.Groups[0]
+		if p.LatencyMs != 35 || p.TxBytes != 123 || p.RxBytes != 456 || p.CreatedAt != 889 || g.LastUpdatedMs != 999 || g.TotalBytes != 9999 || g.ExpireMs != 12345 || g.UploadBytes != 123 || g.DownloadBytes != 456 {
+			t.Fatal("lost local measurements")
+		}
+		if next.PolicyGroups[0].Selected != fmt.Sprintf("node:%d", p.ID) {
+			t.Errorf("lost selection %q", next.PolicyGroups[0].Selected)
+		}
+	}
+	other := comparisonState(1, 10)
+	other.Profiles[0].Config.Password = "different"
+	next, _, err := eng.ApplyPullPayload(other, &payload, []string{ModuleSubscriptions}, "windows")
+	if err != nil || next.Profiles[0].TxBytes != 0 || next.Profiles[0].LatencyMs != -1 {
+		t.Fatal("reused measurements across accounts")
+	}
+}
+
+func TestMasqueIdentityUsesEffectiveTransport(t *testing.T) {
+	identity := func(network, uri string) string {
+		return profileAccountSecret(model.ProxyProfile{Protocol: model.ProtocolMasque, Config: model.ProxyConfig{
+			MasqueNetwork: network, MasqueUri: uri, MasquePrivateKey: "test-key",
+		}})
+	}
+	defaultID := identity("", "")
+	for _, alias := range []string{"h3", "http3", "quic"} {
+		if identity(alias, "https://cloudflareaccess.com") != defaultID {
+			t.Fatalf("explicit default %s lost local history", alias)
+		}
+	}
+	if identity("http2", "") != identity("h2", "") || identity("h2", "") == defaultID {
+		t.Fatal("H2 must be distinct from H3, including aliases")
+	}
+}
+
+func TestCompareReferencesWithoutRestoreFallbacks(t *testing.T) {
+	eng := DefaultEngine()
+	check := func(name string, remote, local SyncState, changed bool) {
+		t.Helper()
+		payload, _, err := eng.ComposePushPayload(remote, nil, AllModuleIDs, "windows")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := EncodeEnvelope(payload, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := eng.InspectWithLocal(raw, "", local, "windows")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{ModuleRouting, ModulePolicyGroups, ModuleProxyNetwork} {
+			i := slices.IndexFunc(meta.Modules, func(m RemoteModuleInfo) bool { return m.ID == id })
+			if i < 0 || !meta.Modules[i].Compatible || meta.Modules[i].Changed != changed {
+				t.Errorf("%s: expected %s changed=%t", name, id, changed)
+			}
+		}
+	}
+	remote, local := comparisonState(1, 10), comparisonState(1, 10)
+	local.Groups[0].SubscriptionUrl = "https://other.example/test"
+	local.Profiles[0].Config.Server = "other.example"
+	local.Profiles[0].Name = "other"
+	check("same IDs, different targets", remote, local, true)
+
+	// A missing remote node must not be assigned the ID of a dangling local reference.
+	local = comparisonState(50, 1)
+	local.Profiles = nil
+	check("local orphan", remote, local, true)
+
+	remote.Rules[0].Outbound = "node:999"
+	remote.PolicyGroups[0].MemberRefs = []string{"node:999", "direct"}
+	remote.Settings.OverrideJson = `{"appendRules":["MATCH,node:999"]}`
+	local = comparisonState(50, 100)
+	local.Rules[0].Outbound = "proxy"
+	local.PolicyGroups[0].MemberRefs = []string{"direct"}
+	local.Settings.OverrideJson = `{"appendRules":["MATCH,REJECT"]}`
+	check("orphan vs restore fallback", remote, local, true)
+
+	remote.Rules[0].Outbound = "proxy"
+	remote.PolicyGroups[0].MemberRefs = []string{"direct"}
+	remote.PolicyGroups[0].SourceGroupIds = nil
+	local.PolicyGroups[0].SourceGroupIds = nil
+	remote.Settings.OverrideJson = local.Settings.OverrideJson
+	local.Profiles = nil
+	check("unreferenced changes", remote, local, false)
+
+	// Comparing a backup with itself must preserve literal aliases and duplicates.
+	remote.Settings.OverrideJson = `{"appendNodeGroups":[{"tag":"extra","memberRefs":["node_10","node_10"]}]}`
+	check("identical override", remote, remote, false)
+}
+
+func TestRestoreKeepsRemoteChoiceWhenLocalChoiceIsInvalid(t *testing.T) {
+	eng := DefaultEngine()
+	remote := comparisonState(1, 10)
+	remote.PolicyGroups[0].SourceGroupIds = nil
+	payload, _, err := eng.ComposePushPayload(remote, nil, AllModuleIDs, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, selection := range []string{"", "node:999", "removed-group"} {
+		local := comparisonState(50, 100)
+		local.PolicyGroups[0].Selected = selection
+		for _, ids := range [][]string{AllModuleIDs, {ModulePolicyGroups}} {
+			next, _, err := eng.ApplyPullPayload(local, &payload, ids, "windows")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := next.PolicyGroups[0].Selected, fmt.Sprintf("node:%d", next.Profiles[0].ID); got != want {
+				t.Errorf("local %q: got %q, want %q", selection, got, want)
+			}
+		}
+	}
+}
+
+func TestRestoreDynamicChoiceUsesTargetFilters(t *testing.T) {
+	eng := DefaultEngine()
+	for _, filter := range []string{"^N$", "^other$"} {
+		remote, local := comparisonState(1, 10), comparisonState(50, 100)
+		pg := &remote.PolicyGroups[0]
+		pg.MemberRefs, pg.Selected, pg.IncludeRegex = []string{"block"}, "block", filter
+		payload, _, err := eng.ComposePushPayload(remote, nil, AllModuleIDs, "windows")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ids := range [][]string{AllModuleIDs, {ModulePolicyGroups}} {
+			next, _, err := eng.ApplyPullPayload(local, &payload, ids, "windows")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "block"
+			if filter == "^N$" {
+				want = fmt.Sprintf("node:%d", next.Profiles[0].ID)
+			}
+			if got := next.PolicyGroups[0].Selected; got != want {
+				t.Errorf("filter %s: got %q, want %q", filter, got, want)
+			}
+		}
+	}
+}
+
+func TestClashNaiveSubscriptionDigest(t *testing.T) {
+	const yaml = "proxies:\n  - {name: N, type: naive, server: n.example, port: 443, username: u, password: p, insecure-concurrency: 3, udp: true, udp-over-tcp: true}"
+	items := parser.ParseSubscriptionContent(yaml)
+	if len(items) != 1 {
+		t.Fatal("missing Naive profile")
+	}
+	state := comparisonState(1, 10)
+	state.Profiles[0].Config = items[0].Config
+	// Same vector as CloudSyncEngineTest.clashNaiveSubscriptionDigest.
+	const want = "9b9732959d698e1a"
+	digest := func() string { return subscriptionsModule{}.LocalHash(state, "windows") }
+	if got := digest(); got != want {
+		t.Fatalf("Clash Naive subscription digest: got %s, want %s", got, want)
+	}
+	state.Profiles[0].Config.Sni = "n.example"
+	if digest() != want {
+		t.Fatal("explicit default SNI should not change the digest")
+	}
+	state.Profiles[0].Config.Sni = "other.example"
+	if digest() == want {
+		t.Fatal("custom SNI did not change the digest")
 	}
 }

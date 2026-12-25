@@ -657,6 +657,7 @@ object ShareLinkParser {
                 password = pass,
                 naiveQuic = isQuic || isTruthy(query["quic"]),
                 naiveUot = uotEnabled,
+                naiveUotVersion = if (uotEnabled && query["uot-version"] == "1") 1 else 0,
                 naiveInsecureConcurrency = (query["insecure-concurrency"] ?: query["insecure_concurrency"])?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
                 tlsEnabled = true,
                 sni = query["sni"] ?: query["peer"] ?: host,
@@ -1638,12 +1639,23 @@ object ShareLinkParser {
                 masqueLocalAddresses = addrs,
                 masqueUri = q["uri"]?.ifBlank { null } ?: "https://cloudflareaccess.com",
                 masqueMtu = q["mtu"]?.toIntOrNull()?.takeIf { it >= 1200 } ?: 1280,
-                congestionControl = q["congestion_control"]?.ifBlank { null } ?: q["cc"]?.ifBlank { null } ?: "bbr",
+                masqueNetwork = normalizeMasqueNetwork(q["network"]?.ifBlank { null } ?: q["transport"]),
+                congestionControl = q["congestion_control"]?.ifBlank { null }
+                    ?: q["congestion-controller"]?.ifBlank { null }
+                    ?: q["congestion-control"]?.ifBlank { null }
+                    ?: q["cc"]?.ifBlank { null }
+                    ?: "bbr",
                 tlsEnabled = true,
-                sni = q["sni"]?.ifBlank { null } ?: host,
+                sni = q["sni"]?.ifBlank { null } ?: q["servername"].orEmpty(),
                 allowInsecure = resolveAllowInsecure(q["allowInsecure"], q["insecure"], q["allow_insecure"], q["skip-cert-verify"]),
             ),
         )
+    }
+
+    internal fun normalizeMasqueNetwork(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "h2", "http2" -> "h2"
+        "h3", "http3", "quic" -> "h3"
+        else -> ""
     }
 
     private fun parseOpenConnectLink(link: String): ParsedProxy? {
@@ -1943,6 +1955,12 @@ object ShareLinkParser {
         val naiveQuic = if (c.protocol == ProxyProtocol.NAIVE) c.naiveQuic else false
         val naiveUot = if (c.protocol == ProxyProtocol.NAIVE) c.naiveUot else false
         val naiveInsecureConcurrency = if (c.protocol == ProxyProtocol.NAIVE) c.naiveInsecureConcurrency else 0
+        val masquePrivateKey = if (c.protocol == ProxyProtocol.MASQUE) c.masquePrivateKey else ""
+        val masquePublicKey = if (c.protocol == ProxyProtocol.MASQUE) c.masquePublicKey else ""
+        val masqueLocalAddresses = if (c.protocol == ProxyProtocol.MASQUE) c.masqueLocalAddresses else emptyList()
+        val masqueUri = if (c.protocol == ProxyProtocol.MASQUE) c.masqueUri else ""
+        val masqueMtu = if (c.protocol == ProxyProtocol.MASQUE) c.masqueMtu else 0
+        val masqueNetwork = if (c.protocol == ProxyProtocol.MASQUE) normalizeMasqueNetwork(c.masqueNetwork) else ""
 
         return c.copy(
             server = server,
@@ -1986,6 +2004,7 @@ object ShareLinkParser {
             muxPadding = muxPadding,
             naiveQuic = naiveQuic,
             naiveUot = naiveUot,
+            naiveUotVersion = if (naiveUot && c.naiveUotVersion == 1) 1 else 0,
             naiveInsecureConcurrency = naiveInsecureConcurrency,
             socksVersion = socksVersion,
             upMbps = upMbps,
@@ -2010,6 +2029,12 @@ object ShareLinkParser {
             ovpnNetwork = ovpnNetwork,
             ovpnPeerFingerprints = ovpnPeerFingerprints,
             ovpnMtu = ovpnMtu,
+            masquePrivateKey = masquePrivateKey,
+            masquePublicKey = masquePublicKey,
+            masqueLocalAddresses = masqueLocalAddresses,
+            masqueUri = masqueUri,
+            masqueMtu = masqueMtu,
+            masqueNetwork = masqueNetwork,
             rawSingBoxJson = "",
             sourceProvider = "",
             sourceName = "",
@@ -2267,6 +2292,7 @@ object ShareLinkParser {
                 if (config.utlsFingerprint.isNotBlank()) params["fp"] = config.utlsFingerprint
                 if (config.allowInsecure) params["insecure"] = "1"
                 if (!config.naiveUot) params["uot"] = "0"
+                else if (config.naiveUotVersion == 1) params["uot-version"] = "1"
                 if (config.naiveInsecureConcurrency > 0) params["insecure-concurrency"] = config.naiveInsecureConcurrency.toString()
                 if (config.echEnabled && config.echConfig.isNotBlank()) params["ech"] = config.echConfig
                 val qs = buildQuery(params).let { if (it.isNotEmpty()) "?$it" else "" }
@@ -2341,8 +2367,10 @@ object ShareLinkParser {
                 if (config.masqueLocalAddresses.isNotEmpty()) params["address"] = config.masqueLocalAddresses.joinToString(",")
                 if (config.masqueUri.isNotBlank()) params["uri"] = config.masqueUri
                 if (config.masqueMtu > 0) params["mtu"] = config.masqueMtu.toString()
+                val masqueNet = normalizeMasqueNetwork(config.masqueNetwork)
+                if (masqueNet.isNotEmpty()) params["network"] = masqueNet
                 if (config.congestionControl.isNotBlank()) params["cc"] = config.congestionControl
-                if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
+                if (config.sni.isNotBlank()) params["sni"] = config.sni
                 if (config.allowInsecure) params["insecure"] = "1"
                 "masque://$host:${config.serverPort}?${buildQuery(params)}#$frag"
             }

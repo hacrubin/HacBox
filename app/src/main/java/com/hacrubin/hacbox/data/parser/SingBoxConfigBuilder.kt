@@ -1329,6 +1329,7 @@ object SingBoxConfigBuilder {
                 if (c.naiveUot) {
                     putJsonObject("udp_over_tcp") {
                         put("enabled", true)
+                        put("version", if (c.naiveUotVersion == 1) 1 else 2)
                     }
                 }
                 putTlsIfEnabled(c, forceTls = true)
@@ -1408,6 +1409,8 @@ object SingBoxConfigBuilder {
                 }
                 if (c.masqueUri.isNotBlank()) put("uri", c.masqueUri.trim())
                 if (c.masqueMtu > 0) put("mtu", c.masqueMtu.coerceIn(1200, 1500))
+                val masqueNet = c.masqueNetwork.trim().lowercase()
+                if (masqueNet.isNotEmpty()) put("transport", masqueNet)
                 if (c.congestionControl.isNotBlank()) put("congestion_control", c.congestionControl.trim())
                 putTlsIfEnabled(c, forceTls = true, disableUtls = true)
             }
@@ -1502,10 +1505,11 @@ object SingBoxConfigBuilder {
         putJsonObject("tls") {
             put("enabled", true)
             val sni = c.sni.ifBlank {
-                if (c.protocol == ProxyProtocol.HYSTERIA2 && c.realmUrl.isNotBlank()) {
-                    normalizeRealmUrl(c.realmUrl)?.host ?: c.server
-                } else {
-                    c.server
+                when {
+                    c.protocol == ProxyProtocol.MASQUE -> ""
+                    c.protocol == ProxyProtocol.HYSTERIA2 && c.realmUrl.isNotBlank() ->
+                        normalizeRealmUrl(c.realmUrl)?.host ?: c.server
+                    else -> c.server
                 }
             }
             if (sni.isNotBlank()) put("server_name", sni)

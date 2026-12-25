@@ -1269,7 +1269,16 @@ func AccountIdentityDigest(c model.ProxyConfig, protocolOverride model.ProxyProt
 		add("masqPriv", c.MasquePrivateKey)
 		add("masqPub", c.MasquePublicKey)
 		addSorted("masqAddr", c.MasqueLocalAddresses)
-		add("masqUri", c.MasqueUri)
+		uri := strings.TrimSpace(c.MasqueUri)
+		if uri == "" {
+			uri = "https://cloudflareaccess.com"
+		}
+		add("masqUri", uri)
+		// The default transport is H3, including when the field is absent.
+		switch strings.ToLower(strings.TrimSpace(c.MasqueNetwork)) {
+		case "h2", "http2":
+			add("masqNet", "h2")
+		}
 	}
 	if proto == string(model.ProtocolOpenVPN) || strings.TrimSpace(c.OvpnClientCert) != "" || strings.TrimSpace(c.OvpnClientKey) != "" || strings.TrimSpace(c.OvpnStaticKey) != "" || strings.TrimSpace(c.OvpnTlsCryptKey) != "" {
 		add("ovpnCert", c.OvpnClientCert)

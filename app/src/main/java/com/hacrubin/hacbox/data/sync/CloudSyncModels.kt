@@ -344,6 +344,24 @@ data class CloudSyncPullResult(
 object CloudSyncMapper {
     private val configJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+    // Keep the original subscription scope across devices. Pending recovery and
+    // local measurements belong only to this device, including for legacy exports.
+    internal fun exportGroup(group: ProxyGroupEntity) = toSyncGroup(group).copy(
+        importMode = if (group.pendingSyncRouting) "FULL_CONFIG" else group.importMode,
+        lastUpdatedMs = 0L,
+        uploadBytes = -1L,
+        downloadBytes = -1L,
+        totalBytes = -1L,
+        expireMs = -1L,
+    )
+
+    internal fun exportProfile(profile: ProxyProfileEntity) = toSyncProfile(profile).copy(
+        latencyMs = -1,
+        txBytes = 0L,
+        rxBytes = 0L,
+        createdAt = 0L,
+    )
+
     fun toSyncGroup(entity: ProxyGroupEntity): SyncGroupDto = SyncGroupDto(
         id = entity.id,
         name = entity.name,
@@ -604,8 +622,8 @@ object CloudSyncMapper {
             updatedAtMs = nowMs,
             deviceName = deviceName,
             platform = "android",
-            groups = groups.map(::toSyncGroup),
-            profiles = profiles.map(::toSyncProfile),
+            groups = groups.map(::exportGroup),
+            profiles = profiles.map(::exportProfile),
             rules = mergedRules,
             routingProfiles = routingProfiles.map(::toSyncRoutingProfile),
             policyGroups = policyGroups,
@@ -660,7 +678,6 @@ object CloudSyncMapper {
         }
 
         return local.copy(
-            outboundMode = runCatching { OutboundMode.valueOf(s.outboundMode) }.getOrDefault(local.outboundMode),
             allowLan = s.allowLan,
             strictRoute = s.strictRoute,
             ipv6Mode = runCatching { Ipv6Mode.valueOf(s.ipv6Mode) }.getOrDefault(local.ipv6Mode),
@@ -688,7 +705,6 @@ object CloudSyncMapper {
             pureBlackDark = s.pureBlackDark,
             seedColorIndex = s.seedColorIndex,
             language = runCatching { AppLanguage.valueOf(s.language) }.getOrDefault(local.language),
-            proxySortMode = runCatching { ProxySortMode.valueOf(s.proxySortMode) }.getOrDefault(local.proxySortMode),
             policyGroupsEnabled = if (payload.policyGroups.isNotEmpty() || s.policyGroupsEnabled) {
                 s.policyGroupsEnabled
             } else {

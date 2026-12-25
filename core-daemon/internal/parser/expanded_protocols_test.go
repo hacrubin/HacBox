@@ -19,6 +19,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/config"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/parser"
+	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
 func TestExpandedProtocolsShareLinksRoundTrip(t *testing.T) {
@@ -77,15 +78,17 @@ func TestExpandedProtocolsShareLinksRoundTrip(t *testing.T) {
 		t.Fatalf("TrustTunnel round-trip mismatch: %+v", ttRe)
 	}
 
-	// 5. MASQUE
-	mqLink := "masque://198.51.100.14:2408?private_key=PRIVB64&public_key=PUBB64&address=172.16.0.2/32,2606:4700:110::2/128&uri=https://cloudflareaccess.com&mtu=1280&sni=consumer-masque.cloudflareclient.com#WARP-MASQUE"
+	// 5. MASQUE (including HTTP/2 transport + blank SNI preservation for IP endpoints)
+	mqLink := "masque://198.51.100.14:2408?private_key=PRIVB64&public_key=PUBB64&address=172.16.0.2/32,2606:4700:110::2/128&uri=https://cloudflareaccess.com&mtu=1280&network=h2&congestion-controller=cubic#WARP-MASQUE"
 	mqParsed, ok := parser.ParseShareLink(mqLink)
 	if !ok || mqParsed.Config.Protocol != model.ProtocolMasque || mqParsed.Config.MasquePrivateKey != "PRIVB64" ||
-		mqParsed.Config.MasquePublicKey != "PUBB64" || len(mqParsed.Config.MasqueLocalAddresses) != 2 {
+		mqParsed.Config.MasquePublicKey != "PUBB64" || len(mqParsed.Config.MasqueLocalAddresses) != 2 ||
+		mqParsed.Config.MasqueNetwork != "h2" || mqParsed.Config.CongestionControl != "cubic" || mqParsed.Config.Sni != "" {
 		t.Fatalf("MASQUE parse mismatch: %+v", mqParsed)
 	}
 	mqRe, ok := parser.ParseShareLink(parser.ExportShareLink(mqParsed.Name, mqParsed.Config))
-	if !ok || mqRe.Config.MasquePublicKey != "PUBB64" || len(mqRe.Config.MasqueLocalAddresses) != 2 {
+	if !ok || mqRe.Config.MasquePublicKey != "PUBB64" || len(mqRe.Config.MasqueLocalAddresses) != 2 ||
+		mqRe.Config.MasqueNetwork != "h2" || mqRe.Config.Sni != "" {
 		t.Fatalf("MASQUE round-trip mismatch: %+v", mqRe)
 	}
 
@@ -181,7 +184,8 @@ proxies:
     public-key: PUB
     ip: 172.16.0.2
     ipv6: 2606:4700:110::2
-    sni: consumer-masque.cloudflareclient.com
+    network: h2
+    congestion-controller: cubic
 `
 	items := parser.ParseSubscriptionContent(clashYAML)
 	if len(items) != 5 {
@@ -237,6 +241,20 @@ proxies:
 	for _, want := range []string{"shadowsocksr", "juicity", "mieru", "trusttunnel", "masque"} {
 		if !types[want] {
 			t.Fatalf("expected outbound type %q in batch config, got types=%v", want, types)
+		}
+	}
+	for _, ob := range obs {
+		m, ok := ob.(map[string]any)
+		if !ok || m["type"] != "masque" {
+			continue
+		}
+		if m["transport"] != "h2" {
+			t.Fatalf("expected masque transport=h2 in batch config, got %v", m["transport"])
+		}
+		if tlsMap, ok := m["tls"].(map[string]any); ok {
+			if sn, exists := tlsMap["server_name"]; exists && sn != "" {
+				t.Fatalf("expected blank masque sni to stay omitted instead of IP server, got %v", sn)
+			}
 		}
 	}
 }
@@ -413,18 +431,18 @@ func TestProtocolReviewRegressionCases(t *testing.T) {
 
 	// 3. Official TrustTunnel deep link (`tt://?<base64url-TLV>`).
 	var tlv bytes.Buffer
-	appendTTTLV(&tlv, 0x00, []byte{0x01})                          // version 1
-	appendTTTLV(&tlv, 0x01, []byte("vpn.example.com"))             // hostname
-	appendTTTLV(&tlv, 0x02, []byte("198.51.100.30:8443"))          // addresses[0]
-	appendTTTLV(&tlv, 0x02, []byte("[2001:db8::30]:8443"))         // addresses[1]
-	appendTTTLV(&tlv, 0x03, []byte("cdn.example.org"))             // custom_sni
-	appendTTTLV(&tlv, 0x05, []byte("premium"))                     // username
-	appendTTTLV(&tlv, 0x06, []byte("s3cret+Pass%20!"))             // password
-	appendTTTLV(&tlv, 0x07, []byte{0x01})                          // skip_verification = true
-	appendTTTLV(&tlv, 0x09, []byte{0x02})                          // upstream_protocol = http3
-	appendTTTLV(&tlv, 0x0C, []byte("TT-Official-QR"))              // name
-	appendTTTLV(&tlv, 0x10, []byte{0x03})                          // tls_profile = firefox
-	appendTTTLV(&tlv, 0x3E, []byte("future-unknown-extension"))    // unknown tag must be ignored
+	appendTTTLV(&tlv, 0x00, []byte{0x01})                       // version 1
+	appendTTTLV(&tlv, 0x01, []byte("vpn.example.com"))          // hostname
+	appendTTTLV(&tlv, 0x02, []byte("198.51.100.30:8443"))       // addresses[0]
+	appendTTTLV(&tlv, 0x02, []byte("[2001:db8::30]:8443"))      // addresses[1]
+	appendTTTLV(&tlv, 0x03, []byte("cdn.example.org"))          // custom_sni
+	appendTTTLV(&tlv, 0x05, []byte("premium"))                  // username
+	appendTTTLV(&tlv, 0x06, []byte("s3cret+Pass%20!"))          // password
+	appendTTTLV(&tlv, 0x07, []byte{0x01})                       // skip_verification = true
+	appendTTTLV(&tlv, 0x09, []byte{0x02})                       // upstream_protocol = http3
+	appendTTTLV(&tlv, 0x0C, []byte("TT-Official-QR"))           // name
+	appendTTTLV(&tlv, 0x10, []byte{0x03})                       // tls_profile = firefox
+	appendTTTLV(&tlv, 0x3E, []byte("future-unknown-extension")) // unknown tag must be ignored
 	ttDeepLink := "tt://?" + base64.RawURLEncoding.EncodeToString(tlv.Bytes())
 	ttQR, ok := parser.ParseShareLink(ttDeepLink)
 	if !ok || ttQR.Name != "TT-Official-QR" || ttQR.Config.Server != "198.51.100.30" ||
@@ -701,5 +719,56 @@ ovpn-pass+2%20
 	if len(reParsed) != 1 || len(reParsed[0].Config.OvpnPeerFingerprints) != 2 ||
 		reParsed[0].Config.OvpnPeerFingerprints[0] != normFp2 || reParsed[0].Config.OvpnPeerFingerprints[1] != normFp1 {
 		t.Fatalf("sing-box JSON OpenVPN re-parse lost peer_fingerprint: %+v", reParsed)
+	}
+}
+
+func TestMasqueScalarAddressAndNaiveUDPFlags(t *testing.T) {
+	nodes := parser.ParseSubscriptionContent(`{"outbounds":[{"type":"masque","server":"proxy.example","server_port":2408,"local_address":"10.20.30.40/32","transport":"h2"}]}`)
+	if len(nodes) != 1 || len(nodes[0].Config.MasqueLocalAddresses) != 1 || nodes[0].Config.MasqueLocalAddresses[0] != "10.20.30.40/32" || nodes[0].Config.MasqueNetwork != "h2" {
+		t.Fatal("scalar MASQUE address or transport lost")
+	}
+	for _, tc := range []struct {
+		flags string
+		want  bool
+	}{
+		{"udp: true", false}, {"udp: true, udp-over-tcp: false", false},
+		{"udp: false, udp-over-tcp: true", false}, {"udp: true, udp-over-tcp: true", true},
+	} {
+		proxies := parser.ParseSubscriptionContent("proxies:\n  - {name: N, type: naive, server: n.example, port: 443, username: u, password: p, " + tc.flags + "}\n")
+		if len(proxies) != 1 || proxies[0].Config.NaiveUot != tc.want {
+			t.Errorf("wrong UoT for %s", tc.flags)
+		}
+	}
+}
+
+func TestNaiveUOTWireVersion(t *testing.T) {
+	const prefix = "proxies:\n  - {name: N, type: naive, server: n.example, port: 443, username: u, password: p, insecure-concurrency: 3, udp: true, udp-over-tcp: true"
+	for _, tc := range []struct {
+		raw     string
+		version int
+	}{
+		{prefix + "}", 1}, {prefix + ", udp-over-tcp-version: 2}", 2},
+		{`{"outbounds":[{"type":"naive","server":"n.example","server_port":443,"username":"u","password":"p","insecure_concurrency":3,"udp_over_tcp":true}]}`, 2},
+		{`{"outbounds":[{"type":"naive","server":"n.example","server_port":443,"username":"u","password":"p","insecure_concurrency":3,"udp_over_tcp":{"enabled":true,"version":1}}]}`, 1},
+	} {
+		profiles := parser.ParseSubscriptionContent(tc.raw)
+		if len(profiles) != 1 {
+			t.Fatal("missing Naive profile")
+		}
+		p := profiles[0]
+		reparsed, ok := parser.ParseShareLink(parser.ExportShareLink(p.Name, p.Config))
+		if !ok {
+			t.Fatal("could not round-trip Naive share link")
+		}
+		for _, c := range []model.ProxyConfig{p.Config, reparsed.Config} {
+			out := topology.BuildProxyOutbound(c.TopologyConfig(), "NAIVE", "test", "", "", "")
+			if c.NaiveInsecureConcurrency != 3 || out["insecure_concurrency"] != 3 {
+				t.Errorf("lost Naive concurrency during import or share: %v", out["insecure_concurrency"])
+			}
+			uot, ok := out["udp_over_tcp"].(map[string]any)
+			if !ok || uot["version"] != tc.version || uot["enabled"] != true {
+				t.Fatalf("want v%d, got %v", tc.version, uot)
+			}
+		}
 	}
 }

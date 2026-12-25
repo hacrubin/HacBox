@@ -17,6 +17,7 @@ import com.hacrubin.hacbox.data.model.RemoteMcpSettings
 import com.hacrubin.hacbox.data.model.TailscaleConfig
 import com.hacrubin.hacbox.data.model.ThemeMode
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
+import com.hacrubin.hacbox.data.parser.SubscriptionParser
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import kotlinx.coroutines.CompletableDeferred
@@ -50,6 +51,227 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class CloudSyncEngineTest {
+    @Test
+    fun masqueIdentityUsesEffectiveTransport() {
+        fun identity(network: String, uri: String = "") = HacBoxRepository.accountIdentityDigest(
+            ProxyConfig(
+                protocol = ProxyProtocol.MASQUE, server = "edge.example", serverPort = 2408,
+                masquePrivateKey = "test-key", masqueNetwork = network, masqueUri = uri,
+            ),
+        )
+        val defaultId = identity("")
+        for (alias in listOf("h3", "http3", "quic")) {
+            assertEquals(defaultId, identity(alias, "https://cloudflareaccess.com"))
+        }
+        assertEquals(identity("h2"), identity("http2"))
+        assertFalse(defaultId == identity("h2"))
+    }
+
+    @Test
+    fun clashNaiveSubscriptionDigest() {
+        val yaml = "proxies:\n  - {name: N, type: naive, server: n.example, port: 443, username: u, password: p, insecure-concurrency: 3, udp: true, udp-over-tcp: true}"
+        val cfg = SubscriptionParser.parseContent(yaml).single().config
+        val state = comparisonState(1, 10)
+        fun digest(config: ProxyConfig): String {
+            val profile = state.profiles.single().copy(
+                configJson = CloudSyncCompactJson.encodeToString(ProxyConfig.serializer(), config),
+            )
+            val (payload, _) = CloudSyncEngine.composePushPayload(
+                state.copy(profiles = listOf(profile)), null, listOf(SyncModuleIds.SUBSCRIPTIONS), "Android",
+            )
+            return payload.modules.getValue(SyncModuleIds.SUBSCRIPTIONS).hash
+        }
+        // Same vector as TestClashNaiveSubscriptionDigest in the desktop engine.
+        val expected = "9b9732959d698e1a"
+        assertEquals(expected, digest(cfg))
+        assertEquals(expected, digest(cfg.copy(sni = "")))
+        assertFalse(digest(cfg.copy(sni = "other.example")) == expected)
+        assertFalse(digest(cfg.copy(naiveInsecureConcurrency = 2)) == expected)
+    }
+
+    private fun comparisonState(gid: Long, id: Long): AndroidSyncState {
+        val ref = "node:$id"
+        val settings = AppSettings(
+            outboundMode = OutboundMode.RULE,
+            proxyGridColumns = 2,
+            proxySortMode = com.hacrubin.hacbox.data.model.ProxySortMode.DEFAULT,
+            overrideJson = """{"appendRules":["DOMAIN,example.test,$ref"],"appendNodeGroups":[{"tag":"extra","memberRefs":["$ref"]}]}""",
+        )
+        val group = ProxyGroupEntity(
+            id = gid, type = "SUBSCRIPTION", name = "S", subscriptionUrl = "https://sub.example/test",
+            lastUpdatedMs = 999, uploadBytes = 123, downloadBytes = 456, totalBytes = 9999, expireTimestampMs = 12345,
+        )
+        val profile = ProxyProfileEntity(
+            id = id, groupId = gid, name = "N", protocol = "NAIVE", server = "n.example", serverPort = 443,
+            configJson = """{"protocol":"NAIVE","server":"n.example","serverPort":443,"username":"u","password":"p","naiveUot":false}""",
+            latencyMs = 35, uplinkBytes = 123, downlinkBytes = 456, createdAtMs = 889,
+        )
+        val policy = PolicyGroupDto(
+            id = 1, tag = "Choice", type = "selector", selected = ref,
+            memberRefs = listOf(ref, "direct"), sourceGroupIds = listOf(gid),
+        )
+        return AndroidSyncState(
+            settings = settings, groups = listOf(group), profiles = listOf(profile), policyGroups = listOf(policy),
+            rules = listOf(RoutingRuleEntity(id = 1, name = "R", enabled = true, orderIndex = 0, domainSuffixes = "example.test", outbound = ref, profileId = "default")),
+            routingProfiles = emptyList(), customRuleSets = emptyList(),
+        )
+    }
+
+    @Test
+    fun compareReferencesWithoutRestoreFallbacks() {
+        fun check(remote: AndroidSyncState, local: AndroidSyncState, changed: Boolean) {
+            val (payload, _) = CloudSyncEngine.composePushPayload(remote, null, SyncModuleIds.ALL, "Desktop")
+            val raw = CloudSyncCrypto.encodeEnvelope(payload, "")
+            val modules = CloudSyncEngine.inspectWithLocal(raw, "", local).modules
+            for (id in listOf(SyncModuleIds.ROUTING, SyncModuleIds.POLICY_GROUPS, SyncModuleIds.PROXY_NETWORK)) {
+                val info = modules.single { it.id == id }
+                assertTrue(id, info.compatible)
+                assertEquals(id, changed, info.changed)
+            }
+        }
+        val remote = comparisonState(1, 10)
+        val other = remote.profiles.single()
+        val collision = remote.copy(
+            groups = listOf(remote.groups.single().copy(subscriptionUrl = "https://other.example/test")),
+            profiles = listOf(other.copy(
+                server = "other.example", name = "other",
+                configJson = other.configJson.replace("n.example", "other.example"),
+            )),
+        )
+        check(remote, collision, true)
+        check(remote, comparisonState(50, 1).copy(profiles = emptyList()), true)
+
+        val orphan = remote.copy(
+            rules = listOf(remote.rules.single().copy(outbound = "node:999")),
+            policyGroups = listOf(remote.policyGroups.single().copy(memberRefs = listOf("node:999", "direct"))),
+            settings = remote.settings.copy(overrideJson = """{"appendRules":["MATCH,node:999"]}"""),
+        )
+        val local = comparisonState(50, 100)
+        val fallback = local.copy(
+            rules = listOf(local.rules.single().copy(outbound = "proxy")),
+            policyGroups = listOf(local.policyGroups.single().copy(memberRefs = listOf("direct"))),
+            settings = local.settings.copy(overrideJson = """{"appendRules":["MATCH,REJECT"]}"""),
+        )
+        check(orphan, fallback, true)
+        val unrelated = fallback.copy(policyGroups = listOf(fallback.policyGroups.single().copy(sourceGroupIds = emptyList())))
+        check(unrelated, unrelated.copy(profiles = emptyList()), false)
+        val literal = remote.copy(settings = remote.settings.copy(
+            overrideJson = """{"appendNodeGroups":[{"tag":"extra","memberRefs":["node_10","node_10"]}]}""",
+        ))
+        check(literal, literal, false)
+    }
+
+    @Test
+    fun restoreDynamicChoiceUsesTargetFilters() {
+        val base = comparisonState(1, 10)
+        val local = comparisonState(50, 100)
+        for (filter in listOf("^N$", "^other$")) {
+            val pg = base.policyGroups.single().copy(
+                memberRefs = listOf("block"), selected = "block", includeRegex = filter,
+            )
+            val remote = base.copy(policyGroups = listOf(pg))
+            val (payload, _) = CloudSyncEngine.composePushPayload(remote, null, SyncModuleIds.ALL, "Desktop")
+            for (ids in listOf(SyncModuleIds.ALL, listOf(SyncModuleIds.POLICY_GROUPS))) {
+                val result = CloudSyncEngine.applyPullPayload(
+                    localSettings = local.settings, remote = payload, selectedModules = ids,
+                    localProfiles = local.profiles, localGroups = local.groups, localRules = local.rules,
+                    localPolicyGroups = local.policyGroups,
+                )
+                val mapped = if (SyncModuleIds.SUBSCRIPTIONS in ids) "node:10" else "node:100"
+                val expected = if (filter == "^N$") mapped else "block"
+                assertEquals(filter, expected, result.policyGroups!!.single().selected)
+            }
+        }
+    }
+
+    @Test
+    fun restoreKeepsRemoteChoiceWhenLocalChoiceIsInvalid() {
+        val base = comparisonState(1, 10)
+        val remote = base.copy(policyGroups = listOf(base.policyGroups.single().copy(sourceGroupIds = emptyList())))
+        val (payload, _) = CloudSyncEngine.composePushPayload(remote, null, SyncModuleIds.ALL, "Desktop")
+        val local = comparisonState(50, 100)
+        for (selection in listOf("", "node:999", "removed-group")) {
+            for (ids in listOf(SyncModuleIds.ALL, listOf(SyncModuleIds.POLICY_GROUPS))) {
+                val result = CloudSyncEngine.applyPullPayload(
+                    localSettings = local.settings, remote = payload, selectedModules = ids,
+                    localProfiles = local.profiles, localGroups = local.groups, localRules = local.rules,
+                    localPolicyGroups = listOf(local.policyGroups.single().copy(selected = selection)),
+                )
+                val expected = if (SyncModuleIds.SUBSCRIPTIONS in ids) "node:10" else "node:100"
+                assertEquals(selection, expected, result.policyGroups!!.single().selected)
+            }
+        }
+    }
+
+    @Test
+    fun restoreKeepsDeviceStateAcrossRenumbering() {
+        val local = comparisonState(50, 100)
+        val base = comparisonState(1, 10)
+        val remote = base.copy(
+            settings = base.settings.copy(
+                outboundMode = OutboundMode.DIRECT, proxyGridColumns = 4,
+                proxySortMode = com.hacrubin.hacbox.data.model.ProxySortMode.LATENCY_ASC,
+            ),
+            policyGroups = listOf(base.policyGroups.single().copy(selected = "direct")),
+        )
+        val (payload, _) = CloudSyncEngine.composePushPayload(remote, null, SyncModuleIds.ALL, "Desktop")
+        // Shared with TestRestoreKeepsDeviceStateAcrossRenumbering in the desktop engine.
+        assertEquals("24a04d05481a4af2", payload.modules[SyncModuleIds.SUBSCRIPTIONS]?.hash)
+        val raw = CloudSyncCrypto.encodeEnvelope(payload, "")
+        val modules = listOf(SyncModuleIds.ROUTING, SyncModuleIds.POLICY_GROUPS, SyncModuleIds.PROXY_NETWORK)
+        fun changes(input: AndroidSyncState) = CloudSyncEngine.inspectWithLocal(raw, "", input).modules
+            .filter { it.compatible }.associate { it.id to it.changed }
+        val same = changes(local)
+        for (id in modules + listOf(SyncModuleIds.SUBSCRIPTIONS, SyncModuleIds.APPEARANCE)) {
+            assertEquals(id, false, same[id])
+        }
+        val changed = changes(local.copy(
+            rules = listOf(local.rules.single().copy(outbound = "direct")),
+            settings = local.settings.copy(overrideJson = """{"appendRules":["DOMAIN,example.test,REJECT"]}"""),
+            policyGroups = listOf(local.policyGroups.single().copy(memberRefs = listOf("direct"))),
+        ))
+        for (id in modules) assertEquals(id, true, changed[id])
+
+        fun restore(input: AndroidSyncState, ids: Collection<String>) = CloudSyncEngine.applyPullPayload(
+            localSettings = input.settings, remote = payload, selectedModules = ids,
+            localProfiles = input.profiles, localGroups = input.groups, localRules = input.rules,
+            localPolicyGroups = input.policyGroups,
+        )
+        val full = restore(local, SyncModuleIds.ALL)
+        val partial = restore(local, modules + SyncModuleIds.APPEARANCE)
+        for (result in listOf(full, partial)) {
+            assertEquals(OutboundMode.RULE, result.settings.outboundMode)
+            assertEquals(2, result.settings.proxyGridColumns)
+            assertEquals(local.settings.proxySortMode, result.settings.proxySortMode)
+        }
+        assertEquals("node:10", full.policyGroups!!.single().selected)
+        assertEquals("node:100", partial.policyGroups!!.single().selected)
+        for (result in listOf(full, restore(local, listOf(SyncModuleIds.SUBSCRIPTIONS)))) {
+            val (groups, profiles) = result.groupsAndProfiles!!
+            val p = profiles.single()
+            val g = groups.single()
+            assertEquals(35, p.latencyMs)
+            assertEquals(123L, p.uplinkBytes)
+            assertEquals(456L, p.downlinkBytes)
+            assertEquals(889L, p.createdAtMs)
+            assertEquals(999L, g.lastUpdatedMs)
+            assertEquals(123L, g.uploadBytes)
+            assertEquals(456L, g.downloadBytes)
+            assertEquals(9999L, g.totalBytes)
+            assertEquals(12345L, g.expireTimestampMs)
+        }
+        val old = base.profiles.single()
+        val other = base.copy(profiles = listOf(old.copy(configJson = old.configJson.replace("\"p\"", "\"different\""))))
+        val fresh = restore(other, listOf(SyncModuleIds.SUBSCRIPTIONS)).groupsAndProfiles!!.second.single()
+        assertEquals(0L, fresh.uplinkBytes)
+        assertEquals(-1, fresh.latencyMs)
+        val legacy = CloudSyncCompactJson.decodeFromString(
+            SyncProfileDto.serializer(),
+            """{"protocol":"NAIVE","config":{"protocol":"NAIVE","server":"n.example","serverPort":443}}""",
+        )
+        assertFalse(legacy.config.naiveUot)
+    }
+
 
     private fun sampleLocalState(): AndroidSyncState = AndroidSyncState(
         settings = AppSettings(
@@ -327,7 +549,7 @@ class CloudSyncEngineTest {
             {"outboundMode":"${s.outboundMode.name}","allowLan":${s.allowLan},"strictRoute":${s.strictRoute},"ipv6Mode":"${s.ipv6Mode.name}","tunMtu":${s.tunMtu},"tunStack":"${s.tunStack}","sniffEnabled":${s.sniffEnabled},"resolveDestination":${s.resolveDestination},"bypassLan":${s.bypassLan},"bypassLanInCore":${s.bypassLanInCore},"remoteDns":"${s.remoteDns}","remoteDnsStrategy":"${s.remoteDnsStrategy.name}","directDns":"${s.directDns}","directDnsStrategy":"${s.directDnsStrategy.name}","serverDomainStrategy":"${s.serverDomainStrategy.name}","enableDnsRouting":${s.enableDnsRouting},"enableFakeDns":${s.enableFakeDns},"urlTestUrl":"${s.urlTestUrl}","urlTestConcurrency":${s.urlTestConcurrency}}
         """.trimIndent()
         val goCanonicalSparse = """
-            {"bypassLan":true,"bypassLanInCore":true,"directDns":"${s.directDns}","directDnsStrategy":"${s.directDnsStrategy.name}","enableDnsRouting":true,"enableFakeDns":true,"ipv6Mode":"${s.ipv6Mode.name}","outboundMode":"${s.outboundMode.name}","remoteDns":"${s.remoteDns}","remoteDnsStrategy":"${s.remoteDnsStrategy.name}","serverDomainStrategy":"${s.serverDomainStrategy.name}","sniffEnabled":true,"strictRoute":true,"tunMtu":${s.tunMtu},"tunStack":"${s.tunStack}","urlTestConcurrency":${s.urlTestConcurrency},"urlTestUrl":"${s.urlTestUrl}"}
+            {"bypassLan":true,"bypassLanInCore":true,"directDns":"${s.directDns}","directDnsStrategy":"${s.directDnsStrategy.name}","enableDnsRouting":true,"enableFakeDns":true,"ipv6Mode":"${s.ipv6Mode.name}","remoteDns":"${s.remoteDns}","remoteDnsStrategy":"${s.remoteDnsStrategy.name}","serverDomainStrategy":"${s.serverDomainStrategy.name}","sniffEnabled":true,"strictRoute":true,"tunMtu":${s.tunMtu},"tunStack":"${s.tunStack}","urlTestConcurrency":${s.urlTestConcurrency},"urlTestUrl":"${s.urlTestUrl}"}
         """.trimIndent()
         val goHash = java.security.MessageDigest.getInstance("SHA-256")
             .digest(goCanonicalSparse.toByteArray(Charsets.UTF_8))
@@ -2588,5 +2810,184 @@ class CloudSyncEngineTest {
         assertFalse(
             com.hacrubin.hacbox.data.repo.RuleSetManager.isValidJsonRuleSetBytes("""{}""".toByteArray()),
         )
+    }
+
+    @Test
+    fun dirtyDetectionIgnoresRuntimeTelemetryAndDetectsRealConfigChanges() {
+        val baseSettings = AppSettings(
+            outboundMode = OutboundMode.RULE,
+            proxySortMode = com.hacrubin.hacbox.data.model.ProxySortMode.DEFAULT,
+            proxyGridColumns = 2,
+            overrideJson = """{"enabled":true,"appendRules":["DOMAIN,example.com,DIRECT"]}""",
+            perAppEnabled = true,
+            perAppBypassMode = true,
+            perAppPackages = setOf("com.example.b", "com.example.a"),
+            perAppBypassPackages = setOf("com.example.b", "com.example.a"),
+            perAppProxyPackages = emptySet(),
+        )
+        val base = AndroidSyncState(
+            settings = baseSettings,
+            groups = listOf(
+                ProxyGroupEntity(id = 1L, name = "Airport", type = "SUBSCRIPTION", subscriptionUrl = "https://sub.example/a", autoUpdate = true, autoUpdateIntervalHours = 24, orderIndex = 0),
+                ProxyGroupEntity(id = 2L, name = "Manual", type = "MANUAL", orderIndex = 1),
+            ),
+            profiles = listOf(
+                ProxyProfileEntity(
+                    id = 10L, groupId = 1L, name = "HK-01", protocol = "VLESS",
+                    server = "hk.example.test", serverPort = 443, orderIndex = 0, latencyMs = -1,
+                    configJson = """{"protocol":"VLESS","server":"hk.example.test","serverPort":443,"uuid":"uuid-hk"}""",
+                ),
+                ProxyProfileEntity(
+                    id = 11L, groupId = 2L, name = "Chain-Exit", protocol = "TROJAN",
+                    server = "exit.example.test", serverPort = 443, orderIndex = 0, latencyMs = -1,
+                    configJson = """{"protocol":"TROJAN","server":"exit.example.test","serverPort":443,"password":"pw","detourRef":"node:10"}""",
+                ),
+            ),
+            policyGroups = listOf(
+                PolicyGroupDto(id = 1L, tag = "Auto", type = "urltest", selected = "node:10", includeAllNodes = true, sourceGroupIds = listOf(2L, 1L)),
+            ),
+            rules = listOf(
+                RoutingRuleEntity(id = 1L, name = "DirectCN", enabled = true, orderIndex = 0, domainSuffixes = "cn", outbound = "direct", profileId = "default"),
+            ),
+            routingProfiles = emptyList(),
+            customRuleSets = listOf(
+                com.hacrubin.hacbox.data.db.CustomRuleSetEntity(
+                    tag = "my-list", name = "MyList", sourceType = "REMOTE_URL", format = "binary",
+                    url = "https://example.test/list.srs", mirrorAware = true, autoUpdateIntervalHours = 24,
+                    fileSizeBytes = 2048L, lastUpdatedMs = 1000L, lastError = "old timeout",
+                ),
+            ),
+        )
+
+        val (pushed, _) = CloudSyncEngine.composePushPayload(base, null, SyncModuleIds.ALL, "PhoneA")
+        // Verify Export strips runtime telemetry from subscriptions & custom_rulesets payloads.
+        val exportedSubs = CloudSyncCompactJson.decodeFromJsonElement(
+            SubscriptionsModuleData.serializer(),
+            pushed.modules[SyncModuleIds.SUBSCRIPTIONS]!!.data,
+        )
+        assertTrue(exportedSubs.profiles.all { it.latencyMs == -1 && it.txBytes == 0L && it.rxBytes == 0L && it.createdAt == 0L })
+        val exportedRs = CloudSyncCompactJson.decodeFromJsonElement(
+            CustomRuleSetsModuleData.serializer(),
+            pushed.modules[SyncModuleIds.CUSTOM_RULESETS]!!.data,
+        )
+        assertTrue(exportedRs.customRuleSets.all { !it.ready && it.fileSizeBytes == 0L && it.lastError.isEmpty() })
+
+        val rawEnv = CloudSyncCrypto.encodeEnvelope(pushed, "")
+
+        // Simulate speed test latency, traffic, policy group selection switch, sort-by-latency, grid columns,
+        // GLOBAL mode toggle, reformatted override JSON, subscription refresh bumping DB IDs + reordered slices,
+        // and Go-minimal ProxyConfig JSON (without Kotlin's non-zero irrelevant defaults).
+        val afterUsage = base.copy(
+            settings = baseSettings.copy(
+                outboundMode = OutboundMode.GLOBAL,
+                proxySortMode = com.hacrubin.hacbox.data.model.ProxySortMode.LATENCY_ASC,
+                proxyGridColumns = 3,
+                overrideJson = "{\n  \"appendRules\": [\"DOMAIN,example.com,DIRECT\"],\n  \"enabled\": true\n}",
+                perAppPackages = setOf("com.example.a", "com.example.b"),
+                perAppBypassPackages = setOf("com.example.a", "com.example.b"),
+            ),
+            groups = listOf(
+                ProxyGroupEntity(id = 60L, name = "Manual", type = "MANUAL", orderIndex = 1, importMode = "NODES_ONLY", autoUpdateIntervalHours = 24),
+                ProxyGroupEntity(id = 50L, name = "Airport", type = "SUBSCRIPTION", subscriptionUrl = "https://sub.example/a", autoUpdate = true, autoUpdateIntervalHours = 24, orderIndex = 0, lastUpdatedMs = 999999L, uploadBytes = 500L, downloadBytes = 9000L, totalBytes = 100000L, expireTimestampMs = 1899999999L),
+            ),
+            profiles = listOf(
+                ProxyProfileEntity(
+                    id = 110L, groupId = 60L, name = "Chain-Exit", protocol = "TROJAN",
+                    server = "exit.example.test", serverPort = 443, orderIndex = 0, latencyMs = 42, uplinkBytes = 12345L, downlinkBytes = 67890L, createdAtMs = 88888L,
+                    configJson = """{"protocol":"TROJAN","server":"exit.example.test","serverPort":443,"password":"pw","detourRef":"node:100"}""",
+                ),
+                ProxyProfileEntity(
+                    id = 100L, groupId = 50L, name = "HK-01", protocol = "VLESS",
+                    server = "hk.example.test", serverPort = 443, orderIndex = 0, latencyMs = 0, uplinkBytes = 999L, downlinkBytes = 888L, createdAtMs = 77777L,
+                    configJson = """{"protocol":"VLESS","server":"hk.example.test","serverPort":443,"uuid":"uuid-hk"}""",
+                ),
+            ),
+            policyGroups = listOf(
+                PolicyGroupDto(id = 77L, tag = "Auto", type = "urltest", selected = "node:110", includeAllNodes = true, sourceGroupIds = listOf(50L, 60L)),
+            ),
+            customRuleSets = listOf(
+                com.hacrubin.hacbox.data.db.CustomRuleSetEntity(
+                    tag = "my-list", name = "MyList", sourceType = "REMOTE_URL", format = "binary",
+                    url = "https://example.test/list.srs", mirrorAware = true, autoUpdateIntervalHours = 24,
+                    fileSizeBytes = 0L, lastUpdatedMs = 999999L, lastError = "dns failed",
+                ),
+            ),
+        )
+
+        val metaUsage = CloudSyncEngine.inspectWithLocal(rawEnv, "", afterUsage)
+        for (mod in metaUsage.modules) {
+            assertFalse("module ${mod.id} falsely reported changed=true after runtime usage", mod.changed)
+        }
+
+        // Verify real declarative config edits still report changed=true on every affected module.
+        val realEdit = afterUsage.copy(
+            settings = afterUsage.settings.copy(
+                remoteDns = "https://8.8.8.8/dns-query",
+                themeMode = ThemeMode.DARK,
+                perAppPackages = setOf("com.example.a", "com.example.b", "com.example.c"),
+            ),
+            profiles = listOf(
+                afterUsage.profiles[0],
+                afterUsage.profiles[1].copy(
+                    configJson = """{"protocol":"VLESS","server":"hk.example.test","serverPort":443,"uuid":"uuid-hk-v2"}""",
+                ),
+            ),
+            policyGroups = listOf(afterUsage.policyGroups[0].copy(includeRegex = "HK|SG")),
+            rules = listOf(afterUsage.rules[0].copy(outbound = "proxy")),
+            customRuleSets = listOf(afterUsage.customRuleSets[0].copy(url = "https://example.test/list-v2.srs")),
+        )
+        val metaEdit = CloudSyncEngine.inspectWithLocal(rawEnv, "", realEdit)
+        for (mod in metaEdit.modules) {
+            assertTrue("module ${mod.id} missed real declarative config edit", mod.changed)
+        }
+
+        // Fixed cross-platform subscriptions canonical hash vector (hardcoded digest verified identical in Go cloudsync_test.go!).
+        val crossState = AndroidSyncState(
+            settings = AppSettings(),
+            groups = listOf(
+                ProxyGroupEntity(
+                    id = 99L,
+                    name = "MainSub",
+                    type = "SUBSCRIPTION",
+                    subscriptionUrl = "https://sub.example/main",
+                    autoUpdate = true,
+                    autoUpdateIntervalHours = 24,
+                ),
+            ),
+            profiles = listOf(
+                ProxyProfileEntity(
+                    id = 888L,
+                    groupId = 99L,
+                    name = "VLESS-HK",
+                    protocol = "VLESS",
+                    server = "hk.example.test",
+                    serverPort = 443,
+                    orderIndex = 0,
+                    latencyMs = 55,
+                    uplinkBytes = 4096L,
+                    downlinkBytes = 8192L,
+                    configJson = CloudSyncCompactJson.encodeToString(
+                        ProxyConfig.serializer(),
+                        ProxyConfig(
+                            protocol = ProxyProtocol.VLESS,
+                            server = "hk.example.test",
+                            serverPort = 443,
+                            uuid = "11111111-2222-3333-4444-555555555555",
+                        ),
+                    ),
+                ),
+            ),
+            rules = emptyList(),
+            routingProfiles = emptyList(),
+            policyGroups = emptyList(),
+            customRuleSets = emptyList(),
+        )
+        val (crossPayload, _) = CloudSyncEngine.composePushPayload(
+            local = crossState,
+            prevRemote = null,
+            selectedModules = listOf(SyncModuleIds.SUBSCRIPTIONS),
+            deviceName = "VecAndroid",
+        )
+        assertEquals("f732755c732e7a0d", crossPayload.modules[SyncModuleIds.SUBSCRIPTIONS]?.hash)
     }
 }

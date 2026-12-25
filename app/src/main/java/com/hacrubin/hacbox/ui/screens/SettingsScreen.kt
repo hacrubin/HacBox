@@ -33,7 +33,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,9 +61,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.HacBoxApp
+import com.hacrubin.hacbox.service.BatteryOptimizationHelper
 import com.hacrubin.hacbox.data.model.AppLanguage
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.DomainStrategyOption
@@ -121,7 +128,38 @@ fun SettingsScreen(
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val updateSnapshot by (context.applicationContext as HacBoxApp).updates.state.collectAsStateWithLifecycle()
+
+    val batteryOptSupported = remember { BatteryOptimizationHelper.isSupported() }
+    var batteryOptIgnored by remember {
+        mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
+    }
+    val batteryOptLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        batteryOptIgnored = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+    }
+    DisposableEffect(lifecycleOwner, context, batteryOptSupported) {
+        if (!batteryOptSupported) {
+            onDispose {}
+        } else {
+            val refresh = {
+                batteryOptIgnored = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+            }
+            val lifecycleObserver = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    refresh()
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+            val disposeSystemObservers = BatteryOptimizationHelper.observeChanges(context, refresh)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+                disposeSystemObservers()
+            }
+        }
+    }
 
     var langMenuOpen by remember { mutableStateOf(false) }
     var proxyArchMenuOpen by remember { mutableStateOf(false) }
@@ -361,6 +399,28 @@ fun SettingsScreen(
                                     },
                                 )
                             }
+                        }
+                        if (batteryOptSupported) {
+                            PrismHairlineDivider()
+                            PrismSettingRow(
+                                title = strings.ignoreBatteryOptimizationTitle,
+                                subtitle = strings.ignoreBatteryOptimizationSub,
+                                valueText = if (batteryOptIgnored) {
+                                    strings.batteryOptimizationEnabled
+                                } else {
+                                    strings.batteryOptimizationDisabled
+                                },
+                                onClick = {
+                                    val launched = BatteryOptimizationHelper.launchSettings(
+                                        context = context,
+                                        launcher = batteryOptLauncher,
+                                        currentlyIgnored = batteryOptIgnored,
+                                    )
+                                    if (!launched) {
+                                        Toast.makeText(context, strings.batterySettingsUnavailable, Toast.LENGTH_LONG).show()
+                                    }
+                                },
+                            )
                         }
                     }
                 }

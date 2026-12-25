@@ -293,6 +293,10 @@ func parseNaive(line string) (*ParsedProxy, bool) {
 	cfg.Password = pass
 	cfg.NaiveQuic = isQuic || isTruthy(q.Get("quic"))
 	cfg.NaiveUot = !strings.EqualFold(q.Get("uot"), "0") && !strings.EqualFold(q.Get("uot"), "false")
+	if cfg.NaiveUot && q.Get("uot-version") == "1" {
+		cfg.NaiveUotVersion = 1
+	}
+	cfg.NaiveInsecureConcurrency = max(0, intVal(firstNonEmpty(q.Get("insecure-concurrency"), q.Get("insecure_concurrency")), 0))
 	cfg.TlsEnabled = true
 	cfg.Sni = firstNonEmpty(q.Get("sni"), q.Get("peer"), u.Hostname())
 	cfg.AllowInsecure = resolveAllowInsecure(q.Get("insecure"), q.Get("allowInsecure"), q.Get("allow_insecure"), q.Get("skip-cert-verify"))
@@ -1575,11 +1579,23 @@ func parseMasque(line string) (*ParsedProxy, bool) {
 	} else {
 		cfg.MasqueMtu = 1280
 	}
-	cfg.CongestionControl = firstNonEmpty(q.Get("congestion_control"), q.Get("cc"), "bbr")
+	cfg.MasqueNetwork = normalizeMasqueNetwork(firstNonEmpty(q.Get("network"), q.Get("transport")))
+	cfg.CongestionControl = firstNonEmpty(q.Get("congestion_control"), q.Get("congestion-controller"), q.Get("congestion-control"), q.Get("cc"), "bbr")
 	cfg.TlsEnabled = true
-	cfg.Sni = firstNonEmpty(q.Get("sni"), u.Hostname())
+	cfg.Sni = firstNonEmpty(q.Get("sni"), q.Get("servername"))
 	cfg.AllowInsecure = resolveAllowInsecure(q.Get("allowInsecure"), q.Get("insecure"), q.Get("allow_insecure"), q.Get("skip-cert-verify"))
 	return &ParsedProxy{Name: name, Config: cfg}, true
+}
+
+func normalizeMasqueNetwork(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "h2", "http2":
+		return "h2"
+	case "h3", "http3", "quic":
+		return "h3"
+	default:
+		return ""
+	}
 }
 
 func parseOpenConnectLink(line string) (*ParsedProxy, bool) {
@@ -2000,6 +2016,19 @@ func normalizeConfigForRoundTrip(c model.ProxyConfig) model.ProxyConfig {
 		out.WgReserved = nil
 		out.WgMtu = 0
 		out.WgAmnezia = nil
+	}
+	if out.Protocol == model.ProtocolMasque {
+		out.MasqueNetwork = normalizeMasqueNetwork(out.MasqueNetwork)
+	} else {
+		out.MasquePrivateKey = ""
+		out.MasquePublicKey = ""
+		out.MasqueLocalAddresses = nil
+		out.MasqueUri = ""
+		out.MasqueMtu = 0
+		out.MasqueNetwork = ""
+	}
+	if out.Protocol != model.ProtocolNaive || !out.NaiveUot || out.NaiveUotVersion != 1 {
+		out.NaiveUotVersion = 0
 	}
 	if out.Protocol != model.ProtocolNaive {
 		out.NaiveQuic = false
@@ -2479,6 +2508,8 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		}
 		if !c.NaiveUot {
 			q.Set("uot", "0")
+		} else if c.NaiveUotVersion == 1 {
+			q.Set("uot-version", "1")
 		}
 		if c.NaiveInsecureConcurrency > 0 {
 			q.Set("insecure-concurrency", strconv.Itoa(c.NaiveInsecureConcurrency))
@@ -2611,10 +2642,13 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		if c.MasqueMtu > 0 {
 			q.Set("mtu", strconv.Itoa(c.MasqueMtu))
 		}
+		if netMode := normalizeMasqueNetwork(c.MasqueNetwork); netMode != "" {
+			q.Set("network", netMode)
+		}
 		if c.CongestionControl != "" {
 			q.Set("cc", c.CongestionControl)
 		}
-		if c.Sni != "" && c.Sni != c.Server {
+		if c.Sni != "" {
 			q.Set("sni", c.Sni)
 		}
 		if c.AllowInsecure {

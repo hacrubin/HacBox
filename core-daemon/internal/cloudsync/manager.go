@@ -67,50 +67,20 @@ func BuildPayload(
 			snaps[k] = v
 		}
 	}
-	nonNilEntries := func(in []model.PerAppEntry) []model.PerAppEntry {
-		if len(in) == 0 {
-			return []model.PerAppEntry{}
-		}
-		return append([]model.PerAppEntry(nil), in...)
-	}
-	nonNilStrings := func(in []string) []string {
-		if len(in) == 0 {
-			return []string{}
-		}
-		return append([]string(nil), in...)
-	}
-	bypassEntries := nonNilEntries(settings.PerAppBypassEntries)
-	proxyEntries := nonNilEntries(settings.PerAppProxyEntries)
-	bypassBundles := nonNilStrings(settings.TunBypassBundles)
-	proxyBundles := nonNilStrings(settings.TunProxyBundles)
 	plat := runtime.GOOS
-	deskSnap := DesktopPlatformSnapshot{
-		PerAppEnabled:       settings.PerAppEnabled,
-		PerAppBypassMode:    settings.PerAppBypassMode,
-		PerAppEntries:       nonNilEntries(settings.PerAppEntries),
-		PerAppBypassEntries: &bypassEntries,
-		PerAppProxyEntries:  &proxyEntries,
-		TunAppBundles:       nonNilStrings(settings.TunAppBundles),
-		TunBypassBundles:    &bypassBundles,
-		TunProxyBundles:     &proxyBundles,
-	}
-	if plat == "windows" || plat == "linux" {
-		wbBundles := nonNilStrings(settings.WinBridgeBundles)
-		wbEntries := nonNilEntries(settings.WinBridgeEntries)
-		deskSnap.WinBridgeBundles = &wbBundles
-		deskSnap.WinBridgeEntries = &wbEntries
-	}
+	deskSnap := buildDesktopPlatformSnapshot(settings, plat)
 	if raw, err := json.Marshal(deskSnap); err == nil {
 		snaps[plat] = raw
 	}
 
+	subs := exportSubscriptions(groups, profiles)
 	return SyncPayload{
 		SchemaVersion: SchemaVersion,
 		UpdatedAtMs:   model.NowMs(),
 		DeviceName:    DeviceName(),
 		Platform:      plat,
-		Groups:        append([]model.ProxyGroup(nil), groups...),
-		Profiles:      append([]model.ProxyProfile(nil), profiles...),
+		Groups:        subs.Groups,
+		Profiles:      subs.Profiles,
 		Rules:         append([]model.RoutingRule(nil), rules...),
 		PolicyGroups:  pgs,
 		SharedSettings: SharedSettings{
@@ -156,9 +126,6 @@ func BuildPayload(
 func MergePayloadIntoSettings(local model.AppSettings, payload *SyncPayload) model.AppSettings {
 	merged := local
 	s := payload.SharedSettings
-	if s.OutboundMode != "" {
-		merged.OutboundMode = s.OutboundMode
-	}
 	merged.AllowLan = s.AllowLan
 	merged.StrictRoute = s.StrictRoute
 	if s.Ipv6Mode != "" {
@@ -211,14 +178,8 @@ func MergePayloadIntoSettings(local model.AppSettings, payload *SyncPayload) mod
 	if s.Language != "" {
 		merged.Language = s.Language
 	}
-	if s.ProxySortMode != "" {
-		merged.ProxySortMode = s.ProxySortMode
-	}
 	if strings.TrimSpace(s.DashboardStyle) != "" {
 		merged.DashboardStyle = strings.TrimSpace(s.DashboardStyle)
-	}
-	if s.ProxyGridColumns >= 1 && s.ProxyGridColumns <= 4 {
-		merged.ProxyGridColumns = s.ProxyGridColumns
 	}
 	if len(payload.PolicyGroups) > 0 || s.PolicyGroupsEnabled {
 		merged.PolicyGroupsEnabled = s.PolicyGroupsEnabled

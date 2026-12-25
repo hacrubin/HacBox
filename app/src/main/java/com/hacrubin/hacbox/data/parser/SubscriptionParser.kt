@@ -1253,11 +1253,7 @@ object SubscriptionParser {
                 )
             }
             "naive" -> {
-                val uotOn = when (val uotElem = ob["udp_over_tcp"]) {
-                    is JsonObject -> (uotElem["enabled"] as? JsonPrimitive)?.booleanOrNull == true
-                    is JsonPrimitive -> uotElem.booleanOrNull == true
-                    else -> false
-                }
+                val uotVersion = SubscriptionCompat.uotVersion(ob)
                 ProxyConfig(
                     protocol = ProxyProtocol.NAIVE,
                     server = server,
@@ -1265,7 +1261,8 @@ object SubscriptionParser {
                     username = (ob["username"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
                     password = (ob["password"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
                     naiveQuic = (ob["quic"] as? JsonPrimitive)?.booleanOrNull == true,
-                    naiveUot = uotOn,
+                    naiveUot = uotVersion in 1..2,
+                    naiveUotVersion = uotVersion.takeIf { it in 1..2 } ?: 0,
                     naiveInsecureConcurrency = (ob["insecure_concurrency"] as? JsonPrimitive)?.intOrNull ?: 0,
                     tlsEnabled = true,
                     sni = sni.ifBlank { server },
@@ -1343,9 +1340,8 @@ object SubscriptionParser {
                 echQueryServerName = echQueryServerName,
             )
             "masque" -> {
-                val addrs = (ob["local_address"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                    ?.filter { it.isNotBlank() }
-                    ?: listOf("172.16.0.2/32")
+                val addrs = ob.strings("local_address").flatMap { it.split(',') }
+                    .map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("172.16.0.2/32") }
                 ProxyConfig(
                     protocol = ProxyProtocol.MASQUE,
                     server = server,
@@ -1355,9 +1351,15 @@ object SubscriptionParser {
                     masqueLocalAddresses = addrs,
                     masqueUri = (ob["uri"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "https://cloudflareaccess.com" } ?: "https://cloudflareaccess.com",
                     masqueMtu = (ob["mtu"] as? JsonPrimitive)?.intOrNull ?: 1280,
-                    congestionControl = (ob["congestion_control"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "bbr" } ?: "bbr",
+                    masqueNetwork = ShareLinkParser.normalizeMasqueNetwork(
+                        (ob["transport"] as? JsonPrimitive)?.contentOrNull
+                            ?: (ob["network"] as? JsonPrimitive)?.contentOrNull,
+                    ),
+                    congestionControl = (ob["congestion_control"] as? JsonPrimitive)?.contentOrNull?.ifBlank { null }
+                        ?: (ob["congestion_controller"] as? JsonPrimitive)?.contentOrNull?.ifBlank { null }
+                        ?: "bbr",
                     tlsEnabled = true,
-                    sni = sni.ifBlank { server },
+                    sni = sni,
                     allowInsecure = insecure,
                 )
             }
@@ -2038,6 +2040,12 @@ object SubscriptionParser {
         return digits.toIntOrNull()?.takeIf { it > 0 } ?: default
     }
 
+    private fun clashUotVersion(m: Map<*, *>): Int = when {
+        !asBool(m["udp-over-tcp"]) -> 0
+        m["udp-over-tcp-version"]?.toString().isNullOrBlank() -> 1
+        else -> asInt(m["udp-over-tcp-version"])?.let { if (it == 0) 1 else it } ?: -1
+    }
+
     private fun asStringList(value: Any?): List<String> = when (value) {
         is List<*> -> value.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
         is String -> value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -2531,11 +2539,7 @@ object SubscriptionParser {
             "ss" -> {
                 val resolvedPlugin = SubscriptionCompat.plugin(m["plugin"]?.toString().orEmpty())
                 // Clash uses legacy UoT by default, native sing-box JSON uses v2.
-                val uotVersion = when {
-                    !asBool(m["udp-over-tcp"]) -> 0
-                    m["udp-over-tcp-version"]?.toString().isNullOrBlank() -> 1
-                    else -> asInt(m["udp-over-tcp-version"])?.let { if (it == 0) 1 else it } ?: -1
-                }
+                val uotVersion = clashUotVersion(m)
                 ProxyConfig(
                     protocol = ProxyProtocol.SHADOWSOCKS,
                     server = server,
@@ -2716,23 +2720,28 @@ object SubscriptionParser {
                     wgMtu = asInt(m["mtu"]) ?: 1280,
                 )
             }
-            "naive" -> ProxyConfig(
-                protocol = ProxyProtocol.NAIVE,
-                server = server,
-                serverPort = port,
-                username = m["username"]?.toString() ?: "",
-                password = m["password"]?.toString() ?: "",
-                naiveQuic = asBool(m["quic"], false),
-                naiveUot = asBool(m["udp"], false) || asBool(m["udp-over-tcp"], false),
-                tlsEnabled = true,
-                sni = resolvedSni.ifBlank { server },
-                alpn = alpn,
-                allowInsecure = insecure,
-                utlsFingerprint = resolvedFp,
-                echEnabled = echEnabled,
-                echConfig = echConfig,
-                echQueryServerName = echQueryServerName,
-            )
+            "naive" -> {
+                val version = if (asBool(m["udp"], false)) clashUotVersion(m) else 0
+                ProxyConfig(
+                    protocol = ProxyProtocol.NAIVE,
+                    server = server,
+                    serverPort = port,
+                    username = m["username"]?.toString() ?: "",
+                    password = m["password"]?.toString() ?: "",
+                    naiveQuic = asBool(m["quic"], false),
+                    naiveUot = version in 1..2,
+                    naiveUotVersion = version.takeIf { it in 1..2 } ?: 0,
+                    naiveInsecureConcurrency = asInt(m["insecure-concurrency"])?.coerceAtLeast(0) ?: 0,
+                    tlsEnabled = true,
+                    sni = resolvedSni.ifBlank { server },
+                    alpn = alpn,
+                    allowInsecure = insecure,
+                    utlsFingerprint = resolvedFp,
+                    echEnabled = echEnabled,
+                    echConfig = echConfig,
+                    echQueryServerName = echQueryServerName,
+                )
+            }
             "ssr", "shadowsocksr" -> ProxyConfig(
                 protocol = ProxyProtocol.SHADOWSOCKSR,
                 server = server,
@@ -2778,7 +2787,7 @@ object SubscriptionParser {
                 password = m["password"]?.toString() ?: "",
                 trustTunnelQuic = asBool(m["quic"], false),
                 trustTunnelHealthCheck = asBool(m["health-check"], false),
-                congestionControl = (m["quic-congestion-controller"] ?: m["congestion-control"])?.toString()?.trim()?.ifBlank { "bbr" } ?: "bbr",
+                congestionControl = (m["congestion-controller"] ?: m["quic-congestion-controller"] ?: m["congestion-control"])?.toString()?.trim()?.ifBlank { "bbr" } ?: "bbr",
                 tlsEnabled = true,
                 sni = resolvedSni.ifBlank { server },
                 alpn = alpn,
@@ -2795,6 +2804,7 @@ object SubscriptionParser {
                     if (!ip.isNullOrBlank()) add(if (ip.contains("/")) ip else "$ip/32")
                     if (!ipv6.isNullOrBlank()) add(if (ipv6.contains("/")) ipv6 else "$ipv6/128")
                     addAll(asStringList(m["local-address"]))
+                    addAll(asStringList(m["local_address"]))
                 }.ifEmpty { listOf("172.16.0.2/32") }
                 ProxyConfig(
                     protocol = ProxyProtocol.MASQUE,
@@ -2805,9 +2815,12 @@ object SubscriptionParser {
                     masqueLocalAddresses = addrs,
                     masqueUri = m["uri"]?.toString()?.trim()?.ifBlank { "https://cloudflareaccess.com" } ?: "https://cloudflareaccess.com",
                     masqueMtu = asInt(m["mtu"]) ?: 1280,
-                    congestionControl = m["congestion-control"]?.toString()?.trim()?.ifBlank { "bbr" } ?: "bbr",
+                    masqueNetwork = ShareLinkParser.normalizeMasqueNetwork(
+                        (m["network"] ?: m["transport"])?.toString(),
+                    ),
+                    congestionControl = (m["congestion-controller"] ?: m["congestion-control"])?.toString()?.trim()?.ifBlank { null } ?: "bbr",
                     tlsEnabled = true,
-                    sni = resolvedSni.ifBlank { server },
+                    sni = resolvedSni,
                     allowInsecure = insecure,
                 )
             }

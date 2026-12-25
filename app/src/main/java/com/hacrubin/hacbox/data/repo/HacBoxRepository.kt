@@ -3327,7 +3327,7 @@ class HacBoxRepository(
                 .getOrElse { null to (it.message ?: "invalid regex") }
         }
 
-        private fun matchesGroupFilters(name: String, includeRegex: String, excludeRegex: String): Boolean {
+        internal fun matchesGroupFilters(name: String, includeRegex: String, excludeRegex: String): Boolean {
             val inc = includeRegex.trim()
             if (inc.isNotEmpty()) {
                 val (re, err) = compileGoRe2ForJvm(inc)
@@ -4008,7 +4008,11 @@ class HacBoxRepository(
                 addIfNonEmpty("masqPriv", cfg.masquePrivateKey)
                 addIfNonEmpty("masqPub", cfg.masquePublicKey)
                 addSortedList("masqAddr", cfg.masqueLocalAddresses)
-                addIfNonEmpty("masqUri", cfg.masqueUri)
+                addIfNonEmpty("masqUri", cfg.masqueUri.trim().ifEmpty { "https://cloudflareaccess.com" })
+                // Omitted transport and explicit H3 identify the same endpoint.
+                when (cfg.masqueNetwork.trim().lowercase()) {
+                    "h2", "http2" -> addIfNonEmpty("masqNet", "h2")
+                }
             }
             if (proto == ProxyProtocol.OPENVPN.name || cfg.ovpnClientCert.isNotBlank() || cfg.ovpnClientKey.isNotBlank() || cfg.ovpnStaticKey.isNotBlank() || cfg.ovpnTlsCryptKey.isNotBlank()) {
                 addIfNonEmpty("ovpnCert", cfg.ovpnClientCert)
