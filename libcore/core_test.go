@@ -865,7 +865,10 @@ func TestPowerOptimizations_MetricsRingLogAndLazyOwner(t *testing.T) {
 	_ = tmpDir
 	SetDefaultInterface("wlan0", 7)
 	defer SetDefaultInterface("", 0)
-	minimalCfg := `{"log":{"level":"info"},"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
+	// Use an explicit static UDP DNS server so non-Android Linux hosts (e.g. Ubuntu CI runners
+	// with systemd-resolved on D-Bus) do not start DBusResolvedResolver and overwrite the
+	// synthetic Android InterfaceFinder with host interfaces via ByIndex -> net.Interfaces().
+	minimalCfg := `{"log":{"level":"info"},"dns":{"servers":[{"tag":"dns-stub","type":"udp","server":"127.0.0.1"}]},"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
 	if err := Start(minimalCfg, -1, nil); err != nil {
 		t.Fatalf("Start minimal config: %v", err)
 	}
@@ -2449,7 +2452,10 @@ func TestDefaultInterfaceDetailsSyncsInterfaceFinderForTailscale(t *testing.T) {
 	SetDefaultInterfaceDetails("wlan0", 7, 1500, "10.0.2.15/24, 2001:db8::10/64, 127.0.0.1/8, ::1/128, invalid")
 	defer SetDefaultInterface("", 0)
 
-	minimalCfg := `{"log":{"level":"info"},"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
+	// Use an explicit static UDP DNS server so non-Android Linux hosts (e.g. Ubuntu CI runners
+	// with systemd-resolved on D-Bus) do not start DBusResolvedResolver and overwrite the
+	// synthetic Android InterfaceFinder with host interfaces via ByIndex -> net.Interfaces().
+	minimalCfg := `{"log":{"level":"info"},"dns":{"servers":[{"tag":"dns-stub","type":"udp","server":"127.0.0.1"}]},"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
 	if err := Start(minimalCfg, -1, nil); err != nil {
 		t.Fatalf("Start minimal config: %v", err)
 	}
@@ -2535,7 +2541,7 @@ func TestTailscaleEndpointUnpausesControlClientWithAndroidInterfaceDetails(t *te
 
 	cfg := fmt.Sprintf(`{
 		"log":{"level":"warn"},
-		"dns":{"servers":[{"tag":"dns-direct","type":"local"}]},
+		"dns":{"servers":[{"tag":"dns-direct","type":"udp","server":"127.0.0.1"}]},
 		"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}],
 		"endpoints":[{"type":"tailscale","tag":"tailscale","state_directory":"ts-test","control_url":%q,"hostname":"test-phone"}],
 		"outbounds":[{"type":"direct","tag":"direct"}],
