@@ -285,13 +285,18 @@ function isDirectReleaseLink(link) {
   return /\/releases\/download\//.test(href)
 }
 
+function isAvailableReleaseLink(link) {
+  const href = link?.getAttribute('href') || ''
+  return /\/releases\/(?:download\/|latest(?:$|[?#]))/.test(href)
+}
+
 function renderDownload() {
   const rows = $$('#download .download-row')
   for (const row of rows) {
     const links = Array.from(row.querySelectorAll('[data-package]'))
     let rowAvailable = 0
     for (const link of links) {
-      const ok = isDirectReleaseLink(link)
+      const ok = isAvailableReleaseLink(link)
       link.classList.toggle('is-unavailable', !ok)
       if (ok) {
         link.removeAttribute('aria-disabled')
@@ -320,13 +325,14 @@ function renderDownload() {
     : (state.platform === 'windows' || state.platform === 'linux' ? state.platform : null)
   const suffix = installerFor(targetPlatform)
   const link = suffix && $(`#download [data-package="${suffix}"]`)
+  const hasAvailableDownload = Boolean(link && isAvailableReleaseLink(link))
   const hasDirectDownload = Boolean(link && isDirectReleaseLink(link))
 
   button.hidden = false
-  button.href = hasDirectDownload ? link.href : '#download'
+  button.href = hasAvailableDownload ? link.href : '#download'
   button.title = hasDirectDownload ? link.href.split('/').pop() : ''
-  $('#heroDownloadLabel').textContent = t(hasDirectDownload ? targetPlatform : 'chooseDownload')
-  $('#otherDownloads').hidden = !hasDirectDownload
+  $('#heroDownloadLabel').textContent = t(hasAvailableDownload ? targetPlatform : 'chooseDownload')
+  $('#otherDownloads').hidden = !hasAvailableDownload
 }
 
 // Show the names first. Detailed transport options stay inside their own group.

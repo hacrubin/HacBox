@@ -1003,6 +1003,7 @@ pub enum ActiveModal {
     LinuxManualPrivilege {
         command: String,
     },
+    ServiceRecovery,
     PrivilegePrompt {
         for_winbridge: bool,
     },
@@ -1465,6 +1466,10 @@ pub struct HacAppState {
     pub proxies_subtab: usize,
     pub dashboard_style: DashboardStyle,
     pub modal: ActiveModal,
+    /// Deferred stale-service upgrade prompt (`Some(for_winbridge)`) queued when
+    /// another modal was open at detection time; surfaced immediately on `close_modal()`.
+    pub pending_stale_service_prompt: Option<bool>,
+    pub pending_service_retry: bool,
     /// Single global open popover / dropdown menu key (`None` = all closed).
     pub active_popover: Option<String>,
     /// Preferred node grid column count (`0` = auto 4 cols at 1280px, `1..=4` = explicit).
@@ -1631,7 +1636,44 @@ impl HacAppState {
 
     pub fn open_privilege_prompt(&mut self, for_winbridge: bool) {
         self.close_popover();
+        self.pending_stale_service_prompt = None;
         self.modal = ActiveModal::PrivilegePrompt { for_winbridge };
+    }
+
+    pub fn queue_service_retry(&mut self) {
+        self.pending_stale_service_prompt = None;
+        if matches!(
+            self.modal,
+            ActiveModal::None | ActiveModal::PrivilegePrompt { .. } | ActiveModal::ServiceRecovery
+        ) {
+            self.close_popover();
+            self.modal = ActiveModal::ServiceRecovery;
+            self.pending_service_retry = false;
+        } else {
+            self.pending_service_retry = true;
+        }
+    }
+
+    pub fn clear_service_retry(&mut self) {
+        self.pending_service_retry = false;
+        if matches!(self.modal, ActiveModal::ServiceRecovery) {
+            self.modal = ActiveModal::None;
+        }
+    }
+
+    pub fn queue_stale_service_prompt(&mut self, for_winbridge: bool) {
+        if self.pending_service_retry || matches!(self.modal, ActiveModal::ServiceRecovery) {
+            return;
+        }
+        if self.core_mode == CoreTransportMode::Service {
+            self.pending_stale_service_prompt = None;
+            return;
+        }
+        if matches!(self.modal, ActiveModal::None) {
+            self.open_privilege_prompt(for_winbridge);
+        } else if !matches!(self.modal, ActiveModal::PrivilegePrompt { .. }) {
+            self.pending_stale_service_prompt = Some(for_winbridge);
+        }
     }
 
     pub fn open_agent_help(&mut self) {
@@ -1675,6 +1717,8 @@ impl HacAppState {
             proxies_subtab: 0,
             dashboard_style: DashboardStyle::Landmark,
             modal: ActiveModal::None,
+            pending_stale_service_prompt: None,
+            pending_service_retry: false,
             active_popover: None,
             proxy_grid_columns: 0,
             expanded_policy_groups: BTreeMap::new(),
@@ -2804,6 +2848,7 @@ impl HacAppState {
             | ActiveModal::AgentHelp
             | ActiveModal::LinuxManualPrivilege { .. }
             | ActiveModal::PrivilegePrompt { .. }
+            | ActiveModal::ServiceRecovery
             | ActiveModal::TailscalePeerDetail(_)
             | ActiveModal::StartupUpdate
             | ActiveModal::StylePicker
@@ -3168,7 +3213,17 @@ impl HacAppState {
         }
         self.qr_camera_preview = None;
         self.close_popover();
+        if matches!(self.modal, ActiveModal::ServiceRecovery) {
+            self.dispatch(AppCommand::CancelServiceRecovery);
+        }
         self.modal = ActiveModal::None;
+        if std::mem::take(&mut self.pending_service_retry) {
+            self.queue_service_retry();
+        } else if let Some(for_winbridge) = self.pending_stale_service_prompt.take()
+            && self.core_mode != CoreTransportMode::Service
+        {
+            self.modal = ActiveModal::PrivilegePrompt { for_winbridge };
+        }
     }
 
     /// Copies text directly via Rune's `Tx` and pushes a localized confirmation toast.

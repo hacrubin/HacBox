@@ -247,7 +247,7 @@ jobs:
             exit 1
           fi
           "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose --print-certs "${SRC_APK}"
-          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "${SRC_APK}" | grep -E "\.so|Verification"
+          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "${SRC_APK}"
           mkdir -p release_assets
           OUT_APK="release_assets/HacBox-${{ steps.version.outputs.tag }}-arm64-v8a.apk"
           cp "${SRC_APK}" "${OUT_APK}"

@@ -1053,7 +1053,12 @@ mod tests {
         ];
         narrow_state.settings.selected_group_id = 10;
         narrow_state.page = NavPage::Profiles;
-        let mut narrow_rt = Runtime::new(narrow_state, view_shell, (1000.0, 720.0), Env::new(true, 1.0));
+        let mut narrow_rt = Runtime::new(
+            narrow_state,
+            view_shell,
+            (1000.0, 720.0),
+            Env::new(true, 1.0),
+        );
         narrow_rt.frame(0.0);
         let narrow_elems = narrow_rt.elements();
         let sub_rect = narrow_elems
@@ -1077,7 +1082,9 @@ mod tests {
             local_rect[3]
         );
         assert!(
-            narrow_elems.iter().all(|e| e.key.as_deref() != Some("prof-routing-10")),
+            narrow_elems
+                .iter()
+                .all(|e| e.key.as_deref() != Some("prof-routing-10")),
             "long bound-routing badge stays tucked into expanded details while collapsed"
         );
         narrow_rt.update(|s, _| {
@@ -1085,7 +1092,10 @@ mod tests {
         });
         narrow_rt.frame(0.0);
         assert!(
-            narrow_rt.elements().iter().any(|e| e.key.as_deref() == Some("prof-routing-10")),
+            narrow_rt
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("prof-routing-10")),
             "expanding the subscription card reveals the full bound-routing badge"
         );
     }

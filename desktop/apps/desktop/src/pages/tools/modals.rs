@@ -206,6 +206,9 @@ pub fn view_active_modal(
                 &mut modal_layer,
             );
         }
+        ActiveModal::ServiceRecovery => {
+            view_privilege_prompt_modal(state, false, theme, s, &mut modal_layer);
+        }
         ActiveModal::PrivilegePrompt { for_winbridge } => {
             view_privilege_prompt_modal(state, *for_winbridge, theme, s, &mut modal_layer);
         }
@@ -1216,7 +1219,10 @@ fn view_privilege_prompt_modal(
     layer: &mut Vec<El>,
 ) {
     let is_linux = state.platform == PlatformKind::Linux;
-    let desc = if is_linux {
+    let retry = matches!(state.modal, ActiveModal::ServiceRecovery);
+    let desc = if retry {
+        s.service_retry_body
+    } else if is_linux {
         if for_winbridge {
             if state.privilege.service_installed {
                 s.bridge_update_linux
@@ -1234,7 +1240,9 @@ fn view_privilege_prompt_modal(
         s.priv_prompt_win_tun
     };
 
-    let cta_label = if is_linux {
+    let cta_label = if retry {
+        s.service_retry_button
+    } else if is_linux {
         if for_winbridge && state.privilege.service_installed {
             s.bridge_reinstall_linux
         } else {
@@ -1273,6 +1281,11 @@ fn view_privilege_prompt_modal(
             PrismButtonSize::Md,
             false,
             move |st: &mut HacAppState| {
+                if retry {
+                    st.clear_service_retry();
+                    st.dispatch(AppCommand::RetryServiceRecovery);
+                    return;
+                }
                 st.close_modal();
                 if st.platform == PlatformKind::Linux && for_winbridge {
                     st.dispatch(AppCommand::AuthorizeBridge { enable_after: true });
@@ -1285,7 +1298,11 @@ fn view_privilege_prompt_modal(
     prism_modal_sheet(
         theme,
         "modal-privilege-prompt",
-        s.priv_prompt_title,
+        if retry {
+            s.service_retry_title
+        } else {
+            s.priv_prompt_title
+        },
         None,
         430.0,
         None,

@@ -385,3 +385,199 @@ func TestReplaceFileViaRenameReplacesExisting(t *testing.T) {
 		t.Fatalf("expected replaced content, got %q err=%v", string(got), err)
 	}
 }
+
+func TestCleanupLegacyElectronRuntimeAfterRuneUpgrade(t *testing.T) {
+	// 1. Electron -> pure-Rust Rune cleans only allowlisted Electron regular files and empty runtime dirs.
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	// Seed legacy Electron installDir + user note + uninstaller + core binaries.
+	for _, rel := range []string{
+		"HacBox.exe",
+		"ffmpeg.dll",
+		"vulkan-1.dll",
+		"icudtl.dat",
+		"chrome_100_percent.pak",
+		"LICENSE.electron.txt",
+		"Uninstall HacBox.exe",
+		"user-notes.txt",
+		filepath.Join("locales", "en-US.pak"),
+		filepath.Join("locales", "zh-CN.pak"),
+		filepath.Join("swiftshader", "libEGL.dll"),
+		filepath.Join("resources", "app.asar"),
+		filepath.Join("resources", "bin", "hacbox-core.exe"),
+	} {
+		p := filepath.Join(dst, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("old-"+rel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed pure-Rust Rune sourceDir (no resources/app.asar).
+	for _, rel := range []string{
+		"HacBox.exe",
+		"hacbox-cli.exe",
+		filepath.Join("resources", "bin", "hacbox-core.exe"),
+	} {
+		p := filepath.Join(src, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("rune-"+rel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	planPath := filepath.Join(t.TempDir(), "plan-electron-to-rune.json")
+	raw, _ := json.Marshal(WindowsUpdatePlan{
+		SourceDir:     src,
+		InstallDir:    dst,
+		TargetVersion: "0.3.0",
+		KeepSource:    true,
+	})
+	if err := os.WriteFile(planPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyWindowsUpdate(planPath, false); err != nil {
+		t.Fatalf("ApplyWindowsUpdate Electron->Rune failed: %v", err)
+	}
+
+	// Electron artifacts and emptied runtime dirs must be removed.
+	for _, gone := range []string{
+		"ffmpeg.dll",
+		"vulkan-1.dll",
+		"icudtl.dat",
+		"chrome_100_percent.pak",
+		"LICENSE.electron.txt",
+		"locales",
+		"swiftshader",
+		filepath.Join("resources", "app.asar"),
+	} {
+		if _, err := os.Stat(filepath.Join(dst, gone)); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy Electron entry %q to be removed", gone)
+		}
+	}
+	// Rune binaries, uninstaller, and user files must remain intact.
+	for _, keep := range []struct {
+		rel  string
+		want string
+	}{
+		{"HacBox.exe", "rune-HacBox.exe"},
+		{"hacbox-cli.exe", "rune-hacbox-cli.exe"},
+		{filepath.Join("resources", "bin", "hacbox-core.exe"), "rune-" + filepath.Join("resources", "bin", "hacbox-core.exe")},
+		{"Uninstall HacBox.exe", "old-Uninstall HacBox.exe"},
+		{"user-notes.txt", "old-user-notes.txt"},
+	} {
+		b, err := os.ReadFile(filepath.Join(dst, keep.rel))
+		if err != nil || string(b) != keep.want {
+			t.Fatalf("expected %q=%q, got %q err=%v", keep.rel, keep.want, string(b), err)
+		}
+	}
+
+	// 2. User files inside locales/ and user-created directory named `version/` MUST be preserved.
+	safeSrc := t.TempDir()
+	safeDst := t.TempDir()
+	_ = os.WriteFile(filepath.Join(safeSrc, "HacBox.exe"), []byte("rune"), 0o644)
+	for _, rel := range []string{
+		"HacBox.exe",
+		filepath.Join("resources", "app.asar"),
+		filepath.Join("locales", "zh-CN.pak"),
+		filepath.Join("locales", "custom.txt"),
+		filepath.Join("locales", "custom-language.pak"),
+		filepath.Join("locales", "fr.pak"),
+		filepath.Join("resources", "app-update.yml"),
+		filepath.Join("version", "notes.txt"),
+		filepath.Join("swiftshader", "user.cfg"),
+	} {
+		p := filepath.Join(safeDst, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("keep-"+rel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cleanupLegacyElectronRuntime(safeSrc, safeDst, &updateLogger{})
+	if _, err := os.Stat(filepath.Join(safeDst, "locales", "zh-CN.pak")); !os.IsNotExist(err) {
+		t.Fatal("expected locales/zh-CN.pak to be removed")
+	}
+	for _, preserved := range []string{
+		filepath.Join("locales", "custom.txt"),
+		filepath.Join("locales", "custom-language.pak"),
+		filepath.Join("locales", "fr.pak"),
+		filepath.Join("resources", "app-update.yml"),
+		filepath.Join("version", "notes.txt"),
+		filepath.Join("swiftshader", "user.cfg"),
+	} {
+		if b, err := os.ReadFile(filepath.Join(safeDst, preserved)); err != nil || string(b) != "keep-"+preserved {
+			t.Fatalf("expected user file %q preserved, got %q err=%v", preserved, string(b), err)
+		}
+	}
+
+	// 3. Invalid sourceDir (file instead of dir, or intermediate `resources` is a file) must fail closed.
+	badSrcFile := filepath.Join(t.TempDir(), "not-a-dir")
+	_ = os.WriteFile(badSrcFile, []byte("x"), 0o644)
+	guardDst := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(guardDst, "resources"), 0o755)
+	_ = os.WriteFile(filepath.Join(guardDst, "HacBox.exe"), []byte("exe"), 0o644)
+	_ = os.WriteFile(filepath.Join(guardDst, "resources", "app.asar"), []byte("asar"), 0o644)
+	_ = os.WriteFile(filepath.Join(guardDst, "ffmpeg.dll"), []byte("dll"), 0o644)
+	cleanupLegacyElectronRuntime(badSrcFile, guardDst, &updateLogger{})
+	if _, err := os.Stat(filepath.Join(guardDst, "ffmpeg.dll")); err != nil {
+		t.Fatalf("expected non-dir sourceDir to abort cleanup, err=%v", err)
+	}
+
+	badResSrc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(badResSrc, "HacBox.exe"), []byte("exe"), 0o644)
+	_ = os.WriteFile(filepath.Join(badResSrc, "resources"), []byte("file-not-dir"), 0o644)
+	cleanupLegacyElectronRuntime(badResSrc, guardDst, &updateLogger{})
+	if _, err := os.Stat(filepath.Join(guardDst, "ffmpeg.dll")); err != nil {
+		t.Fatalf("expected file-shaped sourceDir/resources to fail closed, err=%v", err)
+	}
+
+	// 4. Rune -> Rune (no resources/app.asar in installDir) must NOT delete coincidental names like `version`.
+	runeDst := t.TempDir()
+	runeSrc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(runeDst, "HacBox.exe"), []byte("old-rune"), 0o644)
+	_ = os.WriteFile(filepath.Join(runeDst, "version"), []byte("custom-user-file"), 0o644)
+	_ = os.WriteFile(filepath.Join(runeSrc, "HacBox.exe"), []byte("new-rune"), 0o644)
+	cleanupLegacyElectronRuntime(runeSrc, runeDst, &updateLogger{})
+	if b, err := os.ReadFile(filepath.Join(runeDst, "version")); err != nil || string(b) != "custom-user-file" {
+		t.Fatalf("Rune->Rune cleanup unexpectedly mutated version file: %q err=%v", string(b), err)
+	}
+}
+
+func TestLegacyCleanupKeepsAmbiguousNamesAndNewBundleContents(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	for _, dir := range []string{src, dst} {
+		if err := os.Mkdir(filepath.Join(dir, "resources"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "HacBox.exe"), []byte("exe"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(dir, name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("preserve"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(dst, filepath.Join("resources", "app.asar"))
+	put(dst, "version")
+	put(dst, "ffmpeg.dll")
+	put(src, "ffmpeg.dll")
+	put(dst, "chrome_200_percent.pak")
+	cleanupLegacyElectronRuntime(src, dst, nil)
+	if _, err := os.Stat(filepath.Join(dst, "chrome_200_percent.pak")); !os.IsNotExist(err) {
+		t.Fatal("cleanup was not exercised")
+	}
+	for _, rel := range []string{"version", "ffmpeg.dll"} {
+		if data, err := os.ReadFile(filepath.Join(dst, rel)); err != nil || string(data) != "preserve" {
+			t.Fatalf("lost %s: %v", rel, err)
+		}
+	}
+}

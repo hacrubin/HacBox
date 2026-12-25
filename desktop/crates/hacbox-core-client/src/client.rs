@@ -176,6 +176,18 @@ struct InnerState {
 }
 
 impl InnerState {
+    // Detached background cores also use the Service wire protocol.
+    fn ready_service_generation(&self) -> Option<u64> {
+        let tr = self.transport.as_ref()?;
+        (tr.mode == CoreTransportMode::Service
+            && self.background.is_none()
+            && !self.stale_service_skipped
+            && !self.connecting
+            && !self.shutting_down
+            && !self.privilege_changed)
+            .then_some(tr.generation)
+    }
+
     fn new() -> Self {
         Self {
             transport: None,
@@ -234,6 +246,10 @@ impl CoreClient {
 
     pub fn mode(&self) -> CoreTransportMode {
         self.state.lock().unwrap().mode
+    }
+
+    pub fn ready_service_generation(&self) -> Option<u64> {
+        self.state.lock().unwrap().ready_service_generation()
     }
 
     pub fn is_stale_service_skipped(&self) -> bool {
@@ -996,11 +1012,30 @@ impl CoreClient {
         params: Value,
         timeout_ms: u64,
     ) -> CoreResult<T> {
+        self.send_bound_call(method, params, timeout_ms, None)
+    }
+
+    // Check ownership and capture the writer under the same lock. A reconnect
+    // after this point can only retire that writer, never redirect this RPC.
+    fn send_bound_call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        service: Option<u64>,
+    ) -> CoreResult<T> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         let (gen_id, writer) = {
             let mut st = self.state.lock().unwrap();
             let tr = st.transport.as_ref().ok_or(CoreClientError::NotConnected)?;
+            if let Some(required) = service
+                && st.ready_service_generation() != Some(required)
+            {
+                return Err(CoreClientError::Transport(
+                    "Service connection changed during recovery".into(),
+                ));
+            }
             let gen_id = tr.generation;
             let writer = Arc::clone(&tr.writer);
             st.pending.insert(id, PendingEntry { tx });
@@ -1174,6 +1209,28 @@ impl CoreClient {
 
     pub fn get_state(self: &Arc<Self>) -> CoreResult<StateSnapshot> {
         self.call_state_snapshot(rpc_method::STATE_GET, json!({}), None)
+    }
+
+    // No ensure_connected() here: recovery cannot silently switch to Stdio.
+    fn service_snapshot(&self, generation: u64, method: &str) -> CoreResult<StateSnapshot> {
+        let raw: Value = self.send_bound_call(
+            method,
+            json!({}),
+            default_timeout_ms(method),
+            Some(generation),
+        )?;
+        if self.ready_service_generation() != Some(generation) {
+            return Err(CoreClientError::NotConnected);
+        }
+        decode_state_snapshot_envelope(raw)
+    }
+
+    pub fn service_state(&self, generation: u64) -> CoreResult<StateSnapshot> {
+        self.service_snapshot(generation, rpc_method::STATE_GET)
+    }
+
+    pub fn start_on_service(&self, generation: u64) -> CoreResult<StateSnapshot> {
+        self.service_snapshot(generation, rpc_method::CORE_START)
     }
 
     pub fn core_start(self: &Arc<Self>) -> CoreResult<StateSnapshot> {
@@ -1906,6 +1963,64 @@ mod tests {
     }
 
     #[test]
+    fn recovery_never_switches_transport_or_uses_a_background_core() {
+        struct RejectWrites;
+        impl TransportWriter for RejectWrites {
+            fn write_frame(&mut self, _: &[u8]) -> io::Result<()> {
+                panic!("unexpected recovery write")
+            }
+            fn close_write(&mut self) {}
+        }
+        let client = CoreClient::new(CoreClientConfig {
+            data_dir: PathBuf::new(),
+            ruleset_dir: PathBuf::new(),
+            core_binary_path: PathBuf::new(),
+            platform: PlatformKind::current(),
+            auto_reconnect: false,
+        });
+        assert!(matches!(
+            client.start_on_service(7),
+            Err(CoreClientError::NotConnected)
+        ));
+        {
+            let mut st = client.state.lock().unwrap();
+            st.transport = Some(ActiveTransport {
+                generation: 7,
+                mode: CoreTransportMode::Service,
+                writer: Arc::new(Mutex::new(Box::new(RejectWrites))),
+                child: None,
+            });
+            st.background = Some(BackgroundOwner {
+                pid: 1,
+                legacy: false,
+            });
+        }
+        assert!(client.ready_service_generation().is_none());
+        assert!(client.start_on_service(7).is_err());
+        client.state.lock().unwrap().background = None;
+        let generation = client.ready_service_generation().unwrap();
+        client
+            .state
+            .lock()
+            .unwrap()
+            .transport
+            .as_mut()
+            .unwrap()
+            .generation += 1;
+        assert!(client.start_on_service(generation).is_err());
+        assert!(client.service_state(generation).is_err());
+        client.state.lock().unwrap().connecting = true;
+        assert!(client.start_on_service(8).is_err());
+        {
+            let mut st = client.state.lock().unwrap();
+            st.connecting = false;
+            st.transport.as_mut().unwrap().mode = CoreTransportMode::Stdio;
+        }
+        assert!(client.start_on_service(8).is_err());
+        assert!(client.state.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
     fn tcp_service_auth_rpc_events_and_log_stream_resync() {
         let dir = temp_dir("tcp-service");
         let fake_bin = dir.join("hacbox-core.bin");
@@ -1953,6 +2068,9 @@ mod tests {
                         "id": id,
                         "result": [{ "id": 1, "timestampMs": 100, "level": 2, "message": "from-go" }]
                     }),
+                    "state/get" | "core/start" => json!({"jsonrpc":"2.0","id":id,"result":{
+                        "settings":{}, "status":{"state": if method=="core/start" {"RUNNING"} else {"STOPPED"}}
+                    }}),
                     "core/stop" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
                     _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
                 };
@@ -1991,6 +2109,15 @@ mod tests {
         client.record_stderr_for_test("[core] local stderr diagnostic");
         let mode = client.connect().unwrap();
         assert_eq!(mode, CoreTransportMode::Service);
+        let service = client.ready_service_generation().unwrap();
+        assert_eq!(
+            client.service_state(service).unwrap().status.state,
+            crate::models::CoreState::Stopped
+        );
+        assert_eq!(
+            client.start_on_service(service).unwrap().status.state,
+            crate::models::CoreState::Running
+        );
         let pong = client.ping().unwrap();
         assert_eq!(pong["pong"], json!(true));
 

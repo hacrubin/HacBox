@@ -28,12 +28,12 @@ export const DOC_PAGES = [
             headZh: ['平台', '推荐格式', '说明'],
             headEn: ['Platform', 'Package', 'Notes'],
             rowsZh: [
-              ['Windows 10 / 11 (x64)', '<code>HacBox-v*-win32-x64.zip</code>', '解压即用；首次开启透明代理或 TUN 时按需安装后台服务'],
+              ['Windows 10 / 11 (x64)', '<code>HacBox-v*-win-x64.zip</code>', '解压即用；首次开启透明代理或 TUN 时按需安装后台服务'],
               ['Linux (x64)', '<span class="nowrap"><code>.AppImage</code> / <code>.deb</code> / <code>.tar.gz</code></span>', 'AppImage 赋予可执行权限即可直接运行；DEB 自动将 <code>hacbox-cli</code> 加入 PATH'],
               ['Android 8.0+ (arm64-v8a)', '<code>HacBox-v*-arm64-v8a.apk</code>', '支持 VPN (TUN)、分应用代理、快捷磁贴与远程 MCP']
             ],
             rowsEn: [
-              ['Windows 10 / 11 (x64)', '<code>HacBox-v*-win32-x64.zip</code>', 'Portable ZIP; installs elevated core service only when App Bridge or TUN is enabled'],
+              ['Windows 10 / 11 (x64)', '<code>HacBox-v*-win-x64.zip</code>', 'Portable ZIP; installs elevated core service only when App Bridge or TUN is enabled'],
               ['Linux (x64)', '<span class="nowrap"><code>.AppImage</code> / <code>.deb</code> / <code>.tar.gz</code></span>', 'Run AppImage directly after chmod +x; DEB adds <code>hacbox-cli</code> to PATH'],
               ['Android 8.0+ (arm64-v8a)', '<code>HacBox-v*-arm64-v8a.apk</code>', 'Supports VPN (TUN), per-app proxy, Quick Settings tile, and Remote MCP']
             ]

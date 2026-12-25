@@ -31,7 +31,7 @@ export function detectPlatform({ userAgentData, userAgent = '', platform = '', m
 }
 
 export function installerFor(platform) {
-  if (platform === 'windows') return 'win32-x64.zip'
+  if (platform === 'windows') return 'win-x64.zip'
   if (platform === 'linux') return 'linux-x64.AppImage'
   if (platform === 'android') return 'arm64-v8a.apk'
   return null

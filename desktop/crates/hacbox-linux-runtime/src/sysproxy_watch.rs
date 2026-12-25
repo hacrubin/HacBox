@@ -13,8 +13,6 @@ use std::thread::{self, JoinHandle};
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
-use hacbox_platform::{PlatformResult, SystemProxyWatcher};
-
 #[cfg(target_os = "linux")]
 const DEBOUNCE: Duration = Duration::from_millis(250);
 #[cfg(target_os = "linux")]
@@ -418,7 +416,8 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::*;
+    use super::Arc;
+    use hacbox_platform::{PlatformResult, SystemProxyWatcher};
 
     #[derive(Debug, Default)]
     pub struct LinuxSystemProxyWatcher;

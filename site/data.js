@@ -96,6 +96,28 @@ export const WINBRIDGE_RUNNING = [
 
 export const RELEASES = [
   {
+    version: 'v0.3.0',
+    badgeZh: 'Android / Windows',
+    badgeEn: 'Android & Windows',
+    platform: 'all',
+    titleZh: 'Windows 端 Rune 纯 Rust 重构、AI 助手控制与按模块云同步',
+    titleEn: 'Pure-Rust Rune Windows App, AI Assistant Control & Modular Cloud Sync',
+    notesZh: [
+      '<strong>Windows 端基于 Rune 纯 Rust 原生重构</strong>：告别浏览器内核负担，安装包更小、启动更快、后台内存占用大幅降低；支持从旧版应用内直接升级，自动保留原有配置。',
+      '<strong>新增 AI 助手控制（CLI / MCP）</strong>：支持让 Muse、Codex、Claude 等 AI 客户端直接管理代理、切换节点、测速和调整分流规则，手机端也可通过 Tailscale 远程接入；默认关闭，支持只读保护、临时写入授权与一键回滚。',
+      '<strong>云同步支持按模块勾选</strong>：WebDAV 同步可自由选择只上传或恢复订阅、策略组、路由、规则集、外观等任意部分，不再整包覆盖，跨设备使用更安心。',
+      '<strong>策略组与分流体验完善</strong>：优化不同应用走不同出口的配置与管理体验，订阅刷新后自动保留个人覆写规则和节点选择，策略组测速更快、双端操作更一致。',
+      '<strong>Android 端大幅瘦身与流畅度提升</strong>：安装包体积缩小超一半，优化策略组、流量统计、活跃连接和日志审计等页面的打开速度与滑动流畅度。'
+    ],
+    notesEn: [
+      '<strong>Pure-Rust Windows App Built with Rune</strong>: Rewritten natively in Rust on Rune with no browser engine overhead — smaller package, faster startup, and much lower memory usage, with in-place upgrades from v0.2.x that preserve your existing configuration.',
+      '<strong>AI Assistant Control (CLI &amp; MCP)</strong>: Let AI clients such as Muse, Codex, and Claude manage proxies, switch nodes, run speed tests, and adjust routing rules (plus remote access via Tailscale on mobile). Off by default with read-only mode, temporary write leases, and 1-click rollback.',
+      '<strong>Modular WebDAV Cloud Sync</strong>: Selectively upload or restore subscriptions, policy groups, routing, rule sets, or appearance individually instead of overwriting everything at once.',
+      '<strong>Policy Groups &amp; Routing Polish</strong>: Smoother per-app multi-exit setup, preserved custom overrides and node selections across subscription refreshes, faster policy-group latency tests, and unified controls.',
+      '<strong>Smaller, Smoother Android App</strong>: Cut APK size by more than half and improved loading and scrolling smoothness across policy groups, traffic stats, active connections, and audit logs.'
+    ]
+  },
+  {
     version: 'v0.2.9.1',
     badgeZh: '双端紧急修复',
     badgeEn: 'Urgent Hotfix',

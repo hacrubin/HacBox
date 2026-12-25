@@ -454,7 +454,183 @@ func runPrivilegedUpdateStep(plan *WindowsUpdatePlan, logger *updateLogger) erro
 	}
 
 	journal.commit()
+	cleanupLegacyElectronRuntime(plan.SourceDir, plan.InstallDir, logger)
 	return nil
+}
+
+// Legacy Electron 35 regular files removed post-commit ONLY when upgrading
+// from an Electron install (installDir has regular resources/app.asar) to a
+// pure-Rust Rune package (sourceDir strictly lacks resources/app.asar).
+// Directories and symlinks are never removed via this list. Generic names
+// like "version" or "app-update.yml" cannot establish ownership and are kept.
+var legacyElectronRegularFiles = []string{
+	"chrome_100_percent.pak",
+	"chrome_200_percent.pak",
+	"d3dcompiler_47.dll",
+	"ffmpeg.dll",
+	"icudtl.dat",
+	"libEGL.dll",
+	"libGLESv2.dll",
+	"LICENSE.electron.txt",
+	"LICENSES.chromium.html",
+	"resources.pak",
+	"snapshot_blob.bin",
+	"v8_context_snapshot.bin",
+	"vk_swiftshader.dll",
+	"vk_swiftshader_icd.json",
+	"vulkan-1.dll",
+	filepath.Join("resources", "app.asar"),
+}
+
+type legacyElectronDirRule struct {
+	relDir        string
+	allowFilename func(lowerName string) bool
+}
+
+var legacyElectronDirRules = []legacyElectronDirRule{
+	{
+		relDir: "locales",
+		allowFilename: func(lowerName string) bool {
+			// v0.2.8 through v0.2.9.1 ship only these Windows locales.
+			switch lowerName {
+			case "en-us.pak", "en-gb.pak", "zh-cn.pak", "zh-tw.pak":
+				return true
+			}
+			return false
+		},
+	},
+	{
+		relDir: "swiftshader",
+		allowFilename: func(lowerName string) bool {
+			return lowerName == "libegl.dll" || lowerName == "libglesv2.dll"
+		},
+	},
+}
+
+func isStrictNotExistInDir(rootDir, rel string) bool {
+	// Walk parent segments inside rootDir first so a file-vs-dir conflict or access error
+	// on an intermediate component (which Windows reports as ERROR_PATH_NOT_FOUND and maps
+	// to os.ErrNotExist) is never mistaken for a clean missing file.
+	parentRel := filepath.Dir(rel)
+	if parentRel != "." && parentRel != "" {
+		cur := rootDir
+		for _, seg := range strings.Split(filepath.Clean(parentRel), string(os.PathSeparator)) {
+			if seg == "" || seg == "." {
+				continue
+			}
+			cur = filepath.Join(cur, seg)
+			info, err := os.Lstat(cur)
+			if err != nil {
+				if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+					return true
+				}
+				return false
+			}
+			if !info.IsDir() {
+				// Intermediate component is a file/symlink, not a directory: fail closed.
+				return false
+			}
+		}
+	}
+	_, err := os.Lstat(filepath.Join(rootDir, rel))
+	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND)
+}
+
+func cleanupLegacyElectronRuntime(sourceDir, installDir string, logger *updateLogger) {
+	if strings.TrimSpace(sourceDir) == "" || strings.TrimSpace(installDir) == "" {
+		return
+	}
+	// Verify sourceDir is a valid, readable Rune bundle directory before checking absence of app.asar.
+	srcInfo, err := os.Stat(sourceDir)
+	if err != nil || !srcInfo.IsDir() {
+		return
+	}
+	srcExeInfo, err := os.Lstat(filepath.Join(sourceDir, "HacBox.exe"))
+	if err != nil || !srcExeInfo.Mode().IsRegular() {
+		return
+	}
+	// Only run when migrating from Electron -> pure-Rust Rune.
+	if !isStrictNotExistInDir(sourceDir, filepath.Join("resources", "app.asar")) {
+		return
+	}
+	// Lstat of an individual file does not protect its parent directory.
+	res, err := os.Lstat(filepath.Join(installDir, "resources"))
+	if err != nil || !res.IsDir() || res.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	dstAsarInfo, err := os.Lstat(filepath.Join(installDir, "resources", "app.asar"))
+	if err != nil || !dstAsarInfo.Mode().IsRegular() {
+		return
+	}
+	dstExeInfo, err := os.Lstat(filepath.Join(installDir, "HacBox.exe"))
+	if err != nil || !dstExeInfo.Mode().IsRegular() {
+		return
+	}
+	removed := 0
+	for _, rel := range legacyElectronRegularFiles {
+		if !isStrictNotExistInDir(sourceDir, rel) {
+			continue
+		}
+		target := filepath.Join(installDir, rel)
+		st, err := os.Lstat(target)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Remove(target); err != nil {
+			if logger != nil {
+				logger.logf("Legacy Electron cleanup warning for %s: %v", rel, err)
+			}
+			continue
+		}
+		removed++
+	}
+	for _, rule := range legacyElectronDirRules {
+		if !isStrictNotExistInDir(sourceDir, rule.relDir) {
+			continue
+		}
+		dirPath := filepath.Join(installDir, rule.relDir)
+		st, err := os.Lstat(dirPath)
+		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		entries, err := os.ReadDir(dirPath)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() {
+				continue
+			}
+			lower := strings.ToLower(entry.Name())
+			if !rule.allowFilename(lower) {
+				continue
+			}
+			relChild := filepath.Join(rule.relDir, entry.Name())
+			if !isStrictNotExistInDir(sourceDir, relChild) {
+				continue
+			}
+			target := filepath.Join(dirPath, entry.Name())
+			child, err := os.Lstat(target)
+			if err != nil || !child.Mode().IsRegular() {
+				continue
+			}
+			if err := os.Remove(target); err != nil {
+				if logger != nil {
+					logger.logf("Legacy Electron cleanup warning for %s: %v", relChild, err)
+				}
+				continue
+			}
+			removed++
+		}
+		// Non-recursive os.Remove deletes the directory ONLY when it is completely empty,
+		// preserving any user-created files or subdirectories inside.
+		if err := os.Remove(dirPath); err == nil {
+			removed++
+		}
+	}
+	if removed > 0 && logger != nil {
+		logger.logf("Cleaned %d legacy Electron runtime entries after Rune upgrade", removed)
+	}
 }
 
 func waitForPIDExit(pid uint32, timeout time.Duration) {

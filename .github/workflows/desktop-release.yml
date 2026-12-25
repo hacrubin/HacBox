@@ -29,10 +29,6 @@ on:
 permissions:
   contents: write
 
-# macOS release builds are currently retired while macOS is unmaintained.
-# Clean extension seams remain in desktop/crates/hacbox-platform/src/macos/ and
-# core-daemon/*_other.go so macOS jobs can be re-enabled in the future.
-
 jobs:
   plan-desktop:
     name: Resolve Desktop Release Targets
@@ -257,7 +253,8 @@ jobs:
           test -s "${STAGE_DIR}/resources/bin/WinDivert64.sys"
           test -s "${STAGE_DIR}/resources/bin/WinDivert-LICENSE.txt"
 
-          ZIP_OUT="${REPO_WIN}/desktop/dist/HacBox-v${RELEASE_VERSION}-win32-x64.zip"
+          # Keep `-win-x64.zip` suffix for full in-app upgrade compatibility with v0.2.x clients.
+          ZIP_OUT="${REPO_WIN}/desktop/dist/HacBox-v${RELEASE_VERSION}-win-x64.zip"
           rm -f "${ZIP_OUT}"
           powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -Path '${STAGE_DIR}/*' -DestinationPath '${ZIP_OUT}' -CompressionLevel Optimal"
           test -s "${ZIP_OUT}"
@@ -268,7 +265,7 @@ jobs:
         with:
           name: hacbox-desktop-windows
           path: |
-            desktop/dist/HacBox-v*-win32-x64.zip
+            desktop/dist/HacBox-v*-win-x64.zip
           if-no-files-found: error
 
   publish-windows:
@@ -276,6 +273,9 @@ jobs:
     needs: [plan-desktop, build-windows]
     if: needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
+    concurrency:
+      group: desktop-assets-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -288,13 +288,21 @@ jobs:
           name: hacbox-desktop-windows
           path: desktop_assets
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test desktop release asset handling
+        run: node --test scripts/test_release_assets.mjs
+
       - name: Merge metadata & checksums
         id: ver
         env:
+          INPUT_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -304,60 +312,7 @@ jobs:
           SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
-          PREV_META="${RUNNER_TEMP}/prev-desktop-release-meta.json"
-          rm -f "${PREV_META}"
-          curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/octet-stream" \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/desktop-release-meta.json" \
-            -o "${PREV_META}" 2>/dev/null || rm -f "${PREV_META}"
-
-          cd desktop_assets
-          node - "${TAG}" "${VERSION}" "${SING_BOX_VER}" "${SOURCE_COMMIT}" "${PREV_META}" <<'EOF'
-          const fs = require('node:fs');
-          const crypto = require('node:crypto');
-          const [tag, version, singBoxVersion, sourceCommit, prevMetaPath] = process.argv.slice(2);
-          const BLOCKED = ['.sha256', '.sha256sum', '.sha512', '.sig', '.asc', '.minisig', '.zsync', '.blockmap', '.txt', '.json'];
-          function classifyAssetKey(name) {
-            const lower = String(name || '').trim().toLowerCase();
-            if (!lower || BLOCKED.some((s) => lower.endsWith(s))) return '';
-            if (lower.endsWith('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi';
-            if (lower.endsWith('-win-x64.zip') || lower.endsWith('-win32-x64.zip')) return 'win32-x64-zip';
-            if (!lower.includes('arm64') && !lower.includes('aarch64')) {
-              if (/(?:-linux-(?:x64|x86_64|amd64))\.appimage$/.test(lower)) return 'linux-x64-appimage';
-              if (/(?:-linux-(?:x64|x86_64|amd64)|_amd64)\.deb$/.test(lower)) return 'linux-x64-deb';
-              if (/(?:-linux-(?:x64|x86_64|amd64))\.tar\.gz$/.test(lower)) return 'linux-x64-tar.gz';
-            }
-            return '';
-          }
-          const assets = {};
-          if (prevMetaPath && fs.existsSync(prevMetaPath)) {
-            try {
-              const prev = JSON.parse(fs.readFileSync(prevMetaPath, 'utf8'));
-              if (prev && prev.tag === tag && prev.assets && typeof prev.assets === 'object') {
-                Object.assign(assets, prev.assets);
-              }
-            } catch { /* ignore invalid prior metadata */ }
-          }
-          const files = fs.readdirSync('.').sort();
-          for (const name of files) {
-            const key = classifyAssetKey(name);
-            if (!key) continue;
-            const buf = fs.readFileSync(name);
-            const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-            assets[key] = { name, size: buf.length, sha256 };
-            fs.writeFileSync(`${name}.sha256`, `${sha256}  ${name}\n`);
-          }
-          const meta = { tag, version, singBoxVersion, sourceCommit, builtAt: new Date().toISOString(), assets };
-          fs.writeFileSync('desktop-release-meta.json', JSON.stringify(meta, null, 2) + '\n');
-          const sumLines = Object.values(assets)
-            .filter((a) => a && a.sha256 && a.name)
-            .sort((a, b) => a.name.localeCompare(b.name))
-            .map((a) => `${a.sha256}  ${a.name}`);
-          fs.writeFileSync('SHA256SUMS-desktop.txt', sumLines.join('\n') + '\n');
-          console.log(sumLines.join('\n'));
-          console.log(JSON.stringify(meta, null, 2));
-          EOF
+          node scripts/desktop_release_assets.mjs windows "${TAG}" "${SING_BOX_VER}" "${SOURCE_COMMIT}"
 
       - name: Upload Windows assets to Release
         uses: softprops/action-gh-release@v2
@@ -516,6 +471,9 @@ jobs:
     needs: [plan-desktop, build-linux, publish-windows]
     if: ${{ always() && !cancelled() && needs.plan-desktop.outputs.run_linux == 'true' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: desktop-assets-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -528,13 +486,22 @@ jobs:
           name: hacbox-desktop-linux
           path: desktop_assets
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test desktop release asset handling
+        run: node --test scripts/test_release_assets.mjs
+
       - name: Merge metadata & checksums
         id: ver
         env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REQUIRE_WINDOWS: ${{ needs.publish-windows.result == 'success' }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -544,60 +511,11 @@ jobs:
           SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
-          PREV_META="${RUNNER_TEMP}/prev-desktop-release-meta.json"
-          rm -f "${PREV_META}"
-          curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/octet-stream" \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/desktop-release-meta.json" \
-            -o "${PREV_META}" 2>/dev/null || rm -f "${PREV_META}"
-
-          cd desktop_assets
-          node - "${TAG}" "${VERSION}" "${SING_BOX_VER}" "${SOURCE_COMMIT}" "${PREV_META}" <<'EOF'
-          const fs = require('node:fs');
-          const crypto = require('node:crypto');
-          const [tag, version, singBoxVersion, sourceCommit, prevMetaPath] = process.argv.slice(2);
-          const BLOCKED = ['.sha256', '.sha256sum', '.sha512', '.sig', '.asc', '.minisig', '.zsync', '.blockmap', '.txt', '.json'];
-          function classifyAssetKey(name) {
-            const lower = String(name || '').trim().toLowerCase();
-            if (!lower || BLOCKED.some((s) => lower.endsWith(s))) return '';
-            if (lower.endsWith('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi';
-            if (lower.endsWith('-win-x64.zip') || lower.endsWith('-win32-x64.zip')) return 'win32-x64-zip';
-            if (!lower.includes('arm64') && !lower.includes('aarch64')) {
-              if (/(?:-linux-(?:x64|x86_64|amd64))\.appimage$/.test(lower)) return 'linux-x64-appimage';
-              if (/(?:-linux-(?:x64|x86_64|amd64)|_amd64)\.deb$/.test(lower)) return 'linux-x64-deb';
-              if (/(?:-linux-(?:x64|x86_64|amd64))\.tar\.gz$/.test(lower)) return 'linux-x64-tar.gz';
-            }
-            return '';
-          }
-          const assets = {};
-          if (prevMetaPath && fs.existsSync(prevMetaPath)) {
-            try {
-              const prev = JSON.parse(fs.readFileSync(prevMetaPath, 'utf8'));
-              if (prev && prev.tag === tag && prev.assets && typeof prev.assets === 'object') {
-                Object.assign(assets, prev.assets);
-              }
-            } catch { /* ignore invalid prior metadata */ }
-          }
-          const files = fs.readdirSync('.').sort();
-          for (const name of files) {
-            const key = classifyAssetKey(name);
-            if (!key) continue;
-            const buf = fs.readFileSync(name);
-            const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-            assets[key] = { name, size: buf.length, sha256 };
-            fs.writeFileSync(`${name}.sha256`, `${sha256}  ${name}\n`);
-          }
-          const meta = { tag, version, singBoxVersion, sourceCommit, builtAt: new Date().toISOString(), assets };
-          fs.writeFileSync('desktop-release-meta.json', JSON.stringify(meta, null, 2) + '\n');
-          const sumLines = Object.values(assets)
-            .filter((a) => a && a.sha256 && a.name)
-            .sort((a, b) => a.name.localeCompare(b.name))
-            .map((a) => `${a.sha256}  ${a.name}`);
-          fs.writeFileSync('SHA256SUMS-desktop.txt', sumLines.join('\n') + '\n');
-          console.log(sumLines.join('\n'));
-          console.log(JSON.stringify(meta, null, 2));
-          EOF
+          # A later Linux-only dispatch must retain the Windows ZIP from this tag.
+          if [[ -f "release-notes/${TAG}.platforms" ]] && grep -Eiq '(^|[^a-z])(win|windows|win32|desktop|all)([^a-z]|$)' "release-notes/${TAG}.platforms"; then
+            export REQUIRE_WINDOWS=true
+          fi
+          node scripts/desktop_release_assets.mjs linux "${TAG}" "${SING_BOX_VER}" "${SOURCE_COMMIT}"
 
       - name: Upload Linux assets to Release
         uses: softprops/action-gh-release@v2

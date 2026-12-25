@@ -1,55 +1,78 @@
 <div align="center">
   <h1>HacBox</h1>
-  <p><strong>现代化跨平台代理客户端 · 支持 Android、Windows 与 macOS</strong></p>
+  <p><strong>现代化跨平台代理客户端 · 纯 Rust 原生桌面端（Windows / Linux）与 Android 原生端</strong></p>
   <p>
     <a href="https://hacrubin.github.io/HacBox/"><img alt="Website" src="https://img.shields.io/badge/Website-HacBox-007AFF?style=flat-square" /></a>
+    <a href="https://hacrubin.github.io/HacBox/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-使用文档-34C759?style=flat-square" /></a>
     <a href="https://github.com/hacrubin/HacBox/releases"><img alt="Release" src="https://img.shields.io/github/v/release/hacrubin/HacBox?style=flat-square&color=007AFF" /></a>
-    <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20macOS-34C759?style=flat-square" />
+    <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20Linux-34C759?style=flat-square" />
     <img alt="Core" src="https://img.shields.io/badge/Core-sing--box-5856D6?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square" /></a>
   </p>
   <p>
-    <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/">项目主页</a>
+    <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/">项目主页</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/docs/">使用文档</a>
   </p>
 </div>
 
 <p align="center">
-  <img src="docs/preview.png" alt="HacBox 桌面端与移动端界面预览" width="900" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/shots/landmark-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="site/shots/landmark-light.webp" />
+    <img src="site/shots/landmark-light.webp" alt="HacBox 桌面端地标全景界面预览" width="74%" />
+  </picture>
+  &nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/shots/android-landmark-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="site/shots/android-landmark-light.webp" />
+    <img src="site/shots/android-landmark-light.webp" alt="HacBox Android 端地标全景界面预览" width="22%" />
+  </picture>
 </p>
 
-**HacBox** 是一款基于 **sing-box** 内核打造的现代跨平台代理客户端，致力于在 **Android**、**Windows** 与 **macOS** 上提供简洁、统一、顺滑、低占用的使用体验。
+**HacBox** 是一款基于 **sing-box** 内核打造的现代跨平台代理客户端：桌面端采用纯 Rust 原生架构（基于 `Rune` 渲染，无 Electron / WebView 额外开销），移动端采用 Jetpack Compose 原生构建，在 **Android**、**Windows** 与 **Linux** 上提供简洁、统一、顺滑、低占用的使用体验。
 
 ---
 
 ## 核心特性
 
-### 现代统一的跨平台界面
-- **多套主页样式（默认「地标全景」）**：双端提供 **地标全景**（按当前出口地区呈现对应城市天际线）、**经典卡片**、**沉浸聚光** 与 **极简列表** 四套主页风格，可在仪表盘右上角一键切换。
-- **极简卡片与流畅动效**：统一的无边框圆角卡片设计、自适应桌面端布局、移动端悬浮毛玻璃底栏与轻量托盘菜单。
-- **主题与个性化**：内置浅色、深色、OLED 纯黑三种主题，提供 8 套精选强调色，Android 端支持系统动态取色。
-- **多语言支持**：内置简体中文、繁體中文、English，默认跟随系统语言自动切换。
+### 现代统一的跨平台原生界面
+- **纯 Rust 原生桌面端**：告别浏览器内核体积与内存负担，冷启动迅速、常驻内存更低，支持 GPU 原生渲染与软件兜底自动切换。
+- **四套主页样式（默认「地标全景」）**：全平台提供 **地标全景**（按当前出口地区呈现对应城市天际线）、**经典卡片**、**沉浸聚光** 与 **极简列表** 四套主页风格，可在仪表盘右上角一键切换。
+- **主题与多语言**：内置浅色、深色、OLED 纯黑三种主题，提供 8 套精选强调色（Android 支持动态取色）；内置简体中文、繁體中文、English，默认跟随系统自动切换。
 
 ### 丰富的协议、订阅与 DNS 容灾
 - **全面协议支持**：支持 `VLESS`、`VLESS Encryption`、`VMess`、`Shadowsocks`、`ShadowsocksR`、`Trojan`、`Hysteria`、`Hysteria2`、`Hysteria2 Realm`、`TUIC`、`NaiveProxy`、`MASQUE`、`Mieru`、`TrustTunnel`、`Juicity`、`WireGuard`、`AmneziaWG`、`OpenVPN`、`OpenConnect`、`AnyTLS`、`ShadowTLS`、`SSH`、`Snell`、`SOCKS4/4a/5`、`HTTP`、自定义配置以及可视化 **链式代理**；支持 `XHTTP (SplitHTTP)`（含独立下行与 `xmux`）、`WebSocket Early Data`、`gRPC`、`HTTPUpgrade`、`REALITY`、`uTLS`、`ECH` 与多路复用。
-- **Shadowsocks 插件** 支持 `obfs`、`v2ray-plugin`、`shadow-tls`（v1–v3）、`gost-plugin`（WebSocket、TLS、SMux）和 `restls`。
-- **多 DoH 服务器容灾**：三端均支持为节点保留多个 DoH 服务器，主服务器异常或响应偏慢时自动切换备用，且不降级为明文 DNS。
+- **Shadowsocks 插件**：支持 `obfs`、`v2ray-plugin`、`shadow-tls`（v1–v3）、`gost-plugin`（WebSocket、TLS、SMux）和 `restls`。
+- **多 DoH 服务器容灾**：全端支持为节点保留多个 DoH 服务器，主服务器异常或响应偏慢时自动切换备用，不降级为明文 DNS。
 - **多格式订阅与扫码导入**：支持单条/批量分享链接、扫码导入（相机、相册、拖拽图片或粘贴截图）、Base64 订阅、Clash / Mihomo YAML、sing-box JSON、TrustTunnel 官方二维码/订阅及 OpenVPN `.ovpn` 配置；提供「仅导入节点」与「完整配置导入」双模式，支持流量/到期展示与定时自动更新。
 - **全局配置覆写**：支持自定义注入节点、前后置分流规则、静态 Hosts 与 DNS 覆写，订阅更新后自动保留个人配置。
 
 ### 策略组、透明代理与分应用路由
-- **节点模式与策略组模式**：支持单出口「节点模式」与多出口「策略组模式」（手动选择 / 自动优选 / 故障转移）自由切换，详情见下方说明。
+- **节点模式与策略组模式**：支持单出口「节点模式」与多出口「策略组模式」（手动选择 / 自动优选 / 故障转移）自由切换，支持订阅级私有策略组隔离与全局组联动。
 - **多方案路由与规则集管理**：支持创建与切换多套路由方案并按订阅独立绑定；支持管理内置与自定义规则集（添加、更新、删除），以及按域名、IP、端口与应用/进程自定义分流规则。
 - **多平台流量接管**：
-  - **Windows**：支持系统代理、无需虚拟网卡的 **按应用透明代理**（内置常用应用包、进程/路径多方式选择与常用开发工具一键代理同步，休眠唤醒与切网自动恢复），以及支持分应用过滤的 **TUN 模式**。
+  - **Windows**：支持系统代理、无需虚拟网卡的 **按应用透明代理（WinDivert）**（内置常用应用包、进程/路径多方式选择与开发工具一键代理同步，休眠唤醒与切网自动恢复），以及支持分应用过滤的 **TUN 模式**。
+  - **Linux**：支持系统代理、**按应用透明代理** 与 **TUN 模式**。
   - **Android**：支持 **VPN (TUN)**（Wi-Fi 与移动网络无感切换、自适应 IPv6）、**分应用代理**（绕过 / 仅代理双模式独立持久化）、本地混合代理、主屏快捷开关与系统快捷设置磁贴。
-  - **macOS**：支持系统代理与按应用过滤的 **TUN 模式**。
 
-### 流量统计、轻量模式、外部控制与云同步
-- **分时段流量统计**：支持按今日 / 7 天 / 30 天查看代理与直连流量趋势，提供按应用、域名、节点的流量排行，以及代理/直连口径切换与隐藏小流量过滤。
-- **桌面端轻量模式**：支持在主窗口隐藏后自动进入「保留托盘」或「仅保留内核」模式，大幅降低后台常驻占用，重新打开软件时无缝恢复使用。
-- **外部控制与内置仪表板**：默认关闭，按需在「设置 → 外部控制」中开启 Clash API（支持自定义监听地址、端口、密钥与外部面板网址）或 sing-box API，并可在「工具」页直接使用内置的 **sing-box 仪表板**。
-- **实时遥测、并发测速与更新提醒**：实时查看出口 IP 与质量评级、上下行速率波形、活跃连接与日志；支持单节点、分组与策略组高速并发测速，测速期间不中断当前连接；支持启动时静默检查更新提醒（默认开启，可在设置中关闭）。
-- **WebDAV 跨平台云同步**：支持坚果云、Nextcloud、Alist 等标准 WebDAV 服务，在 Android、Windows 与 macOS 间一键同步订阅、节点、路由方案、规则与设置，可选 **AES-256 端到端加密**。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/shots/policy-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="site/shots/policy-light.webp" />
+    <img src="site/shots/policy-light.webp" alt="HacBox 桌面端策略组管理预览" width="74%" />
+  </picture>
+  &nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/shots/android-policy-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="site/shots/android-policy-light.webp" />
+    <img src="site/shots/android-policy-light.webp" alt="HacBox Android 端策略组管理预览" width="22%" />
+  </picture>
+</p>
+
+### 内嵌 Tailscale、AI Agent 原生接入（CLI / MCP）与模块化云同步
+- **内嵌 Tailscale 组网**：在代理内核中直接集成 Tailscale，支持一键查看在线设备、切换 Exit Node、MagicDNS 解析与节点延迟探测，无需额外常驻客户端。
+- **AI Agent 原生接入（CLI 与 MCP）**：桌面端提供独立命令行工具 `hacbox-cli` 与本地 stdio MCP；桌面端与 Android 均支持基于本机或 Tailscale Tailnet / Funnel HTTPS 的远程 MCP 服务（默认关闭，支持只读模式、临时写入授权租约、操作审计与快照一键回滚），详见 [Agent 接入指南](docs/agent-setup.md) 与 [MCP 动作矩阵](docs/mcp-actions.md)。
+- **模块化 WebDAV 云同步**：支持坚果云、Nextcloud、Alist 等标准 WebDAV 服务，按 7 个独立模块（订阅、策略组、路由、规则集、代理网络、分应用、外观）选择性上传与恢复，可选 **AES-256 端到端加密**。
+- **流量统计、轻量模式与外部控制**：支持今日 / 7 天 / 30 天代理与直连流量趋势及应用/域名/节点排行；桌面端支持窗口隐藏后自动进入「保留托盘」或「仅保留内核」轻量模式；按需开启 Clash API / sing-box API 与内置 **sing-box 仪表板**。
 
 ---
 
@@ -68,37 +91,31 @@ HacBox 提供两种代理模式，可在设置中随时切换：
 
 1. **开启策略组模式**
    - **Android**：进入「设置 → 入站设置 → 代理模式」，选择 **策略组模式**。
-   - **Windows / macOS**：进入「设置 → 系统集成 → 代理模式」，切换为 **策略组**。
+   - **Windows / Linux**：进入「设置 → 系统集成 → 代理模式」，切换为 **策略组**。
 2. **新建专用出口策略组**
    - 进入「代理」（桌面端「代理节点」）页，点击 **新建策略组**（例如创建 `日本出口`、`美国出口`），勾选所需节点或填写地区筛选条件，选择手动选择 / 自动优选 / 故障转移模式并选定出口节点。
 3. **为应用添加分流规则**
    - 确认首页出站模式为 **规则**，进入「工具 → 路由」点击新建规则：
-     - 在 **选择应用** 中勾选目标应用（Android 按已安装应用选择；Windows / macOS 可按已安装应用、运行中进程或进程路径正则匹配）；
+     - 在 **选择应用** 中勾选目标应用（Android 按已安装应用选择；Windows / Linux 可按已安装应用、运行中进程或进程路径正则匹配）；
      - 将 **出站动作 / 目标出站** 设为刚创建的策略组（如 `日本出口`）；
      - 保持该条规则位于更宽泛的通用规则上方（规则按自上而下顺序匹配）；也可直接在「编辑策略组 → 关联路由规则」中快速批量勾选。
 4. **确认流量接管方式**
    - **Android**：保持默认的 **VPN (TUN)** 模式，且不要在「分应用代理」中绕过该应用。
-   - **Windows**：开启 **透明代理**（勾选对应应用/进程）或开启 **TUN 模式**。
-   - **macOS**：开启 **TUN 模式**（或让目标应用经系统代理接入）。
+   - **Windows / Linux**：开启 **透明代理**（勾选对应应用/进程）或开启 **TUN 模式**。
 
-> **提示**：切回首页仪表盘后，点击顶部策略组名称即可在多个策略组间快速切换查看各自的出口 IP 与城市地标；不同订阅还支持在编辑订阅时绑定各自独立的「路由方案」。
+> **提示**：切回首页仪表盘后，点击顶部策略组名称即可在多个策略组间快速切换查看各自的出口 IP 与城市地标；不同订阅还支持在编辑订阅时绑定各自独立的「路由方案」。完整图文教程请参阅 [HacBox 使用文档](https://hacrubin.github.io/HacBox/docs/)。
 
 ---
 
 ## 下载安装
 
-请前往 [GitHub Releases](https://github.com/hacrubin/HacBox/releases) 页面下载对应平台的安装包，或访问 [HacBox 项目主页](https://hacrubin.github.io/HacBox/) 浏览功能预览与历史更新日志：
+请前往 [GitHub Releases](https://github.com/hacrubin/HacBox/releases) 页面下载对应平台的安装包，或访问 [HacBox 项目主页](https://hacrubin.github.io/HacBox/) 浏览功能预览、使用文档与更新日志：
 
 | 平台 | 安装包 | 说明 |
 | :--- | :--- | :--- |
 | **Android** | `HacBox-v*-arm64-v8a.apk` | 支持 Android 8.0 及以上系统 |
-| **Windows** | `HacBox-v*-win-x64.msi` / `.zip` | 支持 Windows 10 / 11 (x64) |
-| **macOS** | `HacBox-v*-macos-arm64.dmg` / `x64.dmg` | 支持 Apple Silicon 与 Intel 芯片 |
-
-> **macOS 提示**：由于桌面版未购买商业开发者证书签名，首次打开若提示应用已损坏或无法验证开发者，请将 **HacBox** 拖入「应用程序」后在终端执行：
-> ```bash
-> sudo xattr -rd com.apple.quarantine /Applications/HacBox.app
-> ```
+| **Windows** | `HacBox-v*-win-x64.zip` | 支持 Windows 10 / 11 (x64)，解压即用，支持应用内原地更新 |
+| **Linux** | `HacBox-v*-linux-x64.AppImage` / `.deb` / `.tar.gz` | 支持主流 Linux x64 发行版 |
 
 ---
 
@@ -108,6 +125,8 @@ HacBox 的构建离不开以下优秀的开源项目与设计参考：
 
 - [SagerNet/sing-box](https://github.com/SagerNet/sing-box) — 现代化通用代理内核
 - [SagerNet/sing-box-dashboard](https://github.com/SagerNet/sing-box-dashboard) — 内置 sing-box 仪表板
+- [anomalyco/rune](https://github.com/anomalyco/rune) — 纯 Rust 原生桌面端渲染引擎
+- [tailscale/tailscale](https://github.com/tailscale/tailscale) — 内嵌 Tailscale 组网能力
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core) — XHTTP (SplitHTTP) 与 VLESS Encryption 协议支持
 - [enfein/mieru](https://github.com/enfein/mieru) & [MetaCubeX/amneziawg-go](https://github.com/MetaCubeX/amneziawg-go) — Mieru 与 AmneziaWG 协议支持
 - [basil00/WinDivert](https://github.com/basil00/WinDivert) — Windows 按应用透明代理支持

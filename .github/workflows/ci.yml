@@ -119,7 +119,7 @@ jobs:
 
       - name: Verify 16 KB APK zipalign
         run: |
-          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk | grep -E "\.so|Verification"
+          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
@@ -156,7 +156,7 @@ jobs:
           (cd core-shared && go test -v -tags "${TAGS}" ./...)
           (cd core-daemon && go test -v -tags "${TAGS}" ./...)
 
-      - name: Build core-daemon (linux/amd64, windows/amd64) & verify darwin/arm64 seam
+      - name: Build core-daemon (linux/amd64, windows/amd64)
         shell: bash
         run: |
           TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
@@ -173,14 +173,9 @@ jobs:
             HACBOX_TARGET_OS=windows HACBOX_TARGET_ARCH=amd64 CGO_ENABLED=0 \
               go run ../scripts/with_clash_names.go go build -trimpath -ldflags "${LDFLAGS}" -tags "${TAGS}" \
               -o "${OUT_DIR}/hacbox-core-windows-amd64.exe" ./cmd/hacbox-core
-            # Verify future macOS extension seam compiles cleanly via *_other.go fallbacks.
-            GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet -tags "${TAGS}" ./...
-            GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "${LDFLAGS}" -tags "${TAGS}" \
-              -o "${OUT_DIR}/hacbox-core-darwin-arm64-seam" ./cmd/hacbox-core
           )
           test -s "${OUT_DIR}/hacbox-core-linux-amd64"
           test -s "${OUT_DIR}/hacbox-core-windows-amd64.exe"
-          test -s "${OUT_DIR}/hacbox-core-darwin-arm64-seam"
           if command -v file >/dev/null 2>&1; then
             file "${OUT_DIR}/hacbox-core-linux-amd64" | grep -Eq 'ELF 64-bit.*x86-64'
             file "${OUT_DIR}/hacbox-core-windows-amd64.exe" | grep -Eq 'PE32\+.*x86-64'

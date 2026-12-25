@@ -745,7 +745,8 @@ pub struct RuntimeController {
     shutdown_started: AtomicBool,
     detached_for_core_mode: AtomicBool,
     startup_autoconnect_done: AtomicBool,
-    last_synced_start_minimized: Mutex<Option<bool>>,
+    autostart_sync: Mutex<AutostartSync>,
+    service_recovery: Mutex<ServiceRecovery>,
     last_applied_color_scheme: Mutex<Option<rune::ColorScheme>>,
     suppress_stopped_status_events: Arc<AtomicUsize>,
     apps_seq: AtomicU64,
@@ -788,6 +789,130 @@ impl PendingStatsBuffer {
         let ticks = self.ticks.drain(..).collect();
         Some((latest, ticks))
     }
+}
+
+#[derive(Default)]
+struct AutostartSync {
+    synced: Option<bool>,
+    retry: Option<(bool, Instant, u8)>,
+}
+
+impl AutostartSync {
+    // A successful registry write followed by a failed legacy delete still
+    // needs a retry. Re-read ownership on every attempt, including retries.
+    fn sync(
+        &mut self,
+        host: &dyn AutostartHost,
+        silent: bool,
+        now: Instant,
+    ) -> Result<Option<bool>, (hacbox_platform::PlatformError, Option<Duration>)> {
+        if self.synced == Some(silent) {
+            return Ok(None);
+        }
+        let failures = match self.retry {
+            Some((want, when, _)) if want == silent && now < when => return Ok(None),
+            Some((want, _, count)) if want == silent => count,
+            _ => 0,
+        };
+        let result = host.is_enabled().and_then(|enabled| {
+            if enabled {
+                host.set_enabled_with_silent(true, silent)
+            } else {
+                Ok(false)
+            }
+        });
+        match result {
+            Ok(actual) => {
+                self.synced = Some(silent);
+                self.retry = None;
+                Ok(Some(actual))
+            }
+            Err(e) => {
+                self.synced = None;
+                let delay = Duration::from_secs(match failures {
+                    0 => 2,
+                    1 => 8,
+                    _ => 60,
+                });
+                self.retry = Some((silent, now + delay, failures.saturating_add(1)));
+                Err((e, (failures < 2).then_some(delay)))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ServiceRecovery {
+    // Captured before privilege/install. A failed reconnect resets the client's
+    // stale flag, but must not erase this decision on the next attempt.
+    resume: Option<bool>,
+    busy: bool,
+}
+
+impl ServiceRecovery {
+    fn begin(&mut self, initial: Option<bool>) -> bool {
+        if self.busy {
+            return false;
+        }
+        if self.resume.is_none() {
+            self.resume = initial;
+        }
+        self.busy = true;
+        true
+    }
+
+    fn finish(&mut self, success: bool) {
+        self.busy = false;
+        if success {
+            self.resume = None;
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.resume = None;
+    }
+
+    fn restore(
+        generation: u64,
+        resume: bool,
+        shutdown: &AtomicBool,
+        state: impl FnOnce(u64) -> Result<StateSnapshot, String>,
+        start: impl FnOnce(u64) -> Result<StateSnapshot, String>,
+    ) -> Result<StateSnapshot, String> {
+        let snap = state(generation)?;
+        // A service transport alone is not proof that the Windows service is
+        // running with the permissions required by TUN / WinBridge.
+        if !snap.privilege.service_running || !snap.privilege.tun_ready {
+            return Err("Windows service is not ready".into());
+        }
+        if !resume
+            || !should_startup_autoconnect(false, &snap, false)
+            || shutdown.load(Ordering::Acquire)
+        {
+            return Ok(snap);
+        }
+        start(generation)
+    }
+}
+
+fn snapshot_can_start_core(snap: &StateSnapshot) -> bool {
+    snap.settings
+        .outbound_mode
+        .trim()
+        .eq_ignore_ascii_case("DIRECT")
+        || !snap.profiles.is_empty()
+}
+
+pub(crate) fn should_startup_autoconnect(
+    isolated_run: bool,
+    snap: &StateSnapshot,
+    stale_service_skipped: bool,
+) -> bool {
+    !isolated_run
+        && snap.settings.auto_connect
+        && snap.status.state == CoreState::Stopped
+        && snapshot_can_start_core(snap)
+        && !stale_service_skipped
 }
 
 impl RuntimeController {
@@ -955,7 +1080,8 @@ impl RuntimeController {
             },
             detached_for_core_mode: AtomicBool::new(false),
             startup_autoconnect_done: AtomicBool::new(false),
-            last_synced_start_minimized: Mutex::new(None),
+            autostart_sync: Mutex::default(),
+            service_recovery: Mutex::default(),
             last_applied_color_scheme: Mutex::new(None),
             suppress_stopped_status_events: Arc::new(AtomicUsize::new(0)),
             apps_seq: AtomicU64::new(0),
@@ -1062,19 +1188,35 @@ impl RuntimeController {
     fn initial_bootstrap(self: &Arc<Self>) {
         match self.core.connect() {
             Ok(mode) => {
+                let stale_service_skipped = self.core.is_stale_service_skipped();
                 self.app_handle.update(move |st, _| {
                     st.core_connected = true;
                     st.core_mode = mode;
                     st.core_error = None;
                 });
+                if let Ok(priv_status) = self.core.privilege_status() {
+                    self.app_handle
+                        .update(move |st, _| st.privilege = priv_status);
+                }
                 match self.core.get_state() {
                     Ok(snap) => {
-                        let should_auto_connect = !self.isolated_run
-                            && snap.settings.auto_connect
-                            && snap.status.state == CoreState::Stopped
-                            && !self.startup_autoconnect_done.swap(true, Ordering::AcqRel);
+                        let prompt_winbridge = snap.settings.win_bridge_enabled;
+                        let should_auto_connect =
+                            should_startup_autoconnect(
+                                self.isolated_run,
+                                &snap,
+                                stale_service_skipped,
+                            ) && !self.startup_autoconnect_done.swap(true, Ordering::AcqRel);
                         if self.publish_if_current(snap, false) && should_auto_connect {
                             let _ = self.bus.send(AppCommand::Connect);
+                        }
+                        if !self.isolated_run
+                            && stale_service_skipped
+                            && PlatformKind::current() == PlatformKind::Windows
+                        {
+                            self.app_handle.update(move |st, _| {
+                                st.queue_stale_service_prompt(prompt_winbridge);
+                            });
                         }
                         if let Ok(logs) = self.core.logs_recent() {
                             self.live_stats.set_log_count(logs.len());
@@ -1083,8 +1225,14 @@ impl RuntimeController {
                     Err(err) => {
                         let msg = format!("state/get failed: {err}");
                         eprintln!("[hacbox-desktop] {msg}");
+                        let prompt = stale_service_skipped
+                            && !self.isolated_run
+                            && PlatformKind::current() == PlatformKind::Windows;
                         self.app_handle.update(move |st, _| {
                             st.core_error = Some(msg);
+                            if prompt {
+                                st.queue_stale_service_prompt(st.settings.win_bridge_enabled);
+                            }
                         });
                     }
                 }
@@ -1103,6 +1251,43 @@ impl RuntimeController {
             self.app_handle.update(move |st, _| {
                 st.tools.linux_priv_env = Some(env);
             });
+        }
+    }
+
+    fn sync_autostart(self: &Arc<Self>) {
+        if self.isolated_run || self.shutdown_started.load(Ordering::Acquire) {
+            return;
+        }
+        let result = {
+            let mut sync = self.autostart_sync.lock().unwrap();
+            let silent = self
+                .latest_snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.settings.start_minimized);
+            sync.sync(self.autostart.as_ref(), silent, Instant::now())
+        };
+        match result {
+            Ok(Some(enabled)) => {
+                self.app_handle
+                    .update(move |st, _| st.autostart_enabled = enabled);
+            }
+            Ok(None) => {}
+            Err((err, retry)) => {
+                if retry == Some(Duration::from_secs(2)) {
+                    self.toast_autostart_error(err);
+                }
+                if let Some(delay) = retry {
+                    let controller = Arc::downgrade(self);
+                    thread::spawn(move || {
+                        thread::sleep(delay);
+                        if let Some(ctrl) = controller.upgrade() {
+                            ctrl.sync_autostart();
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -1152,19 +1337,7 @@ impl RuntimeController {
             }
         }
 
-        // Keep OS login autostart `--silent` flag synchronized with `settings.start_minimized`.
-        if !self.isolated_run {
-            let want_silent = snap.settings.start_minimized;
-            let changed = {
-                let mut prev = self.last_synced_start_minimized.lock().unwrap();
-                let diff = *prev != Some(want_silent);
-                *prev = Some(want_silent);
-                diff
-            };
-            if changed && self.autostart.is_enabled().unwrap_or(false) {
-                let _ = self.autostart.set_enabled_with_silent(true, want_silent);
-            }
-        }
+        self.sync_autostart();
 
         let now_ms = self.started_at.elapsed().as_millis() as u64;
         let lw_action = self
@@ -1327,12 +1500,24 @@ impl RuntimeController {
             }
             CoreEvent::CoreReconnected { mode } => {
                 let this = Arc::clone(self);
+                let stale_service_skipped = self.core.is_stale_service_skipped()
+                    && self.service_recovery.lock().unwrap().resume.is_none();
+                let isolated_run = self.isolated_run;
                 self.publication.reconnect(|| {
                     self.app_handle.update(move |st, _| {
                         st.snapshot_guard.reset();
                         st.core_connected = true;
                         st.core_mode = mode;
                         st.core_error = None;
+                        if mode == CoreTransportMode::Service {
+                            st.pending_stale_service_prompt = None;
+                        } else if !isolated_run
+                            && stale_service_skipped
+                            && PlatformKind::current() == PlatformKind::Windows
+                        {
+                            let for_winbridge = st.settings.win_bridge_enabled;
+                            st.queue_stale_service_prompt(for_winbridge);
+                        }
                         if st.page == NavPage::Settings {
                             if st.settings.agent_control.enabled {
                                 st.dispatch(AppCommand::RefreshAgentStatus);
@@ -1451,6 +1636,16 @@ impl RuntimeController {
         });
     }
 
+    fn toast_autostart_error(&self, err: hacbox_platform::PlatformError) {
+        if matches!(err, hacbox_platform::PlatformError::LoginItemConflict) {
+            self.app_handle.update(|st, _| {
+                st.push_toast(ToastTone::Error, st.strings().autostart_login_item_conflict);
+            });
+        } else {
+            self.toast(ToastTone::Error, err.to_string());
+        }
+    }
+
     fn authorize_bridge(self: &Arc<Self>, enable_after: bool) -> Result<(), String> {
         self.core
             .install_linux_service()
@@ -1475,8 +1670,125 @@ impl RuntimeController {
         Ok(())
     }
 
+    fn begin_service_install(self: &Arc<Self>, retry: bool) {
+        let stale = self.core.is_stale_service_skipped()
+            && !self.isolated_run
+            && PlatformKind::current() == PlatformKind::Windows;
+        let initial = stale.then(|| {
+            self.latest_snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                // If bootstrap state/get failed, defer the decision to the
+                // authenticated service's settings instead of losing it.
+                .is_none_or(|snap| should_startup_autoconnect(false, snap, false))
+        });
+        let (recover, reconnect_only) = {
+            let mut state = self.service_recovery.lock().unwrap();
+            let pending = state.resume.is_some();
+            if retry && !pending || !state.begin(initial) {
+                return;
+            }
+            (state.resume.is_some(), pending)
+        };
+        let this = Arc::clone(self);
+        thread::spawn(move || {
+            if !reconnect_only {
+                match this.core.privilege_install() {
+                    Ok(status) => this.app_handle.update(move |st, _| st.privilege = status),
+                    Err(err) => {
+                        this.service_recovery.lock().unwrap().finish(true);
+                        this.toast(ToastTone::Error, err.to_string());
+                        return;
+                    }
+                };
+            }
+            let result = this.core.reconnect();
+            if let Err(err) = &result {
+                let message = err.to_string();
+                this.app_handle.update(move |st, _| {
+                    st.core_connected = false;
+                    st.core_error = Some(message);
+                });
+            }
+            if recover {
+                let ready = result.map_err(|e| e.to_string()).and_then(|_| {
+                    this.core
+                        .ready_service_generation()
+                        .ok_or_else(|| "Service endpoint unavailable".to_string())
+                });
+                this.bus.send(AppCommand::ServiceRecoveryReady(ready));
+                return;
+            }
+            this.service_recovery.lock().unwrap().finish(true);
+            match result {
+                Ok(_) => match this.core.get_state() {
+                    Ok(snap) => this.publish_snapshot(snap),
+                    Err(e) => this.toast(ToastTone::Error, e.to_string()),
+                },
+                Err(e) => this.toast(ToastTone::Error, e.to_string()),
+            }
+        });
+    }
+
+    fn finish_service_recovery(self: &Arc<Self>, ready: Result<u64, String>) {
+        let pending = self.service_recovery.lock().unwrap().resume;
+        let Some(resume) = pending else {
+            self.service_recovery.lock().unwrap().finish(true);
+            return;
+        };
+        // Run on the command worker so earlier user disconnects take precedence.
+        // State and start both require this exact authenticated service writer.
+        let result = ready.and_then(|generation| {
+            ServiceRecovery::restore(
+                generation,
+                resume && !self.isolated_run,
+                &self.shutdown_started,
+                |id| self.core.service_state(id).map_err(|e| e.to_string()),
+                |id| self.core.start_on_service(id).map_err(|e| e.to_string()),
+            )
+        });
+        self.service_recovery.lock().unwrap().finish(result.is_ok());
+        match result {
+            Ok(snap) => {
+                self.startup_autoconnect_done.store(true, Ordering::Release);
+                self.publish_snapshot(snap);
+                self.app_handle.update(|st, _| {
+                    st.pending_stale_service_prompt = None;
+                    st.clear_service_retry();
+                });
+            }
+            Err(err) => {
+                eprintln!("[hacbox-desktop] service recovery failed: {err}");
+                self.app_handle.update(|st, _| st.queue_service_retry());
+            }
+        }
+    }
+
     fn handle_command(self: &Arc<Self>, cmd: AppCommand) {
+        if matches!(cmd, AppCommand::UninstallService)
+            && !self.service_recovery.lock().unwrap().begin(None)
+        {
+            return;
+        }
+        if matches!(
+            cmd,
+            AppCommand::Connect
+                | AppCommand::Disconnect
+                | AppCommand::ToggleConnect
+                | AppCommand::CancelServiceRecovery
+                | AppCommand::UninstallService
+        ) {
+            self.service_recovery.lock().unwrap().cancel();
+            self.app_handle.update(|st, _| st.clear_service_retry());
+        }
         match cmd {
+            AppCommand::CancelServiceRecovery => {}
+            AppCommand::ServiceRecoveryReady(result) => self.finish_service_recovery(result),
+            AppCommand::RetryServiceRecovery => self.begin_service_install(true),
+            AppCommand::ReconnectCore if self.service_recovery.lock().unwrap().resume.is_some() => {
+                self.begin_service_install(true);
+            }
             AppCommand::ReconnectCore => {
                 if let Err(err) = self.core.reconnect() {
                     self.toast(ToastTone::Error, err.to_string());
@@ -3121,32 +3433,20 @@ impl RuntimeController {
                     }
                 });
             }
-            AppCommand::InstallService => {
-                let this = Arc::clone(self);
-                thread::spawn(move || match this.core.privilege_install() {
-                    Ok(priv_status) => {
-                        this.app_handle
-                            .update(move |st, _| st.privilege = priv_status);
-                        let _ = this.core.reconnect();
-                        if let Ok(snap) = this.core.get_state() {
-                            this.publish_snapshot(snap);
-                        }
-                    }
-                    Err(e) => this.toast(ToastTone::Error, e.to_string()),
-                });
-            }
+            AppCommand::InstallService => self.begin_service_install(false),
             AppCommand::UninstallService => {
                 let this = Arc::clone(self);
-                thread::spawn(move || match this.core.privilege_uninstall() {
-                    Ok(priv_status) => {
-                        this.app_handle
-                            .update(move |st, _| st.privilege = priv_status);
-                        let _ = this.core.reconnect();
-                        if let Ok(snap) = this.core.get_state() {
-                            this.publish_snapshot(snap);
-                        }
+                thread::spawn(move || {
+                    let result = this.core.privilege_uninstall().and_then(|status| {
+                        this.app_handle.update(move |st, _| st.privilege = status);
+                        this.core.reconnect()?;
+                        this.core.get_state()
+                    });
+                    this.service_recovery.lock().unwrap().finish(true);
+                    match result {
+                        Ok(snap) => this.publish_snapshot(snap),
+                        Err(e) => this.toast(ToastTone::Error, e.to_string()),
                     }
-                    Err(e) => this.toast(ToastTone::Error, e.to_string()),
                 });
             }
             AppCommand::RefreshPrivilegeStatus => {
@@ -3156,20 +3456,22 @@ impl RuntimeController {
                 }
             }
             AppCommand::SetAutostart(enabled) => {
+                let mut sync = self.autostart_sync.lock().unwrap();
                 let silent = self
                     .latest_snapshot
                     .lock()
                     .unwrap()
                     .as_ref()
                     .is_some_and(|s| s.settings.start_minimized);
-                match self.autostart.set_enabled_with_silent(enabled, silent) {
+                match self.autostart.set_enabled_by_user(enabled, silent) {
                     Ok(actual) => {
-                        *self.last_synced_start_minimized.lock().unwrap() = Some(silent);
+                        sync.synced = Some(silent);
+                        sync.retry = None;
                         self.app_handle.update(move |st, _| {
                             st.autostart_enabled = actual;
                         });
                     }
-                    Err(e) => self.toast(ToastTone::Error, e.to_string()),
+                    Err(e) => self.toast_autostart_error(e),
                 }
             }
 
@@ -5190,5 +5492,188 @@ mod tests {
         batch.shutdown();
         assert_eq!(rx.recv().unwrap()[&3], 0);
         assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn failed_autostart_migration_retries_only_until_committed() {
+        use hacbox_platform::{PlatformError, PlatformResult};
+        #[derive(Default)]
+        struct Mock(AtomicUsize);
+        impl AutostartHost for Mock {
+            fn is_enabled(&self) -> PlatformResult<bool> {
+                Ok(true)
+            }
+            fn set_enabled(&self, _: bool) -> PlatformResult<bool> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(PlatformError::Other("legacy delete failed".into()))
+                } else {
+                    Ok(true)
+                }
+            }
+        }
+        let host = Mock::default();
+        let mut sync = AutostartSync::default();
+        let now = Instant::now();
+        let (_, Some(delay)) = sync.sync(&host, true, now).unwrap_err() else {
+            panic!("no retry")
+        };
+        assert_eq!(sync.synced, None);
+        assert_eq!(sync.sync(&host, true, now).unwrap(), None);
+        assert_eq!(sync.sync(&host, true, now + delay).unwrap(), Some(true));
+        assert_eq!(sync.sync(&host, true, now + delay).unwrap(), None);
+        assert_eq!(host.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn failed_reconnect_retains_intent_across_retries_and_honors_cancel() {
+        let mut recovery = ServiceRecovery::default();
+        assert!(recovery.begin(Some(true)));
+        assert!(!recovery.begin(Some(false)));
+        recovery.finish(false);
+        assert!(recovery.begin(None)); // Stale flag cleared by the first reconnect.
+        assert_eq!(recovery.resume, Some(true));
+        recovery.finish(false); // state/get failure
+        assert!(recovery.begin(Some(false)));
+        assert_eq!(recovery.resume, Some(true));
+        recovery.finish(true);
+        assert_eq!(recovery.resume, None);
+        assert!(recovery.begin(Some(true)));
+        recovery.cancel();
+        assert_eq!(recovery.resume, None);
+        recovery.finish(false);
+        assert_eq!(recovery.resume, None);
+    }
+
+    #[test]
+    fn startup_and_stale_service_autoconnect_honor_direct_mode_and_service_transport() {
+        let mut direct_empty = make_snap(CoreState::Stopped, "DIRECT", false, 0);
+        direct_empty.settings.auto_connect = true;
+        direct_empty.profiles.clear();
+        assert!(
+            should_startup_autoconnect(false, &direct_empty, false),
+            "DIRECT mode with 0 profiles must allow startup auto-connect"
+        );
+        assert!(
+            !should_startup_autoconnect(false, &direct_empty, true),
+            "stale service skip must pause startup auto-connect even in DIRECT mode"
+        );
+
+        let mut rule_empty = make_snap(CoreState::Stopped, "RULE", false, 0);
+        rule_empty.settings.auto_connect = true;
+        rule_empty.profiles.clear();
+        assert!(
+            !should_startup_autoconnect(false, &rule_empty, false),
+            "RULE mode with 0 profiles must not auto-connect"
+        );
+
+        let mut rule_with_node = rule_empty.clone();
+        rule_with_node
+            .profiles
+            .push(hacbox_core_client::ProxyProfile {
+                id: 1,
+                group_id: 1,
+                ..Default::default()
+            });
+        assert!(should_startup_autoconnect(false, &rule_with_node, false));
+        let shutdown = AtomicBool::new(false);
+        let never_start = |_| panic!("must not start a non-ready service");
+        assert!(
+            ServiceRecovery::restore(
+                1,
+                true,
+                &shutdown,
+                |_| Err("state unavailable".into()),
+                never_start
+            )
+            .is_err()
+        );
+        assert!(
+            ServiceRecovery::restore(
+                1,
+                true,
+                &shutdown,
+                |_| Ok(rule_with_node.clone()),
+                never_start
+            )
+            .is_err()
+        );
+        for mut snap in [rule_with_node, direct_empty] {
+            snap.privilege.service_running = true;
+            snap.privilege.tun_ready = true;
+            let read = |id| {
+                assert_eq!(id, 42);
+                Ok(snap.clone())
+            };
+            assert!(ServiceRecovery::restore(42, false, &shutdown, read, never_start).is_ok());
+            let running = ServiceRecovery::restore(42, true, &shutdown, read, |id| {
+                assert_eq!(id, 42);
+                let mut started = snap.clone();
+                started.status.state = CoreState::Running;
+                Ok(started)
+            })
+            .unwrap();
+            assert_eq!(running.status.state, CoreState::Running);
+            assert!(
+                ServiceRecovery::restore(42, true, &shutdown, |_| Ok(running), never_start).is_ok()
+            );
+            shutdown.store(true, Ordering::Release);
+            assert!(ServiceRecovery::restore(42, true, &shutdown, read, never_start).is_ok());
+            shutdown.store(false, Ordering::Release);
+            snap.settings.auto_connect = false;
+            assert!(
+                ServiceRecovery::restore(42, true, &shutdown, |_| Ok(snap), never_start).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn stale_service_prompt_defers_while_another_modal_is_open_and_clears_on_service_mode() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = crate::app_state::HacAppState::new(
+            CommandBus::new(tx),
+            crate::app_state::LaunchOptions::default(),
+            "0.3.0".into(),
+            String::new(),
+        );
+        st.core_mode = CoreTransportMode::Stdio;
+        st.modal = crate::app_state::ActiveModal::Onboarding;
+
+        // Another modal is open -> defer instead of dropping.
+        st.queue_stale_service_prompt(true);
+        assert!(matches!(
+            st.modal,
+            crate::app_state::ActiveModal::Onboarding
+        ));
+        assert_eq!(st.pending_stale_service_prompt, Some(true));
+
+        // Closing Onboarding surfaces the deferred stale-service PrivilegePrompt.
+        st.close_modal();
+        assert!(matches!(
+            st.modal,
+            crate::app_state::ActiveModal::PrivilegePrompt {
+                for_winbridge: true
+            }
+        ));
+        assert_eq!(st.pending_stale_service_prompt, None);
+
+        // If core reconnects to Service before close_modal, queued prompt is dropped.
+        st.modal = crate::app_state::ActiveModal::StartupUpdate;
+        st.queue_stale_service_prompt(false);
+        assert_eq!(st.pending_stale_service_prompt, Some(false));
+        st.core_mode = CoreTransportMode::Service;
+        st.close_modal();
+        assert!(matches!(st.modal, crate::app_state::ActiveModal::None));
+
+        // state/get can fail even after Service transport was established.
+        st.modal = ActiveModal::Onboarding;
+        st.queue_service_retry();
+        assert!(st.pending_service_retry);
+        st.close_modal();
+        assert!(matches!(st.modal, ActiveModal::ServiceRecovery));
+        st.close_modal();
+        assert!(matches!(
+            _rx.try_recv(),
+            Ok(AppCommand::CancelServiceRecovery)
+        ));
     }
 }

@@ -567,3 +567,72 @@ test('skips prereleases and rejects missing checksums or failed advertised metad
   assert.equal(recovered.desktop['win32-x64'], undefined)
   assert.equal(fetched.length, 2)
 })
+
+test('Windows v0.3.0 release layout without .zip.sha256 sidecar stays 100% compatible with legacy v0.2.4-v0.2.8 includes() classifier under reversed asset order', async () => {
+  // Exact asset set published by desktop-release.yml (Windows ZIP + meta + SHA256SUMS-desktop.txt, no .zip.sha256).
+  const winReleaseAssets = [
+    {
+      id: 703,
+      name: 'SHA256SUMS-desktop.txt',
+      size: 100,
+      browser_download_url: `${BASE}/v0.3.0/SHA256SUMS-desktop.txt`
+    },
+    {
+      id: 702,
+      name: 'desktop-release-meta.json',
+      size: 320,
+      browser_download_url: `${BASE}/v0.3.0/desktop-release-meta.json`
+    },
+    {
+      id: 701,
+      name: 'HacBox-v0.3.0-win-x64.zip',
+      size: 29000000,
+      browser_download_url: `${BASE}/v0.3.0/HacBox-v0.3.0-win-x64.zip`,
+      digest: ''
+    }
+  ]
+
+  // Legacy v0.2.4–v0.2.8 classifier used `includes('-win-x64.zip')` and picked the first match.
+  const legacyClassify = (name) => {
+    const lower = String(name || '').toLowerCase()
+    if (lower.includes('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi'
+    if (lower.includes('-win-x64.zip')) return 'win32-x64-zip'
+    return ''
+  }
+  for (const ordered of [winReleaseAssets, [...winReleaseAssets].reverse()]) {
+    const firstMatch = ordered.find((a) => legacyClassify(a.name) === 'win32-x64-zip')
+    assert.equal(firstMatch?.name, 'HacBox-v0.3.0-win-x64.zip')
+  }
+
+  // New feed generator resolves SHA-256 cleanly from desktop-release-meta.json / SHA256SUMS-desktop.txt without a sidecar.
+  const feed = await buildUpdateFeed(
+    [
+      {
+        tag_name: 'v0.3.0',
+        name: 'HacBox v0.3.0',
+        body: 'v0.3.0 release',
+        draft: false,
+        prerelease: false,
+        published_at: '2026-12-25T10:00:00Z',
+        html_url: `https://github.com/${REPO}/releases/tag/v0.3.0`,
+        assets: winReleaseAssets
+      }
+    ],
+    {
+      repository: REPO,
+      fetchText: async (url) => {
+        if (url.endsWith('/desktop-release-meta.json')) {
+          return JSON.stringify({
+            version: '0.3.0',
+            singBoxVersion: '1.14.6',
+            assets: { 'win32-x64-zip': { name: 'HacBox-v0.3.0-win-x64.zip', sha256: HASH_C } }
+          })
+        }
+        throw new Error(`unexpected fetch ${url}`)
+      }
+    }
+  )
+  assert.equal(feed.desktop['win32-x64'].tag, 'v0.3.0')
+  assert.equal(feed.desktop['win32-x64'].assets['win32-x64-zip'].name, 'HacBox-v0.3.0-win-x64.zip')
+  assert.equal(feed.desktop['win32-x64'].assets['win32-x64-zip'].sha256, HASH_C)
+})

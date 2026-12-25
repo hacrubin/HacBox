@@ -17,6 +17,8 @@ pub enum PlatformError {
     InvalidInput(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("the HacBox login item is already used by another installation or application")]
+    LoginItemConflict,
     #[error("{0}")]
     Other(String),
 }
@@ -102,6 +104,13 @@ pub trait AutostartHost: Send + Sync {
     fn set_enabled_with_silent(&self, enabled: bool, silent: bool) -> PlatformResult<bool> {
         let _ = silent;
         self.set_enabled(enabled)
+    }
+
+    /// Explicit user-initiated toggle of login autostart.
+    /// Unlike background sync, platforms may take over an existing login item
+    /// that clearly points to another HacBox executable (e.g. a moved portable folder).
+    fn set_enabled_by_user(&self, enabled: bool, silent: bool) -> PlatformResult<bool> {
+        self.set_enabled_with_silent(enabled, silent)
     }
 }
 
